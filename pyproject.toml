@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "loom-quant"
+version = "0.1.0"
+description = "CPTC-TQIR trellis quantization, Trellis-QLoRA training, and 3-bit IsoQuant KV/MoE kernels in Mojo"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "torch>=2.3",
+    "safetensors>=0.4",
+]
+
+[project.optional-dependencies]
+hf = ["transformers>=4.45"]
+dev = ["pytest>=8.0"]
+
+
+[tool.setuptools.packages.find]
+include = ["loom*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

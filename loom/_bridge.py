@@ -1,0 +1,69 @@
+"""PyTorch/NumPy ctypes bridge to compiled Mojo C-ABI kernels."""
+from __future__ import annotations
+
+import ctypes
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+
+_LIB: ctypes.CDLL | None = None
+
+_PKG_DIR = Path(__file__).resolve().parent
+_REPO_DIR = _PKG_DIR.parent
+_DEFAULT_LIB = _PKG_DIR / "libloom.so"
+
+
+def _build_shared_lib(out_path: Path) -> Path:
+    abi_src = _REPO_DIR / "mojo" / "abi.mojo"
+    if not abi_src.is_file():
+        raise FileNotFoundError(f"missing Mojo sources at {abi_src}")
+
+    mojo_bin = Path(sys.executable).parent / "mojo"
+    if not mojo_bin.is_file():
+        found = shutil.which("mojo")
+        if not found:
+            raise RuntimeError("mojo compiler not found on PATH or in current venv")
+        mojo_bin = Path(found)
+
+    cmd = [
+        str(mojo_bin),
+        "build",
+        "--emit",
+        "shared-lib",
+        "-O3",
+        "-I",
+        str(_REPO_DIR / "mojo"),
+        str(abi_src),
+        "-o",
+        str(out_path),
+    ]
+    subprocess.run(cmd, check=True)
+    return out_path
+
+
+def get_lib() -> ctypes.CDLL:
+    """Load libloom.so, compiling it from mojo/abi.mojo on first use if needed."""
+    global _LIB
+    if _LIB is not None:
+        return _LIB
+
+    lib_path = _DEFAULT_LIB
+    if not lib_path.is_file():
+        _build_shared_lib(lib_path)
+
+    lib = ctypes.CDLL(str(lib_path))
+    vp = ctypes.c_void_p
+    i64 = ctypes.c_int64
+    f32 = ctypes.c_float
+
+    lib.loom_fwht_rows.argtypes = [vp, i64, i64, i64]
+    lib.loom_signed_fwht_rows.argtypes = [vp, vp, vp, i64, i64, i64, i64]
+
+    _LIB = lib
+    return lib
+
+
