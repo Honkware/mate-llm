@@ -1,0 +1,188 @@
+"""CPTC codebook calibration, triangular companding tables, and E2M5/INT8 packing."""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import numpy as np
+
+# Calibrated odd 16-bit CPTC multipliers (L=16) matching the triangular index law
+# symmetrically across L=10..16. Lower depths shift left by (16 - L).
+DEFAULT_A0 = 0xD8B5
+DEFAULT_A1 = 0xD3BD
+
+TAP_BITS = 6
+HALF_TABLE_LEN = 1 << TAP_BITS       # 64 entries (64 bytes in E2M5 or INT8)
+FULL_TABLE_LEN = (1 << (TAP_BITS + 1)) - 1  # 127 symmetric entries
+
+
+@dataclass(slots=True)
+class CPTCCodebook:
+    """Parameters and symmetric 64-entry LUTs for a CPTC-TQIR trellis decoder."""
+
+    bits: int
+    trellis_depth: int
+    a0: int
+    a1: int
+    lut_f32: np.ndarray   # shape (64,), float32 <= 0, lut_f32[63] == 0.0
+    lut_i8: np.ndarray    # shape (64,), int8 in [-127, 0], lut_i8[63] == 0
+    lut_e2m5: np.ndarray  # shape (64,), uint8 E2M5 magnitude encoding
+    i8_scale: float       # lut_f32 ~= lut_i8 * i8_scale
+
+
+def shifted_multipliers(trellis_depth: int, a0: int = DEFAULT_A0, a1: int = DEFAULT_A1) -> tuple[int, int]:
+    """Shift odd 16-bit multipliers left by (16 - L) so trailing zeros fix depth L."""
+    if not (6 <= trellis_depth <= 16):
+        raise ValueError(f"trellis_depth must be in [6, 16], got {trellis_depth}")
+    shift = 16 - trellis_depth
+    return ((a0 << shift) & 0xFFFF, (a1 << shift) & 0xFFFF)
+
+
+def _norm_ppf(p: float) -> float:
+    """Acklam rational approximation to the standard normal inverse CDF."""
+    if p <= 0.0:
+        return -8.0
+    if p >= 1.0:
+        return 8.0
+    a = (
+        -3.969683028665376e01, 2.209460984245205e02, -2.759285104469687e02,
+        1.383577518672690e02, -3.066479806614716e01, 2.506628277459239e00,
+    )
+    b = (
+        -5.447609879822406e01, 1.615858368580409e02, -1.556989798598866e02,
+        6.680131188771972e01, -1.328068155288572e01,
+    )
+    c = (
+        -7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e00,
+        -2.549732539343734e00, 4.374664141464968e00, 2.938163982698783e00,
+    )
+    d = (
+        7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e00,
+        3.754408661907416e00,
+    )
+    p_low = 0.02425
+    p_high = 1.0 - p_low
+    if p < p_low:
+        q = math.sqrt(-2.0 * math.log(p))
+        num = (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5])
+        den = ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
+        return num / den
+    if p <= p_high:
+        q = p - 0.5
+        r = q * q
+        num = (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q
+        den = (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0)
+        return num / den
+    q = math.sqrt(-2.0 * math.log(1.0 - p))
+    num = -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5])
+    den = ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
+    return num / den
+
+
+def _norm_pdf(x: float) -> float:
+    return math.exp(-0.5 * x * x) / math.sqrt(2.0 * math.pi)
+
+
+def triangular_gaussian_lut() -> np.ndarray:
+    """Build the 64-entry mirror-symmetric CPTC table for N(0, 1) under the triangular index law.
+
+    For i in [0, 126], hit probability is g(i) = (64 - |i - 63|) / 4096.
+    Each bin gets the conditional Gaussian mean over its cumulative probability mass,
+    putting T[0] around -3.74 sigma and T[63] at 0.0.
+    """
+    lut = np.zeros(HALF_TABLE_LEN, dtype=np.float32)
+    total = float(HALF_TABLE_LEN * HALF_TABLE_LEN)  # 4096
+    cdf_prev = 0.0
+    for i in range(HALF_TABLE_LEN - 1):
+        mass = (i + 1) / total
+        cdf_next = cdf_prev + mass
+        lo = _norm_ppf(cdf_prev) if i > 0 else -12.0
+        hi = _norm_ppf(cdf_next)
+        # E[Z | lo < Z < hi] = (phi(lo) - phi(hi)) / mass
+        mean_val = (_norm_pdf(lo) - _norm_pdf(hi)) / mass
+        lut[i] = np.float32(mean_val)
+        cdf_prev = cdf_next
+    lut[HALF_TABLE_LEN - 1] = np.float32(0.0)
+    return lut
+
+
+def encode_e2m5_unsigned(mag: np.ndarray) -> np.ndarray:
+    """Encode non-negative magnitudes in [0, ~4.0) into 8-bit unsigned E2M5 (exp bias 1)."""
+    out = np.zeros(mag.shape, dtype=np.uint8)
+    flat_in = mag.reshape(-1)
+    flat_out = out.reshape(-1)
+    for i, val in enumerate(flat_in):
+        v = float(val)
+        if v <= 0.0:
+            flat_out[i] = 0
+            continue
+        best_code = 0
+        best_err = float("inf")
+        for code in range(1, 256):
+            exp = (code >> 5) & 0x3
+            mant = code & 0x1F
+            if exp == 0:
+                dec = (mant / 32.0) * 0.5
+            else:
+                dec = (1.0 + mant / 32.0) * (2.0 ** (exp - 1))
+            err = abs(dec - v)
+            if err < best_err:
+                best_err = err
+                best_code = code
+        flat_out[i] = best_code
+    return out
+
+
+def decode_e2m5_unsigned(codes: np.ndarray) -> np.ndarray:
+    """Decode unsigned 8-bit E2M5 magnitudes (exp bias 1) to float32."""
+    c = codes.astype(np.int32)
+    exp = (c >> 5) & 0x3
+    mant = c & 0x1F
+    sub = (mant.astype(np.float32) / 32.0) * 0.5
+    norm = (1.0 + mant.astype(np.float32) / 32.0) * np.power(2.0, (exp - 1).astype(np.float32))
+    return np.where(exp == 0, sub, norm).astype(np.float32)
+
+
+def make_codebook(
+    bits: int = 3,
+    trellis_depth: int = 12,
+    a0: int = DEFAULT_A0,
+    a1: int = DEFAULT_A1,
+    quantize_lut_to_i8: bool = True,
+) -> CPTCCodebook:
+    """Construct a CPTC-TQIR codebook for bit width K in [1, 6] and depth L in [6, 16]."""
+    if not (1 <= bits <= 6):
+        raise ValueError(f"bits must be in [1, 6], got {bits}")
+    sa0, sa1 = shifted_multipliers(trellis_depth, a0, a1)
+    lut_raw = triangular_gaussian_lut()
+    lut_e2m5 = encode_e2m5_unsigned(-lut_raw)
+    lut_f32 = -decode_e2m5_unsigned(lut_e2m5)
+    lut_f32[HALF_TABLE_LEN - 1] = 0.0
+
+    # TQIR constraint: map the 64-entry LUT onto [-127, 0] int8 with a shared scale
+    # so offline Viterbi optimizes over values reproducible exactly by INT8 GEMM.
+    max_abs = float(np.max(np.abs(lut_f32)))
+    i8_scale = max_abs / 127.0 if max_abs > 0.0 else 1.0
+    lut_i8 = np.clip(np.rint(lut_f32 / i8_scale), -127, 0).astype(np.int8)
+    lut_i8[HALF_TABLE_LEN - 1] = 0
+
+    if quantize_lut_to_i8:
+        lut_f32 = (lut_i8.astype(np.float32) * np.float32(i8_scale)).astype(np.float32)
+
+    return CPTCCodebook(
+        bits=bits,
+        trellis_depth=trellis_depth,
+        a0=sa0,
+        a1=sa1,
+        lut_f32=lut_f32,
+        lut_i8=lut_i8,
+        lut_e2m5=lut_e2m5,
+        i8_scale=i8_scale,
+    )
+
+
+def effective_bits_from_mse(mse: float, variance: float = 1.0) -> float:
+    """Information-theoretic Gaussian effective bitrate: -0.5 * log2(mse / var)."""
+    if mse <= 0.0:
+        return float("inf")
+    return -0.5 * math.log2(mse / variance)
