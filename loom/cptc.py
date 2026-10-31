@@ -122,7 +122,7 @@ def encode_e2m5_unsigned(mag: np.ndarray) -> np.ndarray:
             exp = (code >> 5) & 0x3
             mant = code & 0x1F
             if exp == 0:
-                dec = (mant / 32.0) * 0.5
+                dec = mant / 32.0
             else:
                 dec = (1.0 + mant / 32.0) * (2.0 ** (exp - 1))
             err = abs(dec - v)
@@ -138,7 +138,7 @@ def decode_e2m5_unsigned(codes: np.ndarray) -> np.ndarray:
     c = codes.astype(np.int32)
     exp = (c >> 5) & 0x3
     mant = c & 0x1F
-    sub = (mant.astype(np.float32) / 32.0) * 0.5
+    sub = mant.astype(np.float32) / 32.0
     norm = (1.0 + mant.astype(np.float32) / 32.0) * np.power(2.0, (exp - 1).astype(np.float32))
     return np.where(exp == 0, sub, norm).astype(np.float32)
 
