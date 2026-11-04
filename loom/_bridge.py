@@ -66,6 +66,16 @@ def get_lib() -> ctypes.CDLL:
     lib.loom_cptc_decode_tiles_f32.argtypes = [vp, vp, vp, vp, i64, i64, i64, i64, i64, i64]
     lib.loom_cptc_decode_tiles_i8.argtypes = [vp, vp, vp, i64, i64, i64, i64, i64, i64]
 
+    lib.loom_trellis_linear_fwd_f32.argtypes = [
+        vp, vp, vp, vp, vp, vp, i64, i64, i64, i64, i64, i64, i64,
+    ]
+    lib.loom_trellis_linear_fwd_i8.argtypes = [
+        vp, vp, vp, vp, f32, vp, vp, i64, i64, i64, i64, i64, i64, i64,
+    ]
+    lib.loom_trellis_linear_bwd_dx.argtypes = [
+        vp, vp, vp, vp, vp, vp, i64, i64, i64, i64, i64, i64, i64,
+    ]
+
     _LIB = lib
     return lib
 

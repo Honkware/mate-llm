@@ -2,5 +2,25 @@
 from __future__ import annotations
 
 from .cptc import CPTCCodebook, effective_bits_from_mse, make_codebook
+from .quantize import (
+    CPTCTQIRCodec,
+    QuantizedMatrix,
+    TrellisCodec,
+    dequantize_matrix,
+    load_checkpoint,
+    quantize_matrix,
+    save_checkpoint,
+)
 
-__all__ = ["CPTCCodebook", "effective_bits_from_mse", "make_codebook"]
+__all__ = [
+    "CPTCCodebook",
+    "CPTCTQIRCodec",
+    "QuantizedMatrix",
+    "TrellisCodec",
+    "dequantize_matrix",
+    "effective_bits_from_mse",
+    "load_checkpoint",
+    "make_codebook",
+    "quantize_matrix",
+    "save_checkpoint",
+]
