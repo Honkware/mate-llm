@@ -62,6 +62,9 @@ def get_lib() -> ctypes.CDLL:
 
     lib.loom_fwht_rows.argtypes = [vp, i64, i64, i64]
     lib.loom_signed_fwht_rows.argtypes = [vp, vp, vp, i64, i64, i64, i64]
+    lib.loom_cptc_encode_tiles.argtypes = [vp, vp, vp, vp, i64, i64, i64, i64, i64, i64, i64]
+    lib.loom_cptc_decode_tiles_f32.argtypes = [vp, vp, vp, vp, i64, i64, i64, i64, i64, i64]
+    lib.loom_cptc_decode_tiles_i8.argtypes = [vp, vp, vp, i64, i64, i64, i64, i64, i64]
 
     _LIB = lib
     return lib
