@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .cptc import CPTCCodebook, effective_bits_from_mse, make_codebook
+from .linear import TrellisLinear, TrellisQLoRALinear
 from .quantize import (
     CPTCTQIRCodec,
     QuantizedMatrix,
@@ -17,6 +18,8 @@ __all__ = [
     "CPTCTQIRCodec",
     "QuantizedMatrix",
     "TrellisCodec",
+    "TrellisLinear",
+    "TrellisQLoRALinear",
     "dequantize_matrix",
     "effective_bits_from_mse",
     "load_checkpoint",
