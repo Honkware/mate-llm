@@ -181,6 +181,19 @@ def make_codebook(
     )
 
 
+def decode_state_table(cb: CPTCCodebook) -> np.ndarray:
+    """Materialize the 2^L state -> float32 output table for fast vectorized Viterbi / checks."""
+    n_states = 1 << cb.trellis_depth
+    q = np.arange(n_states, dtype=np.uint32)
+    x0 = ((q * np.uint32(cb.a0)) & 0xFFFF) >> (16 - TAP_BITS)
+    x1 = ((q * np.uint32(cb.a1)) & 0xFFFF) >> (16 - TAP_BITS)
+    idx = (x0 + x1).astype(np.int32)
+    pos = idx >= HALF_TABLE_LEN
+    fold = np.where(pos, (FULL_TABLE_LEN - 1) - idx, idx)
+    vals = cb.lut_f32[fold]
+    return np.where(pos, -vals, vals).astype(np.float32)
+
+
 def effective_bits_from_mse(mse: float, variance: float = 1.0) -> float:
     """Information-theoretic Gaussian effective bitrate: -0.5 * log2(mse / var)."""
     if mse <= 0.0:
