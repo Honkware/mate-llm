@@ -67,3 +67,12 @@ def get_lib() -> ctypes.CDLL:
     return lib
 
 
+def as_f32_contiguous(x: torch.Tensor) -> torch.Tensor:
+    if x.dtype != torch.float32:
+        x = x.to(torch.float32)
+    return x.contiguous()
+
+
+def np_ptr(arr: np.ndarray) -> int:
+    assert arr.flags["C_CONTIGUOUS"], "array must be C-contiguous"
+    return int(arr.ctypes.data)
