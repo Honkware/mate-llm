@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .cptc import CPTCCodebook, effective_bits_from_mse, make_codebook
+from .fused import FusedRMSNorm, fused_chunked_cross_entropy, fused_rope, fused_swiglu
 from .linear import TrellisLinear, TrellisQLoRALinear
 from .quantize import (
     CPTCTQIRCodec,
@@ -16,12 +17,16 @@ from .quantize import (
 __all__ = [
     "CPTCCodebook",
     "CPTCTQIRCodec",
+    "FusedRMSNorm",
     "QuantizedMatrix",
     "TrellisCodec",
     "TrellisLinear",
     "TrellisQLoRALinear",
     "dequantize_matrix",
     "effective_bits_from_mse",
+    "fused_chunked_cross_entropy",
+    "fused_rope",
+    "fused_swiglu",
     "load_checkpoint",
     "make_codebook",
     "quantize_matrix",
