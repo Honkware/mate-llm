@@ -7,6 +7,14 @@ from gemm import (
     trellis_linear_forward_i8,
     trellis_linear_backward_dx,
 )
+from fused_ops import (
+    rmsnorm_forward,
+    rmsnorm_backward,
+    rope_apply,
+    swiglu_forward,
+    swiglu_backward,
+    chunked_cross_entropy_fwd_bwd,
+)
 
 
 @export("loom_fwht_rows")
@@ -170,6 +178,90 @@ def loom_trellis_linear_bwd_dx(
     trellis_linear_backward_dx(
         dy, packed_w, tile_scales, lut_f32, signs_in, dx_out,
         batch_m, out_n, in_k, bits, trellis_depth, UInt16(a0), UInt16(a1),
+    )
+
+
+@export("loom_rmsnorm_fwd")
+def loom_rmsnorm_fwd(
+    x: Pointer[Float32, ImmutAnyOrigin],
+    weight: Pointer[Float32, ImmutAnyOrigin],
+    out_y: Pointer[Float32, MutAnyOrigin],
+    rstd_out: Pointer[Float32, MutAnyOrigin],
+    rows: Int,
+    cols: Int,
+    eps: Float32,
+) abi("C"):
+    rmsnorm_forward(x, weight, out_y, rstd_out, rows, cols, eps)
+
+
+@export("loom_rmsnorm_bwd")
+def loom_rmsnorm_bwd(
+    dy: Pointer[Float32, ImmutAnyOrigin],
+    x: Pointer[Float32, ImmutAnyOrigin],
+    weight: Pointer[Float32, ImmutAnyOrigin],
+    rstd: Pointer[Float32, ImmutAnyOrigin],
+    dx_out: Pointer[Float32, MutAnyOrigin],
+    dw_out: Pointer[Float32, MutAnyOrigin],
+    rows: Int,
+    cols: Int,
+) abi("C"):
+    rmsnorm_backward(dy, x, weight, rstd, dx_out, dw_out, rows, cols)
+
+
+@export("loom_rope_apply")
+def loom_rope_apply(
+    x: Pointer[Float32, MutAnyOrigin],
+    positions: Pointer[Int32, ImmutAnyOrigin],
+    batch: Int,
+    seq_len: Int,
+    n_heads: Int,
+    head_dim: Int,
+    theta: Float32,
+    inverse: Int,
+) abi("C"):
+    rope_apply(x, positions, batch, seq_len, n_heads, head_dim, theta, inverse != 0)
+
+
+@export("loom_swiglu_fwd")
+def loom_swiglu_fwd(
+    gate: Pointer[Float32, ImmutAnyOrigin],
+    up: Pointer[Float32, ImmutAnyOrigin],
+    out_y: Pointer[Float32, MutAnyOrigin],
+    n: Int,
+) abi("C"):
+    swiglu_forward(gate, up, out_y, n)
+
+
+@export("loom_swiglu_bwd")
+def loom_swiglu_bwd(
+    dy: Pointer[Float32, ImmutAnyOrigin],
+    gate: Pointer[Float32, ImmutAnyOrigin],
+    up: Pointer[Float32, ImmutAnyOrigin],
+    dgate_out: Pointer[Float32, MutAnyOrigin],
+    dup_out: Pointer[Float32, MutAnyOrigin],
+    n: Int,
+) abi("C"):
+    swiglu_backward(dy, gate, up, dgate_out, dup_out, n)
+
+
+@export("loom_chunked_ce_fwd_bwd")
+def loom_chunked_ce_fwd_bwd(
+    hidden: Pointer[Float32, ImmutAnyOrigin],
+    lm_head_w: Pointer[Float32, ImmutAnyOrigin],
+    targets: Pointer[Int64, ImmutAnyOrigin],
+    d_hidden_out: Pointer[Float32, MutAnyOrigin],
+    d_weight_out: Pointer[Float32, MutAnyOrigin],
+    loss_out: Pointer[Float32, MutAnyOrigin],
+    n_tokens: Int,
+    hidden_dim: Int,
+    vocab_size: Int,
+    chunk_size: Int,
+    ignore_index: Int64,
+    compute_grad: Int,
+) abi("C"):
+    chunked_cross_entropy_fwd_bwd(
+        hidden, lm_head_w, targets, d_hidden_out, d_weight_out, loss_out,
+        n_tokens, hidden_dim, vocab_size, chunk_size, ignore_index, compute_grad != 0,
     )
 
 

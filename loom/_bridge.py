@@ -76,6 +76,15 @@ def get_lib() -> ctypes.CDLL:
         vp, vp, vp, vp, vp, vp, i64, i64, i64, i64, i64, i64, i64,
     ]
 
+    lib.loom_rmsnorm_fwd.argtypes = [vp, vp, vp, vp, i64, i64, f32]
+    lib.loom_rmsnorm_bwd.argtypes = [vp, vp, vp, vp, vp, vp, i64, i64]
+    lib.loom_rope_apply.argtypes = [vp, vp, i64, i64, i64, i64, f32, i64]
+    lib.loom_swiglu_fwd.argtypes = [vp, vp, vp, i64]
+    lib.loom_swiglu_bwd.argtypes = [vp, vp, vp, vp, vp, i64]
+    lib.loom_chunked_ce_fwd_bwd.argtypes = [
+        vp, vp, vp, vp, vp, vp, i64, i64, i64, i64, i64, i64,
+    ]
+
     _LIB = lib
     return lib
 
