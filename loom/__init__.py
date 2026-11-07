@@ -1,8 +1,9 @@
-"""loom: CPTC-TQIR trellis quantization and Trellis-QLoRA kernels in Mojo."""
+"""loom: CPTC-TQIR trellis quantization, Trellis-QLoRA, and 3-bit IsoQuant KV kernels in Mojo."""
 from __future__ import annotations
 
 from .cptc import CPTCCodebook, effective_bits_from_mse, make_codebook
 from .fused import FusedRMSNorm, fused_chunked_cross_entropy, fused_rope, fused_swiglu
+from .kv_cache import IsoQuantKVCache
 from .linear import TrellisLinear, TrellisQLoRALinear
 from .quantize import (
     CPTCTQIRCodec,
@@ -18,6 +19,7 @@ __all__ = [
     "CPTCCodebook",
     "CPTCTQIRCodec",
     "FusedRMSNorm",
+    "IsoQuantKVCache",
     "QuantizedMatrix",
     "TrellisCodec",
     "TrellisLinear",

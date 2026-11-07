@@ -15,6 +15,11 @@ from fused_ops import (
     swiglu_backward,
     chunked_cross_entropy_fwd_bwd,
 )
+from isoquant import (
+    isoquant_rotate_inplace,
+    isoquant_pack_3bit,
+    isoquant_decode_attention,
+)
 
 
 @export("loom_fwht_rows")
@@ -265,3 +270,45 @@ def loom_chunked_ce_fwd_bwd(
     )
 
 
+@export("loom_isoquant_rotate")
+def loom_isoquant_rotate(
+    buf: Pointer[Float32, MutAnyOrigin],
+    quats: Pointer[Float32, ImmutAnyOrigin],
+    dim: Int,
+    inverse: Int,
+) abi("C"):
+    isoquant_rotate_inplace(buf, quats, dim, inverse != 0)
+
+
+@export("loom_isoquant_pack_3bit")
+def loom_isoquant_pack_3bit(
+    src: Pointer[Float32, ImmutAnyOrigin],
+    quats: Pointer[Float32, ImmutAnyOrigin],
+    codebook: Pointer[Float32, ImmutAnyOrigin],
+    packed_out: Pointer[UInt8, MutAnyOrigin],
+    scales_out: Pointer[Float32, MutAnyOrigin],
+    n_vecs: Int,
+    dim: Int,
+) abi("C"):
+    isoquant_pack_3bit(src, quats, codebook, packed_out, scales_out, n_vecs, dim)
+
+
+@export("loom_isoquant_decode_attn")
+def loom_isoquant_decode_attn(
+    q: Pointer[Float32, ImmutAnyOrigin],
+    k_packed: Pointer[UInt8, ImmutAnyOrigin],
+    k_scales: Pointer[Float32, ImmutAnyOrigin],
+    v_packed: Pointer[UInt8, ImmutAnyOrigin],
+    v_scales: Pointer[Float32, ImmutAnyOrigin],
+    quats_k: Pointer[Float32, ImmutAnyOrigin],
+    quats_v: Pointer[Float32, ImmutAnyOrigin],
+    codebook: Pointer[Float32, ImmutAnyOrigin],
+    out_y: Pointer[Float32, MutAnyOrigin],
+    seq_len: Int,
+    dim: Int,
+    attn_scale: Float32,
+) abi("C"):
+    isoquant_decode_attention(
+        q, k_packed, k_scales, v_packed, v_scales, quats_k, quats_v, codebook, out_y,
+        seq_len, dim, attn_scale,
+    )

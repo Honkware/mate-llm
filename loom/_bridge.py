@@ -85,6 +85,12 @@ def get_lib() -> ctypes.CDLL:
         vp, vp, vp, vp, vp, vp, i64, i64, i64, i64, i64, i64,
     ]
 
+    lib.loom_isoquant_rotate.argtypes = [vp, vp, i64, i64]
+    lib.loom_isoquant_pack_3bit.argtypes = [vp, vp, vp, vp, vp, i64, i64]
+    lib.loom_isoquant_decode_attn.argtypes = [
+        vp, vp, vp, vp, vp, vp, vp, vp, vp, i64, i64, f32,
+    ]
+
     _LIB = lib
     return lib
 
