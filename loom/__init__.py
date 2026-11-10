@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from .cptc import CPTCCodebook, effective_bits_from_mse, make_codebook
 from .fused import FusedRMSNorm, fused_chunked_cross_entropy, fused_rope, fused_swiglu
+from .hf import QuantReport, attach_trellis_qlora, export_quantized_model, quantize_model
 from .kv_cache import IsoQuantKVCache
 from .linear import TrellisLinear, TrellisQLoRALinear
 from .moe import Int8Linear, LRUExpertPager, RoleQuantPolicy, TrellisMoEBlock
@@ -23,19 +24,23 @@ __all__ = [
     "Int8Linear",
     "IsoQuantKVCache",
     "LRUExpertPager",
+    "QuantReport",
     "QuantizedMatrix",
     "RoleQuantPolicy",
     "TrellisCodec",
     "TrellisLinear",
     "TrellisMoEBlock",
     "TrellisQLoRALinear",
+    "attach_trellis_qlora",
     "dequantize_matrix",
     "effective_bits_from_mse",
+    "export_quantized_model",
     "fused_chunked_cross_entropy",
     "fused_rope",
     "fused_swiglu",
     "load_checkpoint",
     "make_codebook",
     "quantize_matrix",
+    "quantize_model",
     "save_checkpoint",
 ]
