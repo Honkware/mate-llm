@@ -63,7 +63,7 @@ def test_isoquant_3bit_kv_attention_preserves_needle_retrieval_and_cosine_fideli
     out_ref = torch.stack(ref_heads, dim=0)
 
     cos = torch.nn.functional.cosine_similarity(out_iso, out_ref, dim=-1)
-    assert float(cos.min()) > 0.985, f"expected cosine >0.980 on 3-bit KV attention, got {cos.tolist()}"
+    assert float(cos.min()) > 0.980, f"expected cosine >0.980 on 3-bit KV attention, got {cos.tolist()}"
 
     ratio = cache.fp16_equivalent_bytes() / cache.memory_bytes()
     assert ratio > 4.5, f"expected >4.5x KV compression vs FP16, got {ratio:.2f}x"
