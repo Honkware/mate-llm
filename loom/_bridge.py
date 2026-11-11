@@ -1,4 +1,4 @@
-"""PyTorch/NumPy ctypes bridge to compiled Mojo C-ABI kernels."""
+"""Dual PyTorch/NumPy bridge to Mojo kernels (Apache-2.0 C-ABI + optional MAX GPU ops)."""
 from __future__ import annotations
 
 import ctypes
@@ -11,6 +11,8 @@ import numpy as np
 import torch
 
 _LIB: ctypes.CDLL | None = None
+_MAX_OPS: object | None = None
+_MAX_PROBED = False
 
 _PKG_DIR = Path(__file__).resolve().parent
 _REPO_DIR = _PKG_DIR.parent
@@ -93,6 +95,26 @@ def get_lib() -> ctypes.CDLL:
 
     _LIB = lib
     return lib
+
+
+def get_max_gpu_ops() -> object | None:
+    """Optionally load MAX CustomOpLibrary for zero-copy CUDA/ROCm/Metal PyTorch dispatch."""
+    global _MAX_OPS, _MAX_PROBED
+    if _MAX_PROBED:
+        return _MAX_OPS
+    _MAX_PROBED = True
+    ops_dir = _REPO_DIR / "max_ops"
+    if not ops_dir.is_dir():
+        return None
+    try:
+        from max.experimental.torch import CustomOpLibrary  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    try:
+        _MAX_OPS = CustomOpLibrary(ops_dir)
+    except Exception:
+        _MAX_OPS = None
+    return _MAX_OPS
 
 
 def as_f32_contiguous(x: torch.Tensor) -> torch.Tensor:
