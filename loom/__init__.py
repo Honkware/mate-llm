@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .cptc import CPTCCodebook, effective_bits_from_mse, make_codebook
+from .exl3_codec import EXL3CompatCodec, compare_cptc_vs_qtip
 from .fused import FusedRMSNorm, fused_chunked_cross_entropy, fused_rope, fused_swiglu
 from .hf import QuantReport, attach_trellis_qlora, export_quantized_model, quantize_model
 from .kv_cache import IsoQuantKVCache
@@ -20,6 +21,7 @@ from .quantize import (
 __all__ = [
     "CPTCCodebook",
     "CPTCTQIRCodec",
+    "EXL3CompatCodec",
     "FusedRMSNorm",
     "Int8Linear",
     "IsoQuantKVCache",
@@ -32,6 +34,7 @@ __all__ = [
     "TrellisMoEBlock",
     "TrellisQLoRALinear",
     "attach_trellis_qlora",
+    "compare_cptc_vs_qtip",
     "dequantize_matrix",
     "effective_bits_from_mse",
     "export_quantized_model",
