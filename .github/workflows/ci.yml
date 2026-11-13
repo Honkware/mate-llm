@@ -1,0 +1,31 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install toolchain and dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install mojo numpy safetensors pytest
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-build-isolation --no-deps -e .
+      - name: Build Mojo shared library and standalone benchmarker
+        run: |
+          mojo build --emit shared-lib -O3 -I mojo mojo/abi.mojo -o loom/libloom.so
+          mojo build -O3 -I mojo mojo/bench.mojo -o mojo/loom_bench
+          ./mojo/loom_bench
+      - name: Run pytest
+        run: pytest -v
