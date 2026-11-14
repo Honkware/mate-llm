@@ -19,6 +19,8 @@ dependencies = [
 hf = ["transformers>=4.45"]
 dev = ["pytest>=8.0"]
 
+[project.scripts]
+loom = "loom.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["loom*"]

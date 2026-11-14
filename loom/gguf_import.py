@@ -1,0 +1,557 @@
+"""Pure-Python GGUF v2/v3 binary reader, minimal writer, and CPTC-TQIR converter."""
+from __future__ import annotations
+
+import io
+import math
+import struct
+from dataclasses import dataclass
+from pathlib import Path
+from typing import BinaryIO
+
+import numpy as np
+import torch
+
+from .hf import QuantReport
+from .moe import RoleQuantPolicy, classify_module_role
+from .quantize import QuantizedMatrix, quantize_matrix, save_checkpoint
+
+GGUF_MAGIC = b"GGUF"
+GGUF_DEFAULT_ALIGNMENT = 32
+
+GGUF_TYPE_UINT8 = 0
+GGUF_TYPE_INT8 = 1
+GGUF_TYPE_UINT16 = 2
+GGUF_TYPE_INT16 = 3
+GGUF_TYPE_UINT32 = 4
+GGUF_TYPE_INT32 = 5
+GGUF_TYPE_FLOAT32 = 6
+GGUF_TYPE_BOOL = 7
+GGUF_TYPE_STRING = 8
+GGUF_TYPE_ARRAY = 9
+GGUF_TYPE_UINT64 = 10
+GGUF_TYPE_INT64 = 11
+GGUF_TYPE_FLOAT64 = 12
+
+GGML_TYPE_F32 = 0
+GGML_TYPE_F16 = 1
+GGML_TYPE_Q8_0 = 8
+
+# (name, block_elems, block_bytes) matching ggml/src/ggml-quants.c layouts.
+_GGML_TYPE_SPECS: dict[int, tuple[str, int, int]] = {
+    GGML_TYPE_F32: ("F32", 1, 4),
+    GGML_TYPE_F16: ("F16", 1, 2),
+    GGML_TYPE_Q8_0: ("Q8_0", 32, 34),
+}
+
+_SUPPORTED_TYPES_STR = ", ".join(f"{lbl}={tid}" for tid, (lbl, _, _) in _GGML_TYPE_SPECS.items())
+
+_SCALAR_FMTS: dict[int, str] = {
+    GGUF_TYPE_UINT8: "B",
+    GGUF_TYPE_INT8: "b",
+    GGUF_TYPE_UINT16: "H",
+    GGUF_TYPE_INT16: "h",
+    GGUF_TYPE_UINT32: "I",
+    GGUF_TYPE_INT32: "i",
+    GGUF_TYPE_FLOAT32: "f",
+    GGUF_TYPE_UINT64: "Q",
+    GGUF_TYPE_INT64: "q",
+    GGUF_TYPE_FLOAT64: "d",
+}
+
+_ALL_META_TYPES = set(_SCALAR_FMTS) | {GGUF_TYPE_BOOL, GGUF_TYPE_STRING, GGUF_TYPE_ARRAY}
+_Q8_0_BLOCK_ELEMS = 32
+
+
+def _align_up(offset: int, alignment: int) -> int:
+    rem = offset % alignment
+    return offset if rem == 0 else offset + (alignment - rem)
+
+
+def _read_exact(f: BinaryIO, n: int) -> bytes:
+    buf = f.read(n)
+    if len(buf) != n:
+        raise EOFError(f"truncated GGUF stream: expected {n} bytes, got {len(buf)}")
+    return buf
+
+
+def _read_u32(f: BinaryIO, endian: str) -> int:
+    return struct.unpack(endian + "I", _read_exact(f, 4))[0]
+
+
+def _read_u64(f: BinaryIO, endian: str) -> int:
+    return struct.unpack(endian + "Q", _read_exact(f, 8))[0]
+
+
+def _read_string(f: BinaryIO, endian: str) -> str:
+    n = _read_u64(f, endian)
+    return _read_exact(f, n).decode("utf-8")
+
+
+def _read_value(f: BinaryIO, vtype: int, endian: str) -> object:
+    if vtype in _SCALAR_FMTS:
+        fmt = endian + _SCALAR_FMTS[vtype]
+        return struct.unpack(fmt, _read_exact(f, struct.calcsize(fmt)))[0]
+    if vtype == GGUF_TYPE_BOOL:
+        return _read_exact(f, 1)[0] != 0
+    if vtype == GGUF_TYPE_STRING:
+        return _read_string(f, endian)
+    if vtype == GGUF_TYPE_ARRAY:
+        elem_type = _read_u32(f, endian)
+        count = _read_u64(f, endian)
+        if count == 0:
+            return []
+        if elem_type in _SCALAR_FMTS:
+            code = _SCALAR_FMTS[elem_type]
+            size = struct.calcsize(endian + code) * count
+            return list(struct.unpack(f"{endian}{count}{code}", _read_exact(f, size)))
+        if elem_type == GGUF_TYPE_BOOL:
+            raw = _read_exact(f, count)
+            return [b != 0 for b in raw]
+        return [_read_value(f, elem_type, endian) for _ in range(count)]
+    raise ValueError(f"unknown GGUF metadata value type: {vtype}")
+
+
+@dataclass(slots=True)
+class GGUFTensorInfo:
+    name: str
+    shape: tuple[int, ...]  # row-major (out, in) order, reversed from GGUF's ne[0], ne[1], ...
+    ggml_type: int
+    offset: int
+
+    @property
+    def numel(self) -> int:
+        return math.prod(self.shape)
+
+    @property
+    def nbytes(self) -> int:
+        spec = _GGML_TYPE_SPECS.get(self.ggml_type)
+        if spec is None:
+            raise NotImplementedError(
+                f"unsupported GGUF tensor type {self.ggml_type} for {self.name!r} "
+                f"(supported: {_SUPPORTED_TYPES_STR})"
+            )
+        label, block_elems, block_bytes = spec
+        n = self.numel
+        if n % block_elems != 0:
+            raise ValueError(
+                f"{label} tensor {self.name!r} has {n} elements, not divisible by {block_elems}"
+            )
+        return (n // block_elems) * block_bytes
+
+
+def decode_gguf_tensor(
+    raw: bytes | memoryview,
+    shape: tuple[int, ...],
+    ggml_type: int,
+    name: str = "",
+    endian: str = "<",
+) -> np.ndarray:
+    """Decode raw GGUF tensor bytes into a native C-contiguous float32 array."""
+    spec = _GGML_TYPE_SPECS.get(ggml_type)
+    if spec is None:
+        raise NotImplementedError(
+            f"unsupported GGUF tensor type {ggml_type} for {name!r} "
+            f"(supported: {_SUPPORTED_TYPES_STR})"
+        )
+    label, block_elems, _ = spec
+    n = math.prod(shape)
+    if n % block_elems != 0:
+        raise ValueError(f"{label} tensor {name!r} has {n} elements, not divisible by {block_elems}")
+
+    if ggml_type == GGML_TYPE_F32:
+        return np.frombuffer(raw, dtype=f"{endian}f4", count=n).astype(np.float32, copy=True).reshape(shape)
+    if ggml_type == GGML_TYPE_F16:
+        return np.frombuffer(raw, dtype=f"{endian}f2", count=n).astype(np.float32).reshape(shape)
+    n_blocks = n // block_elems
+    if ggml_type == GGML_TYPE_Q8_0:
+        dt = np.dtype([("d", f"{endian}f2"), ("qs", "i1", (32,))])
+        blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
+        vals = blocks["qs"].astype(np.float32) * blocks["d"].astype(np.float32)[:, None]
+    else:
+        raise NotImplementedError(f"unsupported GGUF tensor type {ggml_type} for {name!r}")
+
+    return np.ascontiguousarray(vals.reshape(shape), dtype=np.float32)
+
+
+def encode_q8_0(arr: np.ndarray, endian: str = "<") -> bytes:
+    """Quantize a float array into GGUF Q8_0 blocks (FP16 scale + 32 int8 values)."""
+    flat = np.ascontiguousarray(arr, dtype=np.float32).reshape(-1)
+    if flat.size % _Q8_0_BLOCK_ELEMS != 0:
+        raise ValueError(f"Q8_0 requires element count divisible by 32, got {flat.size}")
+    grouped = flat.reshape(-1, _Q8_0_BLOCK_ELEMS)
+    amax = np.max(np.abs(grouped), axis=1)
+    scales = np.where(amax > 0.0, amax / 127.0, 0.0).astype(f"{endian}f2")
+    scales_f32 = scales.astype(np.float32)
+    inv_scales = np.zeros_like(scales_f32)
+    nz = scales_f32 != 0.0
+    inv_scales[nz] = 1.0 / scales_f32[nz]
+    qs = np.clip(np.rint(grouped * inv_scales[:, None]), -127, 127).astype(np.int8)
+    dt = np.dtype([("d", f"{endian}f2"), ("qs", "i1", (_Q8_0_BLOCK_ELEMS,))])
+    blocks = np.empty(grouped.shape[0], dtype=dt)
+    blocks["d"] = scales
+    blocks["qs"] = qs
+    return blocks.tobytes()
+
+
+class GGUFReader:
+    """Zero-dependency binary reader for GGUF v2 (LE) and GGUF v3 (LE/BE) files."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.version: int = 0
+        self.endian: str = "<"
+        self.metadata: dict[str, object] = {}
+        self.tensors: dict[str, GGUFTensorInfo] = {}
+        self.alignment: int = GGUF_DEFAULT_ALIGNMENT
+        self.data_offset: int = 0
+        self._fp: BinaryIO | None = None
+        with self.path.open("rb") as f:
+            self._parse_header(f)
+
+    def _parse_header(self, f: BinaryIO) -> None:
+        magic = _read_exact(f, 4)
+        if magic != GGUF_MAGIC:
+            raise ValueError(f"invalid GGUF magic {magic!r} in {self.path}")
+
+        raw_ver = _read_exact(f, 4)
+        ver_le = struct.unpack("<I", raw_ver)[0]
+        if ver_le in (2, 3):
+            self.version = ver_le
+            self.endian = "<"
+        elif struct.unpack(">I", raw_ver)[0] == 3:
+            self.version = 3
+            self.endian = ">"
+        else:
+            raise ValueError(f"unsupported GGUF version {ver_le} in {self.path} (expected 2 or 3)")
+
+        end = self.endian
+        tensor_count = _read_u64(f, end)
+        kv_count = _read_u64(f, end)
+
+        for _ in range(kv_count):
+            key = _read_string(f, end)
+            vtype = _read_u32(f, end)
+            self.metadata[key] = _read_value(f, vtype, end)
+
+        align_val = self.metadata.get("general.alignment")
+        if isinstance(align_val, int) and align_val > 0:
+            self.alignment = align_val
+
+        for _ in range(tensor_count):
+            name = _read_string(f, end)
+            n_dims = _read_u32(f, end)
+            gguf_dims = struct.unpack(f"{end}{n_dims}Q", _read_exact(f, 8 * n_dims))
+            ggml_type = _read_u32(f, end)
+            offset = _read_u64(f, end)
+            # GGUF stores innermost dimension first; reversing restores row-major layout.
+            shape = tuple(int(d) for d in reversed(gguf_dims))
+            self.tensors[name] = GGUFTensorInfo(
+                name=name,
+                shape=shape,
+                ggml_type=ggml_type,
+                offset=offset,
+            )
+
+        self.data_offset = _align_up(f.tell(), self.alignment)
+
+    def __enter__(self) -> GGUFReader:
+        self._fp = self.path.open("rb")
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._fp is not None:
+            self._fp.close()
+            self._fp = None
+
+    def read_tensor(self, name: str) -> np.ndarray:
+        info = self.tensors[name]
+        byte_len = info.nbytes
+        pos = self.data_offset + info.offset
+        if self._fp is not None:
+            self._fp.seek(pos)
+            raw = _read_exact(self._fp, byte_len)
+        else:
+            with self.path.open("rb") as f:
+                f.seek(pos)
+                raw = _read_exact(f, byte_len)
+        return decode_gguf_tensor(raw, info.shape, info.ggml_type, name=info.name, endian=self.endian)
+
+
+@dataclass(slots=True)
+class GGUFValue:
+    """Explicit GGUF metadata type wrapper for write_minimal_gguf."""
+
+    vtype: int
+    value: object
+
+
+def _pack_string(s: str, endian: str = "<") -> bytes:
+    raw = s.encode("utf-8")
+    return struct.pack(endian + "Q", len(raw)) + raw
+
+
+def _infer_int_type(val: int) -> int:
+    if val >= 0:
+        return GGUF_TYPE_UINT32 if val <= 0xFFFFFFFF else GGUF_TYPE_UINT64
+    return GGUF_TYPE_INT32 if -0x80000000 <= val <= 0x7FFFFFFF else GGUF_TYPE_INT64
+
+
+def _infer_meta_type(val: object) -> tuple[int, object]:
+    if isinstance(val, GGUFValue):
+        if val.vtype not in _ALL_META_TYPES:
+            raise ValueError(f"unknown GGUF metadata type: {val.vtype}")
+        return val.vtype, val.value
+    if isinstance(val, bool):
+        return GGUF_TYPE_BOOL, val
+    if isinstance(val, int):
+        return _infer_int_type(val), val
+    if isinstance(val, float):
+        return GGUF_TYPE_FLOAT32, val
+    if isinstance(val, str):
+        return GGUF_TYPE_STRING, val
+    if isinstance(val, (list, tuple)):
+        return GGUF_TYPE_ARRAY, list(val)
+    raise TypeError(f"unsupported GGUF metadata value: {val!r}")
+
+
+def _infer_array_elem_type(items: list[object]) -> int:
+    if not items:
+        return GGUF_TYPE_UINT32
+    first = items[0]
+    if isinstance(first, GGUFValue):
+        return first.vtype
+    if isinstance(first, str):
+        return GGUF_TYPE_STRING
+    if isinstance(first, bool):
+        return GGUF_TYPE_BOOL
+    if isinstance(first, (list, tuple)):
+        return GGUF_TYPE_ARRAY
+    if any(isinstance(x, float) for x in items):
+        return GGUF_TYPE_FLOAT32
+    if all(isinstance(x, int) and not isinstance(x, bool) for x in items):
+        lo = min(items)  # type: ignore[type-var]
+        hi = max(items)  # type: ignore[type-var]
+        if lo >= 0:
+            return GGUF_TYPE_UINT32 if hi <= 0xFFFFFFFF else GGUF_TYPE_UINT64
+        return GGUF_TYPE_INT32 if lo >= -0x80000000 and hi <= 0x7FFFFFFF else GGUF_TYPE_INT64
+    raise TypeError(f"cannot infer GGUF array element type for {items!r}")
+
+
+def _write_meta_value(buf: io.BytesIO, vtype: int, val: object, endian: str = "<") -> None:
+    if isinstance(val, GGUFValue):
+        val = val.value
+    if vtype in _SCALAR_FMTS:
+        buf.write(struct.pack(endian + _SCALAR_FMTS[vtype], val))
+        return
+    if vtype == GGUF_TYPE_BOOL:
+        buf.write(struct.pack("<B", 1 if val else 0))
+        return
+    if vtype == GGUF_TYPE_STRING:
+        buf.write(_pack_string(str(val), endian))
+        return
+    if vtype == GGUF_TYPE_ARRAY:
+        items = list(val)  # type: ignore[arg-type]
+        elem_type = _infer_array_elem_type(items)
+        buf.write(struct.pack(endian + "IQ", elem_type, len(items)))
+        for item in items:
+            _write_meta_value(buf, elem_type, item, endian)
+        return
+    raise ValueError(f"unsupported GGUF metadata type {vtype}")
+
+
+def write_minimal_gguf(
+    path: str | Path,
+    tensors: dict[str, tuple[np.ndarray, int] | tuple[bytes | bytearray, tuple[int, ...], int] | np.ndarray],
+    metadata: dict[str, object] | None = None,
+    alignment: int = GGUF_DEFAULT_ALIGNMENT,
+    version: int = 3,
+    endian: str = "<",
+) -> Path:
+    """Write a valid GGUF v2/v3 file from numpy arrays or pre-encoded GGML block bytes."""
+    if version not in (2, 3):
+        raise ValueError(f"GGUF version must be 2 or 3, got {version}")
+    if endian not in ("<", ">"):
+        raise ValueError(f"endian must be '<' or '>', got {endian!r}")
+    if endian == ">" and version != 3:
+        raise ValueError("big-endian encoding requires GGUF version 3")
+    if alignment <= 0:
+        raise ValueError(f"alignment must be positive, got {alignment}")
+
+    meta: dict[str, object] = dict(metadata or {})
+    if "general.alignment" in meta:
+        raw_align = meta["general.alignment"]
+        align_int = raw_align.value if isinstance(raw_align, GGUFValue) else raw_align
+        if not isinstance(align_int, int) or align_int <= 0:
+            raise ValueError(f"invalid general.alignment metadata: {align_int!r}")
+        alignment = align_int
+    elif alignment != GGUF_DEFAULT_ALIGNMENT:
+        meta["general.alignment"] = GGUFValue(GGUF_TYPE_UINT32, alignment)
+
+    encoded_tensors: list[tuple[str, tuple[int, ...], int, bytes]] = []
+    for name, spec in tensors.items():
+        if isinstance(spec, tuple) and len(spec) == 3 and isinstance(spec[0], (bytes, bytearray)):
+            raw_bytes, shape_raw, ggml_type = spec
+            shape = tuple(int(d) for d in shape_raw)
+            if not shape:
+                raise ValueError(f"GGUF tensor {name!r} must have at least 1 dimension")
+            encoded_tensors.append((name, shape, int(ggml_type), bytes(raw_bytes)))
+            continue
+
+        if isinstance(spec, tuple):
+            arr, ggml_type = spec  # type: ignore[misc]
+        else:
+            arr = spec
+            ggml_type = GGML_TYPE_F16 if arr.dtype == np.float16 else GGML_TYPE_F32
+
+        arr = np.ascontiguousarray(arr)
+        if arr.ndim == 0:
+            raise ValueError(f"GGUF tensor {name!r} must have at least 1 dimension")
+
+        if ggml_type == GGML_TYPE_F32:
+            raw = np.ascontiguousarray(arr, dtype=f"{endian}f4").tobytes()
+        elif ggml_type == GGML_TYPE_F16:
+            raw = np.ascontiguousarray(arr, dtype=f"{endian}f2").tobytes()
+        elif ggml_type == GGML_TYPE_Q8_0:
+            if arr.shape[-1] % _Q8_0_BLOCK_ELEMS != 0:
+                raise ValueError(
+                    f"Q8_0 tensor {name!r} innermost dim {arr.shape[-1]} must be divisible by 32"
+                )
+            raw = encode_q8_0(arr, endian=endian)
+        else:
+            raise ValueError(
+                f"array encoding for GGML type {ggml_type} not built in for {name!r}; "
+                "pass pre-encoded (bytes, shape, ggml_type)"
+            )
+
+        encoded_tensors.append((name, tuple(int(d) for d in arr.shape), ggml_type, raw))
+
+    header = io.BytesIO()
+    header.write(GGUF_MAGIC)
+    header.write(struct.pack(endian + "IQQ", version, len(encoded_tensors), len(meta)))
+
+    for key, raw_val in meta.items():
+        vtype, val = _infer_meta_type(raw_val)
+        header.write(_pack_string(key, endian))
+        header.write(struct.pack(endian + "I", vtype))
+        _write_meta_value(header, vtype, val, endian)
+
+    rel_offset = 0
+    offsets: list[int] = []
+    for name, shape, ggml_type, raw in encoded_tensors:
+        offsets.append(rel_offset)
+        gguf_dims = tuple(reversed(shape))
+        header.write(_pack_string(name, endian))
+        header.write(struct.pack(endian + "I", len(gguf_dims)))
+        header.write(struct.pack(f"{endian}{len(gguf_dims)}Q", *gguf_dims))
+        header.write(struct.pack(endian + "IQ", ggml_type, rel_offset))
+        rel_offset = _align_up(rel_offset + len(raw), alignment)
+
+    header_bytes = header.getvalue()
+    data_start = _align_up(len(header_bytes), alignment)
+
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("wb") as f:
+        f.write(header_bytes)
+        if data_start > len(header_bytes):
+            f.write(b"\x00" * (data_start - len(header_bytes)))
+        for (_, _, _, raw), off in zip(encoded_tensors, offsets):
+            cur = f.tell() - data_start
+            if off > cur:
+                f.write(b"\x00" * (off - cur))
+            f.write(raw)
+
+    return out_path
+
+
+def _is_preserved_head(name: str, role: str) -> bool:
+    if role == "head":
+        return True
+    low = name.lower()
+    return "token_embd" in low or "position_embd" in low or low in ("output.weight", "output")
+
+
+def quantize_gguf_to_loom(
+    gguf_path: str | Path,
+    out_safetensors: str | Path,
+    policy: RoleQuantPolicy | None = None,
+    mode: str = "mse",
+    seed: int = 0,
+) -> QuantReport:
+    """Convert a GGUF v2/v3 file into a loom CPTC-TQIR Safetensors checkpoint."""
+    pol = policy or RoleQuantPolicy()
+    qms: dict[str, QuantizedMatrix] = {}
+    extra: dict[str, torch.Tensor] = {}
+    orig_bytes = 0
+    quant_bytes = 0
+    by_role: dict[str, int] = {}
+    layers_quantized = 0
+
+    with GGUFReader(gguf_path) as reader:
+        for idx, name in enumerate(reader.tensors):
+            arr = reader.read_tensor(name)
+            tensor = torch.from_numpy(arr)
+
+            if arr.ndim != 2:
+                extra[name] = tensor
+                continue
+
+            role = classify_module_role(name)
+            if _is_preserved_head(name, role):
+                extra[name] = tensor
+                continue
+
+            layer_name = name[:-7] if name.endswith(".weight") else name
+            orig_bytes += arr.size * 2  # FP16 baseline matching loom.hf.QuantReport
+            by_role[role] = by_role.get(role, 0) + 1
+            layers_quantized += 1
+
+            if role == "shared_expert" and pol.shared_expert_bits >= 8:
+                amax = tensor.abs().amax(dim=1).clamp(min=1e-8)
+                scales = amax / 127.0
+                qw = torch.clamp(torch.round(tensor / scales.unsqueeze(1)), -127, 127).to(torch.int8)
+                extra[f"{layer_name}.int8_qweight"] = qw
+                extra[f"{layer_name}.int8_scales"] = scales
+                quant_bytes += qw.numel() + scales.numel() * 4
+                continue
+
+            if role == "routed_expert":
+                bits = pol.routed_expert_bits
+            elif role == "shared_expert":
+                bits = pol.shared_expert_bits
+            else:
+                bits = pol.dense_bits
+
+            qm = quantize_matrix(
+                tensor,
+                bits=bits,
+                trellis_depth=pol.trellis_depth,
+                mode=mode,
+                beam_width=pol.beam_width,
+                seed=seed + idx,
+                role=role,
+            )
+            qms[layer_name] = qm
+            quant_bytes += qm.compressed_bytes
+
+        model_meta: dict[str, object] = {
+            "source_format": "gguf",
+            "gguf_version": reader.version,
+        }
+        for k, v in reader.metadata.items():
+            if k.startswith("general.") and isinstance(v, (str, int, float, bool)):
+                model_meta[k] = v
+
+    out_path = Path(out_safetensors)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    save_checkpoint(out_path, qms, extra_tensors=extra, model_meta=model_meta)
+
+    return QuantReport(
+        layers_quantized=layers_quantized,
+        original_bytes=orig_bytes,
+        quantized_bytes=quant_bytes,
+        by_role=by_role,
+    )
