@@ -7,8 +7,137 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ._bridge import as_f32_contiguous, get_lib
+from ._bridge import as_f32_contiguous, get_lib, get_max_gpu_ops
 from .quantize import QuantizedMatrix, SUBSPACE_DIM, dequantize_matrix, quantize_matrix
+
+
+def _fwht_torch_subspace(x: torch.Tensor, signs: torch.Tensor, block: int, inverse: bool) -> torch.Tensor:
+    """Exact orthogonal subspace FWHT on any PyTorch device (CUDA/ROCm/MPS/CPU fallback)."""
+    orig_shape = x.shape
+    y = x.to(torch.float32)
+    sg = signs.to(device=x.device, dtype=torch.float32)
+    if not inverse:
+        y = y * sg
+    y = y.reshape(-1, y.shape[-1] // block, block)
+    h = 1
+    while h < block:
+        y = y.reshape(-1, block // (2 * h), 2, h)
+        a = y[:, :, 0, :]
+        b = y[:, :, 1, :]
+        y = torch.stack((a + b, a - b), dim=2).reshape(-1, block)
+        h <<= 1
+    y = y.reshape(orig_shape) * (1.0 / math.sqrt(float(block)))
+    if inverse:
+        y = y * sg
+    return y
+
+
+def _gpu_tile_decode_chunk(
+    packed: torch.Tensor,
+    tile_scales: torch.Tensor,
+    lut_f32: torch.Tensor,
+    row_start: int,
+    row_end: int,
+    padded_in: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    subspace_dim: int = SUBSPACE_DIM,
+) -> torch.Tensor:
+    """On-device CPTC chunk decoder for non-CPU fallback without full-matrix materialization."""
+    device = packed.device
+    tile_rows = 256 // subspace_dim
+    n_groups = padded_in // subspace_dim
+    p_start = row_start // tile_rows
+    p_end = (row_end + tile_rows - 1) // tile_rows
+    n_blocks = p_end - p_start
+    bpt = (256 * bits) // 8
+    m_bits = trellis_depth - bits
+    total_bits = 256 * bits
+    mask = (1 << trellis_depth) - 1
+
+    t_lo = p_start * n_groups
+    t_hi = p_end * n_groups
+    chunk_bytes = packed[t_lo * bpt : t_hi * bpt].reshape(-1, bpt).to(torch.int64)
+    scales = tile_scales[t_lo:t_hi].to(torch.float32).unsqueeze(-1)
+
+    ext = torch.cat([chunk_bytes, chunk_bytes[:, :3]], dim=1)
+    bit_starts = ((torch.arange(256, device=device, dtype=torch.int64) * bits - m_bits) % total_bits)
+    byte_idx = bit_starts >> 3
+    bit_off = bit_starts & 7
+
+    w0 = ext[:, byte_idx]
+    w1 = ext[:, byte_idx + 1]
+    w2 = ext[:, byte_idx + 2]
+    q = (((w0 | (w1 << 8) | (w2 << 16)) >> bit_off) & mask)
+
+    x0 = ((q * a0) & 0xFFFF) >> 10
+    x1 = ((q * a1) & 0xFFFF) >> 10
+    idx = x0 + x1
+    pos = idx >= 64
+    fold = torch.where(pos, 126 - idx, idx)
+    vals = lut_f32[fold]
+    vals = torch.where(pos, -vals, vals) * scales
+
+    mat = (
+        vals.reshape(n_blocks, n_groups, tile_rows, subspace_dim)
+        .permute(0, 2, 1, 3)
+        .reshape(n_blocks * tile_rows, padded_in)
+    )
+    local_start = row_start - p_start * tile_rows
+    return mat[local_start : local_start + (row_end - row_start)]
+
+
+def _gpu_fallback_fwd(
+    x_in: torch.Tensor,
+    packed: torch.Tensor,
+    tile_scales: torch.Tensor,
+    lut_f32: torch.Tensor,
+    signs_in: torch.Tensor,
+    out_features: int,
+    padded_in: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    subspace_dim: int = SUBSPACE_DIM,
+    row_chunk: int = 64,
+) -> torch.Tensor:
+    x_rot = _fwht_torch_subspace(x_in, signs_in, subspace_dim, inverse=False)
+    y = torch.empty((x_in.shape[0], out_features), dtype=torch.float32, device=x_in.device)
+    for r0 in range(0, out_features, row_chunk):
+        r1 = min(out_features, r0 + row_chunk)
+        w_chunk = _gpu_tile_decode_chunk(
+            packed, tile_scales, lut_f32, r0, r1, padded_in, bits, trellis_depth, a0, a1, subspace_dim
+        )
+        y[:, r0:r1] = x_rot @ w_chunk.T
+    return y
+
+
+def _gpu_fallback_bwd_dx(
+    dy: torch.Tensor,
+    packed: torch.Tensor,
+    tile_scales: torch.Tensor,
+    lut_f32: torch.Tensor,
+    signs_in: torch.Tensor,
+    out_features: int,
+    padded_in: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    subspace_dim: int = SUBSPACE_DIM,
+    row_chunk: int = 64,
+) -> torch.Tensor:
+    dx_rot = torch.zeros((dy.shape[0], padded_in), dtype=torch.float32, device=dy.device)
+    for r0 in range(0, out_features, row_chunk):
+        r1 = min(out_features, r0 + row_chunk)
+        w_chunk = _gpu_tile_decode_chunk(
+            packed, tile_scales, lut_f32, r0, r1, padded_in, bits, trellis_depth, a0, a1, subspace_dim
+        )
+        dx_rot.addmm_(dy[:, r0:r1], w_chunk)
+    return _fwht_torch_subspace(dx_rot, signs_in, subspace_dim, inverse=True)
 
 
 class _TrellisLinearFn(torch.autograd.Function):
@@ -43,7 +172,17 @@ class _TrellisLinearFn(torch.autograd.Function):
             x_in = x2d
 
         if x.device.type != "cpu":
-            raise RuntimeError("TrellisLinear requires CPU or Modular MAX GPU ops")
+            max_ops = get_max_gpu_ops()
+            if max_ops is not None and hasattr(max_ops, "loom") and subspace_dim == SUBSPACE_DIM:
+                x_rot = _fwht_torch_subspace(x_in, signs_in, subspace_dim, inverse=False)
+                y = max_ops.loom.trellis_linear_fwd(
+                    x_rot, packed, tile_scales, lut_f32, bits, trellis_depth, a0, a1
+                )
+            else:
+                y = _gpu_fallback_fwd(
+                    x_in, packed, tile_scales, lut_f32, signs_in,
+                    out_features, padded_in, bits, trellis_depth, a0, a1, subspace_dim,
+                )
         else:
             y = torch.empty((batch_m, out_features), dtype=torch.float32, device=x.device)
             lib = get_lib()
@@ -117,7 +256,22 @@ class _TrellisLinearFn(torch.autograd.Function):
         batch_m = dy2d.shape[0]
 
         if grad_output.device.type != "cpu":
-            raise RuntimeError("TrellisLinear backward requires CPU or Modular MAX GPU ops")
+            max_ops = get_max_gpu_ops()
+            if (
+                max_ops is not None
+                and hasattr(max_ops, "loom")
+                and hasattr(max_ops.loom, "trellis_linear_bwd_dx")
+                and subspace_dim == SUBSPACE_DIM
+            ):
+                dx_rot = max_ops.loom.trellis_linear_bwd_dx(
+                    dy2d, packed, tile_scales, lut_f32, bits, trellis_depth, a0, a1
+                )
+                dx_pad = _fwht_torch_subspace(dx_rot, signs_in, subspace_dim, inverse=True)
+            else:
+                dx_pad = _gpu_fallback_bwd_dx(
+                    dy2d, packed, tile_scales, lut_f32, signs_in,
+                    out_features, padded_in, bits, trellis_depth, a0, a1, subspace_dim,
+                )
         else:
             dx_pad = torch.empty((batch_m, padded_in), dtype=torch.float32, device=grad_output.device)
             lib = get_lib()

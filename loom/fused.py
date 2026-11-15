@@ -1,4 +1,4 @@
-"""Unsloth-class fused PyTorch autograd ops backed by Mojo kernels."""
+"""Unsloth-class fused PyTorch autograd ops backed by Mojo on CPU and chunked/native ops on GPU."""
 from __future__ import annotations
 
 import torch
@@ -50,6 +50,10 @@ class FusedRMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim, dtype=torch.float32))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.device.type != "cpu":
+            xf = x.to(torch.float32)
+            rstd = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+            return (xf * rstd * self.weight.to(torch.float32)).to(x.dtype)
         return _FusedRMSNormFn.apply(x, self.weight, self.eps)
 
 
@@ -80,6 +84,15 @@ class _FusedRoPEFn(torch.autograd.Function):
 
 
 def fused_rope(x: torch.Tensor, positions: torch.Tensor, theta: float = 10000.0) -> torch.Tensor:
+    if x.device.type != "cpu":
+        half = x.shape[-1] // 2
+        inv_freq = 1.0 / (theta ** (torch.arange(0, half, device=x.device, dtype=torch.float32) * 2.0 / x.shape[-1]))
+        angles = positions.to(device=x.device, dtype=torch.float32)[:, None] * inv_freq[None, :]
+        c = torch.cos(angles)[None, :, None, :]
+        sn = torch.sin(angles)[None, :, None, :]
+        xf = x.to(torch.float32)
+        x0, x1 = xf[..., :half], xf[..., half:]
+        return torch.cat([x0 * c - x1 * sn, x0 * sn + x1 * c], dim=-1).to(x.dtype)
     return _FusedRoPEFn.apply(x, positions, theta)
 
 
@@ -108,6 +121,8 @@ class _FusedSwiGLUFn(torch.autograd.Function):
 
 
 def fused_swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    if gate.device.type != "cpu":
+        return F.silu(gate) * up
     return _FusedSwiGLUFn.apply(gate, up)
 
 
@@ -169,6 +184,31 @@ class _ChunkedCrossEntropyFn(torch.autograd.Function):
         )
 
 
+def _chunked_cross_entropy_torch(
+    hidden: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    targets: torch.Tensor,
+    chunk_size: int,
+    ignore_index: int,
+) -> torch.Tensor:
+    """Device-agnostic chunked cross-entropy avoiding [N, V] FP32 logits materialization on GPU."""
+    h2d = hidden.reshape(-1, hidden.shape[-1])
+    tgt = targets.reshape(-1).to(torch.int64)
+    valid = (tgt != ignore_index) & (tgt >= 0) & (tgt < lm_head_weight.shape[0])
+    n_valid = int(valid.sum().item())
+    if n_valid == 0:
+        return hidden.new_zeros(())
+
+    total = hidden.new_zeros((), dtype=torch.float32)
+    step = max(1, int(chunk_size))
+    for i in range(0, h2d.shape[0], step):
+        logits = F.linear(h2d[i : i + step], lm_head_weight).to(torch.float32)
+        total = total + F.cross_entropy(
+            logits, tgt[i : i + step], ignore_index=ignore_index, reduction="sum"
+        )
+    return (total / float(n_valid)).to(hidden.dtype)
+
+
 def fused_chunked_cross_entropy(
     hidden: torch.Tensor,
     lm_head_weight: torch.Tensor,
@@ -177,4 +217,6 @@ def fused_chunked_cross_entropy(
     ignore_index: int = -100,
 ) -> torch.Tensor:
     """Compute cross-entropy directly from hidden states without materializing [N, V] logits."""
+    if hidden.device.type != "cpu":
+        return _chunked_cross_entropy_torch(hidden, lm_head_weight, targets, chunk_size, ignore_index)
     return _ChunkedCrossEntropyFn.apply(hidden, lm_head_weight, targets, chunk_size, ignore_index)
