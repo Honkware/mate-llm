@@ -6,7 +6,7 @@ import math
 import numpy as np
 import torch
 
-from ._bridge import as_f32_contiguous, get_lib, np_ptr
+from ._bridge import as_f32_contiguous, get_lib, get_max_gpu_ops, np_ptr
 
 # 8-level optimal Lloyd-Max centroids for N(0, 1) (scaled by 1/sqrt(padded_dim) per head).
 LLOYD_MAX_3BIT_UNIT = np.array(
@@ -234,8 +234,8 @@ class IsoQuantKVCache:
         out_np = np.empty((self.batch_size, n_q_heads, self.padded_dim), dtype=np.float32)
 
         # Optional MAX GPU op dispatch when query lives on a GPU and MAX is installed.
-        if False:
-            max_ops = None
+        if q.device.type != "cpu":
+            max_ops = get_max_gpu_ops()
             if max_ops is not None and hasattr(max_ops, "loom") and hasattr(max_ops.loom, "isoquant_decode_attn"):
                 # Dispatch per-head on device through MAX CustomOpLibrary.
                 kp_t = torch.from_numpy(self.k_packed[:, :, : self.seq_len, :]).to(q.device)
