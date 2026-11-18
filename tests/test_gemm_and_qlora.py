@@ -25,6 +25,39 @@ def test_trellis_linear_fp32_and_int8_match_dequantized_dense_matmul():
     assert rel_err < 0.02, f"INT8 relative error too high: {rel_err:.4f}"
 
 
+def test_trellis_linear_handles_64_aligned_zero_pad_and_arbitrary_width():
+    torch.manual_seed(11)
+    # 192 = 3 * 64 uses B=64 (4x64 tiles) with zero padding overhead (e.g. SmolLM2's 576).
+    lin_64 = nn.Linear(192, 65, bias=False)
+    tl_64 = TrellisLinear.from_linear(lin_64, bits=3, trellis_depth=10, seed=4)
+    assert tl_64.subspace_dim == 64
+    assert tl_64.padded_in == 192
+
+    x = torch.randn(2, 4, 192, requires_grad=True)
+    y = tl_64(x)
+    w_dec = tl_64.dequantize()
+    y_ref = x.detach() @ w_dec.T
+    assert y.shape == (2, 4, 65)
+    assert torch.allclose(y.detach(), y_ref, atol=1e-4, rtol=1e-4)
+
+    dy = torch.randn_like(y)
+    y.backward(dy)
+    assert torch.allclose(x.grad, dy @ w_dec, atol=1e-4, rtol=1e-4)
+
+    # INT8 path also works on B=64 tiles.
+    tl_64_i8 = TrellisLinear(tl_64.to_quantized_matrix(), compute_mode="int8")
+    y_i8 = tl_64_i8(x.detach())
+    rel_err = float(torch.linalg.norm(y_i8 - y_ref) / torch.linalg.norm(y_ref))
+    assert rel_err < 0.02
+
+    # Unaligned non-64 width (100) pads only to 128 (next multiple of 64).
+    lin_odd = nn.Linear(100, 33, bias=False)
+    tl_odd = TrellisLinear.from_linear(lin_odd, bits=3, trellis_depth=10, seed=6)
+    assert tl_odd.subspace_dim == 64 and tl_odd.padded_in == 128
+    xo = torch.randn(3, 100)
+    assert torch.allclose(tl_odd(xo), xo @ tl_odd.dequantize().T, atol=1e-4, rtol=1e-4)
+
+
 def test_trellis_qlora_backward_matches_dense_autograd_gradients():
     torch.manual_seed(21)
     base_lin = nn.Linear(256, 128, bias=False)
@@ -64,3 +97,36 @@ def test_trellis_qlora_2bit_cuts_base_memory_well_below_nf4():
     assert qlora.base.weight_bytes() < nf4_bytes * 0.52
 
 
+def test_chunked_gpu_fallback_fwd_and_bwd_match_mojo_cpu_kernels():
+    from loom.fused import _chunked_cross_entropy_torch
+    from loom.linear import _gpu_fallback_bwd_dx, _gpu_fallback_fwd
+
+    torch.manual_seed(33)
+    lin = nn.Linear(256, 130, bias=False)
+    tl = TrellisLinear.from_linear(lin, bits=3, trellis_depth=10, seed=5)
+    x = torch.randn(4, 256, requires_grad=True)
+    dy = torch.randn(4, 130)
+
+    y_cpu = tl(x)
+    y_cpu.backward(dy)
+    dx_cpu = x.grad.detach().clone()
+
+    y_fb = _gpu_fallback_fwd(
+        x.detach(), tl.packed, tl.tile_scales, tl.lut_f32, tl.signs_in,
+        tl.out_features, tl.padded_in, tl.bits, tl.trellis_depth, tl.a0, tl.a1, row_chunk=32,
+    )
+    dx_fb = _gpu_fallback_bwd_dx(
+        dy, tl.packed, tl.tile_scales, tl.lut_f32, tl.signs_in,
+        tl.out_features, tl.padded_in, tl.bits, tl.trellis_depth, tl.a0, tl.a1, row_chunk=32,
+    )
+    assert torch.allclose(y_fb, y_cpu.detach(), atol=1e-4, rtol=1e-4)
+    assert torch.allclose(dx_fb, dx_cpu, atol=1e-4, rtol=1e-4)
+
+    # Also verify non-CPU chunked cross-entropy matches dense PyTorch exactly.
+    h = torch.randn(23, 64, requires_grad=True)
+    w = torch.randn(193, 64, requires_grad=True)
+    tgt = torch.randint(0, 193, (23,))
+    tgt[3] = -100
+    loss_chunk = _chunked_cross_entropy_torch(h, w, tgt, chunk_size=7, ignore_index=-100)
+    loss_ref = nn.functional.cross_entropy(nn.functional.linear(h, w), tgt, ignore_index=-100)
+    assert torch.allclose(loss_chunk, loss_ref, atol=1e-5)
