@@ -134,10 +134,11 @@ def loom_trellis_linear_fwd_f32(
     trellis_depth: Int,
     a0: Int,
     a1: Int,
+    subspace_dim: Int,
 ) abi("C"):
     trellis_linear_forward_f32(
         x, packed_w, tile_scales, lut_f32, signs_in, y_out,
-        batch_m, out_n, in_k, bits, trellis_depth, UInt16(a0), UInt16(a1),
+        batch_m, out_n, in_k, bits, trellis_depth, UInt16(a0), UInt16(a1), subspace_dim,
     )
 
 
@@ -157,10 +158,11 @@ def loom_trellis_linear_fwd_i8(
     trellis_depth: Int,
     a0: Int,
     a1: Int,
+    subspace_dim: Int,
 ) abi("C"):
     trellis_linear_forward_i8(
         x, packed_w, tile_scales, lut_i8, lut_i8_scale, signs_in, y_out,
-        batch_m, out_n, in_k, bits, trellis_depth, UInt16(a0), UInt16(a1),
+        batch_m, out_n, in_k, bits, trellis_depth, UInt16(a0), UInt16(a1), subspace_dim,
     )
 
 
@@ -179,10 +181,11 @@ def loom_trellis_linear_bwd_dx(
     trellis_depth: Int,
     a0: Int,
     a1: Int,
+    subspace_dim: Int,
 ) abi("C"):
     trellis_linear_backward_dx(
         dy, packed_w, tile_scales, lut_f32, signs_in, dx_out,
-        batch_m, out_n, in_k, bits, trellis_depth, UInt16(a0), UInt16(a1),
+        batch_m, out_n, in_k, bits, trellis_depth, UInt16(a0), UInt16(a1), subspace_dim,
     )
 
 

@@ -128,7 +128,7 @@ class QuantizedMatrix:
 
 def choose_subspace_dim(in_features: int) -> int:
     """Pick 128 when divisible by 128; otherwise 64 to eliminate padding on 64-aligned models."""
-    return SUBSPACE_DIM
+    return 128 if (in_features % 128 == 0) else 64
 
 
 def pad_in_features(in_features: int, subspace_dim: int | None = None) -> int:

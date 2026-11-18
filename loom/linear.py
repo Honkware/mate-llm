@@ -202,6 +202,7 @@ class _TrellisLinearFn(torch.autograd.Function):
                     trellis_depth,
                     a0,
                     a1,
+                    subspace_dim,
                 )
             else:
                 lib.loom_trellis_linear_fwd_f32(
@@ -218,6 +219,7 @@ class _TrellisLinearFn(torch.autograd.Function):
                     trellis_depth,
                     a0,
                     a1,
+                    subspace_dim,
                 )
 
         ctx.save_for_backward(packed, tile_scales, lut_f32, signs_in)
