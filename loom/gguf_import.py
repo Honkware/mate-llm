@@ -34,13 +34,25 @@ GGUF_TYPE_FLOAT64 = 12
 
 GGML_TYPE_F32 = 0
 GGML_TYPE_F16 = 1
+GGML_TYPE_Q4_0 = 2
+GGML_TYPE_Q4_1 = 3
+GGML_TYPE_Q5_0 = 6
 GGML_TYPE_Q8_0 = 8
+GGML_TYPE_Q4_K = 12
+GGML_TYPE_Q6_K = 14
+GGML_TYPE_BF16 = 30
 
 # (name, block_elems, block_bytes) matching ggml/src/ggml-quants.c layouts.
 _GGML_TYPE_SPECS: dict[int, tuple[str, int, int]] = {
     GGML_TYPE_F32: ("F32", 1, 4),
     GGML_TYPE_F16: ("F16", 1, 2),
+    GGML_TYPE_Q4_0: ("Q4_0", 32, 18),
+    GGML_TYPE_Q4_1: ("Q4_1", 32, 20),
+    GGML_TYPE_Q5_0: ("Q5_0", 32, 22),
     GGML_TYPE_Q8_0: ("Q8_0", 32, 34),
+    GGML_TYPE_Q4_K: ("Q4_K", 256, 144),
+    GGML_TYPE_Q6_K: ("Q6_K", 256, 210),
+    GGML_TYPE_BF16: ("BF16", 1, 2),
 }
 
 _SUPPORTED_TYPES_STR = ", ".join(f"{lbl}={tid}" for tid, (lbl, _, _) in _GGML_TYPE_SPECS.items())
@@ -139,6 +151,60 @@ class GGUFTensorInfo:
         return (n // block_elems) * block_bytes
 
 
+def _decode_q4_k(raw: bytes | memoryview, n_blocks: int, endian: str) -> np.ndarray:
+    dt = np.dtype([
+        ("d", f"{endian}f2"),
+        ("dmin", f"{endian}f2"),
+        ("scales", "u1", (12,)),
+        ("qs", "u1", (128,)),
+    ])
+    blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
+    d = blocks["d"].astype(np.float32)
+    dmin = blocks["dmin"].astype(np.float32)
+    s = blocks["scales"]
+
+    # Unpack 8 6-bit scales and 8 6-bit mins per super-block (ggml get_scale_min_k4).
+    sc = np.empty((n_blocks, 8), dtype=np.float32)
+    m = np.empty((n_blocks, 8), dtype=np.float32)
+    sc[:, 0:4] = s[:, 0:4] & 0x3F
+    m[:, 0:4] = s[:, 4:8] & 0x3F
+    sc[:, 4:8] = (s[:, 8:12] & 0x0F) | ((s[:, 0:4] >> 6) << 4)
+    m[:, 4:8] = (s[:, 8:12] >> 4) | ((s[:, 4:8] >> 6) << 4)
+
+    # 4 chunks of 32 bytes each: low nibbles form sub-block 2c, high nibbles form sub-block 2c+1.
+    qs = blocks["qs"].reshape(n_blocks, 4, 32)
+    q_lo = (qs & 0x0F).astype(np.float32)
+    q_hi = (qs >> 4).astype(np.float32)
+    quants = np.stack([q_lo, q_hi], axis=2).reshape(n_blocks, 8, 32)
+
+    d_sub = (d[:, None] * sc)[:, :, None]
+    m_sub = (dmin[:, None] * m)[:, :, None]
+    return (quants * d_sub - m_sub).reshape(n_blocks, 256)
+
+
+def _decode_q6_k(raw: bytes | memoryview, n_blocks: int, endian: str) -> np.ndarray:
+    dt = np.dtype([
+        ("ql", "u1", (128,)),
+        ("qh", "u1", (64,)),
+        ("scales", "i1", (16,)),
+        ("d", f"{endian}f2"),
+    ])
+    blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
+    ql = blocks["ql"].reshape(n_blocks, 2, 2, 32)
+    qh = blocks["qh"].reshape(n_blocks, 2, 32)
+
+    # Each 128-weight half unpacks 4x32 6-bit signed values aligned sequentially to 8 int8 scales.
+    q1 = ((ql[:, :, 0, :] & 0x0F) | (((qh >> 0) & 3) << 4)).astype(np.int8) - 32
+    q2 = ((ql[:, :, 1, :] & 0x0F) | (((qh >> 2) & 3) << 4)).astype(np.int8) - 32
+    q3 = ((ql[:, :, 0, :] >> 4) | (((qh >> 4) & 3) << 4)).astype(np.int8) - 32
+    q4 = ((ql[:, :, 1, :] >> 4) | (((qh >> 6) & 3) << 4)).astype(np.int8) - 32
+
+    quants = np.concatenate([q1, q2, q3, q4], axis=2).reshape(n_blocks, 16, 16).astype(np.float32)
+    sc = blocks["scales"].astype(np.float32)[:, :, None]
+    d = blocks["d"].astype(np.float32)[:, None, None]
+    return (d * sc * quants).reshape(n_blocks, 256)
+
+
 def decode_gguf_tensor(
     raw: bytes | memoryview,
     shape: tuple[int, ...],
@@ -162,11 +228,48 @@ def decode_gguf_tensor(
         return np.frombuffer(raw, dtype=f"{endian}f4", count=n).astype(np.float32, copy=True).reshape(shape)
     if ggml_type == GGML_TYPE_F16:
         return np.frombuffer(raw, dtype=f"{endian}f2", count=n).astype(np.float32).reshape(shape)
+    if ggml_type == GGML_TYPE_BF16:
+        u32 = np.frombuffer(raw, dtype=f"{endian}u2", count=n).astype(np.uint32) << np.uint32(16)
+        return u32.view(np.float32).reshape(shape)
+
     n_blocks = n // block_elems
-    if ggml_type == GGML_TYPE_Q8_0:
+    if ggml_type == GGML_TYPE_Q4_0:
+        dt = np.dtype([("d", f"{endian}f2"), ("qs", "u1", (16,))])
+        blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
+        d = blocks["d"].astype(np.float32)[:, None]
+        qs = blocks["qs"]
+        lo = (qs & 0x0F).astype(np.int8) - 8
+        hi = (qs >> 4).astype(np.int8) - 8
+        vals = np.concatenate([lo, hi], axis=1).astype(np.float32) * d
+    elif ggml_type == GGML_TYPE_Q4_1:
+        dt = np.dtype([("d", f"{endian}f2"), ("m", f"{endian}f2"), ("qs", "u1", (16,))])
+        blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
+        d = blocks["d"].astype(np.float32)[:, None]
+        m = blocks["m"].astype(np.float32)[:, None]
+        qs = blocks["qs"]
+        lo = (qs & 0x0F).astype(np.float32)
+        hi = (qs >> 4).astype(np.float32)
+        vals = np.concatenate([lo, hi], axis=1) * d + m
+    elif ggml_type == GGML_TYPE_Q5_0:
+        dt = np.dtype([("d", f"{endian}f2"), ("qh", f"{endian}u4"), ("qs", "u1", (16,))])
+        blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
+        d = blocks["d"].astype(np.float32)[:, None]
+        qh = blocks["qh"].astype(np.uint32)[:, None]
+        qs = blocks["qs"]
+        shifts = np.arange(16, dtype=np.uint32)
+        xh_0 = ((qh >> shifts) & np.uint32(1)) << np.uint32(4)
+        xh_1 = ((qh >> (shifts + np.uint32(16))) & np.uint32(1)) << np.uint32(4)
+        lo = ((qs & 0x0F).astype(np.int32) | xh_0.astype(np.int32)) - 16
+        hi = ((qs >> 4).astype(np.int32) | xh_1.astype(np.int32)) - 16
+        vals = np.concatenate([lo, hi], axis=1).astype(np.float32) * d
+    elif ggml_type == GGML_TYPE_Q8_0:
         dt = np.dtype([("d", f"{endian}f2"), ("qs", "i1", (32,))])
         blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
         vals = blocks["qs"].astype(np.float32) * blocks["d"].astype(np.float32)[:, None]
+    elif ggml_type == GGML_TYPE_Q4_K:
+        vals = _decode_q4_k(raw, n_blocks, endian)
+    elif ggml_type == GGML_TYPE_Q6_K:
+        vals = _decode_q6_k(raw, n_blocks, endian)
     else:
         raise NotImplementedError(f"unsupported GGUF tensor type {ggml_type} for {name!r}")
 
@@ -414,6 +517,10 @@ def write_minimal_gguf(
             raw = np.ascontiguousarray(arr, dtype=f"{endian}f4").tobytes()
         elif ggml_type == GGML_TYPE_F16:
             raw = np.ascontiguousarray(arr, dtype=f"{endian}f2").tobytes()
+        elif ggml_type == GGML_TYPE_BF16:
+            u32 = np.ascontiguousarray(arr, dtype=np.float32).view(np.uint32)
+            rounding = np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
+            raw = ((u32 + rounding) >> np.uint32(16)).astype(f"{endian}u2").tobytes()
         elif ggml_type == GGML_TYPE_Q8_0:
             if arr.shape[-1] % _Q8_0_BLOCK_ELEMS != 0:
                 raise ValueError(
