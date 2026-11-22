@@ -4,6 +4,7 @@ from __future__ import annotations
 from .cptc import CPTCCodebook, effective_bits_from_mse, make_codebook
 from .exl3_codec import EXL3CompatCodec, compare_cptc_vs_qtip
 from .fused import FusedRMSNorm, fused_chunked_cross_entropy, fused_rope, fused_swiglu
+from .gguf_import import GGUFReader, quantize_gguf_to_loom
 from .hf import QuantReport, attach_trellis_qlora, export_quantized_model, quantize_model
 from .kv_cache import IsoQuantKVCache
 from .linear import TrellisLinear, TrellisQLoRALinear
@@ -24,6 +25,7 @@ __all__ = [
     "CPTCTQIRCodec",
     "EXL3CompatCodec",
     "FusedRMSNorm",
+    "GGUFReader",
     "Int8Linear",
     "IsoQuantKVCache",
     "LRUExpertPager",
@@ -45,6 +47,7 @@ __all__ = [
     "fused_swiglu",
     "load_checkpoint",
     "make_codebook",
+    "quantize_gguf_to_loom",
     "quantize_matrix",
     "quantize_model",
     "save_checkpoint",
