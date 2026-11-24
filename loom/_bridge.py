@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,7 @@ import torch
 _LIB: ctypes.CDLL | None = None
 _MAX_OPS: object | None = None
 _MAX_PROBED = False
+_MAX_LAST_ERROR: Exception | None = None
 
 _PKG_DIR = Path(__file__).resolve().parent
 _REPO_DIR = _PKG_DIR.parent
@@ -99,7 +101,9 @@ def get_lib() -> ctypes.CDLL:
 
 def get_max_gpu_ops() -> object | None:
     """Optionally load MAX CustomOpLibrary for zero-copy CUDA/ROCm/Metal PyTorch dispatch."""
-    global _MAX_OPS, _MAX_PROBED
+    global _MAX_OPS, _MAX_PROBED, _MAX_LAST_ERROR
+    if os.environ.get("LOOM_DISABLE_MAX_OPS") == "1":
+        return None
     if _MAX_PROBED:
         return _MAX_OPS
     _MAX_PROBED = True
@@ -108,11 +112,13 @@ def get_max_gpu_ops() -> object | None:
         return None
     try:
         from max.experimental.torch import CustomOpLibrary  # type: ignore[import-not-found]
-    except ImportError:
+    except ImportError as exc:
+        _MAX_LAST_ERROR = exc
         return None
     try:
         _MAX_OPS = CustomOpLibrary(ops_dir)
-    except Exception:
+    except Exception as exc:
+        _MAX_LAST_ERROR = exc
         _MAX_OPS = None
     return _MAX_OPS
 

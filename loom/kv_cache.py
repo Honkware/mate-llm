@@ -5,6 +5,7 @@ import math
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from ._bridge import as_f32_contiguous, get_lib, get_max_gpu_ops, np_ptr
 
@@ -225,6 +226,42 @@ class IsoQuantKVCache:
         assert self.k_packed is not None and self.k_scales is not None
         assert self.v_packed is not None and self.v_scales is not None
 
+        # Optional MAX GPU op dispatch when query lives on a GPU and MAX is installed.
+        if q.device.type != "cpu":
+            max_ops = get_max_gpu_ops()
+            if (
+                max_ops is not None
+                and hasattr(max_ops, "loom_isoquant_decode_attn")
+                and self.padded_dim <= 256
+            ):
+                q_pad = as_f32_contiguous(q)
+                if self.padded_dim > self.head_dim:
+                    q_pad = F.pad(q_pad, (0, self.padded_dim - self.head_dim)).contiguous()
+                kp_t = torch.from_numpy(
+                    np.ascontiguousarray(self.k_packed[:, :, : self.seq_len, :])
+                ).to(q.device)
+                ks_t = torch.from_numpy(
+                    np.ascontiguousarray(self.k_scales[:, :, : self.seq_len])
+                ).to(q.device)
+                vp_t = torch.from_numpy(
+                    np.ascontiguousarray(self.v_packed[:, :, : self.seq_len, :])
+                ).to(q.device)
+                vs_t = torch.from_numpy(
+                    np.ascontiguousarray(self.v_scales[:, :, : self.seq_len])
+                ).to(q.device)
+                qk_t = torch.from_numpy(self.quats_k).to(q.device)
+                qv_t = torch.from_numpy(self.quats_v).to(q.device)
+                cb_t = torch.from_numpy(self.codebook).to(q.device)
+                scale_t = torch.tensor([attn_scale], dtype=torch.float32, device=q.device)
+                out_t = torch.empty(
+                    (self.batch_size, n_q_heads, self.padded_dim), dtype=torch.float32, device=q.device
+                )
+                max_ops.loom_isoquant_decode_attn(
+                    out_t, q_pad, kp_t, ks_t, vp_t, vs_t, qk_t, qv_t, cb_t, scale_t,
+                )
+                res = out_t[:, :, : self.head_dim].to(q.dtype)
+                return res.squeeze(0) if squeeze_b else res
+
         q_np = np.ascontiguousarray(as_f32_contiguous(q).detach().cpu().numpy(), dtype=np.float32)
         if self.padded_dim > self.head_dim:
             q_np = np.ascontiguousarray(
@@ -232,30 +269,6 @@ class IsoQuantKVCache:
                 dtype=np.float32,
             )
         out_np = np.empty((self.batch_size, n_q_heads, self.padded_dim), dtype=np.float32)
-
-        # Optional MAX GPU op dispatch when query lives on a GPU and MAX is installed.
-        if q.device.type != "cpu":
-            max_ops = get_max_gpu_ops()
-            if max_ops is not None and hasattr(max_ops, "loom") and hasattr(max_ops.loom, "isoquant_decode_attn"):
-                # Dispatch per-head on device through MAX CustomOpLibrary.
-                kp_t = torch.from_numpy(self.k_packed[:, :, : self.seq_len, :]).to(q.device)
-                ks_t = torch.from_numpy(self.k_scales[:, :, : self.seq_len]).to(q.device)
-                vp_t = torch.from_numpy(self.v_packed[:, :, : self.seq_len, :]).to(q.device)
-                vs_t = torch.from_numpy(self.v_scales[:, :, : self.seq_len]).to(q.device)
-                qk_t = torch.from_numpy(self.quats_k).to(q.device)
-                qv_t = torch.from_numpy(self.quats_v).to(q.device)
-                cb_t = torch.from_numpy(self.codebook).to(q.device)
-                q_pad = torch.from_numpy(q_np).to(q.device)
-                out_t = torch.empty((self.batch_size, n_q_heads, self.padded_dim), dtype=torch.float32, device=q.device)
-                for b in range(self.batch_size):
-                    for qh in range(n_q_heads):
-                        kvh = qh // gqa_ratio
-                        out_t[b, qh] = max_ops.loom.isoquant_decode_attn(
-                            q_pad[b, qh], kp_t[b, kvh], ks_t[b, kvh], vp_t[b, kvh], vs_t[b, kvh],
-                            qk_t[kvh], qv_t[kvh], cb_t, float(attn_scale),
-                        )
-                res = out_t[:, :, : self.head_dim].to(q.dtype)
-                return res.squeeze(0) if squeeze_b else res
 
         lib = get_lib()
         for b in range(self.batch_size):

@@ -150,6 +150,7 @@ class _TrellisLinearFn(torch.autograd.Function):
         lut_f32: torch.Tensor,
         lut_i8: torch.Tensor,
         signs_in: torch.Tensor,
+        op_cfg: torch.Tensor,
         out_features: int,
         in_features: int,
         padded_in: int,
@@ -173,10 +174,15 @@ class _TrellisLinearFn(torch.autograd.Function):
 
         if x.device.type != "cpu":
             max_ops = get_max_gpu_ops()
-            if max_ops is not None and hasattr(max_ops, "loom") and subspace_dim == SUBSPACE_DIM:
-                x_rot = _fwht_torch_subspace(x_in, signs_in, subspace_dim, inverse=False)
-                y = max_ops.loom.trellis_linear_fwd(
-                    x_rot, packed, tile_scales, lut_f32, bits, trellis_depth, a0, a1
+            if (
+                max_ops is not None
+                and hasattr(max_ops, "loom_trellis_linear_fwd")
+                and subspace_dim in (64, 128)
+            ):
+                x_rot = _fwht_torch_subspace(x_in, signs_in, subspace_dim, inverse=False).contiguous()
+                y = torch.empty((batch_m, out_features), dtype=torch.float32, device=x.device)
+                max_ops.loom_trellis_linear_fwd[{"subspace_dim": subspace_dim}](
+                    y, x_rot, packed, tile_scales, lut_f32, op_cfg,
                 )
             else:
                 y = _gpu_fallback_fwd(
@@ -222,7 +228,7 @@ class _TrellisLinearFn(torch.autograd.Function):
                     subspace_dim,
                 )
 
-        ctx.save_for_backward(packed, tile_scales, lut_f32, signs_in)
+        ctx.save_for_backward(packed, tile_scales, lut_f32, signs_in, op_cfg)
         ctx.meta = (
             orig_shape,
             orig_dtype,
@@ -240,7 +246,7 @@ class _TrellisLinearFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
-        packed, tile_scales, lut_f32, signs_in = ctx.saved_tensors
+        packed, tile_scales, lut_f32, signs_in, op_cfg = ctx.saved_tensors
         (
             orig_shape,
             orig_dtype,
@@ -261,12 +267,12 @@ class _TrellisLinearFn(torch.autograd.Function):
             max_ops = get_max_gpu_ops()
             if (
                 max_ops is not None
-                and hasattr(max_ops, "loom")
-                and hasattr(max_ops.loom, "trellis_linear_bwd_dx")
-                and subspace_dim == SUBSPACE_DIM
+                and hasattr(max_ops, "loom_trellis_linear_bwd_dx")
+                and subspace_dim in (64, 128)
             ):
-                dx_rot = max_ops.loom.trellis_linear_bwd_dx(
-                    dy2d, packed, tile_scales, lut_f32, bits, trellis_depth, a0, a1
+                dx_rot = torch.empty((batch_m, padded_in), dtype=torch.float32, device=grad_output.device)
+                max_ops.loom_trellis_linear_bwd_dx[{"subspace_dim": subspace_dim}](
+                    dx_rot, dy2d, packed, tile_scales, lut_f32, op_cfg,
                 )
                 dx_pad = _fwht_torch_subspace(dx_rot, signs_in, subspace_dim, inverse=True)
             else:
@@ -295,7 +301,7 @@ class _TrellisLinearFn(torch.autograd.Function):
             )
 
         dx = dx_pad[:, :in_features].reshape(orig_shape).to(orig_dtype)
-        return (dx,) + (None,) * 15
+        return (dx,) + (None,) * 16
 
 
 class TrellisLinear(nn.Module):
@@ -328,6 +334,11 @@ class TrellisLinear(nn.Module):
         self.register_buffer("lut_i8", qm.lut_i8.contiguous())
         self.register_buffer("lut_e2m5", qm.lut_e2m5.contiguous())
         self.register_buffer("signs_in", qm.signs_in.contiguous())
+        self.register_buffer(
+            "op_cfg",
+            torch.tensor([qm.bits, qm.trellis_depth, qm.a0, qm.a1], dtype=torch.int32),
+            persistent=False,
+        )
 
         if bias is not None:
             self.bias = nn.Parameter(bias.detach().clone(), requires_grad=False)
@@ -398,6 +409,7 @@ class TrellisLinear(nn.Module):
             self.lut_f32,
             self.lut_i8,
             self.signs_in,
+            self.op_cfg,
             self.out_features,
             self.in_features,
             self.padded_in,
@@ -437,11 +449,12 @@ class TrellisQLoRALinear(nn.Module):
         self.scaling = alpha / float(r)
         self.dropout = nn.Dropout(dropout) if dropout > 0.0 else nn.Identity()
 
+        dev = base.packed.device
         self.lora_A = nn.Parameter(
-            torch.empty((r, base.in_features), dtype=adapter_dtype)
+            torch.empty((r, base.in_features), dtype=adapter_dtype, device=dev)
         )
         self.lora_B = nn.Parameter(
-            torch.zeros((base.out_features, r), dtype=adapter_dtype)
+            torch.zeros((base.out_features, r), dtype=adapter_dtype, device=dev)
         )
         nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
 
