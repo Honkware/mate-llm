@@ -127,13 +127,13 @@ def build_eval_chunks(
 
     from datasets import load_dataset
 
-    ds_test = load_dataset("wikitext", "wikitext-2-raw-v1", split="test")
+    ds_test = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test")
     test_text = "\n\n".join(t for t in ds_test["text"] if t.strip())
     test_ids = tok(test_text, return_tensors="pt", add_special_tokens=False)["input_ids"][0]
     n_eval = max(1, min(eval_tokens // seq_len, test_ids.numel() // seq_len))
     eval_list = [test_ids[i * seq_len : (i + 1) * seq_len].unsqueeze(0) for i in range(n_eval)]
 
-    ds_train = load_dataset("wikitext", "wikitext-2-raw-v1", split="train")
+    ds_train = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="train")
     train_text = "\n\n".join(t for t in ds_train["text"][:400] if t.strip())
     train_ids = tok(train_text, return_tensors="pt", add_special_tokens=False)["input_ids"][0]
     n_cal = max(1, min(cal_chunks, train_ids.numel() // seq_len))
@@ -488,6 +488,10 @@ def main() -> None:
             train_ids = torch.cat(eval_chunks[:2], dim=0)[:, :32] if len(eval_chunks) >= 2 else eval_chunks[0][:, :32]
             qlora_summary = _run_qlora_proof(q_model, train_ids, args.steps, device)
             summary["qlora"] = qlora_summary
+
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
         del q_model
         gc.collect()

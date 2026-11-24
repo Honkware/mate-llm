@@ -905,3 +905,435 @@ struct LoomIsoQuantDecodeAttnOp:
                 grid_dim=(n_q_heads, batch_sz),
                 block_dim=(128,),
             )
+
+
+@always_inline
+def _write_bits_le(stream: Pointer[UInt8, MutAnyOrigin], bit_pos: Int, width: Int, val: Int):
+    var byte_idx = bit_pos >> 3
+    var bit_off = bit_pos & 7
+    var shifted = val << bit_off
+    stream.unsafe_store(byte_idx, UInt8(Int(stream.unsafe_load(byte_idx)) | (shifted & 0xFF)))
+    if bit_off + width > 8:
+        stream.unsafe_store(
+            byte_idx + 1,
+            UInt8(Int(stream.unsafe_load(byte_idx + 1)) | ((shifted >> 8) & 0xFF)),
+        )
+
+
+def cptc_encode_tiles_gpu_kernel(
+    tiles: Pointer[Float32, ImmutAnyOrigin],
+    state_vals: Pointer[Float32, ImmutAnyOrigin],
+    cfg: Pointer[Int32, ImmutAnyOrigin],
+    packed_out: Pointer[UInt8, MutAnyOrigin],
+    scales_out: Pointer[Float32, MutAnyOrigin],
+    num_tiles_i64: Int64,
+):
+    """One 256-thread block per 256-weight tile; 2-pass exact tail-biting Viterbi in shared memory.
+
+    Supports trellis_depth <= 10 and n_surv = 2^(depth - bits) <= 256 (all 2b/3b/4b configs at L<=10).
+    """
+    var tile_idx = Int(block_idx.x)
+    var cap_tiles = Int(num_tiles_i64)
+    var req_tiles = Int(cfg.unsafe_load(4))
+    var n_tiles = req_tiles if (req_tiles > 0 and req_tiles < cap_tiles) else cap_tiles
+    if tile_idx >= n_tiles:
+        return
+
+    var tid = Int(thread_idx.x)
+    var bits = Int(cfg.unsafe_load(0))
+    var trellis_depth = Int(cfg.unsafe_load(1))
+    var m_bits = trellis_depth - bits
+    var n_surv = 1 << m_bits
+    var surv_mask = n_surv - 1
+    var n_sym = 1 << bits
+    var n_states = 1 << trellis_depth
+    var bytes_per_tile = (256 * bits) >> 3
+
+    var sh_sv = stack_allocation[1024, Float32, address_space=AddressSpace.SHARED]()
+    var sh_norm = stack_allocation[256, Float32, address_space=AddressSpace.SHARED]()
+    var sh_ca = stack_allocation[256, Float32, address_space=AddressSpace.SHARED]()
+    var sh_cb = stack_allocation[256, Float32, address_space=AddressSpace.SHARED]()
+    var sh_bp = stack_allocation[32768, UInt8, address_space=AddressSpace.SHARED]()
+    var sh_syms = stack_allocation[256, UInt8, address_space=AddressSpace.SHARED]()
+    var sh_best_s = stack_allocation[1, Int32, address_space=AddressSpace.SHARED]()
+
+    # Load state reconstruction table into shared memory (up to 1024 floats = 4 KB).
+    var s_idx = tid
+    while s_idx < n_states:
+        sh_sv.unsafe_store(s_idx, state_vals.unsafe_load(s_idx))
+        s_idx += 256
+
+    # Load tile and compute RMS scale via 256-thread reduction.
+    var w_val = tiles.unsafe_load(tile_idx * 256 + tid)
+    sh_norm.unsafe_store(tid, w_val)
+    sh_ca.unsafe_store(tid, w_val * w_val)
+    barrier()
+
+    var stride = 128
+    while stride > 0:
+        if tid < stride:
+            sh_ca.unsafe_store(tid, sh_ca.unsafe_load(tid) + sh_ca.unsafe_load(tid + stride))
+        barrier()
+        stride >>= 1
+
+    var rms = sqrt(sh_ca.unsafe_load(0) / Float32(256.0))
+    if rms < Float32(1e-8):
+        rms = Float32(1.0)
+    if tid == 0:
+        scales_out.unsafe_store(tile_idx, rms)
+    sh_norm.unsafe_store(tid, w_val / rms)
+    barrier()
+
+    # Pass 1: unconstrained forward pass to find the best tail-biting cycle state.
+    if tid < n_surv:
+        sh_ca.unsafe_store(tid, Float32(0.0))
+    barrier()
+
+    for t in range(256):
+        var tgt = sh_norm.unsafe_load(t)
+        if tid < n_surv:
+            var q_base = tid << bits
+            var best_c = Float32(1e30)
+            if (t & 1) == 0:
+                for d in range(n_sym):
+                    var q = q_base | d
+                    var diff = tgt - sh_sv.unsafe_load(q)
+                    var c = sh_ca.unsafe_load(q & surv_mask) + diff * diff
+                    if c < best_c:
+                        best_c = c
+                sh_cb.unsafe_store(tid, best_c)
+            else:
+                for d in range(n_sym):
+                    var q = q_base | d
+                    var diff = tgt - sh_sv.unsafe_load(q)
+                    var c = sh_cb.unsafe_load(q & surv_mask) + diff * diff
+                    if c < best_c:
+                        best_c = c
+                sh_ca.unsafe_store(tid, best_c)
+        barrier()
+
+    if tid == 0:
+        var best_s = 0
+        var best_c = sh_ca.unsafe_load(0)
+        for s in range(1, n_surv):
+            var c = sh_ca.unsafe_load(s)
+            if c < best_c:
+                best_c = c
+                best_s = s
+        sh_best_s.unsafe_store(0, Int32(best_s))
+    barrier()
+
+    var start_s = Int(sh_best_s.unsafe_load(0))
+
+    # Pass 2: constrain start and end to start_s, packing 2 backpointers per byte per survivor row.
+    if tid < n_surv:
+        sh_ca.unsafe_store(tid, Float32(0.0) if tid == start_s else Float32(1e30))
+    barrier()
+
+    var bp_row_off = tid * 128
+    var saved_lo = 0
+    for t in range(256):
+        var tgt = sh_norm.unsafe_load(t)
+        if tid < n_surv:
+            var q_base = tid << bits
+            var best_c = Float32(1e30)
+            var best_d = 0
+            if (t & 1) == 0:
+                for d in range(n_sym):
+                    var q = q_base | d
+                    var diff = tgt - sh_sv.unsafe_load(q)
+                    var c = sh_ca.unsafe_load(q & surv_mask) + diff * diff
+                    if c < best_c:
+                        best_c = c
+                        best_d = d
+                sh_cb.unsafe_store(tid, best_c)
+                saved_lo = best_d
+            else:
+                for d in range(n_sym):
+                    var q = q_base | d
+                    var diff = tgt - sh_sv.unsafe_load(q)
+                    var c = sh_cb.unsafe_load(q & surv_mask) + diff * diff
+                    if c < best_c:
+                        best_c = c
+                        best_d = d
+                sh_ca.unsafe_store(tid, best_c)
+                sh_bp.unsafe_store(bp_row_off + (t >> 1), UInt8(saved_lo | (best_d << 4)))
+        barrier()
+
+    if tid == 0:
+        var cur_s = start_s
+        for rev in range(256):
+            var t = 255 - rev
+            var packed_bp = Int(sh_bp.unsafe_load(cur_s * 128 + (t >> 1)))
+            var d = (packed_bp & 0xF) if ((t & 1) == 0) else (packed_bp >> 4)
+            var q = (cur_s << bits) | d
+            sh_syms.unsafe_store(t, UInt8(q >> m_bits))
+            cur_s = q & surv_mask
+
+        var out_ptr = packed_out.unsafe_offset(tile_idx * bytes_per_tile)
+        for i in range(bytes_per_tile):
+            out_ptr.unsafe_store(i, UInt8(0))
+        for t in range(256):
+            _write_bits_le(out_ptr, t * bits, bits, Int(sh_syms.unsafe_load(t)))
+
+
+def _cptc_encode_tiles_cpu(
+    tiles: Pointer[Float32, ImmutAnyOrigin],
+    state_vals: Pointer[Float32, ImmutAnyOrigin],
+    cfg: Pointer[Int32, ImmutAnyOrigin],
+    packed_out: Pointer[UInt8, MutAnyOrigin],
+    scales_out: Pointer[Float32, MutAnyOrigin],
+    num_tiles: Int,
+):
+    var req_tiles = Int(cfg.unsafe_load(4))
+    var n_tiles = req_tiles if (req_tiles > 0 and req_tiles < num_tiles) else num_tiles
+    var bits = Int(cfg.unsafe_load(0))
+    var trellis_depth = Int(cfg.unsafe_load(1))
+    var m_bits = trellis_depth - bits
+    var n_surv = 1 << m_bits
+    var surv_mask = n_surv - 1
+    var n_sym = 1 << bits
+    var bytes_per_tile = (256 * bits) >> 3
+
+    var norm_buf = List[Float32](length=256, fill=Float32(0.0))
+    var cost_a = List[Float32](length=n_surv, fill=Float32(0.0))
+    var cost_b = List[Float32](length=n_surv, fill=Float32(0.0))
+    var backptr = List[UInt8](length=256 * n_surv, fill=UInt8(0))
+    var syms = List[UInt8](length=256, fill=UInt8(0))
+
+    for tile_idx in range(n_tiles):
+        var w_ptr = tiles.unsafe_offset(tile_idx * 256)
+        var sum_sq = Float32(0.0)
+        for i in range(256):
+            var v = w_ptr.unsafe_load(i)
+            sum_sq += v * v
+        var rms = sqrt(sum_sq / Float32(256.0))
+        if rms < Float32(1e-8):
+            rms = Float32(1.0)
+        scales_out.unsafe_store(tile_idx, rms)
+        var inv_rms = Float32(1.0) / rms
+        for i in range(256):
+            norm_buf[i] = w_ptr.unsafe_load(i) * inv_rms
+
+        for s in range(n_surv):
+            cost_a[s] = Float32(0.0)
+        for t in range(256):
+            var tgt = norm_buf[t]
+            if (t & 1) == 0:
+                for ns in range(n_surv):
+                    var q_base = ns << bits
+                    var best_c = Float32(1e30)
+                    for d in range(n_sym):
+                        var q = q_base | d
+                        var diff = tgt - state_vals.unsafe_load(q)
+                        var c = cost_a[q & surv_mask] + diff * diff
+                        if c < best_c:
+                            best_c = c
+                    cost_b[ns] = best_c
+            else:
+                for ns in range(n_surv):
+                    var q_base = ns << bits
+                    var best_c = Float32(1e30)
+                    for d in range(n_sym):
+                        var q = q_base | d
+                        var diff = tgt - state_vals.unsafe_load(q)
+                        var c = cost_b[q & surv_mask] + diff * diff
+                        if c < best_c:
+                            best_c = c
+                    cost_a[ns] = best_c
+
+        var best_s = 0
+        var best_c = cost_a[0]
+        for s in range(1, n_surv):
+            if cost_a[s] < best_c:
+                best_c = cost_a[s]
+                best_s = s
+
+        for s in range(n_surv):
+            cost_a[s] = Float32(0.0) if s == best_s else Float32(1e30)
+        for t in range(256):
+            var tgt = norm_buf[t]
+            var bp_off = t * n_surv
+            if (t & 1) == 0:
+                for ns in range(n_surv):
+                    var q_base = ns << bits
+                    var bc = Float32(1e30)
+                    var bd = 0
+                    for d in range(n_sym):
+                        var q = q_base | d
+                        var diff = tgt - state_vals.unsafe_load(q)
+                        var c = cost_a[q & surv_mask] + diff * diff
+                        if c < bc:
+                            bc = c
+                            bd = d
+                    cost_b[ns] = bc
+                    backptr[bp_off + ns] = UInt8(bd)
+            else:
+                for ns in range(n_surv):
+                    var q_base = ns << bits
+                    var bc = Float32(1e30)
+                    var bd = 0
+                    for d in range(n_sym):
+                        var q = q_base | d
+                        var diff = tgt - state_vals.unsafe_load(q)
+                        var c = cost_b[q & surv_mask] + diff * diff
+                        if c < bc:
+                            bc = c
+                            bd = d
+                    cost_a[ns] = bc
+                    backptr[bp_off + ns] = UInt8(bd)
+
+        var cur_s = best_s
+        for rev in range(256):
+            var t = 255 - rev
+            var d = Int(backptr[t * n_surv + cur_s])
+            var q = (cur_s << bits) | d
+            syms[t] = UInt8(q >> m_bits)
+            cur_s = q & surv_mask
+
+        var out_ptr = packed_out.unsafe_offset(tile_idx * bytes_per_tile)
+        for i in range(bytes_per_tile):
+            out_ptr.unsafe_store(i, UInt8(0))
+        for t in range(256):
+            _write_bits_le(out_ptr, t * bits, bits, Int(syms[t]))
+
+
+@extensibility.register("loom_cptc_encode_tiles")
+struct LoomCPTCEncodeTilesOp:
+    @staticmethod
+    def execute[
+        target: StaticString,
+    ](
+        packed_out: Some[Output & Tensor & TileTensorable],
+        scales_out: Some[Output & Tensor & TileTensorable],
+        tiles: Some[Input & Tensor & TileTensorable],
+        state_vals: Some[Input & Tensor & TileTensorable],
+        cfg: Some[Input & Tensor & TileTensorable],
+        ctx: DeviceContext,
+    ) raises:
+        var p_t = packed_out.to_tile_tensor()
+        var s_t = scales_out.to_tile_tensor()
+        var w_t = tiles.to_tile_tensor()
+        var sv_t = state_vals.to_tile_tensor()
+        var cfg_t = cfg.to_tile_tensor()
+
+        var num_tiles = Int(w_t.dim[0]())
+        if num_tiles == 0:
+            return
+
+        var p_ptr = p_t.ptr.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]().bitcast[UInt8]()
+        var s_ptr = s_t.ptr.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]().bitcast[Float32]()
+        var w_ptr = w_t.ptr.unsafe_mut_cast[False]().unsafe_origin_cast[ImmutAnyOrigin]().bitcast[Float32]()
+        var sv_ptr = sv_t.ptr.unsafe_mut_cast[False]().unsafe_origin_cast[ImmutAnyOrigin]().bitcast[Float32]()
+        var cfg_ptr = cfg_t.ptr.unsafe_mut_cast[False]().unsafe_origin_cast[ImmutAnyOrigin]().bitcast[Int32]()
+
+        comptime if is_cpu[target]():
+            _cptc_encode_tiles_cpu(w_ptr, sv_ptr, cfg_ptr, p_ptr, s_ptr, num_tiles)
+        elif is_gpu[target]():
+            ctx.enqueue_function[cptc_encode_tiles_gpu_kernel](
+                w_ptr,
+                sv_ptr,
+                cfg_ptr,
+                p_ptr,
+                s_ptr,
+                Int64(num_tiles),
+                grid_dim=(num_tiles,),
+                block_dim=(256,),
+            )
+
+
+def cptc_decode_tiles_gpu_kernel(
+    packed: Pointer[UInt8, ImmutAnyOrigin],
+    scales: Pointer[Float32, ImmutAnyOrigin],
+    state_vals: Pointer[Float32, ImmutAnyOrigin],
+    cfg: Pointer[Int32, ImmutAnyOrigin],
+    out_tiles: Pointer[Float32, MutAnyOrigin],
+    num_tiles_i64: Int64,
+):
+    """One 256-thread block per tile; parallel sliding-window CPTC tail-biting decode."""
+    var tile_idx = Int(block_idx.x)
+    var cap_tiles = Int(num_tiles_i64)
+    var req_tiles = Int(cfg.unsafe_load(4))
+    var n_tiles = req_tiles if (req_tiles > 0 and req_tiles < cap_tiles) else cap_tiles
+    if tile_idx >= n_tiles:
+        return
+
+    var tid = Int(thread_idx.x)
+    var bits = Int(cfg.unsafe_load(0))
+    var trellis_depth = Int(cfg.unsafe_load(1))
+    var m_bits = trellis_depth - bits
+    var total_bits = 256 * bits
+    var bytes_per_tile = total_bits >> 3
+
+    var tptr = packed.unsafe_offset(tile_idx * bytes_per_tile)
+    var scale = scales.unsafe_load(tile_idx)
+    var q = _read_bits_wrap(tptr, tid * bits - m_bits, trellis_depth, total_bits)
+    out_tiles.unsafe_store(tile_idx * 256 + tid, state_vals.unsafe_load(q) * scale)
+
+
+def _cptc_decode_tiles_cpu(
+    packed: Pointer[UInt8, ImmutAnyOrigin],
+    scales: Pointer[Float32, ImmutAnyOrigin],
+    state_vals: Pointer[Float32, ImmutAnyOrigin],
+    cfg: Pointer[Int32, ImmutAnyOrigin],
+    out_tiles: Pointer[Float32, MutAnyOrigin],
+    num_tiles: Int,
+):
+    var req_tiles = Int(cfg.unsafe_load(4))
+    var n_tiles = req_tiles if (req_tiles > 0 and req_tiles < num_tiles) else num_tiles
+    var bits = Int(cfg.unsafe_load(0))
+    var trellis_depth = Int(cfg.unsafe_load(1))
+    var m_bits = trellis_depth - bits
+    var total_bits = 256 * bits
+    var bytes_per_tile = total_bits >> 3
+    for tile_idx in range(n_tiles):
+        var tptr = packed.unsafe_offset(tile_idx * bytes_per_tile)
+        var scale = scales.unsafe_load(tile_idx)
+        for t in range(256):
+            var q = _read_bits_wrap(tptr, t * bits - m_bits, trellis_depth, total_bits)
+            out_tiles.unsafe_store(tile_idx * 256 + t, state_vals.unsafe_load(q) * scale)
+
+
+@extensibility.register("loom_cptc_decode_tiles")
+struct LoomCPTCDecodeTilesOp:
+    @staticmethod
+    def execute[
+        target: StaticString,
+    ](
+        out_tiles: Some[Output & Tensor & TileTensorable],
+        packed: Some[Input & Tensor & TileTensorable],
+        scales: Some[Input & Tensor & TileTensorable],
+        state_vals: Some[Input & Tensor & TileTensorable],
+        cfg: Some[Input & Tensor & TileTensorable],
+        ctx: DeviceContext,
+    ) raises:
+        var out_t = out_tiles.to_tile_tensor()
+        var p_t = packed.to_tile_tensor()
+        var s_t = scales.to_tile_tensor()
+        var sv_t = state_vals.to_tile_tensor()
+        var cfg_t = cfg.to_tile_tensor()
+
+        var num_tiles = Int(out_t.dim[0]())
+        if num_tiles == 0:
+            return
+
+        var out_ptr = out_t.ptr.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]().bitcast[Float32]()
+        var p_ptr = p_t.ptr.unsafe_mut_cast[False]().unsafe_origin_cast[ImmutAnyOrigin]().bitcast[UInt8]()
+        var s_ptr = s_t.ptr.unsafe_mut_cast[False]().unsafe_origin_cast[ImmutAnyOrigin]().bitcast[Float32]()
+        var sv_ptr = sv_t.ptr.unsafe_mut_cast[False]().unsafe_origin_cast[ImmutAnyOrigin]().bitcast[Float32]()
+        var cfg_ptr = cfg_t.ptr.unsafe_mut_cast[False]().unsafe_origin_cast[ImmutAnyOrigin]().bitcast[Int32]()
+
+        comptime if is_cpu[target]():
+            _cptc_decode_tiles_cpu(p_ptr, s_ptr, sv_ptr, cfg_ptr, out_ptr, num_tiles)
+        elif is_gpu[target]():
+            ctx.enqueue_function[cptc_decode_tiles_gpu_kernel](
+                p_ptr,
+                s_ptr,
+                sv_ptr,
+                cfg_ptr,
+                out_ptr,
+                Int64(num_tiles),
+                grid_dim=(num_tiles,),
+                block_dim=(256,),
+            )
+

@@ -186,3 +186,55 @@ def test_cuda_trellis_linear_qlora_and_isoquant_parity(monkeypatch):
             out_gpu = cache.decode_attention(q_cpu.cuda())
             assert out_gpu.device.type == "cuda"
             assert torch.allclose(out_gpu.cpu(), out_cpu, atol=1e-4, rtol=1e-4), mode_name
+
+
+def test_collect_hessians_no_cross_layer_aliasing():
+    from loom.hf import collect_hessians
+
+    class TwoBlockNet(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.b0_a = nn.Linear(32, 32, bias=False)
+            self.b0_b = nn.Linear(32, 32, bias=False)
+            self.block1 = nn.Module()
+            self.block1.proj = nn.Linear(32, 32, bias=False)
+
+        def forward(self, x):
+            y = self.b0_a(x) + self.b0_b(x)
+            return self.block1.proj(y * 3.0)
+
+    torch.manual_seed(0)
+    net = TwoBlockNet()
+    x = torch.randn(4, 32)
+    h = collect_hessians(net, [x], {"b0_a", "b0_b", "block1.proj"})
+    assert h["b0_a"] is h["b0_b"]
+    assert h["block1.proj"] is not h["b0_a"]
+    assert not torch.allclose(h["block1.proj"], h["b0_a"])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required")
+def test_cuda_cptc_viterbi_encode_decode_parity(monkeypatch):
+    import numpy as np
+    from loom.quantize import CPTCTQIRCodec
+
+    ops = get_max_gpu_ops()
+    if ops is None or not hasattr(ops, "loom_cptc_encode_tiles"):
+        pytest.skip("MAX GPU CPTC encode op unavailable")
+
+    rng = np.random.default_rng(11)
+    tiles = rng.standard_normal((64, 256)).astype(np.float32) * 0.05
+    for bits in (2, 3, 4):
+        codec = CPTCTQIRCodec(bits=bits, trellis_depth=10, beam_width=0)
+        p_gpu, s_gpu = codec.encode_tiles_gpu(torch.from_numpy(tiles).cuda())
+        d_gpu = codec.decode_tiles_gpu(p_gpu, s_gpu).cpu().numpy()
+
+        monkeypatch.setenv("LOOM_DISABLE_MAX_OPS", "1")
+        p_cpu, s_cpu = codec.encode_tiles(tiles)
+        d_cpu = codec.decode_tiles(p_cpu, s_cpu)
+        monkeypatch.delenv("LOOM_DISABLE_MAX_OPS", raising=False)
+
+        mse_gpu = float(np.mean((tiles - d_gpu) ** 2))
+        mse_cpu = float(np.mean((tiles - d_cpu) ** 2))
+        assert abs(mse_gpu - mse_cpu) / max(mse_cpu, 1e-12) < 1e-3
+        assert np.allclose(s_gpu.cpu().numpy(), s_cpu, atol=1e-5, rtol=1e-5)
+

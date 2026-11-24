@@ -140,6 +140,136 @@ def _gpu_fallback_bwd_dx(
     return _fwht_torch_subspace(dx_rot, signs_in, subspace_dim, inverse=True)
 
 
+_DECODE_SCRATCH: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_PREFILL_CHUNK_TILES = 4096
+
+
+def _get_decode_scratch(device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    key = str(device)
+    bufs = _DECODE_SCRATCH.get(key)
+    if bufs is None:
+        p_buf = torch.zeros((_PREFILL_CHUNK_TILES * 128,), dtype=torch.uint8, device=device)
+        s_buf = torch.zeros((_PREFILL_CHUNK_TILES,), dtype=torch.float32, device=device)
+        o_buf = torch.empty((_PREFILL_CHUNK_TILES, 256), dtype=torch.float32, device=device)
+        bufs = (p_buf, s_buf, o_buf)
+        _DECODE_SCRATCH[key] = bufs
+    return bufs
+
+
+def _build_state_vals_1024(
+    lut_f32: torch.Tensor, trellis_depth: int, a0: int, a1: int
+) -> torch.Tensor:
+    device = lut_f32.device
+    n_states = 1 << trellis_depth
+    q = torch.arange(n_states, device=device, dtype=torch.int64)
+    x0 = ((q * a0) & 0xFFFF) >> 10
+    x1 = ((q * a1) & 0xFFFF) >> 10
+    idx = x0 + x1
+    is_neg = idx >= 64
+    lut_idx = torch.where(is_neg, 126 - idx, idx)
+    vals = lut_f32[lut_idx]
+    vals = torch.where(is_neg, -vals, vals).to(torch.float32)
+    sv = torch.zeros((1024,), dtype=torch.float32, device=device)
+    sv[:n_states] = vals
+    return sv
+
+
+def _gpu_max_prefill_fwd(
+    max_ops,
+    x_rot: torch.Tensor,
+    packed: torch.Tensor,
+    tile_scales: torch.Tensor,
+    lut_f32: torch.Tensor,
+    out_features: int,
+    padded_in: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    subspace_dim: int,
+) -> torch.Tensor:
+    """Chunked GPU Mojo tile decode (4 MB temp) + cuBLAS GEMM for large-batch prefill/eval."""
+    device = x_rot.device
+    tile_rows = 256 // subspace_dim
+    n_groups = padded_in // subspace_dim
+    total_blocks = (out_features + tile_rows - 1) // tile_rows
+    bpt = (256 * bits) // 8
+    chunk_blocks = max(1, _PREFILL_CHUNK_TILES // n_groups)
+
+    sv = _build_state_vals_1024(lut_f32, trellis_depth, a0, a1)
+    p_buf, s_buf, o_buf = _get_decode_scratch(device)
+    y = torch.empty((x_rot.shape[0], out_features), dtype=torch.float32, device=device)
+
+    for p0 in range(0, total_blocks, chunk_blocks):
+        p1 = min(total_blocks, p0 + chunk_blocks)
+        nb = p1 - p0
+        t_lo = p0 * n_groups
+        t_hi = p1 * n_groups
+        n_tiles = t_hi - t_lo
+        p_buf[: n_tiles * bpt].copy_(packed[t_lo * bpt : t_hi * bpt])
+        s_buf[:n_tiles].copy_(tile_scales[t_lo:t_hi])
+        cfg = torch.tensor([bits, trellis_depth, a0, a1, n_tiles], dtype=torch.int32, device=device)
+        max_ops.loom_cptc_decode_tiles(o_buf, p_buf, s_buf, sv, cfg)
+        r0 = p0 * tile_rows
+        r1 = min(out_features, p1 * tile_rows)
+        w_chunk = (
+            o_buf[:n_tiles]
+            .view(nb, n_groups, tile_rows, subspace_dim)
+            .permute(0, 2, 1, 3)
+            .reshape(nb * tile_rows, padded_in)[: r1 - r0]
+        )
+        y[:, r0:r1] = x_rot @ w_chunk.T
+    return y
+
+
+def _gpu_max_prefill_bwd_dx(
+    max_ops,
+    dy2d: torch.Tensor,
+    packed: torch.Tensor,
+    tile_scales: torch.Tensor,
+    lut_f32: torch.Tensor,
+    out_features: int,
+    padded_in: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    subspace_dim: int,
+) -> torch.Tensor:
+    """Chunked GPU Mojo tile decode (4 MB temp) + cuBLAS GEMM for large-batch dX backward."""
+    device = dy2d.device
+    tile_rows = 256 // subspace_dim
+    n_groups = padded_in // subspace_dim
+    total_blocks = (out_features + tile_rows - 1) // tile_rows
+    bpt = (256 * bits) // 8
+    chunk_blocks = max(1, _PREFILL_CHUNK_TILES // n_groups)
+
+    sv = _build_state_vals_1024(lut_f32, trellis_depth, a0, a1)
+    p_buf, s_buf, o_buf = _get_decode_scratch(device)
+    dx_rot = torch.zeros((dy2d.shape[0], padded_in), dtype=torch.float32, device=device)
+
+    for p0 in range(0, total_blocks, chunk_blocks):
+        p1 = min(total_blocks, p0 + chunk_blocks)
+        nb = p1 - p0
+        t_lo = p0 * n_groups
+        t_hi = p1 * n_groups
+        n_tiles = t_hi - t_lo
+        p_buf[: n_tiles * bpt].copy_(packed[t_lo * bpt : t_hi * bpt])
+        s_buf[:n_tiles].copy_(tile_scales[t_lo:t_hi])
+        cfg = torch.tensor([bits, trellis_depth, a0, a1, n_tiles], dtype=torch.int32, device=device)
+        max_ops.loom_cptc_decode_tiles(o_buf, p_buf, s_buf, sv, cfg)
+        r0 = p0 * tile_rows
+        r1 = min(out_features, p1 * tile_rows)
+        w_chunk = (
+            o_buf[:n_tiles]
+            .view(nb, n_groups, tile_rows, subspace_dim)
+            .permute(0, 2, 1, 3)
+            .reshape(nb * tile_rows, padded_in)[: r1 - r0]
+        )
+        dx_rot.addmm_(dy2d[:, r0:r1], w_chunk)
+    return dx_rot
+
+
 class _TrellisLinearFn(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -175,6 +305,19 @@ class _TrellisLinearFn(torch.autograd.Function):
         if x.device.type != "cpu":
             max_ops = get_max_gpu_ops()
             if (
+                max_ops is not None
+                and batch_m >= 16
+                and trellis_depth <= 10
+                and subspace_dim in (64, 128)
+                and (padded_in // subspace_dim) <= _PREFILL_CHUNK_TILES
+                and hasattr(max_ops, "loom_cptc_decode_tiles")
+            ):
+                x_rot = _fwht_torch_subspace(x_in, signs_in, subspace_dim, inverse=False).contiguous()
+                y = _gpu_max_prefill_fwd(
+                    max_ops, x_rot, packed, tile_scales, lut_f32,
+                    out_features, padded_in, bits, trellis_depth, a0, a1, subspace_dim,
+                )
+            elif (
                 max_ops is not None
                 and hasattr(max_ops, "loom_trellis_linear_fwd")
                 and subspace_dim in (64, 128)
@@ -266,6 +409,19 @@ class _TrellisLinearFn(torch.autograd.Function):
         if grad_output.device.type != "cpu":
             max_ops = get_max_gpu_ops()
             if (
+                max_ops is not None
+                and batch_m >= 16
+                and trellis_depth <= 10
+                and subspace_dim in (64, 128)
+                and (padded_in // subspace_dim) <= _PREFILL_CHUNK_TILES
+                and hasattr(max_ops, "loom_cptc_decode_tiles")
+            ):
+                dx_rot = _gpu_max_prefill_bwd_dx(
+                    max_ops, dy2d, packed, tile_scales, lut_f32,
+                    out_features, padded_in, bits, trellis_depth, a0, a1, subspace_dim,
+                )
+                dx_pad = _fwht_torch_subspace(dx_rot, signs_in, subspace_dim, inverse=True)
+            elif (
                 max_ops is not None
                 and hasattr(max_ops, "loom_trellis_linear_bwd_dx")
                 and subspace_dim in (64, 128)
@@ -382,12 +538,12 @@ class TrellisLinear(nn.Module):
             a0=self.a0,
             a1=self.a1,
             i8_scale=self.i8_scale,
-            packed=self.packed,
-            tile_scales=self.tile_scales,
-            lut_f32=self.lut_f32,
-            lut_i8=self.lut_i8,
-            lut_e2m5=self.lut_e2m5,
-            signs_in=self.signs_in,
+            packed=self.packed.detach().cpu(),
+            tile_scales=self.tile_scales.detach().cpu(),
+            lut_f32=self.lut_f32.detach().cpu(),
+            lut_i8=self.lut_i8.detach().cpu(),
+            lut_e2m5=self.lut_e2m5.detach().cpu(),
+            signs_in=self.signs_in.detach().cpu(),
             role=self.role,
             subspace_dim=self.subspace_dim,
         )

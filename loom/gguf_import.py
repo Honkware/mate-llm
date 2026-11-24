@@ -971,7 +971,91 @@ def _is_preserved_head(name: str, role: str) -> bool:
     if role == "head":
         return True
     low = name.lower()
-    return "token_embd" in low or "position_embd" in low or low in ("output.weight", "output")
+    return (
+        "token_embd" in low
+        or "position_embd" in low
+        or low in ("output.weight", "output")
+        or "_conv" in low
+        or "_clip" in low
+        or "_bias" in low
+        or "gate_inp" in low
+        or "router" in low
+        or "sink_proj" in low
+    )
+
+
+def _is_3d_moe_experts(name: str, shape: tuple[int, ...]) -> bool:
+    if len(shape) != 3:
+        return False
+    low = name.lower()
+    return ("exps" in low or "experts" in low) and min(shape[1], shape[2]) >= 64
+
+
+def _quantize_3d_expert_stack(
+    tensor: torch.Tensor,
+    bits: int,
+    trellis_depth: int,
+    mode: str,
+    beam_width: int,
+    seed: int,
+    chunk_experts: int = 32,
+) -> QuantizedMatrix:
+    """Quantize a 3D [n_exp, out_f, in_f] MoE expert stack in bounded-memory chunks."""
+    n_exp, out_f, in_f = tensor.shape
+    from .quantize import TILE_LEN, choose_subspace_dim
+
+    b = choose_subspace_dim(in_f)
+    tile_rows = TILE_LEN // b
+    if out_f % tile_rows != 0 or n_exp <= chunk_experts:
+        return quantize_matrix(
+            tensor.reshape(n_exp * out_f, in_f),
+            bits=bits,
+            trellis_depth=trellis_depth,
+            mode=mode,
+            beam_width=beam_width,
+            seed=seed,
+            role="routed_expert",
+        )
+
+    packed_parts: list[torch.Tensor] = []
+    scale_parts: list[torch.Tensor] = []
+    first_qm: QuantizedMatrix | None = None
+    for e0 in range(0, n_exp, chunk_experts):
+        e1 = min(n_exp, e0 + chunk_experts)
+        sub = tensor[e0:e1].reshape((e1 - e0) * out_f, in_f)
+        qm_c = quantize_matrix(
+            sub,
+            bits=bits,
+            trellis_depth=trellis_depth,
+            mode=mode,
+            beam_width=beam_width,
+            seed=seed,
+            role="routed_expert",
+        )
+        if first_qm is None:
+            first_qm = qm_c
+        packed_parts.append(qm_c.packed)
+        scale_parts.append(qm_c.tile_scales)
+
+    assert first_qm is not None
+    return QuantizedMatrix(
+        out_features=n_exp * out_f,
+        in_features=in_f,
+        padded_in=first_qm.padded_in,
+        bits=first_qm.bits,
+        trellis_depth=first_qm.trellis_depth,
+        a0=first_qm.a0,
+        a1=first_qm.a1,
+        i8_scale=first_qm.i8_scale,
+        packed=torch.cat(packed_parts, dim=0),
+        tile_scales=torch.cat(scale_parts, dim=0),
+        lut_f32=first_qm.lut_f32,
+        lut_i8=first_qm.lut_i8,
+        lut_e2m5=first_qm.lut_e2m5,
+        signs_in=first_qm.signs_in,
+        role="routed_expert",
+        subspace_dim=first_qm.subspace_dim,
+    )
 
 
 def quantize_gguf_to_loom(
@@ -985,6 +1069,7 @@ def quantize_gguf_to_loom(
     pol = policy or RoleQuantPolicy()
     qms: dict[str, QuantizedMatrix] = {}
     extra: dict[str, torch.Tensor] = {}
+    moe_3d_shapes: dict[str, list[int]] = {}
     orig_bytes = 0
     quant_bytes = 0
     by_role: dict[str, int] = {}
@@ -995,13 +1080,35 @@ def quantize_gguf_to_loom(
             arr = reader.read_tensor(name)
             tensor = torch.from_numpy(arr)
 
-            if arr.ndim != 2:
+            if _is_3d_moe_experts(name, arr.shape):
+                layer_name = name[:-7] if name.endswith(".weight") else name
+                orig_bytes += arr.size * 2
+                by_role["routed_expert"] = by_role.get("routed_expert", 0) + 1
+                layers_quantized += 1
+                qm = _quantize_3d_expert_stack(
+                    tensor,
+                    bits=pol.routed_expert_bits,
+                    trellis_depth=pol.trellis_depth,
+                    mode=mode,
+                    beam_width=pol.beam_width,
+                    seed=seed + idx,
+                )
+                qms[layer_name] = qm
+                moe_3d_shapes[layer_name] = list(arr.shape)
+                quant_bytes += qm.compressed_bytes
+                del arr, tensor
+                continue
+
+            if arr.ndim != 2 or min(arr.shape) < 64:
                 extra[name] = tensor
                 continue
 
             role = classify_module_role(name)
             if _is_preserved_head(name, role):
-                extra[name] = tensor
+                if tensor.is_floating_point() and tensor.numel() >= 1_000_000:
+                    extra[name] = tensor.to(torch.bfloat16)
+                else:
+                    extra[name] = tensor
                 continue
 
             layer_name = name[:-7] if name.endswith(".weight") else name
@@ -1041,6 +1148,8 @@ def quantize_gguf_to_loom(
             "source_format": "gguf",
             "gguf_version": reader.version,
         }
+        if moe_3d_shapes:
+            model_meta["moe_3d_shapes"] = moe_3d_shapes
         for k, v in reader.metadata.items():
             if k.startswith("general.") and isinstance(v, (str, int, float, bool)):
                 model_meta[k] = v

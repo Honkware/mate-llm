@@ -13,13 +13,39 @@ import numpy as np
 import torch
 from safetensors.torch import load_file, save_file
 
-from ._bridge import get_lib, np_ptr
+from ._bridge import get_lib, get_max_gpu_ops, np_ptr
 from .cptc import CPTCCodebook, make_codebook
 
 SUBSPACE_DIM = 128
 TILE_LEN = 256  # Always 256 weights per CPTC tile: 2x128 for B=128, 4x64 for B=64.
 _TILE_POOL: ThreadPoolExecutor | None = None
 _TILE_POOL_WORKERS = 0
+_HADAMARD_CACHE: dict[tuple[int, str], torch.Tensor] = {}
+
+
+def _hadamard_matrix(b: int, device: torch.device) -> torch.Tensor:
+    key = (b, str(device))
+    mat = _HADAMARD_CACHE.get(key)
+    if mat is None:
+        h = torch.tensor([[1.0]], dtype=torch.float32)
+        while h.shape[0] < b:
+            h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+        mat = (h / math.sqrt(float(b))).to(device=device, dtype=torch.float32).contiguous()
+        _HADAMARD_CACHE[key] = mat
+    return mat
+
+
+def _signed_fwht_torch(
+    x: torch.Tensor, signs: torch.Tensor, subspace_dim: int, inverse: bool = False
+) -> torch.Tensor:
+    h_mat = _hadamard_matrix(subspace_dim, x.device)
+    rows, cols = x.shape
+    n_groups = cols // subspace_dim
+    if not inverse:
+        y = (x * signs.unsqueeze(0)).reshape(rows * n_groups, subspace_dim) @ h_mat
+        return y.reshape(rows, cols)
+    y = (x.reshape(rows * n_groups, subspace_dim) @ h_mat).reshape(rows, cols)
+    return y * signs.unsqueeze(0)
 
 
 def _num_encode_workers() -> int:
@@ -69,11 +95,111 @@ class CPTCTQIRCodec:
             quantize_lut_to_i8=quantize_lut_to_i8,
         )
         self.beam_width = beam_width
+        self._gpu_sv_cache: dict[str, torch.Tensor] = {}
+        self._gpu_cfg_cache: dict[str, torch.Tensor] = {}
+
+    def can_use_gpu_op(self) -> bool:
+        cb = self.codebook
+        n_surv = 1 << (cb.trellis_depth - cb.bits)
+        if not (torch.cuda.is_available() and self.beam_width == 0 and cb.trellis_depth <= 10 and n_surv <= 256):
+            return False
+        ops = get_max_gpu_ops()
+        return ops is not None and hasattr(ops, "loom_cptc_encode_tiles")
+
+    def _gpu_tables(self, device: torch.device, n_active: int) -> tuple[torch.Tensor, torch.Tensor]:
+        key = str(device)
+        sv = self._gpu_sv_cache.get(key)
+        if sv is None:
+            cb = self.codebook
+            n_states = 1 << cb.trellis_depth
+            q = np.arange(n_states, dtype=np.uint32)
+            x0 = ((q * np.uint32(cb.a0)) & np.uint32(0xFFFF)) >> np.uint32(10)
+            x1 = ((q * np.uint32(cb.a1)) & np.uint32(0xFFFF)) >> np.uint32(10)
+            idx = (x0 + x1).astype(np.int64)
+            is_neg = idx >= 64
+            lut_idx = np.where(is_neg, 126 - idx, idx)
+            vals = cb.lut_f32[lut_idx]
+            vals = np.where(is_neg, -vals, vals).astype(np.float32)
+            sv_full = np.zeros((1024,), dtype=np.float32)
+            sv_full[:n_states] = vals
+            sv = torch.from_numpy(sv_full).to(device=device, dtype=torch.float32).contiguous()
+            self._gpu_sv_cache[key] = sv
+        cb = self.codebook
+        cfg = torch.tensor(
+            [cb.bits, cb.trellis_depth, cb.a0, cb.a1, n_active], dtype=torch.int32, device=device
+        ).contiguous()
+        return sv, cfg
+
+    def encode_tiles_gpu(self, tiles: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Encode [num_tiles, 256] FP32 CUDA tiles via MAX Mojo GPU Viterbi kernel."""
+        ops = get_max_gpu_ops()
+        assert ops is not None
+        t = tiles.to(dtype=torch.float32).contiguous()
+        assert t.ndim == 2 and t.shape[1] == TILE_LEN and t.is_cuda
+        num_tiles = t.shape[0]
+        bpt = (TILE_LEN * self.codebook.bits) // 8
+        chunk = 4096
+        packed_all = torch.empty((num_tiles, bpt), dtype=torch.uint8, device=t.device)
+        scales_all = torch.empty((num_tiles,), dtype=torch.float32, device=t.device)
+        t_buf = torch.zeros((chunk, TILE_LEN), dtype=torch.float32, device=t.device)
+        p_buf = torch.empty((chunk * 128,), dtype=torch.uint8, device=t.device)
+        s_buf = torch.empty((chunk,), dtype=torch.float32, device=t.device)
+        for lo in range(0, num_tiles, chunk):
+            hi = min(num_tiles, lo + chunk)
+            n = hi - lo
+            sv, cfg = self._gpu_tables(t.device, n)
+            if n == chunk:
+                ops.loom_cptc_encode_tiles(p_buf, s_buf, t[lo:hi], sv, cfg)
+            else:
+                t_buf[:n].copy_(t[lo:hi])
+                ops.loom_cptc_encode_tiles(p_buf, s_buf, t_buf, sv, cfg)
+            packed_all[lo:hi].copy_(p_buf[: n * bpt].view(n, bpt))
+            scales_all[lo:hi].copy_(s_buf[:n])
+        return packed_all, scales_all
+
+    def decode_tiles_gpu(self, packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+        """Decode [num_tiles, bytes_per_tile] uint8 CUDA tiles via MAX Mojo GPU kernel."""
+        ops = get_max_gpu_ops()
+        assert ops is not None
+        p = packed.to(dtype=torch.uint8).contiguous()
+        sc = scales.to(dtype=torch.float32).contiguous()
+        num_tiles = p.shape[0]
+        bpt = p.shape[1]
+        chunk = 4096
+        out_all = torch.empty((num_tiles, TILE_LEN), dtype=torch.float32, device=p.device)
+        p_buf = torch.zeros((chunk * 128,), dtype=torch.uint8, device=p.device)
+        s_buf = torch.zeros((chunk,), dtype=torch.float32, device=p.device)
+        o_buf = torch.empty((chunk, TILE_LEN), dtype=torch.float32, device=p.device)
+        for lo in range(0, num_tiles, chunk):
+            hi = min(num_tiles, lo + chunk)
+            n = hi - lo
+            sv, cfg = self._gpu_tables(p.device, n)
+            p_buf[: n * bpt].copy_(p[lo:hi].reshape(-1))
+            s_buf[:n].copy_(sc[lo:hi])
+            ops.loom_cptc_decode_tiles(o_buf, p_buf, s_buf, sv, cfg)
+            out_all[lo:hi].copy_(o_buf[:n])
+        return out_all
 
     def encode_tiles(self, tiles: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         w = np.ascontiguousarray(tiles, dtype=np.float32)
         assert w.ndim == 2 and w.shape[1] == TILE_LEN
         num_tiles = w.shape[0]
+        if num_tiles >= 64 and self.can_use_gpu_op():
+            try:
+                dev = torch.device("cuda")
+                bpt = (TILE_LEN * self.codebook.bits) // 8
+                packed_out = np.empty((num_tiles, bpt), dtype=np.uint8)
+                scales_out = np.empty((num_tiles,), dtype=np.float32)
+                chunk = 65536
+                for lo in range(0, num_tiles, chunk):
+                    hi = min(num_tiles, lo + chunk)
+                    p_g, s_g = self.encode_tiles_gpu(torch.from_numpy(w[lo:hi]).to(dev))
+                    packed_out[lo:hi] = p_g.cpu().numpy()
+                    scales_out[lo:hi] = s_g.cpu().numpy()
+                return packed_out, scales_out
+            except Exception:
+                pass
+
         bpt = (TILE_LEN * self.codebook.bits) // 8
         packed = np.zeros((num_tiles, bpt), dtype=np.uint8)
         scales = np.zeros((num_tiles,), dtype=np.float32)
@@ -320,6 +446,95 @@ def _ldlq_group_quantize(
     )
 
 
+def _ldlq_group_quantize_gpu(
+    w_rot: torch.Tensor,
+    h_rot: torch.Tensor,
+    codec: CPTCTQIRCodec,
+    subspace_dim: int,
+    damp: float = 0.01,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """GPU-resident Hessian-aware LDLQ error feedback + MAX Mojo GPU Viterbi."""
+    dev = w_rot.device
+    out_n, padded_in = w_rot.shape
+    tile_rows = TILE_LEN // subspace_dim
+    n_blocks = (out_n + tile_rows - 1) // tile_rows
+    n_groups = padded_in // subspace_dim
+    pad_rows = n_blocks * tile_rows - out_n
+    if pad_rows > 0:
+        w_work = torch.cat(
+            [w_rot, torch.zeros((pad_rows, padded_in), dtype=torch.float32, device=dev)], dim=0
+        )
+    else:
+        w_work = w_rot.clone()
+
+    # Cholesky in FP64 for numerical stability, then FP32 triangular solve + feedback on GPU.
+    try:
+        h_f64 = h_rot.to(device=dev, dtype=torch.float64)
+        diag_mean = float(h_f64.diagonal().mean().item())
+        if diag_mean <= 0.0:
+            diag_mean = 1.0
+        idx = torch.arange(padded_in, device=dev)
+        h_f64[idx, idx] += damp * diag_mean
+        try:
+            l_mat = torch.linalg.cholesky(h_f64)
+        except RuntimeError:
+            h_f64[idx, idx] += 0.1 * diag_mean
+            l_mat = torch.linalg.cholesky(h_f64)
+        del h_f64
+        r_mat = l_mat.T.to(dtype=torch.float32).contiguous()
+        del l_mat
+        eye = torch.eye(padded_in, device=dev, dtype=torch.float32)
+        r_inv = torch.linalg.solve_triangular(r_mat, eye, upper=True)
+        del eye
+    except RuntimeError:
+        torch.cuda.empty_cache()
+        h_f64 = h_rot.detach().to(device="cpu", dtype=torch.float64)
+        diag_mean = float(h_f64.diagonal().mean().item())
+        if diag_mean <= 0.0:
+            diag_mean = 1.0
+        idx = torch.arange(padded_in)
+        h_f64[idx, idx] += damp * diag_mean
+        try:
+            l_mat = torch.linalg.cholesky(h_f64)
+        except RuntimeError:
+            h_f64[idx, idx] += 0.1 * diag_mean
+            l_mat = torch.linalg.cholesky(h_f64)
+        del h_f64
+        r_cpu = l_mat.T.contiguous()
+        del l_mat
+        eye_cpu = torch.eye(padded_in, dtype=torch.float64)
+        r_inv_cpu = torch.linalg.solve_triangular(r_cpu, eye_cpu, upper=True)
+        del eye_cpu
+        r_mat = r_cpu.to(device=dev, dtype=torch.float32)
+        r_inv = r_inv_cpu.to(device=dev, dtype=torch.float32)
+        del r_cpu, r_inv_cpu
+
+    bpt = (TILE_LEN * codec.codebook.bits) // 8
+    packed_grid = torch.empty((n_blocks, n_groups, bpt), dtype=torch.uint8, device=dev)
+    scales_grid = torch.empty((n_blocks, n_groups), dtype=torch.float32, device=dev)
+
+    for g in range(n_groups - 1, -1, -1):
+        c0 = g * subspace_dim
+        c1 = c0 + subspace_dim
+        block = w_work[:, c0:c1]
+        tiles_g = block.contiguous().reshape(n_blocks, TILE_LEN)
+        p_g, s_g = codec.encode_tiles_gpu(tiles_g)
+        packed_grid[:, g, :] = p_g
+        scales_grid[:, g] = s_g
+
+        if g > 0:
+            dec_g = codec.decode_tiles_gpu(p_g, s_g).reshape(n_blocks * tile_rows, subspace_dim)
+            err_g = block - dec_g
+            fb = -(r_inv[:c0, c0:c1] @ r_mat[c0:c1, c0:c1]).T
+            w_work[:, :c0].addmm_(err_g, fb)
+
+    del w_work, r_mat, r_inv
+    return (
+        packed_grid.reshape(n_blocks * n_groups, bpt).contiguous(),
+        scales_grid.reshape(n_blocks * n_groups).contiguous(),
+    )
+
+
 def quantize_matrix(
     weight: torch.Tensor,
     bits: int = 3,
@@ -344,18 +559,83 @@ def quantize_matrix(
         raise ValueError(f"subspace_dim must be 64 or 128, got {b}")
     padded_in = pad_in_features(in_features, subspace_dim=b)
 
-    w_np = weight.detach().to(torch.float32).cpu().numpy()
-    if padded_in > in_features:
-        w_np = np.pad(w_np, ((0, 0), (0, padded_in - in_features)), mode="constant")
-
     rng = np.random.default_rng(seed)
     signs_in = rng.choice(np.array([-1, 1], dtype=np.int8), size=padded_in)
-    w_rot = _signed_fwht_np(w_np, signs_in, b, inverse=False)
-
     codec = CPTCTQIRCodec(bits=bits, trellis_depth=trellis_depth, beam_width=beam_width)
 
+    if codec.can_use_gpu_op():
+        try:
+            dev = weight.device if weight.is_cuda else torch.device("cuda")
+            w_t = weight.detach().to(device=dev, dtype=torch.float32)
+            if padded_in > in_features:
+                w_t = torch.cat(
+                    [w_t, torch.zeros((out_features, padded_in - in_features), dtype=torch.float32, device=dev)],
+                    dim=1,
+                )
+            signs_t = torch.from_numpy(signs_in).to(device=dev, dtype=torch.float32)
+            w_rot_t = _signed_fwht_torch(w_t, signs_t, b, inverse=False)
+            del w_t
+
+            if mode == "ldlq" and hessian is not None:
+                h_t = hessian.detach().to(device=dev, dtype=torch.float32)
+                if padded_in > in_features:
+                    h_pad = torch.eye(padded_in, dtype=torch.float32, device=dev)
+                    h_pad[:in_features, :in_features] = h_t
+                    h_t = h_pad
+                h_rot_t = _signed_fwht_torch(h_t, signs_t, b, inverse=False)
+                del h_t
+                h_rot_t = _signed_fwht_torch(h_rot_t.T.contiguous(), signs_t, b, inverse=False).T.contiguous()
+                packed_t, scales_t = _ldlq_group_quantize_gpu(w_rot_t, h_rot_t, codec, b, damp=damp)
+                del h_rot_t, w_rot_t
+            else:
+                tile_rows = TILE_LEN // b
+                n_blocks = (out_features + tile_rows - 1) // tile_rows
+                n_groups = padded_in // b
+                pad_rows = n_blocks * tile_rows - out_features
+                if pad_rows > 0:
+                    w_rot_t = torch.cat(
+                        [w_rot_t, torch.zeros((pad_rows, padded_in), dtype=torch.float32, device=dev)],
+                        dim=0,
+                    )
+                tiles_t = (
+                    w_rot_t.reshape(n_blocks, tile_rows, n_groups, b)
+                    .permute(0, 2, 1, 3)
+                    .contiguous()
+                    .reshape(n_blocks * n_groups, TILE_LEN)
+                )
+                del w_rot_t
+                packed_t, scales_t = codec.encode_tiles_gpu(tiles_t)
+                del tiles_t
+
+            cb = codec.codebook
+            return QuantizedMatrix(
+                out_features=out_features,
+                in_features=in_features,
+                padded_in=padded_in,
+                bits=bits,
+                trellis_depth=trellis_depth,
+                a0=cb.a0,
+                a1=cb.a1,
+                i8_scale=cb.i8_scale,
+                packed=packed_t.reshape(-1).cpu(),
+                tile_scales=scales_t.cpu(),
+                lut_f32=torch.from_numpy(cb.lut_f32.copy()),
+                lut_i8=torch.from_numpy(cb.lut_i8.copy()),
+                lut_e2m5=torch.from_numpy(cb.lut_e2m5.copy()),
+                signs_in=torch.from_numpy(signs_in.copy()),
+                role=role,
+                subspace_dim=b,
+            )
+        except RuntimeError:
+            torch.cuda.empty_cache()
+
+    w_np = weight.detach().cpu().to(torch.float32).numpy()
+    if padded_in > in_features:
+        w_np = np.pad(w_np, ((0, 0), (0, padded_in - in_features)), mode="constant")
+    w_rot = _signed_fwht_np(w_np, signs_in, b, inverse=False)
+
     if mode == "ldlq" and hessian is not None:
-        h_np = hessian.detach().to(torch.float32).cpu().numpy()
+        h_np = hessian.detach().cpu().to(torch.float32).numpy()
         if padded_in > in_features:
             h_pad = np.eye(padded_in, dtype=np.float32)
             h_pad[:in_features, :in_features] = h_np
