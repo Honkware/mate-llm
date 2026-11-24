@@ -51,6 +51,8 @@ DEFAULT_SKIP_NAMES: tuple[str, ...] = (
     "multi_modal_projector",
     "audio_tower",
     "mtp",
+    "drafter",
+    "dspark",
 )
 
 

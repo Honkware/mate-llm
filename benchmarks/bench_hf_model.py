@@ -88,10 +88,19 @@ def apply_nf4_baseline(
     return total_bytes
 
 
-def load_hf_model(model_id: str, dtype: torch.dtype, device: torch.device) -> nn.Module:
+def load_hf_model(
+    model_id: str,
+    dtype: torch.dtype,
+    device: torch.device,
+    trust_remote_code: bool = False,
+) -> nn.Module:
     from transformers import AutoModelForCausalLM
 
-    kwargs = {"dtype": dtype, "low_cpu_mem_usage": True}
+    kwargs = {
+        "dtype": dtype,
+        "low_cpu_mem_usage": True,
+        "trust_remote_code": trust_remote_code,
+    }
     try:
         model = AutoModelForCausalLM.from_pretrained(model_id, **kwargs)
     except ValueError:
@@ -326,6 +335,7 @@ def main() -> None:
     p.add_argument("--kld-chunks", type=int, default=4)
     p.add_argument("--steps", type=int, default=12, help="Trellis-QLoRA fine-tuning steps (0 to skip)")
     p.add_argument("--skip-nf4", action="store_true")
+    p.add_argument("--trust-remote-code", action="store_true")
     p.add_argument("--json-out", type=Path, default=None)
     p.add_argument("--verbose", action="store_true")
     args = p.parse_args()
@@ -349,7 +359,7 @@ def main() -> None:
         f"eval={args.eval_dataset})...",
         flush=True,
     )
-    tok = AutoTokenizer.from_pretrained(args.model)
+    tok = AutoTokenizer.from_pretrained(args.model, trust_remote_code=args.trust_remote_code)
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
 
@@ -366,7 +376,9 @@ def main() -> None:
         layer_filter = None
 
     # 1. Reference unquantized evaluation
-    model = load_hf_model(args.model, dtype=dtype, device=device)
+    model = load_hf_model(
+        args.model, dtype=dtype, device=device, trust_remote_code=args.trust_remote_code
+    )
     ref_res = evaluate_chunks(model, eval_chunks, device=device, kld_chunks=args.kld_chunks)
     ref_ppl = float(ref_res["ppl"])
     ref_log_probs = ref_res["ref_log_probs"]
@@ -417,7 +429,9 @@ def main() -> None:
     qlora_summary = None
 
     for b_idx, bits in enumerate(bits_list):
-        q_model = load_hf_model(args.model, dtype=dtype, device=device)
+        q_model = load_hf_model(
+            args.model, dtype=dtype, device=device, trust_remote_code=args.trust_remote_code
+        )
         t0 = time.perf_counter()
         pol = RoleQuantPolicy(
             dense_bits=bits,
