@@ -160,6 +160,30 @@ Role-based MoE block (8 routed experts at 2-bit CPTC-TQIR, 1 shared expert at 8-
 - Resident 2b + 8b (`pager_bypassed=True`): `1.00 MB` (`6.40x` smaller), `14.29 ms`
 - Paged 2b + 8b (3 of 8 routed experts hot): `0.49 MB` (`12.94x` smaller), `24.94 ms`, `0.0` numerical diff vs resident
 
+### NVIDIA L4 GPU verification (`notebooks/colab_gpu_verify.ipynb`)
+
+Measured on an NVIDIA L4 (`sm_89`, 24 GB VRAM, CUDA 13.0, driver 580.82.07, PyTorch 2.14.1+cu130, Modular MAX 26.7.0; `49/49` pytest passing with zero skips).
+
+`TrellisLinear` 3-bit (`L=10`, batch `M=32`) steady-state GPU latency and temporary VRAM delta vs CPU `libloom.so`:
+
+| Layer / backend | Packed vs FP16 | Fwd err | Bwd err | Fwd ms | Fwd+Bwd ms | Peak VRAM delta |
+|---|---|---:|---:|---:|---:|---:|
+| `1024->2048` (`B=128`): PyTorch CUDA fallback | 801 KB vs 4096 KB | `7.15e-7` | `2.07e-6` | 29.131 | 49.359 | 5.95 MB |
+| `1024->2048` (`B=128`): MAX Mojo GPU op | 801 KB vs 4096 KB | `7.15e-7` | `9.69e-7` | 2.829 | 4.294 | 0.50 MB |
+| `576->1536` (`B=64`): PyTorch CUDA fallback | 338 KB vs 1728 KB | `7.15e-7` | `2.86e-6` | 17.501 | 33.731 | 3.40 MB |
+| `576->1536` (`B=64`): MAX Mojo GPU op | 338 KB vs 1728 KB | `7.15e-7` | `3.34e-6` | 1.821 | 2.504 | 0.33 MB |
+
+Batched GQA 3-bit `IsoQuantKVCache` on L4 (`16 Q / 4 KV`, `d=128`, `T=2048`): `7.64e-8` max diff vs CPU, `2.586 ms` latency (including host-to-device copy of packed KV), `4.88x` compression vs FP16.
+
+Full 30-layer `SmolLM2-135M` on L4 (`L=10`, all 210 decoder linears; reference FP32 PPL `412.170`):
+
+| Variant | Storage (bpw) | Weight mem | PPL | KL vs FP32 | Peak QLoRA VRAM (10 steps, `r=8`) |
+|---|---:|---:|---:|---:|---:|
+| NF4 (`blk=64`) | 4.50 | 56.95 MB | 565.880 | 0.55973 | 724.0 MB (loss `6.56 -> 0.19`) |
+| `loom` 4-bit LDLQ | 4.14 | 52.36 MB (-8.1%) | 448.057 | 0.24103 | - |
+| `loom` 3-bit LDLQ / QLoRA | 3.14 | 39.71 MB (-30.3%) | 807.479 | 0.66514 | 285.3 MB (-60.6%, loss `7.57 -> 0.25`) |
+| `loom` 2-bit QLoRA | 2.14 | 27.05 MB (-52.5%) | - | - | 272.7 MB (-62.3%, loss `11.57 -> 0.28`) |
+
 Reproduce any table from the repository root:
 
 ```bash

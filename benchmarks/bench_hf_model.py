@@ -237,8 +237,12 @@ def _run_qlora_proof(
         torch.cuda.reset_peak_memory_stats()
 
     losses: list[float] = []
+    step_times: list[float] = []
     t_ft0 = time.perf_counter()
     for step in range(steps):
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        t_s0 = time.perf_counter()
         opt.zero_grad()
         if use_trunk:
             hidden = model.model(input_ids=ids).last_hidden_state
@@ -258,18 +262,27 @@ def _run_qlora_proof(
             loss = out.loss
         loss.backward()
         opt.step()
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        step_times.append((time.perf_counter() - t_s0) * 1000.0)
         losses.append(float(loss.detach()))
         if step in (0, steps // 2, steps - 1):
-            print(f"  step {step + 1:2d}/{steps}: loss={losses[-1]:.4f}", flush=True)
+            print(
+                f"  step {step + 1:2d}/{steps}: loss={losses[-1]:.4f} ({step_times[-1]:.1f} ms)",
+                flush=True,
+            )
 
     if device.type == "cuda":
-        torch.cuda.synchronize()
         peak_vram_mb = torch.cuda.max_memory_allocated() / (1024 * 1024)
     else:
         peak_vram_mb = 0.0
     ft_sec = time.perf_counter() - t_ft0
+    steady_ms = (
+        sum(step_times[1:]) / len(step_times[1:]) if len(step_times) > 1 else step_times[0]
+    )
     print(
-        f"Trellis-QLoRA done in {ft_sec:.1f}s | loss {losses[0]:.4f} -> {losses[-1]:.4f}"
+        f"Trellis-QLoRA done in {ft_sec:.1f}s | loss {losses[0]:.4f} -> {losses[-1]:.4f} | "
+        f"steady={steady_ms:.1f} ms/step"
         + (f" | peak VRAM={peak_vram_mb:.1f} MB" if peak_vram_mb > 0 else ""),
         flush=True,
     )
@@ -280,7 +293,8 @@ def _run_qlora_proof(
         "loss_start": round(losses[0], 4),
         "loss_end": round(losses[-1], 4),
         "elapsed_sec": round(ft_sec, 2),
-        "ms_per_step": round(ft_sec * 1000.0 / max(1, steps), 2),
+        "first_step_ms": round(step_times[0], 2),
+        "steady_ms_per_step": round(steady_ms, 2),
         "peak_vram_mb": round(peak_vram_mb, 1),
     }
 
