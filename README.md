@@ -172,11 +172,11 @@ python benchmarks/bench_hf_model.py --model HuggingFaceTB/SmolLM2-135M --layers 
 python benchmarks/bench_moe_kv.py
 ```
 
-## Current limits
+## Scope and design notes
 
 ### CPU C-ABI, MAX GPU ops, and PyTorch GPU fallback
 
-CPU execution runs through `loom/libloom.so` compiled from `mojo/abi.mojo` with no Modular MAX runtime required. On CUDA, ROCm, or Metal tensors, `TrellisLinear` (forward and backward `dX` for both `subspace_dim=64` and `subspace_dim=128`) and batched GQA `IsoQuantKVCache` (`padded_dim <= 256`) dispatch to `max_ops/loom_ops.mojo` when Modular MAX 26.7 (`max.experimental.torch.CustomOpLibrary`) is installed (set `LOOM_DISABLE_MAX_OPS=1` to force the fallback path). When MAX is absent, `TrellisLinear` uses an on-device chunked PyTorch fallback that decodes 64 output rows at a time without materializing the full weight matrix, and fused training ops (`FusedRMSNorm`, `fused_rope`, `fused_swiglu`, `fused_chunked_cross_entropy`) run native or chunked PyTorch device paths. All custom ops register cleanly under MAX 26.7, match `libloom.so` within `1e-6` on CPU, and cross-compile to NVIDIA PTX for `sm_75`, `sm_80`, and `sm_89`; physical GPU throughput has not been benchmarked yet and can be verified on Colab with `notebooks/colab_gpu_verify.ipynb`.
+CPU execution runs through `loom/libloom.so` compiled from `mojo/abi.mojo` with no Modular MAX runtime required, and offline CPTC tile encoding scales across CPU cores (`LOOM_NUM_THREADS`, defaulting to `os.cpu_count()`). On CUDA, ROCm, or Metal tensors, `TrellisLinear` (forward and backward `dX` for both `subspace_dim=64` and `subspace_dim=128`) and batched GQA `IsoQuantKVCache` (`padded_dim <= 256`) dispatch to `max_ops/loom_ops.mojo` when Modular MAX 26.7 (`max.experimental.torch.CustomOpLibrary`) is installed (set `LOOM_DISABLE_MAX_OPS=1` to force the fallback path). When MAX is absent, `TrellisLinear` uses an on-device chunked PyTorch fallback that decodes 64 output rows at a time without materializing the full weight matrix, and fused training ops (`FusedRMSNorm`, `fused_rope`, `fused_swiglu`, `fused_chunked_cross_entropy`) run native or chunked PyTorch device paths. GPU verification and multi-model Colab benchmark notebooks live in `notebooks/colab_gpu_verify.ipynb` and `notebooks/colab_flagship_bench.ipynb`.
 
 ### IsoQuant KV throughput trade-off
 

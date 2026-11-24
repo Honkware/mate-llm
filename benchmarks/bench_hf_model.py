@@ -1,22 +1,23 @@
-"""End-to-end Hugging Face LLM proof: KL divergence, perplexity, and Trellis-QLoRA fine-tuning.
+"""End-to-end Hugging Face LLM benchmark: WikiText-2 PPL, KLD, Top-1 agreement, and Trellis-QLoRA.
 
-Uses HuggingFaceTB/SmolLM2-135M (135M Llama-family model) by default so it runs cleanly
-on CPU, comparing FP32 reference, NF4 4-bit baseline, and loom CPTC-TQIR (2b/3b/4b).
+Supports pure text CausalLMs (SmolLM2, Qwen3, Llama-3) and multimodal VLMs whose language
+backbone is quantized while skipping vision/audio towers (Qwen3.5, Qwen3.8, Gemma 4).
 """
 from __future__ import annotations
 
 import argparse
-import copy
+import gc
+import json
 import math
+from pathlib import Path
 import time
 
-import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from loom.fused import fused_chunked_cross_entropy
-from loom.hf import attach_trellis_qlora, quantize_model
+from loom.hf import DEFAULT_SKIP_NAMES, attach_trellis_qlora, quantize_model
 from loom.moe import RoleQuantPolicy
 
 EVAL_TEXTS = [
@@ -44,25 +45,95 @@ NF4_LEVELS = torch.tensor(
 
 def nf4_quantize_tensor(w: torch.Tensor, block: int = 64) -> torch.Tensor:
     orig_shape = w.shape
-    flat = w.detach().to(torch.float32).reshape(-1, block)
+    orig_dtype = w.dtype
+    levels = NF4_LEVELS.to(device=w.device)
+    flat_all = w.detach().to(torch.float32).reshape(-1)
+    rem = flat_all.numel() % block
+    if rem != 0:
+        flat_all = F.pad(flat_all, (0, block - rem))
+    flat = flat_all.reshape(-1, block)
     amax = flat.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
     wn = flat / amax
-    idx = torch.argmin((wn.unsqueeze(-1) - NF4_LEVELS).abs(), dim=-1)
-    return (NF4_LEVELS[idx] * amax).reshape(orig_shape)
+    # Chunk over blocks to avoid large temporary [N, 16] allocations on 8B-27B layers.
+    out = torch.empty_like(flat)
+    step = 65536
+    for i in range(0, flat.shape[0], step):
+        sub = wn[i : i + step]
+        idx = torch.argmin((sub.unsqueeze(-1) - levels).abs(), dim=-1)
+        out[i : i + step] = levels[idx] * amax[i : i + step]
+    res = out.reshape(-1)[: w.numel()].reshape(orig_shape)
+    return res.to(orig_dtype)
 
 
-def apply_nf4_baseline(model: nn.Module, target_prefix: str) -> int:
+def apply_nf4_baseline(
+    model: nn.Module,
+    target_prefix: str | None = None,
+    layer_filter=None,
+    skip_names: tuple[str, ...] = DEFAULT_SKIP_NAMES,
+) -> int:
     total_bytes = 0
     with torch.no_grad():
         for name, mod in model.named_modules():
-            if isinstance(mod, nn.Linear) and name.startswith(target_prefix):
-                mod.weight.copy_(nf4_quantize_tensor(mod.weight))
-                # NF4 storage: 4 bits/weight + 1 FP32 scale per 64 weights = 4.5 bpw
-                total_bytes += int(mod.weight.numel() * 4.5 / 8)
+            if not isinstance(mod, nn.Linear):
+                continue
+            if any(s in name for s in skip_names):
+                continue
+            if target_prefix is not None and not name.startswith(target_prefix):
+                continue
+            if layer_filter is not None and not layer_filter(name):
+                continue
+            mod.weight.copy_(nf4_quantize_tensor(mod.weight))
+            # NF4 storage: 4 bits/weight + 1 FP32 scale per 64 weights = 4.5 bpw
+            total_bytes += int(mod.weight.numel() * 4.5 / 8)
     return total_bytes
 
 
+def load_hf_model(model_id: str, dtype: torch.dtype, device: torch.device) -> nn.Module:
+    from transformers import AutoModelForCausalLM
+
+    kwargs = {"dtype": dtype, "low_cpu_mem_usage": True}
+    try:
+        model = AutoModelForCausalLM.from_pretrained(model_id, **kwargs)
+    except ValueError:
+        from transformers import AutoModelForImageTextToText
+
+        model = AutoModelForImageTextToText.from_pretrained(model_id, **kwargs)
+    model.eval()
+    return model.to(device)
+
+
+def build_eval_chunks(
+    tok,
+    dataset_name: str,
+    seq_len: int,
+    eval_tokens: int,
+    cal_chunks: int,
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Return (eval_chunks, cal_chunks), each tensor of shape [1, L] on CPU."""
+    if dataset_name == "builtin":
+        enc = tok(EVAL_TEXTS, return_tensors="pt", padding=True, truncation=True, max_length=64)
+        ids = enc["input_ids"]
+        chunks = [ids[i : i + 1] for i in range(ids.shape[0])]
+        return chunks, chunks
+
+    from datasets import load_dataset
+
+    ds_test = load_dataset("wikitext", "wikitext-2-raw-v1", split="test")
+    test_text = "\n\n".join(t for t in ds_test["text"] if t.strip())
+    test_ids = tok(test_text, return_tensors="pt", add_special_tokens=False)["input_ids"][0]
+    n_eval = max(1, min(eval_tokens // seq_len, test_ids.numel() // seq_len))
+    eval_list = [test_ids[i * seq_len : (i + 1) * seq_len].unsqueeze(0) for i in range(n_eval)]
+
+    ds_train = load_dataset("wikitext", "wikitext-2-raw-v1", split="train")
+    train_text = "\n\n".join(t for t in ds_train["text"][:400] if t.strip())
+    train_ids = tok(train_text, return_tensors="pt", add_special_tokens=False)["input_ids"][0]
+    n_cal = max(1, min(cal_chunks, train_ids.numel() // seq_len))
+    cal_list = [train_ids[i * seq_len : (i + 1) * seq_len].unsqueeze(0) for i in range(n_cal)]
+    return eval_list, cal_list
+
+
 def eval_logits_ppl(model: nn.Module, input_ids: torch.Tensor) -> tuple[torch.Tensor, float]:
+    """Single-batch helper kept for compatibility with existing scripts."""
     model.eval()
     with torch.no_grad():
         out = model(input_ids=input_ids)
@@ -80,102 +151,325 @@ def kl_divergence_from_ref(ref_logits: torch.Tensor, test_logits: torch.Tensor) 
     return float(kl.mean())
 
 
-def main() -> None:
-    p = argparse.ArgumentParser()
-    p.add_argument("--model", default="HuggingFaceTB/SmolLM2-135M")
-    p.add_argument("--layers", type=int, default=4, help="Number of leading decoder blocks to quantize")
-    p.add_argument("--bits", type=int, default=3)
-    p.add_argument("--depth", type=int, default=10)
-    p.add_argument("--mode", choices=["mse", "ldlq"], default="ldlq")
-    p.add_argument("--steps", type=int, default=12, help="Trellis-QLoRA fine-tuning steps")
-    args = p.parse_args()
+def evaluate_chunks(
+    model: nn.Module,
+    chunks: list[torch.Tensor],
+    device: torch.device,
+    ref_log_probs: list[torch.Tensor] | None = None,
+    ref_top1: list[torch.Tensor] | None = None,
+    kld_chunks: int = 4,
+) -> dict[str, object]:
+    """Evaluate exact PPL over all chunks plus KLD and Top-1 agreement on the first kld_chunks."""
+    model.eval()
+    total_nll = 0.0
+    total_tok = 0
+    saved_log_probs: list[torch.Tensor] = []
+    saved_top1: list[torch.Tensor] = []
+    kl_sum = 0.0
+    kl_tok = 0
+    top1_match = 0
+    top1_tok = 0
 
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    with torch.no_grad():
+        for idx, chunk in enumerate(chunks):
+            ids = chunk.to(device)
+            logits = model(input_ids=ids).logits[:, :-1, :].to(torch.float32)
+            targets = ids[:, 1:]
+            nll = F.cross_entropy(
+                logits.reshape(-1, logits.shape[-1]),
+                targets.reshape(-1),
+                reduction="sum",
+            )
+            total_nll += float(nll.item())
+            total_tok += int(targets.numel())
 
-    print(f"Loading {args.model}...")
-    tok = AutoTokenizer.from_pretrained(args.model)
-    if tok.pad_token is None:
-        tok.pad_token = tok.eos_token
-    base_model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.float32)
-    base_model.eval()
+            if idx < kld_chunks:
+                q_log = F.log_softmax(logits, dim=-1)
+                q_top1 = logits.argmax(dim=-1)
+                if ref_log_probs is None:
+                    saved_log_probs.append(q_log.to(torch.float16).cpu())
+                    saved_top1.append(q_top1.cpu())
+                else:
+                    p_log = ref_log_probs[idx].to(device=device, dtype=torch.float32)
+                    p = p_log.exp()
+                    kl = torch.sum(p * (p_log - q_log), dim=-1)
+                    kl_sum += float(kl.sum().item())
+                    kl_tok += int(kl.numel())
+                    assert ref_top1 is not None
+                    p_top1 = ref_top1[idx].to(device=device)
+                    top1_match += int((q_top1 == p_top1).sum().item())
+                    top1_tok += int(p_top1.numel())
 
-    enc = tok(EVAL_TEXTS, return_tensors="pt", padding=True, truncation=True, max_length=64)
-    input_ids = enc["input_ids"]
-    ref_logits, ref_ppl = eval_logits_ppl(base_model, input_ids)
-    print(f"Reference FP32 | PPL={ref_ppl:.3f}")
+    ppl = float(math.exp(min(total_nll / max(1, total_tok), 20.0)))
+    res: dict[str, object] = {
+        "ppl": ppl,
+        "eval_tokens": total_tok,
+    }
+    if ref_log_probs is None:
+        res["ref_log_probs"] = saved_log_probs
+        res["ref_top1"] = saved_top1
+    else:
+        res["kl"] = kl_sum / max(1, kl_tok)
+        res["top1_acc"] = (top1_match / max(1, top1_tok)) * 100.0
+    return res
 
-    layer_prefixes = tuple(f"model.layers.{i}." for i in range(args.layers))
 
-    def layer_filter(name: str) -> bool:
-        return name.startswith(layer_prefixes)
-
-    # 1. NF4 4-bit baseline over the exact same layers
-    nf4_model = copy.deepcopy(base_model)
-    nf4_bytes = 0
-    for pref in layer_prefixes:
-        nf4_bytes += apply_nf4_baseline(nf4_model, pref)
-    nf4_logits, nf4_ppl = eval_logits_ppl(nf4_model, input_ids)
-    nf4_kl = kl_divergence_from_ref(ref_logits, nf4_logits)
-    print(
-        f"NF4 4.5bpw     | PPL={nf4_ppl:.3f} | KL={nf4_kl:.5f} | "
-        f"weight_mem={nf4_bytes / (1024 * 1024):.2f} MB"
-    )
-    del nf4_model
-
-    # 2. loom CPTC-TQIR quantization over the same layers
-    q_model = copy.deepcopy(base_model)
-    t0 = time.perf_counter()
-    pol = RoleQuantPolicy(dense_bits=args.bits, trellis_depth=args.depth, compute_mode="fp32")
-    cal_batches = [{"input_ids": input_ids[i : i + 1]} for i in range(input_ids.shape[0])]
-    rep = quantize_model(
-        q_model,
-        policy=pol,
-        mode=args.mode,
-        calibration_batches=cal_batches if args.mode == "ldlq" else None,
-        layer_filter=layer_filter,
-        seed=42,
-    )
-    q_sec = time.perf_counter() - t0
-    q_logits, q_ppl = eval_logits_ppl(q_model, input_ids)
-    q_kl = kl_divergence_from_ref(ref_logits, q_logits)
-    mem_saving_vs_nf4 = (1.0 - rep.quantized_bytes / max(1, nf4_bytes)) * 100.0
-    print(
-        f"loom {args.bits}b ({args.mode}, L={args.depth}) | PPL={q_ppl:.3f} | KL={q_kl:.5f} | "
-        f"weight_mem={rep.quantized_bytes / (1024 * 1024):.2f} MB ({rep.avg_bpw:.2f} bpw, "
-        f"{mem_saving_vs_nf4:+.1f}% vs NF4) | quant_time={q_sec:.1f}s"
-    )
-
-    # 3. Trellis-QLoRA fine-tuning proof using Mojo fused backward dX + fused chunked CE
+def _run_qlora_proof(
+    model: nn.Module,
+    train_ids: torch.Tensor,
+    steps: int,
+    device: torch.device,
+) -> dict[str, object]:
     trainable, qlora_base_bytes = attach_trellis_qlora(
-        q_model, r=8, alpha=16.0, target_suffixes=("q_proj", "v_proj", "down_proj")
+        model, r=8, alpha=16.0, target_suffixes=("q_proj", "v_proj", "down_proj")
     )
-    opt = torch.optim.AdamW([p for p in q_model.parameters() if p.requires_grad], lr=2e-3)
+    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=2e-3)
     print(
-        f"\nTrellis-QLoRA fine-tune ({args.steps} steps, trainable={trainable:,} params, "
-        f"frozen_base={qlora_base_bytes / (1024 * 1024):.2f} MB)"
+        f"\nTrellis-QLoRA fine-tune ({steps} steps, trainable={trainable:,} params, "
+        f"frozen_base={qlora_base_bytes / (1024 * 1024):.2f} MB)",
+        flush=True,
     )
 
-    train_ids = input_ids[:2, :32]
-    lm_w = q_model.lm_head.weight.detach()
+    ids = train_ids.to(device)
+    use_trunk = hasattr(model, "model") and hasattr(model, "lm_head") and isinstance(model.lm_head, nn.Linear)
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+
     losses: list[float] = []
     t_ft0 = time.perf_counter()
-    for step in range(args.steps):
+    for step in range(steps):
         opt.zero_grad()
-        # Run transformer trunk to get final hidden states, then Mojo fused chunked CE.
-        hidden = q_model.model(input_ids=train_ids).last_hidden_state
-        loss = fused_chunked_cross_entropy(
-            hidden[:, :-1, :].contiguous(),
-            lm_w,
-            train_ids[:, 1:].contiguous(),
-            chunk_size=16,
-        )
+        if use_trunk:
+            hidden = model.model(input_ids=ids).last_hidden_state
+            lm_w = model.lm_head.weight.detach()
+            if hidden.shape[-1] == lm_w.shape[-1]:
+                loss = fused_chunked_cross_entropy(
+                    hidden[:, :-1, :].contiguous(),
+                    lm_w,
+                    ids[:, 1:].contiguous(),
+                    chunk_size=16,
+                )
+            else:
+                out = model(input_ids=ids, labels=ids)
+                loss = out.loss
+        else:
+            out = model(input_ids=ids, labels=ids)
+            loss = out.loss
         loss.backward()
         opt.step()
         losses.append(float(loss.detach()))
-        if step in (0, args.steps // 2, args.steps - 1):
-            print(f"  step {step + 1:2d}/{args.steps}: loss={losses[-1]:.4f}")
+        if step in (0, steps // 2, steps - 1):
+            print(f"  step {step + 1:2d}/{steps}: loss={losses[-1]:.4f}", flush=True)
+
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+        peak_vram_mb = torch.cuda.max_memory_allocated() / (1024 * 1024)
+    else:
+        peak_vram_mb = 0.0
     ft_sec = time.perf_counter() - t_ft0
-    print(f"Trellis-QLoRA done in {ft_sec:.1f}s | loss {losses[0]:.4f} -> {losses[-1]:.4f}")
+    print(
+        f"Trellis-QLoRA done in {ft_sec:.1f}s | loss {losses[0]:.4f} -> {losses[-1]:.4f}"
+        + (f" | peak VRAM={peak_vram_mb:.1f} MB" if peak_vram_mb > 0 else ""),
+        flush=True,
+    )
+    return {
+        "steps": steps,
+        "trainable_params": trainable,
+        "frozen_base_mb": round(qlora_base_bytes / (1024 * 1024), 2),
+        "loss_start": round(losses[0], 4),
+        "loss_end": round(losses[-1], 4),
+        "elapsed_sec": round(ft_sec, 2),
+        "ms_per_step": round(ft_sec * 1000.0 / max(1, steps), 2),
+        "peak_vram_mb": round(peak_vram_mb, 1),
+    }
+
+
+def _parse_dtype(name: str) -> torch.dtype:
+    return {
+        "float32": torch.float32,
+        "bfloat16": torch.bfloat16,
+        "float16": torch.float16,
+    }[name]
+
+
+def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument("--model", default="HuggingFaceTB/SmolLM2-135M")
+    p.add_argument("--layers", type=int, default=4, help="Leading decoder blocks to quantize (0 = all)")
+    p.add_argument("--bits", type=int, default=3, help="Single bitwidth when --bits-list is not given")
+    p.add_argument("--bits-list", default="", help="Comma-separated bitwidths, e.g. '4,3,2'")
+    p.add_argument("--routed-bits", type=int, default=2, help="Bitwidth for MoE routed experts")
+    p.add_argument("--depth", type=int, default=10)
+    p.add_argument("--beam", type=int, default=0)
+    p.add_argument("--mode", choices=["mse", "ldlq"], default="ldlq")
+    p.add_argument("--dtype", choices=["float32", "bfloat16", "float16"], default="float32")
+    p.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
+    p.add_argument("--eval-dataset", choices=["builtin", "wikitext2"], default="builtin")
+    p.add_argument("--seq-len", type=int, default=512)
+    p.add_argument("--eval-tokens", type=int, default=4096)
+    p.add_argument("--cal-chunks", type=int, default=8)
+    p.add_argument("--kld-chunks", type=int, default=4)
+    p.add_argument("--steps", type=int, default=12, help="Trellis-QLoRA fine-tuning steps (0 to skip)")
+    p.add_argument("--skip-nf4", action="store_true")
+    p.add_argument("--json-out", type=Path, default=None)
+    p.add_argument("--verbose", action="store_true")
+    args = p.parse_args()
+
+    from transformers import AutoTokenizer
+
+    device = (
+        torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if args.device == "auto"
+        else torch.device(args.device)
+    )
+    dtype = _parse_dtype(args.dtype)
+    bits_list = (
+        [int(x.strip()) for x in args.bits_list.split(",") if x.strip()]
+        if args.bits_list
+        else [args.bits]
+    )
+
+    print(
+        f"Loading {args.model} (dtype={args.dtype}, device={device}, layers={args.layers or 'all'}, "
+        f"eval={args.eval_dataset})...",
+        flush=True,
+    )
+    tok = AutoTokenizer.from_pretrained(args.model)
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token
+
+    eval_chunks, cal_chunks = build_eval_chunks(
+        tok, args.eval_dataset, args.seq_len, args.eval_tokens, args.cal_chunks
+    )
+
+    if args.layers > 0:
+        markers = tuple(f".layers.{i}." for i in range(args.layers))
+
+        def layer_filter(name: str) -> bool:
+            return any(m in name for m in markers)
+    else:
+        layer_filter = None
+
+    # 1. Reference unquantized evaluation
+    model = load_hf_model(args.model, dtype=dtype, device=device)
+    ref_res = evaluate_chunks(model, eval_chunks, device=device, kld_chunks=args.kld_chunks)
+    ref_ppl = float(ref_res["ppl"])
+    ref_log_probs = ref_res["ref_log_probs"]
+    ref_top1 = ref_res["ref_top1"]
+    print(f"Reference {args.dtype.upper():8s} | PPL={ref_ppl:.3f} (tokens={ref_res['eval_tokens']})", flush=True)
+
+    summary: dict[str, object] = {
+        "model": args.model,
+        "dtype": args.dtype,
+        "device": str(device),
+        "layers": args.layers or "all",
+        "eval_dataset": args.eval_dataset,
+        "eval_tokens": ref_res["eval_tokens"],
+        "reference_ppl": round(ref_ppl, 4),
+        "variants": [],
+    }
+
+    nf4_bytes = 0
+    if not args.skip_nf4:
+        nf4_bytes = apply_nf4_baseline(model, layer_filter=layer_filter)
+        nf4_res = evaluate_chunks(
+            model, eval_chunks, device=device,
+            ref_log_probs=ref_log_probs, ref_top1=ref_top1, kld_chunks=args.kld_chunks,
+        )
+        print(
+            f"NF4 4.50 bpw       | PPL={nf4_res['ppl']:.3f} | KL={nf4_res['kl']:.5f} | "
+            f"Top1={nf4_res['top1_acc']:.2f}% | weight_mem={nf4_bytes / (1024 * 1024):.2f} MB",
+            flush=True,
+        )
+        summary["variants"].append(
+            {
+                "name": "NF4 (blk=64)",
+                "bpw": 4.50,
+                "weight_mb": round(nf4_bytes / (1024 * 1024), 2),
+                "ppl": round(float(nf4_res["ppl"]), 4),
+                "kl": round(float(nf4_res["kl"]), 6),
+                "top1_acc": round(float(nf4_res["top1_acc"]), 2),
+            }
+        )
+
+    del model
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    # 2. loom CPTC-TQIR evaluation for each requested bitwidth (reloading fresh from cache per bitwidth)
+    cal_batches = [{"input_ids": c.to(device)} for c in cal_chunks]
+    qlora_summary = None
+
+    for b_idx, bits in enumerate(bits_list):
+        q_model = load_hf_model(args.model, dtype=dtype, device=device)
+        t0 = time.perf_counter()
+        pol = RoleQuantPolicy(
+            dense_bits=bits,
+            routed_expert_bits=min(bits, args.routed_bits),
+            trellis_depth=args.depth,
+            beam_width=args.beam,
+            compute_mode="fp32",
+        )
+        rep = quantize_model(
+            q_model,
+            policy=pol,
+            mode=args.mode,
+            calibration_batches=cal_batches if args.mode == "ldlq" else None,
+            layer_filter=layer_filter,
+            seed=42,
+            verbose=args.verbose,
+        )
+        q_sec = time.perf_counter() - t0
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        q_res = evaluate_chunks(
+            q_model, eval_chunks, device=device,
+            ref_log_probs=ref_log_probs, ref_top1=ref_top1, kld_chunks=args.kld_chunks,
+        )
+        vs_nf4 = (
+            f", {(1.0 - rep.quantized_bytes / max(1, nf4_bytes)) * 100.0:+.1f}% vs NF4"
+            if nf4_bytes > 0
+            else ""
+        )
+        print(
+            f"loom {bits}b ({args.mode}, L={args.depth}) | PPL={q_res['ppl']:.3f} | "
+            f"KL={q_res['kl']:.5f} | Top1={q_res['top1_acc']:.2f}% | "
+            f"weight_mem={rep.quantized_bytes / (1024 * 1024):.2f} MB "
+            f"({rep.avg_bpw:.2f} bpw{vs_nf4}) | quant_time={q_sec:.1f}s | roles={rep.by_role}",
+            flush=True,
+        )
+        summary["variants"].append(
+            {
+                "name": f"loom {bits}b ({args.mode}, L={args.depth})",
+                "bits": bits,
+                "bpw": round(rep.avg_bpw, 3),
+                "weight_mb": round(rep.quantized_bytes / (1024 * 1024), 2),
+                "ppl": round(float(q_res["ppl"]), 4),
+                "kl": round(float(q_res["kl"]), 6),
+                "top1_acc": round(float(q_res["top1_acc"]), 2),
+                "quant_sec": round(q_sec, 1),
+                "layers_quantized": rep.layers_quantized,
+                "by_role": rep.by_role,
+            }
+        )
+
+        # Run Trellis-QLoRA proof on the last bitwidth (or only bitwidth) if steps > 0.
+        if args.steps > 0 and b_idx == len(bits_list) - 1:
+            train_ids = torch.cat(eval_chunks[:2], dim=0)[:, :32] if len(eval_chunks) >= 2 else eval_chunks[0][:, :32]
+            qlora_summary = _run_qlora_proof(q_model, train_ids, args.steps, device)
+            summary["qlora"] = qlora_summary
+
+        del q_model
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        print(f"\nSaved JSON summary to {args.json_out}", flush=True)
 
 
 if __name__ == "__main__":
