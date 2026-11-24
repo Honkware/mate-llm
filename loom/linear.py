@@ -341,7 +341,9 @@ class TrellisLinear(nn.Module):
         )
 
         if bias is not None:
-            self.bias = nn.Parameter(bias.detach().clone(), requires_grad=False)
+            self.bias = nn.Parameter(
+                bias.detach().to(device=qm.packed.device).clone(), requires_grad=False
+            )
         else:
             self.register_parameter("bias", None)
 

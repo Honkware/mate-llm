@@ -126,3 +126,50 @@ def test_state_table_is_zero_centered_across_trellis_depths():
         st = decode_state_table(cb)
         assert abs(float(st.mean())) < 0.05
         assert 0.90 < float(st.std()) < 1.10
+
+
+def test_multithreaded_tile_encode_and_decode_are_bit_exact(monkeypatch):
+    rng = np.random.default_rng(77)
+    tiles = rng.standard_normal((320, 256)).astype(np.float32)
+    codec = CPTCTQIRCodec(bits=3, trellis_depth=10)
+
+    monkeypatch.setenv("LOOM_NUM_THREADS", "1")
+    p1, s1 = codec.encode_tiles(tiles)
+    d1 = codec.decode_tiles(p1, s1)
+
+    monkeypatch.setenv("LOOM_NUM_THREADS", "4")
+    p4, s4 = codec.encode_tiles(tiles)
+    d4 = codec.decode_tiles(p4, s4)
+
+    assert np.array_equal(p1, p4)
+    assert np.array_equal(s1, s4)
+    assert np.array_equal(d1, d4)
+
+
+def test_collect_hessians_deduplicates_shared_inputs():
+    from loom.hf import collect_hessians
+
+    class SharedInputBlock(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q_proj = torch.nn.Linear(64, 64, bias=False)
+            self.k_proj = torch.nn.Linear(64, 64, bias=False)
+            self.v_proj = torch.nn.Linear(64, 64, bias=False)
+            self.o_proj = torch.nn.Linear(64, 64, bias=False)
+
+        def forward(self, x):
+            y = self.q_proj(x) + self.k_proj(x) + self.v_proj(x)
+            return self.o_proj(y)
+
+    torch.manual_seed(3)
+    mod = SharedInputBlock()
+    batches = [torch.randn(2, 8, 64) for _ in range(3)]
+    hs = collect_hessians(mod, batches, {"q_proj", "k_proj", "v_proj", "o_proj"})
+    assert hs["q_proj"] is hs["k_proj"]
+    assert hs["q_proj"] is hs["v_proj"]
+    assert hs["o_proj"] is not hs["q_proj"]
+
+    x_all = torch.cat([b.reshape(-1, 64) for b in batches], dim=0)
+    expected = (x_all.T @ x_all) / x_all.shape[0]
+    assert torch.allclose(hs["q_proj"], expected, atol=1e-5, rtol=1e-5)
+

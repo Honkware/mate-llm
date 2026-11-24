@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import time
 from typing import Callable, Iterable
 
 import torch
@@ -38,26 +39,66 @@ def _set_submodule(root: nn.Module, path: str, new_mod: nn.Module) -> None:
     setattr(parent, parts[-1], new_mod)
 
 
+DEFAULT_SKIP_NAMES: tuple[str, ...] = (
+    "lm_head",
+    "embed_tokens",
+    "wte",
+    "wpe",
+    "vision_tower",
+    "vision_model",
+    "visual",
+    "mm_projector",
+    "multi_modal_projector",
+    "audio_tower",
+    "mtp",
+)
+
+
 def collect_hessians(
     model: nn.Module,
     calibration_batches: Iterable[dict[str, torch.Tensor] | torch.Tensor],
     target_names: set[str],
 ) -> dict[str, torch.Tensor]:
-    """Run forward hooks to accumulate per-layer input Hessians H = (1/N) X^T X."""
-    sums: dict[str, torch.Tensor] = {}
-    counts: dict[str, int] = {}
+    """Run forward hooks to accumulate per-layer input Hessians H = (1/N) X^T X.
+
+    Layers that receive the exact same input tensor in a batch (e.g. q/k/v or gate/up)
+    share a single Gram matrix to cut calibration memory and compute by >2x.
+    """
+    group_sums: dict[int, torch.Tensor] = {}
+    group_counts: dict[int, int] = {}
+    name_to_group: dict[str, int] = {}
+    batch_ptr_to_group: dict[tuple[int, int], int] = {}
+    next_group_id = 0
     handles = []
 
     def make_hook(layer_name: str):
         def _hook(_mod: nn.Module, inp: tuple[torch.Tensor, ...], _out: torch.Tensor) -> None:
-            x = inp[0].detach().to(torch.float32).reshape(-1, inp[0].shape[-1])
-            gram = x.T @ x
-            if layer_name not in sums:
-                sums[layer_name] = gram.cpu()
-                counts[layer_name] = x.shape[0]
+            nonlocal next_group_id
+            t = inp[0].detach()
+            key = (t.data_ptr(), t.numel())
+            gid = name_to_group.get(layer_name)
+            if gid is None:
+                existing = batch_ptr_to_group.get(key)
+                if existing is not None:
+                    name_to_group[layer_name] = existing
+                    return
+                gid = next_group_id
+                next_group_id += 1
+                name_to_group[layer_name] = gid
+                batch_ptr_to_group[key] = gid
             else:
-                sums[layer_name] += gram.cpu()
-                counts[layer_name] += x.shape[0]
+                if batch_ptr_to_group.get(key) == gid:
+                    return
+                batch_ptr_to_group[key] = gid
+
+            x = t.to(torch.float32).reshape(-1, t.shape[-1])
+            gram = (x.T @ x).cpu()
+            if gid not in group_sums:
+                group_sums[gid] = gram
+                group_counts[gid] = x.shape[0]
+            else:
+                group_sums[gid] += gram
+                group_counts[gid] += x.shape[0]
         return _hook
 
     for name, mod in model.named_modules():
@@ -69,6 +110,7 @@ def collect_hessians(
     try:
         with torch.no_grad():
             for batch in calibration_batches:
+                batch_ptr_to_group.clear()
                 if isinstance(batch, dict):
                     model(**batch)
                 else:
@@ -78,7 +120,11 @@ def collect_hessians(
             h.remove()
         model.train(was_training)
 
-    return {k: sums[k] / float(max(1, counts[k])) for k in sums}
+    group_h = {
+        gid: group_sums[gid] / float(max(1, group_counts[gid]))
+        for gid in group_sums
+    }
+    return {name: group_h[gid] for name, gid in name_to_group.items() if gid in group_h}
 
 
 def quantize_model(
@@ -86,9 +132,10 @@ def quantize_model(
     policy: RoleQuantPolicy | None = None,
     mode: str = "mse",
     calibration_batches: Iterable[dict[str, torch.Tensor] | torch.Tensor] | None = None,
-    skip_names: tuple[str, ...] = ("lm_head", "embed_tokens", "wte", "wpe"),
+    skip_names: tuple[str, ...] = DEFAULT_SKIP_NAMES,
     layer_filter: Callable[[str], bool] | None = None,
     seed: int = 0,
+    verbose: bool = False,
 ) -> QuantReport:
     """Replace eligible nn.Linear layers in-place using role-based CPTC-TQIR / INT8."""
     pol = policy or RoleQuantPolicy()
@@ -108,16 +155,29 @@ def quantize_model(
 
     hessians: dict[str, torch.Tensor] = {}
     if mode == "ldlq" and calibration_batches is not None:
+        t_h0 = time.perf_counter()
         hessians = collect_hessians(model, calibration_batches, {n for n, _, _ in targets})
+        if verbose:
+            uniq = len({id(v) for v in hessians.values()})
+            print(
+                f"  collected Hessians for {len(hessians)} layers ({uniq} unique) "
+                f"in {time.perf_counter() - t_h0:.1f}s",
+                flush=True,
+            )
 
     orig_bytes = 0
     quant_bytes = 0
     by_role: dict[str, int] = {}
+    t_q0 = time.perf_counter()
+    n_total = len(targets)
+    log_every = max(1, n_total // 10)
 
     for idx, (name, lin, role) in enumerate(targets):
         # Measure FP16 baseline bytes (2 bytes/param) matching standard LLM serving.
         orig_bytes += lin.weight.numel() * 2
+        orig_dev = lin.weight.device
         by_role[role] = by_role.get(role, 0) + 1
+        hess = hessians.pop(name, None)
 
         if role == "shared_expert" and pol.shared_expert_bits >= 8:
             repl: nn.Module = Int8Linear.from_linear(lin)
@@ -129,7 +189,7 @@ def quantize_model(
                 bits=bits,
                 trellis_depth=pol.trellis_depth,
                 mode=mode,
-                hessian=hessians.get(name),
+                hessian=hess,
                 beam_width=pol.beam_width,
                 seed=seed + idx,
                 role=role,
@@ -137,10 +197,20 @@ def quantize_model(
             )
             quant_bytes += repl.weight_bytes()
 
+        if orig_dev.type != "cpu":
+            repl = repl.to(orig_dev)
         _set_submodule(model, name, repl)
+        del hess
+
+        if verbose and ((idx + 1) % log_every == 0 or (idx + 1) == n_total):
+            elapsed = time.perf_counter() - t_q0
+            print(
+                f"  [{idx + 1:4d}/{n_total}] {name} ({elapsed:.1f}s elapsed)",
+                flush=True,
+            )
 
     return QuantReport(
-        layers_quantized=len(targets),
+        layers_quantized=n_total,
         original_bytes=orig_bytes,
         quantized_bytes=quant_bytes,
         by_role=by_role,

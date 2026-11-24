@@ -1,8 +1,10 @@
 """Offline CPTC-TQIR quantizer (data-free MSE & Hessian-aware LDLQ) + Safetensors I/O."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -16,6 +18,28 @@ from .cptc import CPTCCodebook, make_codebook
 
 SUBSPACE_DIM = 128
 TILE_LEN = 256  # Always 256 weights per CPTC tile: 2x128 for B=128, 4x64 for B=64.
+_TILE_POOL: ThreadPoolExecutor | None = None
+_TILE_POOL_WORKERS = 0
+
+
+def _num_encode_workers() -> int:
+    env = os.environ.get("LOOM_NUM_THREADS")
+    if env is not None:
+        try:
+            return max(1, int(env))
+        except ValueError:
+            pass
+    return max(1, min(32, os.cpu_count() or 1))
+
+
+def _get_tile_pool(workers: int) -> ThreadPoolExecutor:
+    global _TILE_POOL, _TILE_POOL_WORKERS
+    if _TILE_POOL is None or _TILE_POOL_WORKERS != workers:
+        if _TILE_POOL is not None:
+            _TILE_POOL.shutdown(wait=False)
+        _TILE_POOL = ThreadPoolExecutor(max_workers=workers)
+        _TILE_POOL_WORKERS = workers
+    return _TILE_POOL
 
 
 class TrellisCodec(Protocol):
@@ -54,19 +78,41 @@ class CPTCTQIRCodec:
         packed = np.zeros((num_tiles, bpt), dtype=np.uint8)
         scales = np.zeros((num_tiles,), dtype=np.float32)
         lib = get_lib()
-        lib.loom_cptc_encode_tiles(
-            np_ptr(w),
-            np_ptr(self.codebook.lut_f32),
-            np_ptr(packed),
-            np_ptr(scales),
-            num_tiles,
-            TILE_LEN,
-            self.codebook.bits,
-            self.codebook.trellis_depth,
-            self.codebook.a0,
-            self.codebook.a1,
-            self.beam_width,
-        )
+        lut_ptr = np_ptr(self.codebook.lut_f32)
+        bits = self.codebook.bits
+        depth = self.codebook.trellis_depth
+        a0 = self.codebook.a0
+        a1 = self.codebook.a1
+        beam = self.beam_width
+
+        def _encode_chunk(lo: int, hi: int) -> None:
+            lib.loom_cptc_encode_tiles(
+                np_ptr(w[lo:hi]),
+                lut_ptr,
+                np_ptr(packed[lo:hi]),
+                np_ptr(scales[lo:hi]),
+                hi - lo,
+                TILE_LEN,
+                bits,
+                depth,
+                a0,
+                a1,
+                beam,
+            )
+
+        workers = _num_encode_workers()
+        if workers <= 1 or num_tiles < 32:
+            _encode_chunk(0, num_tiles)
+        else:
+            n_chunks = min(workers * 2, max(1, num_tiles // 16))
+            chunk_sz = (num_tiles + n_chunks - 1) // n_chunks
+            pool = _get_tile_pool(workers)
+            futs = [
+                pool.submit(_encode_chunk, lo, min(num_tiles, lo + chunk_sz))
+                for lo in range(0, num_tiles, chunk_sz)
+            ]
+            for fut in futs:
+                fut.result()
         return packed, scales
 
     def decode_tiles(self, packed: np.ndarray, scales: np.ndarray) -> np.ndarray:
@@ -75,18 +121,38 @@ class CPTCTQIRCodec:
         num_tiles = p.shape[0]
         out = np.zeros((num_tiles, TILE_LEN), dtype=np.float32)
         lib = get_lib()
-        lib.loom_cptc_decode_tiles_f32(
-            np_ptr(p),
-            np_ptr(sc),
-            np_ptr(self.codebook.lut_f32),
-            np_ptr(out),
-            num_tiles,
-            TILE_LEN,
-            self.codebook.bits,
-            self.codebook.trellis_depth,
-            self.codebook.a0,
-            self.codebook.a1,
-        )
+        lut_ptr = np_ptr(self.codebook.lut_f32)
+        bits = self.codebook.bits
+        depth = self.codebook.trellis_depth
+        a0 = self.codebook.a0
+        a1 = self.codebook.a1
+
+        def _decode_chunk(lo: int, hi: int) -> None:
+            lib.loom_cptc_decode_tiles_f32(
+                np_ptr(p[lo:hi]),
+                np_ptr(sc[lo:hi]),
+                lut_ptr,
+                np_ptr(out[lo:hi]),
+                hi - lo,
+                TILE_LEN,
+                bits,
+                depth,
+                a0,
+                a1,
+            )
+
+        workers = _num_encode_workers()
+        if workers <= 1 or num_tiles < 256:
+            _decode_chunk(0, num_tiles)
+        else:
+            chunk_sz = (num_tiles + workers - 1) // workers
+            pool = _get_tile_pool(workers)
+            futs = [
+                pool.submit(_decode_chunk, lo, min(num_tiles, lo + chunk_sz))
+                for lo in range(0, num_tiles, chunk_sz)
+            ]
+            for fut in futs:
+                fut.result()
         return out
 
 
@@ -191,17 +257,42 @@ def _ldlq_group_quantize(
     else:
         w_work = w_rot.copy()
 
-    h = hessian_rot.astype(np.float64, copy=True)
-    diag_mean = float(np.mean(np.diag(h)))
-    if diag_mean <= 0.0:
-        diag_mean = 1.0
-    h[np.diag_indices_from(h)] += damp * diag_mean
-
+    # Compute Cholesky + upper-triangular inverse R^-1 once (uses GPU when available for large K).
+    dev = torch.device("cuda") if (torch.cuda.is_available() and padded_in >= 1024) else torch.device("cpu")
     try:
-        r_mat = np.linalg.cholesky(h).T
-    except np.linalg.LinAlgError:
-        h[np.diag_indices_from(h)] += 0.1 * diag_mean
-        r_mat = np.linalg.cholesky(h).T
+        h_t = torch.from_numpy(hessian_rot).to(device=dev, dtype=torch.float64)
+        diag_mean = float(h_t.diagonal().mean().item())
+        if diag_mean <= 0.0:
+            diag_mean = 1.0
+        idx = torch.arange(padded_in, device=dev)
+        h_t[idx, idx] += damp * diag_mean
+        try:
+            l_mat = torch.linalg.cholesky(h_t)
+        except RuntimeError:
+            h_t[idx, idx] += 0.1 * diag_mean
+            l_mat = torch.linalg.cholesky(h_t)
+        r_t = l_mat.T.contiguous()
+        eye = torch.eye(padded_in, device=dev, dtype=torch.float64)
+        r_inv_t = torch.linalg.solve_triangular(r_t, eye, upper=True)
+        r_mat = r_t.cpu().numpy()
+        r_inv = r_inv_t.cpu().numpy()
+        del h_t, l_mat, r_t, eye, r_inv_t
+    except RuntimeError:
+        h_t = torch.from_numpy(hessian_rot).to(dtype=torch.float64)
+        diag_mean = float(h_t.diagonal().mean().item())
+        if diag_mean <= 0.0:
+            diag_mean = 1.0
+        idx = torch.arange(padded_in)
+        h_t[idx, idx] += damp * diag_mean
+        try:
+            l_mat = torch.linalg.cholesky(h_t)
+        except RuntimeError:
+            h_t[idx, idx] += 0.1 * diag_mean
+            l_mat = torch.linalg.cholesky(h_t)
+        r_t = l_mat.T.contiguous()
+        eye = torch.eye(padded_in, dtype=torch.float64)
+        r_inv = torch.linalg.solve_triangular(r_t, eye, upper=True).numpy()
+        r_mat = r_t.numpy()
 
     bpt = (TILE_LEN * codec.codebook.bits) // 8
     packed_grid = np.zeros((n_blocks, n_groups, bpt), dtype=np.uint8)
@@ -219,9 +310,8 @@ def _ldlq_group_quantize(
         if g > 0:
             dec_g = codec.decode_tiles(p_g, s_g).reshape(n_blocks * tile_rows, subspace_dim)
             err_g = (block - dec_g).astype(np.float64)
-            r_prev = r_mat[:c0, :c0]
-            r_cross = r_mat[:c0, c0:c1]
-            fb = np.linalg.solve(r_prev, r_cross).T
+            # Block identity for upper-triangular R: R_00^-1 R_01 = -(R^-1)_01 R_11.
+            fb = -(r_inv[:c0, c0:c1] @ r_mat[c0:c1, c0:c1]).T
             w_work[:, :c0] += (err_g @ fb).astype(np.float32)
 
     return (
