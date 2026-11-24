@@ -11,6 +11,7 @@ from typing import BinaryIO
 import numpy as np
 import torch
 
+from ._gguf_tables import KSIGNS_IQ2XS, KVALUES_FP4_E2M1, KVALUES_IQ4NL, get_iq_grid
 from .hf import QuantReport
 from .moe import RoleQuantPolicy, classify_module_role
 from .quantize import QuantizedMatrix, quantize_matrix, save_checkpoint
@@ -37,22 +38,76 @@ GGML_TYPE_F16 = 1
 GGML_TYPE_Q4_0 = 2
 GGML_TYPE_Q4_1 = 3
 GGML_TYPE_Q5_0 = 6
+GGML_TYPE_Q5_1 = 7
 GGML_TYPE_Q8_0 = 8
+GGML_TYPE_Q8_1 = 9
+GGML_TYPE_Q2_K = 10
+GGML_TYPE_Q3_K = 11
 GGML_TYPE_Q4_K = 12
+GGML_TYPE_Q5_K = 13
 GGML_TYPE_Q6_K = 14
+GGML_TYPE_Q8_K = 15
+GGML_TYPE_IQ2_XXS = 16
+GGML_TYPE_IQ2_XS = 17
+GGML_TYPE_IQ3_XXS = 18
+GGML_TYPE_IQ1_S = 19
+GGML_TYPE_IQ4_NL = 20
+GGML_TYPE_IQ3_S = 21
+GGML_TYPE_IQ2_S = 22
+GGML_TYPE_IQ4_XS = 23
+GGML_TYPE_I8 = 24
+GGML_TYPE_I16 = 25
+GGML_TYPE_I32 = 26
+GGML_TYPE_I64 = 27
+GGML_TYPE_F64 = 28
+GGML_TYPE_IQ1_M = 29
 GGML_TYPE_BF16 = 30
+GGML_TYPE_TQ1_0 = 34
+GGML_TYPE_TQ2_0 = 35
+GGML_TYPE_MXFP4 = 39
+GGML_TYPE_NVFP4 = 40
+GGML_TYPE_Q1_0 = 41
+GGML_TYPE_Q2_0 = 42
+GGML_TYPE_F8_E4M3 = 43
 
-# (name, block_elems, block_bytes) matching ggml/src/ggml-quants.c layouts.
+# (name, block_elems, block_bytes) matching ggml/src/ggml-common.h layouts.
 _GGML_TYPE_SPECS: dict[int, tuple[str, int, int]] = {
     GGML_TYPE_F32: ("F32", 1, 4),
     GGML_TYPE_F16: ("F16", 1, 2),
     GGML_TYPE_Q4_0: ("Q4_0", 32, 18),
     GGML_TYPE_Q4_1: ("Q4_1", 32, 20),
     GGML_TYPE_Q5_0: ("Q5_0", 32, 22),
+    GGML_TYPE_Q5_1: ("Q5_1", 32, 24),
     GGML_TYPE_Q8_0: ("Q8_0", 32, 34),
+    GGML_TYPE_Q8_1: ("Q8_1", 32, 36),
+    GGML_TYPE_Q2_K: ("Q2_K", 256, 84),
+    GGML_TYPE_Q3_K: ("Q3_K", 256, 110),
     GGML_TYPE_Q4_K: ("Q4_K", 256, 144),
+    GGML_TYPE_Q5_K: ("Q5_K", 256, 176),
     GGML_TYPE_Q6_K: ("Q6_K", 256, 210),
+    GGML_TYPE_Q8_K: ("Q8_K", 256, 292),
+    GGML_TYPE_IQ2_XXS: ("IQ2_XXS", 256, 66),
+    GGML_TYPE_IQ2_XS: ("IQ2_XS", 256, 74),
+    GGML_TYPE_IQ3_XXS: ("IQ3_XXS", 256, 98),
+    GGML_TYPE_IQ1_S: ("IQ1_S", 256, 50),
+    GGML_TYPE_IQ4_NL: ("IQ4_NL", 32, 18),
+    GGML_TYPE_IQ3_S: ("IQ3_S", 256, 110),
+    GGML_TYPE_IQ2_S: ("IQ2_S", 256, 82),
+    GGML_TYPE_IQ4_XS: ("IQ4_XS", 256, 136),
+    GGML_TYPE_I8: ("I8", 1, 1),
+    GGML_TYPE_I16: ("I16", 1, 2),
+    GGML_TYPE_I32: ("I32", 1, 4),
+    GGML_TYPE_I64: ("I64", 1, 8),
+    GGML_TYPE_F64: ("F64", 1, 8),
+    GGML_TYPE_IQ1_M: ("IQ1_M", 256, 56),
     GGML_TYPE_BF16: ("BF16", 1, 2),
+    GGML_TYPE_TQ1_0: ("TQ1_0", 256, 54),
+    GGML_TYPE_TQ2_0: ("TQ2_0", 256, 66),
+    GGML_TYPE_MXFP4: ("MXFP4", 32, 17),
+    GGML_TYPE_NVFP4: ("NVFP4", 64, 36),
+    GGML_TYPE_Q1_0: ("Q1_0", 128, 18),
+    GGML_TYPE_Q2_0: ("Q2_0", 64, 18),
+    GGML_TYPE_F8_E4M3: ("F8_E4M3", 1, 1),
 }
 
 _SUPPORTED_TYPES_STR = ", ".join(f"{lbl}={tid}" for tid, (lbl, _, _) in _GGML_TYPE_SPECS.items())
@@ -151,6 +206,66 @@ class GGUFTensorInfo:
         return (n // block_elems) * block_bytes
 
 
+def _unpack_k4_scales(s: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Unpack 8 6-bit scales and 8 6-bit mins from 12 bytes (ggml get_scale_min_k4)."""
+    n_blocks = s.shape[0]
+    sc = np.empty((n_blocks, 8), dtype=np.float32)
+    m = np.empty((n_blocks, 8), dtype=np.float32)
+    sc[:, 0:4] = s[:, 0:4] & 0x3F
+    m[:, 0:4] = s[:, 4:8] & 0x3F
+    sc[:, 4:8] = (s[:, 8:12] & 0x0F) | ((s[:, 0:4] >> 6) << 4)
+    m[:, 4:8] = (s[:, 8:12] >> 4) | ((s[:, 4:8] >> 6) << 4)
+    return sc, m
+
+
+def _unpack_sign_bits(sign_bytes: np.ndarray) -> np.ndarray:
+    """Expand each uint8 byte into 8 float32 signs (+1.0 for 0, -1.0 for 1)."""
+    shifts = np.arange(8, dtype=np.uint8)
+    bits = (sign_bytes[..., None] >> shifts) & np.uint8(1)
+    return np.where(bits == 0, np.float32(1.0), np.float32(-1.0))
+
+
+def _decode_q2_k(raw: bytes | memoryview, n_blocks: int, endian: str) -> np.ndarray:
+    dt = np.dtype([
+        ("scales", "u1", (16,)),
+        ("qs", "u1", (64,)),
+        ("d", f"{endian}f2"),
+        ("dmin", f"{endian}f2"),
+    ])
+    blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
+    d = blocks["d"].astype(np.float32)[:, None]
+    dmin = blocks["dmin"].astype(np.float32)[:, None]
+    sc = blocks["scales"]
+    dl = (d * (sc & 0x0F).astype(np.float32))[:, :, None]
+    ml = (dmin * (sc >> 4).astype(np.float32))[:, :, None]
+    shifts = np.array([0, 2, 4, 6], dtype=np.uint8).reshape(1, 1, 4, 1)
+    qs = ((blocks["qs"].reshape(n_blocks, 2, 1, 32) >> shifts) & np.uint8(3)).reshape(n_blocks, 16, 16)
+    return (dl * qs.astype(np.float32) - ml).reshape(n_blocks, 256)
+
+
+def _decode_q3_k(raw: bytes | memoryview, n_blocks: int, endian: str) -> np.ndarray:
+    dt = np.dtype([
+        ("hmask", "u1", (32,)),
+        ("qs", "u1", (64,)),
+        ("scales", "u1", (12,)),
+        ("d", f"{endian}f2"),
+    ])
+    blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
+    d = blocks["d"].astype(np.float32)[:, None]
+    s = blocks["scales"]
+    ls = (s[:, :8].reshape(n_blocks, 1, 8) >> np.array([0, 4], dtype=np.uint8).reshape(1, 2, 1)).reshape(n_blocks, 16)
+    hs = (s[:, 8:12].reshape(n_blocks, 1, 4) >> np.array([0, 2, 4, 6], dtype=np.uint8).reshape(1, 4, 1)).reshape(n_blocks, 16)
+    sc = (((ls & np.uint8(0x0F)) | ((hs & np.uint8(0x03)) << np.uint8(4))).astype(np.int8) - np.int8(32)).astype(np.float32)
+    dl = (d * sc)[:, :, None]
+
+    ql = (blocks["qs"].reshape(n_blocks, 2, 1, 32) >> np.array([0, 2, 4, 6], dtype=np.uint8).reshape(1, 1, 4, 1))
+    ql = (ql.reshape(n_blocks, 16, 16) & np.uint8(3)).astype(np.int8)
+    qh = (blocks["hmask"].reshape(n_blocks, 1, 1, 32) >> np.arange(8, dtype=np.uint8).reshape(1, 1, 8, 1))
+    qh = ((qh.reshape(n_blocks, 16, 16) & np.uint8(1)) ^ np.uint8(1)).astype(np.int8)
+    q = (ql - (qh << np.int8(2))).astype(np.float32)
+    return (dl * q).reshape(n_blocks, 256)
+
+
 def _decode_q4_k(raw: bytes | memoryview, n_blocks: int, endian: str) -> np.ndarray:
     dt = np.dtype([
         ("d", f"{endian}f2"),
@@ -161,21 +276,36 @@ def _decode_q4_k(raw: bytes | memoryview, n_blocks: int, endian: str) -> np.ndar
     blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
     d = blocks["d"].astype(np.float32)
     dmin = blocks["dmin"].astype(np.float32)
-    s = blocks["scales"]
-
-    # Unpack 8 6-bit scales and 8 6-bit mins per super-block (ggml get_scale_min_k4).
-    sc = np.empty((n_blocks, 8), dtype=np.float32)
-    m = np.empty((n_blocks, 8), dtype=np.float32)
-    sc[:, 0:4] = s[:, 0:4] & 0x3F
-    m[:, 0:4] = s[:, 4:8] & 0x3F
-    sc[:, 4:8] = (s[:, 8:12] & 0x0F) | ((s[:, 0:4] >> 6) << 4)
-    m[:, 4:8] = (s[:, 8:12] >> 4) | ((s[:, 4:8] >> 6) << 4)
+    sc, m = _unpack_k4_scales(blocks["scales"])
 
     # 4 chunks of 32 bytes each: low nibbles form sub-block 2c, high nibbles form sub-block 2c+1.
     qs = blocks["qs"].reshape(n_blocks, 4, 32)
     q_lo = (qs & 0x0F).astype(np.float32)
     q_hi = (qs >> 4).astype(np.float32)
     quants = np.stack([q_lo, q_hi], axis=2).reshape(n_blocks, 8, 32)
+
+    d_sub = (d[:, None] * sc)[:, :, None]
+    m_sub = (dmin[:, None] * m)[:, :, None]
+    return (quants * d_sub - m_sub).reshape(n_blocks, 256)
+
+
+def _decode_q5_k(raw: bytes | memoryview, n_blocks: int, endian: str) -> np.ndarray:
+    dt = np.dtype([
+        ("d", f"{endian}f2"),
+        ("dmin", f"{endian}f2"),
+        ("scales", "u1", (12,)),
+        ("qh", "u1", (32,)),
+        ("qs", "u1", (128,)),
+    ])
+    blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
+    d = blocks["d"].astype(np.float32)
+    dmin = blocks["dmin"].astype(np.float32)
+    sc, m = _unpack_k4_scales(blocks["scales"])
+
+    qs = blocks["qs"].reshape(n_blocks, 4, 32)
+    ql = np.stack([qs & np.uint8(0x0F), qs >> np.uint8(4)], axis=2).reshape(n_blocks, 8, 32)
+    qh = (blocks["qh"].reshape(n_blocks, 1, 32) >> np.arange(8, dtype=np.uint8).reshape(1, 8, 1)) & np.uint8(1)
+    quants = (ql | (qh << np.uint8(4))).astype(np.float32)
 
     d_sub = (d[:, None] * sc)[:, :, None]
     m_sub = (dmin[:, None] * m)[:, :, None]
@@ -205,6 +335,211 @@ def _decode_q6_k(raw: bytes | memoryview, n_blocks: int, endian: str) -> np.ndar
     return (d * sc * quants).reshape(n_blocks, 256)
 
 
+def _decode_iq2_xxs(raw: bytes | memoryview, n_blocks: int, endian: str) -> np.ndarray:
+    group_dt = np.dtype([("idx", "u1", (4,)), ("signs_scale", f"{endian}u4")])
+    dt = np.dtype([("d", f"{endian}f2"), ("groups", group_dt, (8,))])
+    blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
+    d = blocks["d"].astype(np.float32)[:, None]
+    ss = blocks["groups"]["signs_scale"].astype(np.uint32)
+    db = (d * (np.float32(0.5) + (ss >> np.uint32(28)).astype(np.float32)) * np.float32(0.25))[:, :, None, None]
+
+    sign_idx = (ss[:, :, None] >> np.array([0, 7, 14, 21], dtype=np.uint32)) & np.uint32(0x7F)
+    signs = _unpack_sign_bits(KSIGNS_IQ2XS[sign_idx])
+    grid = get_iq_grid("iq2_xxs")[blocks["groups"]["idx"]]
+    return (db * grid * signs).reshape(n_blocks, 256)
+
+
+def _decode_iq2_xs(raw: bytes | memoryview, n_blocks: int, endian: str) -> np.ndarray:
+    dt = np.dtype([("d", f"{endian}f2"), ("qs", f"{endian}u2", (32,)), ("scales", "u1", (8,))])
+    blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
+    d = blocks["d"].astype(np.float32)[:, None]
+    sc = (blocks["scales"][:, :, None] >> np.array([0, 4], dtype=np.uint8)).reshape(n_blocks, 16) & np.uint8(0x0F)
+    db = (d * (np.float32(0.5) + sc.astype(np.float32)) * np.float32(0.25))[:, :, None, None]
+
+    qs = blocks["qs"].astype(np.uint16)
+    signs = _unpack_sign_bits(KSIGNS_IQ2XS[qs >> np.uint16(9)]).reshape(n_blocks, 16, 2, 8)
+    grid = get_iq_grid("iq2_xs")[qs & np.uint16(511)].reshape(n_blocks, 16, 2, 8)
+    return (db * grid * signs).reshape(n_blocks, 256)
+
+
+def _decode_iq2_s(raw: bytes | memoryview, n_blocks: int, endian: str) -> np.ndarray:
+    dt = np.dtype([
+        ("d", f"{endian}f2"),
+        ("qs", "u1", (32,)),
+        ("signs", "u1", (32,)),
+        ("qh", "u1", (8,)),
+        ("scales", "u1", (8,)),
+    ])
+    blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
+    d = blocks["d"].astype(np.float32)[:, None]
+    sc = (blocks["scales"][:, :, None] >> np.array([0, 4], dtype=np.uint8)).reshape(n_blocks, 16) & np.uint8(0x0F)
+    db = (d * (np.float32(0.5) + sc.astype(np.float32)) * np.float32(0.25))[:, :, None, None]
+
+    signs = _unpack_sign_bits(blocks["signs"]).reshape(n_blocks, 16, 2, 8)
+    qh = ((blocks["qh"][:, :, None] >> np.array([0, 2, 4, 6], dtype=np.uint8)) & np.uint8(3)).reshape(n_blocks, 32)
+    idx = blocks["qs"].astype(np.uint16) | (qh.astype(np.uint16) << np.uint16(8))
+    grid = get_iq_grid("iq2_s")[idx].reshape(n_blocks, 16, 2, 8)
+    return (db * grid * signs).reshape(n_blocks, 256)
+
+
+def _decode_iq3_xxs(raw: bytes | memoryview, n_blocks: int, endian: str) -> np.ndarray:
+    dt = np.dtype([
+        ("d", f"{endian}f2"),
+        ("qs", "u1", (64,)),
+        ("scales", f"{endian}u4", (8,)),
+    ])
+    blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
+    d = blocks["d"].astype(np.float32)[:, None]
+    sc = blocks["scales"].astype(np.uint32)
+    db = (d * (np.float32(0.5) + (sc >> np.uint32(28)).astype(np.float32)) * np.float32(0.5))[:, :, None, None]
+
+    sign_idx = (sc[:, :, None] >> np.array([0, 7, 14, 21], dtype=np.uint32)) & np.uint32(0x7F)
+    signs = _unpack_sign_bits(KSIGNS_IQ2XS[sign_idx])
+    grid = get_iq_grid("iq3_xxs")[blocks["qs"]].reshape(n_blocks, 8, 4, 8)
+    return (db * grid * signs).reshape(n_blocks, 256)
+
+
+def _decode_iq3_s(raw: bytes | memoryview, n_blocks: int, endian: str) -> np.ndarray:
+    dt = np.dtype([
+        ("d", f"{endian}f2"),
+        ("qs", "u1", (64,)),
+        ("qh", "u1", (8,)),
+        ("signs", "u1", (32,)),
+        ("scales", "u1", (4,)),
+    ])
+    blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
+    d = blocks["d"].astype(np.float32)[:, None]
+    sc = (blocks["scales"][:, :, None] >> np.array([0, 4], dtype=np.uint8)).reshape(n_blocks, 8) & np.uint8(0x0F)
+    db = (d * (np.float32(1.0) + np.float32(2.0) * sc.astype(np.float32)))[:, :, None, None]
+
+    signs = _unpack_sign_bits(blocks["signs"]).reshape(n_blocks, 8, 4, 8)
+    qh = ((blocks["qh"][:, :, None] >> np.arange(8, dtype=np.uint8)) & np.uint8(1)).reshape(n_blocks, 64)
+    idx = blocks["qs"].astype(np.uint16) | (qh.astype(np.uint16) << np.uint16(8))
+    grid = get_iq_grid("iq3_s")[idx].reshape(n_blocks, 8, 4, 8)
+    return (db * grid * signs).reshape(n_blocks, 256)
+
+
+def _decode_iq1_s(raw: bytes | memoryview, n_blocks: int, endian: str) -> np.ndarray:
+    dt = np.dtype([("d", f"{endian}f2"), ("qs", "u1", (32,)), ("qh", f"{endian}u2", (8,))])
+    blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
+    d = blocks["d"].astype(np.float32)[:, None]
+    qh = blocks["qh"].astype(np.uint16)
+    dl = (d * (np.float32(2.0) * ((qh >> np.uint16(12)) & np.uint16(7)).astype(np.float32) + np.float32(1.0)))[:, :, None, None]
+    delta = np.where((qh & np.uint16(0x8000)) == 0, np.float32(0.125), np.float32(-0.125))[:, :, None, None]
+
+    qh_hi = ((qh[:, :, None] >> np.array([0, 3, 6, 9], dtype=np.uint16)) & np.uint16(7)).reshape(n_blocks, 32)
+    idx = blocks["qs"].astype(np.uint16) | (qh_hi << np.uint16(8))
+    grid = get_iq_grid("iq1_s")[idx].reshape(n_blocks, 8, 4, 8)
+    return (dl * (grid + delta)).reshape(n_blocks, 256)
+
+
+def _decode_iq1_m(raw: bytes | memoryview, n_blocks: int, endian: str) -> np.ndarray:
+    dt = np.dtype([("qs", "u1", (32,)), ("qh", "u1", (16,)), ("scales", f"{endian}u2", (4,))])
+    blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
+    scales = blocks["scales"].astype(np.uint16)
+
+    # FP16 super-scale d is split across the top nibbles of the 4 uint16 scale words.
+    d_nib = (scales & np.uint16(0xF000)) >> np.array([12, 8, 4, 0], dtype=np.uint16)
+    d_u16 = d_nib[:, 0] | d_nib[:, 1] | d_nib[:, 2] | d_nib[:, 3]
+    d = d_u16.view(np.float16).astype(np.float32)[:, None]
+
+    sub_sc = ((scales[:, :, None] >> np.array([0, 3, 6, 9], dtype=np.uint16)) & np.uint16(7)).reshape(n_blocks, 16)
+    dl = (d * (np.float32(2.0) * sub_sc.astype(np.float32) + np.float32(1.0))).reshape(n_blocks, 8, 2, 1, 1)
+
+    qh_nib = (blocks["qh"][:, :, None] >> np.array([0, 4], dtype=np.uint8)).reshape(n_blocks, 32)
+    idx = blocks["qs"].astype(np.uint16) | ((qh_nib & np.uint8(7)).astype(np.uint16) << np.uint16(8))
+    delta = np.where((qh_nib & np.uint8(8)) == 0, np.float32(0.125), np.float32(-0.125)).reshape(n_blocks, 8, 2, 2, 1)
+    grid = get_iq_grid("iq1_s")[idx].reshape(n_blocks, 8, 2, 2, 8)
+    return (dl * (grid + delta)).reshape(n_blocks, 256)
+
+
+def _decode_iq4_xs(raw: bytes | memoryview, n_blocks: int, endian: str) -> np.ndarray:
+    dt = np.dtype([
+        ("d", f"{endian}f2"),
+        ("scales_h", f"{endian}u2"),
+        ("scales_l", "u1", (4,)),
+        ("qs", "u1", (128,)),
+    ])
+    blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
+    d = blocks["d"].astype(np.float32)[:, None]
+    sc_l = (blocks["scales_l"][:, :, None] >> np.array([0, 4], dtype=np.uint8)).reshape(n_blocks, 8) & np.uint8(0x0F)
+    sc_h = ((blocks["scales_h"].astype(np.uint16)[:, None] >> np.arange(0, 16, 2, dtype=np.uint16)) & np.uint16(3)).astype(np.uint8)
+    sc = ((sc_l | (sc_h << np.uint8(4))).astype(np.int8) - np.int8(32)).astype(np.float32)
+    dl = (d * sc)[:, :, None]
+
+    qs = blocks["qs"].reshape(n_blocks, 8, 16)
+    nib = np.concatenate([qs & np.uint8(0x0F), qs >> np.uint8(4)], axis=2)
+    return (dl * KVALUES_IQ4NL[nib]).reshape(n_blocks, 256)
+
+
+def _decode_tq1_0(raw: bytes | memoryview, n_blocks: int, endian: str) -> np.ndarray:
+    dt = np.dtype([("qs", "u1", (48,)), ("qh", "u1", (4,)), ("d", f"{endian}f2")])
+    blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
+    d = blocks["d"].astype(np.float32)[:, None]
+    p5 = np.array([1, 3, 9, 27, 81], dtype=np.uint8).reshape(1, 5, 1)
+    p4 = np.array([1, 3, 9, 27], dtype=np.uint8).reshape(1, 4, 1)
+    qs0 = (blocks["qs"][:, None, :32] * p5).reshape(n_blocks, 160)
+    qs1 = (blocks["qs"][:, None, 32:] * p5).reshape(n_blocks, 80)
+    qh = (blocks["qh"][:, None, :] * p4).reshape(n_blocks, 16)
+    comb = np.concatenate([qs0, qs1, qh], axis=1)
+    trits = (((comb.astype(np.uint16) * np.uint16(3)) >> np.uint16(8)).astype(np.int8) - np.int8(1)).astype(np.float32)
+    return d * trits
+
+
+def _decode_tq2_0(raw: bytes | memoryview, n_blocks: int, endian: str) -> np.ndarray:
+    dt = np.dtype([("qs", "u1", (64,)), ("d", f"{endian}f2")])
+    blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
+    d = blocks["d"].astype(np.float32)[:, None]
+    shifts = np.array([0, 2, 4, 6], dtype=np.uint8).reshape(1, 1, 4, 1)
+    qs = ((blocks["qs"].reshape(n_blocks, 2, 1, 32) >> shifts) & np.uint8(3)).reshape(n_blocks, 256)
+    return d * (qs.astype(np.int8) - np.int8(1)).astype(np.float32)
+
+
+def _decode_mxfp4(raw: bytes | memoryview, n_blocks: int, _endian: str) -> np.ndarray:
+    dt = np.dtype([("e", "u1"), ("qs", "u1", (16,))])
+    blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
+    e = blocks["e"].astype(np.uint32)
+    bits = np.where(e < 2, np.uint32(0x00200000) << e, (e - np.uint32(1)) << np.uint32(23))
+    d = bits.view(np.float32)[:, None]
+    qs = blocks["qs"]
+    nib = np.concatenate([qs & np.uint8(0x0F), qs >> np.uint8(4)], axis=1)
+    return d * KVALUES_FP4_E2M1[nib]
+
+
+def _decode_nvfp4(raw: bytes | memoryview, n_blocks: int, _endian: str) -> np.ndarray:
+    dt = np.dtype([("d", "u1", (4,)), ("qs", "u1", (32,))])
+    blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
+    x = blocks["d"]
+    exp = ((x >> np.uint8(3)) & np.uint8(0x0F)).astype(np.int32)
+    man = (x & np.uint8(0x07)).astype(np.float32)
+    sc_raw = np.where(exp == 0, man * (2.0 ** -9), (1.0 + man / 8.0) * np.power(2.0, exp - 7))
+    d = np.where((x == 0) | (x == 0x7F), 0.0, sc_raw * 0.5).astype(np.float32)[:, :, None]
+    qs = blocks["qs"].reshape(n_blocks, 4, 8)
+    nib = np.concatenate([qs & np.uint8(0x0F), qs >> np.uint8(4)], axis=2)
+    return (d * KVALUES_FP4_E2M1[nib]).reshape(n_blocks, 64)
+
+
+_BLOCK_DECODERS = {
+    GGML_TYPE_Q2_K: _decode_q2_k,
+    GGML_TYPE_Q3_K: _decode_q3_k,
+    GGML_TYPE_Q4_K: _decode_q4_k,
+    GGML_TYPE_Q5_K: _decode_q5_k,
+    GGML_TYPE_Q6_K: _decode_q6_k,
+    GGML_TYPE_IQ2_XXS: _decode_iq2_xxs,
+    GGML_TYPE_IQ2_XS: _decode_iq2_xs,
+    GGML_TYPE_IQ2_S: _decode_iq2_s,
+    GGML_TYPE_IQ3_XXS: _decode_iq3_xxs,
+    GGML_TYPE_IQ3_S: _decode_iq3_s,
+    GGML_TYPE_IQ1_S: _decode_iq1_s,
+    GGML_TYPE_IQ1_M: _decode_iq1_m,
+    GGML_TYPE_IQ4_XS: _decode_iq4_xs,
+    GGML_TYPE_TQ1_0: _decode_tq1_0,
+    GGML_TYPE_TQ2_0: _decode_tq2_0,
+    GGML_TYPE_MXFP4: _decode_mxfp4,
+    GGML_TYPE_NVFP4: _decode_nvfp4,
+}
+
+
 def decode_gguf_tensor(
     raw: bytes | memoryview,
     shape: tuple[int, ...],
@@ -231,25 +566,46 @@ def decode_gguf_tensor(
     if ggml_type == GGML_TYPE_BF16:
         u32 = np.frombuffer(raw, dtype=f"{endian}u2", count=n).astype(np.uint32) << np.uint32(16)
         return u32.view(np.float32).reshape(shape)
+    if ggml_type == GGML_TYPE_F64:
+        return np.frombuffer(raw, dtype=f"{endian}f8", count=n).astype(np.float32).reshape(shape)
+    if ggml_type == GGML_TYPE_I8:
+        return np.frombuffer(raw, dtype="i1", count=n).astype(np.float32).reshape(shape)
+    if ggml_type == GGML_TYPE_I16:
+        return np.frombuffer(raw, dtype=f"{endian}i2", count=n).astype(np.float32).reshape(shape)
+    if ggml_type == GGML_TYPE_I32:
+        return np.frombuffer(raw, dtype=f"{endian}i4", count=n).astype(np.float32).reshape(shape)
+    if ggml_type == GGML_TYPE_I64:
+        return np.frombuffer(raw, dtype=f"{endian}i8", count=n).astype(np.float32).reshape(shape)
+    if ggml_type == GGML_TYPE_F8_E4M3:
+        x = np.frombuffer(raw, dtype=np.uint8, count=n)
+        sign = np.where((x & np.uint8(0x80)) != 0, np.float32(-1.0), np.float32(1.0))
+        exp = ((x >> np.uint8(3)) & np.uint8(0x0F)).astype(np.int32)
+        man = (x & np.uint8(0x07)).astype(np.float32)
+        mag = np.where(
+            exp == 0,
+            man * np.float32(2.0 ** -9),
+            (np.float32(1.0) + man * np.float32(0.125)) * np.power(np.float32(2.0), (exp - 7).astype(np.float32)),
+        )
+        out = np.where((x & np.uint8(0x7F)) == np.uint8(0x7F), np.float32(np.nan), sign * mag)
+        return np.ascontiguousarray(out, dtype=np.float32).reshape(shape)
 
     n_blocks = n // block_elems
-    if ggml_type == GGML_TYPE_Q4_0:
+    decoder = _BLOCK_DECODERS.get(ggml_type)
+    if decoder is not None:
+        vals = decoder(raw, n_blocks, endian)
+    elif ggml_type == GGML_TYPE_Q4_0:
         dt = np.dtype([("d", f"{endian}f2"), ("qs", "u1", (16,))])
         blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
         d = blocks["d"].astype(np.float32)[:, None]
         qs = blocks["qs"]
-        lo = (qs & 0x0F).astype(np.int8) - 8
-        hi = (qs >> 4).astype(np.int8) - 8
-        vals = np.concatenate([lo, hi], axis=1).astype(np.float32) * d
+        vals = np.concatenate([(qs & 0x0F).astype(np.int8) - 8, (qs >> 4).astype(np.int8) - 8], axis=1).astype(np.float32) * d
     elif ggml_type == GGML_TYPE_Q4_1:
         dt = np.dtype([("d", f"{endian}f2"), ("m", f"{endian}f2"), ("qs", "u1", (16,))])
         blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
         d = blocks["d"].astype(np.float32)[:, None]
         m = blocks["m"].astype(np.float32)[:, None]
         qs = blocks["qs"]
-        lo = (qs & 0x0F).astype(np.float32)
-        hi = (qs >> 4).astype(np.float32)
-        vals = np.concatenate([lo, hi], axis=1) * d + m
+        vals = np.concatenate([(qs & 0x0F).astype(np.float32), (qs >> 4).astype(np.float32)], axis=1) * d + m
     elif ggml_type == GGML_TYPE_Q5_0:
         dt = np.dtype([("d", f"{endian}f2"), ("qh", f"{endian}u4"), ("qs", "u1", (16,))])
         blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
@@ -262,14 +618,51 @@ def decode_gguf_tensor(
         lo = ((qs & 0x0F).astype(np.int32) | xh_0.astype(np.int32)) - 16
         hi = ((qs >> 4).astype(np.int32) | xh_1.astype(np.int32)) - 16
         vals = np.concatenate([lo, hi], axis=1).astype(np.float32) * d
+    elif ggml_type == GGML_TYPE_Q5_1:
+        dt = np.dtype([("d", f"{endian}f2"), ("m", f"{endian}f2"), ("qh", f"{endian}u4"), ("qs", "u1", (16,))])
+        blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
+        d = blocks["d"].astype(np.float32)[:, None]
+        m = blocks["m"].astype(np.float32)[:, None]
+        qh = blocks["qh"].astype(np.uint32)[:, None]
+        qs = blocks["qs"]
+        shifts = np.arange(16, dtype=np.uint32)
+        xh_0 = ((qh >> shifts) & np.uint32(1)) << np.uint32(4)
+        xh_1 = ((qh >> (shifts + np.uint32(16))) & np.uint32(1)) << np.uint32(4)
+        lo = (qs & 0x0F).astype(np.int32) | xh_0.astype(np.int32)
+        hi = (qs >> 4).astype(np.int32) | xh_1.astype(np.int32)
+        vals = np.concatenate([lo, hi], axis=1).astype(np.float32) * d + m
     elif ggml_type == GGML_TYPE_Q8_0:
         dt = np.dtype([("d", f"{endian}f2"), ("qs", "i1", (32,))])
         blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
         vals = blocks["qs"].astype(np.float32) * blocks["d"].astype(np.float32)[:, None]
-    elif ggml_type == GGML_TYPE_Q4_K:
-        vals = _decode_q4_k(raw, n_blocks, endian)
-    elif ggml_type == GGML_TYPE_Q6_K:
-        vals = _decode_q6_k(raw, n_blocks, endian)
+    elif ggml_type == GGML_TYPE_Q8_1:
+        dt = np.dtype([("d", f"{endian}f2"), ("s", f"{endian}f2"), ("qs", "i1", (32,))])
+        blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
+        vals = blocks["qs"].astype(np.float32) * blocks["d"].astype(np.float32)[:, None]
+    elif ggml_type == GGML_TYPE_Q8_K:
+        dt = np.dtype([("d", f"{endian}f4"), ("qs", "i1", (256,)), ("bsums", f"{endian}i2", (16,))])
+        blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
+        vals = blocks["qs"].astype(np.float32) * blocks["d"].astype(np.float32)[:, None]
+    elif ggml_type == GGML_TYPE_IQ4_NL:
+        dt = np.dtype([("d", f"{endian}f2"), ("qs", "u1", (16,))])
+        blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
+        d = blocks["d"].astype(np.float32)[:, None]
+        qs = blocks["qs"]
+        nib = np.concatenate([qs & np.uint8(0x0F), qs >> np.uint8(4)], axis=1)
+        vals = KVALUES_IQ4NL[nib] * d
+    elif ggml_type == GGML_TYPE_Q1_0:
+        dt = np.dtype([("d", f"{endian}f2"), ("qs", "u1", (16,))])
+        blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
+        d = blocks["d"].astype(np.float32)[:, None]
+        bits = np.unpackbits(blocks["qs"], axis=1, bitorder="little")
+        vals = np.where(bits != 0, d, -d)
+    elif ggml_type == GGML_TYPE_Q2_0:
+        dt = np.dtype([("d", f"{endian}f2"), ("qs", "u1", (16,))])
+        blocks = np.frombuffer(raw, dtype=dt, count=n_blocks)
+        d = blocks["d"].astype(np.float32)[:, None]
+        shifts = np.array([0, 2, 4, 6], dtype=np.uint8)
+        qs = ((blocks["qs"][:, :, None] >> shifts) & np.uint8(3)).reshape(n_blocks, 64)
+        vals = (qs.astype(np.int8) - np.int8(1)).astype(np.float32) * d
     else:
         raise NotImplementedError(f"unsupported GGUF tensor type {ggml_type} for {name!r}")
 

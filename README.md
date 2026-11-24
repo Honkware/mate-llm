@@ -184,7 +184,7 @@ CPU execution runs through `loom/libloom.so` compiled from `mojo/abi.mojo` with 
 
 ### GGUF reader coverage
 
-`loom/gguf_import.py` parses little-endian and big-endian GGUF v2/v3 metadata and decodes `F32` (0), `F16` (1), `Q4_0` (2), `Q4_1` (3), `Q5_0` (6), `Q8_0` (8), `Q4_K` (12), `Q6_K` (14), and `BF16` (30). Other GGML quant types (such as `Q5_K` or `IQ*` importance quants) raise `NotImplementedError`. GGUF import quantizes in data-free `mse` mode because GGUF files store static weights without a calibration forward graph for LDLQ Hessians.
+`loom/gguf_import.py` parses little-endian and big-endian GGUF v2/v3 metadata and decodes all 36 active GGML tensor types from `ggml.h` with zero extra dependencies: scalar `F32`, `F16`, `BF16`, `F64`, `F8_E4M3`, and `I8`/`I16`/`I32`/`I64`; legacy and 1-2 bit `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q8_1`, `Q1_0`, and `Q2_0`; K-quants `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, and `Q8_K`; importance quants `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, and `IQ4_XS`; ternary `TQ1_0` and `TQ2_0`; and microscaling `MXFP4` and `NVFP4`. Only removed legacy types (such as `Q4_2`, `Q4_3`, and repacked `Q4_0_4_4`) or unknown future type IDs raise `NotImplementedError`. GGUF import quantizes in data-free `mse` mode because GGUF files store static weights without a calibration forward graph for LDLQ Hessians.
 
 ### Bitwidth bounds and subspace sizing
 
