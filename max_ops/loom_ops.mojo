@@ -75,12 +75,16 @@ def trellis_linear_fwd_gpu_kernel[subspace_dim: Int](
     lut_f32: Pointer[Float32, ImmutAnyOrigin],
     cfg: Pointer[Int32, ImmutAnyOrigin],
     y_out: Pointer[Float32, MutAnyOrigin],
-    batch_m: Int,
-    out_n: Int,
-    in_k: Int,
+    batch_m_i64: Int64,
+    out_n_i64: Int64,
+    in_k_i64: Int64,
 ):
     """One thread block per (batch row m, tile row block p); supports B=64 (4 rows) and B=128 (2 rows)."""
     comptime TILE_ROWS = 256 // subspace_dim
+
+    var batch_m = Int(batch_m_i64)
+    var out_n = Int(out_n_i64)
+    var in_k = Int(in_k_i64)
 
     var p = Int(block_idx.x)
     var m = Int(block_idx.y)
@@ -203,12 +207,16 @@ def trellis_linear_bwd_dx_gpu_kernel[subspace_dim: Int](
     lut_f32: Pointer[Float32, ImmutAnyOrigin],
     cfg: Pointer[Int32, ImmutAnyOrigin],
     dx_rot_out: Pointer[Float32, MutAnyOrigin],
-    batch_m: Int,
-    out_n: Int,
-    in_k: Int,
+    batch_m_i64: Int64,
+    out_n_i64: Int64,
+    in_k_i64: Int64,
 ):
     """Tile-transposed Trellis-QLoRA dX kernel on GPU: decodes 4x64 or 2x128 tiles in registers."""
     comptime TILE_ROWS = 256 // subspace_dim
+
+    var batch_m = Int(batch_m_i64)
+    var out_n = Int(out_n_i64)
+    var in_k = Int(in_k_i64)
 
     var g = Int(block_idx.x)
     var m = Int(block_idx.y)
@@ -353,9 +361,9 @@ struct LoomTrellisLinearFwdOp:
                 lut_ptr,
                 cfg_ptr,
                 y_ptr,
-                batch_m,
-                out_n,
-                in_k,
+                Int64(batch_m),
+                Int64(out_n),
+                Int64(in_k),
                 grid_dim=(n_blocks, batch_m),
                 block_dim=(128,),
             )
@@ -409,9 +417,9 @@ struct LoomTrellisLinearBwdDxOp:
                 lut_ptr,
                 cfg_ptr,
                 dx_ptr,
-                batch_m,
-                out_n,
-                in_k,
+                Int64(batch_m),
+                Int64(out_n),
+                Int64(in_k),
                 grid_dim=(n_groups, batch_m),
                 block_dim=(subspace_dim,),
             )
@@ -604,13 +612,19 @@ def isoquant_decode_attn_gpu_kernel(
     codebook: Pointer[Float32, ImmutAnyOrigin],
     attn_scale_ptr: Pointer[Float32, ImmutAnyOrigin],
     out_y: Pointer[Float32, MutAnyOrigin],
-    batch_sz: Int,
-    n_q_heads: Int,
-    n_kv_heads: Int,
-    seq_len: Int,
-    dim: Int,
+    batch_sz_i64: Int64,
+    n_q_heads_i64: Int64,
+    n_kv_heads_i64: Int64,
+    seq_len_i64: Int64,
+    dim_i64: Int64,
 ):
     """Batched multi-head GQA compressed-space 3-bit KV decode attention in one launch."""
+    var batch_sz = Int(batch_sz_i64)
+    var n_q_heads = Int(n_q_heads_i64)
+    var n_kv_heads = Int(n_kv_heads_i64)
+    var seq_len = Int(seq_len_i64)
+    var dim = Int(dim_i64)
+
     var qh = Int(block_idx.x)
     var b = Int(block_idx.y)
     if b >= batch_sz or qh >= n_q_heads:
@@ -883,11 +897,11 @@ struct LoomIsoQuantDecodeAttnOp:
                 cb_ptr,
                 sc_ptr,
                 out_ptr,
-                batch_sz,
-                n_q_heads,
-                n_kv_heads,
-                seq_len,
-                dim,
+                Int64(batch_sz),
+                Int64(n_q_heads),
+                Int64(n_kv_heads),
+                Int64(seq_len),
+                Int64(dim),
                 grid_dim=(n_q_heads, batch_sz),
                 block_dim=(128,),
             )
