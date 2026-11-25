@@ -1,0 +1,698 @@
+"""Tests for loom.fast_decode (FastDecodeRunner, StaticFP16KVCache, StaticE8KVCache)."""
+from __future__ import annotations
+
+import copy
+import pytest
+import torch
+import torch.nn as nn
+from transformers import (
+    Gemma2Config,
+    Gemma2ForCausalLM,
+    Gemma3ForCausalLM,
+    Gemma3TextConfig,
+    LlamaConfig,
+    LlamaForCausalLM,
+    MistralConfig,
+    MistralForCausalLM,
+    Qwen2Config,
+    Qwen2ForCausalLM,
+    Qwen3Config,
+    Qwen3ForCausalLM,
+)
+
+from loom.double_hadamard import DoubleHadamardTrellisLinear
+from loom.fast_decode import (
+    FastDecodeRunner,
+    StaticE8KVCache,
+    StaticFP16KVCache,
+    is_supported_model,
+)
+from loom.hf import quantize_model
+from loom.hf_cache import IsoQuantHFCache
+from loom.linear import TrellisLinear
+from loom.moe import RoleQuantPolicy
+
+
+class _SimpleTokenizer:
+    """Minimal deterministic tokenizer for unit tests without external downloads."""
+
+    def __init__(self, vocab_size: int = 256, eos_token_id: int | None = None) -> None:
+        self.vocab_size = vocab_size
+        self.eos_token_id = eos_token_id
+
+    def __call__(self, text: str, return_tensors: str = "pt") -> dict[str, torch.Tensor]:
+        ids = [ord(ch) % self.vocab_size for ch in text]
+        if not ids:
+            ids = [1]
+        if return_tensors == "pt":
+            return {"input_ids": torch.tensor([ids], dtype=torch.long)}
+        return {"input_ids": ids}
+
+    def decode(self, token_ids, skip_special_tokens: bool = True) -> str:
+        del skip_special_tokens
+        if isinstance(token_ids, torch.Tensor):
+            token_ids = token_ids.detach().cpu().tolist()
+        return "".join(chr(32 + (int(t) % 95)) for t in token_ids)
+
+
+def _make_qwen3(
+    seed: int = 11,
+    num_layers: int = 2,
+    hidden_size: int = 64,
+    intermediate_size: int = 128,
+    num_heads: int = 4,
+    num_kv_heads: int = 2,
+    head_dim: int = 16,
+    vocab_size: int = 128,
+) -> Qwen3ForCausalLM:
+    torch.manual_seed(seed)
+    cfg = Qwen3Config(
+        vocab_size=vocab_size,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_hidden_layers=num_layers,
+        num_attention_heads=num_heads,
+        num_key_value_heads=num_kv_heads,
+        head_dim=head_dim,
+        max_position_embeddings=256,
+    )
+    model = Qwen3ForCausalLM(cfg).eval()
+    # Give q_norm and k_norm non-unit weights so any omission/ordering bug fails loudly.
+    with torch.no_grad():
+        for layer in model.model.layers:
+            layer.self_attn.q_norm.weight.copy_(0.5 + torch.rand_like(layer.self_attn.q_norm.weight))
+            layer.self_attn.k_norm.weight.copy_(0.5 + torch.rand_like(layer.self_attn.k_norm.weight))
+    return model
+
+
+def _make_llama(
+    seed: int = 19,
+    num_layers: int = 2,
+    hidden_size: int = 64,
+    intermediate_size: int = 128,
+    num_heads: int = 4,
+    num_kv_heads: int = 2,
+    vocab_size: int = 128,
+) -> LlamaForCausalLM:
+    torch.manual_seed(seed)
+    cfg = LlamaConfig(
+        vocab_size=vocab_size,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_hidden_layers=num_layers,
+        num_attention_heads=num_heads,
+        num_key_value_heads=num_kv_heads,
+        max_position_embeddings=256,
+    )
+    return LlamaForCausalLM(cfg).eval()
+
+
+def _quantize_3bit(model: nn.Module) -> nn.Module:
+    q_model = copy.deepcopy(model)
+    policy = RoleQuantPolicy(dense_bits=3, trellis_depth=10)
+    quantize_model(q_model, policy=policy, mode="mse", seed=7)
+    return q_model.eval()
+
+
+def _hf_prefill_and_decode(
+    model: nn.Module,
+    prompt_ids: torch.Tensor,
+    n_steps: int,
+    cache=None,
+) -> tuple[list[torch.Tensor], list[int]]:
+    """Run unmodified Hugging Face forward prefill + greedy decode steps."""
+    import inspect
+
+    sig_params = inspect.signature(model.forward).parameters
+    cache_kw = "past_key_values" if "past_key_values" in sig_params else "cache"
+
+    def _extract_past(out):
+        if getattr(out, "past_key_values", None) is not None:
+            return out.past_key_values
+        if getattr(out, "cache", None) is not None:
+            return out.cache
+        return None
+
+    logits_list: list[torch.Tensor] = []
+    tokens: list[int] = []
+    with torch.no_grad():
+        if cache is not None:
+            out = model(input_ids=prompt_ids, **{cache_kw: cache}, use_cache=True)
+            past = cache
+        else:
+            out = model(input_ids=prompt_ids, use_cache=True)
+            past = _extract_past(out)
+        step_logits = out.logits[:, -1, :].detach().clone()
+        logits_list.append(step_logits)
+        next_tok = int(torch.argmax(step_logits[0]).item())
+        tokens.append(next_tok)
+
+        for _ in range(n_steps - 1):
+            tok_t = torch.tensor([[next_tok]], dtype=torch.long, device=prompt_ids.device)
+            out = model(input_ids=tok_t, **{cache_kw: past}, use_cache=True)
+            past = cache if cache is not None else _extract_past(out)
+            step_logits = out.logits[:, -1, :].detach().clone()
+            logits_list.append(step_logits)
+            next_tok = int(torch.argmax(step_logits[0]).item())
+            tokens.append(next_tok)
+    return logits_list, tokens
+
+
+def _runner_prefill_and_decode(
+    runner: FastDecodeRunner,
+    prompt_ids: torch.Tensor,
+    n_steps: int,
+) -> tuple[list[torch.Tensor], list[int]]:
+    logits_list: list[torch.Tensor] = []
+    tokens: list[int] = []
+    p_len = int(prompt_ids.shape[1])
+
+    step_logits = runner.prefill(prompt_ids).detach().clone()
+    logits_list.append(step_logits)
+    next_tok = int(torch.argmax(step_logits[0]).item())
+    tokens.append(next_tok)
+
+    for step in range(n_steps - 1):
+        step_logits, next_tok_t = runner.decode_step_m1(next_tok, pos=p_len + step)
+        logits_list.append(step_logits.detach().clone())
+        next_tok = int(next_tok_t.item())
+        tokens.append(next_tok)
+    return logits_list, tokens
+
+
+# ---------------------------------------------------------------------------
+# Architecture detection and compatibility tests
+# ---------------------------------------------------------------------------
+
+
+def test_is_supported_model_architectures() -> None:
+    assert is_supported_model(_make_qwen3())
+    assert is_supported_model(_make_llama())
+    assert is_supported_model(
+        Qwen2ForCausalLM(
+            Qwen2Config(
+                vocab_size=128,
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=1,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+            )
+        )
+    )
+    assert is_supported_model(
+        MistralForCausalLM(
+            MistralConfig(
+                vocab_size=128,
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=1,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=16,
+            )
+        )
+    )
+    assert is_supported_model(
+        Gemma2ForCausalLM(
+            Gemma2Config(
+                vocab_size=128,
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=1,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=16,
+            )
+        )
+    )
+    assert is_supported_model(
+        Gemma3ForCausalLM(
+            Gemma3TextConfig(
+                vocab_size=128,
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=1,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=16,
+            )
+        )
+    )
+
+    assert not is_supported_model(None)
+    assert not is_supported_model(nn.Linear(16, 16))
+
+    class _DummyBad(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = nn.Module()
+            self.lm_head = nn.Linear(16, 16)
+
+    assert not is_supported_model(_DummyBad())
+
+
+# ---------------------------------------------------------------------------
+# 1. Exact numerical parity: FastDecodeRunner(kv_mode="fp16") vs HF
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("arch", ["qwen3", "llama"])
+@pytest.mark.parametrize("quantized", [False, True])
+def test_fp16_parity_vs_hf_dense_and_quantized(arch: str, quantized: bool) -> None:
+    model = _make_qwen3(seed=101) if arch == "qwen3" else _make_llama(seed=202)
+    if quantized:
+        model = _quantize_3bit(model)
+        assert any(isinstance(m, TrellisLinear) for m in model.modules())
+
+    prompt_ids = torch.tensor([[3, 17, 42, 8, 91, 5, 12]], dtype=torch.long)
+    n_steps = 8
+
+    hf_logits, hf_tokens = _hf_prefill_and_decode(model, prompt_ids, n_steps=n_steps)
+
+    runner = FastDecodeRunner(
+        model,
+        tokenizer=_SimpleTokenizer(vocab_size=128),
+        max_seq_len=64,
+        kv_mode="fp16",
+        use_cuda_graph=False,
+    )
+    fast_logits, fast_tokens = _runner_prefill_and_decode(runner, prompt_ids, n_steps=n_steps)
+
+    max_diff = max((a - b).abs().max().item() for a, b in zip(hf_logits, fast_logits))
+    assert max_diff < 1e-4, f"{arch} quantized={quantized}: max_logit_diff={max_diff:.3e}"
+    assert fast_tokens == hf_tokens
+
+
+def test_fp16_parity_gemma2_and_gemma3() -> None:
+    torch.manual_seed(33)
+    g2 = Gemma2ForCausalLM(
+        Gemma2Config(
+            vocab_size=128,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            sliding_window=4,
+        )
+    ).eval()
+    prompt_ids = torch.tensor([[2, 9, 14, 27, 5, 31]], dtype=torch.long)
+    hf_logits, hf_tokens = _hf_prefill_and_decode(g2, prompt_ids, n_steps=6)
+    runner = FastDecodeRunner(g2, max_seq_len=64, kv_mode="fp16", use_cuda_graph=False)
+    fast_logits, fast_tokens = _runner_prefill_and_decode(runner, prompt_ids, n_steps=6)
+    max_diff = max((a - b).abs().max().item() for a, b in zip(hf_logits, fast_logits))
+    assert max_diff < 1e-4, f"Gemma2 max_logit_diff={max_diff:.3e}"
+    assert fast_tokens == hf_tokens
+
+    torch.manual_seed(44)
+    g3 = Gemma3ForCausalLM(
+        Gemma3TextConfig(
+            vocab_size=128,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            sliding_window=4,
+        )
+    ).eval()
+    hf_logits3, hf_tokens3 = _hf_prefill_and_decode(g3, prompt_ids, n_steps=6)
+    runner3 = FastDecodeRunner(g3, max_seq_len=64, kv_mode="fp16", use_cuda_graph=False)
+    fast_logits3, fast_tokens3 = _runner_prefill_and_decode(runner3, prompt_ids, n_steps=6)
+    max_diff3 = max((a - b).abs().max().item() for a, b in zip(hf_logits3, fast_logits3))
+    assert max_diff3 < 1e-4, f"Gemma3 max_logit_diff={max_diff3:.3e}"
+    assert fast_tokens3 == hf_tokens3
+
+
+def test_double_hadamard_projection_parity() -> None:
+    model = _make_qwen3(seed=77)
+    layer0 = model.model.layers[0]
+    layer0.self_attn.q_proj = DoubleHadamardTrellisLinear.from_linear(
+        layer0.self_attn.q_proj, bits=3, trellis_depth=10, seed=5
+    )
+    layer0.mlp.down_proj = DoubleHadamardTrellisLinear.from_linear(
+        layer0.mlp.down_proj, bits=3, trellis_depth=10, seed=6
+    )
+    prompt_ids = torch.tensor([[4, 15, 29, 3, 61]], dtype=torch.long)
+    hf_logits, hf_tokens = _hf_prefill_and_decode(model, prompt_ids, n_steps=5)
+    runner = FastDecodeRunner(model, max_seq_len=64, kv_mode="fp16", use_cuda_graph=False)
+    fast_logits, fast_tokens = _runner_prefill_and_decode(runner, prompt_ids, n_steps=5)
+    max_diff = max((a - b).abs().max().item() for a, b in zip(hf_logits, fast_logits))
+    assert max_diff < 1e-4, f"DoubleHadamard max_logit_diff={max_diff:.3e}"
+    assert fast_tokens == hf_tokens
+
+
+# ---------------------------------------------------------------------------
+# 2. Exact numerical parity: FastDecodeRunner(kv_mode="e8") vs IsoQuantHFCache
+# ---------------------------------------------------------------------------
+
+
+def test_e8_parity_vs_isoquant_hf_cache_and_compression() -> None:
+    model = _make_qwen3(
+        seed=55,
+        num_layers=2,
+        hidden_size=128,
+        intermediate_size=256,
+        num_heads=4,
+        num_kv_heads=2,
+        head_dim=64,
+        vocab_size=128,
+    )
+    prompt_ids = torch.tensor(
+        [[1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61]],
+        dtype=torch.long,
+    )
+    n_steps = 10
+
+    hf_cache = IsoQuantHFCache(
+        max_seq_len=64,
+        seed=13,
+        backend="e8",
+        e8_rate="3.375",
+        zero_copy_decode=False,
+    )
+    hf_logits, hf_tokens = _hf_prefill_and_decode(
+        model, prompt_ids, n_steps=n_steps, cache=hf_cache
+    )
+
+    runner = FastDecodeRunner(
+        model,
+        tokenizer=_SimpleTokenizer(vocab_size=128),
+        max_seq_len=64,
+        kv_mode="e8",
+        e8_rate="3.375",
+        use_cuda_graph=False,
+        seed=13,
+    )
+    fast_logits, fast_tokens = _runner_prefill_and_decode(runner, prompt_ids, n_steps=n_steps)
+
+    max_diff = max((a - b).abs().max().item() for a, b in zip(hf_logits, fast_logits))
+    assert max_diff < 1e-3, f"E8 max_logit_diff={max_diff:.3e}"
+    assert fast_tokens == hf_tokens
+
+    stats = runner.kv_cache.memory_stats()
+    assert stats["fp16_bytes"] > 0
+    assert stats["compressed_bytes"] > 0
+    assert stats["compression_ratio"] > 2.5, f"expected >2.5x compression, got {stats}"
+    assert stats["seq_len"] == prompt_ids.shape[1] + n_steps - 1
+
+
+def test_e8_asymmetric_and_2bit_rates() -> None:
+    model = _make_llama(seed=66)
+    prompt_ids = torch.tensor([[2, 4, 6, 8, 10, 12]], dtype=torch.long)
+
+    runner_asym = FastDecodeRunner(
+        model,
+        max_seq_len=64,
+        kv_mode="e8",
+        e8_rate="3.375",
+        e8_rate_k="4.0",
+        e8_rate_v="2.375",
+        use_cuda_graph=False,
+        seed=3,
+    )
+    out_asym = runner_asym.generate(prompt_ids, max_new_tokens=6, temperature=0.0)
+    assert out_asym["completion_tokens"] == 6
+    assert out_asym["kv_compression_ratio"] > 1.0
+
+    runner_2b = FastDecodeRunner(
+        model,
+        max_seq_len=64,
+        kv_mode="e8",
+        e8_rate="2.0",
+        use_cuda_graph=False,
+        seed=3,
+    )
+    assert isinstance(runner_2b.kv_cache, StaticE8KVCache)
+    assert runner_2b.kv_cache.betas_k.numel() == 8
+    out_2b = runner_2b.generate(prompt_ids, max_new_tokens=6, temperature=0.0)
+    assert out_2b["completion_tokens"] == 6
+
+
+# ---------------------------------------------------------------------------
+# 3. forward_tokens (M=4 batched verify) parity vs sequential M=1 + crop()
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kv_mode", ["fp16", "e8"])
+def test_forward_tokens_m4_parity_and_crop_rollback(kv_mode: str) -> None:
+    model = _make_qwen3(seed=88)
+    prompt_ids = torch.tensor([[7, 14, 21, 28, 35, 42, 49, 56]], dtype=torch.long)
+    verify_seq = [11, 22, 33, 44]
+    p_len = int(prompt_ids.shape[1])
+
+    # Sequential M=1 baseline.
+    seq_runner = FastDecodeRunner(
+        model, max_seq_len=64, kv_mode=kv_mode, e8_rate="3.375", use_cuda_graph=False, seed=9
+    )
+    seq_runner.prefill(prompt_ids)
+    seq_logits = []
+    for idx, tok in enumerate(verify_seq):
+        lg, _ = seq_runner.decode_step_m1(tok, pos=p_len + idx)
+        seq_logits.append(lg.detach().clone())
+    seq_stack = torch.stack(seq_logits, dim=1)  # [1, 4, V]
+
+    # Batched M=4 forward_tokens.
+    batch_runner = FastDecodeRunner(
+        model, max_seq_len=64, kv_mode=kv_mode, e8_rate="3.375", use_cuda_graph=False, seed=9
+    )
+    batch_runner.prefill(prompt_ids)
+    verify_t = torch.tensor([verify_seq], dtype=torch.long)
+    batch_logits = batch_runner.forward_tokens(verify_t, start_pos=p_len)
+
+    max_diff = (seq_stack - batch_logits).abs().max().item()
+    assert max_diff < 1e-4, f"kv_mode={kv_mode} M=4 vs M=1 max_diff={max_diff:.3e}"
+
+    # Rollback crop() consistency: crop back to p_len + 2 and continue with 2 new tokens.
+    batch_runner.kv_cache.crop(p_len + 2)
+    assert batch_runner.kv_cache.seq_len == p_len + 2
+    alt_tail = [77, 88]
+    rolled_logits = []
+    for offset, tok in enumerate(alt_tail):
+        lg, _ = batch_runner.decode_step_m1(tok, pos=p_len + 2 + offset)
+        rolled_logits.append(lg.detach().clone())
+
+    # Fresh reference that never saw verify_seq[2:].
+    ref_runner = FastDecodeRunner(
+        model, max_seq_len=64, kv_mode=kv_mode, e8_rate="3.375", use_cuda_graph=False, seed=9
+    )
+    ref_runner.prefill(prompt_ids)
+    for offset, tok in enumerate(verify_seq[:2] + alt_tail):
+        lg, _ = ref_runner.decode_step_m1(tok, pos=p_len + offset)
+        if offset >= 2:
+            ref_lg = lg.detach().clone()
+            diff = (rolled_logits[offset - 2] - ref_lg).abs().max().item()
+            assert diff < 1e-4, f"kv_mode={kv_mode} post-crop diff={diff:.3e}"
+
+
+# ---------------------------------------------------------------------------
+# 4. generate(..., speculative="suffix") greedy equivalence vs speculative=None
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kv_mode", ["fp16", "e8"])
+def test_generate_suffix_speculative_greedy_equivalence(kv_mode: str) -> None:
+    model = _make_qwen3(seed=123, vocab_size=32)
+    tokenizer = _SimpleTokenizer(vocab_size=32, eos_token_id=None)
+
+    # First run greedy baseline on a short seed to observe model-preferred tokens,
+    # then embed those n-grams repeatedly into a code-like repetitive prompt so
+    # SuffixSpeculator definitely proposes multi-token drafts during verification.
+    probe = FastDecodeRunner(
+        model, tokenizer=tokenizer, max_seq_len=128, kv_mode=kv_mode, use_cuda_graph=False, seed=5
+    )
+    seed_ids = [1, 2, 3, 4, 5, 6]
+    probe_out = probe.generate(seed_ids, max_new_tokens=16, temperature=0.0)
+    pattern = seed_ids + probe_out["token_ids"]
+    # Repeat pattern to give rich suffix matches for all model-generated continuations.
+    prompt_ids = pattern[:10] + pattern + pattern[:8]
+
+    runner_base = FastDecodeRunner(
+        model, tokenizer=tokenizer, max_seq_len=128, kv_mode=kv_mode, use_cuda_graph=False, seed=5
+    )
+    res_base = runner_base.generate(
+        prompt_ids, max_new_tokens=20, temperature=0.0, speculative=None
+    )
+
+    runner_spec = FastDecodeRunner(
+        model, tokenizer=tokenizer, max_seq_len=128, kv_mode=kv_mode, use_cuda_graph=False, seed=5
+    )
+    res_spec = runner_spec.generate(
+        prompt_ids,
+        max_new_tokens=20,
+        temperature=0.0,
+        speculative="suffix",
+        max_draft_tokens=6,
+    )
+
+    assert res_spec["token_ids"] == res_base["token_ids"]
+    assert res_spec["text"] == res_base["text"]
+    assert res_spec["completion_tokens"] == 20
+    assert res_spec["prompt_tokens"] == len(prompt_ids)
+    assert res_spec["speculative_stats"] is not None
+    assert res_spec["speculative_stats"]["mode"] == "suffix"
+    assert res_spec["speculative_stats"]["drafted_tokens"] > 0
+    assert res_spec["speculative_stats"]["verify_steps"] > 0
+    assert res_base["speculative_stats"] is None
+
+    # Verify required keys exist on return dict.
+    expected_keys = {
+        "text",
+        "token_ids",
+        "prompt_tokens",
+        "completion_tokens",
+        "elapsed_sec",
+        "prefill_ms",
+        "decode_ms",
+        "tok_per_sec",
+        "kv_compression_ratio",
+        "cuda_graph_active",
+        "speculative_stats",
+    }
+    assert expected_keys.issubset(res_spec.keys())
+    assert expected_keys.issubset(res_base.keys())
+
+
+def test_generate_multi_request_and_stop_string() -> None:
+    model = _make_llama(seed=31, vocab_size=128)
+    tok = _SimpleTokenizer(vocab_size=128, eos_token_id=None)
+    runner = FastDecodeRunner(
+        model, tokenizer=tok, max_seq_len=64, kv_mode="fp16", use_cuda_graph=False
+    )
+
+    r1 = runner.generate("hello world", max_new_tokens=10, temperature=0.0)
+    r2 = runner.generate("hello world", max_new_tokens=10, temperature=0.0)
+    assert r1["token_ids"] == r2["token_ids"]
+    assert r1["text"] == r2["text"]
+
+    # Stop sequence clipping.
+    assert len(r1["text"]) >= 4
+    stop_tok = r1["text"][3:5]
+    r_stop = runner.generate("hello world", max_new_tokens=10, temperature=0.0, stop=stop_tok)
+    assert r_stop["text"] == r1["text"][: r1["text"].find(stop_tok)]
+
+
+def test_quantized_qwen3_e8_parity_vs_isoquant_hf_cache() -> None:
+    model = _quantize_3bit(
+        _make_qwen3(
+            seed=99,
+            num_layers=2,
+            hidden_size=128,
+            intermediate_size=256,
+            num_heads=4,
+            num_kv_heads=2,
+            head_dim=64,
+            vocab_size=128,
+        )
+    )
+    assert any(isinstance(m, TrellisLinear) for m in model.modules())
+    prompt_ids = torch.tensor([[2, 11, 23, 37, 41, 59, 67, 73]], dtype=torch.long)
+    n_steps = 6
+
+    hf_cache = IsoQuantHFCache(
+        max_seq_len=64, seed=21, backend="e8", e8_rate="3.375", zero_copy_decode=False
+    )
+    hf_logits, hf_tokens = _hf_prefill_and_decode(
+        model, prompt_ids, n_steps=n_steps, cache=hf_cache
+    )
+    runner = FastDecodeRunner(
+        model, max_seq_len=64, kv_mode="e8", e8_rate="3.375", use_cuda_graph=False, seed=21
+    )
+    fast_logits, fast_tokens = _runner_prefill_and_decode(runner, prompt_ids, n_steps=n_steps)
+
+    max_diff = max((a - b).abs().max().item() for a, b in zip(hf_logits, fast_logits))
+    assert max_diff < 1e-3, f"Quantized E8 max_logit_diff={max_diff:.3e}"
+    assert fast_tokens == hf_tokens
+
+
+def test_static_kv_caches_crop_reset_and_sampling_speculative() -> None:
+    fp16_cache = StaticFP16KVCache(num_layers=2, n_kv_heads=2, head_dim=16, max_seq_len=32)
+    fp16_cache.seq_len = 10
+    fp16_cache.crop(-3)
+    assert fp16_cache.seq_len == 7
+    fp16_cache.crop(4)
+    assert fp16_cache.seq_len == 4
+    fp16_cache.reset()
+    assert fp16_cache.seq_len == 0
+
+    e8_cache = StaticE8KVCache(
+        num_layers=2, n_kv_heads=2, head_dim=16, max_seq_len=32, rate="3.375"
+    )
+    e8_cache.seq_len = 10
+    e8_cache._sync_layer_lengths(10)
+    e8_cache.crop(-4)
+    assert e8_cache.seq_len == 6
+    assert all(layer.seq_len == 6 for layer in e8_cache._layers)
+    e8_cache.reset()
+    assert e8_cache.seq_len == 0
+    assert e8_cache.memory_stats()["compression_ratio"] == 0.0
+
+    # Stochastic sampling with suffix speculation runs cleanly and respects token budget.
+    torch.manual_seed(7)
+    model = _make_qwen3(seed=14, vocab_size=32)
+    runner = FastDecodeRunner(
+        model,
+        tokenizer=_SimpleTokenizer(vocab_size=32),
+        max_seq_len=64,
+        kv_mode="fp16",
+        use_cuda_graph=False,
+    )
+    prompt = [1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4]
+    out = runner.generate(
+        prompt, max_new_tokens=12, temperature=0.8, top_p=0.9, speculative="suffix"
+    )
+    assert out["completion_tokens"] == 12
+    assert len(out["token_ids"]) == 12
+    assert out["speculative_stats"] is not None
+
+
+# ---------------------------------------------------------------------------
+# 5. CUDA Graph capture + replay parity test (CUDA-gated)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("kv_mode", ["fp16", "e8"])
+@pytest.mark.parametrize("quantized", [False, True])
+def test_cuda_graph_capture_and_replay_parity(kv_mode: str, quantized: bool) -> None:
+    device = torch.device("cuda")
+    model = _make_qwen3(seed=211, head_dim=64, hidden_size=128, intermediate_size=256)
+    if quantized:
+        model = _quantize_3bit(model)
+    model = model.to(device=device, dtype=torch.bfloat16)
+
+    prompt_ids = torch.tensor([[3, 9, 15, 21, 27, 33]], dtype=torch.long, device=device)
+    n_steps = 10
+
+    eager_runner = FastDecodeRunner(
+        model,
+        max_seq_len=64,
+        kv_mode=kv_mode,
+        e8_rate="3.375",
+        use_cuda_graph=False,
+        seed=17,
+    )
+    eager_logits, eager_tokens = _runner_prefill_and_decode(eager_runner, prompt_ids, n_steps)
+
+    graph_runner = FastDecodeRunner(
+        model,
+        max_seq_len=64,
+        kv_mode=kv_mode,
+        e8_rate="3.375",
+        use_cuda_graph=True,
+        seed=17,
+    )
+    graph_logits, graph_tokens = _runner_prefill_and_decode(graph_runner, prompt_ids, n_steps)
+
+    assert graph_runner.cuda_graph_active is True
+    max_diff = max((a - b).abs().max().item() for a, b in zip(eager_logits, graph_logits))
+    assert max_diff < 1e-4, f"CUDA graph parity kv_mode={kv_mode} diff={max_diff:.3e}"
+    assert graph_tokens == eager_tokens
+
+    # Second request reuses captured graph identically without recaching errors.
+    res = graph_runner.generate(prompt_ids, max_new_tokens=n_steps, temperature=0.0)
+    assert res["cuda_graph_active"] is True
+    assert res["token_ids"] == eager_tokens

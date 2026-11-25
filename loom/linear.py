@@ -7,8 +7,47 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from . import cuda_ext
 from ._bridge import as_f32_contiguous, get_lib, get_max_gpu_ops
 from .quantize import QuantizedMatrix, SUBSPACE_DIM, dequantize_matrix, quantize_matrix
+
+
+_HADAMARD_CACHE: dict[tuple[int, str], torch.Tensor] = {}
+_GEMV_CFG_CACHE: dict[tuple[int, int, int, int, int, int, int, str], torch.Tensor] = {}
+
+
+def _get_hadamard_mat(block: int, device: torch.device) -> torch.Tensor:
+    key = (block, str(device))
+    mat = _HADAMARD_CACHE.get(key)
+    if mat is None:
+        h = torch.tensor([[1.0]], dtype=torch.float32)
+        while h.shape[0] < block:
+            h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+        mat = (h * (1.0 / math.sqrt(float(block)))).to(device=device).contiguous()
+        _HADAMARD_CACHE[key] = mat
+    return mat
+
+
+def _get_gemv_cfg(
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    out_features: int,
+    padded_in: int,
+    subspace_dim: int,
+    device: torch.device,
+) -> torch.Tensor:
+    key = (bits, trellis_depth, a0, a1, out_features, padded_in, subspace_dim, str(device))
+    cfg = _GEMV_CFG_CACHE.get(key)
+    if cfg is None:
+        cfg = torch.tensor(
+            [bits, trellis_depth, a0, a1, out_features, padded_in, subspace_dim],
+            dtype=torch.int32,
+            device=device,
+        )
+        _GEMV_CFG_CACHE[key] = cfg
+    return cfg
 
 
 def _fwht_torch_subspace(x: torch.Tensor, signs: torch.Tensor, block: int, inverse: bool) -> torch.Tensor:
@@ -18,15 +57,19 @@ def _fwht_torch_subspace(x: torch.Tensor, signs: torch.Tensor, block: int, inver
     sg = signs.to(device=x.device, dtype=torch.float32)
     if not inverse:
         y = y * sg
-    y = y.reshape(-1, y.shape[-1] // block, block)
-    h = 1
-    while h < block:
-        y = y.reshape(-1, block // (2 * h), 2, h)
-        a = y[:, :, 0, :]
-        b = y[:, :, 1, :]
-        y = torch.stack((a + b, a - b), dim=2).reshape(-1, block)
-        h <<= 1
-    y = y.reshape(orig_shape) * (1.0 / math.sqrt(float(block)))
+    if block in (64, 128) and x.device.type != "cpu":
+        h_mat = _get_hadamard_mat(block, x.device)
+        y = (y.reshape(-1, block) @ h_mat).reshape(orig_shape)
+    else:
+        y = y.reshape(-1, y.shape[-1] // block, block)
+        h = 1
+        while h < block:
+            y = y.reshape(-1, block // (2 * h), 2, h)
+            a = y[:, :, 0, :]
+            b = y[:, :, 1, :]
+            y = torch.stack((a + b, a - b), dim=2).reshape(-1, block)
+            h <<= 1
+        y = y.reshape(orig_shape) * (1.0 / math.sqrt(float(block)))
     if inverse:
         y = y * sg
     return y
@@ -141,7 +184,7 @@ def _gpu_fallback_bwd_dx(
 
 
 _DECODE_SCRATCH: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
-_PREFILL_CHUNK_TILES = 4096
+_PREFILL_CHUNK_TILES = 32768
 
 
 def _get_decode_scratch(device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -156,10 +199,24 @@ def _get_decode_scratch(device: torch.device) -> tuple[torch.Tensor, torch.Tenso
     return bufs
 
 
+_STATE_VALS_CACHE: dict[tuple[int, int, int, int, int, str], torch.Tensor] = {}
+
+
 def _build_state_vals_1024(
     lut_f32: torch.Tensor, trellis_depth: int, a0: int, a1: int
 ) -> torch.Tensor:
     device = lut_f32.device
+    key = (
+        int(lut_f32.data_ptr()),
+        int(lut_f32._version),
+        trellis_depth,
+        a0,
+        a1,
+        str(device),
+    )
+    cached = _STATE_VALS_CACHE.get(key)
+    if cached is not None:
+        return cached
     n_states = 1 << trellis_depth
     q = torch.arange(n_states, device=device, dtype=torch.int64)
     x0 = ((q * a0) & 0xFFFF) >> 10
@@ -171,6 +228,9 @@ def _build_state_vals_1024(
     vals = torch.where(is_neg, -vals, vals).to(torch.float32)
     sv = torch.zeros((1024,), dtype=torch.float32, device=device)
     sv[:n_states] = vals
+    if len(_STATE_VALS_CACHE) > 2048:
+        _STATE_VALS_CACHE.clear()
+    _STATE_VALS_CACHE[key] = sv
     return sv
 
 
@@ -303,35 +363,72 @@ class _TrellisLinearFn(torch.autograd.Function):
             x_in = x2d
 
         if x.device.type != "cpu":
-            max_ops = get_max_gpu_ops()
             if (
-                max_ops is not None
-                and batch_m >= 16
-                and trellis_depth <= 10
+                x.device.type == "cuda"
+                and batch_m < 16
+                and 8 <= trellis_depth <= 16
+                and 1 <= bits <= 6
                 and subspace_dim in (64, 128)
-                and (padded_in // subspace_dim) <= _PREFILL_CHUNK_TILES
-                and hasattr(max_ops, "loom_cptc_decode_tiles")
+                and cuda_ext.is_available()
             ):
-                x_rot = _fwht_torch_subspace(x_in, signs_in, subspace_dim, inverse=False).contiguous()
-                y = _gpu_max_prefill_fwd(
-                    max_ops, x_rot, packed, tile_scales, lut_f32,
-                    out_features, padded_in, bits, trellis_depth, a0, a1, subspace_dim,
-                )
-            elif (
-                max_ops is not None
-                and hasattr(max_ops, "loom_trellis_linear_fwd")
-                and subspace_dim in (64, 128)
-            ):
-                x_rot = _fwht_torch_subspace(x_in, signs_in, subspace_dim, inverse=False).contiguous()
-                y = torch.empty((batch_m, out_features), dtype=torch.float32, device=x.device)
-                max_ops.loom_trellis_linear_fwd[{"subspace_dim": subspace_dim}](
-                    y, x_rot, packed, tile_scales, lut_f32, op_cfg,
+                x_rot = cuda_ext.signed_fwht(x_in, signs_in, subspace_dim, False)
+                y = cuda_ext.trellis_gemv(
+                    x_rot,
+                    packed,
+                    tile_scales,
+                    lut_f32,
+                    out_features,
+                    padded_in,
+                    bits,
+                    trellis_depth,
+                    a0,
+                    a1,
+                    subspace_dim,
+                    out_dtype=torch.float32,
                 )
             else:
-                y = _gpu_fallback_fwd(
-                    x_in, packed, tile_scales, lut_f32, signs_in,
-                    out_features, padded_in, bits, trellis_depth, a0, a1, subspace_dim,
-                )
+                max_ops = get_max_gpu_ops()
+                if (
+                    max_ops is not None
+                    and batch_m >= 16
+                    and trellis_depth <= 10
+                    and subspace_dim in (64, 128)
+                    and (padded_in // subspace_dim) <= _PREFILL_CHUNK_TILES
+                    and hasattr(max_ops, "loom_cptc_decode_tiles")
+                ):
+                    x_rot = _fwht_torch_subspace(x_in, signs_in, subspace_dim, inverse=False).contiguous()
+                    y = _gpu_max_prefill_fwd(
+                        max_ops, x_rot, packed, tile_scales, lut_f32,
+                        out_features, padded_in, bits, trellis_depth, a0, a1, subspace_dim,
+                    )
+                elif (
+                    max_ops is not None
+                    and trellis_depth <= 10
+                    and subspace_dim in (64, 128)
+                    and hasattr(max_ops, "loom_trellis_gemv_m1")
+                ):
+                    x_rot = _fwht_torch_subspace(x_in, signs_in, subspace_dim, inverse=False).contiguous()
+                    y = torch.empty((batch_m, out_features), dtype=torch.float32, device=x.device)
+                    sv = _build_state_vals_1024(lut_f32, trellis_depth, a0, a1)
+                    gemv_cfg = _get_gemv_cfg(
+                        bits, trellis_depth, a0, a1, out_features, padded_in, subspace_dim, x.device
+                    )
+                    max_ops.loom_trellis_gemv_m1(y, x_rot, packed, tile_scales, sv, gemv_cfg)
+                elif (
+                    max_ops is not None
+                    and hasattr(max_ops, "loom_trellis_linear_fwd")
+                    and subspace_dim in (64, 128)
+                ):
+                    x_rot = _fwht_torch_subspace(x_in, signs_in, subspace_dim, inverse=False).contiguous()
+                    y = torch.empty((batch_m, out_features), dtype=torch.float32, device=x.device)
+                    max_ops.loom_trellis_linear_fwd[{"subspace_dim": subspace_dim}](
+                        y, x_rot, packed, tile_scales, lut_f32, op_cfg,
+                    )
+                else:
+                    y = _gpu_fallback_fwd(
+                        x_in, packed, tile_scales, lut_f32, signs_in,
+                        out_features, padded_in, bits, trellis_depth, a0, a1, subspace_dim,
+                    )
         else:
             y = torch.empty((batch_m, out_features), dtype=torch.float32, device=x.device)
             lib = get_lib()
@@ -503,6 +600,20 @@ class TrellisLinear(nn.Module):
         else:
             self.register_parameter("bias", None)
 
+    def _apply(self, fn, recurse: bool = True):
+        orig_scales = self.tile_scales
+        orig_lut = self.lut_f32
+        super()._apply(fn, recurse=recurse)
+        if self.tile_scales.dtype != torch.float32:
+            self.tile_scales = orig_scales.to(
+                device=self.tile_scales.device, dtype=torch.float32
+            ).contiguous()
+        if self.lut_f32.dtype != torch.float32:
+            self.lut_f32 = orig_lut.to(
+                device=self.lut_f32.device, dtype=torch.float32
+            ).contiguous()
+        return self
+
     @classmethod
     def from_linear(
         cls,
@@ -560,6 +671,41 @@ class TrellisLinear(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            x.device.type == "cuda"
+            and (not torch.is_grad_enabled() or not x.requires_grad)
+            and self.subspace_dim in (64, 128)
+            and 8 <= self.trellis_depth <= 16
+            and 1 <= self.bits <= 6
+            and cuda_ext.is_available()
+        ):
+            orig_shape = x.shape
+            x2d = x.reshape(-1, self.in_features)
+            if x2d.shape[0] <= 16:
+                if self.padded_in > self.in_features:
+                    x_in = F.pad(x2d, (0, self.padded_in - self.in_features)).contiguous()
+                else:
+                    x_in = x2d.contiguous()
+                x_rot = cuda_ext.signed_fwht(x_in, self.signs_in, self.subspace_dim, False)
+                y = cuda_ext.trellis_gemv(
+                    x_rot,
+                    self.packed,
+                    self.tile_scales,
+                    self.lut_f32,
+                    self.out_features,
+                    self.padded_in,
+                    self.bits,
+                    self.trellis_depth,
+                    self.a0,
+                    self.a1,
+                    self.subspace_dim,
+                    out_dtype=x.dtype,
+                )
+                out = y.reshape(*orig_shape[:-1], self.out_features)
+                if self.bias is not None:
+                    out = out + self.bias.to(out.dtype)
+                return out
+
         out = _TrellisLinearFn.apply(
             x,
             self.packed,
@@ -607,7 +753,15 @@ class TrellisQLoRALinear(nn.Module):
         self.scaling = alpha / float(r)
         self.dropout = nn.Dropout(dropout) if dropout > 0.0 else nn.Identity()
 
-        dev = base.packed.device
+        if hasattr(base, "packed"):
+            dev = base.packed.device
+        else:
+            first_buf = next(iter(base.buffers()), None)
+            if first_buf is not None:
+                dev = first_buf.device
+            else:
+                first_param = next(iter(base.parameters()), None)
+                dev = first_param.device if first_param is not None else torch.device("cpu")
         self.lora_A = nn.Parameter(
             torch.empty((r, base.in_features), dtype=adapter_dtype, device=dev)
         )
