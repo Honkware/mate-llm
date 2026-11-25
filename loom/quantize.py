@@ -365,14 +365,77 @@ def _unpack_from_tiles(tiles: np.ndarray, out_n: int, padded_in: int, subspace_d
     return np.ascontiguousarray(arr.reshape(n_blocks * tile_rows, padded_in)[:out_n])
 
 
+def compute_esg_permutation(
+    channel_energy: torch.Tensor,
+    group_size: int,
+) -> torch.Tensor:
+    """Compute SJTU SAGE Energy-Stratified Grouping (ESG) channel permutation.
+
+    Interleaves high- and low-energy channels across subspace groups via
+    serpentine stratification so outlier channels never clump inside one tile.
+    Returns a 1D int64 permutation tensor on the same device as channel_energy.
+    """
+    if channel_energy.ndim != 1:
+        raise ValueError(
+            f"channel_energy must be 1D, got shape {tuple(channel_energy.shape)}"
+        )
+    n_channels = int(channel_energy.numel())
+    if n_channels <= 0:
+        raise ValueError("channel_energy must be non-empty")
+    if group_size <= 0:
+        raise ValueError(f"group_size must be positive, got {group_size}")
+
+    device = channel_energy.device
+    if n_channels <= group_size:
+        return torch.arange(n_channels, dtype=torch.long, device=device)
+
+    energy = channel_energy.detach().to(dtype=torch.float32)
+    sorted_idx = torch.argsort(energy, descending=True, stable=True)
+
+    if n_channels % group_size == 0:
+        n_groups = n_channels // group_size
+        grid = sorted_idx.reshape(group_size, n_groups).clone()
+        grid[1::2] = torch.flip(grid[1::2], dims=(1,))
+        return grid.T.contiguous().reshape(-1)
+
+    n_groups = (n_channels + group_size - 1) // group_size
+    capacities = [group_size] * (n_channels // group_size) + [n_channels % group_size]
+    buckets: list[list[int]] = [[] for _ in range(n_groups)]
+    sorted_list = sorted_idx.tolist()
+    pos = 0
+    stratum = 0
+    while pos < n_channels:
+        group_order = (
+            range(n_groups) if (stratum % 2 == 0) else range(n_groups - 1, -1, -1)
+        )
+        for g in group_order:
+            if pos >= n_channels:
+                break
+            if len(buckets[g]) < capacities[g]:
+                buckets[g].append(sorted_list[pos])
+                pos += 1
+        stratum += 1
+
+    flat = [idx for bucket in buckets for idx in bucket]
+    return torch.tensor(flat, dtype=torch.long, device=device)
+
+
 def _ldlq_group_quantize(
     w_rot: np.ndarray,
     hessian_rot: np.ndarray,
     codec: CPTCTQIRCodec,
     subspace_dim: int,
     damp: float = 0.01,
+    energy_ordering: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Hessian-aware LDLQ error feedback across subspace groups + Mojo Viterbi."""
+    """Hessian-aware LDLQ error feedback across subspace groups + Mojo Viterbi.
+
+    When energy_ordering is True, subspace groups are permuted offline before
+    Cholesky LDLQ so highest-curvature groups (largest block Hessian trace) are
+    quantized first and their errors are compensated by downstream lower-energy
+    groups, then tiles are unpermuted back to original group order with zero
+    runtime overhead and zero extra checkpoint bytes.
+    """
     out_n, padded_in = w_rot.shape
     tile_rows = TILE_LEN // subspace_dim
     n_blocks = (out_n + tile_rows - 1) // tile_rows
@@ -383,10 +446,30 @@ def _ldlq_group_quantize(
     else:
         w_work = w_rot.copy()
 
+    if energy_ordering and n_groups > 1:
+        group_energy = (
+            np.diag(hessian_rot).astype(np.float64).reshape(n_groups, subspace_dim).sum(axis=1)
+        )
+        desc_order = np.argsort(-group_energy, kind="stable")
+        # Reverse-order LDLQ quantizes index (n_groups - 1) first and feeds error
+        # into indices 0 .. g-1, so place highest-energy groups at the end.
+        perm = desc_order[::-1].copy()
+        if not np.array_equal(perm, np.arange(n_groups)):
+            col_perm = (
+                perm[:, None] * subspace_dim + np.arange(subspace_dim, dtype=np.int64)[None, :]
+            ).reshape(-1)
+            w_work = np.ascontiguousarray(w_work[:, col_perm])
+            h_work = np.ascontiguousarray(hessian_rot[np.ix_(col_perm, col_perm)])
+        else:
+            h_work = hessian_rot
+    else:
+        perm = np.arange(n_groups, dtype=np.int64)
+        h_work = hessian_rot
+
     # Compute Cholesky + upper-triangular inverse R^-1 once (uses GPU when available for large K).
     dev = torch.device("cuda") if (torch.cuda.is_available() and padded_in >= 1024) else torch.device("cpu")
     try:
-        h_t = torch.from_numpy(hessian_rot).to(device=dev, dtype=torch.float64)
+        h_t = torch.from_numpy(h_work).to(device=dev, dtype=torch.float64)
         diag_mean = float(h_t.diagonal().mean().item())
         if diag_mean <= 0.0:
             diag_mean = 1.0
@@ -404,7 +487,7 @@ def _ldlq_group_quantize(
         r_inv = r_inv_t.cpu().numpy()
         del h_t, l_mat, r_t, eye, r_inv_t
     except RuntimeError:
-        h_t = torch.from_numpy(hessian_rot).to(dtype=torch.float64)
+        h_t = torch.from_numpy(h_work).to(dtype=torch.float64)
         diag_mean = float(h_t.diagonal().mean().item())
         if diag_mean <= 0.0:
             diag_mean = 1.0
@@ -430,8 +513,9 @@ def _ldlq_group_quantize(
         block = w_work[:, c0:c1]
         tiles_g = np.ascontiguousarray(block.reshape(n_blocks, TILE_LEN), dtype=np.float32)
         p_g, s_g = codec.encode_tiles(tiles_g)
-        packed_grid[:, g, :] = p_g
-        scales_grid[:, g] = s_g
+        orig_g = int(perm[g])
+        packed_grid[:, orig_g, :] = p_g
+        scales_grid[:, orig_g] = s_g
 
         if g > 0:
             dec_g = codec.decode_tiles(p_g, s_g).reshape(n_blocks * tile_rows, subspace_dim)
@@ -452,6 +536,7 @@ def _ldlq_group_quantize_gpu(
     codec: CPTCTQIRCodec,
     subspace_dim: int,
     damp: float = 0.01,
+    energy_ordering: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """GPU-resident Hessian-aware LDLQ error feedback + MAX Mojo GPU Viterbi."""
     dev = w_rot.device
@@ -467,9 +552,27 @@ def _ldlq_group_quantize_gpu(
     else:
         w_work = w_rot.clone()
 
+    if energy_ordering and n_groups > 1:
+        group_energy = h_rot.diagonal().to(dtype=torch.float64).reshape(n_groups, subspace_dim).sum(dim=1)
+        desc_order = torch.argsort(group_energy, descending=True, stable=True)
+        perm = torch.flip(desc_order, dims=(0,))
+        if not bool(torch.equal(perm, torch.arange(n_groups, device=dev))):
+            col_perm = (
+                perm.unsqueeze(1) * subspace_dim
+                + torch.arange(subspace_dim, device=dev, dtype=torch.long).unsqueeze(0)
+            ).reshape(-1)
+            w_work = w_work.index_select(1, col_perm).contiguous()
+            h_work = h_rot.index_select(0, col_perm).index_select(1, col_perm).contiguous()
+        else:
+            h_work = h_rot
+        perm_list = [int(x) for x in perm.tolist()]
+    else:
+        perm_list = list(range(n_groups))
+        h_work = h_rot
+
     # Cholesky in FP64 for numerical stability, then FP32 triangular solve + feedback on GPU.
     try:
-        h_f64 = h_rot.to(device=dev, dtype=torch.float64)
+        h_f64 = h_work.to(device=dev, dtype=torch.float64)
         diag_mean = float(h_f64.diagonal().mean().item())
         if diag_mean <= 0.0:
             diag_mean = 1.0
@@ -488,7 +591,7 @@ def _ldlq_group_quantize_gpu(
         del eye
     except RuntimeError:
         torch.cuda.empty_cache()
-        h_f64 = h_rot.detach().to(device="cpu", dtype=torch.float64)
+        h_f64 = h_work.detach().to(device="cpu", dtype=torch.float64)
         diag_mean = float(h_f64.diagonal().mean().item())
         if diag_mean <= 0.0:
             diag_mean = 1.0
@@ -519,8 +622,9 @@ def _ldlq_group_quantize_gpu(
         block = w_work[:, c0:c1]
         tiles_g = block.contiguous().reshape(n_blocks, TILE_LEN)
         p_g, s_g = codec.encode_tiles_gpu(tiles_g)
-        packed_grid[:, g, :] = p_g
-        scales_grid[:, g] = s_g
+        orig_g = perm_list[g]
+        packed_grid[:, orig_g, :] = p_g
+        scales_grid[:, orig_g] = s_g
 
         if g > 0:
             dec_g = codec.decode_tiles_gpu(p_g, s_g).reshape(n_blocks * tile_rows, subspace_dim)
@@ -546,6 +650,7 @@ def quantize_matrix(
     role: str = "dense",
     damp: float = 0.01,
     subspace_dim: int | None = None,
+    energy_ordering: bool = True,
 ) -> QuantizedMatrix:
     """Quantize a 2D [out_features, in_features] matrix into CPTC-TQIR format."""
     if weight.ndim != 2:
@@ -585,7 +690,14 @@ def quantize_matrix(
                 h_rot_t = _signed_fwht_torch(h_t, signs_t, b, inverse=False)
                 del h_t
                 h_rot_t = _signed_fwht_torch(h_rot_t.T.contiguous(), signs_t, b, inverse=False).T.contiguous()
-                packed_t, scales_t = _ldlq_group_quantize_gpu(w_rot_t, h_rot_t, codec, b, damp=damp)
+                packed_t, scales_t = _ldlq_group_quantize_gpu(
+                    w_rot_t,
+                    h_rot_t,
+                    codec,
+                    b,
+                    damp=damp,
+                    energy_ordering=energy_ordering,
+                )
                 del h_rot_t, w_rot_t
             else:
                 tile_rows = TILE_LEN // b
@@ -642,7 +754,14 @@ def quantize_matrix(
             h_np = h_pad
         h_rot = _signed_fwht_np(h_np, signs_in, b, inverse=False)
         h_rot = _signed_fwht_np(h_rot.T, signs_in, b, inverse=False).T
-        packed_2d, scales_1d = _ldlq_group_quantize(w_rot, h_rot, codec, b, damp=damp)
+        packed_2d, scales_1d = _ldlq_group_quantize(
+            w_rot,
+            h_rot,
+            codec,
+            b,
+            damp=damp,
+            energy_ordering=energy_ordering,
+        )
     else:
         tiles, _, _ = _pack_to_tiles(w_rot, b)
         packed_2d, scales_1d = codec.encode_tiles(tiles)

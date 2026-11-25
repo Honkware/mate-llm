@@ -1,0 +1,1242 @@
+"""Per-layer sensitivity mixed-precision bit allocation and multi-domain calibration."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import heapq
+import math
+import re
+from typing import Any, Iterable
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .hf import DEFAULT_SKIP_NAMES
+from .moe import classify_module_role
+from .quantize import (
+    TILE_LEN,
+    choose_subspace_dim,
+    dequantize_matrix,
+    pad_in_features,
+    quantize_matrix,
+)
+
+CPTC_OVERHEAD_BPW = 0.13
+CPTC_RD_RATIO_PER_BIT = 3.9
+_BUDGET_TOLERANCE_BPW = 0.03
+_MAX_KNAPSACK_CAP = 4096
+_LAYER_IDX_RE = re.compile(r"(?:^|\.)(?:layers|h|blocks|layer)\.(\d+)(?:\.|$)")
+
+_ROLE_MULTIPLIERS: dict[str, float] = {
+    "head": 3.0,
+    "shared_expert": 2.0,
+    "dense": 1.0,
+    "routed_expert": 0.20,
+}
+
+_GDN_GATE_PROJECTIONS: tuple[str, ...] = (
+    "a_proj",
+    "b_proj",
+    "dt_proj",
+    "in_proj_a",
+    "in_proj_b",
+)
+
+
+@dataclass(slots=True)
+class LayerSpec:
+    """Quantization target descriptor for a single linear layer."""
+
+    name: str
+    out_features: int
+    in_features: int
+    role: str
+    sensitivity: float
+    bits: int = 2
+    distortion_by_bit: dict[int, float] | None = None
+
+    @property
+    def num_params(self) -> int:
+        return self.out_features * self.in_features
+
+
+@dataclass(slots=True)
+class SensitivityPlan:
+    """Output of mixed-precision bit allocation across a model's layers."""
+
+    bits_by_layer: dict[str, int]
+    expected_bpw: float
+    bit_histogram: dict[int, int]
+
+
+@dataclass(slots=True)
+class LMHeadBandPlan:
+    """Probability-ranked band bitwidth plan for lm_head vocabulary rows."""
+
+    vocab_size: int
+    n_bands: int
+    band_bits: list[int]
+    row_bits: torch.Tensor
+    sorted_vocab_indices: torch.Tensor
+    band_ranges: list[tuple[int, int]]
+    band_prob_mass: list[float]
+    expected_bpw: float
+
+
+def estimate_layer_bytes(out_features: int, in_features: int, bits: int) -> int:
+    """Compute exact CPTC-TQIR storage bytes (packed tiles, scales, 64B LUT, input signs)."""
+    subspace_dim = choose_subspace_dim(in_features)
+    padded_in = pad_in_features(in_features, subspace_dim=subspace_dim)
+    tile_rows = TILE_LEN // subspace_dim
+    n_blocks = (out_features + tile_rows - 1) // tile_rows
+    n_groups = padded_in // subspace_dim
+    n_tiles = n_blocks * n_groups
+    packed_bytes = n_tiles * ((TILE_LEN * bits) // 8)
+    scale_bytes = n_tiles * 4
+    lut_bytes = 64
+    sign_bytes = padded_in
+    return packed_bytes + scale_bytes + lut_bytes + sign_bytes
+
+
+def _extract_layer_index(name: str) -> int | None:
+    match = _LAYER_IDX_RE.search(name.lower())
+    if match is None:
+        return None
+    return int(match.group(1))
+
+
+def _projection_multiplier(name: str) -> float:
+    low = name.lower()
+    leaf = low.rsplit(".", 1)[-1]
+
+    # Minima-GDN (arXiv:2609.04098): Gated DeltaNet decay/write gates pass through
+    # smooth saturating nonlinearities and tolerate aggressive low-bit quantization.
+    if leaf in _GDN_GATE_PROJECTIONS or any(
+        leaf.endswith(f"_{g}") for g in _GDN_GATE_PROJECTIONS
+    ):
+        return 0.45
+    if "linear_attn" in low and (leaf == "out_proj" or "out_proj" in low):
+        return 1.75
+    if leaf in ("down_proj", "w2", "fc2") or leaf.endswith("_down_proj") or ("mlp" in low and leaf == "c_proj"):
+        return 1.65
+    if leaf == "v_proj" or leaf.endswith("_v_proj"):
+        return 1.60
+    if leaf in ("o_proj", "out_proj", "c_proj") or leaf.endswith("_o_proj") or leaf.endswith("_out_proj"):
+        return 1.50
+    if leaf == "k_proj" or leaf.endswith("_k_proj"):
+        return 1.15
+    if leaf in ("q_proj", "qkv_proj", "c_attn") or leaf.endswith("_q_proj"):
+        return 1.10
+    if (
+        leaf in ("gate_proj", "up_proj", "gate_up_proj", "w1", "w3", "fc1")
+        or leaf.endswith("_gate_proj")
+        or leaf.endswith("_up_proj")
+    ):
+        return 0.75
+    return 1.0
+
+
+def _block_position_multiplier(
+    layer_idx: int | None,
+    total_layers: int | None,
+    role: str,
+) -> float:
+    if layer_idx is None:
+        return 1.0
+
+    base = 1.0
+    if layer_idx == 0:
+        base = 2.3
+    elif total_layers is not None and total_layers > 1 and layer_idx == total_layers - 1:
+        base = 2.3
+    elif total_layers is not None and total_layers >= 6 and (
+        layer_idx == 1 or layer_idx == total_layers - 2
+    ):
+        base = 1.25
+
+    # Keep routed experts strictly below dense blocks while preserving edge preference among experts.
+    if role == "routed_expert" and base > 1.0:
+        return 1.0 + 0.25 * (base - 1.0)
+    return base
+
+
+def score_layer_sensitivity(
+    name: str,
+    weight: torch.Tensor,
+    role: str,
+    hessian_diag: torch.Tensor | None = None,
+    total_layers: int | None = None,
+) -> float:
+    """Score per-layer quantization sensitivity using normalized Hessian alignment, outliers, and role.
+
+    Uses parameter-count baseline (scale-invariant across RMSNorm blocks so layers with large
+    raw activation magnitudes do not starve attention projections) modulated by normalized
+    Hessian-weight channel alignment, weight outlier crest factor, role, projection, and block
+    position. Because the score scales linearly with parameter count, marginal distortion per
+    byte (delta_score / delta_bytes) is size-invariant.
+    """
+    if weight.ndim != 2:
+        raise ValueError(f"expected 2D weight tensor, got shape {tuple(weight.shape)}")
+
+    w = weight.detach().to(dtype=torch.float32)
+    col_norm_sq = (w * w).sum(dim=0)
+    w_energy = float(col_norm_sq.sum().item())
+    if w_energy <= 0.0:
+        return 0.0
+
+    # Scale-invariant baseline proportional to parameter count.
+    base_energy = float(w.numel())
+
+    hess_factor = 1.0
+    if hessian_diag is not None:
+        h = hessian_diag.detach().to(device=w.device, dtype=torch.float32)
+        if h.ndim == 2 and h.shape[0] == h.shape[1]:
+            h = h.diagonal()
+        else:
+            h = h.reshape(-1)
+        if h.numel() != w.shape[1]:
+            raise ValueError(
+                f"hessian_diag length {h.numel()} does not match in_features {w.shape[1]}"
+            )
+        h_pos = h.clamp(min=0.0)
+        h_mean = float(h_pos.mean().item())
+        if h_mean <= 0.0:
+            return 0.0
+        h_norm = h_pos / h_mean
+        col_mean = max(float(col_norm_sq.mean().item()), 1e-12)
+        w_col_norm = col_norm_sq / col_mean
+        # Mean product is 1.0 for independent channels and >1.0 when heavy weight columns
+        # align with high-activation outlier input channels.
+        align = float((h_norm * w_col_norm).mean().item())
+        hess_factor = min(2.5, max(0.65, 0.55 + 0.45 * align))
+
+    rms = math.sqrt(w_energy / float(w.numel()))
+    w_max = float(w.abs().max().item())
+    crest = w_max / max(rms, 1e-12)
+    outlier_factor = 1.0 + 0.15 * min(crest, 20.0)
+
+    role_mult = _ROLE_MULTIPLIERS.get(role, 1.0)
+    proj_mult = _projection_multiplier(name)
+    layer_idx = _extract_layer_index(name)
+    pos_mult = _block_position_multiplier(layer_idx, total_layers, role)
+
+    return float(base_energy * hess_factor * outlier_factor * role_mult * proj_mult * pos_mult)
+
+
+def collect_layer_specs(
+    model: nn.Module,
+    hessian_diags: dict[str, torch.Tensor] | None = None,
+    skip_names: tuple[str, ...] = DEFAULT_SKIP_NAMES,
+) -> list[LayerSpec]:
+    """Inspect quantizable nn.Linear layers in a model and score their sensitivity."""
+    candidates: list[tuple[str, nn.Linear, str]] = []
+    max_layer_idx = -1
+
+    for name, mod in model.named_modules():
+        if not isinstance(mod, nn.Linear):
+            continue
+        if any(s in name for s in skip_names):
+            continue
+        role = classify_module_role(name)
+        if role == "head":
+            continue
+        idx = _extract_layer_index(name)
+        if idx is not None and idx > max_layer_idx:
+            max_layer_idx = idx
+        candidates.append((name, mod, role))
+
+    total_layers = (max_layer_idx + 1) if max_layer_idx >= 0 else None
+    specs: list[LayerSpec] = []
+    for name, mod, role in candidates:
+        h_diag = hessian_diags.get(name) if hessian_diags is not None else None
+        sens = score_layer_sensitivity(
+            name=name,
+            weight=mod.weight,
+            role=role,
+            hessian_diag=h_diag,
+            total_layers=total_layers,
+        )
+        specs.append(
+            LayerSpec(
+                name=name,
+                out_features=mod.out_features,
+                in_features=mod.in_features,
+                role=role,
+                sensitivity=sens,
+            )
+        )
+    return specs
+
+
+def _layer_distortion_at_bit(spec: LayerSpec, bits: int) -> float:
+    if spec.distortion_by_bit is not None and bits in spec.distortion_by_bit:
+        return max(0.0, float(spec.distortion_by_bit[bits]))
+    return max(0.0, float(spec.sensitivity)) * (2.0 ** (-2 * bits))
+
+
+def _greedy_allocate_levels(
+    layer_costs: list[list[int]],
+    layer_vals: list[list[float]],
+    sensitivities: list[float],
+    extra_budget: int,
+    init_levels: list[int] | None = None,
+) -> list[int]:
+    """Greedy marginal distortion reduction per byte under exact extra_budget."""
+    n_layers = len(layer_costs)
+    n_levels = len(layer_costs[0])
+    level_idx = list(init_levels) if init_levels is not None else [0] * n_layers
+    used_extra = sum(layer_costs[i][level_idx[i]] for i in range(n_layers))
+    heap: list[tuple[float, float, int, int]] = []
+
+    def _push_upgrade(i: int, cur_l: int) -> None:
+        nxt_l = cur_l + 1
+        if nxt_l >= n_levels:
+            return
+        d_bytes = layer_costs[i][nxt_l] - layer_costs[i][cur_l]
+        if d_bytes <= 0:
+            return
+        d_val = max(0.0, layer_vals[i][nxt_l] - layer_vals[i][cur_l])
+        gain = d_val / float(d_bytes)
+        heapq.heappush(heap, (-gain, -sensitivities[i], i, nxt_l))
+
+    for i in range(n_layers):
+        _push_upgrade(i, level_idx[i])
+
+    while heap and used_extra < extra_budget:
+        _, _, i, nxt_l = heapq.heappop(heap)
+        cur_l = level_idx[i]
+        if nxt_l != cur_l + 1:
+            continue
+        d_bytes = layer_costs[i][nxt_l] - layer_costs[i][cur_l]
+        if used_extra + d_bytes > extra_budget:
+            continue
+        level_idx[i] = nxt_l
+        used_extra += d_bytes
+        _push_upgrade(i, nxt_l)
+
+    return level_idx
+
+
+def _knapsack_allocate_levels(
+    layer_costs: list[list[int]],
+    layer_vals: list[list[float]],
+    sensitivities: list[float],
+    extra_budget: int,
+    max_cap: int = _MAX_KNAPSACK_CAP,
+) -> list[int]:
+    """Exact Multiple-Choice Knapsack DP (with GCD reduction) maximizing distortion reduction."""
+    n_layers = len(layer_costs)
+    n_levels = len(layer_costs[0])
+    if extra_budget <= 0:
+        return [0] * n_layers
+
+    nonzero_costs = [c for row in layer_costs for c in row[1:] if c > 0]
+    if not nonzero_costs:
+        return [0] * n_layers
+
+    g = math.gcd(*nonzero_costs)
+    raw_cap = extra_budget // g
+    exact_units = raw_cap <= max_cap
+
+    if exact_units:
+        unit = g
+        cap = raw_cap
+        w_units = [[c // unit for c in row] for row in layer_costs]
+    else:
+        unit = max(1, (extra_budget + max_cap - 1) // max_cap)
+        cap = extra_budget // unit
+        w_units = [
+            [0 if c == 0 else (c + unit - 1) // unit for c in row]
+            for row in layer_costs
+        ]
+
+    max_w = [max(row) for row in w_units]
+    target_c = min(cap, sum(max_w))
+    if target_c <= 0:
+        return [0] * n_layers
+
+    # Exact suffix capacity bounds so each layer only updates reachable states.
+    rem_max = [0] * n_layers
+    acc = 0
+    for i in range(n_layers - 1, -1, -1):
+        rem_max[i] = acc
+        acc += max_w[i]
+
+    dp = np.zeros(target_c + 1, dtype=np.float64)
+    best = np.zeros(target_c + 1, dtype=np.float64)
+    cand = np.empty(target_c + 1, dtype=np.float64)
+    mask = np.empty(target_c + 1, dtype=np.bool_)
+    choice = np.empty((n_layers, target_c + 1), dtype=np.uint8)
+    level_u8 = [np.uint8(l) for l in range(n_levels)]
+
+    pref_max = 0
+    for i in range(n_layers):
+        prev_hi = min(target_c, pref_max)
+        pref_max += max_w[i]
+        hi = min(target_c, pref_max)
+        lo = max(0, target_c - rem_max[i])
+        if hi > prev_hi:
+            dp[prev_hi + 1 : hi + 1] = dp[prev_hi]
+        best[lo : hi + 1] = dp[lo : hi + 1]
+        ch_i = choice[i]
+        ch_i[lo : hi + 1] = 0
+        w_row = w_units[i]
+        v_row = layer_vals[i]
+        for l in range(1, n_levels):
+            w_il = w_row[l]
+            v_il = v_row[l]
+            if w_il > hi or v_il <= 0.0:
+                continue
+            dst_lo = max(lo, w_il)
+            dst_hi = hi
+            if dst_lo > dst_hi:
+                continue
+            src_lo = dst_lo - w_il
+            src_hi = dst_hi - w_il
+            n = dst_hi - dst_lo + 1
+            c_view = cand[:n]
+            m_view = mask[:n]
+            b_view = best[dst_lo : dst_hi + 1]
+            np.add(dp[src_lo : src_hi + 1], v_il, out=c_view)
+            np.greater(c_view, b_view, out=m_view)
+            np.copyto(b_view, c_view, where=m_view)
+            np.copyto(ch_i[dst_lo : dst_hi + 1], level_u8[l], where=m_view)
+        dp, best = best, dp
+
+    level_idx = [0] * n_layers
+    c = target_c
+    for i in range(n_layers - 1, -1, -1):
+        l = int(choice[i, c])
+        level_idx[i] = l
+        c -= w_units[i][l]
+
+    if not exact_units:
+        # Fill any leftover exact slack bytes after conservative unit rounding,
+        # and guarantee >= greedy objective even under coarse discretization.
+        level_idx = _greedy_allocate_levels(
+            layer_costs, layer_vals, sensitivities, extra_budget, init_levels=level_idx
+        )
+        greedy_idx = _greedy_allocate_levels(
+            layer_costs, layer_vals, sensitivities, extra_budget
+        )
+        dp_obj = sum(layer_vals[i][level_idx[i]] for i in range(n_layers))
+        gr_obj = sum(layer_vals[i][greedy_idx[i]] for i in range(n_layers))
+        if gr_obj > dp_obj:
+            return greedy_idx
+
+    return level_idx
+
+
+def allocate_mixed_precision(
+    specs: list[LayerSpec],
+    target_bpw: float,
+    candidate_bits: tuple[int, ...] = (2, 3, 4),
+    min_bits: int = 2,
+    max_bits: int = 4,
+    method: str = "knapsack",
+) -> SensitivityPlan:
+    """Allocate per-layer bitwidths via exact Multiple-Choice Knapsack DP (or greedy).
+
+    Enforces min_bits >= 2 for linear layers (NariQ showed 1-bit linear layers break
+    quadratic error assumptions) and maximizes total distortion reduction under the
+    exact CPTC-TQIR byte budget (including tile scales, 64B LUT, and input signs).
+    """
+    if method not in ("knapsack", "greedy"):
+        raise ValueError(f"method must be 'knapsack' or 'greedy', got {method!r}")
+
+    eff_min_bits = max(2, int(min_bits))
+    eff_max_bits = int(max_bits)
+    levels = sorted(
+        {int(b) for b in candidate_bits if eff_min_bits <= int(b) <= eff_max_bits}
+    )
+    if not levels:
+        raise ValueError(
+            f"no candidate_bits {candidate_bits} within [{eff_min_bits}, {eff_max_bits}]"
+        )
+    if not specs:
+        return SensitivityPlan(bits_by_layer={}, expected_bpw=0.0, bit_histogram={})
+
+    seen_names: set[str] = set()
+    for spec in specs:
+        if spec.name in seen_names:
+            raise ValueError(f"duplicate layer name in specs: {spec.name!r}")
+        seen_names.add(spec.name)
+
+    n_layers = len(specs)
+    total_params = sum(s.out_features * s.in_features for s in specs)
+    if total_params <= 0:
+        raise ValueError("total parameter count across specs must be positive")
+
+    layer_bytes = [
+        [estimate_layer_bytes(s.out_features, s.in_features, b) for b in levels]
+        for s in specs
+    ]
+
+    min_bytes = sum(row[0] for row in layer_bytes)
+    max_bytes = sum(row[-1] for row in layer_bytes)
+    min_bpw = (min_bytes * 8.0) / float(total_params)
+    max_bpw = (max_bytes * 8.0) / float(total_params)
+
+    if target_bpw <= min_bpw or len(levels) == 1:
+        bits_by_layer = {s.name: levels[0] for s in specs}
+        return SensitivityPlan(
+            bits_by_layer=bits_by_layer,
+            expected_bpw=min_bpw,
+            bit_histogram={levels[0]: n_layers},
+        )
+
+    if target_bpw >= max_bpw:
+        bits_by_layer = {s.name: levels[-1] for s in specs}
+        return SensitivityPlan(
+            bits_by_layer=bits_by_layer,
+            expected_bpw=max_bpw,
+            bit_histogram={levels[-1]: n_layers},
+        )
+
+    target_bytes = int(math.floor((target_bpw * float(total_params)) / 8.0 + 1e-9))
+    extra_budget = max(0, target_bytes - min_bytes)
+
+    layer_costs = [
+        [row[l] - row[0] for l in range(len(levels))]
+        for row in layer_bytes
+    ]
+    layer_vals: list[list[float]] = []
+    sensitivities: list[float] = []
+    for s in specs:
+        d0 = _layer_distortion_at_bit(s, levels[0])
+        layer_vals.append([max(0.0, d0 - _layer_distortion_at_bit(s, b)) for b in levels])
+        sensitivities.append(float(s.sensitivity))
+
+    if method == "knapsack":
+        level_idx = _knapsack_allocate_levels(
+            layer_costs, layer_vals, sensitivities, extra_budget
+        )
+    else:
+        level_idx = _greedy_allocate_levels(
+            layer_costs, layer_vals, sensitivities, extra_budget
+        )
+
+    cur_bytes = sum(layer_bytes[i][level_idx[i]] for i in range(n_layers))
+    bits_by_layer = {specs[i].name: levels[level_idx[i]] for i in range(n_layers)}
+    hist: dict[int, int] = {}
+    for b in bits_by_layer.values():
+        hist[b] = hist.get(b, 0) + 1
+    expected_bpw = (cur_bytes * 8.0) / float(total_params)
+
+    return SensitivityPlan(
+        bits_by_layer=bits_by_layer,
+        expected_bpw=expected_bpw,
+        bit_histogram=dict(sorted(hist.items())),
+    )
+
+
+# Alias exposed for callers expecting NariQ's allocate_layer_bits entrypoint.
+allocate_layer_bits = allocate_mixed_precision
+
+
+def _infer_device(model: nn.Module) -> torch.device:
+    for p in model.parameters():
+        return p.device
+    for b in model.buffers():
+        return b.device
+    return torch.device("cpu")
+
+
+def _move_batch_to_device(batch: Any, device: torch.device) -> Any:
+    if isinstance(batch, torch.Tensor):
+        return batch.to(device)
+    if isinstance(batch, dict):
+        return {
+            k: (v.to(device) if isinstance(v, torch.Tensor) else v)
+            for k, v in batch.items()
+        }
+    if isinstance(batch, tuple):
+        return tuple(v.to(device) if isinstance(v, torch.Tensor) else v for v in batch)
+    if isinstance(batch, list):
+        return [v.to(device) if isinstance(v, torch.Tensor) else v for v in batch]
+    return batch
+
+
+def _forward_logits(model: nn.Module, batch: Any) -> torch.Tensor:
+    if isinstance(batch, dict):
+        out = model(**batch)
+    elif isinstance(batch, (tuple, list)):
+        out = model(*batch)
+    else:
+        out = model(batch)
+    if hasattr(out, "logits"):
+        return out.logits
+    if isinstance(out, (tuple, list)):
+        return out[0]
+    return out
+
+
+def score_modules_kl_grad(
+    ref_model: nn.Module,
+    batches: Iterable[dict[str, torch.Tensor] | torch.Tensor],
+    probe_bits: int = 2,
+    candidate_bits: tuple[int, ...] = (2, 3, 4),
+    trellis_depth: int = 10,
+    rd_ratio_per_bit: float = CPTC_RD_RATIO_PER_BIT,
+    quantized_weights: dict[str, torch.Tensor] | None = None,
+    skip_names: tuple[str, ...] = DEFAULT_SKIP_NAMES,
+    seed: int = 0,
+    temperature: float = 1.0,
+) -> dict[str, dict[int, float]]:
+    """Score per-module own-loss via NariQ's trellis-valid KL-gradient estimator.
+
+    Evaluates forward KL gradient G_m = dL_KL / dW_m at probe quantized weights W_c
+    (from CPTC-TQIR at `probe_bits` or pre-supplied `quantized_weights`), computes the
+    quadratic own-loss estimate ell_c = 0.5 * <G_m, W_c - W_ref>, and scales across
+    candidate bitwidths using CPTC's empirical rate-distortion ratio (~3.9x MSE/bit).
+    Restores ref_model weights and flags completely before returning.
+    """
+    if probe_bits < 2:
+        raise ValueError(f"probe_bits must be >= 2, got {probe_bits}")
+    if rd_ratio_per_bit <= 1.0:
+        raise ValueError(f"rd_ratio_per_bit must be > 1.0, got {rd_ratio_per_bit}")
+    if temperature <= 0.0:
+        raise ValueError(f"temperature must be positive, got {temperature}")
+    cand_bits = sorted({int(b) for b in candidate_bits if int(b) >= 2})
+    if not cand_bits:
+        raise ValueError(f"candidate_bits must contain at least one bitwidth >= 2, got {candidate_bits}")
+
+    batch_list = list(batches)
+    if not batch_list:
+        raise ValueError("batches must be non-empty")
+
+    dev = _infer_device(ref_model)
+
+    targets: list[tuple[str, nn.Linear]] = []
+    if quantized_weights is not None:
+        for name, mod in ref_model.named_modules():
+            if isinstance(mod, nn.Linear) and name in quantized_weights:
+                targets.append((name, mod))
+    else:
+        for name, mod in ref_model.named_modules():
+            if not isinstance(mod, nn.Linear):
+                continue
+            if any(s in name for s in skip_names):
+                continue
+            if classify_module_role(name) == "head":
+                continue
+            targets.append((name, mod))
+
+    if not targets:
+        return {}
+
+    was_training = ref_model.training
+    has_use_cache = hasattr(ref_model, "config") and hasattr(ref_model.config, "use_cache")
+    prev_use_cache = getattr(ref_model.config, "use_cache", None) if has_use_cache else None
+    saved_req_grad = [(p, p.requires_grad) for p in ref_model.parameters()]
+    saved_weights: dict[str, torch.Tensor] = {
+        name: mod.weight.detach().clone() for name, mod in targets
+    }
+
+    inv_t = 1.0 / float(temperature)
+    ref_log_probs: list[torch.Tensor] = []
+    total_tokens = 0.0
+
+    try:
+        ref_model.eval()
+        if has_use_cache:
+            ref_model.config.use_cache = False
+
+        # 1. Cache reference FP32 log-probs on clean ref_model.
+        with torch.no_grad():
+            for batch in batch_list:
+                mb = _move_batch_to_device(batch, dev)
+                logits = _forward_logits(ref_model, mb).to(torch.float32) * inv_t
+                log_p = F.log_softmax(logits, dim=-1)
+                ref_log_probs.append(log_p.detach())
+                total_tokens += float(math.prod(log_p.shape[:-1]))
+
+        if total_tokens <= 0.0:
+            raise ValueError("Calibration batches produced zero tokens")
+
+        # 2. Swap target linear weights to probe quantized weights W_c.
+        probe_deltas: dict[str, torch.Tensor] = {}
+        for p, _ in saved_req_grad:
+            p.requires_grad = False
+
+        with torch.no_grad():
+            for idx, (name, mod) in enumerate(targets):
+                w_ref = saved_weights[name]
+                if quantized_weights is not None:
+                    w_q = quantized_weights[name].detach().to(
+                        device=w_ref.device, dtype=w_ref.dtype
+                    )
+                else:
+                    qm = quantize_matrix(
+                        w_ref,
+                        bits=probe_bits,
+                        trellis_depth=trellis_depth,
+                        mode="mse",
+                        seed=seed + idx,
+                    )
+                    w_q = dequantize_matrix(qm).to(device=w_ref.device, dtype=w_ref.dtype)
+                probe_deltas[name] = (w_q.to(torch.float32) - w_ref.to(torch.float32)).detach()
+                mod.weight.copy_(w_q)
+
+        for _, mod in targets:
+            mod.weight.requires_grad = True
+            mod.weight.grad = None
+
+        # 3. Single forward/backward pass accumulating KL gradient G_m at W_c.
+        for batch, ref_lp in zip(batch_list, ref_log_probs):
+            mb = _move_batch_to_device(batch, dev)
+            logits = _forward_logits(ref_model, mb).to(torch.float32) * inv_t
+            log_q = F.log_softmax(logits, dim=-1)
+            p = torch.exp(ref_lp)
+            kl_sum = (p * (ref_lp - log_q)).sum()
+            (kl_sum / total_tokens).backward()
+
+        # 4. NariQ trellis-valid own-loss: ell_c = 0.5 * <G_m, W_c - W_ref>.
+        scores: dict[str, dict[int, float]] = {}
+        ratio = float(rd_ratio_per_bit)
+        for name, mod in targets:
+            g_m = mod.weight.grad
+            if g_m is None:
+                ell_probe = 0.0
+            else:
+                delta_w = probe_deltas[name]
+                raw_ell = 0.5 * float(
+                    (g_m.detach().to(torch.float32) * delta_w).sum().item()
+                )
+                ell_probe = max(0.0, raw_ell)
+            scores[name] = {
+                b: float(ell_probe * (ratio ** (probe_bits - b)))
+                for b in cand_bits
+            }
+        return scores
+    finally:
+        with torch.no_grad():
+            for name, mod in targets:
+                mod.weight.copy_(saved_weights[name])
+                mod.weight.grad = None
+        for p, req in saved_req_grad:
+            p.requires_grad = req
+        if has_use_cache:
+            ref_model.config.use_cache = prev_use_cache
+        ref_model.train(was_training)
+
+
+def build_probability_banded_lm_head_plan(
+    token_probs: torch.Tensor,
+    target_bpw: float = 3.0,
+    n_bands: int = 16,
+    min_bits: int = 2,
+    max_bits: int = 8,
+) -> LMHeadBandPlan:
+    """Build NariQ's probability-ranked multi-band lm_head quantization plan.
+
+    Sorts vocabulary rows by descending mean predicted probability, partitions them
+    into `n_bands` contiguous bands (default 16), and solves a Multiple-Choice
+    Knapsack DP to allocate bitwidths in [max(2, min_bits), max_bits] minimizing
+    probability-weighted logit MSE while keeping rare/multilingual bands >= 2 bpw.
+    """
+    if token_probs.ndim == 0:
+        raise ValueError("token_probs must have at least 1 dimension")
+    if n_bands <= 0:
+        raise ValueError(f"n_bands must be positive, got {n_bands}")
+
+    eff_min = max(2, int(min_bits))
+    eff_max = int(max_bits)
+    if eff_max < eff_min:
+        raise ValueError(f"max_bits ({eff_max}) must be >= max(2, min_bits) ({eff_min})")
+
+    device = token_probs.device
+    if token_probs.ndim == 1:
+        probs = token_probs.detach().to(dtype=torch.float64)
+    else:
+        probs = token_probs.detach().to(dtype=torch.float64).reshape(-1, token_probs.shape[-1]).mean(dim=0)
+
+    vocab_size = int(probs.numel())
+    if vocab_size <= 0:
+        raise ValueError("token_probs must be non-empty")
+
+    probs = probs.clamp(min=0.0)
+    total_mass = float(probs.sum().item())
+    if total_mass > 0.0:
+        probs = probs / total_mass
+    else:
+        probs = torch.full((vocab_size,), 1.0 / float(vocab_size), dtype=torch.float64, device=device)
+
+    sorted_idx = torch.argsort(probs, descending=True, stable=True)
+    sorted_probs = probs[sorted_idx]
+
+    eff_bands = min(int(n_bands), vocab_size)
+    band_ranges: list[tuple[int, int]] = []
+    band_counts: list[int] = []
+    band_mass: list[float] = []
+    for k in range(eff_bands):
+        lo = (k * vocab_size) // eff_bands
+        hi = ((k + 1) * vocab_size) // eff_bands
+        band_ranges.append((lo, hi))
+        band_counts.append(hi - lo)
+        band_mass.append(float(sorted_probs[lo:hi].sum().item()))
+
+    levels = list(range(eff_min, eff_max + 1))
+
+    if target_bpw <= float(eff_min) or len(levels) == 1:
+        band_bits = [eff_min] * eff_bands
+    elif target_bpw >= float(eff_max):
+        band_bits = [eff_max] * eff_bands
+    else:
+        total_bit_budget = int(math.floor(float(target_bpw) * vocab_size + 1e-9))
+        extra_bit_rows = max(0, total_bit_budget - eff_min * vocab_size)
+        band_costs = [
+            [band_counts[k] * (b - eff_min) for b in levels]
+            for k in range(eff_bands)
+        ]
+        d0_factor = 2.0 ** (-2 * eff_min)
+        band_vals = [
+            [band_mass[k] * (d0_factor - (2.0 ** (-2 * b))) for b in levels]
+            for k in range(eff_bands)
+        ]
+        level_idx = _knapsack_allocate_levels(
+            band_costs, band_vals, band_mass, extra_bit_rows, max_cap=_MAX_KNAPSACK_CAP
+        )
+        band_bits = [levels[l] for l in level_idx]
+
+    row_bits = torch.empty((vocab_size,), dtype=torch.long, device=device)
+    for (lo, hi), b in zip(band_ranges, band_bits):
+        row_bits[sorted_idx[lo:hi]] = int(b)
+
+    expected_bpw = float(row_bits.to(torch.float64).mean().item())
+    return LMHeadBandPlan(
+        vocab_size=vocab_size,
+        n_bands=eff_bands,
+        band_bits=band_bits,
+        row_bits=row_bits,
+        sorted_vocab_indices=sorted_idx,
+        band_ranges=band_ranges,
+        band_prob_mass=band_mass,
+        expected_bpw=expected_bpw,
+    )
+
+
+# Multi-domain offline calibration corpus (plain ASCII, zero network dependency).
+_BUILTIN_CALIBRATION_CORPUS: dict[str, tuple[str, ...]] = {
+    "code": (
+        (
+            "from __future__ import annotations\n"
+            "from collections import OrderedDict\n"
+            "from dataclasses import dataclass\n"
+            "import math\n"
+            "from typing import Generic, TypeVar\n\n"
+            "K = TypeVar('K')\n"
+            "V = TypeVar('V')\n\n"
+            "@dataclass(slots=True)\n"
+            "class CacheStats:\n"
+            "    hits: int = 0\n"
+            "    misses: int = 0\n"
+            "    evictions: int = 0\n\n"
+            "    def hit_rate(self) -> float:\n"
+            "        total = self.hits + self.misses\n"
+            "        return self.hits / total if total > 0 else 0.0\n\n"
+            "class BoundedLRU(Generic[K, V]):\n"
+            "    def __init__(self, capacity: int) -> None:\n"
+            "        if capacity <= 0:\n"
+            "            raise ValueError('capacity must be positive')\n"
+            "        self._cap = capacity\n"
+            "        self._items: OrderedDict[K, V] = OrderedDict()\n"
+            "        self.stats = CacheStats()\n\n"
+            "    def get(self, key: K) -> V | None:\n"
+            "        val = self._items.get(key)\n"
+            "        if val is None:\n"
+            "            self.stats.misses += 1\n"
+            "            return None\n"
+            "        self.stats.hits += 1\n"
+            "        self._items.move_to_end(key)\n"
+            "        return val\n\n"
+            "    def put(self, key: K, value: V) -> None:\n"
+            "        if key in self._items:\n"
+            "            self._items.move_to_end(key)\n"
+            "            self._items[key] = value\n"
+            "            return\n"
+            "        while len(self._items) >= self._cap:\n"
+            "            self._items.popitem(last=False)\n"
+            "            self.stats.evictions += 1\n"
+            "        self._items[key] = value\n\n"
+            "def cholesky_solve(matrix: list[list[float]], rhs: list[float], damp: float = 1e-4) -> list[float]:\n"
+            "    n = len(matrix)\n"
+            "    lower = [[0.0] * n for _ in range(n)]\n"
+            "    for i in range(n):\n"
+            "        for j in range(i + 1):\n"
+            "            acc = matrix[i][j] + (damp if i == j else 0.0)\n"
+            "            for k in range(j):\n"
+            "                acc -= lower[i][k] * lower[j][k]\n"
+            "            if i == j:\n"
+            "                lower[i][j] = math.sqrt(max(acc, 1e-12))\n"
+            "            else:\n"
+            "                lower[i][j] = acc / lower[j][j]\n"
+            "    y = [0.0] * n\n"
+            "    for i in range(n):\n"
+            "        y[i] = (rhs[i] - sum(lower[i][k] * y[k] for k in range(i))) / lower[i][i]\n"
+            "    x = [0.0] * n\n"
+            "    for i in range(n - 1, -1, -1):\n"
+            "        x[i] = (y[i] - sum(lower[k][i] * x[k] for k in range(i + 1, n))) / lower[i][i]\n"
+            "    return x\n"
+        ),
+        (
+            "use std::collections::VecDeque;\n"
+            "use std::fmt;\n\n"
+            "#[derive(Debug, Clone, PartialEq)]\n"
+            "pub enum CodecError {\n"
+            "    InvalidBitWidth(u8),\n"
+            "    BufferTooShort { expected: usize, actual: usize },\n"
+            "}\n\n"
+            "impl fmt::Display for CodecError {\n"
+            "    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n"
+            "        match self {\n"
+            "            Self::InvalidBitWidth(b) => write!(f, \"unsupported bit width: {}\", b),\n"
+            "            Self::BufferTooShort { expected, actual } => {\n"
+            "                write!(f, \"buffer too short: need {} bytes, got {}\", expected, actual)\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "}\n\n"
+            "pub struct BitPacker {\n"
+            "    bits: u8,\n"
+            "    scratch: VecDeque<u64>,\n"
+            "}\n\n"
+            "impl BitPacker {\n"
+            "    pub fn new(bits: u8) -> Result<Self, CodecError> {\n"
+            "        if !(1..=8).contains(&bits) {\n"
+            "            return Err(CodecError::InvalidBitWidth(bits));\n"
+            "        }\n"
+            "        Ok(Self { bits, scratch: VecDeque::with_capacity(64) })\n"
+            "    }\n\n"
+            "    pub fn pack_block(&mut self, symbols: &[u8], out: &mut [u8]) -> Result<usize, CodecError> {\n"
+            "        let needed = (symbols.len() * usize::from(self.bits) + 7) / 8;\n"
+            "        if out.len() < needed {\n"
+            "            return Err(CodecError::BufferTooShort { expected: needed, actual: out.len() });\n"
+            "        }\n"
+            "        let mask: u64 = (1u64 << self.bits) - 1;\n"
+            "        let mut acc: u64 = 0;\n"
+            "        let mut filled: u32 = 0;\n"
+            "        let mut pos: usize = 0;\n"
+            "        for &sym in symbols {\n"
+            "            acc |= (u64::from(sym) & mask) << filled;\n"
+            "            filled += u32::from(self.bits);\n"
+            "            while filled >= 8 {\n"
+            "                out[pos] = (acc & 0xFF) as u8;\n"
+            "                acc >>= 8;\n"
+            "                filled -= 8;\n"
+            "                pos += 1;\n"
+            "            }\n"
+            "        }\n"
+            "        if filled > 0 {\n"
+            "            out[pos] = (acc & 0xFF) as u8;\n"
+            "            pos += 1;\n"
+            "        }\n"
+            "        self.scratch.push_back(pos as u64);\n"
+            "        Ok(pos)\n"
+            "    }\n"
+            "}\n"
+        ),
+        (
+            "WITH daily_metrics AS (\n"
+            "    SELECT\n"
+            "        DATE_TRUNC('day', e.recorded_at) AS metric_day,\n"
+            "        e.model_id,\n"
+            "        e.quant_scheme,\n"
+            "        COUNT(*) AS request_count,\n"
+            "        AVG(e.tokens_per_sec) AS mean_tps,\n"
+            "        PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY e.ttft_ms) AS p95_ttft_ms,\n"
+            "        AVG(e.eval_perplexity) AS mean_ppl\n"
+            "    FROM inference_telemetry AS e\n"
+            "    INNER JOIN model_registry AS m ON m.id = e.model_id\n"
+            "    WHERE e.recorded_at >= CURRENT_DATE - INTERVAL '30 days'\n"
+            "      AND e.status_code = 200\n"
+            "      AND m.parameter_billions BETWEEN 4.0 AND 72.0\n"
+            "    GROUP BY 1, 2, 3\n"
+            "),\n"
+            "ranked_schemes AS (\n"
+            "    SELECT\n"
+            "        metric_day,\n"
+            "        model_id,\n"
+            "        quant_scheme,\n"
+            "        request_count,\n"
+            "        ROUND(mean_tps::numeric, 2) AS mean_tps,\n"
+            "        ROUND(p95_ttft_ms::numeric, 1) AS p95_ttft_ms,\n"
+            "        ROUND(mean_ppl::numeric, 4) AS mean_ppl,\n"
+            "        ROW_NUMBER() OVER (\n"
+            "            PARTITION BY model_id, metric_day\n"
+            "            ORDER BY mean_ppl ASC, mean_tps DESC\n"
+            "        ) AS quality_rank\n"
+            "    FROM daily_metrics\n"
+            "    HAVING SUM(request_count) >= 100\n"
+            ")\n"
+            "SELECT model_id, quant_scheme, metric_day, mean_tps, p95_ttft_ms, mean_ppl\n"
+            "FROM ranked_schemes\n"
+            "WHERE quality_rank <= 3\n"
+            "ORDER BY metric_day DESC, model_id ASC, quality_rank ASC;\n"
+        ),
+    ),
+    "math": (
+        (
+            "Problem: Minimize the total weighted quantization distortion across L linear layers "
+            "subject to a storage budget B. Let layer i have N_i parameters, Hessian-weighted sensitivity "
+            "S_i = sum_j H_{jj}^{(i)} * ||W_{:,j}^{(i)}||_2^2, and assigned bitwidth b_i. Under "
+            "Hadamard-rotated Gaussianized weights, the mean squared distortion scales as "
+            "D_i(b_i) = c * S_i * 2^(-2 * b_i), where c is a codebook constant independent of b_i.\n\n"
+            "Step 1: Form the Lagrangian L(b, lambda) = sum_i c * S_i * 2^(-2 * b_i) + lambda * "
+            "(sum_i N_i * b_i / 8 - B). Differentiating with respect to b_i gives:\n"
+            "dL / db_i = -2 * ln(2) * c * S_i * 2^(-2 * b_i) + lambda * N_i / 8 = 0.\n\n"
+            "Step 2: Solving for b_i yields the continuous optimal allocation:\n"
+            "b_i* = 0.5 * log2((16 * ln(2) * c / lambda) * (S_i / N_i)).\n"
+            "Notice that b_i* depends only on the per-parameter sensitivity density S_i / N_i. "
+            "Doubling the parameter count of a uniform layer doubles both S_i and N_i, leaving "
+            "the ratio S_i / N_i unchanged. When b_i is restricted to a discrete set such as "
+            "{2, 3, 4}, convexity of 2^(-2 * b) implies that the marginal distortion reduction per "
+            "byte, Delta D_i / Delta B_i = S_i * (2^(-2*b) - 2^(-2*(b+1))) / Delta B_i, is strictly "
+            "decreasing in b. Therefore, a greedy algorithm that upgrades the highest marginal gain "
+            "step at each iteration traces the exact convex Pareto frontier of distortion vs size.\n"
+        ),
+        (
+            "Theorem (Frobenius Error Bound for Block Cholesky Feedback): Let H = (1/N) X^T X be "
+            "the positive definite input Gram matrix of a linear projection W in R^{m x n}, with "
+            "damped Cholesky factorization H + damp * I = L L^T and upper triangular factor R = L^T. "
+            "For any quantized weight matrix W_hat = W + E, the expected squared activation error is:\n"
+            "E_x[||W_hat x - W x||_2^2] = tr(E H E^T) = ||E L||_F^2 = ||E R^T||_F^2.\n\n"
+            "Proof by block induction: Partition columns into blocks g = 0, 1, ..., G - 1. When block g "
+            "is quantized with error E_g = W_g - Q(W_g), propagating the correction "
+            "Delta W_{<g} = -E_g (R_{<g, g} R_{<g, <g}^{-1})^T to the remaining unquantized columns "
+            "cancels the off-diagonal cross term E_g R_{<g, g}^T in the product E R^T. By induction "
+            "from g = G - 1 down to 0, the residual output error reduces to sum_g ||E_g R_{g,g}^T||_F^2, "
+            "which depends only on the diagonal Cholesky blocks R_{g,g} rather than the full condition "
+            "number of H. When columns have correlated activations, this feedback reduces perplexity "
+            "degradation dramatically at 2 to 3 bits per weight.\n"
+        ),
+        (
+            "Combinatorics and Probability Exercise: A sparse Mixture-of-Experts layer has E = 64 "
+            "routed experts and selects top-k = 8 experts per token. Suppose routing probabilities "
+            "follow a mild Zipf distribution over experts, while the shared expert processes 100% "
+            "of tokens. Over a sequence of T = 512 tokens, the expected number of tokens visiting "
+            "an average routed expert is T * k / E = 64, whereas the shared expert sees all 512 "
+            "tokens. Because each token's residual update sums the shared expert output with a "
+            "convex combination of k routed experts whose weights sum to 1, an error variance sigma^2 "
+            "in the shared expert contributes directly with weight 1.0, while independent error "
+            "variance sigma_r^2 across k equally weighted routed experts contributes sigma_r^2 / k. "
+            "Consequently, allocating 8 bits to the shared expert and 2 bits to routed experts "
+            "matches the variance contribution of each branch while saving over 70% of total memory.\n"
+        ),
+    ),
+    "prose": (
+        (
+            "Modern large language model inference during autoregressive decoding is overwhelmingly "
+            "memory-bandwidth bound. Generating a single token at batch size one requires streaming "
+            "every active weight matrix from high-bandwidth memory into on-chip registers and SRAM, "
+            "performing only two floating-point operations per loaded parameter. On an accelerator "
+            "with 3 TB/s of HBM bandwidth and 1000 TFLOP/s of FP16 tensor core throughput, the "
+            "arithmetic intensity ridge point sits above 300 FLOPs per byte. Standard FP16 weights "
+            "deliver less than 1 FLOP per byte at batch size one, leaving more than 99% of compute "
+            "units idle while waiting on memory transfers. Compressing weights from 16 bits down to "
+            "2.5 bits per weight cuts memory traffic by more than 6x, shifting decoding throughput "
+            "upward in near-linear proportion to the compression ratio provided that dequantization "
+            "runs fused inside register tiles without spilling back to global memory.\n"
+        ),
+        (
+            "Within a pre-norm transformer decoder, quantization sensitivity is far from uniform "
+            "across depth or projection type. Early transformer blocks transform discrete token "
+            "embeddings into contextual representations before residual accumulation smooths out "
+            "local perturbations, while the final block feeds directly into the vocabulary projection "
+            "where small logit shifts alter top-token rankings. Inside each block, the SwiGLU "
+            "down-projection aggregates heavy-tailed elementwise products from the gated hidden "
+            "state, creating extreme channel outliers that amplify rounding errors. Similarly, "
+            "grouped-query attention compresses keys and values into fewer heads than queries, so "
+            "each value projection weight affects multiple query heads simultaneously. In hybrid "
+            "linear-attention architectures, recurrent state updates pass through linear_attn.out_proj "
+            "at every step, compounding distortion over long contexts. Allocating 3 to 4 bits to "
+            "these sensitive projections while holding middle gate and up projections at 2 bits "
+            "preserves reasoning accuracy and code generation quality at sub-3-bit average budgets.\n"
+        ),
+        (
+            "Calibration dataset diversity plays a decisive role in Hessian-guided post-training "
+            "quantization. When input Gram matrices are estimated exclusively from encyclopedic prose, "
+            "activation channels specialized for indentation syntax, mathematical symbols, JSON "
+            "punctuation, and structured tool schemas receive systematically underestimated curvature. "
+            "During quantization, LDLQ error feedback then shifts rounding distortion onto those "
+            "under-observed subspaces, causing brittle failures on coding benchmarks and function "
+            "calling even when WikiText-2 perplexity looks acceptable. Mixing balanced chunks of "
+            "source code, symbolic derivations, technical exposition, and multi-turn tool transcripts "
+            "stabilizes the empirical Hessian spectrum across all functional heads and MLP neurons.\n"
+        ),
+    ),
+    "chat": (
+        (
+            "<|im_start|>system\n"
+            "You are a systems engineering assistant with access to repository search and benchmark "
+            "tools. Call tools with valid JSON arguments before summarizing measurements.<|im_end|>\n"
+            "<|im_start|>user\n"
+            "Check the current mixed-precision allocation plan for our 32-layer Qwen3 checkpoint at "
+            "2.6 bits per weight and compare the expected storage footprint against 3.0 bpw.<|im_end|>\n"
+            "<|im_start|>assistant\n"
+            "<tool_call>\n"
+            "{\"name\": \"plan_quantization\", \"arguments\": {\"model_id\": \"qwen3-8b\", "
+            "\"target_bpw\": [2.6, 3.0], \"candidate_bits\": [2, 3, 4], \"overhead_bpw\": 0.13}}\n"
+            "</tool_call><|im_end|>\n"
+            "<|im_start|>tool\n"
+            "{\"results\": [{\"target_bpw\": 2.6, \"expected_bpw\": 2.601, \"histogram\": "
+            "{\"2\": 62, \"3\": 154, \"4\": 8}, \"est_gb\": 2.41}, {\"target_bpw\": 3.0, "
+            "\"expected_bpw\": 2.999, \"histogram\": {\"2\": 18, \"3\": 192, \"4\": 14}, "
+            "\"est_gb\": 2.78}]}<|im_end|>\n"
+            "<|im_start|>assistant\n"
+            "At 2.6 bpw the allocator keeps middle gate_proj and up_proj matrices at 2-bit while "
+            "promoting down_proj, v_proj, o_proj, and boundary blocks (layers 0 and 31) to 3-bit "
+            "and 4-bit. Total weight storage drops from 2.78 GB at 3.0 bpw to 2.41 GB at 2.6 bpw, "
+            "saving 370 MB while keeping all high-kurtosis projections protected.<|im_end|>\n"
+        ),
+        (
+            "<|im_start|>system\n"
+            "You are a database reliability engineer. Inspect query plans and propose safe index "
+            "changes using structured tool calls.<|im_end|>\n"
+            "<|im_start|>user\n"
+            "Our telemetry aggregation query on inference_telemetry regressed from 80 ms to 2.4 s "
+            "after table growth passed 40 million rows. Diagnose the bottleneck.<|im_end|>\n"
+            "<|im_start|>assistant\n"
+            "<tool_call>\n"
+            "{\"name\": \"explain_query\", \"arguments\": {\"table\": \"inference_telemetry\", "
+            "\"filters\": [\"recorded_at >= now() - interval '30 days'\", \"status_code = 200\"], "
+            "\"group_by\": [\"model_id\", \"quant_scheme\"]}}\n"
+            "</tool_call><|im_end|>\n"
+            "<|im_start|>tool\n"
+            "{\"plan_node\": \"Parallel Seq Scan\", \"rows_scanned\": 41820410, \"rows_filtered\": "
+            "38110200, \"buffers_shared_read\": 612480, \"execution_time_ms\": 2418.6, "
+            "\"existing_indexes\": [\"inference_telemetry_pkey (id)\"]}<|im_end|>\n"
+            "<|im_start|>assistant\n"
+            "The planner is falling back to a full sequential scan over 41.8M rows because no "
+            "composite index covers status_code and recorded_at. Create a concurrent covering index:\n"
+            "CREATE INDEX CONCURRENTLY idx_telemetry_status_time ON inference_telemetry "
+            "(status_code, recorded_at DESC) INCLUDE (model_id, quant_scheme, tokens_per_sec, "
+            "ttft_ms, eval_perplexity);\n"
+            "This turns the 30-day window into an index-only scan and eliminates heap fetches.<|im_end|>\n"
+        ),
+    ),
+}
+
+
+def _encode_text(tokenizer: Any, text: str) -> list[int]:
+    encode_fn = getattr(tokenizer, "encode", None)
+    if callable(encode_fn):
+        try:
+            ids = encode_fn(text, add_special_tokens=False)
+        except TypeError:
+            ids = encode_fn(text)
+    elif callable(tokenizer):
+        try:
+            out = tokenizer(text, add_special_tokens=False)
+        except TypeError:
+            out = tokenizer(text)
+        if isinstance(out, dict) or hasattr(out, "__getitem__"):
+            ids = out["input_ids"]
+        else:
+            ids = out
+    else:
+        raise TypeError("tokenizer must expose an encode() method or be callable")
+
+    if isinstance(ids, torch.Tensor):
+        return [int(x) for x in ids.reshape(-1).tolist()]
+    if isinstance(ids, (list, tuple)) and ids and isinstance(ids[0], (list, tuple)):
+        return [int(x) for x in ids[0]]
+    return [int(x) for x in ids]
+
+
+def _try_load_local_wikitext(max_chars: int = 24000) -> list[str]:
+    """Load cached WikiText-2 passages strictly offline; return [] if unavailable."""
+    try:
+        from datasets import DownloadConfig, load_dataset
+    except Exception:
+        return []
+
+    try:
+        ds = load_dataset(
+            "wikitext",
+            "wikitext-2-raw-v1",
+            split="train",
+            download_config=DownloadConfig(local_files_only=True),
+        )
+    except Exception:
+        return []
+
+    passages: list[str] = []
+    total_chars = 0
+    for row in ds:
+        text = str(row.get("text", "")).strip()
+        if len(text) < 120 or text.startswith("="):
+            continue
+        passages.append(text)
+        total_chars += len(text)
+        if total_chars >= max_chars:
+            break
+    return passages
+
+
+def build_calibration_mixture(
+    tokenizer: Any,
+    seq_len: int = 512,
+    n_chunks: int = 8,
+    use_wikitext: bool = True,
+) -> list[torch.Tensor]:
+    """Build a multi-domain calibration batch list of shape [1, seq_len] token ID tensors.
+
+    Mixes code (Python, Rust, SQL), math/reasoning, technical prose, and structured
+    chat/tool-calling transcripts. If WikiText-2 is already cached locally it is added
+    as an extra domain; otherwise runs completely offline with zero network calls.
+    """
+    if seq_len <= 0:
+        raise ValueError(f"seq_len must be positive, got {seq_len}")
+    if n_chunks < 0:
+        raise ValueError(f"n_chunks must be non-negative, got {n_chunks}")
+    if n_chunks == 0:
+        return []
+
+    domain_texts: dict[str, list[str]] = {
+        domain: list(passages) for domain, passages in _BUILTIN_CALIBRATION_CORPUS.items()
+    }
+    if use_wikitext:
+        wt_passages = _try_load_local_wikitext()
+        if wt_passages:
+            domain_texts["wikitext"] = wt_passages
+
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+    sep = [int(eos_id)] if isinstance(eos_id, int) else []
+
+    domain_streams: list[list[int]] = []
+    for passages in domain_texts.values():
+        stream: list[int] = []
+        for text in passages:
+            toks = _encode_text(tokenizer, text)
+            if toks:
+                if stream and sep:
+                    stream.extend(sep)
+                stream.extend(toks)
+        if stream:
+            domain_streams.append(stream)
+
+    if not domain_streams:
+        raise ValueError("tokenizer produced zero tokens for all calibration passages")
+
+    n_domains = len(domain_streams)
+    cursors = [0] * n_domains
+    chunks: list[torch.Tensor] = []
+
+    for chunk_idx in range(n_chunks):
+        d_idx = chunk_idx % n_domains
+        stream = domain_streams[d_idx]
+        stream_len = len(stream)
+        pos = cursors[d_idx]
+
+        buf: list[int] = []
+        while len(buf) < seq_len:
+            take = min(seq_len - len(buf), stream_len - pos)
+            buf.extend(stream[pos : pos + take])
+            pos = (pos + take) % stream_len
+
+        cursors[d_idx] = pos
+        chunks.append(torch.tensor(buf, dtype=torch.long).unsqueeze(0))
+
+    return chunks

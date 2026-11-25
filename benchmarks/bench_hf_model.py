@@ -93,6 +93,7 @@ def load_hf_model(
     dtype: torch.dtype,
     device: torch.device,
     trust_remote_code: bool = False,
+    offload_vision: bool = False,
 ) -> nn.Module:
     from transformers import AutoModelForCausalLM
 
@@ -108,7 +109,19 @@ def load_hf_model(
 
         model = AutoModelForImageTextToText.from_pretrained(model_id, **kwargs)
     model.eval()
-    return model.to(device)
+    model = model.to(device)
+    if offload_vision and device.type == "cuda":
+        for attr in ("visual", "vision_tower", "vision_model", "audio_tower", "multi_modal_projector", "mm_projector"):
+            sub = getattr(model, attr, None)
+            if isinstance(sub, nn.Module):
+                sub.to("cpu")
+            inner = getattr(model, "model", None)
+            if isinstance(inner, nn.Module):
+                sub2 = getattr(inner, attr, None)
+                if isinstance(sub2, nn.Module):
+                    sub2.to("cpu")
+        torch.cuda.empty_cache()
+    return model
 
 
 def build_eval_chunks(
@@ -322,10 +335,14 @@ def main() -> None:
     p.add_argument("--layers", type=int, default=4, help="Leading decoder blocks to quantize (0 = all)")
     p.add_argument("--bits", type=int, default=3, help="Single bitwidth when --bits-list is not given")
     p.add_argument("--bits-list", default="", help="Comma-separated bitwidths, e.g. '4,3,2'")
+    p.add_argument("--target-bpw-list", default="", help="Comma-separated dynamic mixed-precision target bpws, e.g. '3.0,2.5'")
     p.add_argument("--routed-bits", type=int, default=2, help="Bitwidth for MoE routed experts")
     p.add_argument("--depth", type=int, default=10)
     p.add_argument("--beam", type=int, default=0)
     p.add_argument("--mode", choices=["mse", "ldlq"], default="ldlq")
+    p.add_argument("--double-hadamard", action="store_true", help="Use DoubleHadamardTrellisLinear (U W V^T)")
+    p.add_argument("--cal-mixture", action="store_true", help="Use multi-domain code+math+prose+chat calibration mixture")
+    p.add_argument("--offload-vision", action="store_true", help="Keep skipped vision/audio towers on CPU during text eval")
     p.add_argument("--dtype", choices=["float32", "bfloat16", "float16"], default="float32")
     p.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
     p.add_argument("--eval-dataset", choices=["builtin", "wikitext2"], default="builtin")
@@ -334,6 +351,9 @@ def main() -> None:
     p.add_argument("--cal-chunks", type=int, default=8)
     p.add_argument("--kld-chunks", type=int, default=4)
     p.add_argument("--steps", type=int, default=12, help="Trellis-QLoRA fine-tuning steps (0 to skip)")
+    p.add_argument("--scale-tune-steps", type=int, default=0, help="Post-quantization trellis scale KL-distillation steps (0 to skip)")
+    p.add_argument("--scale-tune-lr", type=float, default=5e-3, help="Learning rate for trellis scale KL distillation")
+    p.add_argument("--scale-tune-lut", action="store_true", help="Also tune 64-entry CPTC LUT during scale distillation")
     p.add_argument("--skip-nf4", action="store_true")
     p.add_argument("--trust-remote-code", action="store_true")
     p.add_argument("--json-out", type=Path, default=None)
@@ -348,15 +368,21 @@ def main() -> None:
         else torch.device(args.device)
     )
     dtype = _parse_dtype(args.dtype)
-    bits_list = (
-        [int(x.strip()) for x in args.bits_list.split(",") if x.strip()]
-        if args.bits_list
-        else [args.bits]
+    target_bpw_list = (
+        [float(x.strip()) for x in args.target_bpw_list.split(",") if x.strip()]
+        if args.target_bpw_list
+        else []
     )
+    if target_bpw_list:
+        run_specs: list[tuple[int, float | None]] = [(args.bits, tb) for tb in target_bpw_list]
+    elif args.bits_list:
+        run_specs = [(int(x.strip()), None) for x in args.bits_list.split(",") if x.strip()]
+    else:
+        run_specs = [(args.bits, None)]
 
     print(
         f"Loading {args.model} (dtype={args.dtype}, device={device}, layers={args.layers or 'all'}, "
-        f"eval={args.eval_dataset})...",
+        f"eval={args.eval_dataset}, cal_mixture={args.cal_mixture}, double_hadamard={args.double_hadamard})...",
         flush=True,
     )
     tok = AutoTokenizer.from_pretrained(args.model, trust_remote_code=args.trust_remote_code)
@@ -366,6 +392,15 @@ def main() -> None:
     eval_chunks, cal_chunks = build_eval_chunks(
         tok, args.eval_dataset, args.seq_len, args.eval_tokens, args.cal_chunks
     )
+    if args.cal_mixture:
+        from loom.sensitivity import build_calibration_mixture
+
+        cal_chunks = build_calibration_mixture(
+            tok,
+            seq_len=args.seq_len,
+            n_chunks=args.cal_chunks,
+            use_wikitext=(args.eval_dataset == "wikitext2"),
+        )
 
     if args.layers > 0:
         markers = tuple(f".layers.{i}." for i in range(args.layers))
@@ -377,7 +412,11 @@ def main() -> None:
 
     # 1. Reference unquantized evaluation
     model = load_hf_model(
-        args.model, dtype=dtype, device=device, trust_remote_code=args.trust_remote_code
+        args.model,
+        dtype=dtype,
+        device=device,
+        trust_remote_code=args.trust_remote_code,
+        offload_vision=args.offload_vision,
     )
     ref_res = evaluate_chunks(model, eval_chunks, device=device, kld_chunks=args.kld_chunks)
     ref_ppl = float(ref_res["ppl"])
@@ -391,6 +430,8 @@ def main() -> None:
         "device": str(device),
         "layers": args.layers or "all",
         "eval_dataset": args.eval_dataset,
+        "cal_mixture": args.cal_mixture,
+        "double_hadamard": args.double_hadamard,
         "eval_tokens": ref_res["eval_tokens"],
         "reference_ppl": round(ref_ppl, 4),
         "variants": [],
@@ -419,18 +460,29 @@ def main() -> None:
             }
         )
 
+    cal_tune_batches = [{"input_ids": c[:, :128]} for c in cal_chunks[:4]]
+    cal_ref_log_probs = None
+    if args.scale_tune_steps > 0:
+        from loom.scale_tune import cache_reference_logits
+
+        cal_ref_log_probs = cache_reference_logits(model, cal_tune_batches, device=device)
+
     del model
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
-    # 2. loom CPTC-TQIR evaluation for each requested bitwidth (reloading fresh from cache per bitwidth)
+    # 2. loom CPTC-TQIR evaluation for each requested bitwidth or dynamic target_bpw
     cal_batches = [{"input_ids": c.to(device)} for c in cal_chunks]
     qlora_summary = None
 
-    for b_idx, bits in enumerate(bits_list):
+    for b_idx, (bits, target_bpw) in enumerate(run_specs):
         q_model = load_hf_model(
-            args.model, dtype=dtype, device=device, trust_remote_code=args.trust_remote_code
+            args.model,
+            dtype=dtype,
+            device=device,
+            trust_remote_code=args.trust_remote_code,
+            offload_vision=args.offload_vision,
         )
         t0 = time.perf_counter()
         pol = RoleQuantPolicy(
@@ -444,10 +496,12 @@ def main() -> None:
             q_model,
             policy=pol,
             mode=args.mode,
-            calibration_batches=cal_batches if args.mode == "ldlq" else None,
+            calibration_batches=cal_batches if (args.mode == "ldlq" or target_bpw is not None) else None,
             layer_filter=layer_filter,
             seed=42,
             verbose=args.verbose,
+            target_bpw=target_bpw,
+            double_hadamard=args.double_hadamard,
         )
         q_sec = time.perf_counter() - t0
         if device.type == "cuda":
@@ -461,30 +515,72 @@ def main() -> None:
             if nf4_bytes > 0
             else ""
         )
+        tag = f"dyn-{target_bpw:.2f}bpw" if target_bpw is not None else f"{bits}b"
+        if args.double_hadamard:
+            tag += "+DH"
         print(
-            f"loom {bits}b ({args.mode}, L={args.depth}) | PPL={q_res['ppl']:.3f} | "
+            f"loom {tag} ({args.mode}, L={args.depth}) | PPL={q_res['ppl']:.3f} | "
             f"KL={q_res['kl']:.5f} | Top1={q_res['top1_acc']:.2f}% | "
             f"weight_mem={rep.quantized_bytes / (1024 * 1024):.2f} MB "
-            f"({rep.avg_bpw:.2f} bpw{vs_nf4}) | quant_time={q_sec:.1f}s | roles={rep.by_role}",
+            f"({rep.avg_bpw:.2f} bpw{vs_nf4}) | quant_time={q_sec:.1f}s | roles={rep.by_role}"
+            + (f" | hist={rep.bit_histogram}" if rep.bit_histogram else ""),
             flush=True,
         )
-        summary["variants"].append(
-            {
-                "name": f"loom {bits}b ({args.mode}, L={args.depth})",
-                "bits": bits,
-                "bpw": round(rep.avg_bpw, 3),
-                "weight_mb": round(rep.quantized_bytes / (1024 * 1024), 2),
-                "ppl": round(float(q_res["ppl"]), 4),
-                "kl": round(float(q_res["kl"]), 6),
-                "top1_acc": round(float(q_res["top1_acc"]), 2),
-                "quant_sec": round(q_sec, 1),
-                "layers_quantized": rep.layers_quantized,
-                "by_role": rep.by_role,
-            }
-        )
+        variant_rec: dict[str, object] = {
+            "name": f"loom {tag} ({args.mode}, L={args.depth})",
+            "bits": bits if target_bpw is None else "mixed",
+            "target_bpw": target_bpw,
+            "bpw": round(rep.avg_bpw, 3),
+            "weight_mb": round(rep.quantized_bytes / (1024 * 1024), 2),
+            "ppl": round(float(q_res["ppl"]), 4),
+            "kl": round(float(q_res["kl"]), 6),
+            "top1_acc": round(float(q_res["top1_acc"]), 2),
+            "quant_sec": round(q_sec, 1),
+            "layers_quantized": rep.layers_quantized,
+            "by_role": rep.by_role,
+        }
+        if rep.bit_histogram:
+            variant_rec["bit_histogram"] = rep.bit_histogram
 
-        # Run Trellis-QLoRA proof on the last bitwidth (or only bitwidth) if steps > 0.
-        if args.steps > 0 and b_idx == len(bits_list) - 1:
+        if args.scale_tune_steps > 0 and cal_ref_log_probs is not None:
+            from loom.scale_tune import tune_quantized_scales
+
+            st_rep = tune_quantized_scales(
+                q_model,
+                cal_tune_batches,
+                ref_log_probs=cal_ref_log_probs,
+                steps=args.scale_tune_steps,
+                lr=args.scale_tune_lr,
+                tune_lut=args.scale_tune_lut,
+                verbose=args.verbose,
+            )
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            post_res = evaluate_chunks(
+                q_model, eval_chunks, device=device,
+                ref_log_probs=ref_log_probs, ref_top1=ref_top1, kld_chunks=args.kld_chunks,
+            )
+            print(
+                f"loom {tag}+scale_tune ({args.scale_tune_steps} steps, {st_rep.elapsed_sec:.1f}s) | "
+                f"PPL={post_res['ppl']:.3f} | KL={post_res['kl']:.5f} | Top1={post_res['top1_acc']:.2f}% | "
+                f"cal_kl={st_rep.kl_start:.4f}->{st_rep.kl_end:.4f} (-{st_rep.kl_reduction_pct:.1f}%)",
+                flush=True,
+            )
+            variant_rec["scale_tune"] = {
+                "steps": st_rep.steps,
+                "elapsed_sec": round(st_rep.elapsed_sec, 2),
+                "cal_kl_start": round(st_rep.kl_start, 6),
+                "cal_kl_end": round(st_rep.kl_end, 6),
+                "cal_kl_reduction_pct": round(st_rep.kl_reduction_pct, 2),
+                "eval_ppl": round(float(post_res["ppl"]), 4),
+                "eval_kl": round(float(post_res["kl"]), 6),
+                "eval_top1_acc": round(float(post_res["top1_acc"]), 2),
+            }
+
+        summary["variants"].append(variant_rec)
+
+        # Run Trellis-QLoRA proof on the last variant if steps > 0.
+        if args.steps > 0 and b_idx == len(run_specs) - 1:
             train_ids = torch.cat(eval_chunks[:2], dim=0)[:, :32] if len(eval_chunks) >= 2 else eval_chunks[0][:, :32]
             qlora_summary = _run_qlora_proof(q_model, train_ids, args.steps, device)
             summary["qlora"] = qlora_summary
