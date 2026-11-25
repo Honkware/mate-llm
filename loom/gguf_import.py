@@ -967,10 +967,37 @@ def write_minimal_gguf(
     return out_path
 
 
+_MTP_TENSOR_KEYWORDS: tuple[str, ...] = (
+    "mtp",
+    "drafter",
+    "dspark",
+    "nextn",
+)
+
+_MULTIMODAL_TENSOR_KEYWORDS: tuple[str, ...] = (
+    "vision",
+    "visual",
+    "mmproj",
+    "mm_projector",
+    "multi_modal",
+    "audio",
+    "v_proj_mm",
+)
+
+
+def _is_mtp_tensor(name: str) -> bool:
+    low = name.lower()
+    return any(k in low for k in _MTP_TENSOR_KEYWORDS)
+
+
 def _is_preserved_head(name: str, role: str) -> bool:
     if role == "head":
         return True
     low = name.lower()
+    if any(k in low for k in _MULTIMODAL_TENSOR_KEYWORDS):
+        return True
+    if any(k in low for k in _MTP_TENSOR_KEYWORDS):
+        return True
     return (
         "token_embd" in low
         or "position_embd" in low
@@ -1064,8 +1091,15 @@ def quantize_gguf_to_loom(
     policy: RoleQuantPolicy | None = None,
     mode: str = "mse",
     seed: int = 0,
+    drop_mtp: bool = False,
+    mmproj_gguf: str | Path | None = None,
 ) -> QuantReport:
-    """Convert a GGUF v2/v3 file into a loom CPTC-TQIR Safetensors checkpoint."""
+    """Convert a GGUF v2/v3 file into a loom CPTC-TQIR Safetensors checkpoint.
+
+    Vision, audio, multimodal projector, and MTP/drafter tensors are preserved in
+    BF16/FP16 by default unless drop_mtp=True. An optional companion mmproj GGUF
+    file can also be bundled into extra_tensors.
+    """
     pol = policy or RoleQuantPolicy()
     qms: dict[str, QuantizedMatrix] = {}
     extra: dict[str, torch.Tensor] = {}
@@ -1074,9 +1108,14 @@ def quantize_gguf_to_loom(
     quant_bytes = 0
     by_role: dict[str, int] = {}
     layers_quantized = 0
+    dropped_mtp = 0
 
     with GGUFReader(gguf_path) as reader:
         for idx, name in enumerate(reader.tensors):
+            if drop_mtp and _is_mtp_tensor(name):
+                dropped_mtp += 1
+                continue
+
             arr = reader.read_tensor(name)
             tensor = torch.from_numpy(arr)
 
@@ -1150,9 +1189,26 @@ def quantize_gguf_to_loom(
         }
         if moe_3d_shapes:
             model_meta["moe_3d_shapes"] = moe_3d_shapes
+        if dropped_mtp > 0:
+            model_meta["dropped_mtp_tensors"] = dropped_mtp
         for k, v in reader.metadata.items():
             if k.startswith("general.") and isinstance(v, (str, int, float, bool)):
                 model_meta[k] = v
+
+    if mmproj_gguf is not None:
+        mm_count = 0
+        with GGUFReader(mmproj_gguf) as mm_reader:
+            for name in mm_reader.tensors:
+                arr = mm_reader.read_tensor(name)
+                tensor = torch.from_numpy(arr)
+                key = name if name.startswith(("mmproj.", "v.", "a.", "vision.", "visual.", "audio.")) else f"mmproj.{name}"
+                if tensor.is_floating_point() and tensor.numel() >= 1_000_000:
+                    extra[key] = tensor.to(torch.bfloat16)
+                else:
+                    extra[key] = tensor
+                mm_count += 1
+        model_meta["mmproj_source"] = Path(mmproj_gguf).name
+        model_meta["mmproj_tensors"] = mm_count
 
     out_path = Path(out_safetensors)
     out_path.parent.mkdir(parents=True, exist_ok=True)

@@ -8,8 +8,17 @@ import sys
 import time
 from pathlib import Path
 
+from .exl3_import import convert_exl3_to_loom
 from .gguf_import import quantize_gguf_to_loom
 from .hf import export_quantized_model, quantize_model
+from .mlx_import import (
+    convert_awq_gptq_to_loom,
+    convert_bnb_nf4_to_loom,
+    convert_fp4_to_loom,
+    convert_fp8_to_loom,
+    convert_mlx_to_loom,
+    detect_checkpoint_format,
+)
 from .moe import RoleQuantPolicy
 from .quantize import load_checkpoint
 
@@ -55,12 +64,42 @@ def _cmd_quantize(args: argparse.Namespace) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.perf_counter()
 
-    if args.source.lower().endswith(".gguf"):
-        src_path = Path(args.source)
-        if not src_path.is_file():
-            print(f"quantize failed: GGUF file not found: {src_path}", file=sys.stderr)
-            sys.exit(1)
-        report = quantize_gguf_to_loom(src_path, out_path, policy=policy, mode="mse")
+    src_path = Path(args.source)
+    detected_fmt = "hf"
+    if src_path.exists():
+        detected_fmt = detect_checkpoint_format(src_path)
+    elif args.source.lower().endswith(".gguf"):
+        print(f"quantize failed: GGUF file not found: {src_path}", file=sys.stderr)
+        sys.exit(1)
+
+    if detected_fmt == "gguf":
+        gguf_target = src_path
+        if src_path.is_dir():
+            ggufs = sorted(src_path.glob("*.gguf"))
+            if not ggufs:
+                print(f"quantize failed: no .gguf file in {src_path}", file=sys.stderr)
+                sys.exit(1)
+            gguf_target = ggufs[0]
+        report = quantize_gguf_to_loom(
+            gguf_target,
+            out_path,
+            policy=policy,
+            mode="mse",
+            drop_mtp=args.drop_mtp,
+            mmproj_gguf=args.mmproj,
+        )
+    elif detected_fmt == "exl3":
+        report = convert_exl3_to_loom(src_path, out_path, policy=policy, mode="mse")
+    elif detected_fmt == "mlx":
+        report = convert_mlx_to_loom(src_path, out_path, policy=policy, mode="mse")
+    elif detected_fmt == "fp8":
+        report = convert_fp8_to_loom(src_path, out_path, policy=policy, mode="mse")
+    elif detected_fmt in ("nvfp4", "mxfp4"):
+        report = convert_fp4_to_loom(src_path, out_path, policy=policy, mode="mse")
+    elif detected_fmt in ("awq", "gptq"):
+        report = convert_awq_gptq_to_loom(src_path, out_path, policy=policy, mode="mse", fmt=detected_fmt)
+    elif detected_fmt == "bnb_nf4":
+        report = convert_bnb_nf4_to_loom(src_path, out_path, policy=policy, mode="mse")
     else:
         import torch
 
@@ -73,13 +112,32 @@ def _cmd_quantize(args: argparse.Namespace) -> None:
             )
             sys.exit(1)
 
-        model = AutoModelForCausalLM.from_pretrained(args.source, dtype=torch.float32)
-        report = quantize_model(model, policy=policy, mode="mse")
-        export_quantized_model(model, str(out_path))
+        try:
+            model = AutoModelForCausalLM.from_pretrained(args.source, dtype=torch.bfloat16)
+        except ValueError:
+            from transformers import AutoModelForImageTextToText
+
+            model = AutoModelForImageTextToText.from_pretrained(args.source, dtype=torch.bfloat16)
+        report = quantize_model(
+            model,
+            policy=policy,
+            mode="mse",
+            target_bpw=args.target_bpw,
+            double_hadamard=args.double_hadamard,
+            quantize_towers=args.quantize_towers,
+            tower_bits=args.tower_bits,
+        )
+        export_quantized_model(
+            model,
+            str(out_path),
+            include_unquantized=True,
+            drop_mtp=args.drop_mtp,
+        )
 
     elapsed = time.perf_counter() - t0
-    summary = {
+    summary: dict[str, object] = {
         "source": args.source,
+        "source_format": detected_fmt,
         "output": str(out_path),
         "layers_quantized": report.layers_quantized,
         "original_mb": round(report.original_bytes / (1024 * 1024), 3),
@@ -89,11 +147,58 @@ def _cmd_quantize(args: argparse.Namespace) -> None:
         "by_role": report.by_role,
         "elapsed_sec": round(elapsed, 3),
     }
+    if report.bit_histogram:
+        summary["bit_histogram"] = report.bit_histogram
     print(json.dumps(summary, indent=2))
 
 
+def _cmd_serve(args: argparse.Namespace) -> None:
+    from .server import serve_model
+
+    serve_model(
+        model_id_or_path=args.model,
+        host=args.host,
+        port=args.port,
+        use_isoquant_kv=not args.no_isoquant_kv,
+        max_seq_len=args.max_seq_len,
+        quantize_bits=args.bits,
+        checkpoint=str(args.checkpoint) if args.checkpoint else None,
+        device=args.device,
+        dtype=args.dtype,
+        kv_backend=args.kv_backend,
+        e8_rate=args.e8_rate,
+    )
+
+
+def _cmd_chat(args: argparse.Namespace) -> None:
+    from .server import LoomEngine, _load_model_and_tokenizer, run_interactive_chat
+
+    model, tokenizer = _load_model_and_tokenizer(
+        args.model,
+        quantize_bits=args.bits,
+        checkpoint=str(args.checkpoint) if args.checkpoint else None,
+        device=args.device,
+        dtype=args.dtype,
+    )
+    engine = LoomEngine(
+        model=model,
+        tokenizer=tokenizer,
+        model_name=args.model,
+        use_isoquant_kv=not args.no_isoquant_kv,
+        max_seq_len=args.max_seq_len,
+        kv_backend=args.kv_backend,
+        e8_rate=args.e8_rate,
+    )
+    run_interactive_chat(
+        engine,
+        system_prompt=args.system,
+        max_tokens=args.max_tokens,
+        temperature=args.temperature,
+    )
+
+
 def main() -> None:
-    p = argparse.ArgumentParser(prog="loom", description="CPTC-TQIR trellis quantization and Trellis-QLoRA CLI.")
+    p = argparse.ArgumentParser(prog="loom", description="CPTC-TQIR trellis quantization, serving, and Trellis-QLoRA CLI.")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     p_bench = sub.add_parser("bench", help="Run native Mojo kernel microbenchmarks")
@@ -103,14 +208,52 @@ def main() -> None:
     p_ins.add_argument("checkpoint", type=Path)
     p_ins.set_defaults(func=_cmd_inspect)
 
-    p_q = sub.add_parser("quantize", help="Quantize a GGUF file or Hugging Face model to CPTC-TQIR Safetensors")
-    p_q.add_argument("source", help="Path to a .gguf file or a Hugging Face model ID/directory")
+    p_q = sub.add_parser(
+        "quantize",
+        help="Quantize HF, GGUF, EXL3, MLX, FP8, NVFP4, MXFP4, AWQ, GPTQ, or bnb-NF4 checkpoints to CPTC-TQIR",
+    )
+    p_q.add_argument("source", help="Path to a checkpoint file/dir or Hugging Face model ID")
     p_q.add_argument("-o", "--output", type=Path, required=True, help="Output .safetensors checkpoint path")
     p_q.add_argument("--bits", type=int, default=3, help="CPTC-TQIR bitwidth for dense layers (default: 3)")
     p_q.add_argument("--routed-bits", type=int, default=2, help="CPTC-TQIR bitwidth for routed MoE experts (default: 2)")
+    p_q.add_argument("--target-bpw", type=float, default=None, help="Dynamic mixed-precision target average bpw (e.g. 2.5 or 3.0)")
+    p_q.add_argument("--double-hadamard", action="store_true", help="Use DoubleHadamardTrellisLinear (U W V^T)")
+    p_q.add_argument("--quantize-towers", action="store_true", help="Opt-in quantization of vision/audio/MTP towers (default: keep BF16/FP16)")
+    p_q.add_argument("--tower-bits", type=int, default=4, help="Bitwidth for vision/audio/MTP towers when --quantize-towers is set")
+    p_q.add_argument("--drop-mtp", action="store_true", help="Drop MTP/drafter tensors on export to minimize disk size")
+    p_q.add_argument("--mmproj", type=Path, default=None, help="Optional companion mmproj GGUF file to bundle")
     p_q.add_argument("--depth", type=int, default=10, help="Trellis depth L in [6, 16] (default: 10)")
     p_q.add_argument("--beam", type=int, default=0, help="Beam width for Viterbi search; 0 uses exact Viterbi (default: 0)")
     p_q.set_defaults(func=_cmd_quantize)
+
+    p_srv = sub.add_parser("serve", help="Start an OpenAI-compatible local HTTP inference server")
+    p_srv.add_argument("model", help="Hugging Face model ID or local model directory")
+    p_srv.add_argument("--host", default="127.0.0.1")
+    p_srv.add_argument("--port", type=int, default=8000)
+    p_srv.add_argument("--bits", type=int, default=None, help="Quantize in-place at this bitwidth before serving")
+    p_srv.add_argument("--checkpoint", type=Path, default=None, help="Optional pre-quantized loom .safetensors checkpoint")
+    p_srv.add_argument("--max-seq-len", type=int, default=4096)
+    p_srv.add_argument("--kv-backend", choices=("isoquant", "e8"), default="e8", help="Compressed KV cache backend (default: e8)")
+    p_srv.add_argument("--e8-rate", choices=("3.0", "3.375", "4.0"), default="3.375", help="E8 nested-lattice KV rate in bpw (default: 3.375)")
+    p_srv.add_argument("--no-isoquant-kv", action="store_true", help="Disable compressed KV cache")
+    p_srv.add_argument("--device", default=None)
+    p_srv.add_argument("--dtype", default="auto")
+    p_srv.set_defaults(func=_cmd_serve)
+
+    p_chat = sub.add_parser("chat", help="Start an interactive terminal chat session")
+    p_chat.add_argument("model", help="Hugging Face model ID or local model directory")
+    p_chat.add_argument("--bits", type=int, default=None, help="Quantize in-place at this bitwidth before chatting")
+    p_chat.add_argument("--checkpoint", type=Path, default=None, help="Optional pre-quantized loom .safetensors checkpoint")
+    p_chat.add_argument("--max-seq-len", type=int, default=4096)
+    p_chat.add_argument("--max-tokens", type=int, default=256)
+    p_chat.add_argument("--temperature", type=float, default=0.7)
+    p_chat.add_argument("--system", default=None)
+    p_chat.add_argument("--kv-backend", choices=("isoquant", "e8"), default="e8", help="Compressed KV cache backend (default: e8)")
+    p_chat.add_argument("--e8-rate", choices=("3.0", "3.375", "4.0"), default="3.375", help="E8 nested-lattice KV rate in bpw (default: 3.375)")
+    p_chat.add_argument("--no-isoquant-kv", action="store_true", help="Disable compressed KV cache")
+    p_chat.add_argument("--device", default=None)
+    p_chat.add_argument("--dtype", default="auto")
+    p_chat.set_defaults(func=_cmd_chat)
 
     args = p.parse_args()
     args.func(args)

@@ -19,6 +19,7 @@ class QuantReport:
     original_bytes: int
     quantized_bytes: int
     by_role: dict[str, int]
+    bit_histogram: dict[int, int] | None = None
 
     @property
     def compression_ratio(self) -> float:
@@ -39,6 +40,13 @@ def _set_submodule(root: nn.Module, path: str, new_mod: nn.Module) -> None:
     setattr(parent, parts[-1], new_mod)
 
 
+MTP_SKIP_NAMES: tuple[str, ...] = (
+    "mtp",
+    "drafter",
+    "dspark",
+    "nextn",
+)
+
 DEFAULT_SKIP_NAMES: tuple[str, ...] = (
     "lm_head",
     "embed_tokens",
@@ -47,12 +55,14 @@ DEFAULT_SKIP_NAMES: tuple[str, ...] = (
     "vision_tower",
     "vision_model",
     "visual",
+    "mmproj",
     "mm_projector",
     "multi_modal_projector",
     "audio_tower",
     "mtp",
     "drafter",
     "dspark",
+    "nextn",
 )
 
 
@@ -243,6 +253,34 @@ def _materialize_hessian(chunks: list[torch.Tensor], device: torch.device) -> to
         return h_sum
 
 
+def _hessian_diag_from_chunks(chunks: list[torch.Tensor]) -> torch.Tensor:
+    """Compute diag(H) = (1/N) sum_i x_i^2 directly from compact activation chunks."""
+    d_in = chunks[0].shape[-1]
+    diag = torch.zeros(d_in, dtype=torch.float32)
+    n_tok = 0
+    for ch in chunks:
+        x = ch.to(dtype=torch.float32)
+        diag += (x * x).sum(dim=0)
+        n_tok += x.shape[0]
+    diag.div_(float(max(1, n_tok)))
+    return diag
+
+
+TOWER_SKIP_NAMES: tuple[str, ...] = (
+    "vision_tower",
+    "vision_model",
+    "visual",
+    "mmproj",
+    "mm_projector",
+    "multi_modal_projector",
+    "audio_tower",
+    "mtp",
+    "drafter",
+    "dspark",
+    "nextn",
+)
+
+
 def quantize_model(
     model: nn.Module,
     policy: RoleQuantPolicy | None = None,
@@ -252,26 +290,47 @@ def quantize_model(
     layer_filter: Callable[[str], bool] | None = None,
     seed: int = 0,
     verbose: bool = False,
+    target_bpw: float | None = None,
+    double_hadamard: bool = False,
+    min_bits: int = 2,
+    max_bits: int = 4,
+    quantize_towers: bool = False,
+    tower_bits: int = 4,
 ) -> QuantReport:
-    """Replace eligible nn.Linear layers in-place using role-based CPTC-TQIR / INT8."""
+    """Replace eligible nn.Linear layers in-place using role-based or dynamic CPTC-TQIR / INT8.
+
+    Vision/audio/MTP/drafter towers are preserved in BF16/FP16 by default. Set
+    quantize_towers=True to quantize tower linear layers at tower_bits (default 4).
+    When target_bpw is specified, per-layer bitwidths are allocated dynamically via
+    sensitivity-weighted marginal distortion per byte (loom.sensitivity).
+    When double_hadamard=True, layers use DoubleHadamardTrellisLinear (U W V^T).
+    """
     pol = policy or RoleQuantPolicy()
+    eff_skip = (
+        tuple(s for s in skip_names if s not in TOWER_SKIP_NAMES)
+        if quantize_towers
+        else skip_names
+    )
     targets: list[tuple[str, str]] = []
+    tower_layers: set[str] = set()
     for name, mod in list(model.named_modules()):
         if not isinstance(mod, nn.Linear):
             continue
-        if any(s in name for s in skip_names):
+        if any(s in name for s in eff_skip):
             continue
         if layer_filter is not None and not layer_filter(name):
             continue
         role = classify_module_role(name)
         if role == "head":
             continue
+        if quantize_towers and any(t in name for t in TOWER_SKIP_NAMES):
+            tower_layers.add(name)
         targets.append((name, role))
 
     name_to_group: dict[str, int] = {}
     group_chunks: dict[int, list[torch.Tensor]] = {}
     group_refs: dict[int, int] = {}
-    if mode == "ldlq" and calibration_batches is not None:
+    if (mode == "ldlq" or target_bpw is not None) and calibration_batches is not None:
         t_h0 = time.perf_counter()
         name_to_group, group_chunks, group_refs = _collect_calibration_inputs(
             model, calibration_batches, {n for n, _ in targets}
@@ -284,6 +343,68 @@ def quantize_model(
                 f"in {time.perf_counter() - t_h0:.1f}s",
                 flush=True,
             )
+
+    bits_by_layer: dict[str, int] | None = None
+    bit_histogram: dict[int, int] | None = None
+    if target_bpw is not None and targets:
+        from .sensitivity import LayerSpec, _extract_layer_index, allocate_mixed_precision, score_layer_sensitivity
+
+        group_diags: dict[int, torch.Tensor] = {}
+        for gid, chs in group_chunks.items():
+            group_diags[gid] = _hessian_diag_from_chunks(chs)
+
+        max_idx = -1
+        for name, _ in targets:
+            idx_l = _extract_layer_index(name)
+            if idx_l is not None and idx_l > max_idx:
+                max_idx = idx_l
+        total_layers = (max_idx + 1) if max_idx >= 0 else None
+
+        specs: list[LayerSpec] = []
+        for name, role in targets:
+            if role == "shared_expert" and pol.shared_expert_bits >= 8:
+                continue
+            lin = model.get_submodule(name)
+            assert isinstance(lin, nn.Linear)
+            gid = name_to_group.get(name)
+            h_diag = group_diags.get(gid) if gid is not None else None
+            sens = score_layer_sensitivity(
+                name=name,
+                weight=lin.weight,
+                role=role,
+                hessian_diag=h_diag,
+                total_layers=total_layers,
+            )
+            specs.append(
+                LayerSpec(
+                    name=name,
+                    out_features=lin.out_features,
+                    in_features=lin.in_features,
+                    role=role,
+                    sensitivity=sens,
+                )
+            )
+        del group_diags
+        plan = allocate_mixed_precision(
+            specs,
+            target_bpw=target_bpw,
+            min_bits=min_bits,
+            max_bits=max_bits,
+        )
+        bits_by_layer = plan.bits_by_layer
+        bit_histogram = dict(plan.bit_histogram)
+        if verbose:
+            print(
+                f"  mixed-precision plan: target={target_bpw:.2f} bpw, "
+                f"expected={plan.expected_bpw:.3f} bpw, hist={bit_histogram}",
+                flush=True,
+            )
+
+    double_cls = None
+    if double_hadamard:
+        from .double_hadamard import DoubleHadamardTrellisLinear
+
+        double_cls = DoubleHadamardTrellisLinear
 
     orig_bytes = 0
     quant_bytes = 0
@@ -310,7 +431,7 @@ def quantize_model(
 
         gid = name_to_group.pop(name, None)
         hess: torch.Tensor | None = None
-        if gid is not None and gid in group_chunks:
+        if mode == "ldlq" and gid is not None and gid in group_chunks:
             if cached_gid == gid and cached_hess is not None:
                 hess = cached_hess
             else:
@@ -321,22 +442,42 @@ def quantize_model(
                     cached_gid = gid
                     cached_hess = hess
 
-        if role == "shared_expert" and pol.shared_expert_bits >= 8:
+        if (role == "shared_expert" and pol.shared_expert_bits >= 8) or (
+            name in tower_layers and tower_bits >= 8
+        ):
             repl: nn.Module = Int8Linear.from_linear(lin)
             quant_bytes += repl.weight_bytes()
         else:
-            bits = pol.routed_expert_bits if role == "routed_expert" else pol.dense_bits
-            repl = TrellisLinear.from_linear(
-                lin,
-                bits=bits,
-                trellis_depth=pol.trellis_depth,
-                mode=mode,
-                hessian=hess,
-                beam_width=pol.beam_width,
-                seed=seed + idx,
-                role=role,
-                compute_mode=pol.compute_mode,
-            )
+            if name in tower_layers:
+                bits = tower_bits
+            elif bits_by_layer is not None and name in bits_by_layer:
+                bits = bits_by_layer[name]
+            else:
+                bits = pol.routed_expert_bits if role == "routed_expert" else pol.dense_bits
+            if double_cls is not None:
+                repl = double_cls.from_linear(
+                    lin,
+                    bits=bits,
+                    trellis_depth=pol.trellis_depth,
+                    mode=mode,
+                    hessian=hess,
+                    beam_width=pol.beam_width,
+                    seed=seed + idx,
+                    role=role,
+                    compute_mode=pol.compute_mode,
+                )
+            else:
+                repl = TrellisLinear.from_linear(
+                    lin,
+                    bits=bits,
+                    trellis_depth=pol.trellis_depth,
+                    mode=mode,
+                    hessian=hess,
+                    beam_width=pol.beam_width,
+                    seed=seed + idx,
+                    role=role,
+                    compute_mode=pol.compute_mode,
+                )
             quant_bytes += repl.weight_bytes()
 
         if orig_dev.type != "cpu":
@@ -368,7 +509,15 @@ def quantize_model(
         original_bytes=orig_bytes,
         quantized_bytes=quant_bytes,
         by_role=by_role,
+        bit_histogram=bit_histogram,
     )
+
+
+def _is_qlora_base(mod: nn.Module) -> bool:
+    if isinstance(mod, TrellisLinear):
+        return True
+    cls_name = type(mod).__name__
+    return cls_name in ("DoubleHadamardTrellisLinear", "EXL3Linear") and hasattr(mod, "weight_bytes")
 
 
 def attach_trellis_qlora(
@@ -379,20 +528,26 @@ def attach_trellis_qlora(
     target_suffixes: tuple[str, ...] | None = None,
     adapter_dtype: torch.dtype = torch.float32,
 ) -> tuple[int, int]:
-    """Freeze all base weights and wrap TrellisLinear layers with trainable LoRA adapters.
+    """Freeze all base weights and wrap quantized linear layers with trainable LoRA adapters.
 
+    Supports TrellisLinear, DoubleHadamardTrellisLinear, and EXL3Linear bases.
     Returns (trainable_params, total_quantized_weight_bytes).
     """
     for p in model.parameters():
         p.requires_grad = False
 
-    targets: list[tuple[str, TrellisLinear]] = []
+    targets: list[tuple[str, nn.Module]] = []
+    seen_prefixes: list[str] = []
     for name, mod in list(model.named_modules()):
-        if not isinstance(mod, TrellisLinear):
+        if not _is_qlora_base(mod):
+            continue
+        # Avoid wrapping the inner TrellisLinear of a DoubleHadamardTrellisLinear twice.
+        if any(name.startswith(pref + ".") for pref in seen_prefixes):
             continue
         if target_suffixes is not None and not any(name.endswith(s) for s in target_suffixes):
             continue
         targets.append((name, mod))
+        seen_prefixes.append(name)
 
     for name, base in targets:
         wrapped = TrellisQLoRALinear(
@@ -407,19 +562,46 @@ def attach_trellis_qlora(
     return trainable, q_bytes
 
 
-def export_quantized_model(model: nn.Module, path: str) -> int:
-    """Export all TrellisLinear (and TrellisQLoRALinear base) layers to one Safetensors file."""
+def export_quantized_model(
+    model: nn.Module,
+    path: str,
+    include_unquantized: bool = False,
+    drop_mtp: bool = False,
+) -> int:
+    """Export quantized layers (and optionally preserved vision/audio/MTP/head weights) to Safetensors."""
     qms: dict[str, QuantizedMatrix] = {}
     extra: dict[str, torch.Tensor] = {}
+    quantized_prefixes: set[str] = set()
 
     for name, mod in model.named_modules():
         if isinstance(mod, TrellisLinear):
+            if any(name.startswith(p + ".") for p in quantized_prefixes):
+                continue
             qms[name] = mod.to_quantized_matrix()
+            quantized_prefixes.add(name)
+            if mod.bias is not None:
+                extra[f"{name}.bias"] = mod.bias.data
+        elif type(mod).__name__ == "DoubleHadamardTrellisLinear" and hasattr(mod, "inner"):
+            qms[name] = mod.inner.to_quantized_matrix()
+            quantized_prefixes.add(name)
+            extra[f"{name}.signs_out"] = mod.signs_out.detach().cpu()
             if mod.bias is not None:
                 extra[f"{name}.bias"] = mod.bias.data
         elif isinstance(mod, TrellisQLoRALinear):
             extra[f"{name}.lora_A"] = mod.lora_A.data
             extra[f"{name}.lora_B"] = mod.lora_B.data
+
+    if include_unquantized:
+        for pname, param in model.named_parameters():
+            if any(pname == p or pname.startswith(p + ".") for p in quantized_prefixes):
+                continue
+            if drop_mtp and any(k in pname.lower() for k in MTP_SKIP_NAMES):
+                continue
+            if pname not in extra:
+                t = param.detach().cpu()
+                if t.is_floating_point() and t.dtype == torch.float32 and t.numel() >= 1_000_000:
+                    t = t.to(torch.bfloat16)
+                extra[pname] = t
 
     save_checkpoint(path, qms, extra_tensors=extra)
     return len(qms)
