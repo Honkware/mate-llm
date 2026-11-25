@@ -27,10 +27,13 @@ from .e8_kv import (
     _rotate_forward,
     _rotate_inverse,
 )
+from .fused_proj import FusedTrellisProjection
 from .hf_cache import _infer_model_device
+from .kvarn_kv import KVARN_PRESETS, KVarNKVCache
 from .kv_cache import _next_pow2
+from .linear import TrellisLinear
 from .server import _is_eos, _sample_next_token
-from .speculative import SuffixSpeculator, _logits_to_probs
+from .speculative import SuffixSpeculator, _logits_to_probs, verify_greedy_vectorized
 
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -125,6 +128,43 @@ def _sdpa_attend_range(
     return torch.matmul(weights, v_use)
 
 
+def _extract_rmsnorm_params(norm: nn.Module | None) -> tuple[torch.Tensor, float, float] | None:
+    """Detect standard RMSNorm modules and return (weight, eps, weight_offset) or None."""
+    if norm is None:
+        return None
+    w = getattr(norm, "weight", None)
+    if not isinstance(w, torch.Tensor) or w.ndim != 1:
+        return None
+    if getattr(norm, "bias", None) is not None:
+        return None
+    eps_raw = getattr(norm, "variance_epsilon", getattr(norm, "eps", None))
+    if not isinstance(eps_raw, (int, float)):
+        return None
+    name = type(norm).__name__.lower()
+    if "rmsnorm" not in name and "rms_norm" not in name:
+        return None
+    eps = float(eps_raw)
+    # Probe a single constant vector once at init to detect (1 + w) offsets (Gemma / Qwen3.5).
+    with torch.no_grad():
+        probe = torch.ones((1, 1, w.shape[0]), dtype=w.dtype, device=w.device)
+        out = norm(probe).to(torch.float32).reshape(-1)
+        scale = 1.0 / math.sqrt(1.0 + eps)
+        wf = w.detach().to(torch.float32)
+        err0 = float((out - wf * scale).abs().max().item())
+        err1 = float((out - (wf + 1.0) * scale).abs().max().item())
+    if err0 <= 5e-2 and err0 <= err1:
+        return (w, eps, 0.0)
+    if err1 <= 5e-2:
+        return (w, eps, 1.0)
+    return None
+
+
+def _is_silu_activation(act_fn: Any) -> bool:
+    if act_fn is F.silu or isinstance(act_fn, nn.SiLU):
+        return True
+    return type(act_fn).__name__ in ("SiLU", "SiLUActivation")
+
+
 @dataclass(slots=True)
 class _ExtractedLayer:
     input_layernorm: nn.Module
@@ -151,6 +191,14 @@ class _ExtractedLayer:
     has_gemma_norms: bool
     cos_cache: torch.Tensor
     sin_cache: torch.Tensor
+    qkv_fused: FusedTrellisProjection | None = None
+    gate_up_fused: FusedTrellisProjection | None = None
+    in_norm_params: tuple[torch.Tensor, float, float] | None = None
+    post_attn_norm_params: tuple[torch.Tensor, float, float] | None = None
+    q_norm_params: tuple[torch.Tensor, float, float] | None = None
+    k_norm_params: tuple[torch.Tensor, float, float] | None = None
+    is_silu: bool = False
+    down_is_trellis: bool = False
 
 
 def _infer_layer_geometry(
@@ -356,6 +404,17 @@ class StaticFP16KVCache:
         self.k_bufs[layer_idx][:, :, start_pos:end_pos, :] = k
         self.v_bufs[layer_idx][:, :, start_pos:end_pos, :] = v
 
+    def write_m_graph(
+        self,
+        layer_idx: int,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        pos_vec: torch.Tensor,
+    ) -> None:
+        """Graph-safe M>=1 KV write using in-place index_copy_ with zero host sync."""
+        self.k_bufs[layer_idx].index_copy_(2, pos_vec, k)
+        self.v_bufs[layer_idx].index_copy_(2, pos_vec, v)
+
     def write_m1_graph(
         self,
         layer_idx: int,
@@ -364,27 +423,29 @@ class StaticFP16KVCache:
         pos_t: torch.Tensor,
     ) -> None:
         """Graph-safe M=1 KV write using in-place index_copy_ with zero host sync."""
-        self.k_bufs[layer_idx].index_copy_(2, pos_t, k)
-        self.v_bufs[layer_idx].index_copy_(2, pos_t, v)
+        self.write_m_graph(layer_idx, k, v, pos_t)
 
-    def attend_m1_graph(
+    def attend_m_graph(
         self,
         layer_idx: int,
         q: torch.Tensor,
-        pos_t: torch.Tensor,
+        pos_vec: torch.Tensor,
         seq_len_t: torch.Tensor,
         scaling: float,
         sliding_window: int | None = None,
         softcap: float | None = None,
     ) -> torch.Tensor:
-        """Graph-safe M=1 attention over [0 .. pos_t] with static-shape mask."""
+        """Graph-safe M>=1 causal attention over static KV buffers with zero host sync."""
         del seq_len_t
         k_buf = self.k_bufs[layer_idx]
         v_buf = self.v_bufs[layer_idx]
-        mask = self.arange_t <= pos_t
+        m_q = int(q.shape[2])
+        q_pos = pos_vec.view(m_q, 1)
+        k_pos = self.arange_t.view(1, self.max_seq_len)
+        mask = k_pos <= q_pos
         if sliding_window is not None:
-            mask = mask & (self.arange_t > (pos_t - sliding_window))
-        attn_mask = mask.view(1, 1, 1, self.max_seq_len)
+            mask = mask & (k_pos > (q_pos - sliding_window))
+        attn_mask = mask.view(1, 1, m_q, self.max_seq_len)
         use_gqa = q.shape[1] != k_buf.shape[1]
 
         if softcap is None:
@@ -409,6 +470,27 @@ class StaticFP16KVCache:
         scores = scores.masked_fill(~attn_mask, float("-inf"))
         weights = F.softmax(scores, dim=-1, dtype=torch.float32).to(dtype=q.dtype)
         return torch.matmul(weights, v_use)
+
+    def attend_m1_graph(
+        self,
+        layer_idx: int,
+        q: torch.Tensor,
+        pos_t: torch.Tensor,
+        seq_len_t: torch.Tensor,
+        scaling: float,
+        sliding_window: int | None = None,
+        softcap: float | None = None,
+    ) -> torch.Tensor:
+        """Graph-safe M=1 attention over [0 .. pos_t] with static-shape mask."""
+        return self.attend_m_graph(
+            layer_idx,
+            q,
+            pos_vec=pos_t,
+            seq_len_t=seq_len_t,
+            scaling=scaling,
+            sliding_window=sliding_window,
+            softcap=softcap,
+        )
 
     def attend_range(
         self,
@@ -628,14 +710,137 @@ class StaticE8KVCache:
         # E8LatticeKVCache.append expects [B, S, H_kv, D].
         layer.append(k.permute(0, 2, 1, 3), v.permute(0, 2, 1, 3))
 
-    def write_m1_graph(
+    def _ensure_v2_scratch(
+        self, n_q_heads: int, m_q: int
+    ) -> tuple[int, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        max_splits = 1 if self.max_seq_len <= 4096 else 32
+        q4_lut: torch.Tensor | None = None
+        if self._use_cuda_e8 and (self.cfg_k.q == 4 or self.cfg_v.q == 4):
+            q4_lut = cuda_ext.get_e8_q4_lut(self.device)
+        if max_splits <= 1:
+            return 1, None, None, None, q4_lut
+        cache: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = getattr(
+            self, "_v2_scratch_by_shape", None
+        )
+        if cache is None:
+            cache = {}
+            self._v2_scratch_by_shape = cache
+        key = (int(n_q_heads), int(m_q))
+        entry = cache.get(key)
+        if entry is None:
+            if m_q == 1:
+                p_out = torch.empty(
+                    (1, n_q_heads, max_splits, self.padded_dim),
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                p_m = torch.empty((1, n_q_heads, max_splits), dtype=torch.float32, device=self.device)
+                p_l = torch.empty((1, n_q_heads, max_splits), dtype=torch.float32, device=self.device)
+            else:
+                p_out = torch.empty(
+                    (1, n_q_heads, m_q, max_splits, self.padded_dim),
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                p_m = torch.empty((1, n_q_heads, m_q, max_splits), dtype=torch.float32, device=self.device)
+                p_l = torch.empty((1, n_q_heads, m_q, max_splits), dtype=torch.float32, device=self.device)
+            entry = (p_out, p_m, p_l)
+            cache[key] = entry
+        return max_splits, entry[0], entry[1], entry[2], q4_lut
+
+    def can_use_fused_qk_rope_e8(self) -> bool:
+        return self._use_cuda_e8 and self.padded_dim in (64, 128, 256)
+
+    def fused_qk_norm_rope_pack_and_attend(
+        self,
+        layer_idx: int,
+        q_raw: torch.Tensor,
+        k_raw: torch.Tensor,
+        v_raw: torch.Tensor,
+        q_norm_params: tuple[torch.Tensor, float, float] | None,
+        k_norm_params: tuple[torch.Tensor, float, float] | None,
+        cos_cache: torch.Tensor,
+        sin_cache: torch.Tensor,
+        pos_t: torch.Tensor,
+        seq_len_t: torch.Tensor,
+        scaling: float,
+    ) -> torch.Tensor:
+        """2-launch fused QK-Norm + RoPE + E8 K/V pack + E8 v2 causal attention (M=1,2,4,8)."""
+        m_q = int(q_raw.shape[1])
+        n_q_heads = int(q_raw.shape[2])
+        q_nw = q_norm_params[0] if q_norm_params is not None else None
+        k_nw = k_norm_params[0] if k_norm_params is not None else None
+        norm_eps = q_norm_params[1] if q_norm_params is not None else (
+            k_norm_params[1] if k_norm_params is not None else 1e-6
+        )
+        weight_offset = q_norm_params[2] if q_norm_params is not None else (
+            k_norm_params[2] if k_norm_params is not None else 0.0
+        )
+        max_splits, p_out, p_m, p_l, q4_lut = self._ensure_v2_scratch(n_q_heads, m_q)
+
+        q_rot_4d = cuda_ext.qk_norm_rope_e8_pack(
+            q_raw.contiguous(),
+            k_raw.contiguous(),
+            v_raw.contiguous(),
+            q_nw,
+            k_nw,
+            cos_cache,
+            sin_cache,
+            pos_t,
+            self.quats_k,
+            self.quats_v,
+            self.betas_k,
+            self.betas_v,
+            self.k_packed[layer_idx],
+            self.k_rms[layer_idx],
+            self.v_packed[layer_idx],
+            self.v_rms[layer_idx],
+            self.cfg_k.q,
+            self.cfg_k.bits_per_block,
+            self.cfg_v.q,
+            self.cfg_v.bits_per_block,
+            norm_eps=norm_eps,
+            weight_offset=weight_offset,
+            rotate_q=True,
+            q4_lut=q4_lut,
+        )
+        q_for_attn = q_rot_4d[:, :, 0, :].contiguous() if m_q == 1 else q_rot_4d
+        out = cuda_ext.e8_decode_attn_v2(
+            q_for_attn,
+            self.k_packed[layer_idx],
+            self.k_rms[layer_idx],
+            self.v_packed[layer_idx],
+            self.v_rms[layer_idx],
+            self.betas_k,
+            seq_len_t,
+            self.cfg_k.q,
+            self.cfg_k.bits_per_block,
+            self.cfg_v.q,
+            self.cfg_v.bits_per_block,
+            float(scaling),
+            v_betas=self.betas_v,
+            pos_tensor=pos_t if m_q > 1 else None,
+            q4_lut=q4_lut,
+            quats_k=None,
+            quats_v=self.quats_v,
+            partial_out=p_out,
+            partial_m=p_m,
+            partial_l=p_l,
+            seq_len_hint=self.max_seq_len,
+            max_splits=max_splits,
+        )
+        if m_q == 1:
+            return out[:, :, : self.head_dim].unsqueeze(2).to(dtype=q_raw.dtype)
+        return out[:, :, :, : self.head_dim].to(dtype=q_raw.dtype)
+
+    def write_m_graph(
         self,
         layer_idx: int,
         k: torch.Tensor,
         v: torch.Tensor,
         pos_t: torch.Tensor,
     ) -> None:
-        """Graph-safe M=1 compressed E8 write using GPU pos tensor (zero host sync on CUDA)."""
+        """Graph-safe M>=1 compressed E8 write using GPU pos tensor (zero host sync on CUDA)."""
         if self._use_cuda_e8:
             k_f32 = self._pad_last_dim(k.to(dtype=torch.float32))
             v_f32 = self._pad_last_dim(v.to(dtype=torch.float32))
@@ -664,14 +869,57 @@ class StaticE8KVCache:
         pos_int = int(pos_t.item())
         self.write_range(layer_idx, k, v, pos_int)
 
-    def _cuda_e8_attend_m1(
+    def write_m1_graph(
+        self,
+        layer_idx: int,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        pos_t: torch.Tensor,
+    ) -> None:
+        self.write_m_graph(layer_idx, k, v, pos_t)
+
+    def _cuda_e8_attend_m(
         self,
         layer_idx: int,
         q: torch.Tensor,
+        pos_t: torch.Tensor | None,
         seq_len_t: torch.Tensor | int,
         scaling: float,
     ) -> torch.Tensor:
         n_q_heads = int(q.shape[1])
+        m_q = int(q.shape[2])
+        if self.padded_dim in (64, 128, 256) and m_q in (1, 2, 4, 8):
+            q_pad = self._pad_last_dim(q.to(dtype=torch.float32))
+            q_in = q_pad[:, :, 0, :].contiguous() if m_q == 1 else q_pad.contiguous()
+            max_splits, p_out, p_m, p_l, q4_lut = self._ensure_v2_scratch(n_q_heads, m_q)
+            out = cuda_ext.e8_decode_attn_v2(
+                q_in,
+                self.k_packed[layer_idx],
+                self.k_rms[layer_idx],
+                self.v_packed[layer_idx],
+                self.v_rms[layer_idx],
+                self.betas_k,
+                seq_len_t,
+                self.cfg_k.q,
+                self.cfg_k.bits_per_block,
+                self.cfg_v.q,
+                self.cfg_v.bits_per_block,
+                float(scaling),
+                v_betas=self.betas_v,
+                pos_tensor=pos_t if m_q > 1 else None,
+                q4_lut=q4_lut,
+                quats_k=self.quats_k,
+                quats_v=self.quats_v,
+                partial_out=p_out,
+                partial_m=p_m,
+                partial_l=p_l,
+                seq_len_hint=self.max_seq_len,
+                max_splits=max_splits,
+            )
+            if m_q == 1:
+                return out[:, :, : self.head_dim].unsqueeze(2).to(dtype=q.dtype)
+            return out[:, :, :, : self.head_dim].to(dtype=q.dtype)
+
         gqa_ratio = n_q_heads // self.n_kv_heads
         q_g = q[:, :, 0, :].to(dtype=torch.float32).reshape(
             1, self.n_kv_heads, gqa_ratio, self.head_dim
@@ -698,6 +946,36 @@ class StaticE8KVCache:
         out_full = _e8_rotate_inverse(out_rot, self.quats_v)[..., : self.head_dim]
         return out_full.reshape(1, n_q_heads, 1, self.head_dim).to(dtype=q.dtype)
 
+    def attend_m_graph(
+        self,
+        layer_idx: int,
+        q: torch.Tensor,
+        pos_t: torch.Tensor,
+        seq_len_t: torch.Tensor,
+        scaling: float,
+        sliding_window: int | None = None,
+        softcap: float | None = None,
+    ) -> torch.Tensor:
+        """Graph-safe M=1,2,4,8 compressed E8 causal attention (zero host sync on CUDA)."""
+        m_q = int(q.shape[2])
+        if (
+            self._use_cuda_e8
+            and sliding_window is None
+            and softcap is None
+            and m_q in (1, 2, 4, 8)
+        ):
+            return self._cuda_e8_attend_m(layer_idx, q, pos_t, seq_len_t, scaling)
+
+        pos_int = int(pos_t.item())
+        return self.attend_range(
+            layer_idx,
+            q,
+            start_pos=pos_int,
+            scaling=scaling,
+            sliding_window=sliding_window,
+            softcap=softcap,
+        )
+
     def attend_m1_graph(
         self,
         layer_idx: int,
@@ -708,19 +986,8 @@ class StaticE8KVCache:
         sliding_window: int | None = None,
         softcap: float | None = None,
     ) -> torch.Tensor:
-        """Graph-safe M=1 compressed E8 attention (zero host sync on CUDA)."""
-        del pos_t
-        if self._use_cuda_e8 and sliding_window is None and softcap is None:
-            return self._cuda_e8_attend_m1(layer_idx, q, seq_len_t, scaling)
-
-        seq_len_int = int(seq_len_t.item())
-        return self.attend_range(
-            layer_idx,
-            q,
-            start_pos=seq_len_int - 1,
-            scaling=scaling,
-            sliding_window=sliding_window,
-            softcap=softcap,
+        return self.attend_m_graph(
+            layer_idx, q, pos_t, seq_len_t, scaling, sliding_window, softcap
         )
 
     def attend_range(
@@ -738,9 +1005,21 @@ class StaticE8KVCache:
         layer.seq_len = total_len
         layer._comp_len = total_len
 
+        if (
+            self._use_cuda_e8
+            and sliding_window is None
+            and softcap is None
+            and m in (1, 2, 4, 8)
+            and self.padded_dim in (64, 128, 256)
+        ):
+            pos_t = (
+                torch.tensor([start_pos], dtype=torch.int64, device=self.device)
+                if m > 1
+                else None
+            )
+            return self._cuda_e8_attend_m(layer_idx, q, pos_t, total_len, scaling)
+
         if m == 1 and sliding_window is None and softcap is None:
-            if self._use_cuda_e8:
-                return self._cuda_e8_attend_m1(layer_idx, q, total_len, scaling)
             out = layer.decode_attention(q[:, :, 0, :], attn_scale=scaling)
             return out.unsqueeze(2)
 
@@ -781,6 +1060,170 @@ class StaticE8KVCache:
         }
 
 
+class StaticKVarNKVCache:
+    """Multi-layer KVarN dual-scaled affine KV cache (K4/V2, K4/V4, K2/V2) with Layer-0 bypass."""
+
+    def __init__(
+        self,
+        num_layers: int,
+        n_kv_heads: int,
+        head_dim: int,
+        max_seq_len: int,
+        preset: str = "k4v2",
+        tile_size: int = 128,
+        n_sink: int = 4,
+        bypass_layer0: bool = True,
+        device: str | torch.device = "cpu",
+    ) -> None:
+        if preset not in KVARN_PRESETS:
+            raise ValueError(f"unknown KVarN preset {preset!r}; choose from {sorted(KVARN_PRESETS)}")
+        self.num_layers = int(num_layers)
+        self.n_kv_heads = int(n_kv_heads)
+        self.head_dim = int(head_dim)
+        self.max_seq_len = int(max_seq_len)
+        self.preset = preset
+        self.tile_size = int(tile_size)
+        self.n_sink = int(n_sink)
+        self.bypass_layer0 = bool(bypass_layer0)
+        self.device = torch.device(device)
+        self.seq_len = 0
+
+        self._layers: list[KVarNKVCache] = [
+            KVarNKVCache(
+                n_kv_heads=self.n_kv_heads,
+                head_dim=self.head_dim,
+                max_seq_len=self.max_seq_len,
+                batch_size=1,
+                preset=self.preset,
+                tile_size=self.tile_size,
+                n_sink=self.n_sink,
+                bypass_quant=(self.bypass_layer0 and idx == 0),
+                device=self.device,
+            )
+            for idx in range(self.num_layers)
+        ]
+
+    @property
+    def supports_cuda_graph(self) -> bool:
+        # Tile flush triggers once every tile_size tokens; eager decode uses CUDA kvarn_decode_attn.
+        return False
+
+    def reset(self) -> None:
+        self.seq_len = 0
+        for layer in self._layers:
+            layer.reset()
+
+    def crop(self, new_len: int) -> None:
+        if new_len < 0:
+            target = max(0, self.seq_len - abs(int(new_len)))
+        else:
+            target = max(0, min(self.seq_len, int(new_len)))
+        self.seq_len = target
+        for layer in self._layers:
+            layer.crop(target)
+
+    def write_range(
+        self,
+        layer_idx: int,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        start_pos: int,
+    ) -> None:
+        layer = self._layers[layer_idx]
+        if layer.seq_len != start_pos:
+            layer.crop(start_pos)
+        layer.append(k.permute(0, 2, 1, 3), v.permute(0, 2, 1, 3))
+
+    def write_m_graph(
+        self,
+        layer_idx: int,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        pos_t: torch.Tensor,
+    ) -> None:
+        self.write_range(layer_idx, k, v, int(pos_t.item()))
+
+    def write_m1_graph(
+        self,
+        layer_idx: int,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        pos_t: torch.Tensor,
+    ) -> None:
+        self.write_m_graph(layer_idx, k, v, pos_t)
+
+    def attend_m_graph(
+        self,
+        layer_idx: int,
+        q: torch.Tensor,
+        pos_t: torch.Tensor,
+        seq_len_t: torch.Tensor,
+        scaling: float,
+        sliding_window: int | None = None,
+        softcap: float | None = None,
+    ) -> torch.Tensor:
+        del seq_len_t
+        return self.attend_range(
+            layer_idx,
+            q,
+            start_pos=int(pos_t.item()),
+            scaling=scaling,
+            sliding_window=sliding_window,
+            softcap=softcap,
+        )
+
+    def attend_m1_graph(
+        self,
+        layer_idx: int,
+        q: torch.Tensor,
+        pos_t: torch.Tensor,
+        seq_len_t: torch.Tensor,
+        scaling: float,
+        sliding_window: int | None = None,
+        softcap: float | None = None,
+    ) -> torch.Tensor:
+        return self.attend_m_graph(
+            layer_idx, q, pos_t, seq_len_t, scaling, sliding_window, softcap
+        )
+
+    def attend_range(
+        self,
+        layer_idx: int,
+        q: torch.Tensor,
+        start_pos: int,
+        scaling: float,
+        sliding_window: int | None = None,
+        softcap: float | None = None,
+    ) -> torch.Tensor:
+        m = int(q.shape[2])
+        layer = self._layers[layer_idx]
+        if sliding_window is None and softcap is None and m <= 8:
+            out = layer.decode_attention(q, attn_scale=scaling, use_native=True, start_pos=start_pos)
+            return out.to(dtype=q.dtype)
+        k_rec, v_rec = layer.reconstruct_kv(device=q.device, dtype=q.dtype)
+        return _sdpa_attend_range(
+            q,
+            k_rec,
+            v_rec,
+            start_pos=start_pos,
+            scaling=scaling,
+            sliding_window=sliding_window,
+            softcap=softcap,
+        )
+
+    def memory_stats(self) -> dict[str, int | float]:
+        fp16_bytes = sum(layer.fp16_equivalent_bytes() for layer in self._layers)
+        comp_bytes = sum(layer.memory_bytes() for layer in self._layers)
+        ratio = (fp16_bytes / comp_bytes) if comp_bytes > 0 else 0.0
+        return {
+            "fp16_bytes": fp16_bytes,
+            "compressed_bytes": comp_bytes,
+            "compression_ratio": ratio,
+            "num_layers": self.num_layers,
+            "seq_len": self.seq_len,
+        }
+
+
 class FastDecodeRunner:
     """Static-graph transformer decode engine with FP16 or compressed E8 KV cache.
 
@@ -798,13 +1241,18 @@ class FastDecodeRunner:
         e8_rate: str = "3.375",
         e8_rate_k: str | None = None,
         e8_rate_v: str | None = None,
+        kvarn_preset: str = "k4v2",
+        kvarn_tile_size: int = 128,
+        kvarn_n_sink: int = 4,
+        kvarn_bypass_layer0: bool = True,
         use_cuda_graph: bool = True,
+        fuse_projections: bool = True,
         seed: int = 0,
     ) -> None:
         if max_seq_len < 1:
             raise ValueError(f"max_seq_len must be positive, got {max_seq_len}")
-        if kv_mode not in ("e8", "fp16"):
-            raise ValueError(f"kv_mode must be 'e8' or 'fp16', got {kv_mode!r}")
+        if kv_mode not in ("e8", "fp16", "kvarn"):
+            raise ValueError(f"kv_mode must be 'e8', 'fp16', or 'kvarn', got {kv_mode!r}")
         if not is_supported_model(model):
             raise ValueError(
                 f"model of type {type(model).__name__} is not supported by FastDecodeRunner "
@@ -819,6 +1267,7 @@ class FastDecodeRunner:
         self.e8_rate = e8_rate
         self.e8_rate_k = e8_rate_k
         self.e8_rate_v = e8_rate_v
+        self.kvarn_preset = kvarn_preset
         self.seed = int(seed)
 
         backbone = model.model
@@ -911,6 +1360,19 @@ class FastDecodeRunner:
             post_ffn_norm = getattr(layer, "post_feedforward_layernorm", None)
             has_gemma_norms = callable(pre_ffn_norm) and callable(post_ffn_norm)
 
+            qkv_fused: FusedTrellisProjection | None = None
+            gate_up_fused: FusedTrellisProjection | None = None
+            if fuse_projections:
+                qkv_sibs = (attn.q_proj, attn.k_proj, attn.v_proj)
+                if FusedTrellisProjection.can_fuse(qkv_sibs, require_shared_signs=True):
+                    qkv_fused = FusedTrellisProjection.from_trellis_linears(qkv_sibs)
+                gu_sibs = (mlp.gate_proj, mlp.up_proj)
+                if FusedTrellisProjection.can_fuse(gu_sibs, require_shared_signs=True):
+                    gate_up_fused = FusedTrellisProjection.from_trellis_linears(gu_sibs)
+
+            q_norm_mod = getattr(attn, "q_norm", None)
+            k_norm_mod = getattr(attn, "k_norm", None)
+
             extracted_layers.append(
                 _ExtractedLayer(
                     input_layernorm=layer.input_layernorm,
@@ -921,8 +1383,8 @@ class FastDecodeRunner:
                     k_proj=attn.k_proj,
                     v_proj=attn.v_proj,
                     o_proj=attn.o_proj,
-                    q_norm=getattr(attn, "q_norm", None),
-                    k_norm=getattr(attn, "k_norm", None),
+                    q_norm=q_norm_mod,
+                    k_norm=k_norm_mod,
                     gate_proj=mlp.gate_proj,
                     up_proj=mlp.up_proj,
                     down_proj=mlp.down_proj,
@@ -937,6 +1399,14 @@ class FastDecodeRunner:
                     has_gemma_norms=has_gemma_norms,
                     cos_cache=cos_cache,
                     sin_cache=sin_cache,
+                    qkv_fused=qkv_fused,
+                    gate_up_fused=gate_up_fused,
+                    in_norm_params=_extract_rmsnorm_params(layer.input_layernorm),
+                    post_attn_norm_params=_extract_rmsnorm_params(layer.post_attention_layernorm),
+                    q_norm_params=_extract_rmsnorm_params(q_norm_mod),
+                    k_norm_params=_extract_rmsnorm_params(k_norm_mod),
+                    is_silu=_is_silu_activation(mlp.act_fn),
+                    down_is_trellis=isinstance(mlp.down_proj, TrellisLinear),
                 )
             )
 
@@ -946,13 +1416,25 @@ class FastDecodeRunner:
         self.head_dim = head_dim_ref
 
         if kv_mode == "fp16":
-            self.kv_cache: StaticFP16KVCache | StaticE8KVCache = StaticFP16KVCache(
+            self.kv_cache: StaticFP16KVCache | StaticE8KVCache | StaticKVarNKVCache = StaticFP16KVCache(
                 num_layers=self.num_layers,
                 n_kv_heads=self.n_kv_heads,
                 head_dim=self.head_dim,
                 max_seq_len=self.max_seq_len,
                 device=self.device,
                 dtype=self.dtype,
+            )
+        elif kv_mode == "kvarn":
+            self.kv_cache = StaticKVarNKVCache(
+                num_layers=self.num_layers,
+                n_kv_heads=self.n_kv_heads,
+                head_dim=self.head_dim,
+                max_seq_len=self.max_seq_len,
+                preset=self.kvarn_preset,
+                tile_size=kvarn_tile_size,
+                n_sink=kvarn_n_sink,
+                bypass_layer0=kvarn_bypass_layer0,
+                device=self.device,
             )
         else:
             self.kv_cache = StaticE8KVCache(
@@ -975,8 +1457,14 @@ class FastDecodeRunner:
             and self.kv_cache.supports_cuda_graph
             and e8_graph_ok
         )
+        self._use_cuda_v2_fusions = bool(
+            self.device.type == "cuda" and cuda_ext.is_available()
+        )
 
-        # Static M=1 graph I/O buffers.
+        # Static M=1 graph I/O buffers + shared graph pool for M=1,2,4,8 buckets.
+        self._graph_pool = (
+            torch.cuda.graphs.graph_pool_handle() if self.use_cuda_graph else None
+        )
         self._static_token_id = torch.zeros((1, 1), dtype=torch.long, device=self.device)
         self._static_pos = torch.zeros((1,), dtype=torch.long, device=self.device)
         self._static_seq_len = torch.ones((1,), dtype=torch.long, device=self.device)
@@ -984,6 +1472,14 @@ class FastDecodeRunner:
         self._static_next_token: torch.Tensor | None = None
         self._graph: Any = None
         self._graph_captured: bool = False
+
+        self._verify_graphs: dict[int, Any] = {}
+        self._verify_static_ids: dict[int, torch.Tensor] = {}
+        self._verify_static_pos: dict[int, torch.Tensor] = {}
+        self._verify_static_pos_vec: dict[int, torch.Tensor] = {}
+        self._verify_static_seq_len: dict[int, torch.Tensor] = {}
+        self._verify_static_logits: dict[int, torch.Tensor] = {}
+        self._verify_arange: dict[int, torch.Tensor] = {}
 
     @property
     def cuda_graph_active(self) -> bool:
@@ -993,45 +1489,112 @@ class FastDecodeRunner:
         """Reset KV cache sequence position without reallocating static buffers."""
         self.kv_cache.reset()
 
-    def _forward_m1_step_body(
+    def _forward_m_step_body(
         self,
-        token_id_2d: torch.Tensor,
+        token_ids_2d: torch.Tensor,
         pos_t: torch.Tensor,
+        pos_vec: torch.Tensor,
         seq_len_t: torch.Tensor,
+        m_tok: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        hidden = self._embed_tokens(token_id_2d)
+        use_fusions = self._use_cuda_v2_fusions and m_tok <= 8
+        use_fused_e8 = (
+            use_fusions
+            and isinstance(self.kv_cache, StaticE8KVCache)
+            and self.kv_cache.can_use_fused_qk_rope_e8()
+            and m_tok in (1, 2, 4, 8)
+        )
+
+        hidden = self._embed_tokens(token_ids_2d)
         for idx, layer in enumerate(self._layers):
             residual = hidden
-            h = layer.input_layernorm(hidden)
 
-            q = layer.q_proj(h).view(1, 1, layer.num_heads, layer.head_dim)
-            k = layer.k_proj(h).view(1, 1, layer.num_kv_heads, layer.head_dim)
-            v = layer.v_proj(h).view(1, 1, layer.num_kv_heads, layer.head_dim)
-            if layer.q_norm is not None:
-                q = layer.q_norm(q)
-            if layer.k_norm is not None:
-                k = layer.k_norm(k)
-            q = q.transpose(1, 2)
-            k = k.transpose(1, 2)
-            v = v.transpose(1, 2)
+            # 1) Input RMSNorm + Q/K/V projections (fused when sibling signs_in match).
+            if (
+                use_fusions
+                and layer.qkv_fused is not None
+                and layer.qkv_fused.shared_signs
+                and layer.in_norm_params is not None
+            ):
+                nw, n_eps, n_off = layer.in_norm_params
+                x_rot, _ = cuda_ext.residual_rmsnorm_fwht(
+                    hidden,
+                    None,
+                    nw,
+                    layer.qkv_fused.signs_in,
+                    eps=n_eps,
+                    padded_in=layer.qkv_fused.padded_in,
+                    subspace_dim=layer.qkv_fused.subspace_dim,
+                    weight_offset=n_off,
+                )
+                q_lin, k_lin, v_lin = layer.qkv_fused.forward_from_rotated(
+                    x_rot, out_dtype=hidden.dtype
+                )
+                q_raw = q_lin.view(1, m_tok, layer.num_heads, layer.head_dim)
+                k_raw = k_lin.view(1, m_tok, layer.num_kv_heads, layer.head_dim)
+                v_raw = v_lin.view(1, m_tok, layer.num_kv_heads, layer.head_dim)
+            else:
+                h = layer.input_layernorm(hidden)
+                if layer.qkv_fused is not None and layer.qkv_fused.shared_signs:
+                    q_lin, k_lin, v_lin = layer.qkv_fused(h)
+                    q_raw = q_lin.view(1, m_tok, layer.num_heads, layer.head_dim)
+                    k_raw = k_lin.view(1, m_tok, layer.num_kv_heads, layer.head_dim)
+                    v_raw = v_lin.view(1, m_tok, layer.num_kv_heads, layer.head_dim)
+                else:
+                    q_raw = layer.q_proj(h).view(1, m_tok, layer.num_heads, layer.head_dim)
+                    k_raw = layer.k_proj(h).view(1, m_tok, layer.num_kv_heads, layer.head_dim)
+                    v_raw = layer.v_proj(h).view(1, m_tok, layer.num_kv_heads, layer.head_dim)
 
-            cos = layer.cos_cache.index_select(0, pos_t).view(1, 1, 1, layer.head_dim)
-            sin = layer.sin_cache.index_select(0, pos_t).view(1, 1, 1, layer.head_dim)
-            q, k = _apply_rope(q, k, cos, sin)
-
-            self.kv_cache.write_m1_graph(idx, k, v, pos_t)
-            attn_out = self.kv_cache.attend_m1_graph(
-                idx,
-                q,
-                pos_t=pos_t,
-                seq_len_t=seq_len_t,
-                scaling=layer.scaling,
-                sliding_window=layer.sliding_window,
-                softcap=layer.attn_softcap,
+            # 2) QK-Norm + RoPE + KV write + causal attention.
+            can_fuse_qk_e8 = (
+                use_fused_e8
+                and layer.sliding_window is None
+                and layer.attn_softcap is None
+                and (layer.q_norm is None or layer.q_norm_params is not None)
+                and (layer.k_norm is None or layer.k_norm_params is not None)
             )
-            attn_out = attn_out.transpose(1, 2).reshape(1, 1, layer.attn_out_dim)
+            if can_fuse_qk_e8:
+                assert isinstance(self.kv_cache, StaticE8KVCache)
+                attn_out = self.kv_cache.fused_qk_norm_rope_pack_and_attend(
+                    idx,
+                    q_raw,
+                    k_raw,
+                    v_raw,
+                    layer.q_norm_params,
+                    layer.k_norm_params,
+                    layer.cos_cache,
+                    layer.sin_cache,
+                    pos_t=pos_t,
+                    seq_len_t=seq_len_t,
+                    scaling=layer.scaling,
+                )
+            else:
+                q = layer.q_norm(q_raw) if layer.q_norm is not None else q_raw
+                k = layer.k_norm(k_raw) if layer.k_norm is not None else k_raw
+                q = q.transpose(1, 2)
+                k = k.transpose(1, 2)
+                v = v_raw.transpose(1, 2)
+
+                cos = layer.cos_cache.index_select(0, pos_vec).view(1, 1, m_tok, layer.head_dim)
+                sin = layer.sin_cache.index_select(0, pos_vec).view(1, 1, m_tok, layer.head_dim)
+                q, k = _apply_rope(q, k, cos, sin)
+
+                write_pos = pos_vec if isinstance(self.kv_cache, StaticFP16KVCache) else pos_t
+                self.kv_cache.write_m_graph(idx, k, v, write_pos)
+                attn_out = self.kv_cache.attend_m_graph(
+                    idx,
+                    q,
+                    pos_vec if isinstance(self.kv_cache, StaticFP16KVCache) else pos_t,
+                    seq_len_t=seq_len_t,
+                    scaling=layer.scaling,
+                    sliding_window=layer.sliding_window,
+                    softcap=layer.attn_softcap,
+                )
+
+            attn_out = attn_out.transpose(1, 2).reshape(1, m_tok, layer.attn_out_dim)
             attn_out = layer.o_proj(attn_out)
 
+            # 3) Post-attention residual + norm + MLP (fused for standard Llama/Qwen3/Mistral).
             if layer.has_gemma_norms:
                 attn_out = layer.post_attention_layernorm(attn_out)
                 hidden = residual + attn_out
@@ -1040,28 +1603,92 @@ class FastDecodeRunner:
                 assert layer.pre_feedforward_layernorm is not None
                 assert layer.post_feedforward_layernorm is not None
                 h_mlp = layer.pre_feedforward_layernorm(hidden)
-                mlp_out = layer.down_proj(
-                    layer.act_fn(layer.gate_proj(h_mlp)) * layer.up_proj(h_mlp)
-                )
+                if layer.gate_up_fused is not None and layer.gate_up_fused.shared_signs:
+                    gate_o, up_o = layer.gate_up_fused(h_mlp)
+                    mlp_out = layer.down_proj(layer.act_fn(gate_o) * up_o)
+                else:
+                    mlp_out = layer.down_proj(
+                        layer.act_fn(layer.gate_proj(h_mlp)) * layer.up_proj(h_mlp)
+                    )
                 mlp_out = layer.post_feedforward_layernorm(mlp_out)
                 hidden = residual + mlp_out
+            elif (
+                use_fusions
+                and layer.gate_up_fused is not None
+                and layer.gate_up_fused.shared_signs
+                and layer.post_attn_norm_params is not None
+            ):
+                nw, n_eps, n_off = layer.post_attn_norm_params
+                mlp_rot, hidden = cuda_ext.residual_rmsnorm_fwht(
+                    attn_out,
+                    residual,
+                    nw,
+                    layer.gate_up_fused.signs_in,
+                    eps=n_eps,
+                    padded_in=layer.gate_up_fused.padded_in,
+                    subspace_dim=layer.gate_up_fused.subspace_dim,
+                    weight_offset=n_off,
+                )
+                gate_o, up_o = layer.gate_up_fused.forward_from_rotated(
+                    mlp_rot, out_dtype=hidden.dtype
+                )
+                if layer.is_silu and layer.down_is_trellis:
+                    down_lin = layer.down_proj
+                    assert isinstance(down_lin, TrellisLinear)
+                    down_rot = cuda_ext.swiglu_fwht(
+                        gate_o,
+                        up_o,
+                        down_lin.signs_in,
+                        padded_in=down_lin.padded_in,
+                        subspace_dim=down_lin.subspace_dim,
+                    )
+                    mlp_out = down_lin.forward_from_rotated(down_rot, out_dtype=hidden.dtype)
+                else:
+                    mlp_out = layer.down_proj(layer.act_fn(gate_o) * up_o)
+                hidden = hidden + mlp_out
             else:
                 hidden = residual + attn_out
-
                 residual = hidden
                 h_mlp = layer.post_attention_layernorm(hidden)
-                mlp_out = layer.down_proj(
-                    layer.act_fn(layer.gate_proj(h_mlp)) * layer.up_proj(h_mlp)
-                )
+                if layer.gate_up_fused is not None and layer.gate_up_fused.shared_signs:
+                    gate_o, up_o = layer.gate_up_fused(h_mlp)
+                else:
+                    gate_o = layer.gate_proj(h_mlp)
+                    up_o = layer.up_proj(h_mlp)
+                if use_fusions and layer.is_silu and layer.down_is_trellis:
+                    down_lin = layer.down_proj
+                    assert isinstance(down_lin, TrellisLinear)
+                    down_rot = cuda_ext.swiglu_fwht(
+                        gate_o,
+                        up_o,
+                        down_lin.signs_in,
+                        padded_in=down_lin.padded_in,
+                        subspace_dim=down_lin.subspace_dim,
+                    )
+                    mlp_out = down_lin.forward_from_rotated(down_rot, out_dtype=hidden.dtype)
+                else:
+                    mlp_out = layer.down_proj(layer.act_fn(gate_o) * up_o)
                 hidden = residual + mlp_out
 
         hidden = self._norm(hidden)
-        logits = self._lm_head(hidden)[:, 0, :]
+        logits = self._lm_head(hidden)
         if self._final_logit_softcapping is not None:
             cap = self._final_logit_softcapping
             logits = torch.tanh(logits / cap) * cap
-        next_token = torch.argmax(logits, dim=-1)
-        return logits, next_token
+        if m_tok == 1:
+            logits_2d = logits[:, 0, :]
+            next_token = torch.argmax(logits_2d, dim=-1)
+            return logits_2d, next_token
+        next_tokens = torch.argmax(logits[0], dim=-1)
+        return logits, next_tokens
+
+    def _forward_m1_step_body(
+        self,
+        token_id_2d: torch.Tensor,
+        pos_t: torch.Tensor,
+        seq_len_t: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self._forward_m_step_body(token_id_2d, pos_t, pos_t, seq_len_t, m_tok=1)
 
     def _capture_m1_graph(self, pos: int) -> None:
         self._static_pos.fill_(pos)
@@ -1081,7 +1708,7 @@ class FastDecodeRunner:
         torch.cuda.synchronize(self.device)
 
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        with torch.cuda.graph(graph, pool=self._graph_pool):
             with torch.no_grad():
                 logits, next_tok = self._forward_m1_step_body(
                     self._static_token_id,
@@ -1093,6 +1720,68 @@ class FastDecodeRunner:
         self._static_logits = logits
         self._static_next_token = next_tok
         self._graph_captured = True
+
+    def _capture_verify_graph(self, bucket_m: int, pos: int) -> None:
+        ids_buf = torch.zeros((1, bucket_m), dtype=torch.long, device=self.device)
+        pos_buf = torch.tensor([pos], dtype=torch.long, device=self.device)
+        arange_buf = torch.arange(bucket_m, dtype=torch.long, device=self.device)
+        pos_vec_buf = pos_buf + arange_buf
+        seq_len_buf = torch.tensor([pos + bucket_m], dtype=torch.long, device=self.device)
+
+        side_stream = torch.cuda.Stream(device=self.device)
+        side_stream.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(side_stream):
+            with torch.no_grad():
+                for _ in range(2):
+                    pos_vec_buf.copy_(pos_buf + arange_buf)
+                    _ = self._forward_m_step_body(
+                        ids_buf, pos_buf, pos_vec_buf, seq_len_buf, m_tok=bucket_m
+                    )
+        torch.cuda.current_stream(self.device).wait_stream(side_stream)
+        torch.cuda.synchronize(self.device)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, pool=self._graph_pool):
+            with torch.no_grad():
+                pos_vec_buf.copy_(pos_buf + arange_buf)
+                logits, _ = self._forward_m_step_body(
+                    ids_buf, pos_buf, pos_vec_buf, seq_len_buf, m_tok=bucket_m
+                )
+
+        self._verify_graphs[bucket_m] = graph
+        self._verify_static_ids[bucket_m] = ids_buf
+        self._verify_static_pos[bucket_m] = pos_buf
+        self._verify_static_pos_vec[bucket_m] = pos_vec_buf
+        self._verify_static_seq_len[bucket_m] = seq_len_buf
+        self._verify_static_logits[bucket_m] = logits
+        self._verify_arange[bucket_m] = arange_buf
+
+    def _forward_verify_bucket(
+        self, verify_ids: list[int], start_pos: int
+    ) -> torch.Tensor:
+        """Run M=2..8 speculative verify via bucketed CUDA Graph (M in {2, 4, 8}) when active."""
+        m_eff = len(verify_ids)
+        if not self.use_cuda_graph or m_eff > 8 or (start_pos + 8) > self.max_seq_len:
+            verify_t = torch.tensor([verify_ids], dtype=torch.long, device=self.device)
+            return self.forward_tokens(verify_t, start_pos=start_pos)
+
+        bucket_m = 2 if m_eff <= 2 else (4 if m_eff <= 4 else 8)
+        if (start_pos + bucket_m) > self.max_seq_len:
+            verify_t = torch.tensor([verify_ids], dtype=torch.long, device=self.device)
+            return self.forward_tokens(verify_t, start_pos=start_pos)
+
+        if bucket_m not in self._verify_graphs:
+            self._capture_verify_graph(bucket_m, start_pos)
+
+        padded_ids = verify_ids + [0] * (bucket_m - m_eff)
+        self._verify_static_ids[bucket_m].copy_(
+            torch.tensor([padded_ids], dtype=torch.long, device=self.device)
+        )
+        self._verify_static_pos[bucket_m].fill_(int(start_pos))
+        self._verify_static_seq_len[bucket_m].fill_(int(start_pos + bucket_m))
+        self._verify_graphs[bucket_m].replay()
+        self.kv_cache.seq_len = int(start_pos + bucket_m)
+        return self._verify_static_logits[bucket_m][:, :m_eff, :]
 
     def _load_static_token_id(self, token_id: torch.Tensor | int) -> None:
         if isinstance(token_id, int):
@@ -1176,9 +1865,15 @@ class FastDecodeRunner:
                 residual = hidden
                 h = layer.input_layernorm(hidden)
 
-                q = layer.q_proj(h).view(1, m, layer.num_heads, layer.head_dim)
-                k = layer.k_proj(h).view(1, m, layer.num_kv_heads, layer.head_dim)
-                v = layer.v_proj(h).view(1, m, layer.num_kv_heads, layer.head_dim)
+                if layer.qkv_fused is not None and layer.qkv_fused.shared_signs:
+                    q_lin, k_lin, v_lin = layer.qkv_fused(h)
+                    q = q_lin.view(1, m, layer.num_heads, layer.head_dim)
+                    k = k_lin.view(1, m, layer.num_kv_heads, layer.head_dim)
+                    v = v_lin.view(1, m, layer.num_kv_heads, layer.head_dim)
+                else:
+                    q = layer.q_proj(h).view(1, m, layer.num_heads, layer.head_dim)
+                    k = layer.k_proj(h).view(1, m, layer.num_kv_heads, layer.head_dim)
+                    v = layer.v_proj(h).view(1, m, layer.num_kv_heads, layer.head_dim)
                 if layer.q_norm is not None:
                     q = layer.q_norm(q)
                 if layer.k_norm is not None:
@@ -1211,9 +1906,13 @@ class FastDecodeRunner:
                     assert layer.pre_feedforward_layernorm is not None
                     assert layer.post_feedforward_layernorm is not None
                     h_mlp = layer.pre_feedforward_layernorm(hidden)
-                    mlp_out = layer.down_proj(
-                        layer.act_fn(layer.gate_proj(h_mlp)) * layer.up_proj(h_mlp)
-                    )
+                    if layer.gate_up_fused is not None and layer.gate_up_fused.shared_signs:
+                        gate_o, up_o = layer.gate_up_fused(h_mlp)
+                        mlp_out = layer.down_proj(layer.act_fn(gate_o) * up_o)
+                    else:
+                        mlp_out = layer.down_proj(
+                            layer.act_fn(layer.gate_proj(h_mlp)) * layer.up_proj(h_mlp)
+                        )
                     mlp_out = layer.post_feedforward_layernorm(mlp_out)
                     hidden = residual + mlp_out
                 else:
@@ -1221,9 +1920,13 @@ class FastDecodeRunner:
 
                     residual = hidden
                     h_mlp = layer.post_attention_layernorm(hidden)
-                    mlp_out = layer.down_proj(
-                        layer.act_fn(layer.gate_proj(h_mlp)) * layer.up_proj(h_mlp)
-                    )
+                    if layer.gate_up_fused is not None and layer.gate_up_fused.shared_signs:
+                        gate_o, up_o = layer.gate_up_fused(h_mlp)
+                        mlp_out = layer.down_proj(layer.act_fn(gate_o) * up_o)
+                    else:
+                        mlp_out = layer.down_proj(
+                            layer.act_fn(layer.gate_proj(h_mlp)) * layer.up_proj(h_mlp)
+                        )
                     hidden = residual + mlp_out
 
             self.kv_cache.seq_len = end_pos
@@ -1301,6 +2004,7 @@ class FastDecodeRunner:
                 "prefill_ms": 0.0,
                 "decode_ms": 0.0,
                 "tok_per_sec": 0.0,
+                "decode_tok_per_sec": 0.0,
                 "kv_compression_ratio": float(self.kv_cache.memory_stats()["compression_ratio"]),
                 "cuda_graph_active": self._graph_captured,
                 "speculative_stats": None,
@@ -1355,7 +2059,7 @@ class FastDecodeRunner:
         if speculative == "suffix":
             speculator = SuffixSpeculator(
                 max_verify_len=min(8, max(2, int(max_draft_tokens) + 1)),
-                enable_session_memory=False,
+                enable_session_memory=True,
             )
             speculator.update(context_ids)
 
@@ -1402,24 +2106,18 @@ class FastDecodeRunner:
                     break
                 continue
 
-            # Speculative multi-token verification (M = len(draft) + 1 <= 8).
+            # Bucketed CUDA-Graph speculative multi-token verification (M = len(draft) + 1 <= 8).
             k_draft = len(draft)
             verify_ids = [pending_tok] + draft
-            verify_t = torch.tensor([verify_ids], dtype=torch.long, device=self.device)
-            verify_logits = self.forward_tokens(verify_t, start_pos=cur_pos)
+            verify_logits = self._forward_verify_bucket(verify_ids, start_pos=cur_pos)
 
             n_accepted = 0
             bonus_tok: int | None = None
             if greedy:
-                for i in range(k_draft):
-                    target_tok = int(torch.argmax(verify_logits[0, i], dim=-1).item())
-                    if target_tok == draft[i]:
-                        n_accepted += 1
-                    else:
-                        bonus_tok = target_tok
-                        break
-                if bonus_tok is None:
-                    bonus_tok = int(torch.argmax(verify_logits[0, k_draft], dim=-1).item())
+                draft_t = torch.tensor(draft, dtype=torch.long, device=verify_logits.device)
+                n_acc_t, bonus_t, _ = verify_greedy_vectorized(verify_logits[0], draft_t)
+                n_accepted = int(n_acc_t.item())
+                bonus_tok = int(bonus_t.item())
             else:
                 for i in range(k_draft):
                     p_i = _logits_to_probs(verify_logits[0, i], temperature, top_p)
@@ -1469,8 +2167,12 @@ class FastDecodeRunner:
         prefill_ms = (t_prefill_end - t_start) * 1000.0
         decode_ms = (t_end - t_prefill_end) * 1000.0
         elapsed_sec = max(1e-9, t_end - t_start)
+        decode_sec = max(1e-9, t_end - t_prefill_end)
         completion_tokens = len(generated_ids)
         tok_per_sec = (completion_tokens / elapsed_sec) if completion_tokens > 0 else 0.0
+        decode_tok_per_sec = (
+            (max(0, completion_tokens - 1) / decode_sec) if completion_tokens > 1 else tok_per_sec
+        )
 
         if clipped_text is not None:
             text = clipped_text
@@ -1503,6 +2205,7 @@ class FastDecodeRunner:
             "prefill_ms": prefill_ms,
             "decode_ms": decode_ms,
             "tok_per_sec": tok_per_sec,
+            "decode_tok_per_sec": decode_tok_per_sec,
             "kv_compression_ratio": float(self.kv_cache.memory_stats()["compression_ratio"]),
             "cuda_graph_active": self._graph_captured,
             "speculative_stats": spec_stats,

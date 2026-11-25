@@ -11,9 +11,15 @@ from .fast_decode import (
     FastDecodeRunner,
     StaticE8KVCache,
     StaticFP16KVCache,
+    StaticKVarNKVCache,
     is_supported_model,
 )
 from .fused import FusedRMSNorm, fused_chunked_cross_entropy, fused_rope, fused_swiglu
+from .fused_proj import (
+    BandedLMHeadLinear,
+    FusedTrellisProjection,
+    quantize_lm_head,
+)
 from .gguf_import import GGUFReader, quantize_gguf_to_loom
 from .hf import QuantReport, attach_trellis_qlora, export_quantized_model, quantize_model
 from .hf_cache import (
@@ -23,6 +29,7 @@ from .hf_cache import (
     register_e8_attention,
 )
 from .kv_cache import IsoQuantKVCache
+from .kvarn_kv import KVARN_PRESETS, KVarNConfig, KVarNKVCache, log_sinkhorn_varn
 from .linear import TrellisLinear, TrellisQLoRALinear
 from .loftq import loftq_trellis_init, make_loftq_trellis_qlora
 from .mlx_import import (
@@ -44,6 +51,7 @@ from .moe import (
     TrellisMoEBlock,
     allocate_moe_expert_bits,
 )
+from .nf12 import NF12Embedding, NF12Linear, NF12Tensor, nf12_pack, nf12_unpack
 from .quantize import (
     CPTCTQIRCodec,
     QuantizedMatrix,
@@ -75,38 +83,61 @@ from .sensitivity import (
 )
 from .server import LoomEngine, create_server, run_interactive_chat, serve_model
 from .speculative import (
+    BilinearPathSelector,
+    DFlash2Config,
+    DFlash2Drafter,
+    DSparkBucketScheduler,
+    DynamicDepthwiseConv2Tap,
     FRSpecVocabHead,
+    FeatureSink,
     NativeMTPDrafter,
     SpeculativeChunk,
     SpeculativeConfig,
     SpeculativeDecoder,
     SpeculativeStats,
     SuffixSpeculator,
+    profile_sps,
+    verify_greedy_vectorized,
+    verify_rejection_vectorized,
 )
 
 __all__ = [
+    "BandedLMHeadLinear",
+    "BilinearPathSelector",
     "CPTCCodebook",
     "CPTCTQIRCodec",
+    "DFlash2Config",
+    "DFlash2Drafter",
+    "DSparkBucketScheduler",
     "DeferredColdResidual",
     "DoubleHadamardTrellisLinear",
+    "DynamicDepthwiseConv2Tap",
     "E8LatticeKVCache",
     "E8_RATE_CONFIGS",
     "EXL3CompatCodec",
     "EXL3Linear",
     "FRSpecVocabHead",
     "FastDecodeRunner",
+    "FeatureSink",
     "FusedRMSNorm",
+    "FusedTrellisProjection",
     "GGUFReader",
     "HybridMoERouterRunner",
     "Int8Linear",
     "IsoQuantHFCache",
     "IsoQuantKVCache",
+    "KVARN_PRESETS",
+    "KVarNConfig",
+    "KVarNKVCache",
     "LMHeadBandPlan",
     "LRCExpertCachePolicy",
     "LRUExpertPager",
     "LayerSpec",
     "LoomEngine",
     "MoEExpertStat",
+    "NF12Embedding",
+    "NF12Linear",
+    "NF12Tensor",
     "NativeMTPDrafter",
     "QuantReport",
     "QuantizedMatrix",
@@ -120,6 +151,7 @@ __all__ = [
     "SpeculativeStats",
     "StaticE8KVCache",
     "StaticFP16KVCache",
+    "StaticKVarNKVCache",
     "SuffixSpeculator",
     "TrellisCodec",
     "TrellisLinear",
@@ -156,10 +188,15 @@ __all__ = [
     "is_supported_model",
     "load_checkpoint",
     "loftq_trellis_init",
+    "log_sinkhorn_varn",
     "make_codebook",
     "make_loftq_trellis_qlora",
     "mix_calibration_batches",
+    "nf12_pack",
+    "nf12_unpack",
+    "profile_sps",
     "quantize_gguf_to_loom",
+    "quantize_lm_head",
     "quantize_matrix",
     "quantize_model",
     "read_exl3_dir",
@@ -170,4 +207,6 @@ __all__ = [
     "score_modules_kl_grad",
     "serve_model",
     "tune_quantized_scales",
+    "verify_greedy_vectorized",
+    "verify_rejection_vectorized",
 ]

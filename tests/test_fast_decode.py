@@ -696,3 +696,74 @@ def test_cuda_graph_capture_and_replay_parity(kv_mode: str, quantized: bool) -> 
     res = graph_runner.generate(prompt_ids, max_new_tokens=n_steps, temperature=0.0)
     assert res["cuda_graph_active"] is True
     assert res["token_ids"] == eager_tokens
+
+
+def test_fast_decode_runner_kvarn_mode_and_fused_projections() -> None:
+    model = _quantize_3bit(_make_qwen3(seed=27, head_dim=32, hidden_size=64, intermediate_size=128))
+    runner = FastDecodeRunner(
+        model,
+        tokenizer=_SimpleTokenizer(vocab_size=128),
+        max_seq_len=96,
+        kv_mode="kvarn",
+        kvarn_preset="k4v2",
+        kvarn_tile_size=16,
+        kvarn_n_sink=4,
+        kvarn_bypass_layer0=False,
+        use_cuda_graph=False,
+    )
+    # Quantized Qwen3 layers share sibling signs_in and auto-fuse QKV and Gate+Up.
+    assert all(layer.qkv_fused is not None for layer in runner._layers)
+    assert all(layer.gate_up_fused is not None for layer in runner._layers)
+
+    prompt = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]], dtype=torch.long)
+    out = runner.generate(prompt, max_new_tokens=16, temperature=0.0)
+    assert out["completion_tokens"] == 16
+    assert runner.kv_mode == "kvarn"
+    assert out["decode_tok_per_sec"] > 0.0
+    assert out["kv_compression_ratio"] > 1.0
+
+    # Verify crop + reset work cleanly on StaticKVarNKVCache (20 prompt + 15 fed decode tokens = 35).
+    assert runner.kv_cache.seq_len == 35
+    runner.kv_cache.crop(-4)
+    assert runner.kv_cache.seq_len == 31
+    runner.kv_cache.reset()
+    assert runner.kv_cache.seq_len == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("kv_mode", ["fp16", "e8"])
+@pytest.mark.parametrize("bucket_m", [2, 4, 8])
+def test_cuda_graph_bucketed_verify_m_parity(kv_mode: str, bucket_m: int) -> None:
+    device = torch.device("cuda")
+    model = _quantize_3bit(_make_qwen3(seed=223, head_dim=64, hidden_size=128, intermediate_size=256))
+    model = model.to(device=device, dtype=torch.bfloat16)
+    prompt_ids = torch.tensor([[3, 9, 15, 21, 27, 33]], dtype=torch.long, device=device)
+    draft_ids = torch.tensor([[5, 11, 17, 23, 29, 35, 41, 47][:bucket_m]], dtype=torch.long, device=device)
+
+    eager = FastDecodeRunner(
+        model,
+        max_seq_len=64,
+        kv_mode=kv_mode,
+        e8_rate="3.375",
+        use_cuda_graph=False,
+        seed=19,
+    )
+    graph = FastDecodeRunner(
+        model,
+        max_seq_len=64,
+        kv_mode=kv_mode,
+        e8_rate="3.375",
+        use_cuda_graph=True,
+        seed=19,
+    )
+
+    eager.prefill(prompt_ids)
+    graph.prefill(prompt_ids)
+    pos = int(prompt_ids.shape[1])
+
+    eager_logits = eager.forward_tokens(draft_ids, start_pos=pos)
+    graph_logits = graph._forward_verify_bucket(draft_ids[0].tolist(), start_pos=pos)
+    assert bucket_m in graph._verify_graphs
+    max_diff = (eager_logits.float() - graph_logits.float()).abs().max().item()
+    assert max_diff < 5e-2, f"bucket_m={bucket_m} kv_mode={kv_mode} diff={max_diff:.3e}"
+
