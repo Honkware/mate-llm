@@ -2890,7 +2890,11 @@ torch::Tensor loom_cuda_rmsnorm_fwht(
     return out;
 }
 
+#include "loom_kv_v2.cuh"
+
 }  // namespace loom_cuda
+
+#include "loom_gemv_v2.cuh"
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("loom_cuda_signed_fwht", &loom_cuda::loom_cuda_signed_fwht,
@@ -2905,4 +2909,24 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Fused warp-register FWHT + SO(4) E8 KV rotation (D=64/128/256)");
     m.def("loom_cuda_rmsnorm_fwht", &loom_cuda::loom_cuda_rmsnorm_fwht,
           "Fused single-launch RMSNorm + signs_in + warp-butterfly FWHT");
+    m.def("loom_cuda_trellis_gemv_v2", &loom_v2::loom_cuda_trellis_gemv_v2,
+          "SMEM-LUT + 2-stage cp.async + Split-K trellis GEMV v2");
+    m.def("loom_cuda_trellis_gemv_tc", &loom_v2::loom_cuda_trellis_gemv_tc,
+          "Zero-spill swap-AB m16n8k16 Tensor-Core trellis GEMV (M=1..8+)");
+    m.def("loom_cuda_residual_rmsnorm_fwht", &loom_v2::loom_cuda_residual_rmsnorm_fwht,
+          "Fused residual add + RMSNorm (with offset) + pad + signed FWHT");
+    m.def("loom_cuda_residual_rmsnorm_fwht_multi", &loom_v2::loom_cuda_residual_rmsnorm_fwht_multi,
+          "Multi-shard fused residual add + RMSNorm + pad + signed FWHT");
+    m.def("loom_cuda_swiglu_fwht", &loom_v2::loom_cuda_swiglu_fwht,
+          "Fused SwiGLU + pad + signed FWHT");
+    m.def("loom_cuda_swiglu_packed_fwht", &loom_v2::loom_cuda_swiglu_packed_fwht,
+          "Fused packed gate_up SwiGLU + pad + signed FWHT");
+    m.def("loom_cuda_e8_build_q4_lut", &loom_cuda::loom_cuda_e8_build_q4_lut,
+          "Build 512 KB L2-resident int8[65536, 8] LUT (2*v_hat) for q=4 E8");
+    m.def("loom_cuda_e8_decode_attn_v2", &loom_cuda::loom_cuda_e8_decode_attn_v2,
+          "Templated E8 decode and M_Q=1..8 causal verify attention");
+    m.def("loom_cuda_qk_norm_rope_e8_pack", &loom_cuda::loom_cuda_qk_norm_rope_e8_pack,
+          "Single-launch fused QK-RMSNorm + RoPE + FWHT+SO(4) + E8 K/V pack");
+    m.def("loom_cuda_kvarn_decode_attn", &loom_cuda::loom_cuda_kvarn_decode_attn,
+          "Split-KV GQA KVarN (K4/V2, K4/V4, K2/V2) + FP16 sink/tail decode attention");
 }

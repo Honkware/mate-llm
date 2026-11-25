@@ -1,0 +1,2299 @@
+#pragma once
+
+// Speed-of-Light v2 CUDA kernels for loom:
+//   1. loom_cuda_trellis_gemv_v2          - SMEM-LUT + 2-stage cp.async + capped Split-K GEMV
+//   2. loom_cuda_trellis_gemv_tc          - Zero-spill swap-AB m16n8k16 BF16 Tensor-Core GEMV (M=1..8+)
+//   3. loom_cuda_residual_rmsnorm_fwht    - Fused residual add + RMSNorm (with offset) + pad + FWHT
+//      loom_cuda_residual_rmsnorm_fwht_multi - Multi-shard signs_list variant (Q/K/V in 1 launch)
+//   4. loom_cuda_swiglu_fwht              - Fused SwiGLU + zero-pad + signed FWHT (separate or packed)
+//      loom_cuda_swiglu_packed_fwht       - Convenience wrapper for packed gate_up [..., 2*I]
+
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+
+#include <cmath>
+#include <cstdint>
+#include <tuple>
+#include <vector>
+
+namespace loom_v2 {
+
+// ---------------------------------------------------------------------------
+// Local conversion, FWHT, and async-copy helpers (self-contained)
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ float v2_to_f32(float v) { return v; }
+__device__ __forceinline__ float v2_to_f32(__half v) { return __half2float(v); }
+__device__ __forceinline__ float v2_to_f32(__nv_bfloat16 v) { return __bfloat162float(v); }
+__device__ __forceinline__ float v2_to_f32(int8_t v) { return static_cast<float>(v); }
+
+template <typename T>
+__device__ __forceinline__ T v2_from_f32(float v);
+
+template <>
+__device__ __forceinline__ float v2_from_f32<float>(float v) {
+    return v;
+}
+
+template <>
+__device__ __forceinline__ __half v2_from_f32<__half>(float v) {
+    return __float2half(v);
+}
+
+template <>
+__device__ __forceinline__ __nv_bfloat16 v2_from_f32<__nv_bfloat16>(float v) {
+    return __float2bfloat16(v);
+}
+
+__device__ __forceinline__ float v2_load_typed(
+    const void* __restrict__ ptr, int64_t idx, int dtype_code) {
+    if (dtype_code == 0) {
+        return reinterpret_cast<const float*>(ptr)[idx];
+    } else if (dtype_code == 1) {
+        return __half2float(reinterpret_cast<const __half*>(ptr)[idx]);
+    } else {
+        return __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(ptr)[idx]);
+    }
+}
+
+__device__ __forceinline__ void v2_store_typed(
+    void* __restrict__ ptr, int64_t idx, float val, int dtype_code) {
+    if (dtype_code == 0) {
+        reinterpret_cast<float*>(ptr)[idx] = val;
+    } else if (dtype_code == 1) {
+        reinterpret_cast<__half*>(ptr)[idx] = __float2half(val);
+    } else {
+        reinterpret_cast<__nv_bfloat16*>(ptr)[idx] = __float2bfloat16(val);
+    }
+}
+
+static inline int v2_scalar_type_to_code(c10::ScalarType st) {
+    if (st == torch::kFloat32) return 0;
+    if (st == torch::kFloat16) return 1;
+    if (st == torch::kBFloat16) return 2;
+    TORCH_CHECK(false, "unsupported dtype (expected float32, float16, or bfloat16)");
+    return 0;
+}
+
+static inline c10::ScalarType v2_code_to_scalar_type(int64_t code) {
+    if (code == 0) return torch::kFloat32;
+    if (code == 1) return torch::kFloat16;
+    if (code == 2) return torch::kBFloat16;
+    TORCH_CHECK(false, "unsupported out_dtype_code (expected 0=fp32, 1=fp16, 2=bf16)");
+    return torch::kFloat32;
+}
+
+__device__ __forceinline__ void v2_fwht_64(float& v0, float& v1, int lane) {
+    const float a = v0 + v1;
+    const float b = v0 - v1;
+    v0 = a;
+    v1 = b;
+
+    #pragma unroll
+    for (int delta = 1; delta < 32; delta <<= 1) {
+        const float p0 = __shfl_xor_sync(0xFFFFFFFFu, v0, delta);
+        const float p1 = __shfl_xor_sync(0xFFFFFFFFu, v1, delta);
+        const bool hi = (lane & delta) != 0;
+        v0 = hi ? (p0 - v0) : (v0 + p0);
+        v1 = hi ? (p1 - v1) : (v1 + p1);
+    }
+
+    constexpr float INV_SQRT_64 = 0.125f;
+    v0 *= INV_SQRT_64;
+    v1 *= INV_SQRT_64;
+}
+
+__device__ __forceinline__ void v2_fwht_128(
+    float& v0, float& v1, float& v2, float& v3, int lane) {
+    const float t0 = v0 + v1;
+    const float t1 = v0 - v1;
+    const float t2 = v2 + v3;
+    const float t3 = v2 - v3;
+    v0 = t0 + t2;
+    v2 = t0 - t2;
+    v1 = t1 + t3;
+    v3 = t1 - t3;
+
+    #pragma unroll
+    for (int delta = 1; delta < 32; delta <<= 1) {
+        const float p0 = __shfl_xor_sync(0xFFFFFFFFu, v0, delta);
+        const float p1 = __shfl_xor_sync(0xFFFFFFFFu, v1, delta);
+        const float p2 = __shfl_xor_sync(0xFFFFFFFFu, v2, delta);
+        const float p3 = __shfl_xor_sync(0xFFFFFFFFu, v3, delta);
+        const bool hi = (lane & delta) != 0;
+        v0 = hi ? (p0 - v0) : (v0 + p0);
+        v1 = hi ? (p1 - v1) : (v1 + p1);
+        v2 = hi ? (p2 - v2) : (v2 + p2);
+        v3 = hi ? (p3 - v3) : (v3 + p3);
+    }
+
+    constexpr float INV_SQRT_128 = 0.08838834764831845f;
+    v0 *= INV_SQRT_128;
+    v1 *= INV_SQRT_128;
+    v2 *= INV_SQRT_128;
+    v3 *= INV_SQRT_128;
+}
+
+// Single SMEM LUT load + branchless IEEE sign-bit flip; avoids MIO/SHFL traffic.
+__device__ __forceinline__ float decode_cptc_smem(
+    uint32_t q,
+    uint32_t a0,
+    uint32_t a1,
+    const float* __restrict__ smem_lut) {
+    const uint32_t x0 = ((q * a0) & 0xFFFFu) >> 10;
+    const uint32_t x1 = ((q * a1) & 0xFFFFu) >> 10;
+    const uint32_t idx = x0 + x1;  // [0, 126]
+    const uint32_t is_neg = static_cast<uint32_t>(idx >= 64u);
+    const uint32_t lut_i = is_neg ? (126u - idx) : idx;
+    const uint32_t bits_v = __float_as_uint(smem_lut[lut_i]) ^ (is_neg << 31);
+    return __uint_as_float(bits_v);
+}
+
+// Reduce 16 even lanes into lane 0 and 16 odd lanes into lane 1 concurrently.
+__device__ __forceinline__ float warp_reduce_sum_half(float v) {
+    #pragma unroll
+    for (int offset = 16; offset >= 2; offset >>= 1) {
+        v += __shfl_down_sync(0xFFFFFFFFu, v, offset);
+    }
+    return v;
+}
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+__device__ __forceinline__ void cp_async_16b(void* dst_smem, const void* src_gmem) {
+    const uint32_t smem_addr =
+        static_cast<uint32_t>(__cvta_generic_to_shared(dst_smem));
+    asm volatile(
+        "cp.async.cg.shared.global [%0], [%1], 16;\n"
+        :: "r"(smem_addr), "l"(src_gmem)
+        : "memory");
+}
+
+__device__ __forceinline__ void cp_async_4b(void* dst_smem, const void* src_gmem) {
+    const uint32_t smem_addr =
+        static_cast<uint32_t>(__cvta_generic_to_shared(dst_smem));
+    asm volatile(
+        "cp.async.ca.shared.global [%0], [%1], 4;\n"
+        :: "r"(smem_addr), "l"(src_gmem)
+        : "memory");
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+}
+
+__device__ __forceinline__ uint32_t pack_f32x2_to_bf16x2(float lo, float hi) {
+    const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+// Swap-AB m16n8k16 BF16 Tensor-Core MMA: D(16x8,f32) = A(16x16,bf16) * B(16x8,bf16) + C.
+__device__ __forceinline__ void mma_m16n8k16_bf16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    float c0, float c1, float c2, float c3) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, "
+        "{%8, %9}, "
+        "{%10, %11, %12, %13};\n"
+        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "f"(c0), "f"(c1), "f"(c2), "f"(c3));
+}
+#endif
+
+// Deterministic Split-K partial reduction + dtype cast (zero atomic contention).
+__global__ void splitk_reduce_cast_kernel(
+    const float* __restrict__ partials,
+    void* __restrict__ y_out,
+    int split_k,
+    int64_t total_elems,
+    int out_dtype_code) {
+    const int64_t idx =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_elems) {
+        return;
+    }
+    float sum = 0.0f;
+    for (int sk = 0; sk < split_k; ++sk) {
+        sum += partials[static_cast<int64_t>(sk) * total_elems + idx];
+    }
+    v2_store_typed(y_out, idx, sum, out_dtype_code);
+}
+
+// ===========================================================================
+// Kernel 1: loom_cuda_trellis_gemv_v2
+//   - 4 warps (128 threads) per block, 1 warp per tile-row block p.
+//   - 64-float SMEM LUT with branchless IEEE sign-bit flip (0 shuffles/weight).
+//   - 2-stage cp.async double-buffering with STAGE_TILES = 16 so even K=4096
+//     (32 groups at B=128) overlaps 2 stages; 2 lanes cooperate per tile
+//     (halving per-lane register footprint and doubling lane utilization).
+//   - Capped Split-K (2 or 4) for narrow out_features when M <= 4.
+// ===========================================================================
+
+static constexpr int GEMV_V2_WARPS_PER_BLOCK = 4;
+static constexpr int GEMV_V2_BLOCK_THREADS = 128;
+static constexpr int GEMV_V2_STAGE_TILES = 16;
+
+// Pad tile stride by +4 u32 (+16B) for power-of-2 word counts (BITS=2,4)
+// to break 8-way/16-way SMEM bank conflicts while keeping 16B alignment.
+template <int BITS>
+inline __host__ __device__ constexpr int gemv_v2_tile_stride_u32() {
+    constexpr int WORDS = 8 * BITS;
+    return (BITS == 2 || BITS == 4) ? (WORDS + 4) : WORDS;
+}
+
+template <int BITS>
+__device__ __forceinline__ void stage_packed_v2(
+    const uint32_t* __restrict__ packed_u32,
+    uint32_t* __restrict__ sh_stage,
+    int64_t base_u32,
+    int n_stage,
+    int lane,
+    bool aligned_16b) {
+    constexpr int WORDS_PER_TILE = 8 * BITS;
+    constexpr int STRIDE_U32 = gemv_v2_tile_stride_u32<BITS>();
+    constexpr int CHUNKS_16B = 2 * BITS;
+
+    if (aligned_16b) {
+        const int stage_chunks = n_stage * CHUNKS_16B;
+        for (int c = lane; c < stage_chunks; c += 32) {
+            const uint32_t* src = packed_u32 + base_u32 + c * 4;
+            uint32_t* dst;
+            if constexpr (BITS == 2) {
+                dst = sh_stage + (c >> 2) * STRIDE_U32 + (c & 3) * 4;
+            } else if constexpr (BITS == 4) {
+                dst = sh_stage + (c >> 3) * STRIDE_U32 + (c & 7) * 4;
+            } else {
+                dst = sh_stage + c * 4;
+            }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+            cp_async_16b(dst, src);
+#else
+            *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+#endif
+        }
+    } else {
+        const int stage_words = n_stage * WORDS_PER_TILE;
+        for (int i = lane; i < stage_words; i += 32) {
+            const uint32_t* src = packed_u32 + base_u32 + i;
+            uint32_t* dst;
+            if constexpr (BITS == 2) {
+                dst = sh_stage + (i >> 4) * STRIDE_U32 + (i & 15);
+            } else if constexpr (BITS == 4) {
+                dst = sh_stage + (i >> 5) * STRIDE_U32 + (i & 31);
+            } else {
+                dst = sh_stage + i;
+            }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+            cp_async_4b(dst, src);
+#else
+            *dst = *src;
+#endif
+        }
+    }
+}
+
+template <int SUBSPACE_DIM, int BITS, int M_CHUNK, bool SPLIT_K>
+__global__ void __launch_bounds__(GEMV_V2_BLOCK_THREADS, 4)
+trellis_gemv_v2_kernel(
+    const float* __restrict__ x_rot,
+    const uint32_t* __restrict__ packed_u32,
+    const float* __restrict__ tile_scales,
+    const float* __restrict__ lut_f32,
+    void* __restrict__ y_out,
+    float* __restrict__ partials,
+    int batch_m,
+    int out_features,
+    int padded_in,
+    int trellis_depth,
+    uint32_t a0,
+    uint32_t a1,
+    int out_dtype_code,
+    int split_k) {
+    constexpr int TILE_ROWS = 256 / SUBSPACE_DIM;          // 2 for B=128, 4 for B=64
+    constexpr int ROWS_PER_HALF = TILE_ROWS / 2;           // 1 for B=128, 2 for B=64
+    constexpr int WORDS_PER_TILE = 8 * BITS;
+    constexpr int ROW_WORDS = WORDS_PER_TILE / TILE_ROWS;
+    constexpr int STRIDE_U32 = gemv_v2_tile_stride_u32<BITS>();
+    constexpr int STAGE_U32 = GEMV_V2_STAGE_TILES * STRIDE_U32;
+    constexpr int SUBSPACE_F4 = SUBSPACE_DIM >> 2;
+
+    __shared__ float smem_lut[64];
+    __shared__ uint4 sh_packed_u4[(GEMV_V2_WARPS_PER_BLOCK * 2 * STAGE_U32) / 4];
+    uint32_t* sh_packed = reinterpret_cast<uint32_t*>(sh_packed_u4);
+
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < 64) {
+        smem_lut[tid] = lut_f32[tid];
+    }
+    __syncthreads();
+
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+    const int total_blocks = (out_features + TILE_ROWS - 1) / TILE_ROWS;
+    const int p = static_cast<int>(blockIdx.x) * GEMV_V2_WARPS_PER_BLOCK + w;
+    if (p >= total_blocks) {
+        return;  // warp-uniform exit after smem_lut init
+    }
+
+    const int tile_in_stage = lane >> 1;  // 0..15
+    const int half = lane & 1;            // 0..1
+    const int row_base = p * TILE_ROWS;
+    const int n_groups = padded_in / SUBSPACE_DIM;
+    const int m_bits = trellis_depth - BITS;
+    const uint32_t u_mask = (1u << trellis_depth) - 1u;
+    const bool aligned_16b =
+        ((reinterpret_cast<uintptr_t>(packed_u32) & 15u) == 0u);
+    const float4* __restrict__ x_rot_f4 = reinterpret_cast<const float4*>(x_rot);
+
+    int g_start = 0;
+    int g_end = n_groups;
+    int sk = 0;
+    if constexpr (SPLIT_K) {
+        sk = static_cast<int>(blockIdx.y);
+        const int g_per = (n_groups + split_k - 1) / split_k;
+        g_start = sk * g_per;
+        g_end = g_start + g_per;
+        if (g_end > n_groups) g_end = n_groups;
+    }
+
+    const int total_slice_groups = (g_end > g_start) ? (g_end - g_start) : 0;
+    const int n_stages =
+        (total_slice_groups + GEMV_V2_STAGE_TILES - 1) / GEMV_V2_STAGE_TILES;
+    uint32_t* sh_warp_base = sh_packed + w * (2 * STAGE_U32);
+    const int64_t p_tile_base = static_cast<int64_t>(p) * n_groups;
+    const int64_t out_stride_m = static_cast<int64_t>(out_features);
+    const int64_t part_sk_off =
+        SPLIT_K ? (static_cast<int64_t>(sk) * batch_m * out_stride_m) : 0;
+
+    if constexpr (M_CHUNK == 1) {
+        float acc[ROWS_PER_HALF];
+        #pragma unroll
+        for (int rl = 0; rl < ROWS_PER_HALF; ++rl) {
+            acc[rl] = 0.0f;
+        }
+
+        if (n_stages > 0) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+            // Prologue: prefetch stage 0 into buffer 0.
+            {
+                int n0 = g_end - g_start;
+                if (n0 > GEMV_V2_STAGE_TILES) n0 = GEMV_V2_STAGE_TILES;
+                const int64_t base0 = (p_tile_base + g_start) * WORDS_PER_TILE;
+                stage_packed_v2<BITS>(
+                    packed_u32, sh_warp_base, base0, n0, lane, aligned_16b);
+                cp_async_commit();
+            }
+#endif
+            for (int s_idx = 0; s_idx < n_stages; ++s_idx) {
+                const int g_base = g_start + s_idx * GEMV_V2_STAGE_TILES;
+                int n_stage = g_end - g_base;
+                if (n_stage > GEMV_V2_STAGE_TILES) n_stage = GEMV_V2_STAGE_TILES;
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                const int cur = s_idx & 1;
+                const int nxt = cur ^ 1;
+                if (s_idx + 1 < n_stages) {
+                    const int g_nxt = g_base + GEMV_V2_STAGE_TILES;
+                    int n_nxt = g_end - g_nxt;
+                    if (n_nxt > GEMV_V2_STAGE_TILES) n_nxt = GEMV_V2_STAGE_TILES;
+                    const int64_t base_nxt = (p_tile_base + g_nxt) * WORDS_PER_TILE;
+                    stage_packed_v2<BITS>(
+                        packed_u32, sh_warp_base + nxt * STAGE_U32,
+                        base_nxt, n_nxt, lane, aligned_16b);
+                    cp_async_commit();
+                    cp_async_wait<1>();
+                } else {
+                    cp_async_wait<0>();
+                }
+                __syncwarp();
+                const uint32_t* sh_stage = sh_warp_base + cur * STAGE_U32;
+#else
+                const int64_t base_u32 = (p_tile_base + g_base) * WORDS_PER_TILE;
+                stage_packed_v2<BITS>(
+                    packed_u32, sh_warp_base, base_u32, n_stage, lane, aligned_16b);
+                __syncwarp();
+                const uint32_t* sh_stage = sh_warp_base;
+#endif
+
+                if (tile_in_stage < n_stage) {
+                    const int g = g_base + tile_in_stage;
+                    const float scale = tile_scales[p_tile_base + g];
+                    const float4* __restrict__ xm_f4 =
+                        x_rot_f4 + static_cast<int64_t>(g) * SUBSPACE_F4;
+                    const uint32_t* sh_tile = sh_stage + tile_in_stage * STRIDE_U32;
+
+                    uint64_t bb[ROWS_PER_HALF];
+                    float dots[ROWS_PER_HALF];
+                    #pragma unroll
+                    for (int rl = 0; rl < ROWS_PER_HALF; ++rl) {
+                        const int rr = half * ROWS_PER_HALF + rl;
+                        const int prev_word_idx =
+                            (rr == 0) ? (WORDS_PER_TILE - 1) : (rr * ROW_WORDS - 1);
+                        const uint32_t prev_w = sh_tile[prev_word_idx];
+                        const uint32_t st =
+                            (m_bits > 0) ? (prev_w >> (32 - m_bits)) : 0u;
+                        bb[rl] = static_cast<uint64_t>(st);
+                        dots[rl] = 0.0f;
+                    }
+
+                    int avail = m_bits;
+                    int w_local = 0;
+
+                    for (int c4 = 0; c4 < SUBSPACE_F4; ++c4) {
+                        if (avail <= 32 && w_local < ROW_WORDS) {
+                            #pragma unroll
+                            for (int rl = 0; rl < ROWS_PER_HALF; ++rl) {
+                                const int rr = half * ROWS_PER_HALF + rl;
+                                bb[rl] |= static_cast<uint64_t>(
+                                    sh_tile[rr * ROW_WORDS + w_local]) << avail;
+                            }
+                            avail += 32;
+                            w_local += 1;
+                        }
+
+                        const float4 xv = xm_f4[c4];
+
+                        #pragma unroll
+                        for (int rl = 0; rl < ROWS_PER_HALF; ++rl) {
+                            const int rr = half * ROWS_PER_HALF + rl;
+                            if (row_base + rr < out_features) {
+                                const uint64_t cur_bb = bb[rl];
+                                bb[rl] = cur_bb >> (4 * BITS);
+                                const uint32_t q0 = static_cast<uint32_t>(cur_bb) & u_mask;
+                                const uint32_t q1 = static_cast<uint32_t>(cur_bb >> BITS) & u_mask;
+                                const uint32_t q2 = static_cast<uint32_t>(cur_bb >> (2 * BITS)) & u_mask;
+                                const uint32_t q3 = static_cast<uint32_t>(cur_bb >> (3 * BITS)) & u_mask;
+
+                                const float w0 = decode_cptc_smem(q0, a0, a1, smem_lut);
+                                const float w1 = decode_cptc_smem(q1, a0, a1, smem_lut);
+                                const float w2 = decode_cptc_smem(q2, a0, a1, smem_lut);
+                                const float w3 = decode_cptc_smem(q3, a0, a1, smem_lut);
+
+                                dots[rl] = fmaf(xv.x, w0, dots[rl]);
+                                dots[rl] = fmaf(xv.y, w1, dots[rl]);
+                                dots[rl] = fmaf(xv.z, w2, dots[rl]);
+                                dots[rl] = fmaf(xv.w, w3, dots[rl]);
+                            }
+                        }
+                        avail -= 4 * BITS;
+                    }
+
+                    #pragma unroll
+                    for (int rl = 0; rl < ROWS_PER_HALF; ++rl) {
+                        const int rr = half * ROWS_PER_HALF + rl;
+                        if (row_base + rr < out_features) {
+                            acc[rl] = fmaf(dots[rl], scale, acc[rl]);
+                        }
+                    }
+                }
+                __syncwarp();  // ensure all lanes finish reading cur before reuse
+            }
+        }
+
+        #pragma unroll
+        for (int rl = 0; rl < ROWS_PER_HALF; ++rl) {
+            const float sum_v = warp_reduce_sum_half(acc[rl]);
+            if (lane < 2) {
+                const int rr = lane * ROWS_PER_HALF + rl;
+                const int out_row = row_base + rr;
+                if (out_row < out_features) {
+                    if constexpr (SPLIT_K) {
+                        partials[part_sk_off + out_row] = sum_v;
+                    } else {
+                        v2_store_typed(y_out, out_row, sum_v, out_dtype_code);
+                    }
+                }
+            }
+        }
+    } else {
+        // Batched M_CHUNK in {2, 4} path (zero-spill, 2 lanes/tile).
+        const int64_t stride_f4 = static_cast<int64_t>(padded_in >> 2);
+
+        for (int m_base = 0; m_base < batch_m; m_base += M_CHUNK) {
+            int m_cnt = batch_m - m_base;
+            if (m_cnt > M_CHUNK) m_cnt = M_CHUNK;
+
+            float acc[M_CHUNK][ROWS_PER_HALF];
+            #pragma unroll
+            for (int k = 0; k < M_CHUNK; ++k) {
+                #pragma unroll
+                for (int rl = 0; rl < ROWS_PER_HALF; ++rl) {
+                    acc[k][rl] = 0.0f;
+                }
+            }
+
+            if (n_stages > 0) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                {
+                    int n0 = g_end - g_start;
+                    if (n0 > GEMV_V2_STAGE_TILES) n0 = GEMV_V2_STAGE_TILES;
+                    const int64_t base0 = (p_tile_base + g_start) * WORDS_PER_TILE;
+                    stage_packed_v2<BITS>(
+                        packed_u32, sh_warp_base, base0, n0, lane, aligned_16b);
+                    cp_async_commit();
+                }
+#endif
+                for (int s_idx = 0; s_idx < n_stages; ++s_idx) {
+                    const int g_base = g_start + s_idx * GEMV_V2_STAGE_TILES;
+                    int n_stage = g_end - g_base;
+                    if (n_stage > GEMV_V2_STAGE_TILES) n_stage = GEMV_V2_STAGE_TILES;
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                    const int cur = s_idx & 1;
+                    const int nxt = cur ^ 1;
+                    if (s_idx + 1 < n_stages) {
+                        const int g_nxt = g_base + GEMV_V2_STAGE_TILES;
+                        int n_nxt = g_end - g_nxt;
+                        if (n_nxt > GEMV_V2_STAGE_TILES) n_nxt = GEMV_V2_STAGE_TILES;
+                        const int64_t base_nxt = (p_tile_base + g_nxt) * WORDS_PER_TILE;
+                        stage_packed_v2<BITS>(
+                            packed_u32, sh_warp_base + nxt * STAGE_U32,
+                            base_nxt, n_nxt, lane, aligned_16b);
+                        cp_async_commit();
+                        cp_async_wait<1>();
+                    } else {
+                        cp_async_wait<0>();
+                    }
+                    __syncwarp();
+                    const uint32_t* sh_stage = sh_warp_base + cur * STAGE_U32;
+#else
+                    const int64_t base_u32 = (p_tile_base + g_base) * WORDS_PER_TILE;
+                    stage_packed_v2<BITS>(
+                        packed_u32, sh_warp_base, base_u32, n_stage, lane, aligned_16b);
+                    __syncwarp();
+                    const uint32_t* sh_stage = sh_warp_base;
+#endif
+
+                    if (tile_in_stage < n_stage) {
+                        const int g = g_base + tile_in_stage;
+                        const float scale = tile_scales[p_tile_base + g];
+                        const int64_t col_f4 = static_cast<int64_t>(g) * SUBSPACE_F4;
+                        const uint32_t* sh_tile = sh_stage + tile_in_stage * STRIDE_U32;
+
+                        const float4* xk_f4[M_CHUNK];
+                        #pragma unroll
+                        for (int k = 0; k < M_CHUNK; ++k) {
+                            const int mk = m_base + ((k < m_cnt) ? k : 0);
+                            xk_f4[k] = x_rot_f4 + static_cast<int64_t>(mk) * stride_f4 + col_f4;
+                        }
+
+                        #pragma unroll
+                        for (int rl = 0; rl < ROWS_PER_HALF; ++rl) {
+                            const int rr = half * ROWS_PER_HALF + rl;
+                            if (row_base + rr >= out_features) {
+                                continue;
+                            }
+
+                            const int prev_word_idx =
+                                (rr == 0) ? (WORDS_PER_TILE - 1) : (rr * ROW_WORDS - 1);
+                            const uint32_t prev_w = sh_tile[prev_word_idx];
+                            uint64_t bb = static_cast<uint64_t>(
+                                (m_bits > 0) ? (prev_w >> (32 - m_bits)) : 0u);
+                            int avail = m_bits;
+                            int w_local = 0;
+
+                            float dots[M_CHUNK];
+                            #pragma unroll
+                            for (int k = 0; k < M_CHUNK; ++k) {
+                                dots[k] = 0.0f;
+                            }
+
+                            for (int c4 = 0; c4 < SUBSPACE_F4; ++c4) {
+                                if (avail <= 32 && w_local < ROW_WORDS) {
+                                    bb |= static_cast<uint64_t>(
+                                        sh_tile[rr * ROW_WORDS + w_local]) << avail;
+                                    avail += 32;
+                                    w_local += 1;
+                                }
+
+                                const uint32_t q0 = static_cast<uint32_t>(bb) & u_mask;
+                                const uint32_t q1 = static_cast<uint32_t>(bb >> BITS) & u_mask;
+                                const uint32_t q2 = static_cast<uint32_t>(bb >> (2 * BITS)) & u_mask;
+                                const uint32_t q3 = static_cast<uint32_t>(bb >> (3 * BITS)) & u_mask;
+                                bb >>= (4 * BITS);
+                                avail -= 4 * BITS;
+
+                                const float w0 = decode_cptc_smem(q0, a0, a1, smem_lut);
+                                const float w1 = decode_cptc_smem(q1, a0, a1, smem_lut);
+                                const float w2 = decode_cptc_smem(q2, a0, a1, smem_lut);
+                                const float w3 = decode_cptc_smem(q3, a0, a1, smem_lut);
+
+                                #pragma unroll
+                                for (int k = 0; k < M_CHUNK; ++k) {
+                                    const float4 xv = xk_f4[k][c4];
+                                    dots[k] = fmaf(xv.x, w0, dots[k]);
+                                    dots[k] = fmaf(xv.y, w1, dots[k]);
+                                    dots[k] = fmaf(xv.z, w2, dots[k]);
+                                    dots[k] = fmaf(xv.w, w3, dots[k]);
+                                }
+                            }
+
+                            #pragma unroll
+                            for (int k = 0; k < M_CHUNK; ++k) {
+                                acc[k][rl] = fmaf(dots[k], scale, acc[k][rl]);
+                            }
+                        }
+                    }
+                    __syncwarp();
+                }
+            }
+
+            #pragma unroll
+            for (int rl = 0; rl < ROWS_PER_HALF; ++rl) {
+                #pragma unroll
+                for (int k = 0; k < M_CHUNK; ++k) {
+                    if (k < m_cnt) {
+                        const float sum_v = warp_reduce_sum_half(acc[k][rl]);
+                        if (lane < 2) {
+                            const int rr = lane * ROWS_PER_HALF + rl;
+                            const int out_row = row_base + rr;
+                            if (out_row < out_features) {
+                                const int64_t out_idx =
+                                    static_cast<int64_t>(m_base + k) * out_stride_m + out_row;
+                                if constexpr (SPLIT_K) {
+                                    partials[part_sk_off + out_idx] = sum_v;
+                                } else {
+                                    v2_store_typed(y_out, out_idx, sum_v, out_dtype_code);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <int SUBSPACE_DIM, int BITS, bool SPLIT_K>
+static void dispatch_trellis_gemv_v2_mchunk(
+    dim3 grid,
+    const float* x_rot,
+    const uint32_t* packed_u32,
+    const float* tile_scales,
+    const float* lut_f32,
+    void* y_out,
+    float* partials,
+    int batch_m,
+    int out_features,
+    int padded_in,
+    int trellis_depth,
+    uint32_t a0,
+    uint32_t a1,
+    int out_dtype_code,
+    int split_k,
+    cudaStream_t stream) {
+    if (batch_m == 1) {
+        trellis_gemv_v2_kernel<SUBSPACE_DIM, BITS, 1, SPLIT_K>
+            <<<grid, GEMV_V2_BLOCK_THREADS, 0, stream>>>(
+                x_rot, packed_u32, tile_scales, lut_f32, y_out, partials,
+                batch_m, out_features, padded_in, trellis_depth,
+                a0, a1, out_dtype_code, split_k);
+    } else if (batch_m == 2) {
+        trellis_gemv_v2_kernel<SUBSPACE_DIM, BITS, 2, SPLIT_K>
+            <<<grid, GEMV_V2_BLOCK_THREADS, 0, stream>>>(
+                x_rot, packed_u32, tile_scales, lut_f32, y_out, partials,
+                batch_m, out_features, padded_in, trellis_depth,
+                a0, a1, out_dtype_code, split_k);
+    } else {
+        trellis_gemv_v2_kernel<SUBSPACE_DIM, BITS, 4, SPLIT_K>
+            <<<grid, GEMV_V2_BLOCK_THREADS, 0, stream>>>(
+                x_rot, packed_u32, tile_scales, lut_f32, y_out, partials,
+                batch_m, out_features, padded_in, trellis_depth,
+                a0, a1, out_dtype_code, split_k);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template <int SUBSPACE_DIM, bool SPLIT_K>
+static void dispatch_trellis_gemv_v2_bits(
+    dim3 grid,
+    const float* x_rot,
+    const uint32_t* packed_u32,
+    const float* tile_scales,
+    const float* lut_f32,
+    void* y_out,
+    float* partials,
+    int batch_m,
+    int out_features,
+    int padded_in,
+    int bits,
+    int trellis_depth,
+    uint32_t a0,
+    uint32_t a1,
+    int out_dtype_code,
+    int split_k,
+    cudaStream_t stream) {
+    switch (bits) {
+        case 1:
+            dispatch_trellis_gemv_v2_mchunk<SUBSPACE_DIM, 1, SPLIT_K>(
+                grid, x_rot, packed_u32, tile_scales, lut_f32, y_out, partials,
+                batch_m, out_features, padded_in, trellis_depth,
+                a0, a1, out_dtype_code, split_k, stream);
+            break;
+        case 2:
+            dispatch_trellis_gemv_v2_mchunk<SUBSPACE_DIM, 2, SPLIT_K>(
+                grid, x_rot, packed_u32, tile_scales, lut_f32, y_out, partials,
+                batch_m, out_features, padded_in, trellis_depth,
+                a0, a1, out_dtype_code, split_k, stream);
+            break;
+        case 3:
+            dispatch_trellis_gemv_v2_mchunk<SUBSPACE_DIM, 3, SPLIT_K>(
+                grid, x_rot, packed_u32, tile_scales, lut_f32, y_out, partials,
+                batch_m, out_features, padded_in, trellis_depth,
+                a0, a1, out_dtype_code, split_k, stream);
+            break;
+        case 4:
+            dispatch_trellis_gemv_v2_mchunk<SUBSPACE_DIM, 4, SPLIT_K>(
+                grid, x_rot, packed_u32, tile_scales, lut_f32, y_out, partials,
+                batch_m, out_features, padded_in, trellis_depth,
+                a0, a1, out_dtype_code, split_k, stream);
+            break;
+        case 5:
+            dispatch_trellis_gemv_v2_mchunk<SUBSPACE_DIM, 5, SPLIT_K>(
+                grid, x_rot, packed_u32, tile_scales, lut_f32, y_out, partials,
+                batch_m, out_features, padded_in, trellis_depth,
+                a0, a1, out_dtype_code, split_k, stream);
+            break;
+        case 6:
+            dispatch_trellis_gemv_v2_mchunk<SUBSPACE_DIM, 6, SPLIT_K>(
+                grid, x_rot, packed_u32, tile_scales, lut_f32, y_out, partials,
+                batch_m, out_features, padded_in, trellis_depth,
+                a0, a1, out_dtype_code, split_k, stream);
+            break;
+        default:
+            TORCH_CHECK(false, "bits must be in [1, 6]");
+    }
+}
+
+torch::Tensor loom_cuda_trellis_gemv_v2(
+    torch::Tensor x_rot,
+    torch::Tensor packed,
+    torch::Tensor tile_scales,
+    torch::Tensor lut_f32,
+    int64_t out_features,
+    int64_t padded_in,
+    int64_t bits,
+    int64_t trellis_depth,
+    int64_t a0,
+    int64_t a1,
+    int64_t subspace_dim,
+    int64_t out_dtype_code) {
+    TORCH_CHECK(x_rot.is_cuda(), "x_rot must be a CUDA tensor");
+    TORCH_CHECK(packed.is_cuda(), "packed must be a CUDA tensor");
+    TORCH_CHECK(tile_scales.is_cuda(), "tile_scales must be a CUDA tensor");
+    TORCH_CHECK(lut_f32.is_cuda(), "lut_f32 must be a CUDA tensor");
+    TORCH_CHECK(x_rot.scalar_type() == torch::kFloat32, "x_rot must be float32");
+    TORCH_CHECK(packed.scalar_type() == torch::kUInt8, "packed must be uint8");
+    TORCH_CHECK(tile_scales.scalar_type() == torch::kFloat32, "tile_scales must be float32");
+    TORCH_CHECK(lut_f32.scalar_type() == torch::kFloat32, "lut_f32 must be float32");
+    TORCH_CHECK(x_rot.dim() == 2, "x_rot must have shape [M, padded_in]");
+    TORCH_CHECK(x_rot.size(1) == padded_in, "x_rot.size(1) must equal padded_in");
+    TORCH_CHECK(lut_f32.numel() == 64, "lut_f32 must have 64 elements");
+    TORCH_CHECK(bits >= 1 && bits <= 6, "bits must be in [1, 6]");
+    TORCH_CHECK(trellis_depth >= 8 && trellis_depth <= 16,
+                "trellis_depth must be in [8, 16]");
+    TORCH_CHECK(trellis_depth > bits, "trellis_depth must exceed bits");
+    TORCH_CHECK(subspace_dim == 64 || subspace_dim == 128,
+                "subspace_dim must be 64 or 128");
+    TORCH_CHECK(padded_in % subspace_dim == 0,
+                "padded_in must be divisible by subspace_dim");
+
+    c10::cuda::CUDAGuard device_guard(x_rot.device());
+    auto x_c = x_rot.contiguous();
+    if ((reinterpret_cast<uintptr_t>(x_c.data_ptr<float>()) & 15u) != 0u) {
+        x_c = x_c.clone();
+    }
+    auto packed_c = packed.contiguous();
+    auto scales_c = tile_scales.contiguous();
+    auto lut_c = lut_f32.contiguous();
+
+    const int64_t batch_m = x_c.size(0);
+    const c10::ScalarType out_st = v2_code_to_scalar_type(out_dtype_code);
+    auto y_out = torch::empty({batch_m, out_features}, x_c.options().dtype(out_st));
+
+    if (batch_m == 0 || out_features == 0 || padded_in == 0) {
+        return y_out;
+    }
+
+    const int64_t tile_rows = 256 / subspace_dim;
+    const int64_t total_blocks = (out_features + tile_rows - 1) / tile_rows;
+    const int64_t n_groups = padded_in / subspace_dim;
+    const int64_t total_tiles = total_blocks * n_groups;
+    const int64_t need_bytes = total_tiles * (32 * bits);
+    TORCH_CHECK(scales_c.numel() >= total_tiles, "tile_scales too small");
+    TORCH_CHECK(packed_c.numel() >= need_bytes, "packed buffer too small");
+    TORCH_CHECK((reinterpret_cast<uintptr_t>(packed_c.data_ptr<uint8_t>()) & 3u) == 0u,
+                "packed buffer must be 4-byte aligned");
+
+    const int out_blocks = static_cast<int>(
+        (total_blocks + GEMV_V2_WARPS_PER_BLOCK - 1) / GEMV_V2_WARPS_PER_BLOCK);
+    int split_k = 1;
+    if (batch_m <= 4 && out_blocks <= 128 && n_groups >= 16) {
+        if (out_blocks <= 64 && n_groups >= 32) {
+            split_k = 4;
+        } else {
+            split_k = 2;
+        }
+    }
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const uint32_t a0_u32 = static_cast<uint32_t>(a0 & 0xFFFF);
+    const uint32_t a1_u32 = static_cast<uint32_t>(a1 & 0xFFFF);
+    const uint32_t* packed_u32 =
+        reinterpret_cast<const uint32_t*>(packed_c.data_ptr<uint8_t>());
+
+    if (split_k > 1) {
+        auto partials = torch::empty(
+            {split_k, batch_m, out_features}, x_c.options().dtype(torch::kFloat32));
+        const dim3 grid(static_cast<unsigned int>(out_blocks),
+                        static_cast<unsigned int>(split_k), 1u);
+        if (subspace_dim == 128) {
+            dispatch_trellis_gemv_v2_bits<128, true>(
+                grid, x_c.data_ptr<float>(), packed_u32, scales_c.data_ptr<float>(),
+                lut_c.data_ptr<float>(), y_out.data_ptr(), partials.data_ptr<float>(),
+                static_cast<int>(batch_m), static_cast<int>(out_features),
+                static_cast<int>(padded_in), static_cast<int>(bits),
+                static_cast<int>(trellis_depth), a0_u32, a1_u32,
+                static_cast<int>(out_dtype_code), split_k, stream);
+        } else {
+            dispatch_trellis_gemv_v2_bits<64, true>(
+                grid, x_c.data_ptr<float>(), packed_u32, scales_c.data_ptr<float>(),
+                lut_c.data_ptr<float>(), y_out.data_ptr(), partials.data_ptr<float>(),
+                static_cast<int>(batch_m), static_cast<int>(out_features),
+                static_cast<int>(padded_in), static_cast<int>(bits),
+                static_cast<int>(trellis_depth), a0_u32, a1_u32,
+                static_cast<int>(out_dtype_code), split_k, stream);
+        }
+
+        const int64_t total_out = batch_m * out_features;
+        const int r_threads = 256;
+        const int r_grid = static_cast<int>((total_out + r_threads - 1) / r_threads);
+        splitk_reduce_cast_kernel<<<r_grid, r_threads, 0, stream>>>(
+            partials.data_ptr<float>(), y_out.data_ptr(),
+            split_k, total_out, static_cast<int>(out_dtype_code));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    } else {
+        const dim3 grid(static_cast<unsigned int>(out_blocks), 1u, 1u);
+        if (subspace_dim == 128) {
+            dispatch_trellis_gemv_v2_bits<128, false>(
+                grid, x_c.data_ptr<float>(), packed_u32, scales_c.data_ptr<float>(),
+                lut_c.data_ptr<float>(), y_out.data_ptr(), nullptr,
+                static_cast<int>(batch_m), static_cast<int>(out_features),
+                static_cast<int>(padded_in), static_cast<int>(bits),
+                static_cast<int>(trellis_depth), a0_u32, a1_u32,
+                static_cast<int>(out_dtype_code), 1, stream);
+        } else {
+            dispatch_trellis_gemv_v2_bits<64, false>(
+                grid, x_c.data_ptr<float>(), packed_u32, scales_c.data_ptr<float>(),
+                lut_c.data_ptr<float>(), y_out.data_ptr(), nullptr,
+                static_cast<int>(batch_m), static_cast<int>(out_features),
+                static_cast<int>(padded_in), static_cast<int>(bits),
+                static_cast<int>(trellis_depth), a0_u32, a1_u32,
+                static_cast<int>(out_dtype_code), 1, stream);
+        }
+    }
+
+    return y_out;
+}
+
+// ===========================================================================
+// Kernel 2: loom_cuda_trellis_gemv_tc
+//   - Zero-spill swap-AB Tensor-Core GEMV for M=1..8 (and chunked M>8).
+//   - 4 warps (128 threads) per block; each warp produces 16 output rows x 8
+//     tokens using mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32.
+//   - Packed weights are read ONCE from HBM across all M <= 8 tokens,
+//     double-buffered via cp.async, and decoded random-access into BF16 A
+//     registers via __funnelshift_r + SMEM LUT (no RF->SMEM weight bounce).
+//   - X[8, SUBSPACE_DIM] is staged cooperatively in padded SMEM (zero bank
+//     conflicts on B loads) and shared by all 4 warps in the CTA.
+//   - Tile scales stay in FP32 and apply per group after the MMA K-substeps.
+//   - Clean zero-spill scalar SMEM-X fallback on < sm_80.
+// ===========================================================================
+
+static constexpr int TC_WARPS_PER_BLOCK = 4;
+static constexpr int TC_BLOCK_THREADS = 128;
+
+template <int SUBSPACE_DIM, int BITS>
+__device__ __forceinline__ void stage_tc_weights(
+    const uint32_t* __restrict__ packed_u32,
+    uint32_t* __restrict__ sh_w_stage,
+    int p_base,
+    int total_blocks,
+    int n_groups,
+    int g,
+    int lane,
+    bool aligned_16b) {
+    constexpr int TILE_ROWS = 256 / SUBSPACE_DIM;
+    constexpr int TILES_PER_WARP = 16 / TILE_ROWS;  // 8 for B=128, 4 for B=64
+    constexpr int WORDS_PER_TILE = 8 * BITS;
+    constexpr int STRIDE_U32 = gemv_v2_tile_stride_u32<BITS>();
+    constexpr int CHUNKS_16B = 2 * BITS;
+
+    if (aligned_16b) {
+        constexpr int TOTAL_CHUNKS = TILES_PER_WARP * CHUNKS_16B;
+        constexpr int CHUNK_ITERS = (TOTAL_CHUNKS + 31) / 32;
+        #pragma unroll
+        for (int it = 0; it < CHUNK_ITERS; ++it) {
+            const int c = lane + it * 32;
+            if (c < TOTAL_CHUNKS) {
+                const int t_id = c / CHUNKS_16B;
+                const int c_in = c - t_id * CHUNKS_16B;
+                int p_idx = p_base + t_id;
+                if (p_idx >= total_blocks) p_idx = total_blocks - 1;
+                const uint32_t* src =
+                    packed_u32 + (static_cast<int64_t>(p_idx) * n_groups + g) * WORDS_PER_TILE + c_in * 4;
+                uint32_t* dst = sh_w_stage + t_id * STRIDE_U32 + c_in * 4;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                cp_async_16b(dst, src);
+#else
+                *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+#endif
+            }
+        }
+    } else {
+        constexpr int TOTAL_WORDS = TILES_PER_WARP * WORDS_PER_TILE;
+        for (int i = lane; i < TOTAL_WORDS; i += 32) {
+            const int t_id = i / WORDS_PER_TILE;
+            const int w_in = i - t_id * WORDS_PER_TILE;
+            int p_idx = p_base + t_id;
+            if (p_idx >= total_blocks) p_idx = total_blocks - 1;
+            const uint32_t* src =
+                packed_u32 + (static_cast<int64_t>(p_idx) * n_groups + g) * WORDS_PER_TILE + w_in;
+            uint32_t* dst = sh_w_stage + t_id * STRIDE_U32 + w_in;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+            cp_async_4b(dst, src);
+#else
+            *dst = *src;
+#endif
+        }
+    }
+}
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+// Random-access CPTC decode of two adjacent weights (k, k+1) in row rr into bf16x2.
+// Max span is trellis_depth + BITS <= 22 bits, fitting inside one 32-bit funnel shift.
+template <int SUBSPACE_DIM, int BITS>
+__device__ __forceinline__ uint32_t extract_cptc_pair_bf16(
+    const uint32_t* __restrict__ sh_tile,
+    int rr,
+    int k,
+    int m_bits,
+    uint32_t u_mask,
+    uint32_t a0,
+    uint32_t a1,
+    const float* __restrict__ smem_lut) {
+    constexpr int TOTAL_BITS = 256 * BITS;
+    constexpr int WORDS_PER_TILE = 8 * BITS;
+
+    int bit_pos = (rr * SUBSPACE_DIM + k) * BITS - m_bits;
+    if (bit_pos < 0) bit_pos += TOTAL_BITS;
+    const int w_idx = bit_pos >> 5;
+    const int b_off = bit_pos & 31;
+    const int w_next = (w_idx + 1 < WORDS_PER_TILE) ? (w_idx + 1) : 0;
+
+    const uint32_t win = __funnelshift_r(sh_tile[w_idx], sh_tile[w_next], b_off);
+    const uint32_t q0 = win & u_mask;
+    const uint32_t q1 = (win >> BITS) & u_mask;
+
+    const float w0 = decode_cptc_smem(q0, a0, a1, smem_lut);
+    const float w1 = decode_cptc_smem(q1, a0, a1, smem_lut);
+    return pack_f32x2_to_bf16x2(w0, w1);
+}
+
+template <int SUBSPACE_DIM>
+__device__ __forceinline__ void stage_x_group_bf16(
+    const float4* __restrict__ x_rot_f4,
+    uint32_t* __restrict__ sh_x_buf,
+    int m_base,
+    int m_cnt,
+    int g,
+    int64_t stride_f4,
+    int tid) {
+    constexpr int SUBSPACE_F4 = SUBSPACE_DIM >> 2;         // 32 for B=128, 16 for B=64
+    constexpr int SH_X_STRIDE_U32 = (SUBSPACE_DIM >> 1) + 4;
+    constexpr int TOTAL_F4 = 8 * SUBSPACE_F4;              // 256 for B=128, 128 for B=64
+    constexpr int ITERS = TOTAL_F4 / TC_BLOCK_THREADS;
+    const int64_t g_f4 = static_cast<int64_t>(g) * SUBSPACE_F4;
+
+    #pragma unroll
+    for (int it = 0; it < ITERS; ++it) {
+        const int idx = tid + it * TC_BLOCK_THREADS;
+        const int n = idx / SUBSPACE_F4;
+        const int c4 = idx & (SUBSPACE_F4 - 1);
+        uint32_t p0 = 0u;
+        uint32_t p1 = 0u;
+        if (n < m_cnt) {
+            const float4 xv =
+                x_rot_f4[static_cast<int64_t>(m_base + n) * stride_f4 + g_f4 + c4];
+            p0 = pack_f32x2_to_bf16x2(xv.x, xv.y);
+            p1 = pack_f32x2_to_bf16x2(xv.z, xv.w);
+        }
+        sh_x_buf[n * SH_X_STRIDE_U32 + c4 * 2 + 0] = p0;
+        sh_x_buf[n * SH_X_STRIDE_U32 + c4 * 2 + 1] = p1;
+    }
+}
+#else
+template <int SUBSPACE_DIM, int BITS>
+__device__ __forceinline__ float extract_cptc_single_f32(
+    const uint32_t* __restrict__ sh_tile,
+    int rr,
+    int k,
+    int m_bits,
+    uint32_t u_mask,
+    uint32_t a0,
+    uint32_t a1,
+    const float* __restrict__ smem_lut) {
+    constexpr int TOTAL_BITS = 256 * BITS;
+    constexpr int WORDS_PER_TILE = 8 * BITS;
+
+    int bit_pos = (rr * SUBSPACE_DIM + k) * BITS - m_bits;
+    if (bit_pos < 0) bit_pos += TOTAL_BITS;
+    const int w_idx = bit_pos >> 5;
+    const int b_off = bit_pos & 31;
+    const int w_next = (w_idx + 1 < WORDS_PER_TILE) ? (w_idx + 1) : 0;
+
+    const uint32_t lo = sh_tile[w_idx];
+    const uint32_t hi = sh_tile[w_next];
+    const uint32_t win = (b_off == 0) ? lo : ((lo >> b_off) | (hi << (32 - b_off)));
+    return decode_cptc_smem(win & u_mask, a0, a1, smem_lut);
+}
+
+template <int SUBSPACE_DIM>
+__device__ __forceinline__ void stage_x_group_f32(
+    const float4* __restrict__ x_rot_f4,
+    float* __restrict__ sh_x_buf,
+    int m_base,
+    int m_cnt,
+    int g,
+    int64_t stride_f4,
+    int tid) {
+    constexpr int SUBSPACE_F4 = SUBSPACE_DIM >> 2;
+    constexpr int TOTAL_F4 = 8 * SUBSPACE_F4;
+    constexpr int ITERS = TOTAL_F4 / TC_BLOCK_THREADS;
+    const int64_t g_f4 = static_cast<int64_t>(g) * SUBSPACE_F4;
+    float4* dst_f4 = reinterpret_cast<float4*>(sh_x_buf);
+
+    #pragma unroll
+    for (int it = 0; it < ITERS; ++it) {
+        const int idx = tid + it * TC_BLOCK_THREADS;
+        const int n = idx / SUBSPACE_F4;
+        const int c4 = idx & (SUBSPACE_F4 - 1);
+        float4 xv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (n < m_cnt) {
+            xv = x_rot_f4[static_cast<int64_t>(m_base + n) * stride_f4 + g_f4 + c4];
+        }
+        dst_f4[n * SUBSPACE_F4 + c4] = xv;
+    }
+}
+#endif
+
+template <int SUBSPACE_DIM, int BITS, bool SPLIT_K>
+__global__ void __launch_bounds__(TC_BLOCK_THREADS, 4)
+trellis_gemv_tc_kernel(
+    const float* __restrict__ x_rot,
+    const uint32_t* __restrict__ packed_u32,
+    const float* __restrict__ tile_scales,
+    const float* __restrict__ lut_f32,
+    void* __restrict__ y_out,
+    float* __restrict__ partials,
+    int batch_m,
+    int out_features,
+    int padded_in,
+    int trellis_depth,
+    uint32_t a0,
+    uint32_t a1,
+    int out_dtype_code,
+    int split_k) {
+    constexpr int TILE_ROWS = 256 / SUBSPACE_DIM;
+    constexpr int TILES_PER_WARP = 16 / TILE_ROWS;  // 8 for B=128, 4 for B=64
+    constexpr int STRIDE_U32 = gemv_v2_tile_stride_u32<BITS>();
+    constexpr int WARP_W_STAGE_U32 = TILES_PER_WARP * STRIDE_U32;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    constexpr int SH_X_STRIDE_U32 = (SUBSPACE_DIM >> 1) + 4;  // zero bank conflicts on B
+    __shared__ uint32_t sh_x[2 * 8 * SH_X_STRIDE_U32];
+    __shared__ uint4 sh_w_u4[(TC_WARPS_PER_BLOCK * 2 * WARP_W_STAGE_U32) / 4];
+    uint32_t* sh_w = reinterpret_cast<uint32_t*>(sh_w_u4);
+#else
+    __shared__ float4 sh_x_f4[(8 * SUBSPACE_DIM) / 4];
+    float* sh_x = reinterpret_cast<float*>(sh_x_f4);
+    __shared__ uint4 sh_w_u4[(TC_WARPS_PER_BLOCK * WARP_W_STAGE_U32) / 4];
+    uint32_t* sh_w = reinterpret_cast<uint32_t*>(sh_w_u4);
+#endif
+    __shared__ float smem_lut[64];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < 64) {
+        smem_lut[tid] = lut_f32[tid];
+    }
+    __syncthreads();
+
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+    const int group_id = lane >> 2;    // 0..7
+    const int tid_in_grp = lane & 3;   // 0..3
+
+    const int total_blocks = (out_features + TILE_ROWS - 1) / TILE_ROWS;
+    const int warp_global = static_cast<int>(blockIdx.x) * TC_WARPS_PER_BLOCK + w;
+    const int row_base = warp_global * 16;
+    const int p_base = row_base / TILE_ROWS;
+    const bool warp_active = (row_base < out_features);
+
+    const int n_groups = padded_in / SUBSPACE_DIM;
+    const int m_bits = trellis_depth - BITS;
+    const uint32_t u_mask = (1u << trellis_depth) - 1u;
+    const bool aligned_16b =
+        ((reinterpret_cast<uintptr_t>(packed_u32) & 15u) == 0u);
+    const float4* __restrict__ x_rot_f4 = reinterpret_cast<const float4*>(x_rot);
+    const int64_t stride_f4 = static_cast<int64_t>(padded_in >> 2);
+
+    int g_start = 0;
+    int g_end = n_groups;
+    int sk = 0;
+    if constexpr (SPLIT_K) {
+        sk = static_cast<int>(blockIdx.y);
+        const int g_per = (n_groups + split_k - 1) / split_k;
+        g_start = sk * g_per;
+        g_end = g_start + g_per;
+        if (g_end > n_groups) g_end = n_groups;
+    }
+
+    const int r_lo = row_base + group_id;
+    const int r_hi = row_base + group_id + 8;
+    const int t_lo = group_id / TILE_ROWS;
+    const int t_hi = (group_id + 8) / TILE_ROWS;
+    const int rr_lo = group_id - t_lo * TILE_ROWS;
+    const int rr_hi = (group_id + 8) - t_hi * TILE_ROWS;
+    const int p_lo = p_base + t_lo;
+    const int p_hi = p_base + t_hi;
+
+    const int64_t out_stride_m = static_cast<int64_t>(out_features);
+    const int64_t part_sk_off =
+        SPLIT_K ? (static_cast<int64_t>(sk) * batch_m * out_stride_m) : 0;
+
+    for (int m_base = 0; m_base < batch_m; m_base += 8) {
+        int m_cnt = batch_m - m_base;
+        if (m_cnt > 8) m_cnt = 8;
+
+        // Constant 4 FP32 accumulator registers per lane for all M = 1..8.
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        float acc2 = 0.0f;
+        float acc3 = 0.0f;
+
+        if (g_start < g_end) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+            uint32_t* sh_w_warp = sh_w + w * (2 * WARP_W_STAGE_U32);
+
+            // Prologue: stage g_start into buffer 0.
+            stage_x_group_bf16<SUBSPACE_DIM>(
+                x_rot_f4, sh_x, m_base, m_cnt, g_start, stride_f4, tid);
+            if (warp_active) {
+                stage_tc_weights<SUBSPACE_DIM, BITS>(
+                    packed_u32, sh_w_warp, p_base, total_blocks,
+                    n_groups, g_start, lane, aligned_16b);
+            }
+            cp_async_commit();
+            __syncthreads();
+
+            for (int g = g_start; g < g_end; ++g) {
+                const int cur = (g - g_start) & 1;
+                const int nxt = cur ^ 1;
+
+                if (g + 1 < g_end) {
+                    stage_x_group_bf16<SUBSPACE_DIM>(
+                        x_rot_f4, sh_x + nxt * (8 * SH_X_STRIDE_U32),
+                        m_base, m_cnt, g + 1, stride_f4, tid);
+                    if (warp_active) {
+                        stage_tc_weights<SUBSPACE_DIM, BITS>(
+                            packed_u32, sh_w_warp + nxt * WARP_W_STAGE_U32,
+                            p_base, total_blocks, n_groups, g + 1, lane, aligned_16b);
+                    }
+                    cp_async_commit();
+                    cp_async_wait<1>();
+                } else {
+                    cp_async_wait<0>();
+                }
+                __syncwarp();
+
+                if (warp_active) {
+                    const uint32_t* sh_w_cur = sh_w_warp + cur * WARP_W_STAGE_U32;
+                    const uint32_t* sh_tile_lo = sh_w_cur + t_lo * STRIDE_U32;
+                    const uint32_t* sh_tile_hi = sh_w_cur + t_hi * STRIDE_U32;
+                    const uint32_t* sh_x_cur = sh_x + cur * (8 * SH_X_STRIDE_U32);
+                    const uint32_t* sh_x_row = sh_x_cur + group_id * SH_X_STRIDE_U32;
+
+                    float tmp0 = 0.0f;
+                    float tmp1 = 0.0f;
+                    float tmp2 = 0.0f;
+                    float tmp3 = 0.0f;
+
+                    #pragma unroll
+                    for (int k_step = 0; k_step < SUBSPACE_DIM; k_step += 16) {
+                        const int k0 = k_step + 2 * tid_in_grp;
+                        const int k8 = k0 + 8;
+
+                        const uint32_t a0_r = extract_cptc_pair_bf16<SUBSPACE_DIM, BITS>(
+                            sh_tile_lo, rr_lo, k0, m_bits, u_mask, a0, a1, smem_lut);
+                        const uint32_t a1_r = extract_cptc_pair_bf16<SUBSPACE_DIM, BITS>(
+                            sh_tile_hi, rr_hi, k0, m_bits, u_mask, a0, a1, smem_lut);
+                        const uint32_t a2_r = extract_cptc_pair_bf16<SUBSPACE_DIM, BITS>(
+                            sh_tile_lo, rr_lo, k8, m_bits, u_mask, a0, a1, smem_lut);
+                        const uint32_t a3_r = extract_cptc_pair_bf16<SUBSPACE_DIM, BITS>(
+                            sh_tile_hi, rr_hi, k8, m_bits, u_mask, a0, a1, smem_lut);
+
+                        const uint32_t b0_r = sh_x_row[k0 >> 1];
+                        const uint32_t b1_r = sh_x_row[k8 >> 1];
+
+                        mma_m16n8k16_bf16(
+                            tmp0, tmp1, tmp2, tmp3,
+                            a0_r, a1_r, a2_r, a3_r,
+                            b0_r, b1_r,
+                            tmp0, tmp1, tmp2, tmp3);
+                    }
+
+                    const float s_lo = (r_lo < out_features)
+                        ? tile_scales[static_cast<int64_t>(p_lo) * n_groups + g]
+                        : 0.0f;
+                    const float s_hi = (r_hi < out_features)
+                        ? tile_scales[static_cast<int64_t>(p_hi) * n_groups + g]
+                        : 0.0f;
+
+                    acc0 = fmaf(tmp0, s_lo, acc0);
+                    acc1 = fmaf(tmp1, s_lo, acc1);
+                    acc2 = fmaf(tmp2, s_hi, acc2);
+                    acc3 = fmaf(tmp3, s_hi, acc3);
+                }
+                // Synchronizes both reuse of cur buffers and visibility of nxt sh_x.
+                __syncthreads();
+            }
+#else
+            uint32_t* sh_w_warp = sh_w + w * WARP_W_STAGE_U32;
+            const int n0 = 2 * tid_in_grp;
+            const int n1 = n0 + 1;
+
+            for (int g = g_start; g < g_end; ++g) {
+                stage_x_group_f32<SUBSPACE_DIM>(
+                    x_rot_f4, sh_x, m_base, m_cnt, g, stride_f4, tid);
+                if (warp_active) {
+                    stage_tc_weights<SUBSPACE_DIM, BITS>(
+                        packed_u32, sh_w_warp, p_base, total_blocks,
+                        n_groups, g, lane, aligned_16b);
+                }
+                __syncthreads();
+
+                if (warp_active) {
+                    const uint32_t* sh_tile_lo = sh_w_warp + t_lo * STRIDE_U32;
+                    const uint32_t* sh_tile_hi = sh_w_warp + t_hi * STRIDE_U32;
+                    const float* x0_row = sh_x + n0 * SUBSPACE_DIM;
+                    const float* x1_row = sh_x + n1 * SUBSPACE_DIM;
+
+                    float tmp0 = 0.0f;
+                    float tmp1 = 0.0f;
+                    float tmp2 = 0.0f;
+                    float tmp3 = 0.0f;
+
+                    for (int k = 0; k < SUBSPACE_DIM; ++k) {
+                        const float w_lo = extract_cptc_single_f32<SUBSPACE_DIM, BITS>(
+                            sh_tile_lo, rr_lo, k, m_bits, u_mask, a0, a1, smem_lut);
+                        const float w_hi = extract_cptc_single_f32<SUBSPACE_DIM, BITS>(
+                            sh_tile_hi, rr_hi, k, m_bits, u_mask, a0, a1, smem_lut);
+                        const float xv0 = x0_row[k];
+                        const float xv1 = x1_row[k];
+                        tmp0 = fmaf(w_lo, xv0, tmp0);
+                        tmp1 = fmaf(w_lo, xv1, tmp1);
+                        tmp2 = fmaf(w_hi, xv0, tmp2);
+                        tmp3 = fmaf(w_hi, xv1, tmp3);
+                    }
+
+                    const float s_lo = (r_lo < out_features)
+                        ? tile_scales[static_cast<int64_t>(p_lo) * n_groups + g]
+                        : 0.0f;
+                    const float s_hi = (r_hi < out_features)
+                        ? tile_scales[static_cast<int64_t>(p_hi) * n_groups + g]
+                        : 0.0f;
+
+                    acc0 = fmaf(tmp0, s_lo, acc0);
+                    acc1 = fmaf(tmp1, s_lo, acc1);
+                    acc2 = fmaf(tmp2, s_hi, acc2);
+                    acc3 = fmaf(tmp3, s_hi, acc3);
+                }
+                __syncthreads();
+            }
+#endif
+        }
+
+        if (warp_active) {
+            const int n0 = 2 * tid_in_grp;
+            const int n1 = n0 + 1;
+            if (r_lo < out_features) {
+                if (n0 < m_cnt) {
+                    const int64_t idx =
+                        static_cast<int64_t>(m_base + n0) * out_stride_m + r_lo;
+                    if constexpr (SPLIT_K) {
+                        partials[part_sk_off + idx] = acc0;
+                    } else {
+                        v2_store_typed(y_out, idx, acc0, out_dtype_code);
+                    }
+                }
+                if (n1 < m_cnt) {
+                    const int64_t idx =
+                        static_cast<int64_t>(m_base + n1) * out_stride_m + r_lo;
+                    if constexpr (SPLIT_K) {
+                        partials[part_sk_off + idx] = acc1;
+                    } else {
+                        v2_store_typed(y_out, idx, acc1, out_dtype_code);
+                    }
+                }
+            }
+            if (r_hi < out_features) {
+                if (n0 < m_cnt) {
+                    const int64_t idx =
+                        static_cast<int64_t>(m_base + n0) * out_stride_m + r_hi;
+                    if constexpr (SPLIT_K) {
+                        partials[part_sk_off + idx] = acc2;
+                    } else {
+                        v2_store_typed(y_out, idx, acc2, out_dtype_code);
+                    }
+                }
+                if (n1 < m_cnt) {
+                    const int64_t idx =
+                        static_cast<int64_t>(m_base + n1) * out_stride_m + r_hi;
+                    if constexpr (SPLIT_K) {
+                        partials[part_sk_off + idx] = acc3;
+                    } else {
+                        v2_store_typed(y_out, idx, acc3, out_dtype_code);
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <int SUBSPACE_DIM, bool SPLIT_K>
+static void dispatch_trellis_gemv_tc_bits(
+    dim3 grid,
+    const float* x_rot,
+    const uint32_t* packed_u32,
+    const float* tile_scales,
+    const float* lut_f32,
+    void* y_out,
+    float* partials,
+    int batch_m,
+    int out_features,
+    int padded_in,
+    int bits,
+    int trellis_depth,
+    uint32_t a0,
+    uint32_t a1,
+    int out_dtype_code,
+    int split_k,
+    cudaStream_t stream) {
+    switch (bits) {
+        case 1:
+            trellis_gemv_tc_kernel<SUBSPACE_DIM, 1, SPLIT_K>
+                <<<grid, TC_BLOCK_THREADS, 0, stream>>>(
+                    x_rot, packed_u32, tile_scales, lut_f32, y_out, partials,
+                    batch_m, out_features, padded_in, trellis_depth,
+                    a0, a1, out_dtype_code, split_k);
+            break;
+        case 2:
+            trellis_gemv_tc_kernel<SUBSPACE_DIM, 2, SPLIT_K>
+                <<<grid, TC_BLOCK_THREADS, 0, stream>>>(
+                    x_rot, packed_u32, tile_scales, lut_f32, y_out, partials,
+                    batch_m, out_features, padded_in, trellis_depth,
+                    a0, a1, out_dtype_code, split_k);
+            break;
+        case 3:
+            trellis_gemv_tc_kernel<SUBSPACE_DIM, 3, SPLIT_K>
+                <<<grid, TC_BLOCK_THREADS, 0, stream>>>(
+                    x_rot, packed_u32, tile_scales, lut_f32, y_out, partials,
+                    batch_m, out_features, padded_in, trellis_depth,
+                    a0, a1, out_dtype_code, split_k);
+            break;
+        case 4:
+            trellis_gemv_tc_kernel<SUBSPACE_DIM, 4, SPLIT_K>
+                <<<grid, TC_BLOCK_THREADS, 0, stream>>>(
+                    x_rot, packed_u32, tile_scales, lut_f32, y_out, partials,
+                    batch_m, out_features, padded_in, trellis_depth,
+                    a0, a1, out_dtype_code, split_k);
+            break;
+        case 5:
+            trellis_gemv_tc_kernel<SUBSPACE_DIM, 5, SPLIT_K>
+                <<<grid, TC_BLOCK_THREADS, 0, stream>>>(
+                    x_rot, packed_u32, tile_scales, lut_f32, y_out, partials,
+                    batch_m, out_features, padded_in, trellis_depth,
+                    a0, a1, out_dtype_code, split_k);
+            break;
+        case 6:
+            trellis_gemv_tc_kernel<SUBSPACE_DIM, 6, SPLIT_K>
+                <<<grid, TC_BLOCK_THREADS, 0, stream>>>(
+                    x_rot, packed_u32, tile_scales, lut_f32, y_out, partials,
+                    batch_m, out_features, padded_in, trellis_depth,
+                    a0, a1, out_dtype_code, split_k);
+            break;
+        default:
+            TORCH_CHECK(false, "bits must be in [1, 6]");
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+torch::Tensor loom_cuda_trellis_gemv_tc(
+    torch::Tensor x_rot,
+    torch::Tensor packed,
+    torch::Tensor tile_scales,
+    torch::Tensor lut_f32,
+    int64_t out_features,
+    int64_t padded_in,
+    int64_t bits,
+    int64_t trellis_depth,
+    int64_t a0,
+    int64_t a1,
+    int64_t subspace_dim,
+    int64_t out_dtype_code) {
+    TORCH_CHECK(x_rot.is_cuda(), "x_rot must be a CUDA tensor");
+    TORCH_CHECK(packed.is_cuda(), "packed must be a CUDA tensor");
+    TORCH_CHECK(tile_scales.is_cuda(), "tile_scales must be a CUDA tensor");
+    TORCH_CHECK(lut_f32.is_cuda(), "lut_f32 must be a CUDA tensor");
+    TORCH_CHECK(x_rot.scalar_type() == torch::kFloat32, "x_rot must be float32");
+    TORCH_CHECK(packed.scalar_type() == torch::kUInt8, "packed must be uint8");
+    TORCH_CHECK(tile_scales.scalar_type() == torch::kFloat32, "tile_scales must be float32");
+    TORCH_CHECK(lut_f32.scalar_type() == torch::kFloat32, "lut_f32 must be float32");
+    TORCH_CHECK(x_rot.dim() == 2, "x_rot must have shape [M, padded_in]");
+    TORCH_CHECK(x_rot.size(1) == padded_in, "x_rot.size(1) must equal padded_in");
+    TORCH_CHECK(lut_f32.numel() == 64, "lut_f32 must have 64 elements");
+    TORCH_CHECK(bits >= 1 && bits <= 6, "bits must be in [1, 6]");
+    TORCH_CHECK(trellis_depth >= 8 && trellis_depth <= 16,
+                "trellis_depth must be in [8, 16]");
+    TORCH_CHECK(trellis_depth > bits, "trellis_depth must exceed bits");
+    TORCH_CHECK(subspace_dim == 64 || subspace_dim == 128,
+                "subspace_dim must be 64 or 128");
+    TORCH_CHECK(padded_in % subspace_dim == 0,
+                "padded_in must be divisible by subspace_dim");
+
+    c10::cuda::CUDAGuard device_guard(x_rot.device());
+    auto x_c = x_rot.contiguous();
+    if ((reinterpret_cast<uintptr_t>(x_c.data_ptr<float>()) & 15u) != 0u) {
+        x_c = x_c.clone();
+    }
+    auto packed_c = packed.contiguous();
+    auto scales_c = tile_scales.contiguous();
+    auto lut_c = lut_f32.contiguous();
+
+    const int64_t batch_m = x_c.size(0);
+    const c10::ScalarType out_st = v2_code_to_scalar_type(out_dtype_code);
+    auto y_out = torch::empty({batch_m, out_features}, x_c.options().dtype(out_st));
+
+    if (batch_m == 0 || out_features == 0 || padded_in == 0) {
+        return y_out;
+    }
+
+    const int64_t tile_rows = 256 / subspace_dim;
+    const int64_t total_blocks = (out_features + tile_rows - 1) / tile_rows;
+    const int64_t n_groups = padded_in / subspace_dim;
+    const int64_t total_tiles = total_blocks * n_groups;
+    const int64_t need_bytes = total_tiles * (32 * bits);
+    TORCH_CHECK(scales_c.numel() >= total_tiles, "tile_scales too small");
+    TORCH_CHECK(packed_c.numel() >= need_bytes, "packed buffer too small");
+    TORCH_CHECK((reinterpret_cast<uintptr_t>(packed_c.data_ptr<uint8_t>()) & 3u) == 0u,
+                "packed buffer must be 4-byte aligned");
+
+    constexpr int ROWS_PER_CTA = TC_WARPS_PER_BLOCK * 16;  // 64 rows/CTA
+    const int out_blocks = static_cast<int>((out_features + ROWS_PER_CTA - 1) / ROWS_PER_CTA);
+
+    int split_k = 1;
+    if (batch_m <= 8 && out_blocks < 116 && n_groups >= 8) {
+        if (out_blocks <= 32 && n_groups >= 16) {
+            split_k = 8;
+        } else if (out_blocks <= 64) {
+            split_k = 4;
+        } else {
+            split_k = 2;
+        }
+    }
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const uint32_t a0_u32 = static_cast<uint32_t>(a0 & 0xFFFF);
+    const uint32_t a1_u32 = static_cast<uint32_t>(a1 & 0xFFFF);
+    const uint32_t* packed_u32 =
+        reinterpret_cast<const uint32_t*>(packed_c.data_ptr<uint8_t>());
+
+    if (split_k > 1) {
+        auto partials = torch::empty(
+            {split_k, batch_m, out_features}, x_c.options().dtype(torch::kFloat32));
+        const dim3 grid(static_cast<unsigned int>(out_blocks),
+                        static_cast<unsigned int>(split_k), 1u);
+        if (subspace_dim == 128) {
+            dispatch_trellis_gemv_tc_bits<128, true>(
+                grid, x_c.data_ptr<float>(), packed_u32, scales_c.data_ptr<float>(),
+                lut_c.data_ptr<float>(), y_out.data_ptr(), partials.data_ptr<float>(),
+                static_cast<int>(batch_m), static_cast<int>(out_features),
+                static_cast<int>(padded_in), static_cast<int>(bits),
+                static_cast<int>(trellis_depth), a0_u32, a1_u32,
+                static_cast<int>(out_dtype_code), split_k, stream);
+        } else {
+            dispatch_trellis_gemv_tc_bits<64, true>(
+                grid, x_c.data_ptr<float>(), packed_u32, scales_c.data_ptr<float>(),
+                lut_c.data_ptr<float>(), y_out.data_ptr(), partials.data_ptr<float>(),
+                static_cast<int>(batch_m), static_cast<int>(out_features),
+                static_cast<int>(padded_in), static_cast<int>(bits),
+                static_cast<int>(trellis_depth), a0_u32, a1_u32,
+                static_cast<int>(out_dtype_code), split_k, stream);
+        }
+
+        const int64_t total_out = batch_m * out_features;
+        const int r_threads = 256;
+        const int r_grid = static_cast<int>((total_out + r_threads - 1) / r_threads);
+        splitk_reduce_cast_kernel<<<r_grid, r_threads, 0, stream>>>(
+            partials.data_ptr<float>(), y_out.data_ptr(),
+            split_k, total_out, static_cast<int>(out_dtype_code));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    } else {
+        const dim3 grid(static_cast<unsigned int>(out_blocks), 1u, 1u);
+        if (subspace_dim == 128) {
+            dispatch_trellis_gemv_tc_bits<128, false>(
+                grid, x_c.data_ptr<float>(), packed_u32, scales_c.data_ptr<float>(),
+                lut_c.data_ptr<float>(), y_out.data_ptr(), nullptr,
+                static_cast<int>(batch_m), static_cast<int>(out_features),
+                static_cast<int>(padded_in), static_cast<int>(bits),
+                static_cast<int>(trellis_depth), a0_u32, a1_u32,
+                static_cast<int>(out_dtype_code), 1, stream);
+        } else {
+            dispatch_trellis_gemv_tc_bits<64, false>(
+                grid, x_c.data_ptr<float>(), packed_u32, scales_c.data_ptr<float>(),
+                lut_c.data_ptr<float>(), y_out.data_ptr(), nullptr,
+                static_cast<int>(batch_m), static_cast<int>(out_features),
+                static_cast<int>(padded_in), static_cast<int>(bits),
+                static_cast<int>(trellis_depth), a0_u32, a1_u32,
+                static_cast<int>(out_dtype_code), 1, stream);
+        }
+    }
+
+    return y_out;
+}
+
+// ===========================================================================
+// Kernel 3: loom_cuda_residual_rmsnorm_fwht & _multi
+//   Fused residual add + RMSNorm (with optional weight_offset for Gemma/Qwen3.5)
+//   + zero-pad + signed warp-butterfly FWHT in a single kernel launch.
+//   Register-resident single HBM read of x and residual for H <= 8192 at both
+//   subspace_dim=128 (up to 2 groups/warp) and subspace_dim=64 (up to 4/warp).
+// ===========================================================================
+
+template <typename InT, typename SignT, int SUBSPACE_DIM, int GROUPS_PER_WARP>
+__global__ void residual_rmsnorm_fwht_kernel(
+    const InT* __restrict__ x_in,
+    const void* __restrict__ residual_in,
+    const void* __restrict__ norm_weight,
+    const SignT* __restrict__ signs_in,
+    float* __restrict__ x_out,
+    InT* __restrict__ updated_residual,
+    int64_t batch_m,
+    int in_features,
+    int padded_in,
+    int n_groups,
+    int n_shards,
+    int res_dtype_code,
+    int w_dtype_code,
+    float eps,
+    float weight_offset) {
+    __shared__ float sh_warp_sq[32];
+    __shared__ float sh_inv_rms;
+
+    const int64_t m = static_cast<int64_t>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp_id = tid >> 5;
+    const int n_warps = static_cast<int>(blockDim.x) >> 5;
+
+    const int64_t row_in_off = m * static_cast<int64_t>(in_features);
+    const InT* row_x = x_in + row_in_off;
+    InT* row_res_out = updated_residual + row_in_off;
+    const int64_t shard_stride = batch_m * static_cast<int64_t>(padded_in);
+    const int64_t row_out_off = m * static_cast<int64_t>(padded_in);
+
+    if constexpr (GROUPS_PER_WARP > 0) {
+        // Register-resident single-pass path (covers H <= 8192).
+        constexpr int ELEMS_PER_LANE = SUBSPACE_DIM / 32;  // 2 for B=64, 4 for B=128
+        float h_reg[GROUPS_PER_WARP][ELEMS_PER_LANE];
+        float local_sq = 0.0f;
+
+        #pragma unroll
+        for (int gl = 0; gl < GROUPS_PER_WARP; ++gl) {
+            const int g = warp_id * GROUPS_PER_WARP + gl;
+            const int col_base = g * SUBSPACE_DIM + lane * ELEMS_PER_LANE;
+            #pragma unroll
+            for (int e = 0; e < ELEMS_PER_LANE; ++e) {
+                const int c = col_base + e;
+                float hv = 0.0f;
+                if (g < n_groups && c < in_features) {
+                    hv = v2_to_f32(row_x[c]);
+                    if (residual_in != nullptr) {
+                        hv += v2_load_typed(residual_in, row_in_off + c, res_dtype_code);
+                    }
+                    row_res_out[c] = v2_from_f32<InT>(hv);
+                    local_sq = fmaf(hv, hv, local_sq);
+                }
+                h_reg[gl][e] = hv;
+            }
+        }
+
+        #pragma unroll
+        for (int delta = 16; delta > 0; delta >>= 1) {
+            local_sq += __shfl_xor_sync(0xFFFFFFFFu, local_sq, delta);
+        }
+        if (lane == 0) {
+            sh_warp_sq[warp_id] = local_sq;
+        }
+        __syncthreads();
+
+        if (warp_id == 0) {
+            float w_sum = (lane < n_warps) ? sh_warp_sq[lane] : 0.0f;
+            #pragma unroll
+            for (int delta = 16; delta > 0; delta >>= 1) {
+                w_sum += __shfl_xor_sync(0xFFFFFFFFu, w_sum, delta);
+            }
+            if (lane == 0) {
+                sh_inv_rms = rsqrtf(w_sum / static_cast<float>(in_features) + eps);
+            }
+        }
+        __syncthreads();
+
+        const float inv_rms = sh_inv_rms;
+
+        #pragma unroll
+        for (int gl = 0; gl < GROUPS_PER_WARP; ++gl) {
+            const int g = warp_id * GROUPS_PER_WARP + gl;
+            if (g >= n_groups) {
+                continue;
+            }
+            const int group_col = g * SUBSPACE_DIM;
+            const int col_base = group_col + lane * ELEMS_PER_LANE;
+
+            float normed[ELEMS_PER_LANE];
+            #pragma unroll
+            for (int e = 0; e < ELEMS_PER_LANE; ++e) {
+                const int c = col_base + e;
+                if (c < in_features) {
+                    const float wv =
+                        v2_load_typed(norm_weight, c, w_dtype_code) + weight_offset;
+                    normed[e] = h_reg[gl][e] * inv_rms * wv;
+                } else {
+                    normed[e] = 0.0f;
+                }
+            }
+
+            for (int sh = 0; sh < n_shards; ++sh) {
+                const SignT* s_row = signs_in + static_cast<int64_t>(sh) * padded_in;
+                float* dst_row = x_out + static_cast<int64_t>(sh) * shard_stride + row_out_off;
+                if constexpr (SUBSPACE_DIM == 64) {
+                    float v0 = normed[0] * v2_to_f32(s_row[col_base + 0]);
+                    float v1 = normed[1] * v2_to_f32(s_row[col_base + 1]);
+                    v2_fwht_64(v0, v1, lane);
+                    reinterpret_cast<float2*>(dst_row + group_col)[lane] = make_float2(v0, v1);
+                } else {
+                    float v0 = normed[0] * v2_to_f32(s_row[col_base + 0]);
+                    float v1 = normed[1] * v2_to_f32(s_row[col_base + 1]);
+                    float v2 = normed[2] * v2_to_f32(s_row[col_base + 2]);
+                    float v3 = normed[3] * v2_to_f32(s_row[col_base + 3]);
+                    v2_fwht_128(v0, v1, v2, v3, lane);
+                    reinterpret_cast<float4*>(dst_row + group_col)[lane] =
+                        make_float4(v0, v1, v2, v3);
+                }
+            }
+        }
+    } else {
+        // General fallback for H > 8192: writes updated_residual in pass 1,
+        // reads updated_residual back in pass 2 (still 1 read of x and residual).
+        float local_sq = 0.0f;
+        for (int c = tid; c < in_features; c += static_cast<int>(blockDim.x)) {
+            float hv = v2_to_f32(row_x[c]);
+            if (residual_in != nullptr) {
+                hv += v2_load_typed(residual_in, row_in_off + c, res_dtype_code);
+            }
+            row_res_out[c] = v2_from_f32<InT>(hv);
+            local_sq = fmaf(hv, hv, local_sq);
+        }
+        #pragma unroll
+        for (int delta = 16; delta > 0; delta >>= 1) {
+            local_sq += __shfl_xor_sync(0xFFFFFFFFu, local_sq, delta);
+        }
+        if (lane == 0) {
+            sh_warp_sq[warp_id] = local_sq;
+        }
+        __syncthreads();
+
+        if (warp_id == 0) {
+            float w_sum = (lane < n_warps) ? sh_warp_sq[lane] : 0.0f;
+            #pragma unroll
+            for (int delta = 16; delta > 0; delta >>= 1) {
+                w_sum += __shfl_xor_sync(0xFFFFFFFFu, w_sum, delta);
+            }
+            if (lane == 0) {
+                sh_inv_rms = rsqrtf(w_sum / static_cast<float>(in_features) + eps);
+            }
+        }
+        __syncthreads();
+
+        const float inv_rms = sh_inv_rms;
+        constexpr int ELEMS_PER_LANE = SUBSPACE_DIM / 32;
+
+        for (int g = warp_id; g < n_groups; g += n_warps) {
+            const int group_col = g * SUBSPACE_DIM;
+            const int col_base = group_col + lane * ELEMS_PER_LANE;
+
+            float normed[ELEMS_PER_LANE];
+            #pragma unroll
+            for (int e = 0; e < ELEMS_PER_LANE; ++e) {
+                const int c = col_base + e;
+                if (c < in_features) {
+                    const float hv = v2_to_f32(row_res_out[c]);
+                    const float wv =
+                        v2_load_typed(norm_weight, c, w_dtype_code) + weight_offset;
+                    normed[e] = hv * inv_rms * wv;
+                } else {
+                    normed[e] = 0.0f;
+                }
+            }
+
+            for (int sh = 0; sh < n_shards; ++sh) {
+                const SignT* s_row = signs_in + static_cast<int64_t>(sh) * padded_in;
+                float* dst_row = x_out + static_cast<int64_t>(sh) * shard_stride + row_out_off;
+                if constexpr (SUBSPACE_DIM == 64) {
+                    float v0 = normed[0] * v2_to_f32(s_row[col_base + 0]);
+                    float v1 = normed[1] * v2_to_f32(s_row[col_base + 1]);
+                    v2_fwht_64(v0, v1, lane);
+                    reinterpret_cast<float2*>(dst_row + group_col)[lane] = make_float2(v0, v1);
+                } else {
+                    float v0 = normed[0] * v2_to_f32(s_row[col_base + 0]);
+                    float v1 = normed[1] * v2_to_f32(s_row[col_base + 1]);
+                    float v2 = normed[2] * v2_to_f32(s_row[col_base + 2]);
+                    float v3 = normed[3] * v2_to_f32(s_row[col_base + 3]);
+                    v2_fwht_128(v0, v1, v2, v3, lane);
+                    reinterpret_cast<float4*>(dst_row + group_col)[lane] =
+                        make_float4(v0, v1, v2, v3);
+                }
+            }
+        }
+    }
+}
+
+template <typename InT, typename SignT>
+static void dispatch_res_rmsnorm_fwht_dim(
+    const InT* x_ptr,
+    const void* res_ptr,
+    const void* w_ptr,
+    const SignT* s_ptr,
+    float* out_ptr,
+    InT* res_out_ptr,
+    int64_t batch_m,
+    int in_features,
+    int padded_in,
+    int n_groups,
+    int n_shards,
+    int res_dtype_code,
+    int w_dtype_code,
+    float eps,
+    float weight_offset,
+    int64_t subspace_dim,
+    cudaStream_t stream) {
+    const int grid = static_cast<int>(batch_m);
+
+    if (subspace_dim == 128) {
+        if (n_groups <= 32) {
+            const int threads = n_groups * 32;
+            residual_rmsnorm_fwht_kernel<InT, SignT, 128, 1><<<grid, threads, 0, stream>>>(
+                x_ptr, res_ptr, w_ptr, s_ptr, out_ptr, res_out_ptr,
+                batch_m, in_features, padded_in, n_groups, n_shards,
+                res_dtype_code, w_dtype_code, eps, weight_offset);
+        } else if (n_groups <= 64) {
+            const int n_warps = (n_groups + 1) / 2;
+            const int threads = n_warps * 32;
+            residual_rmsnorm_fwht_kernel<InT, SignT, 128, 2><<<grid, threads, 0, stream>>>(
+                x_ptr, res_ptr, w_ptr, s_ptr, out_ptr, res_out_ptr,
+                batch_m, in_features, padded_in, n_groups, n_shards,
+                res_dtype_code, w_dtype_code, eps, weight_offset);
+        } else {
+            residual_rmsnorm_fwht_kernel<InT, SignT, 128, 0><<<grid, 1024, 0, stream>>>(
+                x_ptr, res_ptr, w_ptr, s_ptr, out_ptr, res_out_ptr,
+                batch_m, in_features, padded_in, n_groups, n_shards,
+                res_dtype_code, w_dtype_code, eps, weight_offset);
+        }
+    } else {
+        if (n_groups <= 32) {
+            const int threads = n_groups * 32;
+            residual_rmsnorm_fwht_kernel<InT, SignT, 64, 1><<<grid, threads, 0, stream>>>(
+                x_ptr, res_ptr, w_ptr, s_ptr, out_ptr, res_out_ptr,
+                batch_m, in_features, padded_in, n_groups, n_shards,
+                res_dtype_code, w_dtype_code, eps, weight_offset);
+        } else if (n_groups <= 64) {
+            const int n_warps = (n_groups + 1) / 2;
+            const int threads = n_warps * 32;
+            residual_rmsnorm_fwht_kernel<InT, SignT, 64, 2><<<grid, threads, 0, stream>>>(
+                x_ptr, res_ptr, w_ptr, s_ptr, out_ptr, res_out_ptr,
+                batch_m, in_features, padded_in, n_groups, n_shards,
+                res_dtype_code, w_dtype_code, eps, weight_offset);
+        } else if (n_groups <= 128) {
+            const int n_warps = (n_groups + 3) / 4;
+            const int threads = n_warps * 32;
+            residual_rmsnorm_fwht_kernel<InT, SignT, 64, 4><<<grid, threads, 0, stream>>>(
+                x_ptr, res_ptr, w_ptr, s_ptr, out_ptr, res_out_ptr,
+                batch_m, in_features, padded_in, n_groups, n_shards,
+                res_dtype_code, w_dtype_code, eps, weight_offset);
+        } else {
+            residual_rmsnorm_fwht_kernel<InT, SignT, 64, 0><<<grid, 1024, 0, stream>>>(
+                x_ptr, res_ptr, w_ptr, s_ptr, out_ptr, res_out_ptr,
+                batch_m, in_features, padded_in, n_groups, n_shards,
+                res_dtype_code, w_dtype_code, eps, weight_offset);
+        }
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template <typename InT>
+static void dispatch_res_rmsnorm_fwht_sign(
+    const InT* x_ptr,
+    const void* res_ptr,
+    const void* w_ptr,
+    const torch::Tensor& signs,
+    float* out_ptr,
+    InT* res_out_ptr,
+    int64_t batch_m,
+    int in_features,
+    int padded_in,
+    int n_groups,
+    int n_shards,
+    int res_dtype_code,
+    int w_dtype_code,
+    float eps,
+    float weight_offset,
+    int64_t subspace_dim,
+    cudaStream_t stream) {
+    if (signs.scalar_type() == torch::kChar) {
+        dispatch_res_rmsnorm_fwht_dim<InT, int8_t>(
+            x_ptr, res_ptr, w_ptr, signs.data_ptr<int8_t>(), out_ptr, res_out_ptr,
+            batch_m, in_features, padded_in, n_groups, n_shards,
+            res_dtype_code, w_dtype_code, eps, weight_offset, subspace_dim, stream);
+    } else if (signs.scalar_type() == torch::kFloat32) {
+        dispatch_res_rmsnorm_fwht_dim<InT, float>(
+            x_ptr, res_ptr, w_ptr, signs.data_ptr<float>(), out_ptr, res_out_ptr,
+            batch_m, in_features, padded_in, n_groups, n_shards,
+            res_dtype_code, w_dtype_code, eps, weight_offset, subspace_dim, stream);
+    } else {
+        TORCH_CHECK(false, "signs_in must be int8 or float32");
+    }
+}
+
+static std::tuple<torch::Tensor, torch::Tensor> residual_rmsnorm_fwht_impl(
+    torch::Tensor x,
+    torch::Tensor residual,
+    torch::Tensor norm_weight,
+    torch::Tensor signs,
+    double eps,
+    int64_t padded_in,
+    int64_t subspace_dim,
+    double weight_offset,
+    bool multi_shard) {
+    TORCH_CHECK(x.is_cuda(), "x must be a CUDA tensor");
+    TORCH_CHECK(norm_weight.is_cuda(), "norm_weight must be a CUDA tensor");
+    TORCH_CHECK(signs.is_cuda(), "signs must be a CUDA tensor");
+    TORCH_CHECK(x.dim() >= 1, "x must have at least 1 dimension");
+    TORCH_CHECK(subspace_dim == 64 || subspace_dim == 128,
+                "subspace_dim must be 64 or 128");
+
+    const int64_t in_features = x.size(-1);
+    TORCH_CHECK(in_features > 0, "in_features must be positive");
+    TORCH_CHECK(norm_weight.numel() == in_features,
+                "norm_weight length must match x.size(-1)");
+    TORCH_CHECK(padded_in >= in_features,
+                "padded_in must be >= in_features");
+    TORCH_CHECK(padded_in % subspace_dim == 0,
+                "padded_in must be divisible by subspace_dim");
+
+    int64_t n_shards = 1;
+    if (multi_shard) {
+        TORCH_CHECK(signs.dim() == 2 && signs.size(1) == padded_in,
+                    "signs_list must have shape [n_shards, padded_in]");
+        n_shards = signs.size(0);
+    } else {
+        TORCH_CHECK(signs.numel() == padded_in,
+                    "signs_in length must match padded_in");
+    }
+
+    const bool has_residual = residual.defined() && residual.numel() > 0;
+    if (has_residual) {
+        TORCH_CHECK(residual.is_cuda(), "residual must be a CUDA tensor");
+        TORCH_CHECK(residual.sizes() == x.sizes(),
+                    "residual shape must match x shape");
+    }
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+    auto x_c = x.contiguous();
+    auto w_c = norm_weight.contiguous();
+    auto s_c = signs.contiguous();
+    torch::Tensor res_c;
+    const void* res_ptr = nullptr;
+    int res_dtype_code = 0;
+    if (has_residual) {
+        res_c = residual.contiguous();
+        res_ptr = res_c.data_ptr();
+        res_dtype_code = v2_scalar_type_to_code(res_c.scalar_type());
+    }
+
+    std::vector<int64_t> out_sizes;
+    if (multi_shard) {
+        out_sizes.push_back(n_shards);
+    }
+    out_sizes.insert(out_sizes.end(), x_c.sizes().begin(), x_c.sizes().end());
+    out_sizes.back() = padded_in;
+
+    auto x_rot = torch::empty(out_sizes, x_c.options().dtype(torch::kFloat32));
+    auto updated_res = torch::empty_like(x_c);
+
+    const int64_t batch_m = x_c.numel() / in_features;
+    if (batch_m == 0 || n_shards == 0) {
+        if (batch_m > 0 && n_shards == 0) {
+            if (has_residual) {
+                updated_res.copy_(x_c + res_c.to(x_c.scalar_type()));
+            } else {
+                updated_res.copy_(x_c);
+            }
+        }
+        return std::make_tuple(x_rot, updated_res);
+    }
+
+    const int n_groups = static_cast<int>(padded_in / subspace_dim);
+    const int w_dtype_code = v2_scalar_type_to_code(w_c.scalar_type());
+    const float eps_f = static_cast<float>(eps);
+    const float offset_f = static_cast<float>(weight_offset);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    if (x_c.scalar_type() == torch::kFloat32) {
+        dispatch_res_rmsnorm_fwht_sign<float>(
+            x_c.data_ptr<float>(), res_ptr, w_c.data_ptr(), s_c,
+            x_rot.data_ptr<float>(), updated_res.data_ptr<float>(),
+            batch_m, static_cast<int>(in_features), static_cast<int>(padded_in),
+            n_groups, static_cast<int>(n_shards), res_dtype_code, w_dtype_code,
+            eps_f, offset_f, subspace_dim, stream);
+    } else if (x_c.scalar_type() == torch::kFloat16) {
+        dispatch_res_rmsnorm_fwht_sign<__half>(
+            reinterpret_cast<const __half*>(x_c.data_ptr<at::Half>()),
+            res_ptr, w_c.data_ptr(), s_c,
+            x_rot.data_ptr<float>(),
+            reinterpret_cast<__half*>(updated_res.data_ptr<at::Half>()),
+            batch_m, static_cast<int>(in_features), static_cast<int>(padded_in),
+            n_groups, static_cast<int>(n_shards), res_dtype_code, w_dtype_code,
+            eps_f, offset_f, subspace_dim, stream);
+    } else if (x_c.scalar_type() == torch::kBFloat16) {
+        dispatch_res_rmsnorm_fwht_sign<__nv_bfloat16>(
+            reinterpret_cast<const __nv_bfloat16*>(x_c.data_ptr<at::BFloat16>()),
+            res_ptr, w_c.data_ptr(), s_c,
+            x_rot.data_ptr<float>(),
+            reinterpret_cast<__nv_bfloat16*>(updated_res.data_ptr<at::BFloat16>()),
+            batch_m, static_cast<int>(in_features), static_cast<int>(padded_in),
+            n_groups, static_cast<int>(n_shards), res_dtype_code, w_dtype_code,
+            eps_f, offset_f, subspace_dim, stream);
+    } else {
+        TORCH_CHECK(false, "x must be float32, float16, or bfloat16");
+    }
+
+    return std::make_tuple(x_rot, updated_res);
+}
+
+std::tuple<torch::Tensor, torch::Tensor> loom_cuda_residual_rmsnorm_fwht(
+    torch::Tensor x,
+    torch::Tensor residual,
+    torch::Tensor norm_weight,
+    torch::Tensor signs_in,
+    double eps,
+    int64_t padded_in,
+    int64_t subspace_dim,
+    double weight_offset) {
+    return residual_rmsnorm_fwht_impl(
+        x, residual, norm_weight, signs_in,
+        eps, padded_in, subspace_dim, weight_offset, false);
+}
+
+std::tuple<torch::Tensor, torch::Tensor> loom_cuda_residual_rmsnorm_fwht_multi(
+    torch::Tensor x,
+    torch::Tensor residual,
+    torch::Tensor norm_weight,
+    torch::Tensor signs_list,
+    double eps,
+    int64_t padded_in,
+    int64_t subspace_dim,
+    double weight_offset) {
+    return residual_rmsnorm_fwht_impl(
+        x, residual, norm_weight, signs_list,
+        eps, padded_in, subspace_dim, weight_offset, true);
+}
+
+// ===========================================================================
+// Kernel 4: loom_cuda_swiglu_fwht & loom_cuda_swiglu_packed_fwht
+//   Fused silu(gate) * up + zero-pad + signs_in + warp-butterfly FWHT.
+//   0 shared memory, 1 warp per (m, g) subspace block.
+//   Supports separate (gate [..., I], up [..., I]) or packed gate_up [..., 2*I]
+//   (when up is empty or via loom_cuda_swiglu_packed_fwht).
+// ===========================================================================
+
+__device__ __forceinline__ float silu_mul_f32(float g, float u) {
+    return (g / (1.0f + expf(-g))) * u;
+}
+
+template <typename InT, typename SignT, int SUBSPACE_DIM, bool PACKED>
+__global__ void swiglu_fwht_kernel(
+    const InT* __restrict__ gate_ptr,
+    const InT* __restrict__ up_ptr,
+    const SignT* __restrict__ signs_in,
+    float* __restrict__ x_out,
+    int64_t total_groups,
+    int inter_dim,
+    int padded_in,
+    int n_groups) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp_in_blk = tid >> 5;
+    const int warps_per_blk = static_cast<int>(blockDim.x) >> 5;
+    const int64_t grp_global =
+        static_cast<int64_t>(blockIdx.x) * warps_per_blk + warp_in_blk;
+    if (grp_global >= total_groups) {
+        return;
+    }
+
+    const int64_t m = grp_global / n_groups;
+    const int g = static_cast<int>(grp_global - m * n_groups);
+    const int group_col = g * SUBSPACE_DIM;
+    const int64_t out_off = m * static_cast<int64_t>(padded_in) + group_col;
+
+    const InT* row_gate;
+    const InT* row_up;
+    if constexpr (PACKED) {
+        row_gate = gate_ptr + m * static_cast<int64_t>(inter_dim * 2);
+        row_up = row_gate + inter_dim;
+    } else {
+        row_gate = gate_ptr + m * static_cast<int64_t>(inter_dim);
+        row_up = up_ptr + m * static_cast<int64_t>(inter_dim);
+    }
+
+    if constexpr (SUBSPACE_DIM == 64) {
+        const int c0 = group_col + lane * 2;
+        const int c1 = c0 + 1;
+        float v0 = (c0 < inter_dim)
+            ? (silu_mul_f32(v2_to_f32(row_gate[c0]), v2_to_f32(row_up[c0])) *
+               v2_to_f32(signs_in[c0]))
+            : 0.0f;
+        float v1 = (c1 < inter_dim)
+            ? (silu_mul_f32(v2_to_f32(row_gate[c1]), v2_to_f32(row_up[c1])) *
+               v2_to_f32(signs_in[c1]))
+            : 0.0f;
+        v2_fwht_64(v0, v1, lane);
+        reinterpret_cast<float2*>(x_out + out_off)[lane] = make_float2(v0, v1);
+    } else {
+        const int c0 = group_col + lane * 4;
+        float v0 = (c0 + 0 < inter_dim)
+            ? (silu_mul_f32(v2_to_f32(row_gate[c0 + 0]), v2_to_f32(row_up[c0 + 0])) *
+               v2_to_f32(signs_in[c0 + 0]))
+            : 0.0f;
+        float v1 = (c0 + 1 < inter_dim)
+            ? (silu_mul_f32(v2_to_f32(row_gate[c0 + 1]), v2_to_f32(row_up[c0 + 1])) *
+               v2_to_f32(signs_in[c0 + 1]))
+            : 0.0f;
+        float v2 = (c0 + 2 < inter_dim)
+            ? (silu_mul_f32(v2_to_f32(row_gate[c0 + 2]), v2_to_f32(row_up[c0 + 2])) *
+               v2_to_f32(signs_in[c0 + 2]))
+            : 0.0f;
+        float v3 = (c0 + 3 < inter_dim)
+            ? (silu_mul_f32(v2_to_f32(row_gate[c0 + 3]), v2_to_f32(row_up[c0 + 3])) *
+               v2_to_f32(signs_in[c0 + 3]))
+            : 0.0f;
+        v2_fwht_128(v0, v1, v2, v3, lane);
+        reinterpret_cast<float4*>(x_out + out_off)[lane] =
+            make_float4(v0, v1, v2, v3);
+    }
+}
+
+template <typename InT, typename SignT, bool PACKED>
+static void dispatch_swiglu_fwht_dim(
+    const InT* gate_ptr,
+    const InT* up_ptr,
+    const SignT* s_ptr,
+    float* out_ptr,
+    int64_t total_groups,
+    int inter_dim,
+    int padded_in,
+    int n_groups,
+    int64_t subspace_dim,
+    cudaStream_t stream) {
+    const int threads = (total_groups <= 256) ? 32 : 128;
+    const int warps_per_blk = threads >> 5;
+    const int grid = static_cast<int>((total_groups + warps_per_blk - 1) / warps_per_blk);
+
+    if (subspace_dim == 128) {
+        swiglu_fwht_kernel<InT, SignT, 128, PACKED><<<grid, threads, 0, stream>>>(
+            gate_ptr, up_ptr, s_ptr, out_ptr,
+            total_groups, inter_dim, padded_in, n_groups);
+    } else {
+        swiglu_fwht_kernel<InT, SignT, 64, PACKED><<<grid, threads, 0, stream>>>(
+            gate_ptr, up_ptr, s_ptr, out_ptr,
+            total_groups, inter_dim, padded_in, n_groups);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template <typename InT, bool PACKED>
+static void dispatch_swiglu_fwht_sign(
+    const InT* gate_ptr,
+    const InT* up_ptr,
+    const torch::Tensor& signs_in,
+    float* out_ptr,
+    int64_t total_groups,
+    int inter_dim,
+    int padded_in,
+    int n_groups,
+    int64_t subspace_dim,
+    cudaStream_t stream) {
+    if (signs_in.scalar_type() == torch::kChar) {
+        dispatch_swiglu_fwht_dim<InT, int8_t, PACKED>(
+            gate_ptr, up_ptr, signs_in.data_ptr<int8_t>(), out_ptr,
+            total_groups, inter_dim, padded_in, n_groups, subspace_dim, stream);
+    } else if (signs_in.scalar_type() == torch::kFloat32) {
+        dispatch_swiglu_fwht_dim<InT, float, PACKED>(
+            gate_ptr, up_ptr, signs_in.data_ptr<float>(), out_ptr,
+            total_groups, inter_dim, padded_in, n_groups, subspace_dim, stream);
+    } else {
+        TORCH_CHECK(false, "signs_in must be int8 or float32");
+    }
+}
+
+torch::Tensor loom_cuda_swiglu_fwht(
+    torch::Tensor gate,
+    torch::Tensor up,
+    torch::Tensor signs_in,
+    int64_t padded_in,
+    int64_t subspace_dim) {
+    TORCH_CHECK(gate.is_cuda(), "gate must be a CUDA tensor");
+    TORCH_CHECK(signs_in.is_cuda(), "signs_in must be a CUDA tensor");
+    TORCH_CHECK(gate.dim() >= 1, "gate must have at least 1 dimension");
+    TORCH_CHECK(subspace_dim == 64 || subspace_dim == 128,
+                "subspace_dim must be 64 or 128");
+
+    const bool packed =
+        (!up.defined() || (up.numel() == 0 && up.sizes() != gate.sizes()));
+    int64_t inter_dim = 0;
+    if (packed) {
+        TORCH_CHECK((gate.size(-1) & 1) == 0,
+                    "packed gate_up last dim must be even (2 * inter_dim)");
+        inter_dim = gate.size(-1) / 2;
+    } else {
+        TORCH_CHECK(up.is_cuda(), "up must be a CUDA tensor");
+        TORCH_CHECK(up.sizes() == gate.sizes(), "up shape must match gate shape");
+        TORCH_CHECK(up.scalar_type() == gate.scalar_type(),
+                    "up dtype must match gate dtype");
+        inter_dim = gate.size(-1);
+    }
+
+    TORCH_CHECK(inter_dim > 0, "inter_dim must be positive");
+    TORCH_CHECK(padded_in >= inter_dim, "padded_in must be >= inter_dim");
+    TORCH_CHECK(padded_in % subspace_dim == 0,
+                "padded_in must be divisible by subspace_dim");
+    TORCH_CHECK(signs_in.numel() == padded_in,
+                "signs_in length must match padded_in");
+
+    c10::cuda::CUDAGuard device_guard(gate.device());
+    auto gate_c = gate.contiguous();
+    auto s_c = signs_in.contiguous();
+    torch::Tensor up_c;
+    if (!packed) {
+        up_c = up.contiguous();
+    }
+
+    std::vector<int64_t> out_sizes(gate_c.sizes().begin(), gate_c.sizes().end());
+    out_sizes.back() = padded_in;
+    auto out = torch::empty(out_sizes, gate_c.options().dtype(torch::kFloat32));
+
+    const int64_t last_dim = gate_c.size(-1);
+    const int64_t batch_m = gate_c.numel() / last_dim;
+    if (batch_m == 0) {
+        return out;
+    }
+
+    const int n_groups = static_cast<int>(padded_in / subspace_dim);
+    const int64_t total_groups = batch_m * n_groups;
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    if (packed) {
+        if (gate_c.scalar_type() == torch::kFloat32) {
+            dispatch_swiglu_fwht_sign<float, true>(
+                gate_c.data_ptr<float>(), nullptr, s_c, out.data_ptr<float>(),
+                total_groups, static_cast<int>(inter_dim), static_cast<int>(padded_in),
+                n_groups, subspace_dim, stream);
+        } else if (gate_c.scalar_type() == torch::kFloat16) {
+            dispatch_swiglu_fwht_sign<__half, true>(
+                reinterpret_cast<const __half*>(gate_c.data_ptr<at::Half>()),
+                nullptr, s_c, out.data_ptr<float>(),
+                total_groups, static_cast<int>(inter_dim), static_cast<int>(padded_in),
+                n_groups, subspace_dim, stream);
+        } else if (gate_c.scalar_type() == torch::kBFloat16) {
+            dispatch_swiglu_fwht_sign<__nv_bfloat16, true>(
+                reinterpret_cast<const __nv_bfloat16*>(gate_c.data_ptr<at::BFloat16>()),
+                nullptr, s_c, out.data_ptr<float>(),
+                total_groups, static_cast<int>(inter_dim), static_cast<int>(padded_in),
+                n_groups, subspace_dim, stream);
+        } else {
+            TORCH_CHECK(false, "gate must be float32, float16, or bfloat16");
+        }
+    } else {
+        if (gate_c.scalar_type() == torch::kFloat32) {
+            dispatch_swiglu_fwht_sign<float, false>(
+                gate_c.data_ptr<float>(), up_c.data_ptr<float>(),
+                s_c, out.data_ptr<float>(),
+                total_groups, static_cast<int>(inter_dim), static_cast<int>(padded_in),
+                n_groups, subspace_dim, stream);
+        } else if (gate_c.scalar_type() == torch::kFloat16) {
+            dispatch_swiglu_fwht_sign<__half, false>(
+                reinterpret_cast<const __half*>(gate_c.data_ptr<at::Half>()),
+                reinterpret_cast<const __half*>(up_c.data_ptr<at::Half>()),
+                s_c, out.data_ptr<float>(),
+                total_groups, static_cast<int>(inter_dim), static_cast<int>(padded_in),
+                n_groups, subspace_dim, stream);
+        } else if (gate_c.scalar_type() == torch::kBFloat16) {
+            dispatch_swiglu_fwht_sign<__nv_bfloat16, false>(
+                reinterpret_cast<const __nv_bfloat16*>(gate_c.data_ptr<at::BFloat16>()),
+                reinterpret_cast<const __nv_bfloat16*>(up_c.data_ptr<at::BFloat16>()),
+                s_c, out.data_ptr<float>(),
+                total_groups, static_cast<int>(inter_dim), static_cast<int>(padded_in),
+                n_groups, subspace_dim, stream);
+        } else {
+            TORCH_CHECK(false, "gate must be float32, float16, or bfloat16");
+        }
+    }
+
+    return out;
+}
+
+torch::Tensor loom_cuda_swiglu_packed_fwht(
+    torch::Tensor gate_up,
+    torch::Tensor signs_in,
+    int64_t padded_in,
+    int64_t subspace_dim) {
+    return loom_cuda_swiglu_fwht(
+        gate_up, torch::Tensor(), signs_in, padded_in, subspace_dim);
+}
+
+}  // namespace loom_v2

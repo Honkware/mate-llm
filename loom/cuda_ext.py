@@ -109,8 +109,16 @@ def is_available() -> bool:
 
 
 def _cache_build_dir() -> Path:
-    src_bytes = _CSRC_PATH.read_bytes()
-    src_hash = hashlib.sha256(src_bytes).hexdigest()[:16]
+    hasher = hashlib.sha256()
+    for p in (
+        _CSRC_PATH,
+        _CSRC_PATH.parent / "loom_gemv_v2.cuh",
+        _CSRC_PATH.parent / "loom_kv_v2.cuh",
+    ):
+        if p.is_file():
+            hasher.update(p.name.encode("ascii"))
+            hasher.update(p.read_bytes())
+    src_hash = hasher.hexdigest()[:16]
     cuda_ver = str(torch.version.cuda or "nocuda").replace(".", "_")
     torch_ver = str(torch.__version__).split("+")[0].replace(".", "_")
     arch_tag = "auto"
@@ -143,6 +151,7 @@ def get_cuda_ext() -> Any:
         _EXT_MOD = load(
             name="loom_cuda_ext_native",
             sources=[str(_CSRC_PATH)],
+            extra_include_paths=[str(_CSRC_PATH.parent)],
             build_directory=str(build_dir),
             extra_cflags=["-O3"],
             extra_cuda_cflags=["-O3", "--expt-relaxed-constexpr"],
@@ -531,13 +540,873 @@ def rmsnorm_fwht(
     )
 
 
+# ---------------------------------------------------------------------------
+# Speed-of-Light v2 custom_op registrations (CUDAGraph + torch.compile safe)
+# ---------------------------------------------------------------------------
+
+_Q4_LUT_CACHE: dict[int, torch.Tensor] = {}
+
+
+@torch.library.custom_op("loom::trellis_gemv_v2", mutates_args=())
+def _op_trellis_gemv_v2(
+    x_rot: torch.Tensor,
+    packed: torch.Tensor,
+    tile_scales: torch.Tensor,
+    lut_f32: torch.Tensor,
+    out_features: int,
+    padded_in: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    subspace_dim: int,
+    out_dtype_code: int,
+) -> torch.Tensor:
+    ext = get_cuda_ext()
+    return ext.loom_cuda_trellis_gemv_v2(
+        x_rot,
+        packed,
+        tile_scales,
+        lut_f32,
+        int(out_features),
+        int(padded_in),
+        int(bits),
+        int(trellis_depth),
+        int(a0),
+        int(a1),
+        int(subspace_dim),
+        int(out_dtype_code),
+    )
+
+
+@_op_trellis_gemv_v2.register_fake
+def _fake_trellis_gemv_v2(
+    x_rot: torch.Tensor,
+    packed: torch.Tensor,
+    tile_scales: torch.Tensor,
+    lut_f32: torch.Tensor,
+    out_features: int,
+    padded_in: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    subspace_dim: int,
+    out_dtype_code: int,
+) -> torch.Tensor:
+    return torch.empty(
+        (x_rot.shape[0], out_features),
+        dtype=code_to_dtype(int(out_dtype_code)),
+        device=x_rot.device,
+    )
+
+
+@torch.library.custom_op("loom::trellis_gemv_tc", mutates_args=())
+def _op_trellis_gemv_tc(
+    x_rot: torch.Tensor,
+    packed: torch.Tensor,
+    tile_scales: torch.Tensor,
+    lut_f32: torch.Tensor,
+    out_features: int,
+    padded_in: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    subspace_dim: int,
+    out_dtype_code: int,
+) -> torch.Tensor:
+    ext = get_cuda_ext()
+    return ext.loom_cuda_trellis_gemv_tc(
+        x_rot,
+        packed,
+        tile_scales,
+        lut_f32,
+        int(out_features),
+        int(padded_in),
+        int(bits),
+        int(trellis_depth),
+        int(a0),
+        int(a1),
+        int(subspace_dim),
+        int(out_dtype_code),
+    )
+
+
+@_op_trellis_gemv_tc.register_fake
+def _fake_trellis_gemv_tc(
+    x_rot: torch.Tensor,
+    packed: torch.Tensor,
+    tile_scales: torch.Tensor,
+    lut_f32: torch.Tensor,
+    out_features: int,
+    padded_in: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    subspace_dim: int,
+    out_dtype_code: int,
+) -> torch.Tensor:
+    return torch.empty(
+        (x_rot.shape[0], out_features),
+        dtype=code_to_dtype(int(out_dtype_code)),
+        device=x_rot.device,
+    )
+
+
+@torch.library.custom_op("loom::residual_rmsnorm_fwht", mutates_args=())
+def _op_residual_rmsnorm_fwht(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    signs_in: torch.Tensor,
+    eps: float,
+    padded_in: int,
+    subspace_dim: int,
+    weight_offset: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    ext = get_cuda_ext()
+    return ext.loom_cuda_residual_rmsnorm_fwht(
+        x,
+        residual,
+        norm_weight,
+        signs_in,
+        float(eps),
+        int(padded_in),
+        int(subspace_dim),
+        float(weight_offset),
+    )
+
+
+@_op_residual_rmsnorm_fwht.register_fake
+def _fake_residual_rmsnorm_fwht(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    signs_in: torch.Tensor,
+    eps: float,
+    padded_in: int,
+    subspace_dim: int,
+    weight_offset: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out_shape = (*x.shape[:-1], int(padded_in))
+    return (
+        torch.empty(out_shape, dtype=torch.float32, device=x.device),
+        torch.empty(x.shape, dtype=x.dtype, device=x.device),
+    )
+
+
+@torch.library.custom_op("loom::residual_rmsnorm_fwht_multi", mutates_args=())
+def _op_residual_rmsnorm_fwht_multi(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    signs_list: torch.Tensor,
+    eps: float,
+    padded_in: int,
+    subspace_dim: int,
+    weight_offset: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    ext = get_cuda_ext()
+    return ext.loom_cuda_residual_rmsnorm_fwht_multi(
+        x,
+        residual,
+        norm_weight,
+        signs_list,
+        float(eps),
+        int(padded_in),
+        int(subspace_dim),
+        float(weight_offset),
+    )
+
+
+@_op_residual_rmsnorm_fwht_multi.register_fake
+def _fake_residual_rmsnorm_fwht_multi(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    signs_list: torch.Tensor,
+    eps: float,
+    padded_in: int,
+    subspace_dim: int,
+    weight_offset: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out_shape = (int(signs_list.shape[0]), *x.shape[:-1], int(padded_in))
+    return (
+        torch.empty(out_shape, dtype=torch.float32, device=x.device),
+        torch.empty(x.shape, dtype=x.dtype, device=x.device),
+    )
+
+
+@torch.library.custom_op("loom::swiglu_fwht", mutates_args=())
+def _op_swiglu_fwht(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    signs_in: torch.Tensor,
+    padded_in: int,
+    subspace_dim: int,
+) -> torch.Tensor:
+    ext = get_cuda_ext()
+    return ext.loom_cuda_swiglu_fwht(
+        gate,
+        up,
+        signs_in,
+        int(padded_in),
+        int(subspace_dim),
+    )
+
+
+@_op_swiglu_fwht.register_fake
+def _fake_swiglu_fwht(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    signs_in: torch.Tensor,
+    padded_in: int,
+    subspace_dim: int,
+) -> torch.Tensor:
+    return torch.empty((*gate.shape[:-1], int(padded_in)), dtype=torch.float32, device=gate.device)
+
+
+@torch.library.custom_op("loom::e8_decode_attn_v2", mutates_args=())
+def _op_e8_decode_attn_v2(
+    q_in: torch.Tensor,
+    k_packed: torch.Tensor,
+    k_rms: torch.Tensor,
+    v_packed: torch.Tensor,
+    v_rms: torch.Tensor,
+    betas_k: torch.Tensor,
+    betas_v: torch.Tensor,
+    seq_len: torch.Tensor,
+    q_k: int,
+    bpb_k: int,
+    q_v: int,
+    bpb_v: int,
+    attn_scale: float,
+    pos_tensor: Optional[torch.Tensor],
+    q4_lut: Optional[torch.Tensor],
+    quats_k: Optional[torch.Tensor],
+    quats_v: Optional[torch.Tensor],
+    partial_out: Optional[torch.Tensor],
+    partial_m: Optional[torch.Tensor],
+    partial_l: Optional[torch.Tensor],
+    seq_len_hint: int,
+    max_splits: int,
+) -> torch.Tensor:
+    ext = get_cuda_ext()
+    return ext.loom_cuda_e8_decode_attn_v2(
+        q_in,
+        k_packed,
+        k_rms,
+        v_packed,
+        v_rms,
+        betas_k,
+        betas_v,
+        seq_len,
+        int(q_k),
+        int(bpb_k),
+        int(q_v),
+        int(bpb_v),
+        float(attn_scale),
+        pos_tensor,
+        q4_lut,
+        quats_k,
+        quats_v,
+        partial_out,
+        partial_m,
+        partial_l,
+        int(seq_len_hint),
+        int(max_splits),
+    )
+
+
+@_op_e8_decode_attn_v2.register_fake
+def _fake_e8_decode_attn_v2(
+    q_in: torch.Tensor,
+    k_packed: torch.Tensor,
+    k_rms: torch.Tensor,
+    v_packed: torch.Tensor,
+    v_rms: torch.Tensor,
+    betas_k: torch.Tensor,
+    betas_v: torch.Tensor,
+    seq_len: torch.Tensor,
+    q_k: int,
+    bpb_k: int,
+    q_v: int,
+    bpb_v: int,
+    attn_scale: float,
+    pos_tensor: Optional[torch.Tensor],
+    q4_lut: Optional[torch.Tensor],
+    quats_k: Optional[torch.Tensor],
+    quats_v: Optional[torch.Tensor],
+    partial_out: Optional[torch.Tensor],
+    partial_m: Optional[torch.Tensor],
+    partial_l: Optional[torch.Tensor],
+    seq_len_hint: int,
+    max_splits: int,
+) -> torch.Tensor:
+    return torch.empty(q_in.shape, dtype=torch.float32, device=q_in.device)
+
+
+@torch.library.custom_op(
+    "loom::qk_norm_rope_e8_pack",
+    mutates_args=("k_packed", "k_rms", "v_packed", "v_rms"),
+)
+def _op_qk_norm_rope_e8_pack(
+    q_in: torch.Tensor,
+    k_in: torch.Tensor,
+    v_in: torch.Tensor,
+    q_norm_w: Optional[torch.Tensor],
+    k_norm_w: Optional[torch.Tensor],
+    cos_cache: torch.Tensor,
+    sin_cache: torch.Tensor,
+    pos_t: torch.Tensor,
+    quats_k: torch.Tensor,
+    quats_v: torch.Tensor,
+    betas_k: torch.Tensor,
+    betas_v: torch.Tensor,
+    k_packed: torch.Tensor,
+    k_rms: torch.Tensor,
+    v_packed: torch.Tensor,
+    v_rms: torch.Tensor,
+    q_k: int,
+    bpb_k: int,
+    q_v: int,
+    bpb_v: int,
+    norm_eps: float,
+    weight_offset: float,
+    rotate_q: bool,
+    q4_lut: Optional[torch.Tensor],
+) -> torch.Tensor:
+    ext = get_cuda_ext()
+    return ext.loom_cuda_qk_norm_rope_e8_pack(
+        q_in,
+        k_in,
+        v_in,
+        q_norm_w,
+        k_norm_w,
+        cos_cache,
+        sin_cache,
+        pos_t,
+        quats_k,
+        quats_v,
+        betas_k,
+        betas_v,
+        k_packed,
+        k_rms,
+        v_packed,
+        v_rms,
+        int(q_k),
+        int(bpb_k),
+        int(q_v),
+        int(bpb_v),
+        float(norm_eps),
+        float(weight_offset),
+        bool(rotate_q),
+        q4_lut,
+        None,
+    )
+
+
+@_op_qk_norm_rope_e8_pack.register_fake
+def _fake_qk_norm_rope_e8_pack(
+    q_in: torch.Tensor,
+    k_in: torch.Tensor,
+    v_in: torch.Tensor,
+    q_norm_w: Optional[torch.Tensor],
+    k_norm_w: Optional[torch.Tensor],
+    cos_cache: torch.Tensor,
+    sin_cache: torch.Tensor,
+    pos_t: torch.Tensor,
+    quats_k: torch.Tensor,
+    quats_v: torch.Tensor,
+    betas_k: torch.Tensor,
+    betas_v: torch.Tensor,
+    k_packed: torch.Tensor,
+    k_rms: torch.Tensor,
+    v_packed: torch.Tensor,
+    v_rms: torch.Tensor,
+    q_k: int,
+    bpb_k: int,
+    q_v: int,
+    bpb_v: int,
+    norm_eps: float,
+    weight_offset: float,
+    rotate_q: bool,
+    q4_lut: Optional[torch.Tensor],
+) -> torch.Tensor:
+    b_sz, m_tok, h_q, head_dim = q_in.shape
+    padded_d = 1
+    while padded_d < head_dim:
+        padded_d <<= 1
+    if padded_d < 8:
+        padded_d = 8
+    return torch.empty((b_sz, h_q, m_tok, padded_d), dtype=torch.float32, device=q_in.device)
+
+
+@torch.library.custom_op("loom::kvarn_decode_attn", mutates_args=())
+def _op_kvarn_decode_attn(
+    q_in: torch.Tensor,
+    k_packed: torch.Tensor,
+    k_s_abs: torch.Tensor,
+    k_z_abs: torch.Tensor,
+    k_s2: torch.Tensor,
+    v_packed: torch.Tensor,
+    v_s_abs: torch.Tensor,
+    v_z_abs: torch.Tensor,
+    v_s2: torch.Tensor,
+    k_sink: Optional[torch.Tensor],
+    v_sink: Optional[torch.Tensor],
+    k_tail: Optional[torch.Tensor],
+    v_tail: Optional[torch.Tensor],
+    seq_len: torch.Tensor,
+    k_bits: int,
+    v_bits: int,
+    tile_size: int,
+    max_seq_len: int,
+    attn_scale: float,
+    bypass_quant: bool,
+    pos_tensor: Optional[torch.Tensor],
+    partial_out: Optional[torch.Tensor],
+    partial_m: Optional[torch.Tensor],
+    partial_l: Optional[torch.Tensor],
+    seq_len_hint: int,
+    max_splits: int,
+) -> torch.Tensor:
+    ext = get_cuda_ext()
+    return ext.loom_cuda_kvarn_decode_attn(
+        q_in,
+        k_packed,
+        k_s_abs,
+        k_z_abs,
+        k_s2,
+        v_packed,
+        v_s_abs,
+        v_z_abs,
+        v_s2,
+        k_sink,
+        v_sink,
+        k_tail,
+        v_tail,
+        seq_len,
+        int(k_bits),
+        int(v_bits),
+        int(tile_size),
+        int(max_seq_len),
+        float(attn_scale),
+        bool(bypass_quant),
+        pos_tensor,
+        partial_out,
+        partial_m,
+        partial_l,
+        int(seq_len_hint),
+        int(max_splits),
+    )
+
+
+@_op_kvarn_decode_attn.register_fake
+def _fake_kvarn_decode_attn(
+    q_in: torch.Tensor,
+    k_packed: torch.Tensor,
+    k_s_abs: torch.Tensor,
+    k_z_abs: torch.Tensor,
+    k_s2: torch.Tensor,
+    v_packed: torch.Tensor,
+    v_s_abs: torch.Tensor,
+    v_z_abs: torch.Tensor,
+    v_s2: torch.Tensor,
+    k_sink: Optional[torch.Tensor],
+    v_sink: Optional[torch.Tensor],
+    k_tail: Optional[torch.Tensor],
+    v_tail: Optional[torch.Tensor],
+    seq_len: torch.Tensor,
+    k_bits: int,
+    v_bits: int,
+    tile_size: int,
+    max_seq_len: int,
+    attn_scale: float,
+    bypass_quant: bool,
+    pos_tensor: Optional[torch.Tensor],
+    partial_out: Optional[torch.Tensor],
+    partial_m: Optional[torch.Tensor],
+    partial_l: Optional[torch.Tensor],
+    seq_len_hint: int,
+    max_splits: int,
+) -> torch.Tensor:
+    return torch.empty(q_in.shape, dtype=torch.float32, device=q_in.device)
+
+
+def trellis_gemv_v2(
+    x_rot: torch.Tensor,
+    packed: torch.Tensor,
+    tile_scales: torch.Tensor,
+    lut_f32: torch.Tensor,
+    out_features: int,
+    padded_in: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    subspace_dim: int = 128,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """SMEM-LUT + 2-stage cp.async + capped Split-K trellis GEMV v2 on CUDA."""
+    orig_shape = x_rot.shape
+    x_2d = x_rot if x_rot.ndim == 2 else x_rot.reshape(-1, padded_in)
+    code = dtype_to_code(torch.float32 if out_dtype is None else out_dtype)
+    y_2d = torch.ops.loom.trellis_gemv_v2(
+        x_2d,
+        packed,
+        tile_scales,
+        lut_f32,
+        int(out_features),
+        int(padded_in),
+        int(bits),
+        int(trellis_depth),
+        int(a0),
+        int(a1),
+        int(subspace_dim),
+        int(code),
+    )
+    if len(orig_shape) == 2:
+        return y_2d
+    return y_2d.reshape(*orig_shape[:-1], out_features)
+
+
+def trellis_gemv_tc(
+    x_rot: torch.Tensor,
+    packed: torch.Tensor,
+    tile_scales: torch.Tensor,
+    lut_f32: torch.Tensor,
+    out_features: int,
+    padded_in: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    subspace_dim: int = 128,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Zero-spill swap-AB m16n8k16 Tensor-Core trellis GEMV for M=1..8+ on CUDA."""
+    orig_shape = x_rot.shape
+    x_2d = x_rot if x_rot.ndim == 2 else x_rot.reshape(-1, padded_in)
+    code = dtype_to_code(torch.float32 if out_dtype is None else out_dtype)
+    y_2d = torch.ops.loom.trellis_gemv_tc(
+        x_2d,
+        packed,
+        tile_scales,
+        lut_f32,
+        int(out_features),
+        int(padded_in),
+        int(bits),
+        int(trellis_depth),
+        int(a0),
+        int(a1),
+        int(subspace_dim),
+        int(code),
+    )
+    if len(orig_shape) == 2:
+        return y_2d
+    return y_2d.reshape(*orig_shape[:-1], out_features)
+
+
+def residual_rmsnorm_fwht(
+    x: torch.Tensor,
+    residual: torch.Tensor | None,
+    norm_weight: torch.Tensor,
+    signs_in: torch.Tensor,
+    eps: float = 1e-6,
+    padded_in: int | None = None,
+    subspace_dim: int = 128,
+    weight_offset: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused residual add + RMSNorm (with optional offset) + pad + signed FWHT on CUDA."""
+    res_t = residual if residual is not None else torch.empty(0, device=x.device, dtype=x.dtype)
+    pad_in = int(signs_in.shape[-1]) if padded_in is None else int(padded_in)
+    return torch.ops.loom.residual_rmsnorm_fwht(
+        x,
+        res_t,
+        norm_weight,
+        signs_in,
+        float(eps),
+        pad_in,
+        int(subspace_dim),
+        float(weight_offset),
+    )
+
+
+def residual_rmsnorm_fwht_multi(
+    x: torch.Tensor,
+    residual: torch.Tensor | None,
+    norm_weight: torch.Tensor,
+    signs_list: torch.Tensor,
+    eps: float = 1e-6,
+    padded_in: int | None = None,
+    subspace_dim: int = 128,
+    weight_offset: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Multi-shard fused residual add + RMSNorm + pad + signed FWHT on CUDA."""
+    res_t = residual if residual is not None else torch.empty(0, device=x.device, dtype=x.dtype)
+    pad_in = int(signs_list.shape[-1]) if padded_in is None else int(padded_in)
+    return torch.ops.loom.residual_rmsnorm_fwht_multi(
+        x,
+        res_t,
+        norm_weight,
+        signs_list,
+        float(eps),
+        pad_in,
+        int(subspace_dim),
+        float(weight_offset),
+    )
+
+
+def swiglu_fwht(
+    gate: torch.Tensor,
+    up: torch.Tensor | None,
+    signs_in: torch.Tensor,
+    padded_in: int | None = None,
+    subspace_dim: int = 128,
+) -> torch.Tensor:
+    """Fused SwiGLU + zero-pad + signed FWHT on CUDA (separate gate/up or packed gate_up)."""
+    up_t = up if up is not None else torch.empty(0, device=gate.device, dtype=gate.dtype)
+    pad_in = int(signs_in.shape[-1]) if padded_in is None else int(padded_in)
+    return torch.ops.loom.swiglu_fwht(
+        gate,
+        up_t,
+        signs_in,
+        pad_in,
+        int(subspace_dim),
+    )
+
+
+def swiglu_packed_fwht(
+    gate_up: torch.Tensor,
+    signs_in: torch.Tensor,
+    padded_in: int | None = None,
+    subspace_dim: int = 128,
+) -> torch.Tensor:
+    """Fused packed [..., 2*I] gate_up SwiGLU + zero-pad + signed FWHT on CUDA."""
+    return swiglu_fwht(gate_up, None, signs_in, padded_in=padded_in, subspace_dim=subspace_dim)
+
+
+def get_e8_q4_lut(device: torch.device | int | None = None) -> torch.Tensor:
+    """Return cached 512 KB L2-resident int8[65536, 8] LUT (2*v_hat) for q=4 E8 on CUDA."""
+    if isinstance(device, torch.device):
+        dev_idx = 0 if device.index is None else int(device.index)
+    elif isinstance(device, int):
+        dev_idx = int(device)
+    else:
+        dev_idx = int(torch.cuda.current_device())
+    lut = _Q4_LUT_CACHE.get(dev_idx)
+    if lut is None:
+        ext = get_cuda_ext()
+        lut = ext.loom_cuda_e8_build_q4_lut(dev_idx)
+        _Q4_LUT_CACHE[dev_idx] = lut
+    return lut
+
+
+def e8_decode_attn_v2(
+    q_in: torch.Tensor,
+    k_packed: torch.Tensor,
+    k_rms: torch.Tensor,
+    v_packed: torch.Tensor,
+    v_rms: torch.Tensor,
+    betas: torch.Tensor,
+    seq_len: torch.Tensor | int,
+    q_k: int,
+    bpb_k: int,
+    q_v: int,
+    bpb_v: int,
+    attn_scale: float,
+    v_betas: torch.Tensor | None = None,
+    pos_tensor: torch.Tensor | None = None,
+    q4_lut: torch.Tensor | None = None,
+    quats_k: torch.Tensor | None = None,
+    quats_v: torch.Tensor | None = None,
+    partial_out: torch.Tensor | None = None,
+    partial_m: torch.Tensor | None = None,
+    partial_l: torch.Tensor | None = None,
+    seq_len_hint: int = -1,
+    max_splits: int = 32,
+) -> torch.Tensor:
+    """Templated E8 v2 decode and M_Q=1..8 causal verify attention on CUDA."""
+    if v_betas is not None:
+        betas_k, betas_v = betas, v_betas
+    elif betas.numel() == 16:
+        flat_b = betas.reshape(-1)
+        betas_k, betas_v = flat_b[:8], flat_b[8:16]
+    else:
+        betas_k = betas_v = betas
+
+    if isinstance(seq_len, torch.Tensor):
+        seq_t = seq_len
+    else:
+        seq_t = torch.tensor([int(seq_len)], dtype=torch.int64, device=q_in.device)
+
+    lut = q4_lut
+    if lut is None and (int(q_k) == 4 or int(q_v) == 4):
+        lut = get_e8_q4_lut(q_in.device)
+
+    return torch.ops.loom.e8_decode_attn_v2(
+        q_in,
+        k_packed,
+        k_rms,
+        v_packed,
+        v_rms,
+        betas_k,
+        betas_v,
+        seq_t,
+        int(q_k),
+        int(bpb_k),
+        int(q_v),
+        int(bpb_v),
+        float(attn_scale),
+        pos_tensor,
+        lut,
+        quats_k,
+        quats_v,
+        partial_out,
+        partial_m,
+        partial_l,
+        int(seq_len_hint),
+        int(max_splits),
+    )
+
+
+def qk_norm_rope_e8_pack(
+    q_in: torch.Tensor,
+    k_in: torch.Tensor,
+    v_in: torch.Tensor,
+    q_norm_w: torch.Tensor | None,
+    k_norm_w: torch.Tensor | None,
+    cos_cache: torch.Tensor,
+    sin_cache: torch.Tensor,
+    pos_t: torch.Tensor,
+    quats_k: torch.Tensor,
+    quats_v: torch.Tensor,
+    betas_k: torch.Tensor,
+    betas_v: torch.Tensor,
+    k_packed: torch.Tensor,
+    k_rms: torch.Tensor,
+    v_packed: torch.Tensor,
+    v_rms: torch.Tensor,
+    q_k: int,
+    bpb_k: int,
+    q_v: int,
+    bpb_v: int,
+    norm_eps: float = 1e-6,
+    weight_offset: float = 0.0,
+    rotate_q: bool = True,
+    q4_lut: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Single-launch fused QK-RMSNorm + RoPE + FWHT+SO(4) + E8 K/V pack on CUDA."""
+    return torch.ops.loom.qk_norm_rope_e8_pack(
+        q_in,
+        k_in,
+        v_in,
+        q_norm_w,
+        k_norm_w,
+        cos_cache,
+        sin_cache,
+        pos_t,
+        quats_k,
+        quats_v,
+        betas_k,
+        betas_v,
+        k_packed,
+        k_rms,
+        v_packed,
+        v_rms,
+        int(q_k),
+        int(bpb_k),
+        int(q_v),
+        int(bpb_v),
+        float(norm_eps),
+        float(weight_offset),
+        bool(rotate_q),
+        q4_lut,
+    )
+
+
+def kvarn_decode_attn(
+    q_in: torch.Tensor,
+    k_packed: torch.Tensor,
+    k_s_abs: torch.Tensor,
+    k_z_abs: torch.Tensor,
+    k_s2: torch.Tensor,
+    v_packed: torch.Tensor,
+    v_s_abs: torch.Tensor,
+    v_z_abs: torch.Tensor,
+    v_s2: torch.Tensor,
+    seq_len: torch.Tensor | int,
+    k_bits: int,
+    v_bits: int,
+    tile_size: int,
+    max_seq_len: int,
+    attn_scale: float,
+    k_sink: torch.Tensor | None = None,
+    v_sink: torch.Tensor | None = None,
+    k_tail: torch.Tensor | None = None,
+    v_tail: torch.Tensor | None = None,
+    bypass_quant: bool = False,
+    pos_tensor: torch.Tensor | None = None,
+    partial_out: torch.Tensor | None = None,
+    partial_m: torch.Tensor | None = None,
+    partial_l: torch.Tensor | None = None,
+    seq_len_hint: int = -1,
+    max_splits: int = 32,
+) -> torch.Tensor:
+    """Split-KV GQA KVarN (K4/V2, K4/V4, K2/V2) + FP16 sink/tail decode attention on CUDA."""
+    if isinstance(seq_len, torch.Tensor):
+        seq_t = seq_len
+    else:
+        seq_t = torch.tensor([int(seq_len)], dtype=torch.int64, device=q_in.device)
+    return torch.ops.loom.kvarn_decode_attn(
+        q_in,
+        k_packed,
+        k_s_abs,
+        k_z_abs,
+        k_s2,
+        v_packed,
+        v_s_abs,
+        v_z_abs,
+        v_s2,
+        k_sink,
+        v_sink,
+        k_tail,
+        v_tail,
+        seq_t,
+        int(k_bits),
+        int(v_bits),
+        int(tile_size),
+        int(max_seq_len),
+        float(attn_scale),
+        bool(bypass_quant),
+        pos_tensor,
+        partial_out,
+        partial_m,
+        partial_l,
+        int(seq_len_hint),
+        int(max_splits),
+    )
+
+
 # Direct C++-name aliases for callers matching kernel names verbatim
 loom_cuda_signed_fwht = signed_fwht
 loom_cuda_trellis_gemv = trellis_gemv
+loom_cuda_trellis_gemv_v2 = trellis_gemv_v2
+loom_cuda_trellis_gemv_tc = trellis_gemv_tc
+loom_cuda_residual_rmsnorm_fwht = residual_rmsnorm_fwht
+loom_cuda_residual_rmsnorm_fwht_multi = residual_rmsnorm_fwht_multi
+loom_cuda_swiglu_fwht = swiglu_fwht
+loom_cuda_swiglu_packed_fwht = swiglu_packed_fwht
 loom_cuda_e8_decode_attn = e8_decode_attn
+loom_cuda_e8_decode_attn_v2 = e8_decode_attn_v2
 loom_cuda_e8_pack_token = e8_pack_token
 loom_cuda_e8_rotate = e8_rotate
 loom_cuda_rmsnorm_fwht = rmsnorm_fwht
+loom_cuda_qk_norm_rope_e8_pack = qk_norm_rope_e8_pack
+loom_cuda_kvarn_decode_attn = kvarn_decode_attn
 
 
 # ---------------------------------------------------------------------------
