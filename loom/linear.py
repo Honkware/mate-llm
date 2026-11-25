@@ -670,6 +670,58 @@ class TrellisLinear(nn.Module):
             + self.signs_in.numel()
         )
 
+    def forward_from_rotated(
+        self,
+        x_rot: torch.Tensor,
+        out_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        """Run quantized projection directly on pre-rotated FP32 activations (skips FWHT)."""
+        import os
+
+        orig_shape = x_rot.shape
+        x_rot2d = x_rot if x_rot.ndim == 2 else x_rot.reshape(-1, self.padded_in)
+        target_dtype = x_rot.dtype if out_dtype is None else out_dtype
+        batch_m = int(x_rot2d.shape[0])
+        if (
+            x_rot2d.device.type == "cuda"
+            and (not torch.is_grad_enabled() or not x_rot.requires_grad)
+            and batch_m <= 16
+            and self.subspace_dim in (64, 128)
+            and 8 <= self.trellis_depth <= 16
+            and 1 <= self.bits <= 6
+            and cuda_ext.is_available()
+        ):
+            use_v1 = os.environ.get("LOOM_USE_GEMV_V1", "").strip() == "1"
+            if use_v1:
+                gemv_fn = cuda_ext.trellis_gemv
+            elif batch_m == 1:
+                gemv_fn = cuda_ext.trellis_gemv_v2
+            else:
+                gemv_fn = cuda_ext.trellis_gemv_tc
+            y = gemv_fn(
+                x_rot2d,
+                self.packed,
+                self.tile_scales,
+                self.lut_f32,
+                self.out_features,
+                self.padded_in,
+                self.bits,
+                self.trellis_depth,
+                self.a0,
+                self.a1,
+                self.subspace_dim,
+                out_dtype=target_dtype,
+            )
+            out = y.reshape(*orig_shape[:-1], self.out_features)
+            if self.bias is not None:
+                out = out + self.bias.to(out.dtype)
+            return out
+
+        x_unrot = _fwht_torch_subspace(x_rot2d, self.signs_in, self.subspace_dim, inverse=True)
+        return self.forward(
+            x_unrot[:, : self.in_features].reshape(*orig_shape[:-1], self.in_features).to(target_dtype)
+        )
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if (
             x.device.type == "cuda"
@@ -687,24 +739,10 @@ class TrellisLinear(nn.Module):
                 else:
                     x_in = x2d.contiguous()
                 x_rot = cuda_ext.signed_fwht(x_in, self.signs_in, self.subspace_dim, False)
-                y = cuda_ext.trellis_gemv(
-                    x_rot,
-                    self.packed,
-                    self.tile_scales,
-                    self.lut_f32,
-                    self.out_features,
-                    self.padded_in,
-                    self.bits,
-                    self.trellis_depth,
-                    self.a0,
-                    self.a1,
-                    self.subspace_dim,
+                return self.forward_from_rotated(
+                    x_rot.reshape(*orig_shape[:-1], self.padded_in),
                     out_dtype=x.dtype,
                 )
-                out = y.reshape(*orig_shape[:-1], self.out_features)
-                if self.bias is not None:
-                    out = out + self.bias.to(out.dtype)
-                return out
 
         out = _TrellisLinearFn.apply(
             x,

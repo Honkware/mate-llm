@@ -280,6 +280,22 @@ TOWER_SKIP_NAMES: tuple[str, ...] = (
     "nextn",
 )
 
+_QKV_SIBLINGS: frozenset[str] = frozenset(("q_proj", "k_proj", "v_proj"))
+_GATE_UP_SIBLINGS: frozenset[str] = frozenset(("gate_proj", "up_proj"))
+
+
+def _sibling_seed_key(name: str) -> tuple[str, str] | None:
+    """Group sibling projections sharing identical inputs so they receive one signs_in seed."""
+    if "." in name:
+        parent, leaf = name.rsplit(".", 1)
+    else:
+        parent, leaf = "", name
+    if leaf in _QKV_SIBLINGS:
+        return (parent, "qkv")
+    if leaf in _GATE_UP_SIBLINGS:
+        return (parent, "gate_up")
+    return None
+
 
 def quantize_model(
     model: nn.Module,
@@ -296,6 +312,7 @@ def quantize_model(
     max_bits: int = 4,
     quantize_towers: bool = False,
     tower_bits: int = 4,
+    lm_head_mode: str = "skip",
 ) -> QuantReport:
     """Replace eligible nn.Linear layers in-place using role-based or dynamic CPTC-TQIR / INT8.
 
@@ -304,7 +321,13 @@ def quantize_model(
     When target_bpw is specified, per-layer bitwidths are allocated dynamically via
     sensitivity-weighted marginal distortion per byte (loom.sensitivity).
     When double_hadamard=True, layers use DoubleHadamardTrellisLinear (U W V^T).
+    Set lm_head_mode to "nf12", "trellis4", or "banded" to also compress lm_head
+    (default "skip" leaves lm_head untouched).
     """
+    if lm_head_mode not in ("skip", "nf12", "trellis4", "banded"):
+        raise ValueError(
+            f"lm_head_mode must be 'skip', 'nf12', 'trellis4', or 'banded', got {lm_head_mode!r}"
+        )
     pol = policy or RoleQuantPolicy()
     eff_skip = (
         tuple(s for s in skip_names if s not in TOWER_SKIP_NAMES)
@@ -327,13 +350,19 @@ def quantize_model(
             tower_layers.add(name)
         targets.append((name, role))
 
+    cal_batches = (
+        list(calibration_batches)
+        if (lm_head_mode == "banded" and calibration_batches is not None)
+        else calibration_batches
+    )
+
     name_to_group: dict[str, int] = {}
     group_chunks: dict[int, list[torch.Tensor]] = {}
     group_refs: dict[int, int] = {}
-    if (mode == "ldlq" or target_bpw is not None) and calibration_batches is not None:
+    if (mode == "ldlq" or target_bpw is not None) and cal_batches is not None:
         t_h0 = time.perf_counter()
         name_to_group, group_chunks, group_refs = _collect_calibration_inputs(
-            model, calibration_batches, {n for n, _ in targets}
+            model, cal_batches, {n for n, _ in targets}
         )
         if verbose:
             act_mb = sum(c.numel() * c.element_size() for cs in group_chunks.values() for c in cs) / (1024 * 1024)
@@ -421,6 +450,8 @@ def quantize_model(
         model.to("cpu")
         torch.cuda.empty_cache()
 
+    sibling_seeds: dict[tuple[str, str], int] = {}
+
     for idx, (name, role) in enumerate(targets):
         lin = model.get_submodule(name)
         assert isinstance(lin, nn.Linear)
@@ -442,6 +473,12 @@ def quantize_model(
                     cached_gid = gid
                     cached_hess = hess
 
+        sib_key = _sibling_seed_key(name)
+        if sib_key is not None:
+            layer_seed = sibling_seeds.setdefault(sib_key, seed + idx)
+        else:
+            layer_seed = seed + idx
+
         if (role == "shared_expert" and pol.shared_expert_bits >= 8) or (
             name in tower_layers and tower_bits >= 8
         ):
@@ -462,7 +499,7 @@ def quantize_model(
                     mode=mode,
                     hessian=hess,
                     beam_width=pol.beam_width,
-                    seed=seed + idx,
+                    seed=layer_seed,
                     role=role,
                     compute_mode=pol.compute_mode,
                 )
@@ -474,7 +511,7 @@ def quantize_model(
                     mode=mode,
                     hessian=hess,
                     beam_width=pol.beam_width,
-                    seed=seed + idx,
+                    seed=layer_seed,
                     role=role,
                     compute_mode=pol.compute_mode,
                 )
@@ -504,6 +541,27 @@ def quantize_model(
     if offload_cuda:
         model.to(first_dev)
         torch.cuda.empty_cache()
+
+    if lm_head_mode != "skip":
+        from .fused_proj import quantize_lm_head
+
+        lm_orig_bytes, lm_quant_bytes, lm_repl = quantize_lm_head(
+            model,
+            mode=lm_head_mode,
+            calibration_batches=cal_batches,
+            trellis_depth=pol.trellis_depth,
+            beam_width=pol.beam_width,
+            seed=seed + n_total,
+            compute_mode=pol.compute_mode,
+            allow_missing=True,
+            return_stats=True,
+        )
+        if lm_repl is not None:
+            n_total += 1
+            orig_bytes += lm_orig_bytes
+            quant_bytes += lm_quant_bytes
+            by_role["head"] = by_role.get("head", 0) + 1
+
     return QuantReport(
         layers_quantized=n_total,
         original_bytes=orig_bytes,
