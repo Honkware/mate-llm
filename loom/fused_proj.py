@@ -119,26 +119,50 @@ def _linear_forward_from_rotated(
             import os
 
             use_v1 = os.environ.get("LOOM_USE_GEMV_V1", "").strip() == "1"
+            use_v2 = os.environ.get("LOOM_USE_GEMV_V2", "").strip() == "1"
             if use_v1:
-                gemv_fn = cuda_ext.trellis_gemv
+                y = cuda_ext.trellis_gemv(
+                    x_rot2d, lin.packed, lin.tile_scales, lin.lut_f32,
+                    lin.out_features, lin.padded_in, lin.bits, lin.trellis_depth,
+                    lin.a0, lin.a1, lin.subspace_dim, out_dtype=target_dtype,
+                )
+            elif use_v2:
+                gemv_fn = cuda_ext.trellis_gemv_v2 if batch_m == 1 else cuda_ext.trellis_gemv_tc
+                y = gemv_fn(
+                    x_rot2d, lin.packed, lin.tile_scales, lin.lut_f32,
+                    lin.out_features, lin.padded_in, lin.bits, lin.trellis_depth,
+                    lin.a0, lin.a1, lin.subspace_dim, out_dtype=target_dtype,
+                )
             elif batch_m == 1:
-                gemv_fn = cuda_ext.trellis_gemv_v2
+                dp4a_env = os.environ.get("LOOM_GEMV_DP4A", "1").strip().lower()
+                use_dp4a = (
+                    target_dtype in (torch.bfloat16, torch.float16)
+                    and lin.trellis_depth <= 10
+                    and (
+                        (dp4a_env in ("1", "all") and 2 <= lin.bits <= 4)
+                        or (dp4a_env == "23" and lin.bits in (2, 3))
+                        or (dp4a_env == "2" and lin.bits == 2)
+                    )
+                )
+                if use_dp4a:
+                    y = cuda_ext.trellis_gemv_v3_i8(
+                        x_rot2d, lin.packed, lin.tile_scales, lin.lut_f32,
+                        lin.out_features, lin.padded_in, lin.bits, lin.trellis_depth,
+                        lin.a0, lin.a1, lin.subspace_dim, out_dtype=target_dtype,
+                    )
+                else:
+                    y = cuda_ext.trellis_gemv_v3(
+                        x_rot2d, lin.packed, lin.tile_scales, lin.lut_f32,
+                        lin.out_features, lin.padded_in, lin.bits, lin.trellis_depth,
+                        lin.a0, lin.a1, lin.subspace_dim, out_dtype=target_dtype,
+                        poly_alu=bool(getattr(lin, "_is_poly_alu", False)),
+                    )
             else:
-                gemv_fn = cuda_ext.trellis_gemv_tc
-            y = gemv_fn(
-                x_rot2d,
-                lin.packed,
-                lin.tile_scales,
-                lin.lut_f32,
-                lin.out_features,
-                lin.padded_in,
-                lin.bits,
-                lin.trellis_depth,
-                lin.a0,
-                lin.a1,
-                lin.subspace_dim,
-                out_dtype=target_dtype,
-            )
+                y = cuda_ext.trellis_gemv_tc_v3(
+                    x_rot2d, lin.packed, lin.tile_scales, lin.lut_f32,
+                    lin.out_features, lin.padded_in, lin.bits, lin.trellis_depth,
+                    lin.a0, lin.a1, lin.subspace_dim, out_dtype=target_dtype,
+                )
             out = y.reshape(*orig_shape[:-1], lin.out_features)
             if lin.bias is not None:
                 out = out + lin.bias.to(out.dtype)
@@ -379,6 +403,15 @@ class FusedTrellisProjection(nn.Module):
 
         fused_packed = torch.cat([m.packed for m in linears], dim=0).contiguous()
         fused_scales = torch.cat([m.tile_scales for m in linears], dim=0).contiguous()
+        p_off = 0
+        s_off = 0
+        for m in linears:
+            p_n = int(m.packed.shape[0])
+            s_n = int(m.tile_scales.shape[0])
+            m.packed = fused_packed[p_off : p_off + p_n]
+            m.tile_scales = fused_scales[s_off : s_off + s_n]
+            p_off += p_n
+            s_off += s_n
 
         has_bias = any(m.bias is not None for m in linears)
         fused_bias: torch.Tensor | None = None
@@ -433,6 +466,51 @@ class FusedTrellisProjection(nn.Module):
         if self._contiguous_splits:
             return tuple(torch.split(y, self.out_sizes, dim=-1))
         return tuple(y[..., s:e] for s, e in self._row_slices)
+
+    @property
+    def has_contiguous_packed(self) -> bool:
+        return bool(self.shared_signs and self._contiguous_splits and self.fused_linear is not None)
+
+    def uses_dp4a_i8(self, out_dtype: torch.dtype) -> bool:
+        return bool(
+            self.shared_signs
+            and self.fused_linear is not None
+            and self.fused_linear.uses_dp4a_i8(out_dtype)
+        )
+
+    def forward_packed_from_rotated(
+        self,
+        x_rot: torch.Tensor,
+        out_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        """Run fused projection on pre-rotated x_rot and return the unsplit contiguous output."""
+        if not self.has_contiguous_packed:
+            raise RuntimeError("forward_packed_from_rotated requires shared_signs and contiguous_splits")
+        assert self.fused_linear is not None
+        return _linear_forward_from_rotated(self.fused_linear, x_rot, out_dtype=out_dtype)
+
+    def forward_packed_from_rotated_i8(
+        self,
+        x_i8: torch.Tensor,
+        x_scales: torch.Tensor,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Run fused M=1 DP4A INT8 projection on pre-quantized rotated activations."""
+        if not self.has_contiguous_packed:
+            raise RuntimeError("forward_packed_from_rotated_i8 requires shared_signs and contiguous_splits")
+        assert self.fused_linear is not None
+        return self.fused_linear.forward_from_rotated_i8(x_i8, x_scales, out_dtype=out_dtype)
+
+    def forward_from_rotated_i8(
+        self,
+        x_i8: torch.Tensor,
+        x_scales: torch.Tensor,
+        out_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, ...]:
+        """Run fused M=1 DP4A INT8 projection and split outputs."""
+        assert self.shared_signs and self.fused_linear is not None
+        y = self.fused_linear.forward_from_rotated_i8(x_i8, x_scales, out_dtype=out_dtype)
+        return self._split_output(y)
 
     def forward_from_rotated(
         self,
@@ -803,12 +881,15 @@ def quantize_lm_head(
       tie_embeddings=True and embed_tokens shares the same weight storage, both
       embed_tokens and lm_head share one NF12 compressed buffer.
     - "trellis4": 4-bit CPTC-TQIR TrellisLinear (~4x smaller).
+    - "trellis5": 5-bit CPTC-TQIR TrellisLinear (~3.2x smaller).
+    - "trellis6": 6-bit CPTC-TQIR TrellisLinear (~2.6x smaller, Q6_K-grade quality).
     - "banded": probability-ranked multi-band BandedLMHeadLinear keeping hot tokens
       at higher precision (4-bit/INT8/NF12/BF16) and tail tokens at 2-3 bit.
     """
-    if mode not in ("skip", "nf12", "trellis4", "banded"):
+    if mode not in ("skip", "nf12", "trellis4", "trellis5", "trellis6", "banded"):
         raise ValueError(
-            f"lm_head mode must be 'skip', 'nf12', 'trellis4', or 'banded', got {mode!r}"
+            "lm_head mode must be 'skip', 'nf12', 'trellis4', 'trellis5', 'trellis6', "
+            f"or 'banded', got {mode!r}"
         )
     if mode == "skip":
         return (0, 0, None) if return_stats else None
@@ -836,10 +917,11 @@ def quantize_lm_head(
             repl = NF12Linear.from_linear(lm_head, row_chunk=row_chunk)
             if orig_dev.type != "cpu":
                 repl = repl.to(device=orig_dev)
-    elif mode == "trellis4":
+    elif mode in ("trellis4", "trellis5", "trellis6"):
+        head_bits = int(mode[-1])
         repl = TrellisLinear.from_linear(
             lm_head,
-            bits=4,
+            bits=head_bits,
             trellis_depth=trellis_depth,
             mode=quant_mode,
             hessian=hessian,

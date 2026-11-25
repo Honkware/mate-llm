@@ -14,7 +14,7 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from ._bridge import get_lib, get_max_gpu_ops, np_ptr
-from .cptc import CPTCCodebook, make_codebook
+from .cptc import CPTCCodebook, decode_state_table, is_ih4_dp4a_lut, make_codebook
 
 SUBSPACE_DIM = 128
 TILE_LEN = 256  # Always 256 weights per CPTC tile: 2x128 for B=128, 4x64 for B=64.
@@ -88,11 +88,13 @@ class CPTCTQIRCodec:
         trellis_depth: int = 12,
         beam_width: int = 0,
         quantize_lut_to_i8: bool = True,
+        poly_alu: bool = False,
     ):
         self.codebook: CPTCCodebook = make_codebook(
             bits=bits,
             trellis_depth=trellis_depth,
             quantize_lut_to_i8=quantize_lut_to_i8,
+            poly_alu=poly_alu,
         )
         self.beam_width = beam_width
         self._gpu_sv_cache: dict[str, torch.Tensor] = {}
@@ -111,17 +113,9 @@ class CPTCTQIRCodec:
         sv = self._gpu_sv_cache.get(key)
         if sv is None:
             cb = self.codebook
-            n_states = 1 << cb.trellis_depth
-            q = np.arange(n_states, dtype=np.uint32)
-            x0 = ((q * np.uint32(cb.a0)) & np.uint32(0xFFFF)) >> np.uint32(10)
-            x1 = ((q * np.uint32(cb.a1)) & np.uint32(0xFFFF)) >> np.uint32(10)
-            idx = (x0 + x1).astype(np.int64)
-            is_neg = idx >= 64
-            lut_idx = np.where(is_neg, 126 - idx, idx)
-            vals = cb.lut_f32[lut_idx]
-            vals = np.where(is_neg, -vals, vals).astype(np.float32)
+            vals = decode_state_table(cb)
             sv_full = np.zeros((1024,), dtype=np.float32)
-            sv_full[:n_states] = vals
+            sv_full[: vals.shape[0]] = vals
             sv = torch.from_numpy(sv_full).to(device=device, dtype=torch.float32).contiguous()
             self._gpu_sv_cache[key] = sv
         cb = self.codebook
@@ -244,6 +238,11 @@ class CPTCTQIRCodec:
     def decode_tiles(self, packed: np.ndarray, scales: np.ndarray) -> np.ndarray:
         p = np.ascontiguousarray(packed, dtype=np.uint8)
         sc = np.ascontiguousarray(scales, dtype=np.float32)
+        if is_ih4_dp4a_lut(self.codebook.lut_f32):
+            return _decode_tiles_ih4_np(
+                p, sc, self.codebook.bits, self.codebook.trellis_depth,
+                self.codebook.a0, self.codebook.a1, float(self.codebook.lut_f32[0]),
+            )
         num_tiles = p.shape[0]
         out = np.zeros((num_tiles, TILE_LEN), dtype=np.float32)
         lib = get_lib()
@@ -280,6 +279,35 @@ class CPTCTQIRCodec:
             for fut in futs:
                 fut.result()
         return out
+
+
+def _decode_tiles_ih4_np(
+    packed: np.ndarray,
+    scales: np.ndarray,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    inv_scale: float,
+) -> np.ndarray:
+    """Vectorized NumPy IH4-DP4A tile decoder for CPU fallback and dequantize_matrix."""
+    total_bits = TILE_LEN * bits
+    m_bits = trellis_depth - bits
+    mask = np.uint32((1 << trellis_depth) - 1)
+    ext = np.concatenate([packed, packed[:, :3]], axis=1).astype(np.uint32)
+    bit_starts = (np.arange(TILE_LEN, dtype=np.int64) * bits - m_bits) % total_bits
+    byte_idx = bit_starts >> 3
+    bit_off = (bit_starts & 7).astype(np.uint32)
+    q = ((ext[:, byte_idx] | (ext[:, byte_idx + 1] << np.uint32(8)) | (ext[:, byte_idx + 2] << np.uint32(16))) >> bit_off) & mask
+    mult = np.uint32(((a1 & 0xFFFF) << 16) | (a0 & 0xFFFF))
+    h = (q * mult).astype(np.uint32)
+    s = (
+        (h & np.uint32(0xFF))
+        + ((h >> np.uint32(8)) & np.uint32(0xFF))
+        + ((h >> np.uint32(16)) & np.uint32(0xFF))
+        + ((h >> np.uint32(24)) & np.uint32(0xFF))
+    ).astype(np.float32)
+    return ((s - np.float32(510.0)) * (np.float32(inv_scale) * scales[:, None])).astype(np.float32)
 
 
 @dataclass(slots=True)
@@ -651,6 +679,7 @@ def quantize_matrix(
     damp: float = 0.01,
     subspace_dim: int | None = None,
     energy_ordering: bool = True,
+    poly_alu: bool | None = None,
 ) -> QuantizedMatrix:
     """Quantize a 2D [out_features, in_features] matrix into CPTC-TQIR format."""
     if weight.ndim != 2:
@@ -664,9 +693,19 @@ def quantize_matrix(
         raise ValueError(f"subspace_dim must be 64 or 128, got {b}")
     padded_in = pad_in_features(in_features, subspace_dim=b)
 
+    use_poly = (
+        (
+            os.environ.get("LOOM_CPTC_IH4", "").strip() == "1"
+            or os.environ.get("LOOM_CPTC_POLY_ALU", "").strip() == "1"
+        )
+        if poly_alu is None
+        else bool(poly_alu)
+    )
     rng = np.random.default_rng(seed)
     signs_in = rng.choice(np.array([-1, 1], dtype=np.int8), size=padded_in)
-    codec = CPTCTQIRCodec(bits=bits, trellis_depth=trellis_depth, beam_width=beam_width)
+    codec = CPTCTQIRCodec(
+        bits=bits, trellis_depth=trellis_depth, beam_width=beam_width, poly_alu=use_poly
+    )
 
     if codec.can_use_gpu_op():
         try:
@@ -795,12 +834,17 @@ def dequantize_matrix(qm: QuantizedMatrix) -> torch.Tensor:
     scales = np.ascontiguousarray(qm.tile_scales.cpu().numpy(), dtype=np.float32)
     lut = np.ascontiguousarray(qm.lut_f32.cpu().numpy(), dtype=np.float32)
 
-    out_tiles = np.zeros((n_tiles, TILE_LEN), dtype=np.float32)
-    lib = get_lib()
-    lib.loom_cptc_decode_tiles_f32(
-        np_ptr(packed), np_ptr(scales), np_ptr(lut), np_ptr(out_tiles),
-        n_tiles, TILE_LEN, qm.bits, qm.trellis_depth, qm.a0, qm.a1,
-    )
+    if is_ih4_dp4a_lut(lut):
+        out_tiles = _decode_tiles_ih4_np(
+            packed, scales, qm.bits, qm.trellis_depth, qm.a0, qm.a1, float(lut[0])
+        )
+    else:
+        out_tiles = np.zeros((n_tiles, TILE_LEN), dtype=np.float32)
+        lib = get_lib()
+        lib.loom_cptc_decode_tiles_f32(
+            np_ptr(packed), np_ptr(scales), np_ptr(lut), np_ptr(out_tiles),
+            n_tiles, TILE_LEN, qm.bits, qm.trellis_depth, qm.a0, qm.a1,
+        )
     w_rot = _unpack_from_tiles(out_tiles, qm.out_features, qm.padded_in, qm.subspace_dim)
     w_rec = _signed_fwht_np(w_rot, qm.signs_in.cpu().numpy(), qm.subspace_dim, inverse=True)
     return torch.from_numpy(w_rec[:, : qm.in_features].copy())

@@ -394,10 +394,8 @@ class NF12Linear(nn.Module):
         orig_shape = x.shape
         x2d = x.reshape(-1, self.in_features)
 
-        if x2d.device.type == "cuda":
+        if x2d.device.type == "cuda" and int(x2d.shape[0]) <= 16:
             kernel = self._cuda_kernel
-            if kernel is None and cuda_ext.is_available():
-                kernel = getattr(cuda_ext, "nf12_gemv", None)
             if kernel is not None:
                 y = kernel(
                     x2d,
@@ -412,6 +410,21 @@ class NF12Linear(nn.Module):
                 if self.bias is not None:
                     out = out + self.bias.to(out.dtype)
                 return out
+            if cuda_ext.is_available():
+                nf12_fn = getattr(cuda_ext, "nf12_gemv", None)
+                if nf12_fn is not None:
+                    y = nf12_fn(
+                        x2d,
+                        self.low_bytes,
+                        self.meta,
+                        self.escapes,
+                        self.exp_base,
+                        self.out_features,
+                        self.in_features,
+                        bias=self.bias,
+                        out_dtype=x.dtype,
+                    )
+                    return y.reshape(*orig_shape[:-1], self.out_features)
 
         bias_cast = self.bias.to(x.dtype) if self.bias is not None else None
         if self.out_features <= self.row_chunk:

@@ -63,6 +63,8 @@ DEFAULT_SKIP_NAMES: tuple[str, ...] = (
     "drafter",
     "dspark",
     "nextn",
+    "in_proj_a",
+    "in_proj_b",
 )
 
 

@@ -143,16 +143,84 @@ def decode_e2m5_unsigned(codes: np.ndarray) -> np.ndarray:
     return np.where(exp == 0, sub, norm).astype(np.float32)
 
 
+# Pure-ALU degree-5 odd polynomial matching the triangular Gaussian LUT on u in [-63, 63].
+# Eliminates SMEM/LDS LUT bank conflicts completely on GPU while improving effective bits
+# by ~0.002 over the E2M5/INT8-quantized 64-entry table.
+CPTC_POLY_C1 = 2.34437473 / 63.0
+CPTC_POLY_C3 = -0.78194622 / (63.0 ** 3)
+CPTC_POLY_C5 = 1.67875985 / (63.0 ** 5)
+
+
+def poly_alu_gaussian_lut() -> np.ndarray:
+    """Build the 64-entry symmetric CPTC LUT matching the 3-FMA pure-ALU GPU decoder."""
+    fold = np.arange(HALF_TABLE_LEN, dtype=np.float32)
+    u = np.float32(63.0) - fold
+    u2 = u * u
+    c1 = np.float32(CPTC_POLY_C1)
+    c3 = np.float32(CPTC_POLY_C3)
+    c5 = np.float32(CPTC_POLY_C5)
+    vals = -(u * (c1 + u2 * (c3 + u2 * c5))).astype(np.float32)
+    vals[HALF_TABLE_LEN - 1] = np.float32(0.0)
+    return vals
+
+
+# Pure-ALU Irwin-Hall-4 DP4A codebook:
+#   h = (q * 0x165667B1u) & 0xFFFFFFFFu
+#   s = sum of 4 unsigned bytes of h  (via single dp4a.u32.u32 + 0x4B000000u)
+#   w = (float(s) - 510.0f) * IH4_DP4A_INV_SCALE
+# Sentinel convention (zero format change): lut_f32[0] = +IH4_DP4A_INV_SCALE > 0.0
+# (legacy CPTC tables always have lut_f32[0] < 0.0), and (a1 << 16) | a0 == IH4_DP4A_MULT.
+IH4_DP4A_MULT = 0x165667B1
+IH4_DP4A_A0 = IH4_DP4A_MULT & 0xFFFF
+IH4_DP4A_A1 = (IH4_DP4A_MULT >> 16) & 0xFFFF
+IH4_DP4A_INV_SCALE = 1.0 / 147.80054127100143  # 1 / sqrt(4 * (256^2 - 1) / 12)
+
+
+def ih4_dp4a_lut() -> np.ndarray:
+    """Build the 64-entry sentinel LUT for the 3-instruction pure-ALU IH4-DP4A codebook."""
+    lut = np.zeros(HALF_TABLE_LEN, dtype=np.float32)
+    lut[0] = np.float32(IH4_DP4A_INV_SCALE)
+    return lut
+
+
+def is_ih4_dp4a_lut(lut_f32: np.ndarray) -> bool:
+    """Return True when a 64-entry float32 LUT carries the IH4-DP4A positive sentinel."""
+    arr = np.asarray(lut_f32, dtype=np.float32).reshape(-1)
+    return arr.size == HALF_TABLE_LEN and float(arr[0]) > 0.0
+
+
+def is_poly_alu_lut(lut_f32: np.ndarray) -> bool:
+    """Return True when a 64-entry float32 LUT uses the pure-ALU GPU decoder (IH4-DP4A)."""
+    return is_ih4_dp4a_lut(lut_f32)
+
+
 def make_codebook(
     bits: int = 3,
     trellis_depth: int = 12,
     a0: int = DEFAULT_A0,
     a1: int = DEFAULT_A1,
     quantize_lut_to_i8: bool = True,
+    poly_alu: bool = False,
+    ih4_dp4a: bool = False,
 ) -> CPTCCodebook:
     """Construct a CPTC-TQIR codebook for bit width K in [1, 6] and depth L in [6, 16]."""
     if not (1 <= bits <= 6):
         raise ValueError(f"bits must be in [1, 6], got {bits}")
+    if ih4_dp4a or poly_alu:
+        lut_f32 = ih4_dp4a_lut()
+        lut_e2m5 = np.zeros(HALF_TABLE_LEN, dtype=np.uint8)
+        lut_i8 = np.zeros(HALF_TABLE_LEN, dtype=np.int8)
+        return CPTCCodebook(
+            bits=bits,
+            trellis_depth=trellis_depth,
+            a0=IH4_DP4A_A0,
+            a1=IH4_DP4A_A1,
+            lut_f32=lut_f32,
+            lut_i8=lut_i8,
+            lut_e2m5=lut_e2m5,
+            i8_scale=IH4_DP4A_INV_SCALE,
+        )
+
     sa0, sa1 = shifted_multipliers(trellis_depth, a0, a1)
     lut_raw = triangular_gaussian_lut()
     lut_e2m5 = encode_e2m5_unsigned(-lut_raw)
@@ -185,6 +253,16 @@ def decode_state_table(cb: CPTCCodebook) -> np.ndarray:
     """Materialize the 2^L state -> float32 output table for fast vectorized Viterbi / checks."""
     n_states = 1 << cb.trellis_depth
     q = np.arange(n_states, dtype=np.uint32)
+    if is_ih4_dp4a_lut(cb.lut_f32):
+        mult = np.uint32(((cb.a1 & 0xFFFF) << 16) | (cb.a0 & 0xFFFF))
+        h = (q * mult).astype(np.uint32)
+        s = (
+            (h & np.uint32(0xFF))
+            + ((h >> np.uint32(8)) & np.uint32(0xFF))
+            + ((h >> np.uint32(16)) & np.uint32(0xFF))
+            + ((h >> np.uint32(24)) & np.uint32(0xFF))
+        ).astype(np.float32)
+        return ((s - np.float32(510.0)) * np.float32(cb.lut_f32[0])).astype(np.float32)
     x0 = ((q * np.uint32(cb.a0)) & 0xFFFF) >> (16 - TAP_BITS)
     x1 = ((q * np.uint32(cb.a1)) & 0xFFFF) >> (16 - TAP_BITS)
     idx = (x0 + x1).astype(np.int32)

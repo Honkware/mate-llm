@@ -2296,4 +2296,665 @@ torch::Tensor loom_cuda_swiglu_packed_fwht(
         gate_up, torch::Tensor(), signs_in, padded_in, subspace_dim);
 }
 
+// ---------------------------------------------------------------------------
+// Fused INT8-quantizing FWHT epilogues (zero separate v3_quantize_x_i8 launch)
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ void v2_warp_store_i8_64(
+    float v0, float v1, int lane, int8_t* __restrict__ dst_i8, float* __restrict__ dst_sc) {
+    float amax = fmaxf(fabsf(v0), fabsf(v1));
+    #pragma unroll
+    for (int d = 16; d >= 1; d >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, d));
+    }
+    const float sc = (amax > 1e-8f) ? (amax * (1.0f / 127.0f)) : 1.0f;
+    const float inv = (amax > 1e-8f) ? (127.0f / amax) : 0.0f;
+    if (lane == 0) *dst_sc = sc;
+    int q0 = static_cast<int>(rintf(v0 * inv)); q0 = max(-127, min(127, q0));
+    int q1 = static_cast<int>(rintf(v1 * inv)); q1 = max(-127, min(127, q1));
+    const uint16_t pk =
+        static_cast<uint16_t>(static_cast<uint8_t>(q0)) |
+        (static_cast<uint16_t>(static_cast<uint8_t>(q1)) << 8);
+    reinterpret_cast<uint16_t*>(dst_i8)[lane] = pk;
+}
+
+__device__ __forceinline__ void v2_warp_store_i8_128(
+    float v0, float v1, float v2, float v3, int lane,
+    int8_t* __restrict__ dst_i8, float* __restrict__ dst_sc) {
+    float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+    #pragma unroll
+    for (int d = 16; d >= 1; d >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, d));
+    }
+    const float sc = (amax > 1e-8f) ? (amax * (1.0f / 127.0f)) : 1.0f;
+    const float inv = (amax > 1e-8f) ? (127.0f / amax) : 0.0f;
+    if (lane == 0) *dst_sc = sc;
+    int q0 = static_cast<int>(rintf(v0 * inv)); q0 = max(-127, min(127, q0));
+    int q1 = static_cast<int>(rintf(v1 * inv)); q1 = max(-127, min(127, q1));
+    int q2 = static_cast<int>(rintf(v2 * inv)); q2 = max(-127, min(127, q2));
+    int q3 = static_cast<int>(rintf(v3 * inv)); q3 = max(-127, min(127, q3));
+    const uint32_t pk =
+        static_cast<uint32_t>(static_cast<uint8_t>(q0)) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(q1)) << 8) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(q2)) << 16) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(q3)) << 24);
+    reinterpret_cast<uint32_t*>(dst_i8)[lane] = pk;
+}
+
+template <typename InT, typename SignT, int SUBSPACE_DIM>
+__global__ void residual_rmsnorm_fwht_i8_kernel(
+    const InT* __restrict__ x_in,
+    const void* __restrict__ residual_in,
+    const void* __restrict__ norm_weight,
+    const SignT* __restrict__ signs_in,
+    int8_t* __restrict__ x_i8_out,
+    float* __restrict__ x_sc_out,
+    InT* __restrict__ updated_res_out,
+    int in_features,
+    int padded_in,
+    int n_groups,
+    int res_dtype_code,
+    int w_dtype_code,
+    float eps,
+    float weight_offset) {
+    const int64_t m = static_cast<int64_t>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp_id = tid >> 5;
+    const int n_warps = static_cast<int>(blockDim.x) >> 5;
+
+    const int64_t row_in_off = m * static_cast<int64_t>(in_features);
+    const int64_t row_out_off = m * static_cast<int64_t>(padded_in);
+    const int64_t row_sc_off = m * static_cast<int64_t>(n_groups);
+    const InT* row_x = x_in + row_in_off;
+    InT* row_res_out = updated_res_out + row_in_off;
+
+    __shared__ float sh_warp_sq[32];
+    __shared__ float sh_inv_rms;
+
+    float local_sq = 0.0f;
+    for (int c = tid; c < in_features; c += static_cast<int>(blockDim.x)) {
+        float hv = v2_to_f32(row_x[c]);
+        if (residual_in != nullptr) {
+            hv += v2_load_typed(residual_in, row_in_off + c, res_dtype_code);
+        }
+        row_res_out[c] = v2_from_f32<InT>(hv);
+        local_sq = fmaf(hv, hv, local_sq);
+    }
+    #pragma unroll
+    for (int delta = 16; delta > 0; delta >>= 1) {
+        local_sq += __shfl_xor_sync(0xFFFFFFFFu, local_sq, delta);
+    }
+    if (lane == 0) sh_warp_sq[warp_id] = local_sq;
+    __syncthreads();
+
+    if (warp_id == 0) {
+        float w_sum = (lane < n_warps) ? sh_warp_sq[lane] : 0.0f;
+        #pragma unroll
+        for (int delta = 16; delta > 0; delta >>= 1) {
+            w_sum += __shfl_xor_sync(0xFFFFFFFFu, w_sum, delta);
+        }
+        if (lane == 0) {
+            sh_inv_rms = rsqrtf(w_sum / static_cast<float>(in_features) + eps);
+        }
+    }
+    __syncthreads();
+    const float inv_rms = sh_inv_rms;
+
+    constexpr int ELEMS_PER_LANE = SUBSPACE_DIM / 32;
+    for (int g = warp_id; g < n_groups; g += n_warps) {
+        const int group_col = g * SUBSPACE_DIM;
+        const int col_base = group_col + lane * ELEMS_PER_LANE;
+        float vals[ELEMS_PER_LANE];
+        #pragma unroll
+        for (int e = 0; e < ELEMS_PER_LANE; ++e) {
+            const int c = col_base + e;
+            if (c < in_features) {
+                const float hv = v2_to_f32(row_res_out[c]);
+                const float wv = v2_load_typed(norm_weight, c, w_dtype_code) + weight_offset;
+                vals[e] = hv * inv_rms * wv * v2_to_f32(signs_in[c]);
+            } else {
+                vals[e] = 0.0f;
+            }
+        }
+        if constexpr (SUBSPACE_DIM == 64) {
+            v2_fwht_64(vals[0], vals[1], lane);
+            v2_warp_store_i8_64(vals[0], vals[1], lane, x_i8_out + row_out_off + group_col, x_sc_out + row_sc_off + g);
+        } else {
+            v2_fwht_128(vals[0], vals[1], vals[2], vals[3], lane);
+            v2_warp_store_i8_128(vals[0], vals[1], vals[2], vals[3], lane, x_i8_out + row_out_off + group_col, x_sc_out + row_sc_off + g);
+        }
+    }
+}
+
+template <typename InT, typename SignT>
+static void dispatch_res_rmsnorm_fwht_i8_dim(
+    const InT* x_ptr,
+    const void* res_ptr,
+    const void* w_ptr,
+    const SignT* s_ptr,
+    int8_t* x_i8_ptr,
+    float* x_sc_ptr,
+    InT* res_out_ptr,
+    int64_t batch_m,
+    int in_features,
+    int padded_in,
+    int n_groups,
+    int res_dtype_code,
+    int w_dtype_code,
+    float eps,
+    float weight_offset,
+    int64_t subspace_dim,
+    cudaStream_t stream) {
+    const int threads = (n_groups * 32 > 1024) ? 1024 : (n_groups * 32);
+    const dim3 grid(static_cast<unsigned int>(batch_m), 1u, 1u);
+    if (subspace_dim == 128) {
+        residual_rmsnorm_fwht_i8_kernel<InT, SignT, 128><<<grid, threads, 0, stream>>>(
+            x_ptr, res_ptr, w_ptr, s_ptr, x_i8_ptr, x_sc_ptr, res_out_ptr,
+            in_features, padded_in, n_groups, res_dtype_code, w_dtype_code, eps, weight_offset);
+    } else {
+        residual_rmsnorm_fwht_i8_kernel<InT, SignT, 64><<<grid, threads, 0, stream>>>(
+            x_ptr, res_ptr, w_ptr, s_ptr, x_i8_ptr, x_sc_ptr, res_out_ptr,
+            in_features, padded_in, n_groups, res_dtype_code, w_dtype_code, eps, weight_offset);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template <typename InT>
+static void dispatch_res_rmsnorm_fwht_i8_sign(
+    const InT* x_ptr,
+    const void* res_ptr,
+    const void* w_ptr,
+    const torch::Tensor& s_c,
+    int8_t* x_i8_ptr,
+    float* x_sc_ptr,
+    InT* res_out_ptr,
+    int64_t batch_m,
+    int in_features,
+    int padded_in,
+    int n_groups,
+    int res_dtype_code,
+    int w_dtype_code,
+    float eps,
+    float weight_offset,
+    int64_t subspace_dim,
+    cudaStream_t stream) {
+    if (s_c.scalar_type() == torch::kChar) {
+        dispatch_res_rmsnorm_fwht_i8_dim<InT, int8_t>(
+            x_ptr, res_ptr, w_ptr, s_c.data_ptr<int8_t>(), x_i8_ptr, x_sc_ptr, res_out_ptr,
+            batch_m, in_features, padded_in, n_groups, res_dtype_code, w_dtype_code, eps, weight_offset, subspace_dim, stream);
+    } else {
+        dispatch_res_rmsnorm_fwht_i8_dim<InT, float>(
+            x_ptr, res_ptr, w_ptr, s_c.data_ptr<float>(), x_i8_ptr, x_sc_ptr, res_out_ptr,
+            batch_m, in_features, padded_in, n_groups, res_dtype_code, w_dtype_code, eps, weight_offset, subspace_dim, stream);
+    }
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> loom_cuda_residual_rmsnorm_fwht_i8(
+    torch::Tensor x,
+    torch::Tensor residual,
+    torch::Tensor norm_weight,
+    torch::Tensor signs_in,
+    double eps,
+    int64_t padded_in,
+    int64_t subspace_dim,
+    double weight_offset) {
+    TORCH_CHECK(x.is_cuda() && norm_weight.is_cuda() && signs_in.is_cuda(), "inputs must be CUDA");
+    TORCH_CHECK(subspace_dim == 64 || subspace_dim == 128, "subspace_dim must be 64 or 128");
+    const int64_t in_features = x.size(-1);
+    const int n_groups = static_cast<int>(padded_in / subspace_dim);
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+    auto x_c = x.contiguous();
+    auto w_c = norm_weight.contiguous();
+    auto s_c = signs_in.contiguous();
+
+    torch::Tensor res_c;
+    const void* res_ptr = nullptr;
+    int res_dtype_code = 0;
+    if (residual.defined() && residual.numel() > 0) {
+        res_c = residual.contiguous();
+        res_ptr = res_c.data_ptr();
+        res_dtype_code = v2_scalar_type_to_code(res_c.scalar_type());
+    }
+
+    std::vector<int64_t> out_sizes(x_c.sizes().begin(), x_c.sizes().end());
+    out_sizes.back() = padded_in;
+    std::vector<int64_t> sc_sizes(x_c.sizes().begin(), x_c.sizes().end());
+    sc_sizes.back() = n_groups;
+
+    auto x_i8 = torch::empty(out_sizes, x_c.options().dtype(torch::kChar));
+    auto x_sc = torch::empty(sc_sizes, x_c.options().dtype(torch::kFloat32));
+    auto updated_res = torch::empty_like(x_c);
+
+    const int64_t batch_m = x_c.numel() / in_features;
+    if (batch_m == 0) {
+        return std::make_tuple(x_i8, x_sc, updated_res);
+    }
+
+    const int w_dtype_code = v2_scalar_type_to_code(w_c.scalar_type());
+    const float eps_f = static_cast<float>(eps);
+    const float offset_f = static_cast<float>(weight_offset);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    if (x_c.scalar_type() == torch::kFloat32) {
+        dispatch_res_rmsnorm_fwht_i8_sign<float>(
+            x_c.data_ptr<float>(), res_ptr, w_c.data_ptr(), s_c,
+            x_i8.data_ptr<int8_t>(), x_sc.data_ptr<float>(), updated_res.data_ptr<float>(),
+            batch_m, static_cast<int>(in_features), static_cast<int>(padded_in),
+            n_groups, res_dtype_code, w_dtype_code, eps_f, offset_f, subspace_dim, stream);
+    } else if (x_c.scalar_type() == torch::kFloat16) {
+        dispatch_res_rmsnorm_fwht_i8_sign<__half>(
+            reinterpret_cast<const __half*>(x_c.data_ptr<at::Half>()), res_ptr, w_c.data_ptr(), s_c,
+            x_i8.data_ptr<int8_t>(), x_sc.data_ptr<float>(),
+            reinterpret_cast<__half*>(updated_res.data_ptr<at::Half>()),
+            batch_m, static_cast<int>(in_features), static_cast<int>(padded_in),
+            n_groups, res_dtype_code, w_dtype_code, eps_f, offset_f, subspace_dim, stream);
+    } else if (x_c.scalar_type() == torch::kBFloat16) {
+        dispatch_res_rmsnorm_fwht_i8_sign<__nv_bfloat16>(
+            reinterpret_cast<const __nv_bfloat16*>(x_c.data_ptr<at::BFloat16>()), res_ptr, w_c.data_ptr(), s_c,
+            x_i8.data_ptr<int8_t>(), x_sc.data_ptr<float>(),
+            reinterpret_cast<__nv_bfloat16*>(updated_res.data_ptr<at::BFloat16>()),
+            batch_m, static_cast<int>(in_features), static_cast<int>(padded_in),
+            n_groups, res_dtype_code, w_dtype_code, eps_f, offset_f, subspace_dim, stream);
+    } else {
+        TORCH_CHECK(false, "x must be float32, float16, or bfloat16");
+    }
+
+    return std::make_tuple(x_i8, x_sc, updated_res);
+}
+
+template <typename InT, int SUBSPACE_DIM>
+__global__ void gemma_postnorm_res_rmsnorm_fwht_i8_kernel(
+    const InT* __restrict__ sub_out,
+    const InT* __restrict__ residual_in,
+    const void* __restrict__ post_w,
+    const void* __restrict__ pre_w,
+    const void* __restrict__ layer_scalar,
+    const int8_t* __restrict__ signs_in,
+    int8_t* __restrict__ x_i8_out,
+    float* __restrict__ x_sc_out,
+    InT* __restrict__ updated_res_out,
+    int in_features,
+    int padded_in,
+    int n_groups,
+    int post_w_dt,
+    int pre_w_dt,
+    int scalar_dt,
+    float post_eps,
+    float post_off,
+    float pre_eps,
+    float pre_off) {
+    const int64_t m = static_cast<int64_t>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp_id = tid >> 5;
+    const int n_warps = static_cast<int>(blockDim.x) >> 5;
+
+    const int64_t row_in_off = m * static_cast<int64_t>(in_features);
+    const int64_t row_out_off = m * static_cast<int64_t>(padded_in);
+    const int64_t row_sc_off = m * static_cast<int64_t>(n_groups);
+    const InT* row_sub = sub_out + row_in_off;
+    const InT* row_res = residual_in + row_in_off;
+    InT* row_res_out = updated_res_out + row_in_off;
+
+    __shared__ float sh_warp_sq[32];
+    __shared__ float sh_inv_rms;
+
+    // Pass 1: RMS of sub_out for post_norm
+    float local_sq = 0.0f;
+    for (int c = tid; c < in_features; c += static_cast<int>(blockDim.x)) {
+        const float sv = v2_to_f32(row_sub[c]);
+        local_sq = fmaf(sv, sv, local_sq);
+    }
+    #pragma unroll
+    for (int delta = 16; delta > 0; delta >>= 1) {
+        local_sq += __shfl_xor_sync(0xFFFFFFFFu, local_sq, delta);
+    }
+    if (lane == 0) sh_warp_sq[warp_id] = local_sq;
+    __syncthreads();
+    if (warp_id == 0) {
+        float w_sum = (lane < n_warps) ? sh_warp_sq[lane] : 0.0f;
+        #pragma unroll
+        for (int delta = 16; delta > 0; delta >>= 1) {
+            w_sum += __shfl_xor_sync(0xFFFFFFFFu, w_sum, delta);
+        }
+        if (lane == 0) {
+            sh_inv_rms = rsqrtf(w_sum / static_cast<float>(in_features) + post_eps);
+        }
+    }
+    __syncthreads();
+    const float post_inv = sh_inv_rms;
+    const float lscale = (layer_scalar != nullptr) ? v2_load_typed(layer_scalar, 0, scalar_dt) : 1.0f;
+
+    // Pass 2: res_out = (residual + post_norm(sub_out)) * lscale, and RMS for next pre_norm
+    float res_sq = 0.0f;
+    for (int c = tid; c < in_features; c += static_cast<int>(blockDim.x)) {
+        const float sv = v2_to_f32(row_sub[c]);
+        const float pw = v2_load_typed(post_w, c, post_w_dt) + post_off;
+        const float hv = (v2_to_f32(row_res[c]) + sv * post_inv * pw) * lscale;
+        row_res_out[c] = v2_from_f32<InT>(hv);
+        res_sq = fmaf(hv, hv, res_sq);
+    }
+    #pragma unroll
+    for (int delta = 16; delta > 0; delta >>= 1) {
+        res_sq += __shfl_xor_sync(0xFFFFFFFFu, res_sq, delta);
+    }
+    if (lane == 0) sh_warp_sq[warp_id] = res_sq;
+    __syncthreads();
+    if (warp_id == 0) {
+        float w_sum = (lane < n_warps) ? sh_warp_sq[lane] : 0.0f;
+        #pragma unroll
+        for (int delta = 16; delta > 0; delta >>= 1) {
+            w_sum += __shfl_xor_sync(0xFFFFFFFFu, w_sum, delta);
+        }
+        if (lane == 0) {
+            sh_inv_rms = rsqrtf(w_sum / static_cast<float>(in_features) + pre_eps);
+        }
+    }
+    __syncthreads();
+    const float pre_inv = sh_inv_rms;
+
+    // Pass 3: pre_norm * signs_in -> FWHT -> INT8 quant
+    constexpr int ELEMS_PER_LANE = SUBSPACE_DIM / 32;
+    for (int g = warp_id; g < n_groups; g += n_warps) {
+        const int group_col = g * SUBSPACE_DIM;
+        const int col_base = group_col + lane * ELEMS_PER_LANE;
+        float vals[ELEMS_PER_LANE];
+        #pragma unroll
+        for (int e = 0; e < ELEMS_PER_LANE; ++e) {
+            const int c = col_base + e;
+            if (c < in_features) {
+                const float hv = v2_to_f32(row_res_out[c]);
+                const float wv = v2_load_typed(pre_w, c, pre_w_dt) + pre_off;
+                vals[e] = hv * pre_inv * wv * static_cast<float>(signs_in[c]);
+            } else {
+                vals[e] = 0.0f;
+            }
+        }
+        if constexpr (SUBSPACE_DIM == 64) {
+            v2_fwht_64(vals[0], vals[1], lane);
+            v2_warp_store_i8_64(vals[0], vals[1], lane, x_i8_out + row_out_off + group_col, x_sc_out + row_sc_off + g);
+        } else {
+            v2_fwht_128(vals[0], vals[1], vals[2], vals[3], lane);
+            v2_warp_store_i8_128(vals[0], vals[1], vals[2], vals[3], lane, x_i8_out + row_out_off + group_col, x_sc_out + row_sc_off + g);
+        }
+    }
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> loom_cuda_gemma_postnorm_res_rmsnorm_fwht_i8(
+    torch::Tensor sub_out,
+    torch::Tensor residual,
+    torch::Tensor post_w,
+    double post_eps,
+    double post_off,
+    c10::optional<torch::Tensor> layer_scalar_opt,
+    torch::Tensor pre_w,
+    double pre_eps,
+    double pre_off,
+    torch::Tensor signs_in,
+    int64_t padded_in,
+    int64_t subspace_dim) {
+    TORCH_CHECK(sub_out.is_cuda() && residual.is_cuda() && post_w.is_cuda() && pre_w.is_cuda() && signs_in.is_cuda(),
+                "inputs must be CUDA");
+    TORCH_CHECK(sub_out.scalar_type() == residual.scalar_type(), "sub_out and residual dtype mismatch");
+    TORCH_CHECK(signs_in.scalar_type() == torch::kInt8, "signs_in must be int8");
+    TORCH_CHECK(subspace_dim == 64 || subspace_dim == 128, "subspace_dim must be 64 or 128");
+    const int64_t in_features = sub_out.size(-1);
+    const int n_groups = static_cast<int>(padded_in / subspace_dim);
+
+    c10::cuda::CUDAGuard device_guard(sub_out.device());
+    auto sub_c = sub_out.contiguous();
+    auto res_c = residual.contiguous();
+    auto pw_c = post_w.contiguous();
+    auto nw_c = pre_w.contiguous();
+    auto s_c = signs_in.contiguous();
+
+    torch::Tensor sc_c;
+    const void* sc_ptr = nullptr;
+    int sc_dt = 0;
+    if (layer_scalar_opt.has_value() && layer_scalar_opt.value().defined() && layer_scalar_opt.value().numel() > 0) {
+        sc_c = layer_scalar_opt.value().contiguous();
+        sc_ptr = sc_c.data_ptr();
+        sc_dt = v2_scalar_type_to_code(sc_c.scalar_type());
+    }
+
+    std::vector<int64_t> out_sizes(sub_c.sizes().begin(), sub_c.sizes().end());
+    out_sizes.back() = padded_in;
+    std::vector<int64_t> sc_sizes(sub_c.sizes().begin(), sub_c.sizes().end());
+    sc_sizes.back() = n_groups;
+
+    auto x_i8 = torch::empty(out_sizes, sub_c.options().dtype(torch::kChar));
+    auto x_sc = torch::empty(sc_sizes, sub_c.options().dtype(torch::kFloat32));
+    auto updated_res = torch::empty_like(sub_c);
+
+    const int64_t batch_m = sub_c.numel() / in_features;
+    if (batch_m == 0) {
+        return std::make_tuple(x_i8, x_sc, updated_res);
+    }
+
+    const int pw_dt = v2_scalar_type_to_code(pw_c.scalar_type());
+    const int nw_dt = v2_scalar_type_to_code(nw_c.scalar_type());
+    const int threads = (n_groups * 32 > 1024) ? 1024 : (n_groups * 32);
+    const dim3 grid(static_cast<unsigned int>(batch_m), 1u, 1u);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    if (sub_c.scalar_type() == torch::kBFloat16) {
+        if (subspace_dim == 128) {
+            gemma_postnorm_res_rmsnorm_fwht_i8_kernel<__nv_bfloat16, 128><<<grid, threads, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(sub_c.data_ptr<at::BFloat16>()),
+                reinterpret_cast<const __nv_bfloat16*>(res_c.data_ptr<at::BFloat16>()),
+                pw_c.data_ptr(), nw_c.data_ptr(), sc_ptr, s_c.data_ptr<int8_t>(),
+                x_i8.data_ptr<int8_t>(), x_sc.data_ptr<float>(),
+                reinterpret_cast<__nv_bfloat16*>(updated_res.data_ptr<at::BFloat16>()),
+                static_cast<int>(in_features), static_cast<int>(padded_in), n_groups,
+                pw_dt, nw_dt, sc_dt, static_cast<float>(post_eps), static_cast<float>(post_off),
+                static_cast<float>(pre_eps), static_cast<float>(pre_off));
+        } else {
+            gemma_postnorm_res_rmsnorm_fwht_i8_kernel<__nv_bfloat16, 64><<<grid, threads, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(sub_c.data_ptr<at::BFloat16>()),
+                reinterpret_cast<const __nv_bfloat16*>(res_c.data_ptr<at::BFloat16>()),
+                pw_c.data_ptr(), nw_c.data_ptr(), sc_ptr, s_c.data_ptr<int8_t>(),
+                x_i8.data_ptr<int8_t>(), x_sc.data_ptr<float>(),
+                reinterpret_cast<__nv_bfloat16*>(updated_res.data_ptr<at::BFloat16>()),
+                static_cast<int>(in_features), static_cast<int>(padded_in), n_groups,
+                pw_dt, nw_dt, sc_dt, static_cast<float>(post_eps), static_cast<float>(post_off),
+                static_cast<float>(pre_eps), static_cast<float>(pre_off));
+        }
+    } else if (sub_c.scalar_type() == torch::kFloat16) {
+        if (subspace_dim == 128) {
+            gemma_postnorm_res_rmsnorm_fwht_i8_kernel<__half, 128><<<grid, threads, 0, stream>>>(
+                reinterpret_cast<const __half*>(sub_c.data_ptr<at::Half>()),
+                reinterpret_cast<const __half*>(res_c.data_ptr<at::Half>()),
+                pw_c.data_ptr(), nw_c.data_ptr(), sc_ptr, s_c.data_ptr<int8_t>(),
+                x_i8.data_ptr<int8_t>(), x_sc.data_ptr<float>(),
+                reinterpret_cast<__half*>(updated_res.data_ptr<at::Half>()),
+                static_cast<int>(in_features), static_cast<int>(padded_in), n_groups,
+                pw_dt, nw_dt, sc_dt, static_cast<float>(post_eps), static_cast<float>(post_off),
+                static_cast<float>(pre_eps), static_cast<float>(pre_off));
+        } else {
+            gemma_postnorm_res_rmsnorm_fwht_i8_kernel<__half, 64><<<grid, threads, 0, stream>>>(
+                reinterpret_cast<const __half*>(sub_c.data_ptr<at::Half>()),
+                reinterpret_cast<const __half*>(res_c.data_ptr<at::Half>()),
+                pw_c.data_ptr(), nw_c.data_ptr(), sc_ptr, s_c.data_ptr<int8_t>(),
+                x_i8.data_ptr<int8_t>(), x_sc.data_ptr<float>(),
+                reinterpret_cast<__half*>(updated_res.data_ptr<at::Half>()),
+                static_cast<int>(in_features), static_cast<int>(padded_in), n_groups,
+                pw_dt, nw_dt, sc_dt, static_cast<float>(post_eps), static_cast<float>(post_off),
+                static_cast<float>(pre_eps), static_cast<float>(pre_off));
+        }
+    } else if (sub_c.scalar_type() == torch::kFloat32) {
+        if (subspace_dim == 128) {
+            gemma_postnorm_res_rmsnorm_fwht_i8_kernel<float, 128><<<grid, threads, 0, stream>>>(
+                sub_c.data_ptr<float>(), res_c.data_ptr<float>(),
+                pw_c.data_ptr(), nw_c.data_ptr(), sc_ptr, s_c.data_ptr<int8_t>(),
+                x_i8.data_ptr<int8_t>(), x_sc.data_ptr<float>(), updated_res.data_ptr<float>(),
+                static_cast<int>(in_features), static_cast<int>(padded_in), n_groups,
+                pw_dt, nw_dt, sc_dt, static_cast<float>(post_eps), static_cast<float>(post_off),
+                static_cast<float>(pre_eps), static_cast<float>(pre_off));
+        } else {
+            gemma_postnorm_res_rmsnorm_fwht_i8_kernel<float, 64><<<grid, threads, 0, stream>>>(
+                sub_c.data_ptr<float>(), res_c.data_ptr<float>(),
+                pw_c.data_ptr(), nw_c.data_ptr(), sc_ptr, s_c.data_ptr<int8_t>(),
+                x_i8.data_ptr<int8_t>(), x_sc.data_ptr<float>(), updated_res.data_ptr<float>(),
+                static_cast<int>(in_features), static_cast<int>(padded_in), n_groups,
+                pw_dt, nw_dt, sc_dt, static_cast<float>(post_eps), static_cast<float>(post_off),
+                static_cast<float>(pre_eps), static_cast<float>(pre_off));
+        }
+    } else {
+        TORCH_CHECK(false, "sub_out must be float32, float16, or bfloat16");
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return std::make_tuple(x_i8, x_sc, updated_res);
+}
+
+__device__ __forceinline__ float gelu_tanh_mul_f32(float g, float u) {
+    const float x = 0.7978845608028654f * (g + 0.044715f * g * g * g);
+    return (0.5f * g * (1.0f + tanhf(x))) * u;
+}
+
+template <bool USE_GELU>
+__device__ __forceinline__ float glu_act_mul_f32(float g, float u) {
+    if constexpr (USE_GELU) {
+        return gelu_tanh_mul_f32(g, u);
+    } else {
+        return silu_mul_f32(g, u);
+    }
+}
+
+template <typename InT, typename SignT, int SUBSPACE_DIM, bool USE_GELU = false>
+__global__ void swiglu_packed_fwht_i8_kernel(
+    const InT* __restrict__ gate_ptr,
+    const SignT* __restrict__ signs_in,
+    int8_t* __restrict__ x_i8_out,
+    float* __restrict__ x_sc_out,
+    int64_t total_groups,
+    int inter_dim,
+    int padded_in,
+    int n_groups) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp_in_blk = tid >> 5;
+    const int warps_per_blk = static_cast<int>(blockDim.x) >> 5;
+    const int64_t grp_global = static_cast<int64_t>(blockIdx.x) * warps_per_blk + warp_in_blk;
+    if (grp_global >= total_groups) return;
+
+    const int64_t m = grp_global / n_groups;
+    const int g = static_cast<int>(grp_global - m * n_groups);
+    const int group_col = g * SUBSPACE_DIM;
+    const int64_t out_off = m * static_cast<int64_t>(padded_in) + group_col;
+    const InT* row_gate = gate_ptr + m * static_cast<int64_t>(inter_dim * 2);
+    const InT* row_up = row_gate + inter_dim;
+
+    if constexpr (SUBSPACE_DIM == 64) {
+        const int c0 = group_col + lane * 2;
+        float v0 = (c0 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0]), v2_to_f32(row_up[c0])) * v2_to_f32(signs_in[c0])) : 0.0f;
+        float v1 = (c0 + 1 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0 + 1]), v2_to_f32(row_up[c0 + 1])) * v2_to_f32(signs_in[c0 + 1])) : 0.0f;
+        v2_fwht_64(v0, v1, lane);
+        v2_warp_store_i8_64(v0, v1, lane, x_i8_out + out_off, x_sc_out + grp_global);
+    } else {
+        const int c0 = group_col + lane * 4;
+        float v0 = (c0 + 0 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0 + 0]), v2_to_f32(row_up[c0 + 0])) * v2_to_f32(signs_in[c0 + 0])) : 0.0f;
+        float v1 = (c0 + 1 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0 + 1]), v2_to_f32(row_up[c0 + 1])) * v2_to_f32(signs_in[c0 + 1])) : 0.0f;
+        float v2 = (c0 + 2 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0 + 2]), v2_to_f32(row_up[c0 + 2])) * v2_to_f32(signs_in[c0 + 2])) : 0.0f;
+        float v3 = (c0 + 3 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0 + 3]), v2_to_f32(row_up[c0 + 3])) * v2_to_f32(signs_in[c0 + 3])) : 0.0f;
+        v2_fwht_128(v0, v1, v2, v3, lane);
+        v2_warp_store_i8_128(v0, v1, v2, v3, lane, x_i8_out + out_off, x_sc_out + grp_global);
+    }
+}
+
+template <typename InT, typename SignT, bool USE_GELU = false>
+static void dispatch_swiglu_packed_fwht_i8_dim(
+    const InT* gate_ptr, const SignT* s_ptr, int8_t* x_i8_ptr, float* x_sc_ptr,
+    int64_t total_groups, int inter_dim, int padded_in, int n_groups, int64_t subspace_dim, cudaStream_t stream) {
+    const int threads = (total_groups <= 256) ? 32 : 128;
+    const int warps_per_blk = threads >> 5;
+    const int grid = static_cast<int>((total_groups + warps_per_blk - 1) / warps_per_blk);
+    if (subspace_dim == 128) {
+        swiglu_packed_fwht_i8_kernel<InT, SignT, 128, USE_GELU><<<grid, threads, 0, stream>>>(
+            gate_ptr, s_ptr, x_i8_ptr, x_sc_ptr, total_groups, inter_dim, padded_in, n_groups);
+    } else {
+        swiglu_packed_fwht_i8_kernel<InT, SignT, 64, USE_GELU><<<grid, threads, 0, stream>>>(
+            gate_ptr, s_ptr, x_i8_ptr, x_sc_ptr, total_groups, inter_dim, padded_in, n_groups);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template <typename InT, bool USE_GELU = false>
+static void dispatch_swiglu_packed_fwht_i8_sign(
+    const InT* gate_ptr, const torch::Tensor& s_c, int8_t* x_i8_ptr, float* x_sc_ptr,
+    int64_t total_groups, int inter_dim, int padded_in, int n_groups, int64_t subspace_dim, cudaStream_t stream) {
+    if (s_c.scalar_type() == torch::kChar) {
+        dispatch_swiglu_packed_fwht_i8_dim<InT, int8_t, USE_GELU>(
+            gate_ptr, s_c.data_ptr<int8_t>(), x_i8_ptr, x_sc_ptr, total_groups, inter_dim, padded_in, n_groups, subspace_dim, stream);
+    } else {
+        dispatch_swiglu_packed_fwht_i8_dim<InT, float, USE_GELU>(
+            gate_ptr, s_c.data_ptr<float>(), x_i8_ptr, x_sc_ptr, total_groups, inter_dim, padded_in, n_groups, subspace_dim, stream);
+    }
+}
+
+template <bool USE_GELU>
+static std::tuple<torch::Tensor, torch::Tensor> loom_cuda_glu_packed_fwht_i8_impl(
+    torch::Tensor gate_up,
+    torch::Tensor signs_in,
+    int64_t padded_in,
+    int64_t subspace_dim) {
+    TORCH_CHECK(gate_up.is_cuda() && signs_in.is_cuda(), "inputs must be CUDA");
+    TORCH_CHECK(subspace_dim == 64 || subspace_dim == 128, "subspace_dim must be 64 or 128");
+    const int64_t inter_dim = gate_up.size(-1) / 2;
+    const int n_groups = static_cast<int>(padded_in / subspace_dim);
+
+    c10::cuda::CUDAGuard device_guard(gate_up.device());
+    auto gate_c = gate_up.contiguous();
+    auto s_c = signs_in.contiguous();
+
+    std::vector<int64_t> out_sizes(gate_c.sizes().begin(), gate_c.sizes().end());
+    out_sizes.back() = padded_in;
+    std::vector<int64_t> sc_sizes(gate_c.sizes().begin(), gate_c.sizes().end());
+    sc_sizes.back() = n_groups;
+    auto x_i8 = torch::empty(out_sizes, gate_c.options().dtype(torch::kChar));
+    auto x_sc = torch::empty(sc_sizes, gate_c.options().dtype(torch::kFloat32));
+
+    const int64_t batch_m = gate_c.numel() / gate_c.size(-1);
+    if (batch_m == 0) return std::make_tuple(x_i8, x_sc);
+
+    const int64_t total_groups = batch_m * n_groups;
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    if (gate_c.scalar_type() == torch::kFloat32) {
+        dispatch_swiglu_packed_fwht_i8_sign<float, USE_GELU>(
+            gate_c.data_ptr<float>(), s_c, x_i8.data_ptr<int8_t>(), x_sc.data_ptr<float>(),
+            total_groups, static_cast<int>(inter_dim), static_cast<int>(padded_in), n_groups, subspace_dim, stream);
+    } else if (gate_c.scalar_type() == torch::kFloat16) {
+        dispatch_swiglu_packed_fwht_i8_sign<__half, USE_GELU>(
+            reinterpret_cast<const __half*>(gate_c.data_ptr<at::Half>()), s_c,
+            x_i8.data_ptr<int8_t>(), x_sc.data_ptr<float>(),
+            total_groups, static_cast<int>(inter_dim), static_cast<int>(padded_in), n_groups, subspace_dim, stream);
+    } else if (gate_c.scalar_type() == torch::kBFloat16) {
+        dispatch_swiglu_packed_fwht_i8_sign<__nv_bfloat16, USE_GELU>(
+            reinterpret_cast<const __nv_bfloat16*>(gate_c.data_ptr<at::BFloat16>()), s_c,
+            x_i8.data_ptr<int8_t>(), x_sc.data_ptr<float>(),
+            total_groups, static_cast<int>(inter_dim), static_cast<int>(padded_in), n_groups, subspace_dim, stream);
+    } else {
+        TORCH_CHECK(false, "gate_up must be float32, float16, or bfloat16");
+    }
+    return std::make_tuple(x_i8, x_sc);
+}
+
+std::tuple<torch::Tensor, torch::Tensor> loom_cuda_swiglu_packed_fwht_i8(
+    torch::Tensor gate_up,
+    torch::Tensor signs_in,
+    int64_t padded_in,
+    int64_t subspace_dim) {
+    return loom_cuda_glu_packed_fwht_i8_impl<false>(gate_up, signs_in, padded_in, subspace_dim);
+}
+
+std::tuple<torch::Tensor, torch::Tensor> loom_cuda_geglu_packed_fwht_i8(
+    torch::Tensor gate_up,
+    torch::Tensor signs_in,
+    int64_t padded_in,
+    int64_t subspace_dim) {
+    return loom_cuda_glu_packed_fwht_i8_impl<true>(gate_up, signs_in, padded_in, subspace_dim);
+}
+
 }  // namespace loom_v2

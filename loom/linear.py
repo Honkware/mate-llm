@@ -9,6 +9,7 @@ import torch.nn.functional as F
 
 from . import cuda_ext
 from ._bridge import as_f32_contiguous, get_lib, get_max_gpu_ops
+from .cptc import is_poly_alu_lut
 from .quantize import QuantizedMatrix, SUBSPACE_DIM, dequantize_matrix, quantize_matrix
 
 
@@ -115,13 +116,19 @@ def _gpu_tile_decode_chunk(
     w2 = ext[:, byte_idx + 2]
     q = (((w0 | (w1 << 8) | (w2 << 16)) >> bit_off) & mask)
 
-    x0 = ((q * a0) & 0xFFFF) >> 10
-    x1 = ((q * a1) & 0xFFFF) >> 10
-    idx = x0 + x1
-    pos = idx >= 64
-    fold = torch.where(pos, 126 - idx, idx)
-    vals = lut_f32[fold]
-    vals = torch.where(pos, -vals, vals) * scales
+    if bool((lut_f32[0] > 0.0).item()):
+        mult = ((a1 & 0xFFFF) << 16) | (a0 & 0xFFFF)
+        h = (q * mult) & 0xFFFFFFFF
+        s = (h & 0xFF) + ((h >> 8) & 0xFF) + ((h >> 16) & 0xFF) + ((h >> 24) & 0xFF)
+        vals = (s.to(torch.float32) - 510.0) * (lut_f32[0] * scales)
+    else:
+        x0 = ((q * a0) & 0xFFFF) >> 10
+        x1 = ((q * a1) & 0xFFFF) >> 10
+        idx = x0 + x1
+        pos = idx >= 64
+        fold = torch.where(pos, 126 - idx, idx)
+        vals = lut_f32[fold]
+        vals = torch.where(pos, -vals, vals) * scales
 
     mat = (
         vals.reshape(n_blocks, n_groups, tile_rows, subspace_dim)
@@ -219,13 +226,19 @@ def _build_state_vals_1024(
         return cached
     n_states = 1 << trellis_depth
     q = torch.arange(n_states, device=device, dtype=torch.int64)
-    x0 = ((q * a0) & 0xFFFF) >> 10
-    x1 = ((q * a1) & 0xFFFF) >> 10
-    idx = x0 + x1
-    is_neg = idx >= 64
-    lut_idx = torch.where(is_neg, 126 - idx, idx)
-    vals = lut_f32[lut_idx]
-    vals = torch.where(is_neg, -vals, vals).to(torch.float32)
+    if bool((lut_f32[0] > 0.0).item()):
+        mult = ((a1 & 0xFFFF) << 16) | (a0 & 0xFFFF)
+        h = (q * mult) & 0xFFFFFFFF
+        s = (h & 0xFF) + ((h >> 8) & 0xFF) + ((h >> 16) & 0xFF) + ((h >> 24) & 0xFF)
+        vals = ((s.to(torch.float32) - 510.0) * lut_f32[0]).to(torch.float32)
+    else:
+        x0 = ((q * a0) & 0xFFFF) >> 10
+        x1 = ((q * a1) & 0xFFFF) >> 10
+        idx = x0 + x1
+        is_neg = idx >= 64
+        lut_idx = torch.where(is_neg, 126 - idx, idx)
+        vals = lut_f32[lut_idx]
+        vals = torch.where(is_neg, -vals, vals).to(torch.float32)
     sv = torch.zeros((1024,), dtype=torch.float32, device=device)
     sv[:n_states] = vals
     if len(_STATE_VALS_CACHE) > 2048:
@@ -587,6 +600,7 @@ class TrellisLinear(nn.Module):
         self.register_buffer("lut_i8", qm.lut_i8.contiguous())
         self.register_buffer("lut_e2m5", qm.lut_e2m5.contiguous())
         self.register_buffer("signs_in", qm.signs_in.contiguous())
+        self._is_poly_alu: bool = is_poly_alu_lut(qm.lut_f32.detach().cpu().numpy())
         self.register_buffer(
             "op_cfg",
             torch.tensor([qm.bits, qm.trellis_depth, qm.a0, qm.a1], dtype=torch.int32),
@@ -602,11 +616,13 @@ class TrellisLinear(nn.Module):
 
     def _apply(self, fn, recurse: bool = True):
         orig_scales = self.tile_scales
+        orig_scale_dtype = orig_scales.dtype
         orig_lut = self.lut_f32
         super()._apply(fn, recurse=recurse)
-        if self.tile_scales.dtype != torch.float32:
+        target_scale_dtype = torch.float16 if orig_scale_dtype == torch.float16 else torch.float32
+        if self.tile_scales.dtype != target_scale_dtype:
             self.tile_scales = orig_scales.to(
-                device=self.tile_scales.device, dtype=torch.float32
+                device=self.tile_scales.device, dtype=target_scale_dtype
             ).contiguous()
         if self.lut_f32.dtype != torch.float32:
             self.lut_f32 = orig_lut.to(
@@ -650,7 +666,7 @@ class TrellisLinear(nn.Module):
             a1=self.a1,
             i8_scale=self.i8_scale,
             packed=self.packed.detach().cpu(),
-            tile_scales=self.tile_scales.detach().cpu(),
+            tile_scales=self.tile_scales.detach().float().cpu(),
             lut_f32=self.lut_f32.detach().cpu(),
             lut_i8=self.lut_i8.detach().cpu(),
             lut_e2m5=self.lut_e2m5.detach().cpu(),
@@ -665,7 +681,7 @@ class TrellisLinear(nn.Module):
     def weight_bytes(self) -> int:
         return (
             self.packed.numel()
-            + self.tile_scales.numel() * 4
+            + self.tile_scales.numel() * self.tile_scales.element_size()
             + self.lut_i8.numel()
             + self.signs_in.numel()
         )
@@ -692,26 +708,50 @@ class TrellisLinear(nn.Module):
             and cuda_ext.is_available()
         ):
             use_v1 = os.environ.get("LOOM_USE_GEMV_V1", "").strip() == "1"
+            use_v2 = os.environ.get("LOOM_USE_GEMV_V2", "").strip() == "1"
             if use_v1:
-                gemv_fn = cuda_ext.trellis_gemv
+                y = cuda_ext.trellis_gemv(
+                    x_rot2d, self.packed, self.tile_scales, self.lut_f32,
+                    self.out_features, self.padded_in, self.bits, self.trellis_depth,
+                    self.a0, self.a1, self.subspace_dim, out_dtype=target_dtype,
+                )
+            elif use_v2:
+                gemv_fn = cuda_ext.trellis_gemv_v2 if batch_m == 1 else cuda_ext.trellis_gemv_tc
+                y = gemv_fn(
+                    x_rot2d, self.packed, self.tile_scales, self.lut_f32,
+                    self.out_features, self.padded_in, self.bits, self.trellis_depth,
+                    self.a0, self.a1, self.subspace_dim, out_dtype=target_dtype,
+                )
             elif batch_m == 1:
-                gemv_fn = cuda_ext.trellis_gemv_v2
+                dp4a_env = os.environ.get("LOOM_GEMV_DP4A", "1").strip().lower()
+                use_dp4a = (
+                    target_dtype in (torch.bfloat16, torch.float16)
+                    and self.trellis_depth <= 10
+                    and (
+                        (dp4a_env in ("1", "all") and 2 <= self.bits <= 4)
+                        or (dp4a_env == "23" and self.bits in (2, 3))
+                        or (dp4a_env == "2" and self.bits == 2)
+                    )
+                )
+                if use_dp4a:
+                    y = cuda_ext.trellis_gemv_v3_i8(
+                        x_rot2d, self.packed, self.tile_scales, self.lut_f32,
+                        self.out_features, self.padded_in, self.bits, self.trellis_depth,
+                        self.a0, self.a1, self.subspace_dim, out_dtype=target_dtype,
+                    )
+                else:
+                    y = cuda_ext.trellis_gemv_v3(
+                        x_rot2d, self.packed, self.tile_scales, self.lut_f32,
+                        self.out_features, self.padded_in, self.bits, self.trellis_depth,
+                        self.a0, self.a1, self.subspace_dim, out_dtype=target_dtype,
+                        poly_alu=self._is_poly_alu,
+                    )
             else:
-                gemv_fn = cuda_ext.trellis_gemv_tc
-            y = gemv_fn(
-                x_rot2d,
-                self.packed,
-                self.tile_scales,
-                self.lut_f32,
-                self.out_features,
-                self.padded_in,
-                self.bits,
-                self.trellis_depth,
-                self.a0,
-                self.a1,
-                self.subspace_dim,
-                out_dtype=target_dtype,
-            )
+                y = cuda_ext.trellis_gemv_tc_v3(
+                    x_rot2d, self.packed, self.tile_scales, self.lut_f32,
+                    self.out_features, self.padded_in, self.bits, self.trellis_depth,
+                    self.a0, self.a1, self.subspace_dim, out_dtype=target_dtype,
+                )
             out = y.reshape(*orig_shape[:-1], self.out_features)
             if self.bias is not None:
                 out = out + self.bias.to(out.dtype)
@@ -721,6 +761,42 @@ class TrellisLinear(nn.Module):
         return self.forward(
             x_unrot[:, : self.in_features].reshape(*orig_shape[:-1], self.in_features).to(target_dtype)
         )
+
+    def uses_dp4a_i8(self, out_dtype: torch.dtype) -> bool:
+        """Return True if M=1 decode on this projection routes to DP4A INT8 GEMV."""
+        import os
+
+        if (
+            out_dtype not in (torch.bfloat16, torch.float16)
+            or self.trellis_depth > 10
+            or self.subspace_dim not in (64, 128)
+            or os.environ.get("LOOM_USE_GEMV_V1", "").strip() == "1"
+            or os.environ.get("LOOM_USE_GEMV_V2", "").strip() == "1"
+        ):
+            return False
+        dp4a_env = os.environ.get("LOOM_GEMV_DP4A", "1").strip().lower()
+        return (
+            (dp4a_env in ("1", "all") and 2 <= self.bits <= 4)
+            or (dp4a_env == "23" and self.bits in (2, 3))
+            or (dp4a_env == "2" and self.bits == 2)
+        )
+
+    def forward_from_rotated_i8(
+        self,
+        x_i8: torch.Tensor,
+        x_scales: torch.Tensor,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Run M=1 DP4A INT8 GEMV directly from pre-quantized rotated activations."""
+        y = cuda_ext.trellis_gemv_v3_i8_preq(
+            x_i8, x_scales, self.packed, self.tile_scales, self.lut_f32,
+            self.out_features, self.padded_in, self.bits, self.trellis_depth,
+            self.a0, self.a1, self.subspace_dim, out_dtype=out_dtype,
+        )
+        out = y.reshape(*x_i8.shape[:-1], self.out_features)
+        if self.bias is not None:
+            out = out + self.bias.to(out.dtype)
+        return out
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if (
@@ -818,3 +894,33 @@ class TrellisQLoRALinear(nn.Module):
         base_b = self.base.weight_bytes()
         lora_b = (self.lora_A.numel() + self.lora_B.numel()) * self.lora_A.element_size()
         return base_b + lora_b
+
+
+def maybe_pack_fp16_tile_scales(module: nn.Module) -> int:
+    """Convert eligible CUDA TrellisLinear tile_scales from FP32 to FP16 in-place.
+
+    Halves tile_scales memory traffic for DP4A INT8 decode without precision loss
+    whenever every non-zero scale lies comfortably in the FP16 normal range.
+    """
+    import os
+
+    if os.environ.get("LOOM_FP16_SCALES", "1").strip().lower() in ("0", "false", "no"):
+        return 0
+    converted = 0
+    for m in module.modules():
+        if not isinstance(m, TrellisLinear):
+            continue
+        sc = m.tile_scales
+        if not sc.is_cuda or sc.dtype != torch.float32 or sc.numel() == 0:
+            continue
+        abs_sc = sc.abs()
+        amax = float(abs_sc.max().item())
+        if amax >= 32768.0 or not math.isfinite(amax):
+            continue
+        nz = abs_sc[abs_sc > 0]
+        if nz.numel() > 0 and float(nz.min().item()) < 1e-4:
+            continue
+        m.tile_scales = sc.to(torch.float16).contiguous()
+        converted += 1
+    return converted
+

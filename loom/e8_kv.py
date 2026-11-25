@@ -1219,7 +1219,7 @@ class E8LatticeKVCache:
                 elif not torch.cuda.is_current_stream_capturing():
                     seq_t.fill_(int(comp_len))
 
-                out_3d = cuda_ext.e8_decode_attn_v2(
+                out_3d = cuda_ext.e8_decode_attn_v3(
                     q_3d,
                     self.k_packed,
                     self.k_rms,
