@@ -1173,7 +1173,78 @@ class E8LatticeKVCache:
         # Fast path when all active tokens live in compressed E8 storage.
         if not has_fp16:
             q_p = self._apply_q_precond(q_orig_g)
-            q_rot = _rotate_forward_fast(self._pad_last_dim(q_p), self.quats_k)
+            q_pad = self._pad_last_dim(q_p)
+
+            if (
+                use_native
+                and self.device.type == "cuda"
+                and self.padded_dim in (64, 128, 256)
+                and self.cfg_k.bits_per_block in (16, 19, 24, 27, 32)
+                and self.cfg_v.bits_per_block in (16, 19, 24, 27, 32)
+                and cuda_ext.is_available()
+            ):
+                q_3d = q_pad.reshape(b_sz, n_q_heads, self.padded_dim).contiguous()
+                bk = self.betas_k if self.betas_k.numel() >= 8 else self.betas_k.repeat(8)[:8].contiguous()
+                bv = self.betas_v if self.betas_v.numel() >= 8 else self.betas_v.repeat(8)[:8].contiguous()
+                max_splits = 1 if comp_len <= 256 else 32
+                scratch = getattr(self, "_v2_split_scratch", None)
+                need_key = (b_sz, n_q_heads, max_splits, self.padded_dim)
+                if max_splits > 1:
+                    if scratch is None or scratch[0] != need_key:
+                        p_out = torch.empty(
+                            (b_sz, n_q_heads, max_splits, self.padded_dim),
+                            dtype=torch.float32,
+                            device=self.device,
+                        )
+                        p_m = torch.empty(
+                            (b_sz, n_q_heads, max_splits),
+                            dtype=torch.float32,
+                            device=self.device,
+                        )
+                        p_l = torch.empty(
+                            (b_sz, n_q_heads, max_splits),
+                            dtype=torch.float32,
+                            device=self.device,
+                        )
+                        self._v2_split_scratch = (need_key, p_out, p_m, p_l)
+                    else:
+                        _, p_out, p_m, p_l = scratch
+                else:
+                    p_out = p_m = p_l = None
+
+                seq_t = getattr(self, "_v2_seq_len_t", None)
+                if seq_t is None or seq_t.device != q_3d.device:
+                    seq_t = torch.tensor([int(comp_len)], dtype=torch.int64, device=q_3d.device)
+                    self._v2_seq_len_t = seq_t
+                elif not torch.cuda.is_current_stream_capturing():
+                    seq_t.fill_(int(comp_len))
+
+                out_3d = cuda_ext.e8_decode_attn_v2(
+                    q_3d,
+                    self.k_packed,
+                    self.k_rms,
+                    self.v_packed,
+                    self.v_rms,
+                    bk,
+                    seq_t,
+                    self.cfg_k.q,
+                    self.cfg_k.bits_per_block,
+                    self.cfg_v.q,
+                    self.cfg_v.bits_per_block,
+                    scale,
+                    v_betas=bv,
+                    quats_k=self.quats_k,
+                    quats_v=self.quats_v,
+                    partial_out=p_out,
+                    partial_m=p_m,
+                    partial_l=p_l,
+                    seq_len_hint=-1 if max_splits > 1 else int(comp_len),
+                    max_splits=max_splits,
+                )
+                out = out_3d[..., : self.head_dim].to(device=q.device, dtype=q.dtype)
+                return out.squeeze(0) if squeeze_b else out
+
+            q_rot = _rotate_forward_fast(q_pad, self.quats_k)
 
             native_supported = (
                 use_native
@@ -1181,34 +1252,7 @@ class E8LatticeKVCache:
                 and self.cfg_k.bits_per_block in (24, 27, 32)
             )
             out_rot: torch.Tensor | None = None
-            if (
-                use_native
-                and self.device.type == "cuda"
-                and self.padded_dim <= 256
-                and self.cfg_k.bits_per_block in (16, 19, 24, 27, 32)
-                and self.cfg_v.bits_per_block in (16, 19, 24, 27, 32)
-                and cuda_ext.is_available()
-            ):
-                q_rot_3d = q_rot.reshape(b_sz, n_q_heads, self.padded_dim).contiguous()
-                bk = self.betas_k if self.betas_k.numel() >= 8 else self.betas_k.repeat(8)[:8].contiguous()
-                bv = self.betas_v if self.betas_v.numel() >= 8 else self.betas_v.repeat(8)[:8].contiguous()
-                out_3d = cuda_ext.e8_decode_attn(
-                    q_rot_3d,
-                    self.k_packed,
-                    self.k_rms,
-                    self.v_packed,
-                    self.v_rms,
-                    bk,
-                    comp_len,
-                    self.cfg_k.q,
-                    self.cfg_k.bits_per_block,
-                    self.cfg_v.q,
-                    self.cfg_v.bits_per_block,
-                    scale,
-                    v_betas=bv,
-                )
-                out_rot = out_3d.reshape(b_sz, self.n_kv_heads, gqa_ratio, self.padded_dim)
-            elif native_supported and self.device.type != "cpu" and self.padded_dim <= 256:
+            if native_supported and self.device.type != "cpu" and self.padded_dim <= 256:
                 max_ops = get_max_gpu_ops()
                 if max_ops is not None and hasattr(max_ops, "loom_e8_decode_attn"):
                     q_rot_3d = q_rot.reshape(b_sz, n_q_heads, self.padded_dim).contiguous()
