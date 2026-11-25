@@ -94,6 +94,9 @@ def get_lib() -> ctypes.CDLL:
     lib.loom_isoquant_decode_attn.argtypes = [
         vp, vp, vp, vp, vp, vp, vp, vp, vp, i64, i64, f32,
     ]
+    lib.loom_e8_decode_attn_f32.argtypes = [
+        vp, vp, vp, vp, vp, vp, vp, i64, i64, i64, i64, f32,
+    ]
 
     _LIB = lib
     return lib

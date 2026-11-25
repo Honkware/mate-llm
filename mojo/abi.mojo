@@ -20,6 +20,7 @@ from isoquant import (
     isoquant_pack_3bit,
     isoquant_decode_attention,
 )
+from e8_kv import e8_decode_attention_f32
 
 
 @export("loom_fwht_rows")
@@ -314,4 +315,25 @@ def loom_isoquant_decode_attn(
     isoquant_decode_attention(
         q, k_packed, k_scales, v_packed, v_scales, quats_k, quats_v, codebook, out_y,
         seq_len, dim, attn_scale,
+    )
+
+
+@export("loom_e8_decode_attn_f32")
+def loom_e8_decode_attn_f32(
+    q_rot: Pointer[Float32, ImmutAnyOrigin],
+    k_packed: Pointer[UInt8, ImmutAnyOrigin],
+    k_rms: Pointer[Float32, ImmutAnyOrigin],
+    v_packed: Pointer[UInt8, ImmutAnyOrigin],
+    v_rms: Pointer[Float32, ImmutAnyOrigin],
+    betas: Pointer[Float32, ImmutAnyOrigin],
+    out_rot: Pointer[Float32, MutAnyOrigin],
+    seq_len: Int,
+    padded_dim: Int,
+    q_mod: Int,
+    bits_per_block: Int,
+    attn_scale: Float32,
+) abi("C"):
+    e8_decode_attention_f32(
+        q_rot, k_packed, k_rms, v_packed, v_rms, betas, out_rot,
+        seq_len, padded_dim, q_mod, bits_per_block, attn_scale,
     )
