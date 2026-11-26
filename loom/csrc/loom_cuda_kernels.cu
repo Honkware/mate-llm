@@ -2896,6 +2896,49 @@ torch::Tensor loom_cuda_rmsnorm_fwht(
 
 #include "loom_gemv_v2.cuh"
 
+namespace loom_v3 {
+torch::Tensor loom_cuda_trellis_gemv_v3(
+    torch::Tensor x_rot, torch::Tensor packed, torch::Tensor tile_scales,
+    torch::Tensor lut_f32, int64_t out_features, int64_t padded_in,
+    int64_t bits, int64_t trellis_depth, int64_t a0, int64_t a1,
+    int64_t subspace_dim, int64_t out_dtype_code,
+    c10::optional<torch::Tensor> residual, bool poly_alu);
+torch::Tensor loom_cuda_trellis_gemv_v3_i8(
+    torch::Tensor x_rot, torch::Tensor packed, torch::Tensor tile_scales,
+    torch::Tensor lut_f32, int64_t out_features, int64_t padded_in,
+    int64_t bits, int64_t trellis_depth, int64_t a0, int64_t a1,
+    int64_t subspace_dim, int64_t out_dtype_code,
+    c10::optional<torch::Tensor> residual);
+torch::Tensor loom_cuda_trellis_gemv_v3_i8_preq(
+    torch::Tensor x_i8, torch::Tensor x_scales,
+    torch::Tensor packed, torch::Tensor tile_scales,
+    torch::Tensor lut_f32, int64_t out_features, int64_t padded_in,
+    int64_t bits, int64_t trellis_depth, int64_t a0, int64_t a1,
+    int64_t subspace_dim, int64_t out_dtype_code,
+    c10::optional<torch::Tensor> residual);
+torch::Tensor loom_cuda_trellis_gemv_tc_v3(
+    torch::Tensor x_rot, torch::Tensor packed, torch::Tensor tile_scales,
+    torch::Tensor lut_f32, int64_t out_features, int64_t padded_in,
+    int64_t bits, int64_t trellis_depth, int64_t a0, int64_t a1,
+    int64_t subspace_dim, int64_t out_dtype_code,
+    c10::optional<torch::Tensor> residual);
+torch::Tensor loom_cuda_nf12_gemv(
+    torch::Tensor x, torch::Tensor low_bytes, torch::Tensor meta,
+    torch::Tensor escapes, int64_t exp_base, int64_t out_features,
+    int64_t in_features, c10::optional<torch::Tensor> bias,
+    int64_t out_dtype_code);
+torch::Tensor loom_cuda_bhsd_to_fwht(
+    torch::Tensor attn_bhsd, torch::Tensor signs_in,
+    int64_t padded_in, int64_t subspace_dim);
+std::tuple<torch::Tensor, torch::Tensor> loom_cuda_bhsd_to_fwht_i8(
+    torch::Tensor attn_bhsd, torch::Tensor signs_in,
+    int64_t padded_in, int64_t subspace_dim);
+}  // namespace loom_v3
+
+#include "loom_e8_v3.cuh"
+#include "loom_gdn.cuh"
+#include "loom_r4kv.cuh"
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("loom_cuda_signed_fwht", &loom_cuda::loom_cuda_signed_fwht,
           "Warp-butterfly signed FWHT (BF16/FP16/FP32 -> FP32)");
@@ -2915,18 +2958,55 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Zero-spill swap-AB m16n8k16 Tensor-Core trellis GEMV (M=1..8+)");
     m.def("loom_cuda_residual_rmsnorm_fwht", &loom_v2::loom_cuda_residual_rmsnorm_fwht,
           "Fused residual add + RMSNorm (with offset) + pad + signed FWHT");
+    m.def("loom_cuda_residual_rmsnorm_fwht_i8", &loom_v2::loom_cuda_residual_rmsnorm_fwht_i8,
+          "Fused residual add + RMSNorm + signed FWHT + per-group INT8 quantization");
+    m.def("loom_cuda_gemma_postnorm_res_rmsnorm_fwht_i8",
+          &loom_v2::loom_cuda_gemma_postnorm_res_rmsnorm_fwht_i8,
+          "Fused Gemma post-norm + residual + optional layer_scalar + next RMSNorm + FWHT + INT8 quant");
     m.def("loom_cuda_residual_rmsnorm_fwht_multi", &loom_v2::loom_cuda_residual_rmsnorm_fwht_multi,
           "Multi-shard fused residual add + RMSNorm + pad + signed FWHT");
     m.def("loom_cuda_swiglu_fwht", &loom_v2::loom_cuda_swiglu_fwht,
           "Fused SwiGLU + pad + signed FWHT");
     m.def("loom_cuda_swiglu_packed_fwht", &loom_v2::loom_cuda_swiglu_packed_fwht,
           "Fused packed gate_up SwiGLU + pad + signed FWHT");
+    m.def("loom_cuda_swiglu_packed_fwht_i8", &loom_v2::loom_cuda_swiglu_packed_fwht_i8,
+          "Fused packed gate_up SwiGLU + signed FWHT + per-group INT8 quantization");
+    m.def("loom_cuda_geglu_packed_fwht_i8", &loom_v2::loom_cuda_geglu_packed_fwht_i8,
+          "Fused packed gate_up GeGLU (tanh) + signed FWHT + per-group INT8 quantization");
     m.def("loom_cuda_e8_build_q4_lut", &loom_cuda::loom_cuda_e8_build_q4_lut,
           "Build 512 KB L2-resident int8[65536, 8] LUT (2*v_hat) for q=4 E8");
     m.def("loom_cuda_e8_decode_attn_v2", &loom_cuda::loom_cuda_e8_decode_attn_v2,
           "Templated E8 decode and M_Q=1..8 causal verify attention");
+    m.def("loom_cuda_e8_decode_attn_v3", &loom_e8_v3::loom_cuda_e8_decode_attn_v3,
+          "Warp-coalesced zero-spill pure-ALU E8 decode attention v3 (M_Q=1)");
     m.def("loom_cuda_qk_norm_rope_e8_pack", &loom_cuda::loom_cuda_qk_norm_rope_e8_pack,
           "Single-launch fused QK-RMSNorm + RoPE + FWHT+SO(4) + E8 K/V pack");
     m.def("loom_cuda_kvarn_decode_attn", &loom_cuda::loom_cuda_kvarn_decode_attn,
           "Split-KV GQA KVarN (K4/V2, K4/V4, K2/V2) + FP16 sink/tail decode attention");
+    m.def("loom_cuda_trellis_gemv_v3", &loom_v3::loom_cuda_trellis_gemv_v3,
+          "Zero-weight-SMEM LDG.128 + precomputed state_lut trellis GEMV v3");
+    m.def("loom_cuda_trellis_gemv_v3_i8", &loom_v3::loom_cuda_trellis_gemv_v3_i8,
+          "DP4A INT8 pair-LUT trellis GEMV v3.5 (M=1, K=2..4, L<=10)");
+    m.def("loom_cuda_trellis_gemv_v3_i8_preq", &loom_v3::loom_cuda_trellis_gemv_v3_i8_preq,
+          "DP4A INT8 pair-LUT trellis GEMV from pre-quantized INT8 activations");
+    m.def("loom_cuda_trellis_gemv_tc_v3", &loom_v3::loom_cuda_trellis_gemv_tc_v3,
+          "Precomputed BF16 state_lut swap-AB m16n8k16 Tensor-Core trellis GEMV v3");
+    m.def("loom_cuda_nf12_gemv", &loom_v3::loom_cuda_nf12_gemv,
+          "Fused lossless 12-bit BF16 NF12 GEMV (M=1..16)");
+    m.def("loom_cuda_bhsd_to_fwht", &loom_v3::loom_cuda_bhsd_to_fwht,
+          "Single-launch fused [B,H,M,D] transpose + pad + signs_in + FWHT");
+    m.def("loom_cuda_bhsd_to_fwht_i8", &loom_v3::loom_cuda_bhsd_to_fwht_i8,
+          "Single-launch fused [B,H,M,D] transpose + pad + signs_in + FWHT + INT8 quant");
+    m.def("loom_cuda_causal_conv1d_update", &loom_gdn::loom_cuda_causal_conv1d_update,
+          "In-place depthwise causal conv1d single-token update with optional SiLU");
+    m.def("loom_cuda_gdn_decode_step", &loom_gdn::loom_cuda_gdn_decode_step,
+          "CUDA-Graph-safe Gated DeltaNet recurrent decode step with RMSNormGated");
+    m.def("loom_cuda_gdn_decode_step_fwht_i8", &loom_gdn::loom_cuda_gdn_decode_step_fwht_i8,
+          "Fused single-pass 128x128 GDN decode step + out_proj signs + FWHT + INT8 quant");
+    m.def("loom_cuda_qk_norm_rope_r4_pack", &loom_r4kv::loom_cuda_qk_norm_rope_r4_pack,
+          "Single-launch fused QK-RMSNorm + RoPE + FWHT + R4KV (4b/2b) K/V pack");
+    m.def("loom_cuda_r4_pack_range", &loom_r4kv::loom_cuda_r4_pack_range,
+          "Batch prefill FWHT + R4KV (4b/2b) K/V range packer");
+    m.def("loom_cuda_r4kv_decode_attn", &loom_r4kv::loom_cuda_r4kv_decode_attn,
+          "High-bandwidth FWHT-rotated R4KV (4b/2b) split-KV decode attention");
 }
