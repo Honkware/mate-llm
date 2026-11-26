@@ -508,7 +508,7 @@ __device__ __forceinline__ void v3_mma_m16n8k16_bf16(
 #endif
 
 // Deterministic Split-K partial reduction + optional residual add + dtype cast.
-__global__ void v3_splitk_reduce_cast_kernel(
+static __global__ void v3_splitk_reduce_cast_kernel(
     const float* __restrict__ partials,
     const void* __restrict__ residual_ptr,
     void* __restrict__ y_out,
@@ -531,26 +531,6 @@ __global__ void v3_splitk_reduce_cast_kernel(
     v3_store_typed(y_out, idx, sum, out_dtype_code);
 }
 
-// ===========================================================================
-// Kernel 1: loom_cuda_trellis_gemv_v3
-//   - Precomputed SMEM state_lut:
-//       LUT_MODE=0 (L<=10): float[1024] (4 KB SMEM), 1 LDS / weight, bit-exact FP32.
-//       LUT_MODE=1 (L=11..12): dynamic __half[2048/4096] (4 KB / 8 KB SMEM).
-//       LUT_MODE=2 (L=13..16): float[64] (256 B SMEM) + 2-mul decode fallback.
-//   - Zero weight SMEM! 1 warp (32 lanes) owns 1 tile-row p and streams
-//     G_STEP contiguous tiles via 100%-coalesced LDG.128 (ld.global.nc.v4.u32)
-//     directly into double-buffered registers (v_cur, v_nxt).
-//   - All 32 lanes cooperate on every tile (8 weights/lane): 1 accumulator/lane,
-//     pure 32-bit __funnelshift_r bit-window extraction (no 64-bit shifts),
-//     zero inner-loop branches, 100% SM occupancy (48 warps/SM on sm_89).
-//   - Single-launch (no Split-K) when out_features >= 2048; Split-K only when
-//     out_features < 2048 and n_groups >= 16.
-//   - Optional fused residual add epilogue (fp32/fp16/bf16).
-// ===========================================================================
-
-static constexpr int GEMV_V3_WARPS_PER_BLOCK = 4;
-static constexpr int GEMV_V3_BLOCK_THREADS = 128;
-
 // Pure-ALU 3-instruction Irwin-Hall-4 DP4A codebook (zero SMEM, zero LDS, zero I2F):
 //   1. IMAD:          h = q * mult
 //   2. IDP4A.U8.U8:   fbits = dot4_u8(h, 0x01010101u) + 0x4B000000u  (8388608 + s)
@@ -570,6 +550,63 @@ __device__ __forceinline__ float v3_decode_ih4_dp4a(
 #endif
     return __uint_as_float(fbits) - 8389118.0f;
 }
+
+__device__ __forceinline__ int32_t v3_dp4a_s8(uint32_t a, uint32_t b, int32_t c) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
+    int32_t out;
+    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(out) : "r"(a), "r"(b), "r"(c));
+    return out;
+#else
+    int32_t acc = c;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int8_t sa = static_cast<int8_t>((a >> (i * 8)) & 0xFFu);
+        const int8_t sb = static_cast<int8_t>((b >> (i * 8)) & 0xFFu);
+        acc += static_cast<int32_t>(sa) * static_cast<int32_t>(sb);
+    }
+    return acc;
+#endif
+}
+
+template <bool SCALES_FP16>
+__device__ __forceinline__ float v3_ldg_tile_scale(
+    const void* __restrict__ ptr, int64_t idx) {
+    if constexpr (SCALES_FP16) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 350)
+        uint16_t h;
+        asm("ld.global.nc.u16 %0, [%1];\n"
+            : "=h"(h)
+            : "l"(reinterpret_cast<const uint16_t*>(ptr) + idx));
+        return __half2float(*reinterpret_cast<const __half*>(&h));
+#else
+        return __half2float(reinterpret_cast<const __half*>(ptr)[idx]);
+#endif
+    } else {
+        return v3_ldg_nc_f32(reinterpret_cast<const float*>(ptr) + idx);
+    }
+}
+
+#ifndef LOOM_T2TC_ONLY
+
+// ===========================================================================
+// Kernel 1: loom_cuda_trellis_gemv_v3
+//   - Precomputed SMEM state_lut:
+//       LUT_MODE=0 (L<=10): float[1024] (4 KB SMEM), 1 LDS / weight, bit-exact FP32.
+//       LUT_MODE=1 (L=11..12): dynamic __half[2048/4096] (4 KB / 8 KB SMEM).
+//       LUT_MODE=2 (L=13..16): float[64] (256 B SMEM) + 2-mul decode fallback.
+//   - Zero weight SMEM! 1 warp (32 lanes) owns 1 tile-row p and streams
+//     G_STEP contiguous tiles via 100%-coalesced LDG.128 (ld.global.nc.v4.u32)
+//     directly into double-buffered registers (v_cur, v_nxt).
+//   - All 32 lanes cooperate on every tile (8 weights/lane): 1 accumulator/lane,
+//     pure 32-bit __funnelshift_r bit-window extraction (no 64-bit shifts),
+//     zero inner-loop branches, 100% SM occupancy (48 warps/SM on sm_89).
+//   - Single-launch (no Split-K) when out_features >= 2048; Split-K only when
+//     out_features < 2048 and n_groups >= 16.
+//   - Optional fused residual add epilogue (fp32/fp16/bf16).
+// ===========================================================================
+
+static constexpr int GEMV_V3_WARPS_PER_BLOCK = 4;
+static constexpr int GEMV_V3_BLOCK_THREADS = 128;
 
 template <int LUT_MODE>
 struct V3GemvLutStorage;
@@ -1405,23 +1442,6 @@ torch::Tensor loom_cuda_trellis_gemv_v3(
 //     power so 72W GPUs (L4) sustain full boost clock and peak HBM bandwidth.
 // ===========================================================================
 
-__device__ __forceinline__ int32_t v3_dp4a_s8(uint32_t a, uint32_t b, int32_t c) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
-    int32_t out;
-    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(out) : "r"(a), "r"(b), "r"(c));
-    return out;
-#else
-    int32_t acc = c;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int8_t sa = static_cast<int8_t>((a >> (i * 8)) & 0xFFu);
-        const int8_t sb = static_cast<int8_t>((b >> (i * 8)) & 0xFFu);
-        acc += static_cast<int32_t>(sa) * static_cast<int32_t>(sb);
-    }
-    return acc;
-#endif
-}
-
 __device__ __forceinline__ uint32_t v3_dp4a_u8u8(uint32_t a, uint32_t b, uint32_t c) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
     uint32_t out;
@@ -1490,24 +1510,6 @@ __global__ void v3_quantize_x_i8_kernel(
     if (q > 127) q = 127;
     x_i8[base + tid] = static_cast<int8_t>(q);
     v3_pdl_trigger_launch_completion();
-}
-
-template <bool SCALES_FP16>
-__device__ __forceinline__ float v3_ldg_tile_scale(
-    const void* __restrict__ ptr, int64_t idx) {
-    if constexpr (SCALES_FP16) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 350)
-        uint16_t h;
-        asm("ld.global.nc.u16 %0, [%1];\n"
-            : "=h"(h)
-            : "l"(reinterpret_cast<const uint16_t*>(ptr) + idx));
-        return __half2float(*reinterpret_cast<const __half*>(&h));
-#else
-        return __half2float(reinterpret_cast<const __half*>(ptr)[idx]);
-#endif
-    } else {
-        return v3_ldg_nc_f32(reinterpret_cast<const float*>(ptr) + idx);
-    }
 }
 
 __global__ void v3_build_pair_lut_kernel(
@@ -5895,6 +5897,10 @@ std::tuple<torch::Tensor, torch::Tensor> loom_cuda_bhsd_to_fwht_i8(
     return {x_i8, x_sc};
 }
 
+#endif  // !LOOM_T2TC_ONLY
+
+#ifdef LOOM_T2TC_ONLY
+
 // ===========================================================================
 // Kernel 5: loom_cuda_trellis_gemm_t2tc
 //   - Direct-to-register Trellis-to-TensorCore GEMM for all M >= 1 (M >= 2
@@ -8082,6 +8088,8 @@ std::vector<torch::Tensor> loom_cuda_head_sample_trellis(
 
     return {out_tokens, out_probs};
 }
+
+#endif  // LOOM_T2TC_ONLY
 
 void register_gemv_v3_ops(pybind11::module_& m);
 

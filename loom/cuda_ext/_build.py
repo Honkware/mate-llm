@@ -161,6 +161,7 @@ def _cache_build_dir() -> Path:
         _CSRC_PATH.parent / "loom_gemv_v2.cuh",
         _CSRC_PATH.parent / "loom_gemv_v3.cuh",
         _CSRC_PATH.parent / "loom_gemv_v3.cu",
+        _CSRC_PATH.parent / "loom_t2tc.cu",
         _CSRC_PATH.parent / "loom_kv_v2.cuh",
         _CSRC_PATH.parent / "loom_e8_v3.cuh",
         _CSRC_PATH.parent / "loom_e8_v3.cu",
@@ -216,6 +217,7 @@ def get_cuda_ext() -> Any:
             sources=[
                 str(_CSRC_PATH),
                 str(_CSRC_PATH.parent / "loom_gemv_v3.cu"),
+                str(_CSRC_PATH.parent / "loom_t2tc.cu"),
                 str(_CSRC_PATH.parent / "loom_e8_v3.cu"),
                 str(_CSRC_PATH.parent / "loom_gdn.cu"),
                 str(_CSRC_PATH.parent / "loom_r4kv.cu"),
