@@ -1222,26 +1222,38 @@ __device__ __forceinline__ float4 r4_ldcg_f4(const float4* __restrict__ ptr) {
 }
 
 template <int V_BITS>
-__device__ __forceinline__ void r4_unpack_8_h2(
-    const uint8_t* __restrict__ packed_tok,
-    int blk8,
+__device__ __forceinline__ void r4_unpack_8_h2_word(
+    uint32_t vw_u32,
     __half2 out[4]) {
     if constexpr (V_BITS == 4) {
-        const uint32_t w0 = r4_ldg_u32(reinterpret_cast<const uint32_t*>(packed_tok) + blk8);
+        const uint32_t w0 = vw_u32;
         const __half2 h_sub = __float2half2_rn(1032.0f);
         out[0] = __hsub2(r4_u32_to_h2(0x64006400u | (w0 & 0x000Fu) | ((w0 & 0x00F0u) << 12)), h_sub);
         out[1] = __hsub2(r4_u32_to_h2(0x64006400u | ((w0 >> 8) & 0x000Fu) | ((w0 & 0xF000u) << 4)), h_sub);
         out[2] = __hsub2(r4_u32_to_h2(0x64006400u | ((w0 >> 16) & 0x000Fu) | ((w0 >> 4) & 0x000F0000u)), h_sub);
         out[3] = __hsub2(r4_u32_to_h2(0x64006400u | ((w0 >> 24) & 0x000Fu) | ((w0 >> 12) & 0x000F0000u)), h_sub);
     } else {
-        const uint16_t vw = r4_ldg_u16(reinterpret_cast<const uint16_t*>(packed_tok) + blk8);
         const __half2 h_sub = __float2half2_rn(513.5f);
-        const uint32_t lo = static_cast<uint32_t>(vw);
+        const uint32_t lo = vw_u32 & 0xFFFFu;
         out[0] = __hsub2(r4_u32_to_h2(0x60006000u | ((lo & 0x0003u) << 1) | ((lo & 0x000Cu) << 15)), h_sub);
         out[1] = __hsub2(r4_u32_to_h2(0x60006000u | ((lo >> 3) & 0x0006u) | ((lo & 0x00C0u) << 11)), h_sub);
         out[2] = __hsub2(r4_u32_to_h2(0x60006000u | ((lo >> 7) & 0x0006u) | ((lo & 0x0C00u) << 7)), h_sub);
         out[3] = __hsub2(r4_u32_to_h2(0x60006000u | ((lo >> 11) & 0x0006u) | ((lo & 0xC000u) << 3)), h_sub);
     }
+}
+
+template <int V_BITS>
+__device__ __forceinline__ void r4_unpack_8_h2(
+    const uint8_t* __restrict__ packed_tok,
+    int blk8,
+    __half2 out[4]) {
+    uint32_t vw_u32;
+    if constexpr (V_BITS == 4) {
+        vw_u32 = r4_ldg_u32(reinterpret_cast<const uint32_t*>(packed_tok) + blk8);
+    } else {
+        vw_u32 = static_cast<uint32_t>(r4_ldg_u16(reinterpret_cast<const uint16_t*>(packed_tok) + blk8));
+    }
+    r4_unpack_8_h2_word<V_BITS>(vw_u32, out);
 }
 
 __device__ __forceinline__ uint32_t r4_pack_4_i8(int8_t a, int8_t b, int8_t c, int8_t d) {
@@ -2438,6 +2450,21 @@ r4kv_decode_attn_8e_kernel(
                 const int t_v = t_cur;
                 const bool active_v = active_cur;
 
+                // Pre-issue V word + V scale ahead of K dp4a/shuffles (for G_TILE=6/8, V is used >95%
+                // of iterations, so overlapping V DRAM fetch with K compute eliminates V stall cycles).
+                uint32_t vw_cur = 0u;
+                __half vs_cur_h = __float2half(0.0f);
+                if (active_v) {
+                    vs_cur_h = vs_head[static_cast<int64_t>(t_v) * n_groups + sc_grp];
+                    if constexpr (V_BITS == 4) {
+                        vw_cur = r4_ldg_u32(
+                            reinterpret_cast<const uint32_t*>(vp_head + static_cast<int64_t>(t_v) * v_bpt) + blk);
+                    } else {
+                        vw_cur = static_cast<uint32_t>(r4_ldg_u16(
+                            reinterpret_cast<const uint16_t*>(vp_head + static_cast<int64_t>(t_v) * v_bpt) + blk));
+                    }
+                }
+
                 if constexpr (CROSS_WARP) {
                     const int buf = iter_idx & 1;
                     {
@@ -2502,10 +2529,9 @@ r4kv_decode_attn_8e_kernel(
 
                     if (__any_sync(0xFFFFFFFFu, head_mask != 0u)) {
                         if (head_mask != 0u) {
-                            const float vs = __half2float(vs_head[static_cast<int64_t>(t_v) * n_groups + sc_grp]);
+                            const float vs = __half2float(vs_cur_h);
                             __half2 vh[4];
-                            r4_unpack_8_h2<V_BITS>(
-                                vp_head + static_cast<int64_t>(t_v) * v_bpt, blk, vh);
+                            r4_unpack_8_h2_word<V_BITS>(vw_cur, vh);
 
                             #pragma unroll
                             for (int p = 0; p < G_TILE; ++p) {
@@ -2572,10 +2598,9 @@ r4kv_decode_attn_8e_kernel(
 
                     if (__any_sync(0xFFFFFFFFu, head_mask != 0u)) {
                         if (head_mask != 0u) {
-                            const float vs = __half2float(vs_head[static_cast<int64_t>(t_v) * n_groups + sc_grp]);
+                            const float vs = __half2float(vs_cur_h);
                             __half2 vh[4];
-                            r4_unpack_8_h2<V_BITS>(
-                                vp_head + static_cast<int64_t>(t_v) * v_bpt, blk, vh);
+                            r4_unpack_8_h2_word<V_BITS>(vw_cur, vh);
 
                             #pragma unroll
                             for (int p = 0; p < G_TILE; ++p) {
@@ -4710,7 +4735,7 @@ torch::Tensor loom_cuda_r4kv_decode_attn_ext(
         const int sm_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
         const int eff_sm = (sm_count > 0) ? sm_count : 58;
         const int64_t base_blocks = b_sz * n_kv_heads * n_g_tiles;
-        const int64_t target_ctas = (eff_len >= 8192) ? (eff_sm * 4) : (eff_sm * 2);
+        const int64_t target_ctas = (eff_len >= 2048) ? (eff_sm * 4) : (eff_sm * 2);
         num_splits = static_cast<int>(target_ctas / base_blocks);
         const int max_useful = (eff_sm >= 100)
             ? static_cast<int>((eff_len + 31) / 32)

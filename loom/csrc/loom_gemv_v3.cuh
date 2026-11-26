@@ -3715,7 +3715,8 @@ static inline V3B4Mode v3_get_b4_mode() {
     return mode;
 }
 
-static inline V3B4Mode v3_resolve_b4_path(int eff_sm, int trellis_depth, bool ih4_valid) {
+static inline V3B4Mode v3_resolve_b4_path(
+    int eff_sm, int trellis_depth, bool ih4_valid, int64_t matrix_elems) {
     const V3B4Mode req = v3_get_b4_mode();
     if (req == V3B4Mode::ALU) {
         return (ih4_valid && trellis_depth == 10) ? V3B4Mode::ALU : V3B4Mode::LUT1K;
@@ -3728,6 +3729,9 @@ static inline V3B4Mode v3_resolve_b4_path(int eff_sm, int trellis_depth, bool ih
     }
     if (eff_sm >= 100) {
         return (ih4_valid && trellis_depth == 10) ? V3B4Mode::ALU : V3B4Mode::LUT1K;
+    }
+    if (ih4_valid && trellis_depth == 10 && matrix_elems >= (48LL * 1024LL * 1024LL)) {
+        return V3B4Mode::ALU;
     }
     return V3B4Mode::PAIR32;
 }
@@ -4066,7 +4070,11 @@ torch::Tensor loom_cuda_trellis_gemv_v3_i8_preq(
     const uint32_t ih4_mult = (a1_u32 << 16) | a0_u32;
     const bool ih4_valid = (ih4_mult == 0x165667B1u);
     const V3B4Mode b4_path = (bits == 4)
-        ? v3_resolve_b4_path(eff_sm, static_cast<int>(trellis_depth), ih4_valid)
+        ? v3_resolve_b4_path(
+              eff_sm,
+              static_cast<int>(trellis_depth),
+              ih4_valid,
+              static_cast<int64_t>(out_features) * static_cast<int64_t>(padded_in))
         : V3B4Mode::PAIR32;
 
     const uint16_t* pair_lut = nullptr;
