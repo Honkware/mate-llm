@@ -8,6 +8,7 @@ plus fast M=1..8 batched verification for speculative decoding.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 import math
 import time
 from typing import Any, Sequence
@@ -73,6 +74,7 @@ class _ExtractedLayer:
     is_silu: bool = False
     down_is_trellis: bool = False
     o_is_trellis: bool = False
+    skip_o_fwht: bool = False
 
 
 def _infer_layer_geometry(
@@ -328,6 +330,17 @@ class FastDecodeRunner:
 
             q_norm_mod = getattr(attn, "q_norm", None)
             k_norm_mod = getattr(attn, "k_norm", None)
+            o_is_trellis = isinstance(attn.o_proj, TrellisLinear)
+            skip_o_fwht = False
+            if (
+                o_is_trellis
+                and head_dim in (64, 128)
+                and attn.o_proj.subspace_dim == head_dim
+                and attn.o_proj.padded_in == num_heads * head_dim
+                and hasattr(attn.o_proj, "signs_in")
+                and isinstance(attn.o_proj.signs_in, torch.Tensor)
+            ):
+                skip_o_fwht = bool(torch.all(attn.o_proj.signs_in == 1).item())
 
             extracted_layers.append(
                 _ExtractedLayer(
@@ -363,7 +376,8 @@ class FastDecodeRunner:
                     k_norm_params=_extract_rmsnorm_params(k_norm_mod),
                     is_silu=_is_silu_activation(mlp.act_fn),
                     down_is_trellis=isinstance(mlp.down_proj, TrellisLinear),
-                    o_is_trellis=isinstance(attn.o_proj, TrellisLinear),
+                    o_is_trellis=o_is_trellis,
+                    skip_o_fwht=skip_o_fwht,
                 )
             )
 
@@ -427,6 +441,10 @@ class FastDecodeRunner:
         )
         self._use_cuda_v2_fusions = bool(
             self.device.type == "cuda" and cuda_ext.is_available()
+        )
+        self._r4_fused_has_skip_o_fwht = (
+            "skip_o_fwht"
+            in inspect.signature(StaticR4KVCache.fused_qk_norm_rope_pack_and_attend).parameters
         )
 
         # Static M=1 graph I/O buffers + shared graph pool for M=1,2,4,8 buckets.
@@ -599,40 +617,195 @@ class FastDecodeRunner:
                 )
             ):
                 o_lin = layer.o_proj
+                use_skip_o_fwht = layer.skip_o_fwht
                 if o_lin.uses_dp4a_i8(hidden.dtype):
-                    o_i8, o_sc = self.kv_cache.fused_qk_norm_rope_pack_and_attend(
-                        idx,
-                        q_raw,
-                        k_raw,
-                        v_raw,
-                        layer.q_norm_params,
-                        layer.k_norm_params,
-                        layer.cos_cache,
-                        layer.sin_cache,
-                        pos_t=pos_t,
-                        seq_len_t=seq_len_t,
-                        scaling=layer.scaling,
-                        o_signs=o_lin.signs_in,
-                        o_quant_i8=True,
-                        o_subspace_dim=o_lin.subspace_dim,
-                    )
+                    if self._r4_fused_has_skip_o_fwht:
+                        o_i8, o_sc = self.kv_cache.fused_qk_norm_rope_pack_and_attend(
+                            idx,
+                            q_raw,
+                            k_raw,
+                            v_raw,
+                            layer.q_norm_params,
+                            layer.k_norm_params,
+                            layer.cos_cache,
+                            layer.sin_cache,
+                            pos_t=pos_t,
+                            seq_len_t=seq_len_t,
+                            scaling=layer.scaling,
+                            o_signs=o_lin.signs_in,
+                            o_quant_i8=True,
+                            o_subspace_dim=o_lin.subspace_dim,
+                            skip_o_fwht=use_skip_o_fwht,
+                        )
+                    elif use_skip_o_fwht:
+                        r4_cache = self.kv_cache
+                        q_nw = layer.q_norm_params[0] if layer.q_norm_params is not None else None
+                        k_nw = layer.k_norm_params[0] if layer.k_norm_params is not None else None
+                        n_eps = (
+                            layer.q_norm_params[1]
+                            if layer.q_norm_params is not None
+                            else (layer.k_norm_params[1] if layer.k_norm_params is not None else 1e-6)
+                        )
+                        w_off = (
+                            layer.q_norm_params[2]
+                            if layer.q_norm_params is not None
+                            else (layer.k_norm_params[2] if layer.k_norm_params is not None else 0.0)
+                        )
+                        q_rot_4d = cuda_ext.qk_norm_rope_r4_pack(
+                            q_raw.contiguous(),
+                            k_raw.contiguous(),
+                            v_raw.contiguous(),
+                            q_nw,
+                            k_nw,
+                            layer.cos_cache,
+                            layer.sin_cache,
+                            pos_t,
+                            r4_cache.k_packed[idx],
+                            r4_cache.k_scales[idx],
+                            r4_cache.v_packed[idx],
+                            r4_cache.v_scales[idx],
+                            r4_cache.k_bits,
+                            r4_cache.v_bits,
+                            norm_eps=n_eps,
+                            weight_offset=w_off,
+                            rotate_q=True,
+                        )
+                        max_splits, p_out, p_m, p_l = r4_cache._ensure_scratch(layer.num_heads)
+                        n_groups = (layer.num_heads * r4_cache.padded_dim) // int(o_lin.subspace_dim)
+                        o_i8 = torch.empty(
+                            (1, 1, layer.num_heads * r4_cache.padded_dim),
+                            dtype=torch.int8,
+                            device=self.device,
+                        )
+                        o_sc = torch.empty(
+                            (1, 1, n_groups), dtype=torch.float32, device=self.device
+                        )
+                        cuda_ext.r4kv_decode_attn(
+                            q_rot_4d[:, :, 0, :].contiguous(),
+                            r4_cache.k_packed[idx],
+                            r4_cache.k_scales[idx],
+                            r4_cache.v_packed[idx],
+                            r4_cache.v_scales[idx],
+                            seq_len_t,
+                            r4_cache.k_bits,
+                            r4_cache.v_bits,
+                            float(layer.scaling),
+                            q_is_rotated=True,
+                            partial_out=p_out,
+                            partial_m=p_m,
+                            partial_l=p_l,
+                            seq_len_hint=r4_cache.max_seq_len,
+                            max_splits=max_splits,
+                            o_signs=o_lin.signs_in,
+                            out_i8=o_i8,
+                            out_sc=o_sc,
+                            skip_o_fwht=True,
+                        )
+                    else:
+                        o_i8, o_sc = self.kv_cache.fused_qk_norm_rope_pack_and_attend(
+                            idx,
+                            q_raw,
+                            k_raw,
+                            v_raw,
+                            layer.q_norm_params,
+                            layer.k_norm_params,
+                            layer.cos_cache,
+                            layer.sin_cache,
+                            pos_t=pos_t,
+                            seq_len_t=seq_len_t,
+                            scaling=layer.scaling,
+                            o_signs=o_lin.signs_in,
+                            o_quant_i8=True,
+                            o_subspace_dim=o_lin.subspace_dim,
+                        )
                     attn_out = o_lin.forward_from_rotated_i8(o_i8, o_sc, out_dtype=hidden.dtype)
                 else:
-                    o_rot = self.kv_cache.fused_qk_norm_rope_pack_and_attend(
-                        idx,
-                        q_raw,
-                        k_raw,
-                        v_raw,
-                        layer.q_norm_params,
-                        layer.k_norm_params,
-                        layer.cos_cache,
-                        layer.sin_cache,
-                        pos_t=pos_t,
-                        seq_len_t=seq_len_t,
-                        scaling=layer.scaling,
-                        o_signs=o_lin.signs_in,
-                        o_quant_i8=False,
-                    )
+                    if self._r4_fused_has_skip_o_fwht:
+                        o_rot = self.kv_cache.fused_qk_norm_rope_pack_and_attend(
+                            idx,
+                            q_raw,
+                            k_raw,
+                            v_raw,
+                            layer.q_norm_params,
+                            layer.k_norm_params,
+                            layer.cos_cache,
+                            layer.sin_cache,
+                            pos_t=pos_t,
+                            seq_len_t=seq_len_t,
+                            scaling=layer.scaling,
+                            o_signs=o_lin.signs_in,
+                            o_quant_i8=False,
+                            skip_o_fwht=use_skip_o_fwht,
+                        )
+                    elif use_skip_o_fwht:
+                        r4_cache = self.kv_cache
+                        q_nw = layer.q_norm_params[0] if layer.q_norm_params is not None else None
+                        k_nw = layer.k_norm_params[0] if layer.k_norm_params is not None else None
+                        n_eps = (
+                            layer.q_norm_params[1]
+                            if layer.q_norm_params is not None
+                            else (layer.k_norm_params[1] if layer.k_norm_params is not None else 1e-6)
+                        )
+                        w_off = (
+                            layer.q_norm_params[2]
+                            if layer.q_norm_params is not None
+                            else (layer.k_norm_params[2] if layer.k_norm_params is not None else 0.0)
+                        )
+                        q_rot_4d = cuda_ext.qk_norm_rope_r4_pack(
+                            q_raw.contiguous(),
+                            k_raw.contiguous(),
+                            v_raw.contiguous(),
+                            q_nw,
+                            k_nw,
+                            layer.cos_cache,
+                            layer.sin_cache,
+                            pos_t,
+                            r4_cache.k_packed[idx],
+                            r4_cache.k_scales[idx],
+                            r4_cache.v_packed[idx],
+                            r4_cache.v_scales[idx],
+                            r4_cache.k_bits,
+                            r4_cache.v_bits,
+                            norm_eps=n_eps,
+                            weight_offset=w_off,
+                            rotate_q=True,
+                        )
+                        max_splits, p_out, p_m, p_l = r4_cache._ensure_scratch(layer.num_heads)
+                        o_rot = cuda_ext.r4kv_decode_attn(
+                            q_rot_4d[:, :, 0, :].contiguous(),
+                            r4_cache.k_packed[idx],
+                            r4_cache.k_scales[idx],
+                            r4_cache.v_packed[idx],
+                            r4_cache.v_scales[idx],
+                            seq_len_t,
+                            r4_cache.k_bits,
+                            r4_cache.v_bits,
+                            float(layer.scaling),
+                            q_is_rotated=True,
+                            partial_out=p_out,
+                            partial_m=p_m,
+                            partial_l=p_l,
+                            seq_len_hint=r4_cache.max_seq_len,
+                            max_splits=max_splits,
+                            o_signs=o_lin.signs_in,
+                            skip_o_fwht=True,
+                        ).view(1, 1, layer.num_heads * r4_cache.padded_dim)
+                    else:
+                        o_rot = self.kv_cache.fused_qk_norm_rope_pack_and_attend(
+                            idx,
+                            q_raw,
+                            k_raw,
+                            v_raw,
+                            layer.q_norm_params,
+                            layer.k_norm_params,
+                            layer.cos_cache,
+                            layer.sin_cache,
+                            pos_t=pos_t,
+                            seq_len_t=seq_len_t,
+                            scaling=layer.scaling,
+                            o_signs=o_lin.signs_in,
+                            o_quant_i8=False,
+                        )
                     assert isinstance(o_rot, torch.Tensor)
                     attn_out = o_lin.forward_from_rotated(o_rot, out_dtype=hidden.dtype)
                 o_done = True

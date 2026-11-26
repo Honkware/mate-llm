@@ -12,6 +12,7 @@ Supports:
 """
 from __future__ import annotations
 
+import inspect
 import math
 import time
 from dataclasses import dataclass
@@ -69,6 +70,7 @@ class _GDNLayerSpec:
     in_proj_b: nn.Module
     qkvz_fused: FusedTrellisProjection | None
     ab_weight: torch.Tensor  # [2 * num_v_heads, hidden_size]
+    ab_out_buf: torch.Tensor  # [1, 2 * num_v_heads] pre-allocated M=1 output
     conv_weight: torch.Tensor  # [conv_dim, K]
     conv_bias: torch.Tensor | None
     A_log: torch.Tensor
@@ -173,6 +175,7 @@ class _AttnLayerSpec:
     is_gelu_tanh: bool
     down_is_trellis: bool
     o_is_trellis: bool
+    skip_o_fwht: bool = False
     het_r4_cache: StaticR4KVCache | None = None
     het_r4_slot: int = -1
 
@@ -249,6 +252,7 @@ class HybridFastDecodeRunner:
                 wa = la.in_proj_a.weight.detach().to(device=self.device, dtype=self.dtype)
                 wb = la.in_proj_b.weight.detach().to(device=self.device, dtype=self.dtype)
                 ab_w = torch.cat([wa, wb], dim=0).contiguous()
+                ab_out_buf = torch.empty((1, ab_w.shape[0]), dtype=self.dtype, device=self.device)
 
                 conv_w = la.conv1d.weight.detach().squeeze(1).to(device=self.device, dtype=self.dtype).contiguous()
                 conv_b = (
@@ -279,6 +283,7 @@ class HybridFastDecodeRunner:
                         in_proj_b=la.in_proj_b,
                         qkvz_fused=qkvz_fused,
                         ab_weight=ab_w,
+                        ab_out_buf=ab_out_buf,
                         conv_weight=conv_w,
                         conv_bias=conv_b,
                         A_log=la.A_log.detach().to(device=self.device, dtype=torch.float32).contiguous(),
@@ -357,6 +362,18 @@ class HybridFastDecodeRunner:
                 v_n_eps = _extract_scaleless_rmsnorm_eps(
                     getattr(attn, "v_norm", None), head_dim, self.device, self.dtype
                 )
+                o_is_trellis = isinstance(attn.o_proj, TrellisLinear)
+                skip_o_fwht = False
+                if (
+                    o_is_trellis
+                    and not has_attn_gate
+                    and head_dim in (64, 128)
+                    and attn.o_proj.subspace_dim == head_dim
+                    and attn.o_proj.padded_in == num_heads * head_dim
+                    and hasattr(attn.o_proj, "signs_in")
+                    and isinstance(attn.o_proj.signs_in, torch.Tensor)
+                ):
+                    skip_o_fwht = bool(torch.all(attn.o_proj.signs_in == 1).item())
 
                 self._specs.append(
                     _AttnLayerSpec(
@@ -404,7 +421,8 @@ class HybridFastDecodeRunner:
                         is_silu=_is_silu_activation(mlp.act_fn),
                         is_gelu_tanh=_is_gelu_tanh_activation(mlp.act_fn),
                         down_is_trellis=isinstance(mlp.down_proj, TrellisLinear),
-                        o_is_trellis=isinstance(attn.o_proj, TrellisLinear),
+                        o_is_trellis=o_is_trellis,
+                        skip_o_fwht=skip_o_fwht,
                     )
                 )
 
@@ -494,6 +512,10 @@ class HybridFastDecodeRunner:
 
         self._seq_len = 0
         self._use_cuda_fusions = bool(self.device.type == "cuda" and cuda_ext.is_available())
+        self._r4_fused_has_skip_o_fwht = (
+            "skip_o_fwht"
+            in inspect.signature(StaticR4KVCache.fused_qk_norm_rope_pack_and_attend).parameters
+        )
         self.use_cuda_graph = bool(use_cuda_graph and self.device.type == "cuda")
 
         self._static_token_id = torch.zeros((1, 1), dtype=torch.long, device=self.device)
@@ -801,7 +823,17 @@ class HybridFastDecodeRunner:
                         qkv_lin = spec.in_proj_qkv(h_norm)
                         z_lin = spec.in_proj_z(h_norm)
 
-                ab = F.linear(h_norm.view(1, -1), spec.ab_weight)
+                if (
+                    use_fusions
+                    and h_norm.dtype == torch.bfloat16
+                    and spec.ab_weight.dtype == torch.bfloat16
+                    and (spec.ab_weight.shape[1] % 8 == 0)
+                ):
+                    ab = cuda_ext.bf16_skinny_gemv(
+                        h_norm.view(1, -1), spec.ab_weight, out=spec.ab_out_buf
+                    )
+                else:
+                    ab = F.linear(h_norm.view(1, -1), spec.ab_weight)
                 a_t = ab[:, : spec.num_v_heads]
                 b_t = ab[:, spec.num_v_heads :]
 
@@ -1082,24 +1114,111 @@ class HybridFastDecodeRunner:
                     if can_fuse_o_i8:
                         o_lin = spec.o_proj
                         assert isinstance(o_lin, TrellisLinear)
-                        o_i8, o_sc = r4_cache.fused_qk_norm_rope_pack_and_attend(
-                            r4_slot,
-                            q_lin,
-                            k_raw,
-                            v_in,
-                            spec.q_norm_params,
-                            spec.k_norm_params,
-                            spec.cos_cache,
-                            spec.sin_cache,
-                            pos_t,
-                            seq_len_t,
-                            scaling=spec.scaling,
-                            o_signs=o_lin.signs_in,
-                            o_quant_i8=True,
-                            o_subspace_dim=o_lin.subspace_dim,
-                            v_norm_eps=v_eps,
-                            attn_gate=attn_gate,
-                        )
+                        use_skip_o_fwht = spec.skip_o_fwht and (attn_gate is None)
+                        if self._r4_fused_has_skip_o_fwht:
+                            o_i8, o_sc = r4_cache.fused_qk_norm_rope_pack_and_attend(
+                                r4_slot,
+                                q_lin,
+                                k_raw,
+                                v_in,
+                                spec.q_norm_params,
+                                spec.k_norm_params,
+                                spec.cos_cache,
+                                spec.sin_cache,
+                                pos_t,
+                                seq_len_t,
+                                scaling=spec.scaling,
+                                o_signs=o_lin.signs_in,
+                                o_quant_i8=True,
+                                o_subspace_dim=o_lin.subspace_dim,
+                                v_norm_eps=v_eps,
+                                attn_gate=attn_gate,
+                                skip_o_fwht=use_skip_o_fwht,
+                            )
+                        elif use_skip_o_fwht:
+                            q_nw = spec.q_norm_params[0] if spec.q_norm_params is not None else None
+                            k_nw = spec.k_norm_params[0] if spec.k_norm_params is not None else None
+                            n_eps = (
+                                spec.q_norm_params[1]
+                                if spec.q_norm_params is not None
+                                else (spec.k_norm_params[1] if spec.k_norm_params is not None else 1e-6)
+                            )
+                            w_off = (
+                                spec.q_norm_params[2]
+                                if spec.q_norm_params is not None
+                                else (spec.k_norm_params[2] if spec.k_norm_params is not None else 0.0)
+                            )
+                            q_rot_4d = cuda_ext.qk_norm_rope_r4_pack(
+                                q_lin.contiguous(),
+                                k_raw.contiguous(),
+                                v_in.contiguous(),
+                                q_nw,
+                                k_nw,
+                                spec.cos_cache,
+                                spec.sin_cache,
+                                pos_t,
+                                r4_cache.k_packed[r4_slot],
+                                r4_cache.k_scales[r4_slot],
+                                r4_cache.v_packed[r4_slot],
+                                r4_cache.v_scales[r4_slot],
+                                r4_cache.k_bits,
+                                r4_cache.v_bits,
+                                norm_eps=n_eps,
+                                weight_offset=w_off,
+                                rotate_q=True,
+                                v_norm_eps=float(v_eps),
+                            )
+                            max_splits, p_out, p_m, p_l = r4_cache._ensure_scratch(spec.num_heads)
+                            n_groups = (spec.num_heads * r4_cache.padded_dim) // int(o_lin.subspace_dim)
+                            o_i8 = torch.empty(
+                                (1, 1, spec.num_heads * r4_cache.padded_dim),
+                                dtype=torch.int8,
+                                device=self.device,
+                            )
+                            o_sc = torch.empty(
+                                (1, 1, n_groups), dtype=torch.float32, device=self.device
+                            )
+                            cuda_ext.r4kv_decode_attn(
+                                q_rot_4d[:, :, 0, :].contiguous(),
+                                r4_cache.k_packed[r4_slot],
+                                r4_cache.k_scales[r4_slot],
+                                r4_cache.v_packed[r4_slot],
+                                r4_cache.v_scales[r4_slot],
+                                seq_len_t,
+                                r4_cache.k_bits,
+                                r4_cache.v_bits,
+                                float(spec.scaling),
+                                q_is_rotated=True,
+                                partial_out=p_out,
+                                partial_m=p_m,
+                                partial_l=p_l,
+                                seq_len_hint=r4_cache.max_seq_len,
+                                max_splits=max_splits,
+                                o_signs=o_lin.signs_in,
+                                out_i8=o_i8,
+                                out_sc=o_sc,
+                                attn_gate=None,
+                                skip_o_fwht=True,
+                            )
+                        else:
+                            o_i8, o_sc = r4_cache.fused_qk_norm_rope_pack_and_attend(
+                                r4_slot,
+                                q_lin,
+                                k_raw,
+                                v_in,
+                                spec.q_norm_params,
+                                spec.k_norm_params,
+                                spec.cos_cache,
+                                spec.sin_cache,
+                                pos_t,
+                                seq_len_t,
+                                scaling=spec.scaling,
+                                o_signs=o_lin.signs_in,
+                                o_quant_i8=True,
+                                o_subspace_dim=o_lin.subspace_dim,
+                                v_norm_eps=v_eps,
+                                attn_gate=attn_gate,
+                            )
                         o_out = o_lin.forward_from_rotated_i8(o_i8, o_sc, out_dtype=hidden.dtype)
                     else:
                         attn_out = r4_cache.fused_qk_norm_rope_pack_and_attend(

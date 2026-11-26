@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdint>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 namespace loom_v2 {
@@ -72,6 +73,34 @@ __device__ __forceinline__ void v2_store_typed(
     } else {
         reinterpret_cast<__nv_bfloat16*>(ptr)[idx] = __float2bfloat16(val);
     }
+}
+
+__device__ __forceinline__ void v2_pdl_trigger_launch_completion() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
+__device__ __forceinline__ float2 v2_bf16x2_to_f32x2(uint32_t w) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(&w);
+    return __bfloat1622float2(b2);
+#else
+    const __nv_bfloat16* p = reinterpret_cast<const __nv_bfloat16*>(&w);
+    return make_float2(__bfloat162float(p[0]), __bfloat162float(p[1]));
+#endif
+}
+
+__device__ __forceinline__ uint32_t v2_f32x2_to_bf16x2(float v0, float v1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const __nv_bfloat162 b2 = __floats2bfloat162_rn(v0, v1);
+    return *reinterpret_cast<const uint32_t*>(&b2);
+#else
+    __nv_bfloat16 p[2];
+    p[0] = __float2bfloat16(v0);
+    p[1] = __float2bfloat16(v1);
+    return *reinterpret_cast<const uint32_t*>(p);
+#endif
 }
 
 static inline int v2_scalar_type_to_code(c10::ScalarType st) {
@@ -1792,6 +1821,7 @@ __global__ void residual_rmsnorm_fwht_kernel(
             }
         }
     }
+    v2_pdl_trigger_launch_completion();
 }
 
 template <typename InT, typename SignT>
@@ -2072,60 +2102,59 @@ __global__ void swiglu_fwht_kernel(
     const int warps_per_blk = static_cast<int>(blockDim.x) >> 5;
     const int64_t grp_global =
         static_cast<int64_t>(blockIdx.x) * warps_per_blk + warp_in_blk;
-    if (grp_global >= total_groups) {
-        return;
-    }
+    if (grp_global < total_groups) {
+        const int64_t m = grp_global / n_groups;
+        const int g = static_cast<int>(grp_global - m * n_groups);
+        const int group_col = g * SUBSPACE_DIM;
+        const int64_t out_off = m * static_cast<int64_t>(padded_in) + group_col;
 
-    const int64_t m = grp_global / n_groups;
-    const int g = static_cast<int>(grp_global - m * n_groups);
-    const int group_col = g * SUBSPACE_DIM;
-    const int64_t out_off = m * static_cast<int64_t>(padded_in) + group_col;
+        const InT* row_gate;
+        const InT* row_up;
+        if constexpr (PACKED) {
+            row_gate = gate_ptr + m * static_cast<int64_t>(inter_dim * 2);
+            row_up = row_gate + inter_dim;
+        } else {
+            row_gate = gate_ptr + m * static_cast<int64_t>(inter_dim);
+            row_up = up_ptr + m * static_cast<int64_t>(inter_dim);
+        }
 
-    const InT* row_gate;
-    const InT* row_up;
-    if constexpr (PACKED) {
-        row_gate = gate_ptr + m * static_cast<int64_t>(inter_dim * 2);
-        row_up = row_gate + inter_dim;
-    } else {
-        row_gate = gate_ptr + m * static_cast<int64_t>(inter_dim);
-        row_up = up_ptr + m * static_cast<int64_t>(inter_dim);
+        if constexpr (SUBSPACE_DIM == 64) {
+            const int c0 = group_col + lane * 2;
+            const int c1 = c0 + 1;
+            float v0 = (c0 < inter_dim)
+                ? (silu_mul_f32(v2_to_f32(row_gate[c0]), v2_to_f32(row_up[c0])) *
+                   v2_to_f32(signs_in[c0]))
+                : 0.0f;
+            float v1 = (c1 < inter_dim)
+                ? (silu_mul_f32(v2_to_f32(row_gate[c1]), v2_to_f32(row_up[c1])) *
+                   v2_to_f32(signs_in[c1]))
+                : 0.0f;
+            v2_fwht_64(v0, v1, lane);
+            reinterpret_cast<float2*>(x_out + out_off)[lane] = make_float2(v0, v1);
+        } else {
+            const int c0 = group_col + lane * 4;
+            float v0 = (c0 + 0 < inter_dim)
+                ? (silu_mul_f32(v2_to_f32(row_gate[c0 + 0]), v2_to_f32(row_up[c0 + 0])) *
+                   v2_to_f32(signs_in[c0 + 0]))
+                : 0.0f;
+            float v1 = (c0 + 1 < inter_dim)
+                ? (silu_mul_f32(v2_to_f32(row_gate[c0 + 1]), v2_to_f32(row_up[c0 + 1])) *
+                   v2_to_f32(signs_in[c0 + 1]))
+                : 0.0f;
+            float v2 = (c0 + 2 < inter_dim)
+                ? (silu_mul_f32(v2_to_f32(row_gate[c0 + 2]), v2_to_f32(row_up[c0 + 2])) *
+                   v2_to_f32(signs_in[c0 + 2]))
+                : 0.0f;
+            float v3 = (c0 + 3 < inter_dim)
+                ? (silu_mul_f32(v2_to_f32(row_gate[c0 + 3]), v2_to_f32(row_up[c0 + 3])) *
+                   v2_to_f32(signs_in[c0 + 3]))
+                : 0.0f;
+            v2_fwht_128(v0, v1, v2, v3, lane);
+            reinterpret_cast<float4*>(x_out + out_off)[lane] =
+                make_float4(v0, v1, v2, v3);
+        }
     }
-
-    if constexpr (SUBSPACE_DIM == 64) {
-        const int c0 = group_col + lane * 2;
-        const int c1 = c0 + 1;
-        float v0 = (c0 < inter_dim)
-            ? (silu_mul_f32(v2_to_f32(row_gate[c0]), v2_to_f32(row_up[c0])) *
-               v2_to_f32(signs_in[c0]))
-            : 0.0f;
-        float v1 = (c1 < inter_dim)
-            ? (silu_mul_f32(v2_to_f32(row_gate[c1]), v2_to_f32(row_up[c1])) *
-               v2_to_f32(signs_in[c1]))
-            : 0.0f;
-        v2_fwht_64(v0, v1, lane);
-        reinterpret_cast<float2*>(x_out + out_off)[lane] = make_float2(v0, v1);
-    } else {
-        const int c0 = group_col + lane * 4;
-        float v0 = (c0 + 0 < inter_dim)
-            ? (silu_mul_f32(v2_to_f32(row_gate[c0 + 0]), v2_to_f32(row_up[c0 + 0])) *
-               v2_to_f32(signs_in[c0 + 0]))
-            : 0.0f;
-        float v1 = (c0 + 1 < inter_dim)
-            ? (silu_mul_f32(v2_to_f32(row_gate[c0 + 1]), v2_to_f32(row_up[c0 + 1])) *
-               v2_to_f32(signs_in[c0 + 1]))
-            : 0.0f;
-        float v2 = (c0 + 2 < inter_dim)
-            ? (silu_mul_f32(v2_to_f32(row_gate[c0 + 2]), v2_to_f32(row_up[c0 + 2])) *
-               v2_to_f32(signs_in[c0 + 2]))
-            : 0.0f;
-        float v3 = (c0 + 3 < inter_dim)
-            ? (silu_mul_f32(v2_to_f32(row_gate[c0 + 3]), v2_to_f32(row_up[c0 + 3])) *
-               v2_to_f32(signs_in[c0 + 3]))
-            : 0.0f;
-        v2_fwht_128(v0, v1, v2, v3, lane);
-        reinterpret_cast<float4*>(x_out + out_off)[lane] =
-            make_float4(v0, v1, v2, v3);
-    }
+    v2_pdl_trigger_launch_completion();
 }
 
 template <typename InT, typename SignT, bool PACKED>
@@ -2341,7 +2370,7 @@ __device__ __forceinline__ void v2_warp_store_i8_128(
     reinterpret_cast<uint32_t*>(dst_i8)[lane] = pk;
 }
 
-template <typename InT, typename SignT, int SUBSPACE_DIM>
+template <typename InT, typename SignT, int SUBSPACE_DIM, int GROUPS_PER_WARP>
 __global__ void residual_rmsnorm_fwht_i8_kernel(
     const InT* __restrict__ x_in,
     const void* __restrict__ residual_in,
@@ -2370,67 +2399,480 @@ __global__ void residual_rmsnorm_fwht_i8_kernel(
     const InT* row_x = x_in + row_in_off;
     InT* row_res_out = updated_res_out + row_in_off;
     InT* row_norm_out = (normed_out != nullptr) ? (normed_out + row_in_off) : nullptr;
+    const __nv_bfloat16* row_res_bf16 =
+        (residual_in != nullptr && res_dtype_code == 2)
+            ? (reinterpret_cast<const __nv_bfloat16*>(residual_in) + row_in_off)
+            : nullptr;
+    const __nv_bfloat16* w_bf16 =
+        (w_dtype_code == 2) ? reinterpret_cast<const __nv_bfloat16*>(norm_weight) : nullptr;
 
     __shared__ float sh_warp_sq[32];
     __shared__ float sh_inv_rms;
 
-    float local_sq = 0.0f;
-    for (int c = tid; c < in_features; c += static_cast<int>(blockDim.x)) {
-        float hv = v2_to_f32(row_x[c]);
-        if (residual_in != nullptr) {
-            hv += v2_load_typed(residual_in, row_in_off + c, res_dtype_code);
-        }
-        row_res_out[c] = v2_from_f32<InT>(hv);
-        local_sq = fmaf(hv, hv, local_sq);
-    }
-    #pragma unroll
-    for (int delta = 16; delta > 0; delta >>= 1) {
-        local_sq += __shfl_xor_sync(0xFFFFFFFFu, local_sq, delta);
-    }
-    if (lane == 0) sh_warp_sq[warp_id] = local_sq;
-    __syncthreads();
+    constexpr int ELEMS_PER_LANE = SUBSPACE_DIM / 32;  // 2 for B=64, 4 for B=128
+    constexpr uintptr_t VEC_ALIGN_MASK = (SUBSPACE_DIM == 128) ? 7u : 3u;
+    constexpr uintptr_t SIGN_ALIGN_MASK = (SUBSPACE_DIM == 128) ? 3u : 1u;
 
-    if (warp_id == 0) {
-        float w_sum = (lane < n_warps) ? sh_warp_sq[lane] : 0.0f;
-        #pragma unroll
-        for (int delta = 16; delta > 0; delta >>= 1) {
-            w_sum += __shfl_xor_sync(0xFFFFFFFFu, w_sum, delta);
-        }
-        if (lane == 0) {
-            sh_inv_rms = rsqrtf(w_sum / static_cast<float>(in_features) + eps);
-        }
-    }
-    __syncthreads();
-    const float inv_rms = sh_inv_rms;
+    const bool x_vec_bf16 =
+        std::is_same<InT, __nv_bfloat16>::value &&
+        ((reinterpret_cast<uintptr_t>(row_x) & VEC_ALIGN_MASK) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(row_res_out) & VEC_ALIGN_MASK) == 0u);
+    const bool res_vec_bf16 =
+        (row_res_bf16 != nullptr) &&
+        ((reinterpret_cast<uintptr_t>(row_res_bf16) & VEC_ALIGN_MASK) == 0u);
+    const bool pass1_vec_bf16 =
+        x_vec_bf16 && (residual_in == nullptr || res_vec_bf16);
+    const bool w_vec_bf16 =
+        (w_bf16 != nullptr) &&
+        ((reinterpret_cast<uintptr_t>(w_bf16) & VEC_ALIGN_MASK) == 0u);
+    const bool norm_out_vec_bf16 =
+        std::is_same<InT, __nv_bfloat16>::value &&
+        (row_norm_out != nullptr) &&
+        ((reinterpret_cast<uintptr_t>(row_norm_out) & VEC_ALIGN_MASK) == 0u);
+    const bool sign_vec_i8 =
+        std::is_same<SignT, int8_t>::value &&
+        ((reinterpret_cast<uintptr_t>(signs_in) & SIGN_ALIGN_MASK) == 0u);
 
-    constexpr int ELEMS_PER_LANE = SUBSPACE_DIM / 32;
-    for (int g = warp_id; g < n_groups; g += n_warps) {
-        const int group_col = g * SUBSPACE_DIM;
-        const int col_base = group_col + lane * ELEMS_PER_LANE;
-        float vals[ELEMS_PER_LANE];
+    if constexpr (GROUPS_PER_WARP > 0) {
+        // Register-resident single HBM read path (K <= 8192): Pass 2 reads h_reg
+        // directly instead of re-reading updated_res_out from global memory.
+        float h_reg[GROUPS_PER_WARP][ELEMS_PER_LANE];
+        float local_sq = 0.0f;
+
         #pragma unroll
-        for (int e = 0; e < ELEMS_PER_LANE; ++e) {
-            const int c = col_base + e;
-            if (c < in_features) {
-                const float hv = v2_to_f32(row_res_out[c]);
-                const float wv = v2_load_typed(norm_weight, c, w_dtype_code) + weight_offset;
-                const float normed = hv * inv_rms * wv;
-                if (row_norm_out != nullptr) {
-                    row_norm_out[c] = v2_from_f32<InT>(normed);
+        for (int gl = 0; gl < GROUPS_PER_WARP; ++gl) {
+            const int g = warp_id * GROUPS_PER_WARP + gl;
+            const int col_base = g * SUBSPACE_DIM + lane * ELEMS_PER_LANE;
+            bool handled_vec = false;
+            if constexpr (std::is_same<InT, __nv_bfloat16>::value) {
+                if (pass1_vec_bf16 && g < n_groups && (col_base + ELEMS_PER_LANE <= in_features)) {
+                    handled_vec = true;
+                    if constexpr (SUBSPACE_DIM == 128) {
+                        const uint2 vx = *reinterpret_cast<const uint2*>(row_x + col_base);
+                        float2 f01 = v2_bf16x2_to_f32x2(vx.x);
+                        float2 f23 = v2_bf16x2_to_f32x2(vx.y);
+                        if (row_res_bf16 != nullptr) {
+                            const uint2 vr = *reinterpret_cast<const uint2*>(row_res_bf16 + col_base);
+                            const float2 r01 = v2_bf16x2_to_f32x2(vr.x);
+                            const float2 r23 = v2_bf16x2_to_f32x2(vr.y);
+                            f01.x += r01.x;
+                            f01.y += r01.y;
+                            f23.x += r23.x;
+                            f23.y += r23.y;
+                        }
+                        const uint32_t b01 = v2_f32x2_to_bf16x2(f01.x, f01.y);
+                        const uint32_t b23 = v2_f32x2_to_bf16x2(f23.x, f23.y);
+                        *reinterpret_cast<uint2*>(row_res_out + col_base) = make_uint2(b01, b23);
+                        f01 = v2_bf16x2_to_f32x2(b01);
+                        f23 = v2_bf16x2_to_f32x2(b23);
+                        h_reg[gl][0] = f01.x;
+                        h_reg[gl][1] = f01.y;
+                        h_reg[gl][2] = f23.x;
+                        h_reg[gl][3] = f23.y;
+                        local_sq = fmaf(f01.x, f01.x, local_sq);
+                        local_sq = fmaf(f01.y, f01.y, local_sq);
+                        local_sq = fmaf(f23.x, f23.x, local_sq);
+                        local_sq = fmaf(f23.y, f23.y, local_sq);
+                    } else {
+                        const uint32_t vx = *reinterpret_cast<const uint32_t*>(row_x + col_base);
+                        float2 f01 = v2_bf16x2_to_f32x2(vx);
+                        if (row_res_bf16 != nullptr) {
+                            const uint32_t vr = *reinterpret_cast<const uint32_t*>(row_res_bf16 + col_base);
+                            const float2 r01 = v2_bf16x2_to_f32x2(vr);
+                            f01.x += r01.x;
+                            f01.y += r01.y;
+                        }
+                        const uint32_t b01 = v2_f32x2_to_bf16x2(f01.x, f01.y);
+                        *reinterpret_cast<uint32_t*>(row_res_out + col_base) = b01;
+                        f01 = v2_bf16x2_to_f32x2(b01);
+                        h_reg[gl][0] = f01.x;
+                        h_reg[gl][1] = f01.y;
+                        local_sq = fmaf(f01.x, f01.x, local_sq);
+                        local_sq = fmaf(f01.y, f01.y, local_sq);
+                    }
                 }
-                vals[e] = normed * v2_to_f32(signs_in[c]);
-            } else {
-                vals[e] = 0.0f;
+            }
+            if (!handled_vec) {
+                #pragma unroll
+                for (int e = 0; e < ELEMS_PER_LANE; ++e) {
+                    const int c = col_base + e;
+                    float hv = 0.0f;
+                    if (g < n_groups && c < in_features) {
+                        hv = v2_to_f32(row_x[c]);
+                        if (residual_in != nullptr) {
+                            hv += v2_load_typed(residual_in, row_in_off + c, res_dtype_code);
+                        }
+                        const InT hv_out = v2_from_f32<InT>(hv);
+                        row_res_out[c] = hv_out;
+                        hv = v2_to_f32(hv_out);
+                        local_sq = fmaf(hv, hv, local_sq);
+                    }
+                    h_reg[gl][e] = hv;
+                }
             }
         }
-        if constexpr (SUBSPACE_DIM == 64) {
-            v2_fwht_64(vals[0], vals[1], lane);
-            v2_warp_store_i8_64(vals[0], vals[1], lane, x_i8_out + row_out_off + group_col, x_sc_out + row_sc_off + g);
-        } else {
-            v2_fwht_128(vals[0], vals[1], vals[2], vals[3], lane);
-            v2_warp_store_i8_128(vals[0], vals[1], vals[2], vals[3], lane, x_i8_out + row_out_off + group_col, x_sc_out + row_sc_off + g);
+
+        #pragma unroll
+        for (int delta = 16; delta > 0; delta >>= 1) {
+            local_sq += __shfl_xor_sync(0xFFFFFFFFu, local_sq, delta);
+        }
+        if (lane == 0) sh_warp_sq[warp_id] = local_sq;
+        __syncthreads();
+
+        if (warp_id == 0) {
+            float w_sum = (lane < n_warps) ? sh_warp_sq[lane] : 0.0f;
+            #pragma unroll
+            for (int delta = 16; delta > 0; delta >>= 1) {
+                w_sum += __shfl_xor_sync(0xFFFFFFFFu, w_sum, delta);
+            }
+            if (lane == 0) {
+                sh_inv_rms = rsqrtf(w_sum / static_cast<float>(in_features) + eps);
+            }
+        }
+        __syncthreads();
+        const float inv_rms = sh_inv_rms;
+
+        #pragma unroll
+        for (int gl = 0; gl < GROUPS_PER_WARP; ++gl) {
+            const int g = warp_id * GROUPS_PER_WARP + gl;
+            if (g >= n_groups) {
+                continue;
+            }
+            const int group_col = g * SUBSPACE_DIM;
+            const int col_base = group_col + lane * ELEMS_PER_LANE;
+            float vals[ELEMS_PER_LANE];
+
+            if (col_base + ELEMS_PER_LANE <= in_features) {
+                float wv[ELEMS_PER_LANE];
+                if (w_vec_bf16) {
+                    if constexpr (SUBSPACE_DIM == 128) {
+                        const uint2 vw = *reinterpret_cast<const uint2*>(w_bf16 + col_base);
+                        const float2 w01 = v2_bf16x2_to_f32x2(vw.x);
+                        const float2 w23 = v2_bf16x2_to_f32x2(vw.y);
+                        wv[0] = w01.x + weight_offset;
+                        wv[1] = w01.y + weight_offset;
+                        wv[2] = w23.x + weight_offset;
+                        wv[3] = w23.y + weight_offset;
+                    } else {
+                        const uint32_t vw = *reinterpret_cast<const uint32_t*>(w_bf16 + col_base);
+                        const float2 w01 = v2_bf16x2_to_f32x2(vw);
+                        wv[0] = w01.x + weight_offset;
+                        wv[1] = w01.y + weight_offset;
+                    }
+                } else {
+                    #pragma unroll
+                    for (int e = 0; e < ELEMS_PER_LANE; ++e) {
+                        wv[e] = v2_load_typed(norm_weight, col_base + e, w_dtype_code) + weight_offset;
+                    }
+                }
+
+                float normed[ELEMS_PER_LANE];
+                #pragma unroll
+                for (int e = 0; e < ELEMS_PER_LANE; ++e) {
+                    normed[e] = h_reg[gl][e] * inv_rms * wv[e];
+                }
+
+                if (row_norm_out != nullptr) {
+                    bool stored_vec = false;
+                    if constexpr (std::is_same<InT, __nv_bfloat16>::value) {
+                        if (norm_out_vec_bf16) {
+                            stored_vec = true;
+                            if constexpr (SUBSPACE_DIM == 128) {
+                                *reinterpret_cast<uint2*>(row_norm_out + col_base) = make_uint2(
+                                    v2_f32x2_to_bf16x2(normed[0], normed[1]),
+                                    v2_f32x2_to_bf16x2(normed[2], normed[3]));
+                            } else {
+                                *reinterpret_cast<uint32_t*>(row_norm_out + col_base) =
+                                    v2_f32x2_to_bf16x2(normed[0], normed[1]);
+                            }
+                        }
+                    }
+                    if (!stored_vec) {
+                        #pragma unroll
+                        for (int e = 0; e < ELEMS_PER_LANE; ++e) {
+                            row_norm_out[col_base + e] = v2_from_f32<InT>(normed[e]);
+                        }
+                    }
+                }
+
+                bool loaded_signs_vec = false;
+                if constexpr (std::is_same<SignT, int8_t>::value) {
+                    if (sign_vec_i8) {
+                        loaded_signs_vec = true;
+                        if constexpr (SUBSPACE_DIM == 128) {
+                            const char4 sv = *reinterpret_cast<const char4*>(signs_in + col_base);
+                            vals[0] = normed[0] * static_cast<float>(sv.x);
+                            vals[1] = normed[1] * static_cast<float>(sv.y);
+                            vals[2] = normed[2] * static_cast<float>(sv.z);
+                            vals[3] = normed[3] * static_cast<float>(sv.w);
+                        } else {
+                            const char2 sv = *reinterpret_cast<const char2*>(signs_in + col_base);
+                            vals[0] = normed[0] * static_cast<float>(sv.x);
+                            vals[1] = normed[1] * static_cast<float>(sv.y);
+                        }
+                    }
+                }
+                if (!loaded_signs_vec) {
+                    #pragma unroll
+                    for (int e = 0; e < ELEMS_PER_LANE; ++e) {
+                        vals[e] = normed[e] * v2_to_f32(signs_in[col_base + e]);
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int e = 0; e < ELEMS_PER_LANE; ++e) {
+                    const int c = col_base + e;
+                    if (c < in_features) {
+                        const float wv = v2_load_typed(norm_weight, c, w_dtype_code) + weight_offset;
+                        const float normed = h_reg[gl][e] * inv_rms * wv;
+                        if (row_norm_out != nullptr) {
+                            row_norm_out[c] = v2_from_f32<InT>(normed);
+                        }
+                        vals[e] = normed * v2_to_f32(signs_in[c]);
+                    } else {
+                        vals[e] = 0.0f;
+                    }
+                }
+            }
+
+            if constexpr (SUBSPACE_DIM == 64) {
+                v2_fwht_64(vals[0], vals[1], lane);
+                v2_warp_store_i8_64(
+                    vals[0], vals[1], lane,
+                    x_i8_out + row_out_off + group_col, x_sc_out + row_sc_off + g);
+            } else {
+                v2_fwht_128(vals[0], vals[1], vals[2], vals[3], lane);
+                v2_warp_store_i8_128(
+                    vals[0], vals[1], vals[2], vals[3], lane,
+                    x_i8_out + row_out_off + group_col, x_sc_out + row_sc_off + g);
+            }
+        }
+    } else {
+        // Fallback for K > 8192: vectorized uint4 BF16 pass 1 + two-pass readback.
+        float local_sq = 0.0f;
+        bool ran_vec4 = false;
+        if constexpr (std::is_same<InT, __nv_bfloat16>::value) {
+            const bool vec4_ok =
+                ((reinterpret_cast<uintptr_t>(row_x) & 15u) == 0u) &&
+                ((reinterpret_cast<uintptr_t>(row_res_out) & 15u) == 0u) &&
+                (residual_in == nullptr ||
+                 (row_res_bf16 != nullptr &&
+                  ((reinterpret_cast<uintptr_t>(row_res_bf16) & 15u) == 0u)));
+            if (vec4_ok) {
+                ran_vec4 = true;
+                const int vec_n = in_features >> 3;
+                for (int vi = tid; vi < vec_n; vi += static_cast<int>(blockDim.x)) {
+                    const uint4 vx = reinterpret_cast<const uint4*>(row_x)[vi];
+                    float2 f0 = v2_bf16x2_to_f32x2(vx.x);
+                    float2 f1 = v2_bf16x2_to_f32x2(vx.y);
+                    float2 f2 = v2_bf16x2_to_f32x2(vx.z);
+                    float2 f3 = v2_bf16x2_to_f32x2(vx.w);
+                    if (row_res_bf16 != nullptr) {
+                        const uint4 vr = reinterpret_cast<const uint4*>(row_res_bf16)[vi];
+                        const float2 r0 = v2_bf16x2_to_f32x2(vr.x);
+                        const float2 r1 = v2_bf16x2_to_f32x2(vr.y);
+                        const float2 r2 = v2_bf16x2_to_f32x2(vr.z);
+                        const float2 r3 = v2_bf16x2_to_f32x2(vr.w);
+                        f0.x += r0.x; f0.y += r0.y;
+                        f1.x += r1.x; f1.y += r1.y;
+                        f2.x += r2.x; f2.y += r2.y;
+                        f3.x += r3.x; f3.y += r3.y;
+                    }
+                    reinterpret_cast<uint4*>(row_res_out)[vi] = make_uint4(
+                        v2_f32x2_to_bf16x2(f0.x, f0.y),
+                        v2_f32x2_to_bf16x2(f1.x, f1.y),
+                        v2_f32x2_to_bf16x2(f2.x, f2.y),
+                        v2_f32x2_to_bf16x2(f3.x, f3.y));
+                    local_sq = fmaf(f0.x, f0.x, local_sq);
+                    local_sq = fmaf(f0.y, f0.y, local_sq);
+                    local_sq = fmaf(f1.x, f1.x, local_sq);
+                    local_sq = fmaf(f1.y, f1.y, local_sq);
+                    local_sq = fmaf(f2.x, f2.x, local_sq);
+                    local_sq = fmaf(f2.y, f2.y, local_sq);
+                    local_sq = fmaf(f3.x, f3.x, local_sq);
+                    local_sq = fmaf(f3.y, f3.y, local_sq);
+                }
+                for (int c = (vec_n << 3) + tid; c < in_features; c += static_cast<int>(blockDim.x)) {
+                    float hv = v2_to_f32(row_x[c]);
+                    if (row_res_bf16 != nullptr) {
+                        hv += v2_to_f32(row_res_bf16[c]);
+                    }
+                    row_res_out[c] = v2_from_f32<InT>(hv);
+                    local_sq = fmaf(hv, hv, local_sq);
+                }
+            }
+        }
+        if (!ran_vec4) {
+            for (int c = tid; c < in_features; c += static_cast<int>(blockDim.x)) {
+                float hv = v2_to_f32(row_x[c]);
+                if (residual_in != nullptr) {
+                    hv += v2_load_typed(residual_in, row_in_off + c, res_dtype_code);
+                }
+                row_res_out[c] = v2_from_f32<InT>(hv);
+                local_sq = fmaf(hv, hv, local_sq);
+            }
+        }
+
+        #pragma unroll
+        for (int delta = 16; delta > 0; delta >>= 1) {
+            local_sq += __shfl_xor_sync(0xFFFFFFFFu, local_sq, delta);
+        }
+        if (lane == 0) sh_warp_sq[warp_id] = local_sq;
+        __syncthreads();
+
+        if (warp_id == 0) {
+            float w_sum = (lane < n_warps) ? sh_warp_sq[lane] : 0.0f;
+            #pragma unroll
+            for (int delta = 16; delta > 0; delta >>= 1) {
+                w_sum += __shfl_xor_sync(0xFFFFFFFFu, w_sum, delta);
+            }
+            if (lane == 0) {
+                sh_inv_rms = rsqrtf(w_sum / static_cast<float>(in_features) + eps);
+            }
+        }
+        __syncthreads();
+        const float inv_rms = sh_inv_rms;
+
+        for (int g = warp_id; g < n_groups; g += n_warps) {
+            const int group_col = g * SUBSPACE_DIM;
+            const int col_base = group_col + lane * ELEMS_PER_LANE;
+            float vals[ELEMS_PER_LANE];
+            if (col_base + ELEMS_PER_LANE <= in_features) {
+                float hv[ELEMS_PER_LANE];
+                bool loaded_h_vec = false;
+                if constexpr (std::is_same<InT, __nv_bfloat16>::value) {
+                    if (x_vec_bf16) {
+                        loaded_h_vec = true;
+                        if constexpr (SUBSPACE_DIM == 128) {
+                            const uint2 vh = *reinterpret_cast<const uint2*>(row_res_out + col_base);
+                            const float2 h01 = v2_bf16x2_to_f32x2(vh.x);
+                            const float2 h23 = v2_bf16x2_to_f32x2(vh.y);
+                            hv[0] = h01.x;
+                            hv[1] = h01.y;
+                            hv[2] = h23.x;
+                            hv[3] = h23.y;
+                        } else {
+                            const uint32_t vh = *reinterpret_cast<const uint32_t*>(row_res_out + col_base);
+                            const float2 h01 = v2_bf16x2_to_f32x2(vh);
+                            hv[0] = h01.x;
+                            hv[1] = h01.y;
+                        }
+                    }
+                }
+                if (!loaded_h_vec) {
+                    #pragma unroll
+                    for (int e = 0; e < ELEMS_PER_LANE; ++e) {
+                        hv[e] = v2_to_f32(row_res_out[col_base + e]);
+                    }
+                }
+
+                float wv[ELEMS_PER_LANE];
+                if (w_vec_bf16) {
+                    if constexpr (SUBSPACE_DIM == 128) {
+                        const uint2 vw = *reinterpret_cast<const uint2*>(w_bf16 + col_base);
+                        const float2 w01 = v2_bf16x2_to_f32x2(vw.x);
+                        const float2 w23 = v2_bf16x2_to_f32x2(vw.y);
+                        wv[0] = w01.x + weight_offset;
+                        wv[1] = w01.y + weight_offset;
+                        wv[2] = w23.x + weight_offset;
+                        wv[3] = w23.y + weight_offset;
+                    } else {
+                        const uint32_t vw = *reinterpret_cast<const uint32_t*>(w_bf16 + col_base);
+                        const float2 w01 = v2_bf16x2_to_f32x2(vw);
+                        wv[0] = w01.x + weight_offset;
+                        wv[1] = w01.y + weight_offset;
+                    }
+                } else {
+                    #pragma unroll
+                    for (int e = 0; e < ELEMS_PER_LANE; ++e) {
+                        wv[e] = v2_load_typed(norm_weight, col_base + e, w_dtype_code) + weight_offset;
+                    }
+                }
+
+                float normed[ELEMS_PER_LANE];
+                #pragma unroll
+                for (int e = 0; e < ELEMS_PER_LANE; ++e) {
+                    normed[e] = hv[e] * inv_rms * wv[e];
+                }
+
+                if (row_norm_out != nullptr) {
+                    bool stored_vec = false;
+                    if constexpr (std::is_same<InT, __nv_bfloat16>::value) {
+                        if (norm_out_vec_bf16) {
+                            stored_vec = true;
+                            if constexpr (SUBSPACE_DIM == 128) {
+                                *reinterpret_cast<uint2*>(row_norm_out + col_base) = make_uint2(
+                                    v2_f32x2_to_bf16x2(normed[0], normed[1]),
+                                    v2_f32x2_to_bf16x2(normed[2], normed[3]));
+                            } else {
+                                *reinterpret_cast<uint32_t*>(row_norm_out + col_base) =
+                                    v2_f32x2_to_bf16x2(normed[0], normed[1]);
+                            }
+                        }
+                    }
+                    if (!stored_vec) {
+                        #pragma unroll
+                        for (int e = 0; e < ELEMS_PER_LANE; ++e) {
+                            row_norm_out[col_base + e] = v2_from_f32<InT>(normed[e]);
+                        }
+                    }
+                }
+
+                bool loaded_signs_vec = false;
+                if constexpr (std::is_same<SignT, int8_t>::value) {
+                    if (sign_vec_i8) {
+                        loaded_signs_vec = true;
+                        if constexpr (SUBSPACE_DIM == 128) {
+                            const char4 sv = *reinterpret_cast<const char4*>(signs_in + col_base);
+                            vals[0] = normed[0] * static_cast<float>(sv.x);
+                            vals[1] = normed[1] * static_cast<float>(sv.y);
+                            vals[2] = normed[2] * static_cast<float>(sv.z);
+                            vals[3] = normed[3] * static_cast<float>(sv.w);
+                        } else {
+                            const char2 sv = *reinterpret_cast<const char2*>(signs_in + col_base);
+                            vals[0] = normed[0] * static_cast<float>(sv.x);
+                            vals[1] = normed[1] * static_cast<float>(sv.y);
+                        }
+                    }
+                }
+                if (!loaded_signs_vec) {
+                    #pragma unroll
+                    for (int e = 0; e < ELEMS_PER_LANE; ++e) {
+                        vals[e] = normed[e] * v2_to_f32(signs_in[col_base + e]);
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int e = 0; e < ELEMS_PER_LANE; ++e) {
+                    const int c = col_base + e;
+                    if (c < in_features) {
+                        const float hv = v2_to_f32(row_res_out[c]);
+                        const float wv = v2_load_typed(norm_weight, c, w_dtype_code) + weight_offset;
+                        const float normed = hv * inv_rms * wv;
+                        if (row_norm_out != nullptr) {
+                            row_norm_out[c] = v2_from_f32<InT>(normed);
+                        }
+                        vals[e] = normed * v2_to_f32(signs_in[c]);
+                    } else {
+                        vals[e] = 0.0f;
+                    }
+                }
+            }
+
+            if constexpr (SUBSPACE_DIM == 64) {
+                v2_fwht_64(vals[0], vals[1], lane);
+                v2_warp_store_i8_64(
+                    vals[0], vals[1], lane,
+                    x_i8_out + row_out_off + group_col, x_sc_out + row_sc_off + g);
+            } else {
+                v2_fwht_128(vals[0], vals[1], vals[2], vals[3], lane);
+                v2_warp_store_i8_128(
+                    vals[0], vals[1], vals[2], vals[3], lane,
+                    x_i8_out + row_out_off + group_col, x_sc_out + row_sc_off + g);
+            }
         }
     }
+    v2_pdl_trigger_launch_completion();
 }
 
 template <typename InT, typename SignT>
@@ -2453,16 +2895,47 @@ static void dispatch_res_rmsnorm_fwht_i8_dim(
     float weight_offset,
     int64_t subspace_dim,
     cudaStream_t stream) {
-    const int threads = (n_groups * 32 > 1024) ? 1024 : (n_groups * 32);
     const dim3 grid(static_cast<unsigned int>(batch_m), 1u, 1u);
     if (subspace_dim == 128) {
-        residual_rmsnorm_fwht_i8_kernel<InT, SignT, 128><<<grid, threads, 0, stream>>>(
-            x_ptr, res_ptr, w_ptr, s_ptr, x_i8_ptr, x_sc_ptr, res_out_ptr, normed_out_ptr,
-            in_features, padded_in, n_groups, res_dtype_code, w_dtype_code, eps, weight_offset);
+        if (n_groups <= 32) {
+            const int threads = n_groups * 32;
+            residual_rmsnorm_fwht_i8_kernel<InT, SignT, 128, 1><<<grid, threads, 0, stream>>>(
+                x_ptr, res_ptr, w_ptr, s_ptr, x_i8_ptr, x_sc_ptr, res_out_ptr, normed_out_ptr,
+                in_features, padded_in, n_groups, res_dtype_code, w_dtype_code, eps, weight_offset);
+        } else if (n_groups <= 64) {
+            const int n_warps = (n_groups + 1) / 2;
+            const int threads = n_warps * 32;
+            residual_rmsnorm_fwht_i8_kernel<InT, SignT, 128, 2><<<grid, threads, 0, stream>>>(
+                x_ptr, res_ptr, w_ptr, s_ptr, x_i8_ptr, x_sc_ptr, res_out_ptr, normed_out_ptr,
+                in_features, padded_in, n_groups, res_dtype_code, w_dtype_code, eps, weight_offset);
+        } else {
+            residual_rmsnorm_fwht_i8_kernel<InT, SignT, 128, 0><<<grid, 1024, 0, stream>>>(
+                x_ptr, res_ptr, w_ptr, s_ptr, x_i8_ptr, x_sc_ptr, res_out_ptr, normed_out_ptr,
+                in_features, padded_in, n_groups, res_dtype_code, w_dtype_code, eps, weight_offset);
+        }
     } else {
-        residual_rmsnorm_fwht_i8_kernel<InT, SignT, 64><<<grid, threads, 0, stream>>>(
-            x_ptr, res_ptr, w_ptr, s_ptr, x_i8_ptr, x_sc_ptr, res_out_ptr, normed_out_ptr,
-            in_features, padded_in, n_groups, res_dtype_code, w_dtype_code, eps, weight_offset);
+        if (n_groups <= 32) {
+            const int threads = n_groups * 32;
+            residual_rmsnorm_fwht_i8_kernel<InT, SignT, 64, 1><<<grid, threads, 0, stream>>>(
+                x_ptr, res_ptr, w_ptr, s_ptr, x_i8_ptr, x_sc_ptr, res_out_ptr, normed_out_ptr,
+                in_features, padded_in, n_groups, res_dtype_code, w_dtype_code, eps, weight_offset);
+        } else if (n_groups <= 64) {
+            const int n_warps = (n_groups + 1) / 2;
+            const int threads = n_warps * 32;
+            residual_rmsnorm_fwht_i8_kernel<InT, SignT, 64, 2><<<grid, threads, 0, stream>>>(
+                x_ptr, res_ptr, w_ptr, s_ptr, x_i8_ptr, x_sc_ptr, res_out_ptr, normed_out_ptr,
+                in_features, padded_in, n_groups, res_dtype_code, w_dtype_code, eps, weight_offset);
+        } else if (n_groups <= 128) {
+            const int n_warps = (n_groups + 3) / 4;
+            const int threads = n_warps * 32;
+            residual_rmsnorm_fwht_i8_kernel<InT, SignT, 64, 4><<<grid, threads, 0, stream>>>(
+                x_ptr, res_ptr, w_ptr, s_ptr, x_i8_ptr, x_sc_ptr, res_out_ptr, normed_out_ptr,
+                in_features, padded_in, n_groups, res_dtype_code, w_dtype_code, eps, weight_offset);
+        } else {
+            residual_rmsnorm_fwht_i8_kernel<InT, SignT, 64, 0><<<grid, 1024, 0, stream>>>(
+                x_ptr, res_ptr, w_ptr, s_ptr, x_i8_ptr, x_sc_ptr, res_out_ptr, normed_out_ptr,
+                in_features, padded_in, n_groups, res_dtype_code, w_dtype_code, eps, weight_offset);
+        }
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -2707,6 +3180,7 @@ __global__ void gemma_postnorm_res_rmsnorm_fwht_i8_kernel(
             v2_warp_store_i8_128(vals[0], vals[1], vals[2], vals[3], lane, x_i8_out + row_out_off + group_col, x_sc_out + row_sc_off + g);
         }
     }
+    v2_pdl_trigger_launch_completion();
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> loom_cuda_gemma_postnorm_res_rmsnorm_fwht_i8(
@@ -2864,30 +3338,31 @@ __global__ void swiglu_packed_fwht_i8_kernel(
     const int warp_in_blk = tid >> 5;
     const int warps_per_blk = static_cast<int>(blockDim.x) >> 5;
     const int64_t grp_global = static_cast<int64_t>(blockIdx.x) * warps_per_blk + warp_in_blk;
-    if (grp_global >= total_groups) return;
+    if (grp_global < total_groups) {
+        const int64_t m = grp_global / n_groups;
+        const int g = static_cast<int>(grp_global - m * n_groups);
+        const int group_col = g * SUBSPACE_DIM;
+        const int64_t out_off = m * static_cast<int64_t>(padded_in) + group_col;
+        const InT* row_gate = gate_ptr + m * static_cast<int64_t>(inter_dim * 2);
+        const InT* row_up = row_gate + inter_dim;
 
-    const int64_t m = grp_global / n_groups;
-    const int g = static_cast<int>(grp_global - m * n_groups);
-    const int group_col = g * SUBSPACE_DIM;
-    const int64_t out_off = m * static_cast<int64_t>(padded_in) + group_col;
-    const InT* row_gate = gate_ptr + m * static_cast<int64_t>(inter_dim * 2);
-    const InT* row_up = row_gate + inter_dim;
-
-    if constexpr (SUBSPACE_DIM == 64) {
-        const int c0 = group_col + lane * 2;
-        float v0 = (c0 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0]), v2_to_f32(row_up[c0])) * v2_to_f32(signs_in[c0])) : 0.0f;
-        float v1 = (c0 + 1 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0 + 1]), v2_to_f32(row_up[c0 + 1])) * v2_to_f32(signs_in[c0 + 1])) : 0.0f;
-        v2_fwht_64(v0, v1, lane);
-        v2_warp_store_i8_64(v0, v1, lane, x_i8_out + out_off, x_sc_out + grp_global);
-    } else {
-        const int c0 = group_col + lane * 4;
-        float v0 = (c0 + 0 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0 + 0]), v2_to_f32(row_up[c0 + 0])) * v2_to_f32(signs_in[c0 + 0])) : 0.0f;
-        float v1 = (c0 + 1 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0 + 1]), v2_to_f32(row_up[c0 + 1])) * v2_to_f32(signs_in[c0 + 1])) : 0.0f;
-        float v2 = (c0 + 2 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0 + 2]), v2_to_f32(row_up[c0 + 2])) * v2_to_f32(signs_in[c0 + 2])) : 0.0f;
-        float v3 = (c0 + 3 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0 + 3]), v2_to_f32(row_up[c0 + 3])) * v2_to_f32(signs_in[c0 + 3])) : 0.0f;
-        v2_fwht_128(v0, v1, v2, v3, lane);
-        v2_warp_store_i8_128(v0, v1, v2, v3, lane, x_i8_out + out_off, x_sc_out + grp_global);
+        if constexpr (SUBSPACE_DIM == 64) {
+            const int c0 = group_col + lane * 2;
+            float v0 = (c0 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0]), v2_to_f32(row_up[c0])) * v2_to_f32(signs_in[c0])) : 0.0f;
+            float v1 = (c0 + 1 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0 + 1]), v2_to_f32(row_up[c0 + 1])) * v2_to_f32(signs_in[c0 + 1])) : 0.0f;
+            v2_fwht_64(v0, v1, lane);
+            v2_warp_store_i8_64(v0, v1, lane, x_i8_out + out_off, x_sc_out + grp_global);
+        } else {
+            const int c0 = group_col + lane * 4;
+            float v0 = (c0 + 0 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0 + 0]), v2_to_f32(row_up[c0 + 0])) * v2_to_f32(signs_in[c0 + 0])) : 0.0f;
+            float v1 = (c0 + 1 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0 + 1]), v2_to_f32(row_up[c0 + 1])) * v2_to_f32(signs_in[c0 + 1])) : 0.0f;
+            float v2 = (c0 + 2 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0 + 2]), v2_to_f32(row_up[c0 + 2])) * v2_to_f32(signs_in[c0 + 2])) : 0.0f;
+            float v3 = (c0 + 3 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0 + 3]), v2_to_f32(row_up[c0 + 3])) * v2_to_f32(signs_in[c0 + 3])) : 0.0f;
+            v2_fwht_128(v0, v1, v2, v3, lane);
+            v2_warp_store_i8_128(v0, v1, v2, v3, lane, x_i8_out + out_off, x_sc_out + grp_global);
+        }
     }
+    v2_pdl_trigger_launch_completion();
 }
 
 template <typename InT, typename SignT, bool USE_GELU = false>

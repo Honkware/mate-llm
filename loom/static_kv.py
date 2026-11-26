@@ -971,12 +971,12 @@ class StaticR4KVCache:
                     sm_count = 58
                 self._sm_count = sm_count
             if self.max_seq_len <= 4352:
-                max_splits = max(1, min(128, (sm_count * 2) // max(1, self.n_kv_heads)))
+                max_splits = max(1, min(384, (sm_count * 2) // max(1, self.n_kv_heads)))
             else:
-                max_splits = max(1, min(128, (sm_count * 4) // max(1, self.n_kv_heads)))
+                max_splits = max(1, min(384, (sm_count * 4) // max(1, self.n_kv_heads)))
         entry = self._scratch_by_q.get(n_q_heads)
         if entry is None:
-            p_out = torch.empty((1, n_q_heads, max_splits, self.padded_dim), dtype=torch.float32, device=self.device)
+            p_out = torch.empty((1, n_q_heads, max_splits, self.padded_dim), dtype=torch.float16, device=self.device)
             p_m = torch.empty((1, n_q_heads, max_splits), dtype=torch.float32, device=self.device)
             p_l = torch.empty((1, n_q_heads, max_splits), dtype=torch.float32, device=self.device)
             entry = (p_out, p_m, p_l)

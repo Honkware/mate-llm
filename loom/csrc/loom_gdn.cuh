@@ -80,4 +80,9 @@ std::vector<torch::Tensor> loom_cuda_conv1d_gdn_decode_step_fwht_i8(
     int64_t subspace_dim,
     double norm_eps = 1e-6);
 
+torch::Tensor loom_cuda_bf16_skinny_gemv(
+    torch::Tensor x_bf16,
+    torch::Tensor w_bf16,
+    c10::optional<torch::Tensor> out_bf16_opt = c10::nullopt);
+
 }  // namespace loom_gdn

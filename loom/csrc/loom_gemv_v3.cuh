@@ -27,6 +27,8 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -47,7 +49,7 @@ __device__ __forceinline__ float v3_bf16_bits_to_f32(uint16_t u16) {
 }
 
 __device__ __forceinline__ float v3_load_typed(
-    const void* __restrict__ ptr, int64_t idx, int dtype_code) {
+    const void* ptr, int64_t idx, int dtype_code) {
     if (dtype_code == 0) {
         return reinterpret_cast<const float*>(ptr)[idx];
     } else if (dtype_code == 1) {
@@ -128,10 +130,10 @@ __device__ __forceinline__ uint32_t v3_ldg_nc_u32(const uint32_t* __restrict__ p
 #endif
 }
 
-__device__ __forceinline__ uint32_t v3_ldg_weight_u32(const uint32_t* __restrict__ ptr) {
+__device__ __forceinline__ uint32_t v3_ldg_weight_na_u32(const uint32_t* __restrict__ ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint32_t out;
-    asm("ld.global.cs.u32 %0, [%1];\n" : "=r"(out) : "l"(ptr));
+    asm("ld.global.nc.L1::no_allocate.u32 %0, [%1];\n" : "=r"(out) : "l"(ptr));
     return out;
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 350)
     uint32_t out;
@@ -140,6 +142,46 @@ __device__ __forceinline__ uint32_t v3_ldg_weight_u32(const uint32_t* __restrict
 #else
     return *ptr;
 #endif
+}
+
+__device__ __forceinline__ uint2 v3_ldg_weight_na_u2(const uint2* __restrict__ ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint2 out;
+    asm("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];\n"
+        : "=r"(out.x), "=r"(out.y)
+        : "l"(ptr));
+    return out;
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 350)
+    uint2 out;
+    asm("ld.global.nc.v2.u32 {%0, %1}, [%2];\n"
+        : "=r"(out.x), "=r"(out.y)
+        : "l"(ptr));
+    return out;
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ uint4 v3_ldg_weight_na_u4(const uint4* __restrict__ ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint4 out;
+    asm("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+        : "l"(ptr));
+    return out;
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 350)
+    uint4 out;
+    asm("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+        : "l"(ptr));
+    return out;
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ uint32_t v3_ldg_weight_u32(const uint32_t* __restrict__ ptr) {
+    return v3_ldg_weight_na_u32(ptr);
 }
 
 template <int POS>
@@ -164,6 +206,16 @@ __device__ __forceinline__ uint32_t v3_bfe_u32_c(uint32_t val) {
 #endif
 }
 
+__device__ __forceinline__ uint32_t v3_bfe_u32_var(uint32_t val, uint32_t pos, uint32_t len) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 300)
+    uint32_t out;
+    asm("bfe.u32 %0, %1, %2, %3;\n" : "=r"(out) : "r"(val), "r"(pos), "r"(len));
+    return out;
+#else
+    return (val >> pos) & ((1u << len) - 1u);
+#endif
+}
+
 template <int POS, int L_DEPTH, int BITS>
 __device__ __forceinline__ uint32_t v3_bfe(uint32_t val, uint32_t idx_bits) {
     if constexpr (L_DEPTH > 0) {
@@ -175,7 +227,7 @@ __device__ __forceinline__ uint32_t v3_bfe(uint32_t val, uint32_t idx_bits) {
 }
 
 __device__ __forceinline__ uint32_t v3_pack_u16_pair(uint16_t lo, uint16_t hi) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     uint32_t out;
     asm("mad.lo.u32 %0, %1, 65536, %2;\n"
         : "=r"(out)
@@ -183,6 +235,20 @@ __device__ __forceinline__ uint32_t v3_pack_u16_pair(uint16_t lo, uint16_t hi) {
     return out;
 #else
     return __byte_perm(static_cast<uint32_t>(lo), static_cast<uint32_t>(hi), 0x5410u);
+#endif
+}
+
+// Pack four 8-bit values (already zero-extended in [0, 255]) into a uint32_t via IMAD.
+__device__ __forceinline__ uint32_t v3_pack_u8x4_imad(
+    uint32_t b0, uint32_t b1, uint32_t b2, uint32_t b3) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    uint32_t lo, hi, out;
+    asm("mad.lo.u32 %0, %1, 256, %2;\n" : "=r"(lo) : "r"(b1), "r"(b0));
+    asm("mad.lo.u32 %0, %1, 256, %2;\n" : "=r"(hi) : "r"(b3), "r"(b2));
+    asm("mad.lo.u32 %0, %1, 65536, %2;\n" : "=r"(out) : "r"(hi), "r"(lo));
+    return out;
+#else
+    return (b0 & 0xFFu) | ((b1 & 0xFFu) << 8) | ((b2 & 0xFFu) << 16) | ((b3 & 0xFFu) << 24);
 #endif
 }
 
@@ -194,6 +260,87 @@ __device__ __forceinline__ float v3_ldg_nc_f32(const float* __restrict__ ptr) {
 #else
     return *ptr;
 #endif
+}
+
+// Dependent activation loads: plain coherent LDG on sm_90+ so PDL griddepcontrol.wait
+// prevents compiler hoisting across the synchronization barrier.
+__device__ __forceinline__ uint4 v3_ldg_act_u4(const uint4* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    return *ptr;
+#else
+    return v3_ldg_nc_u4(ptr);
+#endif
+}
+
+__device__ __forceinline__ uint2 v3_ldg_act_u2(const uint2* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    return *ptr;
+#else
+    return v3_ldg_nc_u2(ptr);
+#endif
+}
+
+__device__ __forceinline__ float v3_ldg_act_f32(const float* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    return *ptr;
+#else
+    return v3_ldg_nc_f32(ptr);
+#endif
+}
+
+__device__ __forceinline__ void v3_pdl_wait_dependents() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    cudaGridDependencySynchronize();
+#endif
+}
+
+__device__ __forceinline__ void v3_pdl_trigger_launch_completion() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
+static inline bool v3_pdl_env_disabled() {
+    static const bool disabled = []() {
+        const char* env = std::getenv("LOOM_DISABLE_PDL");
+        return (env != nullptr && env[0] == '1');
+    }();
+    return disabled;
+}
+
+static inline bool v3_device_supports_pdl(int dev_major) {
+    return (!v3_pdl_env_disabled()) && (dev_major >= 9);
+}
+
+template <typename KernelT, typename... Args>
+static inline void v3_launch_pdl(
+    KernelT kernel,
+    dim3 grid,
+    dim3 block,
+    size_t smem_bytes,
+    cudaStream_t stream,
+    bool use_pdl,
+    Args... args) {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    if (use_pdl) {
+        cudaLaunchConfig_t config{};
+        config.gridDim = grid;
+        config.blockDim = block;
+        config.dynamicSmemBytes = smem_bytes;
+        config.stream = stream;
+        cudaLaunchAttribute attr{};
+        attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr.val.programmaticStreamSerializationAllowed = 1;
+        config.attrs = &attr;
+        config.numAttrs = 1;
+        C10_CUDA_CHECK(cudaLaunchKernelEx(&config, kernel, args...));
+        return;
+    }
+#else
+    (void)use_pdl;
+#endif
+    kernel<<<grid, block, smem_bytes, stream>>>(args...);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 __device__ __forceinline__ float4 v3_ldg_nc_f4(const float4* __restrict__ ptr) {
@@ -1259,6 +1406,40 @@ __device__ __forceinline__ int32_t v3_dp4a_s8(uint32_t a, uint32_t b, int32_t c)
 #endif
 }
 
+__device__ __forceinline__ uint32_t v3_dp4a_u8u8(uint32_t a, uint32_t b, uint32_t c) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
+    uint32_t out;
+    asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(out) : "r"(a), "r"(b), "r"(c));
+    return out;
+#else
+    uint32_t acc = c;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t ua = (a >> (i * 8)) & 0xFFu;
+        const uint32_t ub = (b >> (i * 8)) & 0xFFu;
+        acc += ua * ub;
+    }
+    return acc;
+#endif
+}
+
+__device__ __forceinline__ int32_t v3_dp4a_u8s8(uint32_t a, uint32_t b, int32_t c) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
+    int32_t out;
+    asm("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(out) : "r"(a), "r"(b), "r"(c));
+    return out;
+#else
+    int32_t acc = c;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int32_t ua = static_cast<int32_t>((a >> (i * 8)) & 0xFFu);
+        const int32_t sb = static_cast<int32_t>(static_cast<int8_t>((b >> (i * 8)) & 0xFFu));
+        acc += ua * sb;
+    }
+    return acc;
+#endif
+}
+
 template <int SUBSPACE_DIM>
 __global__ void v3_quantize_x_i8_kernel(
     const float* __restrict__ x_rot,
@@ -1292,6 +1473,7 @@ __global__ void v3_quantize_x_i8_kernel(
     if (q < -127) q = -127;
     if (q > 127) q = 127;
     x_i8[base + tid] = static_cast<int8_t>(q);
+    v3_pdl_trigger_launch_completion();
 }
 
 template <bool SCALES_FP16>
@@ -1385,16 +1567,188 @@ static inline const uint16_t* v3_get_pair_lut_u16(
     }
 }
 
+__global__ void v3_build_state_lut_u8_kernel(
+    const float* __restrict__ lut_f32,
+    uint8_t* __restrict__ state_out,
+    int trellis_depth,
+    uint32_t a0,
+    uint32_t a1) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const uint32_t ih4_mult = (a1 << 16) | a0;
+    const float lut0_val = lut_f32[0];
+    const bool is_ih4 = (lut0_val > 0.0f);
+    const float max_abs = is_ih4 ? 510.0f : fmaxf(fabsf(lut0_val), 1e-6f);
+    const float inv_w = 127.0f / max_abs;
+    const int n_states = 1 << trellis_depth;
+    for (int q = tid; q < 1024; q += static_cast<int>(blockDim.x)) {
+        if (q < n_states) {
+            const float val = is_ih4
+                ? v3_decode_ih4_dp4a(static_cast<uint32_t>(q), ih4_mult)
+                : v3_decode_cptc_lut64(static_cast<uint32_t>(q), a0, a1, lut_f32);
+            int qi = static_cast<int>(rintf(val * inv_w));
+            if (qi < -127) qi = -127;
+            if (qi > 127) qi = 127;
+            state_out[q] = static_cast<uint8_t>(static_cast<int8_t>(qi));
+        } else {
+            state_out[q] = 0u;
+        }
+    }
+}
+
+static inline const uint8_t* v3_get_state_lut_u8(
+    const torch::Tensor& lut_c,
+    int trellis_depth,
+    uint32_t a0,
+    uint32_t a1,
+    cudaStream_t stream) {
+    static std::mutex cache_mu;
+    static std::unordered_map<uint64_t, torch::Tensor> state_cache;
+    const int dev_idx = lut_c.device().index();
+    const uint64_t key =
+        (static_cast<uint64_t>(dev_idx & 0xFF) << 48) |
+        (static_cast<uint64_t>(trellis_depth & 0xFF) << 32) |
+        (static_cast<uint64_t>(a1 & 0xFFFFu) << 16) |
+        static_cast<uint64_t>(a0 & 0xFFFFu);
+    {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        auto it = state_cache.find(key);
+        if (it != state_cache.end()) {
+            return it->second.data_ptr<uint8_t>();
+        }
+    }
+    auto tbl = torch::empty({1024}, lut_c.options().dtype(torch::kUInt8));
+    v3_build_state_lut_u8_kernel<<<1, 256, 0, stream>>>(
+        lut_c.data_ptr<float>(), tbl.data_ptr<uint8_t>(), trellis_depth, a0, a1);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        auto res = state_cache.emplace(key, tbl);
+        return res.first->second.data_ptr<uint8_t>();
+    }
+}
+
+template <int POS, int L_DEPTH>
+__device__ __forceinline__ uint32_t v3_bfe_state(uint32_t val, uint32_t depth_bits) {
+    if constexpr (L_DEPTH > 0) {
+        (void)depth_bits;
+        return v3_bfe_u32_c<POS, L_DEPTH>(val);
+    } else {
+        return v3_bfe_u32<POS>(val, depth_bits);
+    }
+}
+
+template <int L_DEPTH>
+__device__ __forceinline__ int32_t v3_b2_pair_dot16(
+    uint32_t prev_w,
+    uint32_t cur_w,
+    uint4 xq,
+    uint32_t b_off_16,
+    uint32_t shift_q6,
+    uint32_t shift_q7,
+    uint32_t idx_bits,
+    const uint16_t* __restrict__ pair_smem) {
+    const uint32_t win = v3_funnelshift_r(prev_w, cur_w, b_off_16);
+    const uint32_t p01 = v3_pack_u16_pair(
+        pair_smem[v3_bfe<0, L_DEPTH, 2>(win, idx_bits)],
+        pair_smem[v3_bfe<4, L_DEPTH, 2>(win, idx_bits)]);
+    int32_t ia = v3_dp4a_s8(p01, xq.x, 0);
+    const uint32_t p23 = v3_pack_u16_pair(
+        pair_smem[v3_bfe<8, L_DEPTH, 2>(win, idx_bits)],
+        pair_smem[v3_bfe<12, L_DEPTH, 2>(win, idx_bits)]);
+    ia = v3_dp4a_s8(p23, xq.y, ia);
+    const uint32_t p45 = v3_pack_u16_pair(
+        pair_smem[v3_bfe<16, L_DEPTH, 2>(win, idx_bits)],
+        pair_smem[v3_bfe<20, L_DEPTH, 2>(win, idx_bits)]);
+    ia = v3_dp4a_s8(p45, xq.z, ia);
+    uint32_t idx6;
+    if constexpr (L_DEPTH > 0) {
+        idx6 = v3_bfe_u32_c<24 - (L_DEPTH - 2), L_DEPTH + 2>(cur_w);
+    } else {
+        idx6 = v3_bfe_u32_var(cur_w, shift_q6, idx_bits);
+    }
+    const uint32_t p67 = v3_pack_u16_pair(
+        pair_smem[idx6],
+        pair_smem[cur_w >> shift_q7]);
+    ia = v3_dp4a_s8(p67, xq.w, ia);
+    return ia;
+}
+
+template <int L_DEPTH>
+__device__ __forceinline__ int32_t v3_b4_alu_dot8(
+    uint32_t prev_w,
+    uint32_t cur_w,
+    uint32_t x0,
+    uint32_t x1,
+    uint32_t ih4_mult,
+    uint32_t b_off,
+    uint32_t shift_q6,
+    uint32_t shift_q7,
+    uint32_t depth_bits,
+    int32_t acc) {
+    const uint32_t win = v3_funnelshift_r(prev_w, cur_w, b_off);
+    const uint32_t b0 = v3_dp4a_u8u8(v3_bfe_state<0, L_DEPTH>(win, depth_bits) * ih4_mult, 0x01010101u, 2u) >> 2;
+    const uint32_t b1 = v3_dp4a_u8u8(v3_bfe_state<4, L_DEPTH>(win, depth_bits) * ih4_mult, 0x01010101u, 2u) >> 2;
+    const uint32_t b2 = v3_dp4a_u8u8(v3_bfe_state<8, L_DEPTH>(win, depth_bits) * ih4_mult, 0x01010101u, 2u) >> 2;
+    const uint32_t b3 = v3_dp4a_u8u8(v3_bfe_state<12, L_DEPTH>(win, depth_bits) * ih4_mult, 0x01010101u, 2u) >> 2;
+    acc = v3_dp4a_u8s8(v3_pack_u8x4_imad(b0, b1, b2, b3), x0, acc);
+
+    const uint32_t b4 = v3_dp4a_u8u8(v3_bfe_state<16, L_DEPTH>(win, depth_bits) * ih4_mult, 0x01010101u, 2u) >> 2;
+    const uint32_t b5 = v3_dp4a_u8u8(v3_bfe_state<20, L_DEPTH>(win, depth_bits) * ih4_mult, 0x01010101u, 2u) >> 2;
+    uint32_t q6;
+    if constexpr (L_DEPTH > 0) {
+        q6 = v3_bfe_u32_c<24 - (L_DEPTH - 4), L_DEPTH>(cur_w);
+    } else {
+        q6 = v3_bfe_u32_var(cur_w, shift_q6, depth_bits);
+    }
+    const uint32_t b6 = v3_dp4a_u8u8(q6 * ih4_mult, 0x01010101u, 2u) >> 2;
+    const uint32_t b7 = v3_dp4a_u8u8((cur_w >> shift_q7) * ih4_mult, 0x01010101u, 2u) >> 2;
+    acc = v3_dp4a_u8s8(v3_pack_u8x4_imad(b4, b5, b6, b7), x1, acc);
+    return acc;
+}
+
+template <int L_DEPTH>
+__device__ __forceinline__ int32_t v3_b4_lut1k_dot8(
+    uint32_t prev_w,
+    uint32_t cur_w,
+    uint32_t x0,
+    uint32_t x1,
+    uint32_t b_off,
+    uint32_t shift_q6,
+    uint32_t shift_q7,
+    uint32_t depth_bits,
+    const uint8_t* __restrict__ state_lut_u8,
+    int32_t acc) {
+    const uint32_t win = v3_funnelshift_r(prev_w, cur_w, b_off);
+    const uint32_t b0 = static_cast<uint32_t>(state_lut_u8[v3_bfe_state<0, L_DEPTH>(win, depth_bits)]);
+    const uint32_t b1 = static_cast<uint32_t>(state_lut_u8[v3_bfe_state<4, L_DEPTH>(win, depth_bits)]);
+    const uint32_t b2 = static_cast<uint32_t>(state_lut_u8[v3_bfe_state<8, L_DEPTH>(win, depth_bits)]);
+    const uint32_t b3 = static_cast<uint32_t>(state_lut_u8[v3_bfe_state<12, L_DEPTH>(win, depth_bits)]);
+    acc = v3_dp4a_s8(v3_pack_u8x4_imad(b0, b1, b2, b3), x0, acc);
+
+    const uint32_t b4 = static_cast<uint32_t>(state_lut_u8[v3_bfe_state<16, L_DEPTH>(win, depth_bits)]);
+    const uint32_t b5 = static_cast<uint32_t>(state_lut_u8[v3_bfe_state<20, L_DEPTH>(win, depth_bits)]);
+    uint32_t q6;
+    if constexpr (L_DEPTH > 0) {
+        q6 = v3_bfe_u32_c<24 - (L_DEPTH - 4), L_DEPTH>(cur_w);
+    } else {
+        q6 = v3_bfe_u32_var(cur_w, shift_q6, depth_bits);
+    }
+    const uint32_t b6 = static_cast<uint32_t>(state_lut_u8[q6]);
+    const uint32_t b7 = static_cast<uint32_t>(state_lut_u8[cur_w >> shift_q7]);
+    acc = v3_dp4a_s8(v3_pack_u8x4_imad(b4, b5, b6, b7), x1, acc);
+    return acc;
+}
+
 template <int SUBSPACE_DIM, int BITS, int MIN_BLOCKS, bool SCALES_FP16, int ROW_UNROLL, int K_WARPS = 1, int L_DEPTH = 0>
 __global__ void __launch_bounds__(GEMV_V3_BLOCK_THREADS, MIN_BLOCKS)
 trellis_gemv_v3_i8_kernel(
-    const uint2* __restrict__ x_i8_gmem,
-    const float* __restrict__ x_scales_gmem,
+    const uint2* x_i8_gmem,
+    const float* x_scales_gmem,
     const uint32_t* __restrict__ packed_u32,
     const void* __restrict__ tile_scales,
     const float* __restrict__ lut_f32,
     const uint16_t* __restrict__ pair_lut_gmem,
-    const void* __restrict__ residual_ptr,
+    const void* residual_ptr,
     void* __restrict__ y_out,
     int out_features,
     int padded_in,
@@ -1403,9 +1757,11 @@ trellis_gemv_v3_i8_kernel(
     int out_dtype_code) {
     constexpr int TILE_ROWS = 256 / SUBSPACE_DIM;
     constexpr int LANES_PER_ROW = SUBSPACE_DIM / 8;
+    constexpr int LANES_PER_ROW_16 = SUBSPACE_DIM / 16;  // 8 for B=128, 4 for B=64
     constexpr int WORDS_PER_TILE = 8 * BITS;
     constexpr int TOTAL_BITS = 256 * BITS;
     constexpr int SUBSPACE_U2 = SUBSPACE_DIM >> 3;  // 16 for B=128, 8 for B=64
+    constexpr int SUBSPACE_U4 = SUBSPACE_DIM >> 4;  // 8 for B=128, 4 for B=64
 
     __shared__ float sh_kred[GEMV_V3_WARPS_PER_BLOCK][2][4];
     extern __shared__ uint16_t pair_smem[];
@@ -1416,8 +1772,7 @@ trellis_gemv_v3_i8_kernel(
     const int n_groups = padded_in / SUBSPACE_DIM;
     const int eff_depth = (L_DEPTH > 0) ? L_DEPTH : trellis_depth;
 
-    // 1. Load precomputed L2-resident pair_lut_u16 via coalesced LDG.128 (1 barrier total).
-    // 8 KB for BITS == 2 (L=10) fits 6 CTAs/SM in 48 KB SMEM with 64 KB L1 cache for x_i8.
+    // 1. Load precomputed L2-resident pair_lut_u16 via coalesced LDG.128 (independent of producer).
     const int n_pairs = 1 << (eff_depth + BITS);
     const int n_pairs_u4 = n_pairs >> 3;
     const uint4* __restrict__ src_u4 = reinterpret_cast<const uint4*>(pair_lut_gmem);
@@ -1445,8 +1800,22 @@ trellis_gemv_v3_i8_kernel(
     const int prev_lane = (lane - 1) & 31;
     const uint32_t shift_q6 = 24u - static_cast<uint32_t>(m_bits);
 
+    // 16w/lane dual-tile indices for BITS == 2 (lanes 0..15 tile g, lanes 16..31 tile g+1).
+    const int half_id = lane >> 4;
+    const int local = lane & 15;
+    const int prev_in_tile = (lane & 16) | ((lane - 1) & 15);
+    const int x_u4_off = local & (LANES_PER_ROW_16 - 1);
+    const int rr_lane_16 = local / LANES_PER_ROW_16;
+    const uint32_t b_off_16 = 32u - static_cast<uint32_t>(m_bits);
+    const uint32_t shift_b2_q6 = 24u - static_cast<uint32_t>(m_bits);
+    const uint32_t shift_b2_q7 = 28u - static_cast<uint32_t>(m_bits);
+
     const int x_u2_off = lane & (LANES_PER_ROW - 1);
     const int rr_lane = lane / LANES_PER_ROW;
+    const bool is_row_leader = (BITS == 2)
+        ? (lane < 16 && (lane & (LANES_PER_ROW_16 - 1)) == 0)
+        : ((lane & (LANES_PER_ROW - 1)) == 0);
+    const int out_rr = (BITS == 2) ? rr_lane_16 : rr_lane;
 
     // 4-group aligned 128B load shuffle indices for BITS == 3 (WORDS_PER_TILE == 24)
     const int t1_0 = 24 + w0_idx;
@@ -1457,6 +1826,8 @@ trellis_gemv_v3_i8_kernel(
     const int t3_1 = 8 + w1_idx;
 
     const uint2* x_u2_base = x_i8_gmem + x_u2_off;
+    const uint4* x_u4_base = reinterpret_cast<const uint4*>(x_i8_gmem) + half_id * SUBSPACE_U4 + x_u4_off;
+    bool pdl_synced = false;
 
     if constexpr ((K_WARPS == 2 || K_WARPS == 4) && ROW_UNROLL == 2) {
         constexpr int PAIRS_PER_CTA = GEMV_V3_WARPS_PER_BLOCK / K_WARPS;
@@ -1484,6 +1855,7 @@ trellis_gemv_v3_i8_kernel(
                 int64_t sc1 = base1;
                 const float* xsc_ptr = x_scales_gmem + g_start;
                 const uint2* xm = x_u2_base + static_cast<int64_t>(g_start) * SUBSPACE_U2;
+                const uint4* xm_u4 = x_u4_base + static_cast<int64_t>(g_start) * SUBSPACE_U4;
                 int g = g_start;
 
                 if constexpr (BITS == 3) {
@@ -1494,6 +1866,7 @@ trellis_gemv_v3_i8_kernel(
                         uint32_t c1_w0 = v3_ldg_weight_u32(ptr1 + lane);
                         uint32_t c1_w1 = v3_ldg_weight_u32(ptr1 + 32 + lane);
                         uint32_t c1_w2 = v3_ldg_weight_u32(ptr1 + 64 + lane);
+                        if (!pdl_synced) { v3_pdl_wait_dependents(); pdl_synced = true; }
 
                         for (; g + 3 < g_end; g += 4) {
                             const bool has_next = (g + 7 < g_end);
@@ -1512,8 +1885,8 @@ trellis_gemv_v3_i8_kernel(
 
                             // Tile 0: words [0..23] inside w0 (shared xa across p0 and p1)
                             {
-                                const uint2 xa = v3_ldg_nc_u2(&xm[0]);
-                                const float xs = v3_ldg_nc_f32(xsc_ptr + 0) * w_scale_mul;
+                                const uint2 xa = v3_ldg_act_u2(&xm[0]);
+                                const float xs = v3_ldg_act_f32(xsc_ptr + 0) * w_scale_mul;
                                 const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + 0) * xs;
                                 const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1 + 0) * xs;
                                 const uint32_t w0a = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, c0_w0, w0_idx), __shfl_sync(0xFFFFFFFFu, c0_w0, w1_idx), b_off);
@@ -1528,8 +1901,8 @@ trellis_gemv_v3_i8_kernel(
                             }
                             // Tile 1: words [24..47] across w0[24..31] and w1[0..15]
                             {
-                                const uint2 xb = v3_ldg_nc_u2(&xm[SUBSPACE_U2]);
-                                const float xs = v3_ldg_nc_f32(xsc_ptr + 1) * w_scale_mul;
+                                const uint2 xb = v3_ldg_act_u2(&xm[SUBSPACE_U2]);
+                                const float xs = v3_ldg_act_f32(xsc_ptr + 1) * w_scale_mul;
                                 const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + 1) * xs;
                                 const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1 + 1) * xs;
                                 const uint32_t r0_b0l = __shfl_sync(0xFFFFFFFFu, c0_w0, t1_0 & 31);
@@ -1556,8 +1929,8 @@ trellis_gemv_v3_i8_kernel(
                             }
                             // Tile 2: words [48..71] across w1[16..31] and w2[0..7]
                             {
-                                const uint2 xc = v3_ldg_nc_u2(&xm[2 * SUBSPACE_U2]);
-                                const float xs = v3_ldg_nc_f32(xsc_ptr + 2) * w_scale_mul;
+                                const uint2 xc = v3_ldg_act_u2(&xm[2 * SUBSPACE_U2]);
+                                const float xs = v3_ldg_act_f32(xsc_ptr + 2) * w_scale_mul;
                                 const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + 2) * xs;
                                 const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1 + 2) * xs;
                                 const uint32_t r0_c0l = __shfl_sync(0xFFFFFFFFu, c0_w1, t2_0 & 31);
@@ -1584,8 +1957,8 @@ trellis_gemv_v3_i8_kernel(
                             }
                             // Tile 3: words [72..95] inside w2[8..31]
                             {
-                                const uint2 xd = v3_ldg_nc_u2(&xm[3 * SUBSPACE_U2]);
-                                const float xs = v3_ldg_nc_f32(xsc_ptr + 3) * w_scale_mul;
+                                const uint2 xd = v3_ldg_act_u2(&xm[3 * SUBSPACE_U2]);
+                                const float xs = v3_ldg_act_f32(xsc_ptr + 3) * w_scale_mul;
                                 const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + 3) * xs;
                                 const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1 + 3) * xs;
                                 const uint32_t w0d = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, c0_w2, t3_0), __shfl_sync(0xFFFFFFFFu, c0_w2, t3_1), b_off);
@@ -1609,16 +1982,59 @@ trellis_gemv_v3_i8_kernel(
                             xm += 4 * SUBSPACE_U2;
                         }
                     }
+                } else if constexpr (BITS == 2) {
+                    // 16w/lane dual-tile layout: lanes 0..15 own tile g, lanes 16..31 own tile g+1.
+                    if (g + 1 < g_end) {
+                        uint32_t c0_lo = v3_ldg_weight_u32(ptr0 + lane);
+                        uint32_t c1_lo = v3_ldg_weight_u32(ptr1 + lane);
+                        if (!pdl_synced) { v3_pdl_wait_dependents(); pdl_synced = true; }
+                        const float xs = v3_ldg_act_f32(xsc_ptr + half_id) * w_scale_mul;
+                        float cs0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + half_id) * xs;
+                        float cs1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1 + half_id) * xs;
+
+                        for (; g + 1 < g_end; g += 2) {
+                            const bool has_next = (g + 3 < g_end);
+                            uint32_t n0_lo = 0u, n1_lo = 0u;
+                            float ns0 = 0.0f, ns1 = 0.0f;
+                            if (has_next) {
+                                n0_lo = v3_ldg_weight_u32(ptr0 + 32 + lane);
+                                n1_lo = v3_ldg_weight_u32(ptr1 + 32 + lane);
+                                const float nxs = v3_ldg_act_f32(xsc_ptr + 2 + half_id) * w_scale_mul;
+                                ns0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + 2 + half_id) * nxs;
+                                ns1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1 + 2 + half_id) * nxs;
+                            }
+
+                            const uint4 xq = v3_ldg_act_u4(xm_u4);
+
+                            const uint32_t p0_prev = __shfl_sync(0xFFFFFFFFu, c0_lo, prev_in_tile);
+                            const int32_t ia0 = v3_b2_pair_dot16<L_DEPTH>(
+                                p0_prev, c0_lo, xq, b_off_16, shift_b2_q6, shift_b2_q7, idx_bits, pair_smem);
+                            acc0 = fmaf(static_cast<float>(ia0), cs0, acc0);
+
+                            const uint32_t p1_prev = __shfl_sync(0xFFFFFFFFu, c1_lo, prev_in_tile);
+                            const int32_t ia1 = v3_b2_pair_dot16<L_DEPTH>(
+                                p1_prev, c1_lo, xq, b_off_16, shift_b2_q6, shift_b2_q7, idx_bits, pair_smem);
+                            acc1 = fmaf(static_cast<float>(ia1), cs1, acc1);
+
+                            c0_lo = n0_lo; c1_lo = n1_lo;
+                            cs0 = ns0; cs1 = ns1;
+                            ptr0 += 32;
+                            ptr1 += 32;
+                            sc0 += 2;
+                            sc1 += 2;
+                            xsc_ptr += 2;
+                            xm_u4 += 2 * SUBSPACE_U4;
+                        }
+                    }
                 } else if (g + 1 < g_end) {
+                    // BITS == 4 (pair32 path)
                     uint32_t c0_lo = v3_ldg_weight_u32(ptr0 + lane);
                     uint32_t c1_lo = v3_ldg_weight_u32(ptr1 + lane);
-                    uint32_t c0_hi = 0u, c1_hi = 0u;
-                    if constexpr (BITS == 4) {
-                        c0_hi = v3_ldg_weight_u32(ptr0 + 32 + lane);
-                        c1_hi = v3_ldg_weight_u32(ptr1 + 32 + lane);
-                    }
-                    const float xs0 = v3_ldg_nc_f32(xsc_ptr) * w_scale_mul;
-                    const float xs1 = v3_ldg_nc_f32(xsc_ptr + 1) * w_scale_mul;
+                    uint32_t c0_hi = v3_ldg_weight_u32(ptr0 + 32 + lane);
+                    uint32_t c1_hi = v3_ldg_weight_u32(ptr1 + 32 + lane);
+                    if (!pdl_synced) { v3_pdl_wait_dependents(); pdl_synced = true; }
+                    const float xs0 = v3_ldg_act_f32(xsc_ptr) * w_scale_mul;
+                    const float xs1 = v3_ldg_act_f32(xsc_ptr + 1) * w_scale_mul;
                     float cs0_a = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0) * xs0;
                     float cs0_b = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + 1) * xs1;
                     float cs1_a = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1) * xs0;
@@ -1629,101 +2045,61 @@ trellis_gemv_v3_i8_kernel(
                         uint32_t n0_lo = 0u, n0_hi = 0u, n1_lo = 0u, n1_hi = 0u;
                         float ns0_a = 0.0f, ns0_b = 0.0f, ns1_a = 0.0f, ns1_b = 0.0f;
                         if (has_next) {
-                            const uint32_t* p0_n = ptr0 + 2 * WORDS_PER_TILE;
-                            const uint32_t* p1_n = ptr1 + 2 * WORDS_PER_TILE;
+                            const uint32_t* p0_n = ptr0 + 64;
+                            const uint32_t* p1_n = ptr1 + 64;
                             n0_lo = v3_ldg_weight_u32(p0_n + lane);
                             n1_lo = v3_ldg_weight_u32(p1_n + lane);
-                            if constexpr (BITS == 4) {
-                                n0_hi = v3_ldg_weight_u32(p0_n + 32 + lane);
-                                n1_hi = v3_ldg_weight_u32(p1_n + 32 + lane);
-                            }
-                            const float nxs0 = v3_ldg_nc_f32(xsc_ptr + 2) * w_scale_mul;
-                            const float nxs1 = v3_ldg_nc_f32(xsc_ptr + 3) * w_scale_mul;
+                            n0_hi = v3_ldg_weight_u32(p0_n + 32 + lane);
+                            n1_hi = v3_ldg_weight_u32(p1_n + 32 + lane);
+                            const float nxs0 = v3_ldg_act_f32(xsc_ptr + 2) * w_scale_mul;
+                            const float nxs1 = v3_ldg_act_f32(xsc_ptr + 3) * w_scale_mul;
                             ns0_a = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + 2) * nxs0;
                             ns0_b = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + 3) * nxs1;
                             ns1_a = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1 + 2) * nxs0;
                             ns1_b = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1 + 3) * nxs1;
                         }
 
-                        const uint2 xa = v3_ldg_nc_u2(&xm[0]);
-                        const uint2 xb = v3_ldg_nc_u2(&xm[SUBSPACE_U2]);
+                        const uint2 xa = v3_ldg_act_u2(&xm[0]);
+                        const uint2 xb = v3_ldg_act_u2(&xm[SUBSPACE_U2]);
 
-                        if constexpr (BITS == 4) {
-                            const uint32_t p0_aw0 = __shfl_sync(0xFFFFFFFFu, c0_lo, prev_lane);
-                            const uint32_t p0_bw0 = __shfl_sync(0xFFFFFFFFu, c0_hi, prev_lane);
-                            const uint32_t p0_al = v3_funnelshift_r(p0_aw0, c0_lo, b_off);
-                            const uint32_t p0_a0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p0_al, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(p0_al, idx_bits)]);
-                            const uint32_t p0_a1 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(p0_al, idx_bits)], pair_smem[c0_lo >> shift_q6]);
-                            int32_t ia0 = v3_dp4a_s8(p0_a0, xa.x, 0);
-                            ia0 = v3_dp4a_s8(p0_a1, xa.y, ia0);
-                            acc0 = fmaf(static_cast<float>(ia0), cs0_a, acc0);
+                        const uint32_t p0_aw0 = __shfl_sync(0xFFFFFFFFu, c0_lo, prev_lane);
+                        const uint32_t p0_bw0 = __shfl_sync(0xFFFFFFFFu, c0_hi, prev_lane);
+                        const uint32_t p0_al = v3_funnelshift_r(p0_aw0, c0_lo, b_off);
+                        const uint32_t p0_a0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p0_al, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(p0_al, idx_bits)]);
+                        const uint32_t p0_a1 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(p0_al, idx_bits)], pair_smem[c0_lo >> shift_q6]);
+                        int32_t ia0 = v3_dp4a_s8(p0_a0, xa.x, 0);
+                        ia0 = v3_dp4a_s8(p0_a1, xa.y, ia0);
+                        acc0 = fmaf(static_cast<float>(ia0), cs0_a, acc0);
 
-                            const uint32_t p0_bl = v3_funnelshift_r(p0_bw0, c0_hi, b_off);
-                            const uint32_t p0_b0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p0_bl, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(p0_bl, idx_bits)]);
-                            const uint32_t p0_b1 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(p0_bl, idx_bits)], pair_smem[c0_hi >> shift_q6]);
-                            int32_t ib0 = v3_dp4a_s8(p0_b0, xb.x, 0);
-                            ib0 = v3_dp4a_s8(p0_b1, xb.y, ib0);
-                            acc0 = fmaf(static_cast<float>(ib0), cs0_b, acc0);
+                        const uint32_t p0_bl = v3_funnelshift_r(p0_bw0, c0_hi, b_off);
+                        const uint32_t p0_b0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p0_bl, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(p0_bl, idx_bits)]);
+                        const uint32_t p0_b1 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(p0_bl, idx_bits)], pair_smem[c0_hi >> shift_q6]);
+                        int32_t ib0 = v3_dp4a_s8(p0_b0, xb.x, 0);
+                        ib0 = v3_dp4a_s8(p0_b1, xb.y, ib0);
+                        acc0 = fmaf(static_cast<float>(ib0), cs0_b, acc0);
 
-                            const uint32_t p1_aw0 = __shfl_sync(0xFFFFFFFFu, c1_lo, prev_lane);
-                            const uint32_t p1_bw0 = __shfl_sync(0xFFFFFFFFu, c1_hi, prev_lane);
-                            const uint32_t p1_al = v3_funnelshift_r(p1_aw0, c1_lo, b_off);
-                            const uint32_t p1_a0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p1_al, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(p1_al, idx_bits)]);
-                            const uint32_t p1_a1 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(p1_al, idx_bits)], pair_smem[c1_lo >> shift_q6]);
-                            int32_t ia1 = v3_dp4a_s8(p1_a0, xa.x, 0);
-                            ia1 = v3_dp4a_s8(p1_a1, xa.y, ia1);
-                            acc1 = fmaf(static_cast<float>(ia1), cs1_a, acc1);
+                        const uint32_t p1_aw0 = __shfl_sync(0xFFFFFFFFu, c1_lo, prev_lane);
+                        const uint32_t p1_bw0 = __shfl_sync(0xFFFFFFFFu, c1_hi, prev_lane);
+                        const uint32_t p1_al = v3_funnelshift_r(p1_aw0, c1_lo, b_off);
+                        const uint32_t p1_a0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p1_al, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(p1_al, idx_bits)]);
+                        const uint32_t p1_a1 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(p1_al, idx_bits)], pair_smem[c1_lo >> shift_q6]);
+                        int32_t ia1 = v3_dp4a_s8(p1_a0, xa.x, 0);
+                        ia1 = v3_dp4a_s8(p1_a1, xa.y, ia1);
+                        acc1 = fmaf(static_cast<float>(ia1), cs1_a, acc1);
 
-                            const uint32_t p1_bl = v3_funnelshift_r(p1_bw0, c1_hi, b_off);
-                            const uint32_t p1_b0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p1_bl, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(p1_bl, idx_bits)]);
-                            const uint32_t p1_b1 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(p1_bl, idx_bits)], pair_smem[c1_hi >> shift_q6]);
-                            int32_t ib1 = v3_dp4a_s8(p1_b0, xb.x, 0);
-                            ib1 = v3_dp4a_s8(p1_b1, xb.y, ib1);
-                            acc1 = fmaf(static_cast<float>(ib1), cs1_b, acc1);
-                        } else {
-                            const uint32_t p0_aw0 = __shfl_sync(0xFFFFFFFFu, c0_lo, w0_idx);
-                            const uint32_t p0_aw1 = __shfl_sync(0xFFFFFFFFu, c0_lo, w1_idx);
-                            const uint32_t p0_bw0 = __shfl_sync(0xFFFFFFFFu, c0_lo, 16 + w0_idx);
-                            const uint32_t p0_bw1 = __shfl_sync(0xFFFFFFFFu, c0_lo, 16 + w1_idx);
-                            const uint32_t p0_wa = v3_funnelshift_r(p0_aw0, p0_aw1, b_off);
-                            const uint32_t p0_a0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p0_wa, idx_bits)], pair_smem[v3_bfe<4, L_DEPTH, BITS>(p0_wa, idx_bits)]);
-                            const uint32_t p0_a1 = v3_pack_u16_pair(pair_smem[v3_bfe<8, L_DEPTH, BITS>(p0_wa, idx_bits)], pair_smem[v3_bfe<12, L_DEPTH, BITS>(p0_wa, idx_bits)]);
-                            int32_t ia0 = v3_dp4a_s8(p0_a0, xa.x, 0);
-                            ia0 = v3_dp4a_s8(p0_a1, xa.y, ia0);
-                            acc0 = fmaf(static_cast<float>(ia0), cs0_a, acc0);
-
-                            const uint32_t p0_wb = v3_funnelshift_r(p0_bw0, p0_bw1, b_off);
-                            const uint32_t p0_b0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p0_wb, idx_bits)], pair_smem[v3_bfe<4, L_DEPTH, BITS>(p0_wb, idx_bits)]);
-                            const uint32_t p0_b1 = v3_pack_u16_pair(pair_smem[v3_bfe<8, L_DEPTH, BITS>(p0_wb, idx_bits)], pair_smem[v3_bfe<12, L_DEPTH, BITS>(p0_wb, idx_bits)]);
-                            int32_t ib0 = v3_dp4a_s8(p0_b0, xb.x, 0);
-                            ib0 = v3_dp4a_s8(p0_b1, xb.y, ib0);
-                            acc0 = fmaf(static_cast<float>(ib0), cs0_b, acc0);
-
-                            const uint32_t p1_aw0 = __shfl_sync(0xFFFFFFFFu, c1_lo, w0_idx);
-                            const uint32_t p1_aw1 = __shfl_sync(0xFFFFFFFFu, c1_lo, w1_idx);
-                            const uint32_t p1_bw0 = __shfl_sync(0xFFFFFFFFu, c1_lo, 16 + w0_idx);
-                            const uint32_t p1_bw1 = __shfl_sync(0xFFFFFFFFu, c1_lo, 16 + w1_idx);
-                            const uint32_t p1_wa = v3_funnelshift_r(p1_aw0, p1_aw1, b_off);
-                            const uint32_t p1_a0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p1_wa, idx_bits)], pair_smem[v3_bfe<4, L_DEPTH, BITS>(p1_wa, idx_bits)]);
-                            const uint32_t p1_a1 = v3_pack_u16_pair(pair_smem[v3_bfe<8, L_DEPTH, BITS>(p1_wa, idx_bits)], pair_smem[v3_bfe<12, L_DEPTH, BITS>(p1_wa, idx_bits)]);
-                            int32_t ia1 = v3_dp4a_s8(p1_a0, xa.x, 0);
-                            ia1 = v3_dp4a_s8(p1_a1, xa.y, ia1);
-                            acc1 = fmaf(static_cast<float>(ia1), cs1_a, acc1);
-
-                            const uint32_t p1_wb = v3_funnelshift_r(p1_bw0, p1_bw1, b_off);
-                            const uint32_t p1_b0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p1_wb, idx_bits)], pair_smem[v3_bfe<4, L_DEPTH, BITS>(p1_wb, idx_bits)]);
-                            const uint32_t p1_b1 = v3_pack_u16_pair(pair_smem[v3_bfe<8, L_DEPTH, BITS>(p1_wb, idx_bits)], pair_smem[v3_bfe<12, L_DEPTH, BITS>(p1_wb, idx_bits)]);
-                            int32_t ib1 = v3_dp4a_s8(p1_b0, xb.x, 0);
-                            ib1 = v3_dp4a_s8(p1_b1, xb.y, ib1);
-                            acc1 = fmaf(static_cast<float>(ib1), cs1_b, acc1);
-                        }
+                        const uint32_t p1_bl = v3_funnelshift_r(p1_bw0, c1_hi, b_off);
+                        const uint32_t p1_b0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p1_bl, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(p1_bl, idx_bits)]);
+                        const uint32_t p1_b1 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(p1_bl, idx_bits)], pair_smem[c1_hi >> shift_q6]);
+                        int32_t ib1 = v3_dp4a_s8(p1_b0, xb.x, 0);
+                        ib1 = v3_dp4a_s8(p1_b1, xb.y, ib1);
+                        acc1 = fmaf(static_cast<float>(ib1), cs1_b, acc1);
 
                         c0_lo = n0_lo; c0_hi = n0_hi;
                         c1_lo = n1_lo; c1_hi = n1_hi;
                         cs0_a = ns0_a; cs0_b = ns0_b;
                         cs1_a = ns1_a; cs1_b = ns1_b;
-                        ptr0 += 2 * WORDS_PER_TILE;
-                        ptr1 += 2 * WORDS_PER_TILE;
+                        ptr0 += 64;
+                        ptr1 += 64;
                         sc0 += 2;
                         sc1 += 2;
                         xsc_ptr += 2;
@@ -1733,11 +2109,28 @@ trellis_gemv_v3_i8_kernel(
                 for (; g < g_end; ++g) {
                     const uint32_t wa0 = (lane < WORDS_PER_TILE) ? v3_ldg_weight_u32(ptr0 + lane) : 0u;
                     const uint32_t wa1 = (lane < WORDS_PER_TILE) ? v3_ldg_weight_u32(ptr1 + lane) : 0u;
-                    const float xs = v3_ldg_nc_f32(xsc_ptr) * w_scale_mul;
-                    const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0) * xs;
-                    const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1) * xs;
-                    const uint2 xa = v3_ldg_nc_u2(&xm[0]);
-                    if constexpr (BITS == 4) {
+                    if (!pdl_synced) { v3_pdl_wait_dependents(); pdl_synced = true; }
+                    if constexpr (BITS == 2) {
+                        const uint32_t p0_prev = __shfl_sync(0xFFFFFFFFu, wa0, prev_in_tile);
+                        const uint32_t p1_prev = __shfl_sync(0xFFFFFFFFu, wa1, prev_in_tile);
+                        if (half_id == 0) {
+                            const uint4 xq = v3_ldg_act_u4(xm_u4);
+                            const float xs = v3_ldg_act_f32(xsc_ptr) * w_scale_mul;
+                            const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0) * xs;
+                            const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1) * xs;
+                            const int32_t ia0 = v3_b2_pair_dot16<L_DEPTH>(
+                                p0_prev, wa0, xq, b_off_16, shift_b2_q6, shift_b2_q7, idx_bits, pair_smem);
+                            acc0 = fmaf(static_cast<float>(ia0), s0, acc0);
+                            const int32_t ia1 = v3_b2_pair_dot16<L_DEPTH>(
+                                p1_prev, wa1, xq, b_off_16, shift_b2_q6, shift_b2_q7, idx_bits, pair_smem);
+                            acc1 = fmaf(static_cast<float>(ia1), s1, acc1);
+                        }
+                        xm_u4 += SUBSPACE_U4;
+                    } else if constexpr (BITS == 4) {
+                        const float xs = v3_ldg_act_f32(xsc_ptr) * w_scale_mul;
+                        const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0) * xs;
+                        const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1) * xs;
+                        const uint2 xa = v3_ldg_act_u2(&xm[0]);
                         const uint32_t al0 = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, wa0, prev_lane), wa0, b_off);
                         int32_t ia0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(al0, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(al0, idx_bits)]), xa.x, 0);
                         ia0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(al0, idx_bits)], pair_smem[wa0 >> shift_q6]), xa.y, ia0);
@@ -1747,7 +2140,12 @@ trellis_gemv_v3_i8_kernel(
                         int32_t ia1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(al1, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(al1, idx_bits)]), xa.x, 0);
                         ia1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(al1, idx_bits)], pair_smem[wa1 >> shift_q6]), xa.y, ia1);
                         acc1 = fmaf(static_cast<float>(ia1), s1, acc1);
-                    } else if constexpr (BITS == 3) {
+                        xm += SUBSPACE_U2;
+                    } else {
+                        const float xs = v3_ldg_act_f32(xsc_ptr) * w_scale_mul;
+                        const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0) * xs;
+                        const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1) * xs;
+                        const uint2 xa = v3_ldg_act_u2(&xm[0]);
                         const uint32_t w0a = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, wa0, w0_idx), __shfl_sync(0xFFFFFFFFu, wa0, w1_idx), b_off);
                         int32_t ia0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(w0a, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(w0a, idx_bits)]), xa.x, 0);
                         ia0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(w0a, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(w0a, idx_bits)]), xa.y, ia0);
@@ -1757,53 +2155,54 @@ trellis_gemv_v3_i8_kernel(
                         int32_t ia1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(w1a, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(w1a, idx_bits)]), xa.x, 0);
                         ia1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(w1a, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(w1a, idx_bits)]), xa.y, ia1);
                         acc1 = fmaf(static_cast<float>(ia1), s1, acc1);
-                    } else {
-                        const uint32_t w0a = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, wa0, w0_idx), __shfl_sync(0xFFFFFFFFu, wa0, w1_idx), b_off);
-                        int32_t ia0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(w0a, idx_bits)], pair_smem[v3_bfe<4, L_DEPTH, BITS>(w0a, idx_bits)]), xa.x, 0);
-                        ia0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<8, L_DEPTH, BITS>(w0a, idx_bits)], pair_smem[v3_bfe<12, L_DEPTH, BITS>(w0a, idx_bits)]), xa.y, ia0);
-                        acc0 = fmaf(static_cast<float>(ia0), s0, acc0);
-
-                        const uint32_t w1a = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, wa1, w0_idx), __shfl_sync(0xFFFFFFFFu, wa1, w1_idx), b_off);
-                        int32_t ia1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(w1a, idx_bits)], pair_smem[v3_bfe<4, L_DEPTH, BITS>(w1a, idx_bits)]), xa.x, 0);
-                        ia1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<8, L_DEPTH, BITS>(w1a, idx_bits)], pair_smem[v3_bfe<12, L_DEPTH, BITS>(w1a, idx_bits)]), xa.y, ia1);
-                        acc1 = fmaf(static_cast<float>(ia1), s1, acc1);
+                        xm += SUBSPACE_U2;
                     }
                     ptr0 += WORDS_PER_TILE;
                     ptr1 += WORDS_PER_TILE;
                     sc0 += 1;
                     sc1 += 1;
                     xsc_ptr += 1;
-                    xm += SUBSPACE_U2;
                 }
 
-                #pragma unroll
-                for (int offset = LANES_PER_ROW >> 1; offset >= 1; offset >>= 1) {
-                    acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, offset);
-                    acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, offset);
+                if constexpr (BITS == 2) {
+                    acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, 16);
+                    acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, 16);
+                    #pragma unroll
+                    for (int offset = LANES_PER_ROW_16 >> 1; offset >= 1; offset >>= 1) {
+                        acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, offset);
+                        acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, offset);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int offset = LANES_PER_ROW >> 1; offset >= 1; offset >>= 1) {
+                        acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, offset);
+                        acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, offset);
+                    }
                 }
-                if (kw > 0 && (lane & (LANES_PER_ROW - 1)) == 0) {
-                    sh_kred[w][0][rr_lane] = acc0;
-                    sh_kred[w][1][rr_lane] = acc1;
+                if (kw > 0 && is_row_leader) {
+                    sh_kred[w][0][out_rr] = acc0;
+                    sh_kred[w][1][out_rr] = acc1;
                 }
             }
             __syncthreads();
-            if (active && kw == 0 && (lane & (LANES_PER_ROW - 1)) == 0) {
-                const int r0 = p0 * TILE_ROWS + rr_lane;
+            if (active && kw == 0 && is_row_leader) {
+                if (!pdl_synced) { v3_pdl_wait_dependents(); pdl_synced = true; }
+                const int r0 = p0 * TILE_ROWS + out_rr;
                 if (r0 < out_features) {
                     float tot = acc0;
                     #pragma unroll
                     for (int k = 1; k < K_WARPS; ++k) {
-                        tot += sh_kred[w + k][0][rr_lane];
+                        tot += sh_kred[w + k][0][out_rr];
                     }
                     if (residual_ptr != nullptr) tot += v3_load_typed(residual_ptr, r0, res_dtype_code);
                     v3_store_typed(y_out, r0, tot, out_dtype_code);
                 }
-                const int r1 = (p0 + 1) * TILE_ROWS + rr_lane;
+                const int r1 = (p0 + 1) * TILE_ROWS + out_rr;
                 if (r1 < out_features) {
                     float tot = acc1;
                     #pragma unroll
                     for (int k = 1; k < K_WARPS; ++k) {
-                        tot += sh_kred[w + k][1][rr_lane];
+                        tot += sh_kred[w + k][1][out_rr];
                     }
                     if (residual_ptr != nullptr) tot += v3_load_typed(residual_ptr, r1, res_dtype_code);
                     v3_store_typed(y_out, r1, tot, out_dtype_code);
@@ -1813,6 +2212,7 @@ trellis_gemv_v3_i8_kernel(
                 __syncthreads();
             }
         }
+        v3_pdl_trigger_launch_completion();
         return;
     }
 
@@ -1830,6 +2230,7 @@ trellis_gemv_v3_i8_kernel(
                 int64_t sc1 = base1;
                 const float* xsc_ptr = x_scales_gmem;
                 const uint2* xm = x_u2_base;
+                const uint4* xm_u4 = x_u4_base;
 
                 float acc0 = 0.0f;
                 float acc1 = 0.0f;
@@ -1843,6 +2244,7 @@ trellis_gemv_v3_i8_kernel(
                         uint32_t c1_w0 = v3_ldg_weight_u32(ptr1 + lane);
                         uint32_t c1_w1 = v3_ldg_weight_u32(ptr1 + 32 + lane);
                         uint32_t c1_w2 = v3_ldg_weight_u32(ptr1 + 64 + lane);
+                        if (!pdl_synced) { v3_pdl_wait_dependents(); pdl_synced = true; }
 
                         for (; g + 3 < n_groups; g += 4) {
                             const bool has_next = (g + 7 < n_groups);
@@ -1861,8 +2263,8 @@ trellis_gemv_v3_i8_kernel(
 
                             // Tile 0: words [0..23] inside w0 (shared xa across p0 and p1)
                             {
-                                const uint2 xa = v3_ldg_nc_u2(&xm[0]);
-                                const float xs = v3_ldg_nc_f32(xsc_ptr + 0) * w_scale_mul;
+                                const uint2 xa = v3_ldg_act_u2(&xm[0]);
+                                const float xs = v3_ldg_act_f32(xsc_ptr + 0) * w_scale_mul;
                                 const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + 0) * xs;
                                 const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1 + 0) * xs;
                                 const uint32_t w0a = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, c0_w0, w0_idx), __shfl_sync(0xFFFFFFFFu, c0_w0, w1_idx), b_off);
@@ -1877,8 +2279,8 @@ trellis_gemv_v3_i8_kernel(
                             }
                             // Tile 1: words [24..47] across w0[24..31] and w1[0..15]
                             {
-                                const uint2 xb = v3_ldg_nc_u2(&xm[SUBSPACE_U2]);
-                                const float xs = v3_ldg_nc_f32(xsc_ptr + 1) * w_scale_mul;
+                                const uint2 xb = v3_ldg_act_u2(&xm[SUBSPACE_U2]);
+                                const float xs = v3_ldg_act_f32(xsc_ptr + 1) * w_scale_mul;
                                 const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + 1) * xs;
                                 const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1 + 1) * xs;
                                 const uint32_t r0_b0l = __shfl_sync(0xFFFFFFFFu, c0_w0, t1_0 & 31);
@@ -1905,8 +2307,8 @@ trellis_gemv_v3_i8_kernel(
                             }
                             // Tile 2: words [48..71] across w1[16..31] and w2[0..7]
                             {
-                                const uint2 xc = v3_ldg_nc_u2(&xm[2 * SUBSPACE_U2]);
-                                const float xs = v3_ldg_nc_f32(xsc_ptr + 2) * w_scale_mul;
+                                const uint2 xc = v3_ldg_act_u2(&xm[2 * SUBSPACE_U2]);
+                                const float xs = v3_ldg_act_f32(xsc_ptr + 2) * w_scale_mul;
                                 const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + 2) * xs;
                                 const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1 + 2) * xs;
                                 const uint32_t r0_c0l = __shfl_sync(0xFFFFFFFFu, c0_w1, t2_0 & 31);
@@ -1933,8 +2335,8 @@ trellis_gemv_v3_i8_kernel(
                             }
                             // Tile 3: words [72..95] inside w2[8..31]
                             {
-                                const uint2 xd = v3_ldg_nc_u2(&xm[3 * SUBSPACE_U2]);
-                                const float xs = v3_ldg_nc_f32(xsc_ptr + 3) * w_scale_mul;
+                                const uint2 xd = v3_ldg_act_u2(&xm[3 * SUBSPACE_U2]);
+                                const float xs = v3_ldg_act_f32(xsc_ptr + 3) * w_scale_mul;
                                 const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + 3) * xs;
                                 const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1 + 3) * xs;
                                 const uint32_t w0d = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, c0_w2, t3_0), __shfl_sync(0xFFFFFFFFu, c0_w2, t3_1), b_off);
@@ -1958,16 +2360,58 @@ trellis_gemv_v3_i8_kernel(
                             xm += 4 * SUBSPACE_U2;
                         }
                     }
+                } else if constexpr (BITS == 2) {
+                    if (g + 1 < n_groups) {
+                        uint32_t c0_lo = v3_ldg_weight_u32(ptr0 + lane);
+                        uint32_t c1_lo = v3_ldg_weight_u32(ptr1 + lane);
+                        if (!pdl_synced) { v3_pdl_wait_dependents(); pdl_synced = true; }
+                        const float xs = v3_ldg_act_f32(xsc_ptr + half_id) * w_scale_mul;
+                        float cs0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + half_id) * xs;
+                        float cs1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1 + half_id) * xs;
+
+                        for (; g + 1 < n_groups; g += 2) {
+                            const bool has_next = (g + 3 < n_groups);
+                            uint32_t n0_lo = 0u, n1_lo = 0u;
+                            float ns0 = 0.0f, ns1 = 0.0f;
+                            if (has_next) {
+                                n0_lo = v3_ldg_weight_u32(ptr0 + 32 + lane);
+                                n1_lo = v3_ldg_weight_u32(ptr1 + 32 + lane);
+                                const float nxs = v3_ldg_act_f32(xsc_ptr + 2 + half_id) * w_scale_mul;
+                                ns0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + 2 + half_id) * nxs;
+                                ns1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1 + 2 + half_id) * nxs;
+                            }
+
+                            const uint4 xq = v3_ldg_act_u4(xm_u4);
+
+                            const uint32_t p0_prev = __shfl_sync(0xFFFFFFFFu, c0_lo, prev_in_tile);
+                            const int32_t ia0 = v3_b2_pair_dot16<L_DEPTH>(
+                                p0_prev, c0_lo, xq, b_off_16, shift_b2_q6, shift_b2_q7, idx_bits, pair_smem);
+                            acc0 = fmaf(static_cast<float>(ia0), cs0, acc0);
+
+                            const uint32_t p1_prev = __shfl_sync(0xFFFFFFFFu, c1_lo, prev_in_tile);
+                            const int32_t ia1 = v3_b2_pair_dot16<L_DEPTH>(
+                                p1_prev, c1_lo, xq, b_off_16, shift_b2_q6, shift_b2_q7, idx_bits, pair_smem);
+                            acc1 = fmaf(static_cast<float>(ia1), cs1, acc1);
+
+                            c0_lo = n0_lo; c1_lo = n1_lo;
+                            cs0 = ns0; cs1 = ns1;
+                            ptr0 += 32;
+                            ptr1 += 32;
+                            sc0 += 2;
+                            sc1 += 2;
+                            xsc_ptr += 2;
+                            xm_u4 += 2 * SUBSPACE_U4;
+                        }
+                    }
                 } else if (g + 1 < n_groups) {
+                    // BITS == 4 (pair32 path)
                     uint32_t c0_lo = v3_ldg_weight_u32(ptr0 + lane);
                     uint32_t c1_lo = v3_ldg_weight_u32(ptr1 + lane);
-                    uint32_t c0_hi = 0u, c1_hi = 0u;
-                    if constexpr (BITS == 4) {
-                        c0_hi = v3_ldg_weight_u32(ptr0 + 32 + lane);
-                        c1_hi = v3_ldg_weight_u32(ptr1 + 32 + lane);
-                    }
-                    const float xs0 = v3_ldg_nc_f32(xsc_ptr) * w_scale_mul;
-                    const float xs1 = v3_ldg_nc_f32(xsc_ptr + 1) * w_scale_mul;
+                    uint32_t c0_hi = v3_ldg_weight_u32(ptr0 + 32 + lane);
+                    uint32_t c1_hi = v3_ldg_weight_u32(ptr1 + 32 + lane);
+                    if (!pdl_synced) { v3_pdl_wait_dependents(); pdl_synced = true; }
+                    const float xs0 = v3_ldg_act_f32(xsc_ptr) * w_scale_mul;
+                    const float xs1 = v3_ldg_act_f32(xsc_ptr + 1) * w_scale_mul;
                     float cs0_a = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0) * xs0;
                     float cs0_b = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + 1) * xs1;
                     float cs1_a = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1) * xs0;
@@ -1978,103 +2422,61 @@ trellis_gemv_v3_i8_kernel(
                         uint32_t n0_lo = 0u, n0_hi = 0u, n1_lo = 0u, n1_hi = 0u;
                         float ns0_a = 0.0f, ns0_b = 0.0f, ns1_a = 0.0f, ns1_b = 0.0f;
                         if (has_next) {
-                            const uint32_t* p0_n = ptr0 + 2 * WORDS_PER_TILE;
-                            const uint32_t* p1_n = ptr1 + 2 * WORDS_PER_TILE;
+                            const uint32_t* p0_n = ptr0 + 64;
+                            const uint32_t* p1_n = ptr1 + 64;
                             n0_lo = v3_ldg_weight_u32(p0_n + lane);
                             n1_lo = v3_ldg_weight_u32(p1_n + lane);
-                            if constexpr (BITS == 4) {
-                                n0_hi = v3_ldg_weight_u32(p0_n + 32 + lane);
-                                n1_hi = v3_ldg_weight_u32(p1_n + 32 + lane);
-                            }
-                            const float nxs0 = v3_ldg_nc_f32(xsc_ptr + 2) * w_scale_mul;
-                            const float nxs1 = v3_ldg_nc_f32(xsc_ptr + 3) * w_scale_mul;
+                            n0_hi = v3_ldg_weight_u32(p0_n + 32 + lane);
+                            n1_hi = v3_ldg_weight_u32(p1_n + 32 + lane);
+                            const float nxs0 = v3_ldg_act_f32(xsc_ptr + 2) * w_scale_mul;
+                            const float nxs1 = v3_ldg_act_f32(xsc_ptr + 3) * w_scale_mul;
                             ns0_a = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + 2) * nxs0;
                             ns0_b = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + 3) * nxs1;
                             ns1_a = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1 + 2) * nxs0;
                             ns1_b = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1 + 3) * nxs1;
                         }
 
-                        // Load x_i8 ONCE and reuse across both tile-rows p0 and p1!
-                        const uint2 xa = v3_ldg_nc_u2(&xm[0]);
-                        const uint2 xb = v3_ldg_nc_u2(&xm[SUBSPACE_U2]);
+                        const uint2 xa = v3_ldg_act_u2(&xm[0]);
+                        const uint2 xb = v3_ldg_act_u2(&xm[SUBSPACE_U2]);
 
-                        if constexpr (BITS == 4) {
-                            const uint32_t p0_aw0 = __shfl_sync(0xFFFFFFFFu, c0_lo, prev_lane);
-                            const uint32_t p0_bw0 = __shfl_sync(0xFFFFFFFFu, c0_hi, prev_lane);
-                            const uint32_t p0_al = v3_funnelshift_r(p0_aw0, c0_lo, b_off);
-                            const uint32_t p0_a0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p0_al, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(p0_al, idx_bits)]);
-                            const uint32_t p0_a1 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(p0_al, idx_bits)], pair_smem[c0_lo >> shift_q6]);
-                            int32_t ia0 = v3_dp4a_s8(p0_a0, xa.x, 0);
-                            ia0 = v3_dp4a_s8(p0_a1, xa.y, ia0);
-                            acc0 = fmaf(static_cast<float>(ia0), cs0_a, acc0);
+                        const uint32_t p0_aw0 = __shfl_sync(0xFFFFFFFFu, c0_lo, prev_lane);
+                        const uint32_t p0_bw0 = __shfl_sync(0xFFFFFFFFu, c0_hi, prev_lane);
+                        const uint32_t p0_al = v3_funnelshift_r(p0_aw0, c0_lo, b_off);
+                        const uint32_t p0_a0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p0_al, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(p0_al, idx_bits)]);
+                        const uint32_t p0_a1 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(p0_al, idx_bits)], pair_smem[c0_lo >> shift_q6]);
+                        int32_t ia0 = v3_dp4a_s8(p0_a0, xa.x, 0);
+                        ia0 = v3_dp4a_s8(p0_a1, xa.y, ia0);
+                        acc0 = fmaf(static_cast<float>(ia0), cs0_a, acc0);
 
-                            const uint32_t p0_bl = v3_funnelshift_r(p0_bw0, c0_hi, b_off);
-                            const uint32_t p0_b0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p0_bl, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(p0_bl, idx_bits)]);
-                            const uint32_t p0_b1 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(p0_bl, idx_bits)], pair_smem[c0_hi >> shift_q6]);
-                            int32_t ib0 = v3_dp4a_s8(p0_b0, xb.x, 0);
-                            ib0 = v3_dp4a_s8(p0_b1, xb.y, ib0);
-                            acc0 = fmaf(static_cast<float>(ib0), cs0_b, acc0);
+                        const uint32_t p0_bl = v3_funnelshift_r(p0_bw0, c0_hi, b_off);
+                        const uint32_t p0_b0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p0_bl, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(p0_bl, idx_bits)]);
+                        const uint32_t p0_b1 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(p0_bl, idx_bits)], pair_smem[c0_hi >> shift_q6]);
+                        int32_t ib0 = v3_dp4a_s8(p0_b0, xb.x, 0);
+                        ib0 = v3_dp4a_s8(p0_b1, xb.y, ib0);
+                        acc0 = fmaf(static_cast<float>(ib0), cs0_b, acc0);
 
-                            const uint32_t p1_aw0 = __shfl_sync(0xFFFFFFFFu, c1_lo, prev_lane);
-                            const uint32_t p1_bw0 = __shfl_sync(0xFFFFFFFFu, c1_hi, prev_lane);
-                            const uint32_t p1_al = v3_funnelshift_r(p1_aw0, c1_lo, b_off);
-                            const uint32_t p1_a0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p1_al, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(p1_al, idx_bits)]);
-                            const uint32_t p1_a1 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(p1_al, idx_bits)], pair_smem[c1_lo >> shift_q6]);
-                            int32_t ia1 = v3_dp4a_s8(p1_a0, xa.x, 0);
-                            ia1 = v3_dp4a_s8(p1_a1, xa.y, ia1);
-                            acc1 = fmaf(static_cast<float>(ia1), cs1_a, acc1);
+                        const uint32_t p1_aw0 = __shfl_sync(0xFFFFFFFFu, c1_lo, prev_lane);
+                        const uint32_t p1_bw0 = __shfl_sync(0xFFFFFFFFu, c1_hi, prev_lane);
+                        const uint32_t p1_al = v3_funnelshift_r(p1_aw0, c1_lo, b_off);
+                        const uint32_t p1_a0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p1_al, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(p1_al, idx_bits)]);
+                        const uint32_t p1_a1 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(p1_al, idx_bits)], pair_smem[c1_lo >> shift_q6]);
+                        int32_t ia1 = v3_dp4a_s8(p1_a0, xa.x, 0);
+                        ia1 = v3_dp4a_s8(p1_a1, xa.y, ia1);
+                        acc1 = fmaf(static_cast<float>(ia1), cs1_a, acc1);
 
-                            const uint32_t p1_bl = v3_funnelshift_r(p1_bw0, c1_hi, b_off);
-                            const uint32_t p1_b0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p1_bl, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(p1_bl, idx_bits)]);
-                            const uint32_t p1_b1 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(p1_bl, idx_bits)], pair_smem[c1_hi >> shift_q6]);
-                            int32_t ib1 = v3_dp4a_s8(p1_b0, xb.x, 0);
-                            ib1 = v3_dp4a_s8(p1_b1, xb.y, ib1);
-                            acc1 = fmaf(static_cast<float>(ib1), cs1_b, acc1);
-                        } else {
-                            // BITS == 2
-                            const uint32_t p0_aw0 = __shfl_sync(0xFFFFFFFFu, c0_lo, w0_idx);
-                            const uint32_t p0_aw1 = __shfl_sync(0xFFFFFFFFu, c0_lo, w1_idx);
-                            const uint32_t p0_bw0 = __shfl_sync(0xFFFFFFFFu, c0_lo, 16 + w0_idx);
-                            const uint32_t p0_bw1 = __shfl_sync(0xFFFFFFFFu, c0_lo, 16 + w1_idx);
-                            const uint32_t p0_wa = v3_funnelshift_r(p0_aw0, p0_aw1, b_off);
-                            const uint32_t p0_a0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p0_wa, idx_bits)], pair_smem[v3_bfe<4, L_DEPTH, BITS>(p0_wa, idx_bits)]);
-                            const uint32_t p0_a1 = v3_pack_u16_pair(pair_smem[v3_bfe<8, L_DEPTH, BITS>(p0_wa, idx_bits)], pair_smem[v3_bfe<12, L_DEPTH, BITS>(p0_wa, idx_bits)]);
-                            int32_t ia0 = v3_dp4a_s8(p0_a0, xa.x, 0);
-                            ia0 = v3_dp4a_s8(p0_a1, xa.y, ia0);
-                            acc0 = fmaf(static_cast<float>(ia0), cs0_a, acc0);
-
-                            const uint32_t p0_wb = v3_funnelshift_r(p0_bw0, p0_bw1, b_off);
-                            const uint32_t p0_b0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p0_wb, idx_bits)], pair_smem[v3_bfe<4, L_DEPTH, BITS>(p0_wb, idx_bits)]);
-                            const uint32_t p0_b1 = v3_pack_u16_pair(pair_smem[v3_bfe<8, L_DEPTH, BITS>(p0_wb, idx_bits)], pair_smem[v3_bfe<12, L_DEPTH, BITS>(p0_wb, idx_bits)]);
-                            int32_t ib0 = v3_dp4a_s8(p0_b0, xb.x, 0);
-                            ib0 = v3_dp4a_s8(p0_b1, xb.y, ib0);
-                            acc0 = fmaf(static_cast<float>(ib0), cs0_b, acc0);
-
-                            const uint32_t p1_aw0 = __shfl_sync(0xFFFFFFFFu, c1_lo, w0_idx);
-                            const uint32_t p1_aw1 = __shfl_sync(0xFFFFFFFFu, c1_lo, w1_idx);
-                            const uint32_t p1_bw0 = __shfl_sync(0xFFFFFFFFu, c1_lo, 16 + w0_idx);
-                            const uint32_t p1_bw1 = __shfl_sync(0xFFFFFFFFu, c1_lo, 16 + w1_idx);
-                            const uint32_t p1_wa = v3_funnelshift_r(p1_aw0, p1_aw1, b_off);
-                            const uint32_t p1_a0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p1_wa, idx_bits)], pair_smem[v3_bfe<4, L_DEPTH, BITS>(p1_wa, idx_bits)]);
-                            const uint32_t p1_a1 = v3_pack_u16_pair(pair_smem[v3_bfe<8, L_DEPTH, BITS>(p1_wa, idx_bits)], pair_smem[v3_bfe<12, L_DEPTH, BITS>(p1_wa, idx_bits)]);
-                            int32_t ia1 = v3_dp4a_s8(p1_a0, xa.x, 0);
-                            ia1 = v3_dp4a_s8(p1_a1, xa.y, ia1);
-                            acc1 = fmaf(static_cast<float>(ia1), cs1_a, acc1);
-
-                            const uint32_t p1_wb = v3_funnelshift_r(p1_bw0, p1_bw1, b_off);
-                            const uint32_t p1_b0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p1_wb, idx_bits)], pair_smem[v3_bfe<4, L_DEPTH, BITS>(p1_wb, idx_bits)]);
-                            const uint32_t p1_b1 = v3_pack_u16_pair(pair_smem[v3_bfe<8, L_DEPTH, BITS>(p1_wb, idx_bits)], pair_smem[v3_bfe<12, L_DEPTH, BITS>(p1_wb, idx_bits)]);
-                            int32_t ib1 = v3_dp4a_s8(p1_b0, xb.x, 0);
-                            ib1 = v3_dp4a_s8(p1_b1, xb.y, ib1);
-                            acc1 = fmaf(static_cast<float>(ib1), cs1_b, acc1);
-                        }
+                        const uint32_t p1_bl = v3_funnelshift_r(p1_bw0, c1_hi, b_off);
+                        const uint32_t p1_b0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p1_bl, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(p1_bl, idx_bits)]);
+                        const uint32_t p1_b1 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(p1_bl, idx_bits)], pair_smem[c1_hi >> shift_q6]);
+                        int32_t ib1 = v3_dp4a_s8(p1_b0, xb.x, 0);
+                        ib1 = v3_dp4a_s8(p1_b1, xb.y, ib1);
+                        acc1 = fmaf(static_cast<float>(ib1), cs1_b, acc1);
 
                         c0_lo = n0_lo; c0_hi = n0_hi;
                         c1_lo = n1_lo; c1_hi = n1_hi;
                         cs0_a = ns0_a; cs0_b = ns0_b;
                         cs1_a = ns1_a; cs1_b = ns1_b;
-                        ptr0 += 2 * WORDS_PER_TILE;
-                        ptr1 += 2 * WORDS_PER_TILE;
+                        ptr0 += 64;
+                        ptr1 += 64;
                         sc0 += 2;
                         sc1 += 2;
                         xsc_ptr += 2;
@@ -2084,11 +2486,28 @@ trellis_gemv_v3_i8_kernel(
                 for (; g < n_groups; ++g) {
                     const uint32_t wa0 = (lane < WORDS_PER_TILE) ? v3_ldg_weight_u32(ptr0 + lane) : 0u;
                     const uint32_t wa1 = (lane < WORDS_PER_TILE) ? v3_ldg_weight_u32(ptr1 + lane) : 0u;
-                    const float xs = v3_ldg_nc_f32(xsc_ptr) * w_scale_mul;
-                    const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0) * xs;
-                    const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1) * xs;
-                    const uint2 xa = v3_ldg_nc_u2(&xm[0]);
-                    if constexpr (BITS == 4) {
+                    if (!pdl_synced) { v3_pdl_wait_dependents(); pdl_synced = true; }
+                    if constexpr (BITS == 2) {
+                        const uint32_t p0_prev = __shfl_sync(0xFFFFFFFFu, wa0, prev_in_tile);
+                        const uint32_t p1_prev = __shfl_sync(0xFFFFFFFFu, wa1, prev_in_tile);
+                        if (half_id == 0) {
+                            const uint4 xq = v3_ldg_act_u4(xm_u4);
+                            const float xs = v3_ldg_act_f32(xsc_ptr) * w_scale_mul;
+                            const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0) * xs;
+                            const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1) * xs;
+                            const int32_t ia0 = v3_b2_pair_dot16<L_DEPTH>(
+                                p0_prev, wa0, xq, b_off_16, shift_b2_q6, shift_b2_q7, idx_bits, pair_smem);
+                            acc0 = fmaf(static_cast<float>(ia0), s0, acc0);
+                            const int32_t ia1 = v3_b2_pair_dot16<L_DEPTH>(
+                                p1_prev, wa1, xq, b_off_16, shift_b2_q6, shift_b2_q7, idx_bits, pair_smem);
+                            acc1 = fmaf(static_cast<float>(ia1), s1, acc1);
+                        }
+                        xm_u4 += SUBSPACE_U4;
+                    } else if constexpr (BITS == 4) {
+                        const float xs = v3_ldg_act_f32(xsc_ptr) * w_scale_mul;
+                        const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0) * xs;
+                        const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1) * xs;
+                        const uint2 xa = v3_ldg_act_u2(&xm[0]);
                         const uint32_t al0 = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, wa0, prev_lane), wa0, b_off);
                         int32_t ia0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(al0, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(al0, idx_bits)]), xa.x, 0);
                         ia0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(al0, idx_bits)], pair_smem[wa0 >> shift_q6]), xa.y, ia0);
@@ -2098,7 +2517,12 @@ trellis_gemv_v3_i8_kernel(
                         int32_t ia1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(al1, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(al1, idx_bits)]), xa.x, 0);
                         ia1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(al1, idx_bits)], pair_smem[wa1 >> shift_q6]), xa.y, ia1);
                         acc1 = fmaf(static_cast<float>(ia1), s1, acc1);
-                    } else if constexpr (BITS == 3) {
+                        xm += SUBSPACE_U2;
+                    } else {
+                        const float xs = v3_ldg_act_f32(xsc_ptr) * w_scale_mul;
+                        const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0) * xs;
+                        const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1) * xs;
+                        const uint2 xa = v3_ldg_act_u2(&xm[0]);
                         const uint32_t w0a = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, wa0, w0_idx), __shfl_sync(0xFFFFFFFFu, wa0, w1_idx), b_off);
                         int32_t ia0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(w0a, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(w0a, idx_bits)]), xa.x, 0);
                         ia0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(w0a, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(w0a, idx_bits)]), xa.y, ia0);
@@ -2108,38 +2532,39 @@ trellis_gemv_v3_i8_kernel(
                         int32_t ia1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(w1a, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(w1a, idx_bits)]), xa.x, 0);
                         ia1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(w1a, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(w1a, idx_bits)]), xa.y, ia1);
                         acc1 = fmaf(static_cast<float>(ia1), s1, acc1);
-                    } else {
-                        const uint32_t w0a = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, wa0, w0_idx), __shfl_sync(0xFFFFFFFFu, wa0, w1_idx), b_off);
-                        int32_t ia0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(w0a, idx_bits)], pair_smem[v3_bfe<4, L_DEPTH, BITS>(w0a, idx_bits)]), xa.x, 0);
-                        ia0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<8, L_DEPTH, BITS>(w0a, idx_bits)], pair_smem[v3_bfe<12, L_DEPTH, BITS>(w0a, idx_bits)]), xa.y, ia0);
-                        acc0 = fmaf(static_cast<float>(ia0), s0, acc0);
-
-                        const uint32_t w1a = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, wa1, w0_idx), __shfl_sync(0xFFFFFFFFu, wa1, w1_idx), b_off);
-                        int32_t ia1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(w1a, idx_bits)], pair_smem[v3_bfe<4, L_DEPTH, BITS>(w1a, idx_bits)]), xa.x, 0);
-                        ia1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<8, L_DEPTH, BITS>(w1a, idx_bits)], pair_smem[v3_bfe<12, L_DEPTH, BITS>(w1a, idx_bits)]), xa.y, ia1);
-                        acc1 = fmaf(static_cast<float>(ia1), s1, acc1);
+                        xm += SUBSPACE_U2;
                     }
                     ptr0 += WORDS_PER_TILE;
                     ptr1 += WORDS_PER_TILE;
                     sc0 += 1;
                     sc1 += 1;
                     xsc_ptr += 1;
-                    xm += SUBSPACE_U2;
                 }
 
-                #pragma unroll
-                for (int offset = LANES_PER_ROW >> 1; offset >= 1; offset >>= 1) {
-                    acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, offset);
-                    acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, offset);
+                if constexpr (BITS == 2) {
+                    acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, 16);
+                    acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, 16);
+                    #pragma unroll
+                    for (int offset = LANES_PER_ROW_16 >> 1; offset >= 1; offset >>= 1) {
+                        acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, offset);
+                        acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, offset);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int offset = LANES_PER_ROW >> 1; offset >= 1; offset >>= 1) {
+                        acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, offset);
+                        acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, offset);
+                    }
                 }
-                if ((lane & (LANES_PER_ROW - 1)) == 0) {
-                    const int r0 = p0 * TILE_ROWS + rr_lane;
+                if (is_row_leader) {
+                    if (!pdl_synced) { v3_pdl_wait_dependents(); pdl_synced = true; }
+                    const int r0 = p0 * TILE_ROWS + out_rr;
                     if (r0 < out_features) {
                         float tot = acc0;
                         if (residual_ptr != nullptr) tot += v3_load_typed(residual_ptr, r0, res_dtype_code);
                         v3_store_typed(y_out, r0, tot, out_dtype_code);
                     }
-                    const int r1 = (p0 + 1) * TILE_ROWS + rr_lane;
+                    const int r1 = (p0 + 1) * TILE_ROWS + out_rr;
                     if (r1 < out_features) {
                         float tot = acc1;
                         if (residual_ptr != nullptr) tot += v3_load_typed(residual_ptr, r1, res_dtype_code);
@@ -2156,20 +2581,21 @@ trellis_gemv_v3_i8_kernel(
         int64_t sc_idx = p0_tile_base;
         const float* xsc_ptr = x_scales_gmem;
         const uint2* xm = x_u2_base;
+        const uint4* xm_u4 = x_u4_base;
 
         float acc0 = 0.0f;
         int g = 0;
 
         if constexpr (BITS == 3) {
-            // 4-group aligned 128-byte full-warp load loop: 4 tiles x 24 u32 = 96 u32 = 3 full-warp loads!
             if (g + 3 < n_groups) {
                 uint32_t cur_w0 = v3_ldg_weight_u32(ptr + lane);
                 uint32_t cur_w1 = v3_ldg_weight_u32(ptr + 32 + lane);
                 uint32_t cur_w2 = v3_ldg_weight_u32(ptr + 64 + lane);
-                float cur_s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 0) * (v3_ldg_nc_f32(xsc_ptr + 0) * w_scale_mul);
-                float cur_s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 1) * (v3_ldg_nc_f32(xsc_ptr + 1) * w_scale_mul);
-                float cur_s2 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 2) * (v3_ldg_nc_f32(xsc_ptr + 2) * w_scale_mul);
-                float cur_s3 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 3) * (v3_ldg_nc_f32(xsc_ptr + 3) * w_scale_mul);
+                if (!pdl_synced) { v3_pdl_wait_dependents(); pdl_synced = true; }
+                float cur_s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 0) * (v3_ldg_act_f32(xsc_ptr + 0) * w_scale_mul);
+                float cur_s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 1) * (v3_ldg_act_f32(xsc_ptr + 1) * w_scale_mul);
+                float cur_s2 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 2) * (v3_ldg_act_f32(xsc_ptr + 2) * w_scale_mul);
+                float cur_s3 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 3) * (v3_ldg_act_f32(xsc_ptr + 3) * w_scale_mul);
 
                 for (; g + 3 < n_groups; g += 4) {
                     const bool has_next = (g + 7 < n_groups);
@@ -2180,15 +2606,14 @@ trellis_gemv_v3_i8_kernel(
                         nxt_w0 = v3_ldg_weight_u32(ptr_n + lane);
                         nxt_w1 = v3_ldg_weight_u32(ptr_n + 32 + lane);
                         nxt_w2 = v3_ldg_weight_u32(ptr_n + 64 + lane);
-                        nxt_s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 4) * (v3_ldg_nc_f32(xsc_ptr + 4) * w_scale_mul);
-                        nxt_s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 5) * (v3_ldg_nc_f32(xsc_ptr + 5) * w_scale_mul);
-                        nxt_s2 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 6) * (v3_ldg_nc_f32(xsc_ptr + 6) * w_scale_mul);
-                        nxt_s3 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 7) * (v3_ldg_nc_f32(xsc_ptr + 7) * w_scale_mul);
+                        nxt_s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 4) * (v3_ldg_act_f32(xsc_ptr + 4) * w_scale_mul);
+                        nxt_s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 5) * (v3_ldg_act_f32(xsc_ptr + 5) * w_scale_mul);
+                        nxt_s2 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 6) * (v3_ldg_act_f32(xsc_ptr + 6) * w_scale_mul);
+                        nxt_s3 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 7) * (v3_ldg_act_f32(xsc_ptr + 7) * w_scale_mul);
                     }
 
-                    // Tile 0: words [0..23] inside cur_w0
                     {
-                        const uint2 xa = v3_ldg_nc_u2(&xm[0]);
+                        const uint2 xa = v3_ldg_act_u2(&xm[0]);
                         const uint32_t w0 = __shfl_sync(0xFFFFFFFFu, cur_w0, w0_idx);
                         const uint32_t w1 = __shfl_sync(0xFFFFFFFFu, cur_w0, w1_idx);
                         const uint32_t win = v3_funnelshift_r(w0, w1, b_off);
@@ -2198,9 +2623,8 @@ trellis_gemv_v3_i8_kernel(
                         ia = v3_dp4a_s8(a1, xa.y, ia);
                         acc0 = fmaf(static_cast<float>(ia), cur_s0, acc0);
                     }
-                    // Tile 1: words [24..47] across cur_w0[24..31] and cur_w1[0..15]
                     {
-                        const uint2 xb = v3_ldg_nc_u2(&xm[SUBSPACE_U2]);
+                        const uint2 xb = v3_ldg_act_u2(&xm[SUBSPACE_U2]);
                         const uint32_t b0_l = __shfl_sync(0xFFFFFFFFu, cur_w0, t1_0 & 31);
                         const uint32_t b0_h = __shfl_sync(0xFFFFFFFFu, cur_w1, t1_0 & 31);
                         const uint32_t w0 = (t1_0 < 32) ? b0_l : b0_h;
@@ -2214,9 +2638,8 @@ trellis_gemv_v3_i8_kernel(
                         ib = v3_dp4a_s8(a1, xb.y, ib);
                         acc0 = fmaf(static_cast<float>(ib), cur_s1, acc0);
                     }
-                    // Tile 2: words [48..71] across cur_w1[16..31] and cur_w2[0..7]
                     {
-                        const uint2 xc = v3_ldg_nc_u2(&xm[2 * SUBSPACE_U2]);
+                        const uint2 xc = v3_ldg_act_u2(&xm[2 * SUBSPACE_U2]);
                         const uint32_t c0_l = __shfl_sync(0xFFFFFFFFu, cur_w1, t2_0 & 31);
                         const uint32_t c0_h = __shfl_sync(0xFFFFFFFFu, cur_w2, t2_0 & 31);
                         const uint32_t w0 = (t2_0 < 32) ? c0_l : c0_h;
@@ -2230,9 +2653,8 @@ trellis_gemv_v3_i8_kernel(
                         ic = v3_dp4a_s8(a1, xc.y, ic);
                         acc0 = fmaf(static_cast<float>(ic), cur_s2, acc0);
                     }
-                    // Tile 3: words [72..95] inside cur_w2[8..31]
                     {
-                        const uint2 xd = v3_ldg_nc_u2(&xm[3 * SUBSPACE_U2]);
+                        const uint2 xd = v3_ldg_act_u2(&xm[3 * SUBSPACE_U2]);
                         const uint32_t w0 = __shfl_sync(0xFFFFFFFFu, cur_w2, t3_0);
                         const uint32_t w1 = __shfl_sync(0xFFFFFFFFu, cur_w2, t3_1);
                         const uint32_t win = v3_funnelshift_r(w0, w1, b_off);
@@ -2251,53 +2673,66 @@ trellis_gemv_v3_i8_kernel(
                     xm += 4 * SUBSPACE_U2;
                 }
             }
+        } else if constexpr (BITS == 2) {
+            if (g + 1 < n_groups) {
+                uint32_t cur_lo = v3_ldg_weight_u32(ptr + lane);
+                if (!pdl_synced) { v3_pdl_wait_dependents(); pdl_synced = true; }
+                float cur_s = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + half_id) *
+                              (v3_ldg_act_f32(xsc_ptr + half_id) * w_scale_mul);
+
+                for (; g + 1 < n_groups; g += 2) {
+                    const bool has_next = (g + 3 < n_groups);
+                    uint32_t nxt_lo = 0u;
+                    float nxt_s = 0.0f;
+                    if (has_next) {
+                        nxt_lo = v3_ldg_weight_u32(ptr + 32 + lane);
+                        nxt_s = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 2 + half_id) *
+                                (v3_ldg_act_f32(xsc_ptr + 2 + half_id) * w_scale_mul);
+                    }
+                    const uint4 xq = v3_ldg_act_u4(xm_u4);
+                    const uint32_t prev_w = __shfl_sync(0xFFFFFFFFu, cur_lo, prev_in_tile);
+                    const int32_t ia = v3_b2_pair_dot16<L_DEPTH>(
+                        prev_w, cur_lo, xq, b_off_16, shift_b2_q6, shift_b2_q7, idx_bits, pair_smem);
+                    acc0 = fmaf(static_cast<float>(ia), cur_s, acc0);
+
+                    cur_lo = nxt_lo;
+                    cur_s = nxt_s;
+                    ptr += 32;
+                    sc_idx += 2;
+                    xsc_ptr += 2;
+                    xm_u4 += 2 * SUBSPACE_U4;
+                }
+            }
         } else if (g + 1 < n_groups) {
             uint32_t cur_lo = v3_ldg_weight_u32(ptr + lane);
-            uint32_t cur_hi = 0u;
-            if constexpr (BITS == 4) {
-                cur_hi = v3_ldg_weight_u32(ptr + 32 + lane);
-            }
-            float cur_s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx) * (v3_ldg_nc_f32(xsc_ptr) * w_scale_mul);
-            float cur_s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 1) * (v3_ldg_nc_f32(xsc_ptr + 1) * w_scale_mul);
+            uint32_t cur_hi = v3_ldg_weight_u32(ptr + 32 + lane);
+            if (!pdl_synced) { v3_pdl_wait_dependents(); pdl_synced = true; }
+            float cur_s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx) * (v3_ldg_act_f32(xsc_ptr) * w_scale_mul);
+            float cur_s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 1) * (v3_ldg_act_f32(xsc_ptr + 1) * w_scale_mul);
 
             for (; g + 1 < n_groups; g += 2) {
                 const bool has_next = (g + 3 < n_groups);
                 uint32_t nxt_lo = 0u, nxt_hi = 0u;
                 float nxt_s0 = 0.0f, nxt_s1 = 0.0f;
                 if (has_next) {
-                    const uint32_t* ptr_n = ptr + 2 * WORDS_PER_TILE;
+                    const uint32_t* ptr_n = ptr + 64;
                     nxt_lo = v3_ldg_weight_u32(ptr_n + lane);
-                    if constexpr (BITS == 4) {
-                        nxt_hi = v3_ldg_weight_u32(ptr_n + 32 + lane);
-                    }
-                    nxt_s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 2) * (v3_ldg_nc_f32(xsc_ptr + 2) * w_scale_mul);
-                    nxt_s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 3) * (v3_ldg_nc_f32(xsc_ptr + 3) * w_scale_mul);
+                    nxt_hi = v3_ldg_weight_u32(ptr_n + 32 + lane);
+                    nxt_s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 2) * (v3_ldg_act_f32(xsc_ptr + 2) * w_scale_mul);
+                    nxt_s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 3) * (v3_ldg_act_f32(xsc_ptr + 3) * w_scale_mul);
                 }
 
-                const uint2 xa = v3_ldg_nc_u2(&xm[0]);
-                const uint2 xb = v3_ldg_nc_u2(&xm[SUBSPACE_U2]);
-                uint32_t a0123, a4567, b0123, b4567;
-                if constexpr (BITS == 2) {
-                    const uint32_t a_w0 = __shfl_sync(0xFFFFFFFFu, cur_lo, w0_idx);
-                    const uint32_t a_w1 = __shfl_sync(0xFFFFFFFFu, cur_lo, w1_idx);
-                    const uint32_t b_w0 = __shfl_sync(0xFFFFFFFFu, cur_lo, 16 + w0_idx);
-                    const uint32_t b_w1 = __shfl_sync(0xFFFFFFFFu, cur_lo, 16 + w1_idx);
-                    const uint32_t wa_win = v3_funnelshift_r(a_w0, a_w1, b_off);
-                    a0123 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(wa_win, idx_bits)], pair_smem[v3_bfe<4, L_DEPTH, BITS>(wa_win, idx_bits)]);
-                    a4567 = v3_pack_u16_pair(pair_smem[v3_bfe<8, L_DEPTH, BITS>(wa_win, idx_bits)], pair_smem[v3_bfe<12, L_DEPTH, BITS>(wa_win, idx_bits)]);
-                    const uint32_t wb_win = v3_funnelshift_r(b_w0, b_w1, b_off);
-                    b0123 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(wb_win, idx_bits)], pair_smem[v3_bfe<4, L_DEPTH, BITS>(wb_win, idx_bits)]);
-                    b4567 = v3_pack_u16_pair(pair_smem[v3_bfe<8, L_DEPTH, BITS>(wb_win, idx_bits)], pair_smem[v3_bfe<12, L_DEPTH, BITS>(wb_win, idx_bits)]);
-                } else {
-                    const uint32_t a_w0 = __shfl_sync(0xFFFFFFFFu, cur_lo, prev_lane);
-                    const uint32_t b_w0 = __shfl_sync(0xFFFFFFFFu, cur_hi, prev_lane);
-                    const uint32_t al = v3_funnelshift_r(a_w0, cur_lo, b_off);
-                    a0123 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(al, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(al, idx_bits)]);
-                    a4567 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(al, idx_bits)], pair_smem[cur_lo >> shift_q6]);
-                    const uint32_t bl = v3_funnelshift_r(b_w0, cur_hi, b_off);
-                    b0123 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(bl, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(bl, idx_bits)]);
-                    b4567 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(bl, idx_bits)], pair_smem[cur_hi >> shift_q6]);
-                }
+                const uint2 xa = v3_ldg_act_u2(&xm[0]);
+                const uint2 xb = v3_ldg_act_u2(&xm[SUBSPACE_U2]);
+                const uint32_t a_w0 = __shfl_sync(0xFFFFFFFFu, cur_lo, prev_lane);
+                const uint32_t b_w0 = __shfl_sync(0xFFFFFFFFu, cur_hi, prev_lane);
+                const uint32_t al = v3_funnelshift_r(a_w0, cur_lo, b_off);
+                const uint32_t a0123 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(al, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(al, idx_bits)]);
+                const uint32_t a4567 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(al, idx_bits)], pair_smem[cur_lo >> shift_q6]);
+                const uint32_t bl = v3_funnelshift_r(b_w0, cur_hi, b_off);
+                const uint32_t b0123 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(bl, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(bl, idx_bits)]);
+                const uint32_t b4567 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(bl, idx_bits)], pair_smem[cur_hi >> shift_q6]);
+
                 int32_t ia = v3_dp4a_s8(a0123, xa.x, 0);
                 ia = v3_dp4a_s8(a4567, xa.y, ia);
                 acc0 = fmaf(static_cast<float>(ia), cur_s0, acc0);
@@ -2310,7 +2745,7 @@ trellis_gemv_v3_i8_kernel(
                 cur_hi = nxt_hi;
                 cur_s0 = nxt_s0;
                 cur_s1 = nxt_s1;
-                ptr += 2 * WORDS_PER_TILE;
+                ptr += 64;
                 sc_idx += 2;
                 xsc_ptr += 2;
                 xm += 2 * SUBSPACE_U2;
@@ -2319,41 +2754,60 @@ trellis_gemv_v3_i8_kernel(
 
         for (; g < n_groups; ++g) {
             const uint32_t wa = (lane < WORDS_PER_TILE) ? v3_ldg_weight_u32(ptr + lane) : 0u;
-            const uint32_t a_w0 = (BITS == 4)
-                ? __shfl_sync(0xFFFFFFFFu, wa, prev_lane)
-                : __shfl_sync(0xFFFFFFFFu, wa, w0_idx);
-            const uint32_t a_w1 = (BITS == 4) ? wa : __shfl_sync(0xFFFFFFFFu, wa, w1_idx);
-            const float scale0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx) * (v3_ldg_nc_f32(xsc_ptr) * w_scale_mul);
-            const uint2 xa = v3_ldg_nc_u2(&xm[0]);
-            uint32_t a0123, a4567;
+            if (!pdl_synced) { v3_pdl_wait_dependents(); pdl_synced = true; }
             if constexpr (BITS == 2) {
-                const uint32_t win = v3_funnelshift_r(a_w0, a_w1, b_off);
-                a0123 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(win, idx_bits)], pair_smem[v3_bfe<4, L_DEPTH, BITS>(win, idx_bits)]);
-                a4567 = v3_pack_u16_pair(pair_smem[v3_bfe<8, L_DEPTH, BITS>(win, idx_bits)], pair_smem[v3_bfe<12, L_DEPTH, BITS>(win, idx_bits)]);
-            } else if constexpr (BITS == 3) {
-                const uint32_t win = v3_funnelshift_r(a_w0, a_w1, b_off);
-                a0123 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(win, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(win, idx_bits)]);
-                a4567 = v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(win, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(win, idx_bits)]);
+                const uint32_t prev_w = __shfl_sync(0xFFFFFFFFu, wa, prev_in_tile);
+                if (half_id == 0) {
+                    const uint4 xq = v3_ldg_act_u4(xm_u4);
+                    const float scale0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx) *
+                                         (v3_ldg_act_f32(xsc_ptr) * w_scale_mul);
+                    const int32_t ia = v3_b2_pair_dot16<L_DEPTH>(
+                        prev_w, wa, xq, b_off_16, shift_b2_q6, shift_b2_q7, idx_bits, pair_smem);
+                    acc0 = fmaf(static_cast<float>(ia), scale0, acc0);
+                }
+                xm_u4 += SUBSPACE_U4;
             } else {
-                const uint32_t al = v3_funnelshift_r(a_w0, a_w1, b_off);
-                a0123 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(al, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(al, idx_bits)]);
-                a4567 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(al, idx_bits)], pair_smem[a_w1 >> shift_q6]);
+                const uint32_t a_w0 = (BITS == 4)
+                    ? __shfl_sync(0xFFFFFFFFu, wa, prev_lane)
+                    : __shfl_sync(0xFFFFFFFFu, wa, w0_idx);
+                const uint32_t a_w1 = (BITS == 4) ? wa : __shfl_sync(0xFFFFFFFFu, wa, w1_idx);
+                const float scale0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx) * (v3_ldg_act_f32(xsc_ptr) * w_scale_mul);
+                const uint2 xa = v3_ldg_act_u2(&xm[0]);
+                uint32_t a0123, a4567;
+                if constexpr (BITS == 3) {
+                    const uint32_t win = v3_funnelshift_r(a_w0, a_w1, b_off);
+                    a0123 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(win, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(win, idx_bits)]);
+                    a4567 = v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(win, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(win, idx_bits)]);
+                } else {
+                    const uint32_t al = v3_funnelshift_r(a_w0, a_w1, b_off);
+                    a0123 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(al, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(al, idx_bits)]);
+                    a4567 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(al, idx_bits)], pair_smem[a_w1 >> shift_q6]);
+                }
+                int32_t ia = v3_dp4a_s8(a0123, xa.x, 0);
+                ia = v3_dp4a_s8(a4567, xa.y, ia);
+                acc0 = fmaf(static_cast<float>(ia), scale0, acc0);
+                xm += SUBSPACE_U2;
             }
-            int32_t ia = v3_dp4a_s8(a0123, xa.x, 0);
-            ia = v3_dp4a_s8(a4567, xa.y, ia);
-            acc0 = fmaf(static_cast<float>(ia), scale0, acc0);
             ptr += WORDS_PER_TILE;
             sc_idx += 1;
             xsc_ptr += 1;
-            xm += SUBSPACE_U2;
         }
 
-        #pragma unroll
-        for (int offset = LANES_PER_ROW >> 1; offset >= 1; offset >>= 1) {
-            acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, offset);
+        if constexpr (BITS == 2) {
+            acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, 16);
+            #pragma unroll
+            for (int offset = LANES_PER_ROW_16 >> 1; offset >= 1; offset >>= 1) {
+                acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, offset);
+            }
+        } else {
+            #pragma unroll
+            for (int offset = LANES_PER_ROW >> 1; offset >= 1; offset >>= 1) {
+                acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, offset);
+            }
         }
-        if ((lane & (LANES_PER_ROW - 1)) == 0) {
-            const int out_row0 = p0 * TILE_ROWS + rr_lane;
+        if (is_row_leader) {
+            if (!pdl_synced) { v3_pdl_wait_dependents(); pdl_synced = true; }
+            const int out_row0 = p0 * TILE_ROWS + out_rr;
             if (out_row0 < out_features) {
                 float tot = acc0;
                 if (residual_ptr != nullptr) {
@@ -2363,6 +2817,818 @@ trellis_gemv_v3_i8_kernel(
             }
         }
     }
+    v3_pdl_trigger_launch_completion();
+}
+
+// Zero-SMEM pure-ALU IH4-DP4A 4-bit GEMV kernel:
+//   - LDG.64 (v3_ldg_weight_na_u2) 2-tile warp layout: lanes 0..15 own tile g, lanes 16..31 own tile g+1.
+//   - 1 __shfl_sync per 16 weights, uint4 x_i8 load, IMAD byte packing (zero PRMT), 0 B LUT SMEM.
+//   - Exact unbiased IH4-DP4A identity:
+//       w_fp32 = (s - 510) * lut0_val,  b = (s + 2) >> 2 in [0, 255]
+//       sum_i (4*b_i - 510) * x_i * lut0_val = (2 * sum_i b_i*x_i - 255 * sum_i x_i) * (2.0f * lut0_val).
+//   - Non-persistent gx = work_ctas with __launch_bounds__(128, 8) and full PDL overlap.
+template <int SUBSPACE_DIM, bool SCALES_FP16, int ROW_UNROLL, int K_WARPS, int L_DEPTH = 10>
+__global__ void __launch_bounds__(GEMV_V3_BLOCK_THREADS, 8)
+trellis_gemv_v3_i8_b4_alu_kernel(
+    const uint4* x_i8_u4,
+    const float* x_scales_gmem,
+    const uint2* __restrict__ packed_u2,
+    const void* __restrict__ tile_scales,
+    const float* __restrict__ lut_f32,
+    const void* residual_ptr,
+    void* __restrict__ y_out,
+    int out_features,
+    int padded_in,
+    int trellis_depth,
+    uint32_t ih4_mult,
+    int res_dtype_code,
+    int out_dtype_code) {
+    constexpr int TILE_ROWS = 256 / SUBSPACE_DIM;
+    constexpr int LANES_PER_ROW_16 = SUBSPACE_DIM / 16;  // 8 for B=128, 4 for B=64
+    constexpr int SUBSPACE_U4 = SUBSPACE_DIM >> 4;       // 8 for B=128, 4 for B=64
+    constexpr int U2_PER_TILE = 16;                      // 128 B / 8 B
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+    const int n_groups = padded_in / SUBSPACE_DIM;
+    const int total_blocks = (out_features + TILE_ROWS - 1) / TILE_ROWS;
+    const int eff_depth = (L_DEPTH > 0) ? L_DEPTH : trellis_depth;
+    const uint32_t depth_bits = static_cast<uint32_t>(eff_depth);
+    const int m_bits = eff_depth - 4;
+    const uint32_t b_off = 32u - static_cast<uint32_t>(m_bits);
+    const uint32_t shift_q6 = 24u - static_cast<uint32_t>(m_bits);
+    const uint32_t shift_q7 = 28u - static_cast<uint32_t>(m_bits);
+
+    const float w_scale_mul = 2.0f * v3_ldg_nc_f32(lut_f32);
+
+    const int half_id = lane >> 4;
+    const int local = lane & 15;
+    const int prev_in_tile = (lane & 16) | ((lane - 1) & 15);
+    const int x_u4_off = local & (LANES_PER_ROW_16 - 1);
+    const int rr_lane = local / LANES_PER_ROW_16;
+    const bool is_row_leader = (lane < 16) && ((lane & (LANES_PER_ROW_16 - 1)) == 0);
+    const uint4* x_u4_base = x_i8_u4 + half_id * SUBSPACE_U4 + x_u4_off;
+
+    if constexpr ((K_WARPS == 2 || K_WARPS == 4) && ROW_UNROLL == 2) {
+        __shared__ float sh_kred[GEMV_V3_WARPS_PER_BLOCK][2][4];
+        constexpr int PAIRS_PER_CTA = GEMV_V3_WARPS_PER_BLOCK / K_WARPS;
+        const int pair_id = w / K_WARPS;
+        const int kw = w % K_WARPS;
+        const int chunk_g = (n_groups / K_WARPS) & ~1;
+        const int g_start = kw * chunk_g;
+        const int g_end = (kw == K_WARPS - 1) ? n_groups : (g_start + chunk_g);
+        const int total_pairs = total_blocks >> 1;
+        const int pair_idx = static_cast<int>(blockIdx.x) * PAIRS_PER_CTA + pair_id;
+        const int p0 = pair_idx * 2;
+        const bool active = (pair_idx < total_pairs);
+
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+
+        if (active) {
+            const int64_t base0 = static_cast<int64_t>(p0) * n_groups + g_start;
+            const int64_t base1 = base0 + n_groups;
+            const uint2* __restrict__ ptr0 = packed_u2 + base0 * U2_PER_TILE;
+            const uint2* __restrict__ ptr1 = packed_u2 + base1 * U2_PER_TILE;
+            int64_t sc0 = base0;
+            int64_t sc1 = base1;
+            const float* xsc_ptr = x_scales_gmem + g_start;
+            const uint4* xm_u4 = x_u4_base + static_cast<int64_t>(g_start) * SUBSPACE_U4;
+            int g = g_start;
+
+            if (g + 1 < g_end) {
+                uint2 c0 = v3_ldg_weight_na_u2(ptr0 + lane);
+                uint2 c1 = v3_ldg_weight_na_u2(ptr1 + lane);
+                v3_pdl_wait_dependents();
+
+                for (; g + 1 < g_end; g += 2) {
+                    const bool has_next = (g + 3 < g_end);
+                    uint2 n0 = make_uint2(0u, 0u);
+                    uint2 n1 = make_uint2(0u, 0u);
+                    if (has_next) {
+                        n0 = v3_ldg_weight_na_u2(ptr0 + 32 + lane);
+                        n1 = v3_ldg_weight_na_u2(ptr1 + 32 + lane);
+                    }
+
+                    const uint4 xq = v3_ldg_act_u4(xm_u4);
+                    const float xs = v3_ldg_act_f32(xsc_ptr + half_id) * w_scale_mul;
+                    const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + half_id) * xs;
+                    const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1 + half_id) * xs;
+
+                    int32_t x_sum = v3_dp4a_u8s8(0x01010101u, xq.x, 0);
+                    x_sum = v3_dp4a_u8s8(0x01010101u, xq.y, x_sum);
+                    x_sum = v3_dp4a_u8s8(0x01010101u, xq.z, x_sum);
+                    x_sum = v3_dp4a_u8s8(0x01010101u, xq.w, x_sum);
+                    const int32_t x_bias = -255 * x_sum;
+
+                    const uint32_t prev0 = __shfl_sync(0xFFFFFFFFu, c0.y, prev_in_tile);
+                    int32_t ia0 = v3_b4_alu_dot8<L_DEPTH>(
+                        prev0, c0.x, xq.x, xq.y, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, 0);
+                    ia0 = v3_b4_alu_dot8<L_DEPTH>(
+                        c0.x, c0.y, xq.z, xq.w, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, ia0);
+                    acc0 = fmaf(static_cast<float>((ia0 << 1) + x_bias), s0, acc0);
+
+                    const uint32_t prev1 = __shfl_sync(0xFFFFFFFFu, c1.y, prev_in_tile);
+                    int32_t ia1 = v3_b4_alu_dot8<L_DEPTH>(
+                        prev1, c1.x, xq.x, xq.y, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, 0);
+                    ia1 = v3_b4_alu_dot8<L_DEPTH>(
+                        c1.x, c1.y, xq.z, xq.w, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, ia1);
+                    acc1 = fmaf(static_cast<float>((ia1 << 1) + x_bias), s1, acc1);
+
+                    c0 = n0; c1 = n1;
+                    ptr0 += 32; ptr1 += 32;
+                    sc0 += 2; sc1 += 2;
+                    xsc_ptr += 2;
+                    xm_u4 += 2 * SUBSPACE_U4;
+                }
+            } else {
+                v3_pdl_wait_dependents();
+            }
+
+            for (; g < g_end; ++g) {
+                const uint2 w0 = (lane < 16) ? v3_ldg_weight_na_u2(ptr0 + lane) : make_uint2(0u, 0u);
+                const uint2 w1 = (lane < 16) ? v3_ldg_weight_na_u2(ptr1 + lane) : make_uint2(0u, 0u);
+                const uint32_t prev0 = __shfl_sync(0xFFFFFFFFu, w0.y, prev_in_tile);
+                const uint32_t prev1 = __shfl_sync(0xFFFFFFFFu, w1.y, prev_in_tile);
+                if (half_id == 0) {
+                    const uint4 xq = v3_ldg_act_u4(xm_u4);
+                    const float xs = v3_ldg_act_f32(xsc_ptr) * w_scale_mul;
+                    const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0) * xs;
+                    const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1) * xs;
+                    int32_t x_sum = v3_dp4a_u8s8(0x01010101u, xq.x, 0);
+                    x_sum = v3_dp4a_u8s8(0x01010101u, xq.y, x_sum);
+                    x_sum = v3_dp4a_u8s8(0x01010101u, xq.z, x_sum);
+                    x_sum = v3_dp4a_u8s8(0x01010101u, xq.w, x_sum);
+                    const int32_t x_bias = -255 * x_sum;
+
+                    int32_t ia0 = v3_b4_alu_dot8<L_DEPTH>(
+                        prev0, w0.x, xq.x, xq.y, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, 0);
+                    ia0 = v3_b4_alu_dot8<L_DEPTH>(
+                        w0.x, w0.y, xq.z, xq.w, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, ia0);
+                    acc0 = fmaf(static_cast<float>((ia0 << 1) + x_bias), s0, acc0);
+
+                    int32_t ia1 = v3_b4_alu_dot8<L_DEPTH>(
+                        prev1, w1.x, xq.x, xq.y, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, 0);
+                    ia1 = v3_b4_alu_dot8<L_DEPTH>(
+                        w1.x, w1.y, xq.z, xq.w, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, ia1);
+                    acc1 = fmaf(static_cast<float>((ia1 << 1) + x_bias), s1, acc1);
+                }
+                ptr0 += 16; ptr1 += 16;
+                sc0 += 1; sc1 += 1;
+                xsc_ptr += 1;
+                xm_u4 += SUBSPACE_U4;
+            }
+
+            acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, 16);
+            acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, 16);
+            #pragma unroll
+            for (int offset = LANES_PER_ROW_16 >> 1; offset >= 1; offset >>= 1) {
+                acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, offset);
+                acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, offset);
+            }
+            if (kw > 0 && is_row_leader) {
+                sh_kred[w][0][rr_lane] = acc0;
+                sh_kred[w][1][rr_lane] = acc1;
+            }
+        } else {
+            v3_pdl_wait_dependents();
+        }
+        __syncthreads();
+        if (active && kw == 0 && is_row_leader) {
+            const int r0 = p0 * TILE_ROWS + rr_lane;
+            if (r0 < out_features) {
+                float tot = acc0;
+                #pragma unroll
+                for (int k = 1; k < K_WARPS; ++k) {
+                    tot += sh_kred[w + k][0][rr_lane];
+                }
+                if (residual_ptr != nullptr) tot += v3_load_typed(residual_ptr, r0, res_dtype_code);
+                v3_store_typed(y_out, r0, tot, out_dtype_code);
+            }
+            const int r1 = (p0 + 1) * TILE_ROWS + rr_lane;
+            if (r1 < out_features) {
+                float tot = acc1;
+                #pragma unroll
+                for (int k = 1; k < K_WARPS; ++k) {
+                    tot += sh_kred[w + k][1][rr_lane];
+                }
+                if (residual_ptr != nullptr) tot += v3_load_typed(residual_ptr, r1, res_dtype_code);
+                v3_store_typed(y_out, r1, tot, out_dtype_code);
+            }
+        }
+        v3_pdl_trigger_launch_completion();
+        return;
+    }
+
+    const int p0 = (static_cast<int>(blockIdx.x) * GEMV_V3_WARPS_PER_BLOCK + w) * ROW_UNROLL;
+    if (p0 >= total_blocks) {
+        v3_pdl_wait_dependents();
+        v3_pdl_trigger_launch_completion();
+        return;
+    }
+
+    if constexpr (ROW_UNROLL == 2) {
+        if (p0 + 1 < total_blocks) {
+            const int64_t base0 = static_cast<int64_t>(p0) * n_groups;
+            const int64_t base1 = base0 + n_groups;
+            const uint2* __restrict__ ptr0 = packed_u2 + base0 * U2_PER_TILE;
+            const uint2* __restrict__ ptr1 = packed_u2 + base1 * U2_PER_TILE;
+            int64_t sc0 = base0;
+            int64_t sc1 = base1;
+            const float* xsc_ptr = x_scales_gmem;
+            const uint4* xm_u4 = x_u4_base;
+            float acc0 = 0.0f;
+            float acc1 = 0.0f;
+            int g = 0;
+
+            if (g + 1 < n_groups) {
+                uint2 c0 = v3_ldg_weight_na_u2(ptr0 + lane);
+                uint2 c1 = v3_ldg_weight_na_u2(ptr1 + lane);
+                v3_pdl_wait_dependents();
+
+                for (; g + 1 < n_groups; g += 2) {
+                    const bool has_next = (g + 3 < n_groups);
+                    uint2 n0 = make_uint2(0u, 0u);
+                    uint2 n1 = make_uint2(0u, 0u);
+                    if (has_next) {
+                        n0 = v3_ldg_weight_na_u2(ptr0 + 32 + lane);
+                        n1 = v3_ldg_weight_na_u2(ptr1 + 32 + lane);
+                    }
+
+                    const uint4 xq = v3_ldg_act_u4(xm_u4);
+                    const float xs = v3_ldg_act_f32(xsc_ptr + half_id) * w_scale_mul;
+                    const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + half_id) * xs;
+                    const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1 + half_id) * xs;
+
+                    int32_t x_sum = v3_dp4a_u8s8(0x01010101u, xq.x, 0);
+                    x_sum = v3_dp4a_u8s8(0x01010101u, xq.y, x_sum);
+                    x_sum = v3_dp4a_u8s8(0x01010101u, xq.z, x_sum);
+                    x_sum = v3_dp4a_u8s8(0x01010101u, xq.w, x_sum);
+                    const int32_t x_bias = -255 * x_sum;
+
+                    const uint32_t prev0 = __shfl_sync(0xFFFFFFFFu, c0.y, prev_in_tile);
+                    int32_t ia0 = v3_b4_alu_dot8<L_DEPTH>(
+                        prev0, c0.x, xq.x, xq.y, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, 0);
+                    ia0 = v3_b4_alu_dot8<L_DEPTH>(
+                        c0.x, c0.y, xq.z, xq.w, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, ia0);
+                    acc0 = fmaf(static_cast<float>((ia0 << 1) + x_bias), s0, acc0);
+
+                    const uint32_t prev1 = __shfl_sync(0xFFFFFFFFu, c1.y, prev_in_tile);
+                    int32_t ia1 = v3_b4_alu_dot8<L_DEPTH>(
+                        prev1, c1.x, xq.x, xq.y, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, 0);
+                    ia1 = v3_b4_alu_dot8<L_DEPTH>(
+                        c1.x, c1.y, xq.z, xq.w, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, ia1);
+                    acc1 = fmaf(static_cast<float>((ia1 << 1) + x_bias), s1, acc1);
+
+                    c0 = n0; c1 = n1;
+                    ptr0 += 32; ptr1 += 32;
+                    sc0 += 2; sc1 += 2;
+                    xsc_ptr += 2;
+                    xm_u4 += 2 * SUBSPACE_U4;
+                }
+            } else {
+                v3_pdl_wait_dependents();
+            }
+
+            for (; g < n_groups; ++g) {
+                const uint2 w0 = (lane < 16) ? v3_ldg_weight_na_u2(ptr0 + lane) : make_uint2(0u, 0u);
+                const uint2 w1 = (lane < 16) ? v3_ldg_weight_na_u2(ptr1 + lane) : make_uint2(0u, 0u);
+                const uint32_t prev0 = __shfl_sync(0xFFFFFFFFu, w0.y, prev_in_tile);
+                const uint32_t prev1 = __shfl_sync(0xFFFFFFFFu, w1.y, prev_in_tile);
+                if (half_id == 0) {
+                    const uint4 xq = v3_ldg_act_u4(xm_u4);
+                    const float xs = v3_ldg_act_f32(xsc_ptr) * w_scale_mul;
+                    const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0) * xs;
+                    const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1) * xs;
+                    int32_t x_sum = v3_dp4a_u8s8(0x01010101u, xq.x, 0);
+                    x_sum = v3_dp4a_u8s8(0x01010101u, xq.y, x_sum);
+                    x_sum = v3_dp4a_u8s8(0x01010101u, xq.z, x_sum);
+                    x_sum = v3_dp4a_u8s8(0x01010101u, xq.w, x_sum);
+                    const int32_t x_bias = -255 * x_sum;
+
+                    int32_t ia0 = v3_b4_alu_dot8<L_DEPTH>(
+                        prev0, w0.x, xq.x, xq.y, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, 0);
+                    ia0 = v3_b4_alu_dot8<L_DEPTH>(
+                        w0.x, w0.y, xq.z, xq.w, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, ia0);
+                    acc0 = fmaf(static_cast<float>((ia0 << 1) + x_bias), s0, acc0);
+
+                    int32_t ia1 = v3_b4_alu_dot8<L_DEPTH>(
+                        prev1, w1.x, xq.x, xq.y, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, 0);
+                    ia1 = v3_b4_alu_dot8<L_DEPTH>(
+                        w1.x, w1.y, xq.z, xq.w, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, ia1);
+                    acc1 = fmaf(static_cast<float>((ia1 << 1) + x_bias), s1, acc1);
+                }
+                ptr0 += 16; ptr1 += 16;
+                sc0 += 1; sc1 += 1;
+                xsc_ptr += 1;
+                xm_u4 += SUBSPACE_U4;
+            }
+
+            acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, 16);
+            acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, 16);
+            #pragma unroll
+            for (int offset = LANES_PER_ROW_16 >> 1; offset >= 1; offset >>= 1) {
+                acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, offset);
+                acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, offset);
+            }
+            if (is_row_leader) {
+                const int r0 = p0 * TILE_ROWS + rr_lane;
+                if (r0 < out_features) {
+                    float tot = acc0;
+                    if (residual_ptr != nullptr) tot += v3_load_typed(residual_ptr, r0, res_dtype_code);
+                    v3_store_typed(y_out, r0, tot, out_dtype_code);
+                }
+                const int r1 = (p0 + 1) * TILE_ROWS + rr_lane;
+                if (r1 < out_features) {
+                    float tot = acc1;
+                    if (residual_ptr != nullptr) tot += v3_load_typed(residual_ptr, r1, res_dtype_code);
+                    v3_store_typed(y_out, r1, tot, out_dtype_code);
+                }
+            }
+            v3_pdl_trigger_launch_completion();
+            return;
+        }
+    }
+
+    // Single tile-row path (ROW_UNROLL == 1 or odd total_blocks tail)
+    const int64_t base0 = static_cast<int64_t>(p0) * n_groups;
+    const uint2* __restrict__ ptr0 = packed_u2 + base0 * U2_PER_TILE;
+    int64_t sc0 = base0;
+    const float* xsc_ptr = x_scales_gmem;
+    const uint4* xm_u4 = x_u4_base;
+    float acc0 = 0.0f;
+    int g = 0;
+
+    if (g + 1 < n_groups) {
+        uint2 c0 = v3_ldg_weight_na_u2(ptr0 + lane);
+        v3_pdl_wait_dependents();
+
+        for (; g + 1 < n_groups; g += 2) {
+            const bool has_next = (g + 3 < n_groups);
+            uint2 n0 = make_uint2(0u, 0u);
+            if (has_next) {
+                n0 = v3_ldg_weight_na_u2(ptr0 + 32 + lane);
+            }
+
+            const uint4 xq = v3_ldg_act_u4(xm_u4);
+            const float xs = v3_ldg_act_f32(xsc_ptr + half_id) * w_scale_mul;
+            const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + half_id) * xs;
+
+            int32_t x_sum = v3_dp4a_u8s8(0x01010101u, xq.x, 0);
+            x_sum = v3_dp4a_u8s8(0x01010101u, xq.y, x_sum);
+            x_sum = v3_dp4a_u8s8(0x01010101u, xq.z, x_sum);
+            x_sum = v3_dp4a_u8s8(0x01010101u, xq.w, x_sum);
+            const int32_t x_bias = -255 * x_sum;
+
+            const uint32_t prev0 = __shfl_sync(0xFFFFFFFFu, c0.y, prev_in_tile);
+            int32_t ia0 = v3_b4_alu_dot8<L_DEPTH>(
+                prev0, c0.x, xq.x, xq.y, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, 0);
+            ia0 = v3_b4_alu_dot8<L_DEPTH>(
+                c0.x, c0.y, xq.z, xq.w, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, ia0);
+            acc0 = fmaf(static_cast<float>((ia0 << 1) + x_bias), s0, acc0);
+
+            c0 = n0;
+            ptr0 += 32;
+            sc0 += 2;
+            xsc_ptr += 2;
+            xm_u4 += 2 * SUBSPACE_U4;
+        }
+    } else {
+        v3_pdl_wait_dependents();
+    }
+
+    for (; g < n_groups; ++g) {
+        const uint2 w0 = (lane < 16) ? v3_ldg_weight_na_u2(ptr0 + lane) : make_uint2(0u, 0u);
+        const uint32_t prev0 = __shfl_sync(0xFFFFFFFFu, w0.y, prev_in_tile);
+        if (half_id == 0) {
+            const uint4 xq = v3_ldg_act_u4(xm_u4);
+            const float xs = v3_ldg_act_f32(xsc_ptr) * w_scale_mul;
+            const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0) * xs;
+            int32_t x_sum = v3_dp4a_u8s8(0x01010101u, xq.x, 0);
+            x_sum = v3_dp4a_u8s8(0x01010101u, xq.y, x_sum);
+            x_sum = v3_dp4a_u8s8(0x01010101u, xq.z, x_sum);
+            x_sum = v3_dp4a_u8s8(0x01010101u, xq.w, x_sum);
+            const int32_t x_bias = -255 * x_sum;
+
+            int32_t ia0 = v3_b4_alu_dot8<L_DEPTH>(
+                prev0, w0.x, xq.x, xq.y, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, 0);
+            ia0 = v3_b4_alu_dot8<L_DEPTH>(
+                w0.x, w0.y, xq.z, xq.w, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, ia0);
+            acc0 = fmaf(static_cast<float>((ia0 << 1) + x_bias), s0, acc0);
+        }
+        ptr0 += 16;
+        sc0 += 1;
+        xsc_ptr += 1;
+        xm_u4 += SUBSPACE_U4;
+    }
+
+    acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, 16);
+    #pragma unroll
+    for (int offset = LANES_PER_ROW_16 >> 1; offset >= 1; offset >>= 1) {
+        acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, offset);
+    }
+    if (is_row_leader) {
+        const int r0 = p0 * TILE_ROWS + rr_lane;
+        if (r0 < out_features) {
+            float tot = acc0;
+            if (residual_ptr != nullptr) tot += v3_load_typed(residual_ptr, r0, res_dtype_code);
+            v3_store_typed(y_out, r0, tot, out_dtype_code);
+        }
+    }
+    v3_pdl_trigger_launch_completion();
+}
+
+// 1 KB state-LUT 4-bit GEMV kernel (works for both IH4 and legacy CPTC-LUT64, L <= 10):
+//   - 1 KB state_lut_u8[1024] loaded via 1 coalesced uint2 load per thread (8 CTAs/SM, 112 KB L1).
+//   - LDG.64 (v3_ldg_weight_na_u2) 2-tile warp layout, 1 __shfl_sync per 16 weights, IMAD packing.
+//   - Non-persistent gx = work_ctas with __launch_bounds__(128, 8) and full PDL overlap.
+template <int SUBSPACE_DIM, bool SCALES_FP16, int ROW_UNROLL, int K_WARPS, int L_DEPTH = 0>
+__global__ void __launch_bounds__(GEMV_V3_BLOCK_THREADS, 8)
+trellis_gemv_v3_i8_b4_lut1k_kernel(
+    const uint4* x_i8_u4,
+    const float* x_scales_gmem,
+    const uint2* __restrict__ packed_u2,
+    const void* __restrict__ tile_scales,
+    const float* __restrict__ lut_f32,
+    const uint8_t* __restrict__ state_lut_gmem,
+    const void* residual_ptr,
+    void* __restrict__ y_out,
+    int out_features,
+    int padded_in,
+    int trellis_depth,
+    int res_dtype_code,
+    int out_dtype_code) {
+    constexpr int TILE_ROWS = 256 / SUBSPACE_DIM;
+    constexpr int LANES_PER_ROW_16 = SUBSPACE_DIM / 16;
+    constexpr int SUBSPACE_U4 = SUBSPACE_DIM >> 4;
+    constexpr int U2_PER_TILE = 16;
+
+    __shared__ uint8_t state_lut_u8[1024];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    // Load entire 1 KB table in 1 uint2 (8 B) per thread (independent of producer).
+    reinterpret_cast<uint2*>(state_lut_u8)[tid] =
+        v3_ldg_nc_u2(reinterpret_cast<const uint2*>(state_lut_gmem) + tid);
+    __syncthreads();
+
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+    const int n_groups = padded_in / SUBSPACE_DIM;
+    const int total_blocks = (out_features + TILE_ROWS - 1) / TILE_ROWS;
+    const int eff_depth = (L_DEPTH > 0) ? L_DEPTH : trellis_depth;
+    const uint32_t depth_bits = static_cast<uint32_t>(eff_depth);
+    const int m_bits = eff_depth - 4;
+    const uint32_t b_off = 32u - static_cast<uint32_t>(m_bits);
+    const uint32_t shift_q6 = 24u - static_cast<uint32_t>(m_bits);
+    const uint32_t shift_q7 = 28u - static_cast<uint32_t>(m_bits);
+
+    const float lut0_val = v3_ldg_nc_f32(lut_f32);
+    const bool is_ih4 = (lut0_val > 0.0f);
+    const float max_abs = is_ih4 ? 510.0f : fmaxf(fabsf(lut0_val), 1e-6f);
+    const float w_scale_mul = is_ih4 ? ((510.0f / 127.0f) * lut0_val) : (max_abs * (1.0f / 127.0f));
+
+    const int half_id = lane >> 4;
+    const int local = lane & 15;
+    const int prev_in_tile = (lane & 16) | ((lane - 1) & 15);
+    const int x_u4_off = local & (LANES_PER_ROW_16 - 1);
+    const int rr_lane = local / LANES_PER_ROW_16;
+    const bool is_row_leader = (lane < 16) && ((lane & (LANES_PER_ROW_16 - 1)) == 0);
+    const uint4* x_u4_base = x_i8_u4 + half_id * SUBSPACE_U4 + x_u4_off;
+
+    if constexpr ((K_WARPS == 2 || K_WARPS == 4) && ROW_UNROLL == 2) {
+        __shared__ float sh_kred[GEMV_V3_WARPS_PER_BLOCK][2][4];
+        constexpr int PAIRS_PER_CTA = GEMV_V3_WARPS_PER_BLOCK / K_WARPS;
+        const int pair_id = w / K_WARPS;
+        const int kw = w % K_WARPS;
+        const int chunk_g = (n_groups / K_WARPS) & ~1;
+        const int g_start = kw * chunk_g;
+        const int g_end = (kw == K_WARPS - 1) ? n_groups : (g_start + chunk_g);
+        const int total_pairs = total_blocks >> 1;
+        const int pair_idx = static_cast<int>(blockIdx.x) * PAIRS_PER_CTA + pair_id;
+        const int p0 = pair_idx * 2;
+        const bool active = (pair_idx < total_pairs);
+
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+
+        if (active) {
+            const int64_t base0 = static_cast<int64_t>(p0) * n_groups + g_start;
+            const int64_t base1 = base0 + n_groups;
+            const uint2* __restrict__ ptr0 = packed_u2 + base0 * U2_PER_TILE;
+            const uint2* __restrict__ ptr1 = packed_u2 + base1 * U2_PER_TILE;
+            int64_t sc0 = base0;
+            int64_t sc1 = base1;
+            const float* xsc_ptr = x_scales_gmem + g_start;
+            const uint4* xm_u4 = x_u4_base + static_cast<int64_t>(g_start) * SUBSPACE_U4;
+            int g = g_start;
+
+            if (g + 1 < g_end) {
+                uint2 c0 = v3_ldg_weight_na_u2(ptr0 + lane);
+                uint2 c1 = v3_ldg_weight_na_u2(ptr1 + lane);
+                v3_pdl_wait_dependents();
+
+                for (; g + 1 < g_end; g += 2) {
+                    const bool has_next = (g + 3 < g_end);
+                    uint2 n0 = make_uint2(0u, 0u);
+                    uint2 n1 = make_uint2(0u, 0u);
+                    if (has_next) {
+                        n0 = v3_ldg_weight_na_u2(ptr0 + 32 + lane);
+                        n1 = v3_ldg_weight_na_u2(ptr1 + 32 + lane);
+                    }
+
+                    const uint4 xq = v3_ldg_act_u4(xm_u4);
+                    const float xs = v3_ldg_act_f32(xsc_ptr + half_id) * w_scale_mul;
+                    const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + half_id) * xs;
+                    const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1 + half_id) * xs;
+
+                    const uint32_t prev0 = __shfl_sync(0xFFFFFFFFu, c0.y, prev_in_tile);
+                    int32_t ia0 = v3_b4_lut1k_dot8<L_DEPTH>(
+                        prev0, c0.x, xq.x, xq.y, b_off, shift_q6, shift_q7, depth_bits, state_lut_u8, 0);
+                    ia0 = v3_b4_lut1k_dot8<L_DEPTH>(
+                        c0.x, c0.y, xq.z, xq.w, b_off, shift_q6, shift_q7, depth_bits, state_lut_u8, ia0);
+                    acc0 = fmaf(static_cast<float>(ia0), s0, acc0);
+
+                    const uint32_t prev1 = __shfl_sync(0xFFFFFFFFu, c1.y, prev_in_tile);
+                    int32_t ia1 = v3_b4_lut1k_dot8<L_DEPTH>(
+                        prev1, c1.x, xq.x, xq.y, b_off, shift_q6, shift_q7, depth_bits, state_lut_u8, 0);
+                    ia1 = v3_b4_lut1k_dot8<L_DEPTH>(
+                        c1.x, c1.y, xq.z, xq.w, b_off, shift_q6, shift_q7, depth_bits, state_lut_u8, ia1);
+                    acc1 = fmaf(static_cast<float>(ia1), s1, acc1);
+
+                    c0 = n0; c1 = n1;
+                    ptr0 += 32; ptr1 += 32;
+                    sc0 += 2; sc1 += 2;
+                    xsc_ptr += 2;
+                    xm_u4 += 2 * SUBSPACE_U4;
+                }
+            } else {
+                v3_pdl_wait_dependents();
+            }
+
+            for (; g < g_end; ++g) {
+                const uint2 w0 = (lane < 16) ? v3_ldg_weight_na_u2(ptr0 + lane) : make_uint2(0u, 0u);
+                const uint2 w1 = (lane < 16) ? v3_ldg_weight_na_u2(ptr1 + lane) : make_uint2(0u, 0u);
+                const uint32_t prev0 = __shfl_sync(0xFFFFFFFFu, w0.y, prev_in_tile);
+                const uint32_t prev1 = __shfl_sync(0xFFFFFFFFu, w1.y, prev_in_tile);
+                if (half_id == 0) {
+                    const uint4 xq = v3_ldg_act_u4(xm_u4);
+                    const float xs = v3_ldg_act_f32(xsc_ptr) * w_scale_mul;
+                    const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0) * xs;
+                    const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1) * xs;
+
+                    int32_t ia0 = v3_b4_lut1k_dot8<L_DEPTH>(
+                        prev0, w0.x, xq.x, xq.y, b_off, shift_q6, shift_q7, depth_bits, state_lut_u8, 0);
+                    ia0 = v3_b4_lut1k_dot8<L_DEPTH>(
+                        w0.x, w0.y, xq.z, xq.w, b_off, shift_q6, shift_q7, depth_bits, state_lut_u8, ia0);
+                    acc0 = fmaf(static_cast<float>(ia0), s0, acc0);
+
+                    int32_t ia1 = v3_b4_lut1k_dot8<L_DEPTH>(
+                        prev1, w1.x, xq.x, xq.y, b_off, shift_q6, shift_q7, depth_bits, state_lut_u8, 0);
+                    ia1 = v3_b4_lut1k_dot8<L_DEPTH>(
+                        w1.x, w1.y, xq.z, xq.w, b_off, shift_q6, shift_q7, depth_bits, state_lut_u8, ia1);
+                    acc1 = fmaf(static_cast<float>(ia1), s1, acc1);
+                }
+                ptr0 += 16; ptr1 += 16;
+                sc0 += 1; sc1 += 1;
+                xsc_ptr += 1;
+                xm_u4 += SUBSPACE_U4;
+            }
+
+            acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, 16);
+            acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, 16);
+            #pragma unroll
+            for (int offset = LANES_PER_ROW_16 >> 1; offset >= 1; offset >>= 1) {
+                acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, offset);
+                acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, offset);
+            }
+            if (kw > 0 && is_row_leader) {
+                sh_kred[w][0][rr_lane] = acc0;
+                sh_kred[w][1][rr_lane] = acc1;
+            }
+        } else {
+            v3_pdl_wait_dependents();
+        }
+        __syncthreads();
+        if (active && kw == 0 && is_row_leader) {
+            const int r0 = p0 * TILE_ROWS + rr_lane;
+            if (r0 < out_features) {
+                float tot = acc0;
+                #pragma unroll
+                for (int k = 1; k < K_WARPS; ++k) {
+                    tot += sh_kred[w + k][0][rr_lane];
+                }
+                if (residual_ptr != nullptr) tot += v3_load_typed(residual_ptr, r0, res_dtype_code);
+                v3_store_typed(y_out, r0, tot, out_dtype_code);
+            }
+            const int r1 = (p0 + 1) * TILE_ROWS + rr_lane;
+            if (r1 < out_features) {
+                float tot = acc1;
+                #pragma unroll
+                for (int k = 1; k < K_WARPS; ++k) {
+                    tot += sh_kred[w + k][1][rr_lane];
+                }
+                if (residual_ptr != nullptr) tot += v3_load_typed(residual_ptr, r1, res_dtype_code);
+                v3_store_typed(y_out, r1, tot, out_dtype_code);
+            }
+        }
+        v3_pdl_trigger_launch_completion();
+        return;
+    }
+
+    const int p0 = (static_cast<int>(blockIdx.x) * GEMV_V3_WARPS_PER_BLOCK + w) * ROW_UNROLL;
+    if (p0 >= total_blocks) {
+        v3_pdl_wait_dependents();
+        v3_pdl_trigger_launch_completion();
+        return;
+    }
+
+    if constexpr (ROW_UNROLL == 2) {
+        if (p0 + 1 < total_blocks) {
+            const int64_t base0 = static_cast<int64_t>(p0) * n_groups;
+            const int64_t base1 = base0 + n_groups;
+            const uint2* __restrict__ ptr0 = packed_u2 + base0 * U2_PER_TILE;
+            const uint2* __restrict__ ptr1 = packed_u2 + base1 * U2_PER_TILE;
+            int64_t sc0 = base0;
+            int64_t sc1 = base1;
+            const float* xsc_ptr = x_scales_gmem;
+            const uint4* xm_u4 = x_u4_base;
+            float acc0 = 0.0f;
+            float acc1 = 0.0f;
+            int g = 0;
+
+            if (g + 1 < n_groups) {
+                uint2 c0 = v3_ldg_weight_na_u2(ptr0 + lane);
+                uint2 c1 = v3_ldg_weight_na_u2(ptr1 + lane);
+                v3_pdl_wait_dependents();
+
+                for (; g + 1 < n_groups; g += 2) {
+                    const bool has_next = (g + 3 < n_groups);
+                    uint2 n0 = make_uint2(0u, 0u);
+                    uint2 n1 = make_uint2(0u, 0u);
+                    if (has_next) {
+                        n0 = v3_ldg_weight_na_u2(ptr0 + 32 + lane);
+                        n1 = v3_ldg_weight_na_u2(ptr1 + 32 + lane);
+                    }
+
+                    const uint4 xq = v3_ldg_act_u4(xm_u4);
+                    const float xs = v3_ldg_act_f32(xsc_ptr + half_id) * w_scale_mul;
+                    const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + half_id) * xs;
+                    const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1 + half_id) * xs;
+
+                    const uint32_t prev0 = __shfl_sync(0xFFFFFFFFu, c0.y, prev_in_tile);
+                    int32_t ia0 = v3_b4_lut1k_dot8<L_DEPTH>(
+                        prev0, c0.x, xq.x, xq.y, b_off, shift_q6, shift_q7, depth_bits, state_lut_u8, 0);
+                    ia0 = v3_b4_lut1k_dot8<L_DEPTH>(
+                        c0.x, c0.y, xq.z, xq.w, b_off, shift_q6, shift_q7, depth_bits, state_lut_u8, ia0);
+                    acc0 = fmaf(static_cast<float>(ia0), s0, acc0);
+
+                    const uint32_t prev1 = __shfl_sync(0xFFFFFFFFu, c1.y, prev_in_tile);
+                    int32_t ia1 = v3_b4_lut1k_dot8<L_DEPTH>(
+                        prev1, c1.x, xq.x, xq.y, b_off, shift_q6, shift_q7, depth_bits, state_lut_u8, 0);
+                    ia1 = v3_b4_lut1k_dot8<L_DEPTH>(
+                        c1.x, c1.y, xq.z, xq.w, b_off, shift_q6, shift_q7, depth_bits, state_lut_u8, ia1);
+                    acc1 = fmaf(static_cast<float>(ia1), s1, acc1);
+
+                    c0 = n0; c1 = n1;
+                    ptr0 += 32; ptr1 += 32;
+                    sc0 += 2; sc1 += 2;
+                    xsc_ptr += 2;
+                    xm_u4 += 2 * SUBSPACE_U4;
+                }
+            } else {
+                v3_pdl_wait_dependents();
+            }
+
+            for (; g < n_groups; ++g) {
+                const uint2 w0 = (lane < 16) ? v3_ldg_weight_na_u2(ptr0 + lane) : make_uint2(0u, 0u);
+                const uint2 w1 = (lane < 16) ? v3_ldg_weight_na_u2(ptr1 + lane) : make_uint2(0u, 0u);
+                const uint32_t prev0 = __shfl_sync(0xFFFFFFFFu, w0.y, prev_in_tile);
+                const uint32_t prev1 = __shfl_sync(0xFFFFFFFFu, w1.y, prev_in_tile);
+                if (half_id == 0) {
+                    const uint4 xq = v3_ldg_act_u4(xm_u4);
+                    const float xs = v3_ldg_act_f32(xsc_ptr) * w_scale_mul;
+                    const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0) * xs;
+                    const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1) * xs;
+
+                    int32_t ia0 = v3_b4_lut1k_dot8<L_DEPTH>(
+                        prev0, w0.x, xq.x, xq.y, b_off, shift_q6, shift_q7, depth_bits, state_lut_u8, 0);
+                    ia0 = v3_b4_lut1k_dot8<L_DEPTH>(
+                        w0.x, w0.y, xq.z, xq.w, b_off, shift_q6, shift_q7, depth_bits, state_lut_u8, ia0);
+                    acc0 = fmaf(static_cast<float>(ia0), s0, acc0);
+
+                    int32_t ia1 = v3_b4_lut1k_dot8<L_DEPTH>(
+                        prev1, w1.x, xq.x, xq.y, b_off, shift_q6, shift_q7, depth_bits, state_lut_u8, 0);
+                    ia1 = v3_b4_lut1k_dot8<L_DEPTH>(
+                        w1.x, w1.y, xq.z, xq.w, b_off, shift_q6, shift_q7, depth_bits, state_lut_u8, ia1);
+                    acc1 = fmaf(static_cast<float>(ia1), s1, acc1);
+                }
+                ptr0 += 16; ptr1 += 16;
+                sc0 += 1; sc1 += 1;
+                xsc_ptr += 1;
+                xm_u4 += SUBSPACE_U4;
+            }
+
+            acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, 16);
+            acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, 16);
+            #pragma unroll
+            for (int offset = LANES_PER_ROW_16 >> 1; offset >= 1; offset >>= 1) {
+                acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, offset);
+                acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, offset);
+            }
+            if (is_row_leader) {
+                const int r0 = p0 * TILE_ROWS + rr_lane;
+                if (r0 < out_features) {
+                    float tot = acc0;
+                    if (residual_ptr != nullptr) tot += v3_load_typed(residual_ptr, r0, res_dtype_code);
+                    v3_store_typed(y_out, r0, tot, out_dtype_code);
+                }
+                const int r1 = (p0 + 1) * TILE_ROWS + rr_lane;
+                if (r1 < out_features) {
+                    float tot = acc1;
+                    if (residual_ptr != nullptr) tot += v3_load_typed(residual_ptr, r1, res_dtype_code);
+                    v3_store_typed(y_out, r1, tot, out_dtype_code);
+                }
+            }
+            v3_pdl_trigger_launch_completion();
+            return;
+        }
+    }
+
+    const int64_t base0 = static_cast<int64_t>(p0) * n_groups;
+    const uint2* __restrict__ ptr0 = packed_u2 + base0 * U2_PER_TILE;
+    int64_t sc0 = base0;
+    const float* xsc_ptr = x_scales_gmem;
+    const uint4* xm_u4 = x_u4_base;
+    float acc0 = 0.0f;
+    int g = 0;
+
+    if (g + 1 < n_groups) {
+        uint2 c0 = v3_ldg_weight_na_u2(ptr0 + lane);
+        v3_pdl_wait_dependents();
+
+        for (; g + 1 < n_groups; g += 2) {
+            const bool has_next = (g + 3 < n_groups);
+            uint2 n0 = make_uint2(0u, 0u);
+            if (has_next) {
+                n0 = v3_ldg_weight_na_u2(ptr0 + 32 + lane);
+            }
+
+            const uint4 xq = v3_ldg_act_u4(xm_u4);
+            const float xs = v3_ldg_act_f32(xsc_ptr + half_id) * w_scale_mul;
+            const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + half_id) * xs;
+
+            const uint32_t prev0 = __shfl_sync(0xFFFFFFFFu, c0.y, prev_in_tile);
+            int32_t ia0 = v3_b4_lut1k_dot8<L_DEPTH>(
+                prev0, c0.x, xq.x, xq.y, b_off, shift_q6, shift_q7, depth_bits, state_lut_u8, 0);
+            ia0 = v3_b4_lut1k_dot8<L_DEPTH>(
+                c0.x, c0.y, xq.z, xq.w, b_off, shift_q6, shift_q7, depth_bits, state_lut_u8, ia0);
+            acc0 = fmaf(static_cast<float>(ia0), s0, acc0);
+
+            c0 = n0;
+            ptr0 += 32;
+            sc0 += 2;
+            xsc_ptr += 2;
+            xm_u4 += 2 * SUBSPACE_U4;
+        }
+    } else {
+        v3_pdl_wait_dependents();
+    }
+
+    for (; g < n_groups; ++g) {
+        const uint2 w0 = (lane < 16) ? v3_ldg_weight_na_u2(ptr0 + lane) : make_uint2(0u, 0u);
+        const uint32_t prev0 = __shfl_sync(0xFFFFFFFFu, w0.y, prev_in_tile);
+        if (half_id == 0) {
+            const uint4 xq = v3_ldg_act_u4(xm_u4);
+            const float xs = v3_ldg_act_f32(xsc_ptr) * w_scale_mul;
+            const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0) * xs;
+
+            int32_t ia0 = v3_b4_lut1k_dot8<L_DEPTH>(
+                prev0, w0.x, xq.x, xq.y, b_off, shift_q6, shift_q7, depth_bits, state_lut_u8, 0);
+            ia0 = v3_b4_lut1k_dot8<L_DEPTH>(
+                w0.x, w0.y, xq.z, xq.w, b_off, shift_q6, shift_q7, depth_bits, state_lut_u8, ia0);
+            acc0 = fmaf(static_cast<float>(ia0), s0, acc0);
+        }
+        ptr0 += 16;
+        sc0 += 1;
+        xsc_ptr += 1;
+        xm_u4 += SUBSPACE_U4;
+    }
+
+    acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, 16);
+    #pragma unroll
+    for (int offset = LANES_PER_ROW_16 >> 1; offset >= 1; offset >>= 1) {
+        acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, offset);
+    }
+    if (is_row_leader) {
+        const int r0 = p0 * TILE_ROWS + rr_lane;
+        if (r0 < out_features) {
+            float tot = acc0;
+            if (residual_ptr != nullptr) tot += v3_load_typed(residual_ptr, r0, res_dtype_code);
+            v3_store_typed(y_out, r0, tot, out_dtype_code);
+        }
+    }
+    v3_pdl_trigger_launch_completion();
 }
 
 template <int SUBSPACE_DIM, int BITS, int MIN_BLOCKS, bool SCALES_FP16, int ROW_UNROLL, int K_WARPS = 1, int L_DEPTH = 0>
@@ -2380,14 +3646,86 @@ static inline void v3_prefer_smem_carveout_once(cudaStream_t stream, int carveou
     }
 }
 
+template <int SUBSPACE_DIM, bool SCALES_FP16, int ROW_UNROLL, int K_WARPS, int L_DEPTH>
+static inline void v3_prefer_b4_alu_carveout_once(cudaStream_t stream) {
+    static bool configured = false;
+    if (!configured) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
+            cap == cudaStreamCaptureStatusNone) {
+            cudaFuncSetAttribute(
+                trellis_gemv_v3_i8_b4_alu_kernel<SUBSPACE_DIM, SCALES_FP16, ROW_UNROLL, K_WARPS, L_DEPTH>,
+                cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+            configured = true;
+        }
+    }
+}
+
+template <int SUBSPACE_DIM, bool SCALES_FP16, int ROW_UNROLL, int K_WARPS, int L_DEPTH>
+static inline void v3_prefer_b4_lut1k_carveout_once(cudaStream_t stream) {
+    static bool configured = false;
+    if (!configured) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
+            cap == cudaStreamCaptureStatusNone) {
+            cudaFuncSetAttribute(
+                trellis_gemv_v3_i8_b4_lut1k_kernel<SUBSPACE_DIM, SCALES_FP16, ROW_UNROLL, K_WARPS, L_DEPTH>,
+                cudaFuncAttributePreferredSharedMemoryCarveout, 15);
+            configured = true;
+        }
+    }
+}
+
+enum class V3B4Mode {
+    AUTO = 0,
+    ALU = 1,
+    LUT1K = 2,
+    PAIR32 = 3,
+};
+
+static inline V3B4Mode v3_get_b4_mode() {
+    static const V3B4Mode mode = []() {
+        const char* env = std::getenv("LOOM_B4_MODE");
+        if (env == nullptr || env[0] == '\0' || std::strcmp(env, "auto") == 0) {
+            return V3B4Mode::AUTO;
+        }
+        if (std::strcmp(env, "alu") == 0) return V3B4Mode::ALU;
+        if (std::strcmp(env, "lut1k") == 0) return V3B4Mode::LUT1K;
+        if (std::strcmp(env, "pair32") == 0) return V3B4Mode::PAIR32;
+        return V3B4Mode::AUTO;
+    }();
+    return mode;
+}
+
+static inline V3B4Mode v3_resolve_b4_path(int eff_sm, int trellis_depth, bool ih4_valid) {
+    const V3B4Mode req = v3_get_b4_mode();
+    if (req == V3B4Mode::ALU) {
+        return (ih4_valid && trellis_depth == 10) ? V3B4Mode::ALU : V3B4Mode::LUT1K;
+    }
+    if (req == V3B4Mode::LUT1K) {
+        return V3B4Mode::LUT1K;
+    }
+    if (req == V3B4Mode::PAIR32) {
+        return V3B4Mode::PAIR32;
+    }
+    if (eff_sm >= 100) {
+        return (ih4_valid && trellis_depth == 10) ? V3B4Mode::ALU : V3B4Mode::LUT1K;
+    }
+    return V3B4Mode::PAIR32;
+}
+
 static inline int v3_balanced_persistent_grid(int work_ctas, int eff_sm, int max_mult) {
     const int cap = eff_sm * max_mult;
     if (work_ctas <= cap) return work_ctas;
-    const int min_iters = (work_ctas + cap - 1) / cap;
+    const int min_m = (max_mult >= 4) ? 3 : 2;
     int best_gx = cap;
-    for (int m = max_mult; m >= 2; --m) {
+    int best_load = max_mult * ((work_ctas + cap - 1) / cap);
+    for (int m = max_mult - 1; m >= min_m; --m) {
         const int cand = eff_sm * m;
-        if ((work_ctas + cand - 1) / cand == min_iters) {
+        const int iters = (work_ctas + cand - 1) / cand;
+        const int load = m * iters;
+        if (load < best_load) {
+            best_load = load;
             best_gx = cand;
         }
     }
@@ -2398,12 +3736,16 @@ template <int SUBSPACE_DIM, bool SCALES_FP16, int L_DEPTH>
 static void dispatch_trellis_gemv_v3_i8_bits_l(
     int total_blocks,
     int sm_count,
+    bool use_pdl,
+    V3B4Mode b4_path,
+    uint32_t ih4_mult,
     const uint2* x_i8_gmem,
     const float* x_scales_gmem,
     const uint32_t* packed_u32,
     const void* tile_scales,
     const float* lut_f32,
     const uint16_t* pair_lut_gmem,
+    const uint8_t* state_lut_gmem,
     const void* res_ptr,
     void* y_out,
     int out_features,
@@ -2423,116 +3765,197 @@ static void dispatch_trellis_gemv_v3_i8_bits_l(
     const int kw4_ctas = total_blocks >> 1;
     const bool use_kw2 = (total_blocks > kw4_max_blocks) && (total_blocks <= kw2_max_blocks) && ((total_blocks & 1) == 0) && (n_groups >= 16);
     const int kw2_ctas = ((total_blocks >> 1) + 1) >> 1;
+    const dim3 block(GEMV_V3_BLOCK_THREADS, 1u, 1u);
+
     if (bits == 2) {
-        // 8 KB uint16_t pair_smem (L=10) -> 6 CTAs/SM = 48.75 KB <= 64 KB SMEM, leaving 64 KB L1 for x_i8!
+        // 8 KB uint16_t pair_smem (L=10), carveout=50% (64 KB SMEM / 64 KB L1), MIN_BLOCKS=4
+        // for zero register spills while dynamic balanced grid sizing eliminates wave tails.
         const size_t smem = (static_cast<size_t>(1) << (trellis_depth + 2)) * sizeof(uint16_t);
         if (use_kw4) {
-            v3_prefer_smem_carveout_once<SUBSPACE_DIM, 2, 6, SCALES_FP16, 2, 4, L_DEPTH>(stream, 50);
+            v3_prefer_smem_carveout_once<SUBSPACE_DIM, 2, 4, SCALES_FP16, 2, 4, L_DEPTH>(stream, 50);
             const int gx = v3_balanced_persistent_grid(kw4_ctas, eff_sm, 6);
-            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 2, 6, SCALES_FP16, 2, 4, L_DEPTH>
-                <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), GEMV_V3_BLOCK_THREADS, smem, stream>>>(
-                    x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
-                    out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
+            v3_launch_pdl(
+                trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 2, 4, SCALES_FP16, 2, 4, L_DEPTH>,
+                dim3(static_cast<unsigned int>(gx), 1u, 1u), block, smem, stream, use_pdl,
+                x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
+                out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
         } else if (use_kw2) {
-            v3_prefer_smem_carveout_once<SUBSPACE_DIM, 2, 6, SCALES_FP16, 2, 2, L_DEPTH>(stream, 50);
+            v3_prefer_smem_carveout_once<SUBSPACE_DIM, 2, 4, SCALES_FP16, 2, 2, L_DEPTH>(stream, 50);
             const int gx = v3_balanced_persistent_grid(kw2_ctas, eff_sm, 6);
-            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 2, 6, SCALES_FP16, 2, 2, L_DEPTH>
-                <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), GEMV_V3_BLOCK_THREADS, smem, stream>>>(
-                    x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
-                    out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
+            v3_launch_pdl(
+                trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 2, 4, SCALES_FP16, 2, 2, L_DEPTH>,
+                dim3(static_cast<unsigned int>(gx), 1u, 1u), block, smem, stream, use_pdl,
+                x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
+                out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
         } else if (total_blocks > 2048) {
-            v3_prefer_smem_carveout_once<SUBSPACE_DIM, 2, 6, SCALES_FP16, 2, 1, L_DEPTH>(stream, 50);
+            v3_prefer_smem_carveout_once<SUBSPACE_DIM, 2, 4, SCALES_FP16, 2, 1, L_DEPTH>(stream, 50);
             const int gx = v3_balanced_persistent_grid(pair_ctas, eff_sm, 6);
-            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 2, 6, SCALES_FP16, 2, 1, L_DEPTH>
-                <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), GEMV_V3_BLOCK_THREADS, smem, stream>>>(
-                    x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
-                    out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
+            v3_launch_pdl(
+                trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 2, 4, SCALES_FP16, 2, 1, L_DEPTH>,
+                dim3(static_cast<unsigned int>(gx), 1u, 1u), block, smem, stream, use_pdl,
+                x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
+                out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
         } else {
-            v3_prefer_smem_carveout_once<SUBSPACE_DIM, 2, 6, SCALES_FP16, 1, 1, L_DEPTH>(stream, 50);
+            v3_prefer_smem_carveout_once<SUBSPACE_DIM, 2, 4, SCALES_FP16, 1, 1, L_DEPTH>(stream, 50);
             const int gx = v3_balanced_persistent_grid(total_ctas, eff_sm, 6);
-            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 2, 6, SCALES_FP16, 1, 1, L_DEPTH>
-                <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), GEMV_V3_BLOCK_THREADS, smem, stream>>>(
-                    x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
-                    out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
+            v3_launch_pdl(
+                trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 2, 4, SCALES_FP16, 1, 1, L_DEPTH>,
+                dim3(static_cast<unsigned int>(gx), 1u, 1u), block, smem, stream, use_pdl,
+                x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
+                out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
         }
     } else if (bits == 3) {
-        // 16 KB SMEM/CTA -> 4 CTAs/SM = 64.5 KB SMEM (100 KB carveout + 35.5 KB L1 headroom) with ROW_UNROLL=2 + K_WARPS.
         const size_t smem = (static_cast<size_t>(1) << (trellis_depth + 3)) * sizeof(uint16_t);
         if (use_kw4) {
             v3_prefer_smem_carveout_once<SUBSPACE_DIM, 3, 4, SCALES_FP16, 2, 4, L_DEPTH>(stream, 100);
             const int gx = v3_balanced_persistent_grid(kw4_ctas, eff_sm, 4);
-            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 3, 4, SCALES_FP16, 2, 4, L_DEPTH>
-                <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), GEMV_V3_BLOCK_THREADS, smem, stream>>>(
-                    x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
-                    out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
+            v3_launch_pdl(
+                trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 3, 4, SCALES_FP16, 2, 4, L_DEPTH>,
+                dim3(static_cast<unsigned int>(gx), 1u, 1u), block, smem, stream, use_pdl,
+                x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
+                out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
         } else if (use_kw2) {
             v3_prefer_smem_carveout_once<SUBSPACE_DIM, 3, 4, SCALES_FP16, 2, 2, L_DEPTH>(stream, 100);
             const int gx = v3_balanced_persistent_grid(kw2_ctas, eff_sm, 4);
-            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 3, 4, SCALES_FP16, 2, 2, L_DEPTH>
-                <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), GEMV_V3_BLOCK_THREADS, smem, stream>>>(
-                    x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
-                    out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
+            v3_launch_pdl(
+                trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 3, 4, SCALES_FP16, 2, 2, L_DEPTH>,
+                dim3(static_cast<unsigned int>(gx), 1u, 1u), block, smem, stream, use_pdl,
+                x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
+                out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
         } else if (total_blocks > 2048) {
             v3_prefer_smem_carveout_once<SUBSPACE_DIM, 3, 4, SCALES_FP16, 2, 1, L_DEPTH>(stream, 100);
             const int gx = v3_balanced_persistent_grid(pair_ctas, eff_sm, 4);
-            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 3, 4, SCALES_FP16, 2, 1, L_DEPTH>
-                <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), GEMV_V3_BLOCK_THREADS, smem, stream>>>(
-                    x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
-                    out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
+            v3_launch_pdl(
+                trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 3, 4, SCALES_FP16, 2, 1, L_DEPTH>,
+                dim3(static_cast<unsigned int>(gx), 1u, 1u), block, smem, stream, use_pdl,
+                x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
+                out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
         } else {
             v3_prefer_smem_carveout_once<SUBSPACE_DIM, 3, 5, SCALES_FP16, 1, 1, L_DEPTH>(stream, 100);
             const int gx = v3_balanced_persistent_grid(total_ctas, eff_sm, 5);
-            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 3, 5, SCALES_FP16, 1, 1, L_DEPTH>
-                <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), GEMV_V3_BLOCK_THREADS, smem, stream>>>(
-                    x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
-                    out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
+            v3_launch_pdl(
+                trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 3, 5, SCALES_FP16, 1, 1, L_DEPTH>,
+                dim3(static_cast<unsigned int>(gx), 1u, 1u), block, smem, stream, use_pdl,
+                x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
+                out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
+        }
+    } else if (b4_path == V3B4Mode::ALU) {
+        const uint4* x_i8_u4 = reinterpret_cast<const uint4*>(x_i8_gmem);
+        const uint2* packed_u2 = reinterpret_cast<const uint2*>(packed_u32);
+        if (use_kw4) {
+            v3_prefer_b4_alu_carveout_once<SUBSPACE_DIM, SCALES_FP16, 2, 4, L_DEPTH>(stream);
+            v3_launch_pdl(
+                trellis_gemv_v3_i8_b4_alu_kernel<SUBSPACE_DIM, SCALES_FP16, 2, 4, L_DEPTH>,
+                dim3(static_cast<unsigned int>(kw4_ctas), 1u, 1u), block, 0, stream, use_pdl,
+                x_i8_u4, x_scales_gmem, packed_u2, tile_scales, lut_f32, res_ptr, y_out,
+                out_features, padded_in, trellis_depth, ih4_mult, res_dtype_code, out_dtype_code);
+        } else if (use_kw2) {
+            v3_prefer_b4_alu_carveout_once<SUBSPACE_DIM, SCALES_FP16, 2, 2, L_DEPTH>(stream);
+            v3_launch_pdl(
+                trellis_gemv_v3_i8_b4_alu_kernel<SUBSPACE_DIM, SCALES_FP16, 2, 2, L_DEPTH>,
+                dim3(static_cast<unsigned int>(kw2_ctas), 1u, 1u), block, 0, stream, use_pdl,
+                x_i8_u4, x_scales_gmem, packed_u2, tile_scales, lut_f32, res_ptr, y_out,
+                out_features, padded_in, trellis_depth, ih4_mult, res_dtype_code, out_dtype_code);
+        } else if (total_blocks > 2048) {
+            v3_prefer_b4_alu_carveout_once<SUBSPACE_DIM, SCALES_FP16, 2, 1, L_DEPTH>(stream);
+            v3_launch_pdl(
+                trellis_gemv_v3_i8_b4_alu_kernel<SUBSPACE_DIM, SCALES_FP16, 2, 1, L_DEPTH>,
+                dim3(static_cast<unsigned int>(pair_ctas), 1u, 1u), block, 0, stream, use_pdl,
+                x_i8_u4, x_scales_gmem, packed_u2, tile_scales, lut_f32, res_ptr, y_out,
+                out_features, padded_in, trellis_depth, ih4_mult, res_dtype_code, out_dtype_code);
+        } else {
+            v3_prefer_b4_alu_carveout_once<SUBSPACE_DIM, SCALES_FP16, 1, 1, L_DEPTH>(stream);
+            v3_launch_pdl(
+                trellis_gemv_v3_i8_b4_alu_kernel<SUBSPACE_DIM, SCALES_FP16, 1, 1, L_DEPTH>,
+                dim3(static_cast<unsigned int>(total_ctas), 1u, 1u), block, 0, stream, use_pdl,
+                x_i8_u4, x_scales_gmem, packed_u2, tile_scales, lut_f32, res_ptr, y_out,
+                out_features, padded_in, trellis_depth, ih4_mult, res_dtype_code, out_dtype_code);
+        }
+    } else if (b4_path == V3B4Mode::LUT1K) {
+        const uint4* x_i8_u4 = reinterpret_cast<const uint4*>(x_i8_gmem);
+        const uint2* packed_u2 = reinterpret_cast<const uint2*>(packed_u32);
+        if (use_kw4) {
+            v3_prefer_b4_lut1k_carveout_once<SUBSPACE_DIM, SCALES_FP16, 2, 4, L_DEPTH>(stream);
+            v3_launch_pdl(
+                trellis_gemv_v3_i8_b4_lut1k_kernel<SUBSPACE_DIM, SCALES_FP16, 2, 4, L_DEPTH>,
+                dim3(static_cast<unsigned int>(kw4_ctas), 1u, 1u), block, 0, stream, use_pdl,
+                x_i8_u4, x_scales_gmem, packed_u2, tile_scales, lut_f32, state_lut_gmem, res_ptr, y_out,
+                out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
+        } else if (use_kw2) {
+            v3_prefer_b4_lut1k_carveout_once<SUBSPACE_DIM, SCALES_FP16, 2, 2, L_DEPTH>(stream);
+            v3_launch_pdl(
+                trellis_gemv_v3_i8_b4_lut1k_kernel<SUBSPACE_DIM, SCALES_FP16, 2, 2, L_DEPTH>,
+                dim3(static_cast<unsigned int>(kw2_ctas), 1u, 1u), block, 0, stream, use_pdl,
+                x_i8_u4, x_scales_gmem, packed_u2, tile_scales, lut_f32, state_lut_gmem, res_ptr, y_out,
+                out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
+        } else if (total_blocks > 2048) {
+            v3_prefer_b4_lut1k_carveout_once<SUBSPACE_DIM, SCALES_FP16, 2, 1, L_DEPTH>(stream);
+            v3_launch_pdl(
+                trellis_gemv_v3_i8_b4_lut1k_kernel<SUBSPACE_DIM, SCALES_FP16, 2, 1, L_DEPTH>,
+                dim3(static_cast<unsigned int>(pair_ctas), 1u, 1u), block, 0, stream, use_pdl,
+                x_i8_u4, x_scales_gmem, packed_u2, tile_scales, lut_f32, state_lut_gmem, res_ptr, y_out,
+                out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
+        } else {
+            v3_prefer_b4_lut1k_carveout_once<SUBSPACE_DIM, SCALES_FP16, 1, 1, L_DEPTH>(stream);
+            v3_launch_pdl(
+                trellis_gemv_v3_i8_b4_lut1k_kernel<SUBSPACE_DIM, SCALES_FP16, 1, 1, L_DEPTH>,
+                dim3(static_cast<unsigned int>(total_ctas), 1u, 1u), block, 0, stream, use_pdl,
+                x_i8_u4, x_scales_gmem, packed_u2, tile_scales, lut_f32, state_lut_gmem, res_ptr, y_out,
+                out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
         }
     } else {
-        // bits == 4: 32 KB pair_smem (L=10) -> 3 CTAs/SM fit in 100 KB SMEM!
+        // bits == 4 pair32 fallback (default for eff_sm < 100 or LOOM_B4_MODE=pair32)
         const size_t smem = (static_cast<size_t>(1) << (trellis_depth + 4)) * sizeof(uint16_t);
         if (use_kw4) {
             v3_prefer_smem_carveout_once<SUBSPACE_DIM, 4, 3, SCALES_FP16, 2, 4, L_DEPTH>(stream, 100);
             const int gx = v3_balanced_persistent_grid(kw4_ctas, eff_sm, 3);
-            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 4, 3, SCALES_FP16, 2, 4, L_DEPTH>
-                <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), GEMV_V3_BLOCK_THREADS, smem, stream>>>(
-                    x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
-                    out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
+            v3_launch_pdl(
+                trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 4, 3, SCALES_FP16, 2, 4, L_DEPTH>,
+                dim3(static_cast<unsigned int>(gx), 1u, 1u), block, smem, stream, use_pdl,
+                x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
+                out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
         } else if (use_kw2) {
             v3_prefer_smem_carveout_once<SUBSPACE_DIM, 4, 3, SCALES_FP16, 2, 2, L_DEPTH>(stream, 100);
             const int gx = v3_balanced_persistent_grid(kw2_ctas, eff_sm, 3);
-            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 4, 3, SCALES_FP16, 2, 2, L_DEPTH>
-                <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), GEMV_V3_BLOCK_THREADS, smem, stream>>>(
-                    x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
-                    out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
+            v3_launch_pdl(
+                trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 4, 3, SCALES_FP16, 2, 2, L_DEPTH>,
+                dim3(static_cast<unsigned int>(gx), 1u, 1u), block, smem, stream, use_pdl,
+                x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
+                out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
         } else if (total_blocks > 2048) {
             v3_prefer_smem_carveout_once<SUBSPACE_DIM, 4, 3, SCALES_FP16, 2, 1, L_DEPTH>(stream, 100);
             const int gx = v3_balanced_persistent_grid(pair_ctas, eff_sm, 3);
-            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 4, 3, SCALES_FP16, 2, 1, L_DEPTH>
-                <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), GEMV_V3_BLOCK_THREADS, smem, stream>>>(
-                    x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
-                    out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
+            v3_launch_pdl(
+                trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 4, 3, SCALES_FP16, 2, 1, L_DEPTH>,
+                dim3(static_cast<unsigned int>(gx), 1u, 1u), block, smem, stream, use_pdl,
+                x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
+                out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
         } else {
             v3_prefer_smem_carveout_once<SUBSPACE_DIM, 4, 3, SCALES_FP16, 1, 1, L_DEPTH>(stream, 100);
             const int gx = v3_balanced_persistent_grid(total_ctas, eff_sm, 3);
-            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 4, 3, SCALES_FP16, 1, 1, L_DEPTH>
-                <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), GEMV_V3_BLOCK_THREADS, smem, stream>>>(
-                    x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
-                    out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
+            v3_launch_pdl(
+                trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 4, 3, SCALES_FP16, 1, 1, L_DEPTH>,
+                dim3(static_cast<unsigned int>(gx), 1u, 1u), block, smem, stream, use_pdl,
+                x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
+                out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
         }
     }
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 template <int SUBSPACE_DIM, bool SCALES_FP16>
 static void dispatch_trellis_gemv_v3_i8_bits(
     int total_blocks,
     int sm_count,
+    bool use_pdl,
+    V3B4Mode b4_path,
+    uint32_t ih4_mult,
     const uint2* x_i8_gmem,
     const float* x_scales_gmem,
     const uint32_t* packed_u32,
     const void* tile_scales,
     const float* lut_f32,
     const uint16_t* pair_lut_gmem,
+    const uint8_t* state_lut_gmem,
     const void* res_ptr,
     void* y_out,
     int out_features,
@@ -2544,13 +3967,15 @@ static void dispatch_trellis_gemv_v3_i8_bits(
     cudaStream_t stream) {
     if (trellis_depth == 10) {
         dispatch_trellis_gemv_v3_i8_bits_l<SUBSPACE_DIM, SCALES_FP16, 10>(
-            total_blocks, sm_count, x_i8_gmem, x_scales_gmem, packed_u32, tile_scales,
-            lut_f32, pair_lut_gmem, res_ptr, y_out, out_features, padded_in,
+            total_blocks, sm_count, use_pdl, b4_path, ih4_mult,
+            x_i8_gmem, x_scales_gmem, packed_u32, tile_scales,
+            lut_f32, pair_lut_gmem, state_lut_gmem, res_ptr, y_out, out_features, padded_in,
             bits, trellis_depth, res_dtype_code, out_dtype_code, stream);
     } else {
         dispatch_trellis_gemv_v3_i8_bits_l<SUBSPACE_DIM, SCALES_FP16, 0>(
-            total_blocks, sm_count, x_i8_gmem, x_scales_gmem, packed_u32, tile_scales,
-            lut_f32, pair_lut_gmem, res_ptr, y_out, out_features, padded_in,
+            total_blocks, sm_count, use_pdl, b4_path, ih4_mult,
+            x_i8_gmem, x_scales_gmem, packed_u32, tile_scales,
+            lut_f32, pair_lut_gmem, state_lut_gmem, res_ptr, y_out, out_features, padded_in,
             bits, trellis_depth, res_dtype_code, out_dtype_code, stream);
     }
 }
@@ -2584,8 +4009,14 @@ torch::Tensor loom_cuda_trellis_gemv_v3_i8_preq(
 
     c10::cuda::CUDAGuard device_guard(x_i8.device());
     auto xi_c = x_i8.contiguous();
+    if ((reinterpret_cast<uintptr_t>(xi_c.data_ptr<int8_t>()) & 15u) != 0u) {
+        xi_c = xi_c.clone();
+    }
     auto xs_c = x_scales.contiguous();
     auto packed_c = packed.contiguous();
+    if (bits == 4 && ((reinterpret_cast<uintptr_t>(packed_c.data_ptr<uint8_t>()) & 7u) != 0u)) {
+        packed_c = packed_c.clone();
+    }
     auto scales_c = tile_scales.contiguous();
     auto lut_c = lut_f32.contiguous();
 
@@ -2608,11 +4039,28 @@ torch::Tensor loom_cuda_trellis_gemv_v3_i8_preq(
     const int64_t tile_rows = 256 / subspace_dim;
     const int64_t total_blocks = (out_features + tile_rows - 1) / tile_rows;
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-    const int sm_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    const cudaDeviceProp* dev_prop = at::cuda::getCurrentDeviceProperties();
+    const int sm_count = dev_prop->multiProcessorCount;
+    const int eff_sm = (sm_count > 0) ? sm_count : 58;
+    const bool use_pdl = v3_device_supports_pdl(dev_prop->major);
     const uint32_t a0_u32 = static_cast<uint32_t>(a0 & 0xFFFF);
     const uint32_t a1_u32 = static_cast<uint32_t>(a1 & 0xFFFF);
-    const uint16_t* pair_lut = v3_get_pair_lut_u16(
-        lut_c, static_cast<int>(bits), static_cast<int>(trellis_depth), a0_u32, a1_u32, stream);
+    const uint32_t ih4_mult = (a1_u32 << 16) | a0_u32;
+    const bool ih4_valid = (ih4_mult == 0x165667B1u);
+    const V3B4Mode b4_path = (bits == 4)
+        ? v3_resolve_b4_path(eff_sm, static_cast<int>(trellis_depth), ih4_valid)
+        : V3B4Mode::PAIR32;
+
+    const uint16_t* pair_lut = nullptr;
+    const uint8_t* state_lut = nullptr;
+    if (bits != 4 || b4_path == V3B4Mode::PAIR32) {
+        pair_lut = v3_get_pair_lut_u16(
+            lut_c, static_cast<int>(bits), static_cast<int>(trellis_depth), a0_u32, a1_u32, stream);
+    } else if (b4_path == V3B4Mode::LUT1K) {
+        state_lut = v3_get_state_lut_u8(
+            lut_c, static_cast<int>(trellis_depth), a0_u32, a1_u32, stream);
+    }
+
     const uint32_t* packed_u32 =
         reinterpret_cast<const uint32_t*>(packed_c.data_ptr<uint8_t>());
     const uint2* x_i8_u2 = reinterpret_cast<const uint2*>(xi_c.data_ptr<int8_t>());
@@ -2620,15 +4068,17 @@ torch::Tensor loom_cuda_trellis_gemv_v3_i8_preq(
     if (subspace_dim == 128) {
         if (scales_fp16) {
             dispatch_trellis_gemv_v3_i8_bits<128, true>(
-                static_cast<int>(total_blocks), sm_count,
-                x_i8_u2, xs_c.data_ptr<float>(), packed_u32, scales_c.data_ptr(), lut_c.data_ptr<float>(), pair_lut,
+                static_cast<int>(total_blocks), sm_count, use_pdl, b4_path, ih4_mult,
+                x_i8_u2, xs_c.data_ptr<float>(), packed_u32, scales_c.data_ptr(),
+                lut_c.data_ptr<float>(), pair_lut, state_lut,
                 res_ptr, y_out.data_ptr(), static_cast<int>(out_features),
                 static_cast<int>(padded_in), static_cast<int>(bits), static_cast<int>(trellis_depth),
                 res_dtype_code, static_cast<int>(out_dtype_code), stream);
         } else {
             dispatch_trellis_gemv_v3_i8_bits<128, false>(
-                static_cast<int>(total_blocks), sm_count,
-                x_i8_u2, xs_c.data_ptr<float>(), packed_u32, scales_c.data_ptr(), lut_c.data_ptr<float>(), pair_lut,
+                static_cast<int>(total_blocks), sm_count, use_pdl, b4_path, ih4_mult,
+                x_i8_u2, xs_c.data_ptr<float>(), packed_u32, scales_c.data_ptr(),
+                lut_c.data_ptr<float>(), pair_lut, state_lut,
                 res_ptr, y_out.data_ptr(), static_cast<int>(out_features),
                 static_cast<int>(padded_in), static_cast<int>(bits), static_cast<int>(trellis_depth),
                 res_dtype_code, static_cast<int>(out_dtype_code), stream);
@@ -2636,15 +4086,17 @@ torch::Tensor loom_cuda_trellis_gemv_v3_i8_preq(
     } else {
         if (scales_fp16) {
             dispatch_trellis_gemv_v3_i8_bits<64, true>(
-                static_cast<int>(total_blocks), sm_count,
-                x_i8_u2, xs_c.data_ptr<float>(), packed_u32, scales_c.data_ptr(), lut_c.data_ptr<float>(), pair_lut,
+                static_cast<int>(total_blocks), sm_count, use_pdl, b4_path, ih4_mult,
+                x_i8_u2, xs_c.data_ptr<float>(), packed_u32, scales_c.data_ptr(),
+                lut_c.data_ptr<float>(), pair_lut, state_lut,
                 res_ptr, y_out.data_ptr(), static_cast<int>(out_features),
                 static_cast<int>(padded_in), static_cast<int>(bits), static_cast<int>(trellis_depth),
                 res_dtype_code, static_cast<int>(out_dtype_code), stream);
         } else {
             dispatch_trellis_gemv_v3_i8_bits<64, false>(
-                static_cast<int>(total_blocks), sm_count,
-                x_i8_u2, xs_c.data_ptr<float>(), packed_u32, scales_c.data_ptr(), lut_c.data_ptr<float>(), pair_lut,
+                static_cast<int>(total_blocks), sm_count, use_pdl, b4_path, ih4_mult,
+                x_i8_u2, xs_c.data_ptr<float>(), packed_u32, scales_c.data_ptr(),
+                lut_c.data_ptr<float>(), pair_lut, state_lut,
                 res_ptr, y_out.data_ptr(), static_cast<int>(out_features),
                 static_cast<int>(padded_in), static_cast<int>(bits), static_cast<int>(trellis_depth),
                 res_dtype_code, static_cast<int>(out_dtype_code), stream);
@@ -4148,55 +5600,54 @@ __global__ void bhsd_to_fwht_kernel(
     const int warps_per_blk = static_cast<int>(blockDim.x) >> 5;
     const int64_t grp_global =
         static_cast<int64_t>(blockIdx.x) * warps_per_blk + warp_in_blk;
-    if (grp_global >= total_groups) {
-        return;
-    }
+    if (grp_global < total_groups) {
+        const int64_t bm = grp_global / n_groups;
+        const int g = static_cast<int>(grp_global - bm * n_groups);
+        const int64_t b = bm / seq_m;
+        const int64_t m = bm - b * seq_m;
 
-    const int64_t bm = grp_global / n_groups;
-    const int g = static_cast<int>(grp_global - bm * n_groups);
-    const int64_t b = bm / seq_m;
-    const int64_t m = bm - b * seq_m;
+        const int64_t bm_base = b * stride_b + m * stride_m;
+        const int group_col = g * SUBSPACE_DIM;
+        const int64_t out_off = bm * static_cast<int64_t>(padded_in) + group_col;
 
-    const int64_t bm_base = b * stride_b + m * stride_m;
-    const int group_col = g * SUBSPACE_DIM;
-    const int64_t out_off = bm * static_cast<int64_t>(padded_in) + group_col;
-
-    if constexpr (SUBSPACE_DIM == 64) {
-        const int c0 = group_col + lane * 2;
-        float v0 = v3_load_bhsd_signed(
-            attn_ptr, signs_in, bm_base, stride_h, stride_d,
-            head_dim, d_shift, in_dim, c0 + 0);
-        float v1 = v3_load_bhsd_signed(
-            attn_ptr, signs_in, bm_base, stride_h, stride_d,
-            head_dim, d_shift, in_dim, c0 + 1);
-        v3_fwht_64(v0, v1, lane);
-        if constexpr (OUT_I8) {
-            v3_warp_store_i8_64(v0, v1, lane, x_i8_out + out_off, x_sc_out + grp_global);
+        if constexpr (SUBSPACE_DIM == 64) {
+            const int c0 = group_col + lane * 2;
+            float v0 = v3_load_bhsd_signed(
+                attn_ptr, signs_in, bm_base, stride_h, stride_d,
+                head_dim, d_shift, in_dim, c0 + 0);
+            float v1 = v3_load_bhsd_signed(
+                attn_ptr, signs_in, bm_base, stride_h, stride_d,
+                head_dim, d_shift, in_dim, c0 + 1);
+            v3_fwht_64(v0, v1, lane);
+            if constexpr (OUT_I8) {
+                v3_warp_store_i8_64(v0, v1, lane, x_i8_out + out_off, x_sc_out + grp_global);
+            } else {
+                reinterpret_cast<float2*>(x_out + out_off)[lane] = make_float2(v0, v1);
+            }
         } else {
-            reinterpret_cast<float2*>(x_out + out_off)[lane] = make_float2(v0, v1);
-        }
-    } else {
-        const int c0 = group_col + lane * 4;
-        float v0 = v3_load_bhsd_signed(
-            attn_ptr, signs_in, bm_base, stride_h, stride_d,
-            head_dim, d_shift, in_dim, c0 + 0);
-        float v1 = v3_load_bhsd_signed(
-            attn_ptr, signs_in, bm_base, stride_h, stride_d,
-            head_dim, d_shift, in_dim, c0 + 1);
-        float v2 = v3_load_bhsd_signed(
-            attn_ptr, signs_in, bm_base, stride_h, stride_d,
-            head_dim, d_shift, in_dim, c0 + 2);
-        float v3 = v3_load_bhsd_signed(
-            attn_ptr, signs_in, bm_base, stride_h, stride_d,
-            head_dim, d_shift, in_dim, c0 + 3);
-        v3_fwht_128(v0, v1, v2, v3, lane);
-        if constexpr (OUT_I8) {
-            v3_warp_store_i8_128(v0, v1, v2, v3, lane, x_i8_out + out_off, x_sc_out + grp_global);
-        } else {
-            reinterpret_cast<float4*>(x_out + out_off)[lane] =
-                make_float4(v0, v1, v2, v3);
+            const int c0 = group_col + lane * 4;
+            float v0 = v3_load_bhsd_signed(
+                attn_ptr, signs_in, bm_base, stride_h, stride_d,
+                head_dim, d_shift, in_dim, c0 + 0);
+            float v1 = v3_load_bhsd_signed(
+                attn_ptr, signs_in, bm_base, stride_h, stride_d,
+                head_dim, d_shift, in_dim, c0 + 1);
+            float v2 = v3_load_bhsd_signed(
+                attn_ptr, signs_in, bm_base, stride_h, stride_d,
+                head_dim, d_shift, in_dim, c0 + 2);
+            float v3 = v3_load_bhsd_signed(
+                attn_ptr, signs_in, bm_base, stride_h, stride_d,
+                head_dim, d_shift, in_dim, c0 + 3);
+            v3_fwht_128(v0, v1, v2, v3, lane);
+            if constexpr (OUT_I8) {
+                v3_warp_store_i8_128(v0, v1, v2, v3, lane, x_i8_out + out_off, x_sc_out + grp_global);
+            } else {
+                reinterpret_cast<float4*>(x_out + out_off)[lane] =
+                    make_float4(v0, v1, v2, v3);
+            }
         }
     }
+    v3_pdl_trigger_launch_completion();
 }
 
 template <typename InT, typename SignT, bool OUT_I8>

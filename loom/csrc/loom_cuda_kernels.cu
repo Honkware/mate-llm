@@ -3438,6 +3438,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("head_v_dim"),
           py::arg("subspace_dim"),
           py::arg("norm_eps") = 1e-6);
+    m.def("loom_cuda_bf16_skinny_gemv", &loom_gdn::loom_cuda_bf16_skinny_gemv,
+          "Coalesced BF16 skinny GEMV (M=1, K%8==0) with optional pre-allocated output",
+          py::arg("x_bf16"),
+          py::arg("w_bf16"),
+          py::arg("out_bf16_opt") = py::none());
     m.def("loom_cuda_qk_norm_rope_r4_pack", &loom_r4kv::loom_cuda_qk_norm_rope_r4_pack,
           "Single-launch fused QK-RMSNorm + RoPE + FWHT + R4KV (4b/2b) K/V pack");
     m.def("loom_cuda_r4_pack_range", &loom_r4kv::loom_cuda_r4_pack_range,

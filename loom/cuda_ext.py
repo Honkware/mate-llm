@@ -2001,6 +2001,34 @@ def conv1d_gdn_decode_step_fwht_i8(
     return out_i8, out_sc
 
 
+@torch.library.custom_op("loom::bf16_skinny_gemv", mutates_args=())
+def _op_bf16_skinny_gemv(
+    x_bf16: torch.Tensor,
+    w_bf16: torch.Tensor,
+) -> torch.Tensor:
+    ext = get_cuda_ext()
+    return ext.loom_cuda_bf16_skinny_gemv(x_bf16, w_bf16, None)
+
+
+@_op_bf16_skinny_gemv.register_fake
+def _fake_bf16_skinny_gemv(
+    x_bf16: torch.Tensor,
+    w_bf16: torch.Tensor,
+) -> torch.Tensor:
+    return torch.empty((1, int(w_bf16.shape[0])), dtype=x_bf16.dtype, device=x_bf16.device)
+
+
+def bf16_skinny_gemv(
+    x_bf16: torch.Tensor,
+    w_bf16: torch.Tensor,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Coalesced BF16 skinny GEMV (M=1, K%8==0) with optional pre-allocated output."""
+    if _use_direct_ext() or out is not None:
+        return get_cuda_ext().loom_cuda_bf16_skinny_gemv(x_bf16, w_bf16, out)
+    return torch.ops.loom.bf16_skinny_gemv(x_bf16, w_bf16)
+
+
 def step_advance(
     token_id: torch.Tensor,
     next_token: torch.Tensor,
@@ -2880,6 +2908,7 @@ loom_cuda_rmsnorm_fwht = rmsnorm_fwht
 loom_cuda_qk_norm_rope_e8_pack = qk_norm_rope_e8_pack
 loom_cuda_kvarn_decode_attn = kvarn_decode_attn
 loom_cuda_conv1d_gdn_decode_step_fwht_i8 = conv1d_gdn_decode_step_fwht_i8
+loom_cuda_bf16_skinny_gemv = bf16_skinny_gemv
 loom_cuda_step_advance = step_advance
 loom_cuda_gdn_prefill_chunk = gdn_prefill_chunk
 loom_cuda_r4_unpack_range = r4_unpack_range
