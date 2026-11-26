@@ -4,13 +4,13 @@
 
 ## Install and build
 
-Requires Python 3.11+ and the Mojo 1.2+ compiler on `PATH` or inside the active virtual environment. On NVIDIA GPUs, `loom` also JIT-compiles its native CUDA decode kernels (`loom/csrc/loom_cuda_kernels.cu`, `loom_gemv_v2.cuh`, `loom_kv_v2.cuh`) via `torch.utils.cpp_extension` when `nvcc` and `ninja` are available.
+Requires Python 3.11+ and PyTorch 2.3+. On NVIDIA GPUs with `nvcc` and `ninja`, `loom` runs full quantization and CUDA-Graph decode natively via its JIT-compiled CUDA extension (`loom/csrc/`) without requiring Mojo or MAX to be installed. The Mojo 1.2+ compiler is optional on CUDA machines and is only loaded lazily when calling CPU SIMD or MAX GPU ops (`loom/_bridge.py`).
 
 ```bash
 pip install -e ".[hf,dev]"
 ```
 
-`loom/libloom.so` builds automatically from `mojo/abi.mojo` on first import. To build the shared library or standalone native benchmarker manually:
+When using CPU Mojo kernels, `loom/libloom.so` builds automatically from `mojo/abi.mojo` on first call. To build the shared library or standalone native benchmarker manually:
 
 ```bash
 mojo build --emit shared-lib -O3 -I mojo mojo/abi.mojo -o loom/libloom.so
@@ -21,11 +21,11 @@ mojo build -O3 -I mojo mojo/bench.mojo -o mojo/loom_bench
 
 | Subsystem | Design | Core files |
 |---|---|---|
-| CPTC-TQIR weights and `NF12` | Adaptive 128- or 64-dim signed FWHT with shared sibling `signs_in` across QKV and Gate+Up, `FusedTrellisProjection`, optional double-Hadamard `U W V^T`, XOR-Trellis block energy ordering in LDLQ, 256-weight subspace-aligned tiles, 64-entry symmetric triangular-law Gaussian LUT (E2M5 / INT8), SIMD Viterbi encoder with optional beam pruning, and lossless 12-bit `NF12` / 4-bit `trellis4` / probability-banded `lm_head` compression. | `mojo/cptc.mojo`, `mojo/hadamard.mojo`, `mojo/gemm.mojo`, `loom/cptc.py`, `loom/quantize.py`, `loom/double_hadamard.py`, `loom/linear.py`, `loom/fused_proj.py`, `loom/nf12.py`, `loom/exl3_codec.py` |
-| Native CUDA + CUDA-Graph decode | 16 JIT-compiled `torch.library` custom CUDA ops (`trellis_gemv_v2` with SMEM LUT and 2-stage `cp.async`, zero-spill swap-AB `m16n8k16` Tensor-Core `trellis_gemv_tc` for `M=2..8`, fused `residual_rmsnorm_fwht`, `swiglu_fwht`, `qk_norm_rope_e8_pack`, templated `e8_decode_attn_v2` with 512 KB `q=4` L2 LUT, and `kvarn_decode_attn`) plus `FastDecodeRunner` capturing `M=1` and bucketed `M in {2, 4, 8}` verify steps into shared-pool CUDA Graphs. | `loom/csrc/loom_cuda_kernels.cu`, `loom/csrc/loom_gemv_v2.cuh`, `loom/csrc/loom_kv_v2.cuh`, `loom/cuda_ext.py`, `loom/fast_decode.py`, `max_ops/gemv_m1_ops.mojo`, `max_ops/e8_ops.mojo` |
+| CPTC-TQIR weights and `NF12` | Adaptive 128- or 64-dim signed FWHT with shared sibling `signs_in` across QKV and Gate+Up, `FusedTrellisProjection`, optional double-Hadamard `U W V^T`, XOR-Trellis block energy ordering in LDLQ, 256-weight subspace-aligned tiles, 64-entry symmetric triangular-law Gaussian LUT (E2M5 / INT8), CPTC-IH4 DP4A integer-tiled encode/decode, SIMD Viterbi encoder with optional beam pruning, and lossless 12-bit `NF12` / 4-bit `trellis4` / probability-banded `lm_head` compression. | `mojo/cptc.mojo`, `mojo/hadamard.mojo`, `mojo/gemm.mojo`, `loom/cptc.py`, `loom/quantize.py`, `loom/double_hadamard.py`, `loom/linear.py`, `loom/fused_proj.py`, `loom/nf12.py`, `loom/exl3_codec.py` |
+| Native CUDA + CUDA-Graph decode | JIT-compiled `torch.library` custom CUDA ops: `trellis_gemv_v3` (CPTC-IH4 `dp4a` GEMV for `2b/3b/4b` with INT8 FWHT activations), `trellis_gemv_v2` + zero-spill swap-AB `m16n8k16` Tensor-Core `trellis_gemv_tc` for `M=2..8`, zero-spill `r4kv_decode_attn` (`STACK=0`, `G_TILE<=4`, `D=64..512`, sliding ring-buffer split-KV, fused partial RoPE, `v_norm`, and `o_signs` FWHT-i8), single-pass register-cached 128x128 Gated DeltaNet (`gdn_decode_step_fwht_i8`), and fused norm/activation ops (`residual_rmsnorm_fwht_i8`, `swiglu_packed_fwht_i8`, `geglu_packed_fwht_i8`, `gemma_postnorm_res_rmsnorm_fwht_i8`), driven by `FastDecodeRunner` (uniform Transformers) and `HybridFastDecodeRunner` (Gemma 4 sliding/full and Qwen3.8 GDN/full hybrids) in shared-pool CUDA Graphs. | `loom/csrc/loom_cuda_kernels.cu`, `loom/csrc/loom_gemv_v3.cu`, `loom/csrc/loom_gemv_v3.cuh`, `loom/csrc/loom_gemv_v2.cuh`, `loom/csrc/loom_r4kv.cu`, `loom/csrc/loom_gdn.cu`, `loom/csrc/loom_e8_v3.cu`, `loom/cuda_ext.py`, `loom/fast_decode.py`, `loom/hybrid_decode.py` |
 | Dynamic mixed precision and distillation | Scale-invariant Hessian / KL-gradient layer sensitivity, exact Multiple-Choice Knapsack DP bit allocation, probability-banded `lm_head` plans, and joint tile-scale + RMSNorm distillation. | `loom/sensitivity.py`, `loom/scale_tune.py` |
 | Trellis-QLoRA and LoftQ training | Frozen 2-4 bit base weights with tile-transposed backward `dX` kernel, alternating Trellis-LoftQ low-rank initialization, trainable LoRA adapters, and fused Mojo autograd ops for RMSNorm, RoPE, SwiGLU, and chunked cross-entropy. | `mojo/gemm.mojo`, `mojo/fused_ops.mojo`, `max_ops/loom_ops.mojo`, `loom/linear.py`, `loom/loftq.py`, `loom/fused.py`, `loom/hf.py` |
-| Compressed KV caches (E8, `KVarN`, IsoQuant) | 8D E8 lattice KV storage (`2.0` to `4.0` bits/dim, asymmetric `rate_k`/`rate_v`, integer-coset `e8_decode_attn_v2`, softmax-invariant `center_k`, NOVA-KV preconditioning), dual-scaled log-Sinkhorn `KVarN` KV (`k4v2`, `k4v4`, `k2v2` with algebraic scale absorption and Layer-0 bypass), and 3-bit scalar IsoQuant with Hugging Face `IsoQuantHFCache`. | `loom/e8_kv.py`, `loom/kvarn_kv.py`, `mojo/e8_kv.mojo`, `max_ops/e8_ops.mojo`, `loom/kv_cache.py`, `mojo/isoquant.mojo`, `loom/hf_cache.py` |
+| Compressed KV caches (`R4KV`, E8, `KVarN`, IsoQuant) | Rotated 4-bit/2-bit `R4KV` (`r4v4`, `r4v2`, `r2v2`, `dp4a` scores with V-skip, heterogeneous sliding+full grouped cache), 8D E8 lattice KV (`2.0` to `4.0` bits/dim, asymmetric `rate_k`/`rate_v`, `e8_decode_attn_v3`), dual-scaled log-Sinkhorn `KVarN` KV (`k4v2`, `k4v4`, `k2v2`), and 3-bit scalar IsoQuant with Hugging Face `IsoQuantHFCache`. | `loom/csrc/loom_r4kv.cu`, `loom/csrc/loom_e8_v3.cu`, `loom/e8_kv.py`, `loom/kvarn_kv.py`, `loom/fast_decode.py`, `mojo/e8_kv.mojo`, `loom/kv_cache.py`, `mojo/isoquant.mojo`, `loom/hf_cache.py` |
 | Speculative decoding and serving | Zero-VRAM `SuffixSpeculator` with session memory, `FRSpecVocabHead`, `NativeMTPDrafter`, `DFlash2Drafter`, `DSparkBucketScheduler`, branchless GPU greedy/rejection verification with O(1) KV rollback, and an OpenAI-compatible HTTP server (`loom serve`). | `loom/speculative.py`, `loom/server.py` |
 | Role-based MoE and universal import | Role-based MoE (2-bit routed, 3-4 bit dense, 8-bit shared), LRC expert cache policy, hybrid CPU-GPU cold-expert execution, auto-bypass Safetensors pager, plus pure-Python GGUF v2/v3, EXL3, and MLX importers. | `loom/moe.py`, `loom/gguf_import.py`, `loom/exl3_import.py`, `loom/mlx_import.py`, `loom/cli.py` |
 
@@ -171,7 +171,39 @@ Role-based MoE block (8 routed experts at 2-bit CPTC-TQIR, 1 shared expert at 8-
 
 ### NVIDIA L4 GPU verification
 
-Measured on an NVIDIA L4 (`sm_89`, 24 GB VRAM, CUDA 13.0, PyTorch 2.14.1+cu130; `335/335` native CUDA, CUDA-Graph, bucketed verify, `KVarN`, `NF12`, `DFlash 2`, and `E8` v2 pytest cases passing).
+Measured on an NVIDIA L4 (`sm_89`, 24 GB VRAM, CUDA 13.0, PyTorch 2.14.1+cu130; `330/330` v3 CUDA/FastDecode/HybridDecode GPU pytest cases passing).
+
+#### 5-Model x 4-Engine Single-Stream (`M=1`) Decode Showdown (Same NVIDIA L4)
+
+All four engines (`loom` CPTC-IH4 DP4A + zero-spill `R4KV` 4b/4b, `llama.cpp` CUDA `sm_89`, `ik_llama.cpp` CUDA `sm_89` `-fa 1 -mqkv`, and `ExLlamaV3`) were measured on the exact same NVIDIA L4 at pure autoregressive `M=1` (no speculation) across four context depths (`d = 128 / 4,096 / 16,384 / 32,768`; competitor columns show the fastest of `fp16kv` / `q8kv` / `q4kv` at each depth using `IQ4_XS` for 4b, `Q3_K_M` for 3b, `Q2_K` for 2b, and `4.0/3.0/2.0bpw` for `ExLlamaV3`).
+
+| Model | Bitrate | `loom` (`d128 / 4K / 16K / 32K` tok/s) | `loom` 32K VRAM | `llama.cpp` best | `ik_llama.cpp` best | `ExLlamaV3` best |
+|---|---|---|---:|---|---|---|
+| `Qwen/Qwen3-8B` | 4b | **56.01 / 50.17 / 43.67 / 37.27** | 8.73 GB | 55.49 / 48.46 / 36.11 / 26.24 | 55.30 / 50.12 / 43.36 / 36.40 | 52.58 / 44.70 / 39.58 / 34.97 |
+| `Qwen/Qwen3-8B` | 3b | **64.99 / 58.35 / 48.93 / 40.48** | 7.86 GB | 58.49 / 50.71 / 36.75 / 26.32 | 48.26 / 45.63 / 40.04 / 33.90 | 54.34 / 46.95 / 40.96 / 35.56 |
+| `Qwen/Qwen3-8B` | 2b | **77.96 / 69.26 / 56.86 / 45.77** | 6.98 GB | 71.71 / 60.37 / 42.10 / 28.95 | 59.47 / 55.85 / 47.67 / 39.17 | 59.68 / 50.21 / 43.93 / 38.07 |
+| `Meta-Llama-3.1-8B-Instruct` | 4b | 56.86 / **53.11 / 47.83 / 41.58** | 8.15 GB | 57.02 / 50.39 / 38.15 / 28.18 | 56.92 / 52.24 / 45.70 / 38.69 | 54.40 / 46.51 / 41.76 / 37.49 |
+| `Meta-Llama-3.1-8B-Instruct` | 3b | **66.64 / 59.62 / 51.46 / 42.82** | 7.29 GB | 60.32 / 52.67 / 39.02 / 28.27 | 48.96 / 46.26 / 41.02 / 35.39 | 56.92 / 49.45 / 43.24 / 37.99 |
+| `Meta-Llama-3.1-8B-Instruct` | 2b | **83.33 / 72.91 / 61.09 / 50.08** | 6.40 GB | 74.34 / 63.28 / 44.88 / 31.29 | 58.88 / 56.63 / 49.65 / 41.89 | 62.94 / 54.51 / 46.67 / 40.62 |
+| `Qwen/Qwen3-14B` | 4b | **31.67 / 29.41 / 26.48 / 22.79** | 11.29 GB | 31.12 / 28.36 / 23.30 / 18.75 | 31.32 / 28.64 / 23.20 / 18.57 | 30.50 / 27.11 / 24.40 / 22.49 |
+| `Qwen/Qwen3-14B` | 3b | **36.11 / 32.32 / 28.51 / 24.24** | 9.65 GB | 31.83 / 28.78 / 23.76 / 19.11 | 26.82 / 24.44 / 21.79 / 18.17 | 31.78 / 28.76 / 25.65 / 23.29 |
+| `Qwen/Qwen3-14B` | 2b | **44.65 / 39.55 / 33.83 / 27.82** | 7.98 GB | 40.05 / 35.49 / 28.03 / 21.71 | 32.28 / 29.47 / 25.85 / 21.02 | 34.86 / 31.20 / 27.66 / 25.03 |
+| `google/gemma-4-12B-it` | 4b | **34.82 / 33.41 / 32.62 / 31.29** | 9.03 GB | 33.98 / 31.71 / 30.79 / 29.80 | 33.47 / 30.56 / 29.40 / 28.54 | 33.25 / 31.42 / 30.71 / 30.27 |
+| `google/gemma-4-12B-it` | 3b | **39.64 / 37.18 / 34.91 / 32.20** | 7.67 GB | 35.23 / 32.81 / 31.79 / 30.79 | 29.43 / 27.58 / 27.13 / 26.62 | 33.49 / 31.79 / 30.97 / 30.60 |
+| `google/gemma-4-12B-it` | 2b | **48.97 / 45.32 / 42.36 / 38.24** | 6.30 GB | 42.45 / 39.02 / 37.62 / 36.22 | 35.48 / 33.57 / 32.86 / 32.00 | 38.18 / 35.83 / 34.65 / 34.26 |
+| `Qwen/Qwen3.8-27B` | 4b | **16.78 / 16.44 / 16.02** / 15.43 | 17.64 GB | 16.00 / 15.68 / 14.92 / 14.06 | 15.95 / 15.69 / 15.30 / 14.77 | 16.65 / 16.06 / 15.94 / 15.54* |
+| `Qwen/Qwen3.8-27B` | 3b | 18.25 / 18.58 / **18.12 / 17.80** | 14.60 GB | 17.46 / 17.07 / 16.29 / 15.26 | 13.82 / 13.67 / 13.73 / 13.60 | 19.48 / 18.95 / 18.10 / 17.31 |
+| `Qwen/Qwen3.8-27B` | 2b | 23.18 / 22.78 / 22.10 / 21.22 | 11.53 GB | 21.40 / 20.83 / 19.60 / 18.13 | 19.22 / 19.12 / 19.02 / 18.44 | 25.68 / 24.77 / 23.40 / 22.36 |
+
+*Notes: `ExLlamaV3 4.0bpw fp16kv` OOMs on the 24 GB L4 on `Qwen/Qwen3.8-27B` (`4.0bpw q4kv` requires >21.5 GB vs `loom`'s `17.64 GB` at 32K). On `Qwen/Qwen3-8B`, `Qwen/Qwen3-14B`, and `google/gemma-4-12B-it`, `loom` sweeps all 12/12 bitrate x context cells against every competitor; across all 60 cells, `loom` wins 59/60 vs `llama.cpp`, 59/60 vs `ik_llama.cpp`, and 53/60 vs `ExLlamaV3`.
+
+`Qwen/Qwen3-8B` CPTC-IH4 DP4A + `R4KV` 4b/4b WikiText-2 quality check (32 chunks x 512 tokens = 16,384 tokens, MSE mode, L4):
+
+| Variant | Avg bpw | Full 16K PPL (vs BF16 `11.7250`) | First-512 TC PPL | First-512 DP4A + `R4KV` PPL | DP4A + `R4KV` drift |
+|---|---:|---:|---:|---:|---:|
+| `loom` IH4 4b | 4.127 | 12.1377 (`+0.4127`) | 9.1739 | 9.2289 | `+0.0550` |
+| `loom` IH4 3b | 3.127 | 14.5216 (`+2.7966`) | 11.4841 | 11.3405 | `-0.1437` |
+| `loom` IH4 2b | 2.127 | 57.4914 (`+45.7664`) | 37.1739 | 38.7600 | `+1.5862` |
 
 #### Native CUDA `trellis_gemv_v2` (`M=1`) and swap-AB Tensor-Core `trellis_gemv_tc` (`M=2..8`)
 
