@@ -3348,16 +3348,159 @@ __global__ void swiglu_packed_fwht_i8_kernel(
 
         if constexpr (SUBSPACE_DIM == 64) {
             const int c0 = group_col + lane * 2;
-            float v0 = (c0 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0]), v2_to_f32(row_up[c0])) * v2_to_f32(signs_in[c0])) : 0.0f;
-            float v1 = (c0 + 1 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0 + 1]), v2_to_f32(row_up[c0 + 1])) * v2_to_f32(signs_in[c0 + 1])) : 0.0f;
+            float v0 = 0.0f;
+            float v1 = 0.0f;
+            if (c0 + 2 <= inter_dim) {
+                float g0, g1, u0, u1;
+                if constexpr (std::is_same<InT, __nv_bfloat16>::value) {
+                    if ((((reinterpret_cast<uintptr_t>(row_gate) | reinterpret_cast<uintptr_t>(row_up)) & 3u) == 0u)) {
+                        const uint32_t gv = *reinterpret_cast<const uint32_t*>(row_gate + c0);
+                        const uint32_t uv = *reinterpret_cast<const uint32_t*>(row_up + c0);
+                        const float2 gf = v2_bf16x2_to_f32x2(gv);
+                        const float2 uf = v2_bf16x2_to_f32x2(uv);
+                        g0 = gf.x; g1 = gf.y;
+                        u0 = uf.x; u1 = uf.y;
+                    } else {
+                        g0 = v2_to_f32(row_gate[c0]); g1 = v2_to_f32(row_gate[c0 + 1]);
+                        u0 = v2_to_f32(row_up[c0]); u1 = v2_to_f32(row_up[c0 + 1]);
+                    }
+                } else if constexpr (std::is_same<InT, __half>::value) {
+                    if ((((reinterpret_cast<uintptr_t>(row_gate) | reinterpret_cast<uintptr_t>(row_up)) & 3u) == 0u)) {
+                        const uint32_t gv = *reinterpret_cast<const uint32_t*>(row_gate + c0);
+                        const uint32_t uv = *reinterpret_cast<const uint32_t*>(row_up + c0);
+                        const float2 gf = __half22float2(*reinterpret_cast<const __half2*>(&gv));
+                        const float2 uf = __half22float2(*reinterpret_cast<const __half2*>(&uv));
+                        g0 = gf.x; g1 = gf.y;
+                        u0 = uf.x; u1 = uf.y;
+                    } else {
+                        g0 = v2_to_f32(row_gate[c0]); g1 = v2_to_f32(row_gate[c0 + 1]);
+                        u0 = v2_to_f32(row_up[c0]); u1 = v2_to_f32(row_up[c0 + 1]);
+                    }
+                } else {
+                    if ((((reinterpret_cast<uintptr_t>(row_gate) | reinterpret_cast<uintptr_t>(row_up)) & 7u) == 0u)) {
+                        const float2 gf = *reinterpret_cast<const float2*>(row_gate + c0);
+                        const float2 uf = *reinterpret_cast<const float2*>(row_up + c0);
+                        g0 = gf.x; g1 = gf.y;
+                        u0 = uf.x; u1 = uf.y;
+                    } else {
+                        g0 = v2_to_f32(row_gate[c0]); g1 = v2_to_f32(row_gate[c0 + 1]);
+                        u0 = v2_to_f32(row_up[c0]); u1 = v2_to_f32(row_up[c0 + 1]);
+                    }
+                }
+
+                float s0, s1;
+                if constexpr (std::is_same<SignT, int8_t>::value) {
+                    if ((reinterpret_cast<uintptr_t>(signs_in) & 1u) == 0u) {
+                        const uint16_t sv = *reinterpret_cast<const uint16_t*>(signs_in + c0);
+                        s0 = static_cast<float>(static_cast<int8_t>(sv & 0xFFu));
+                        s1 = static_cast<float>(static_cast<int8_t>((sv >> 8) & 0xFFu));
+                    } else {
+                        s0 = v2_to_f32(signs_in[c0]);
+                        s1 = v2_to_f32(signs_in[c0 + 1]);
+                    }
+                } else {
+                    if ((reinterpret_cast<uintptr_t>(signs_in) & 7u) == 0u) {
+                        const float2 sf = *reinterpret_cast<const float2*>(signs_in + c0);
+                        s0 = sf.x; s1 = sf.y;
+                    } else {
+                        s0 = v2_to_f32(signs_in[c0]);
+                        s1 = v2_to_f32(signs_in[c0 + 1]);
+                    }
+                }
+                v0 = glu_act_mul_f32<USE_GELU>(g0, u0) * s0;
+                v1 = glu_act_mul_f32<USE_GELU>(g1, u1) * s1;
+            } else {
+                v0 = (c0 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0]), v2_to_f32(row_up[c0])) * v2_to_f32(signs_in[c0])) : 0.0f;
+                v1 = (c0 + 1 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0 + 1]), v2_to_f32(row_up[c0 + 1])) * v2_to_f32(signs_in[c0 + 1])) : 0.0f;
+            }
             v2_fwht_64(v0, v1, lane);
             v2_warp_store_i8_64(v0, v1, lane, x_i8_out + out_off, x_sc_out + grp_global);
         } else {
             const int c0 = group_col + lane * 4;
-            float v0 = (c0 + 0 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0 + 0]), v2_to_f32(row_up[c0 + 0])) * v2_to_f32(signs_in[c0 + 0])) : 0.0f;
-            float v1 = (c0 + 1 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0 + 1]), v2_to_f32(row_up[c0 + 1])) * v2_to_f32(signs_in[c0 + 1])) : 0.0f;
-            float v2 = (c0 + 2 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0 + 2]), v2_to_f32(row_up[c0 + 2])) * v2_to_f32(signs_in[c0 + 2])) : 0.0f;
-            float v3 = (c0 + 3 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0 + 3]), v2_to_f32(row_up[c0 + 3])) * v2_to_f32(signs_in[c0 + 3])) : 0.0f;
+            float v0 = 0.0f;
+            float v1 = 0.0f;
+            float v2 = 0.0f;
+            float v3 = 0.0f;
+            if (c0 + 4 <= inter_dim) {
+                float g0, g1, g2, g3;
+                float u0, u1, u2, u3;
+                if constexpr (std::is_same<InT, __nv_bfloat16>::value) {
+                    if ((((reinterpret_cast<uintptr_t>(row_gate) | reinterpret_cast<uintptr_t>(row_up)) & 7u) == 0u)) {
+                        const uint2 gv = *reinterpret_cast<const uint2*>(row_gate + c0);
+                        const uint2 uv = *reinterpret_cast<const uint2*>(row_up + c0);
+                        const float2 gf0 = v2_bf16x2_to_f32x2(gv.x);
+                        const float2 gf1 = v2_bf16x2_to_f32x2(gv.y);
+                        const float2 uf0 = v2_bf16x2_to_f32x2(uv.x);
+                        const float2 uf1 = v2_bf16x2_to_f32x2(uv.y);
+                        g0 = gf0.x; g1 = gf0.y; g2 = gf1.x; g3 = gf1.y;
+                        u0 = uf0.x; u1 = uf0.y; u2 = uf1.x; u3 = uf1.y;
+                    } else {
+                        g0 = v2_to_f32(row_gate[c0 + 0]); g1 = v2_to_f32(row_gate[c0 + 1]);
+                        g2 = v2_to_f32(row_gate[c0 + 2]); g3 = v2_to_f32(row_gate[c0 + 3]);
+                        u0 = v2_to_f32(row_up[c0 + 0]); u1 = v2_to_f32(row_up[c0 + 1]);
+                        u2 = v2_to_f32(row_up[c0 + 2]); u3 = v2_to_f32(row_up[c0 + 3]);
+                    }
+                } else if constexpr (std::is_same<InT, __half>::value) {
+                    if ((((reinterpret_cast<uintptr_t>(row_gate) | reinterpret_cast<uintptr_t>(row_up)) & 7u) == 0u)) {
+                        const uint2 gv = *reinterpret_cast<const uint2*>(row_gate + c0);
+                        const uint2 uv = *reinterpret_cast<const uint2*>(row_up + c0);
+                        const float2 gf0 = __half22float2(*reinterpret_cast<const __half2*>(&gv.x));
+                        const float2 gf1 = __half22float2(*reinterpret_cast<const __half2*>(&gv.y));
+                        const float2 uf0 = __half22float2(*reinterpret_cast<const __half2*>(&uv.x));
+                        const float2 uf1 = __half22float2(*reinterpret_cast<const __half2*>(&uv.y));
+                        g0 = gf0.x; g1 = gf0.y; g2 = gf1.x; g3 = gf1.y;
+                        u0 = uf0.x; u1 = uf0.y; u2 = uf1.x; u3 = uf1.y;
+                    } else {
+                        g0 = v2_to_f32(row_gate[c0 + 0]); g1 = v2_to_f32(row_gate[c0 + 1]);
+                        g2 = v2_to_f32(row_gate[c0 + 2]); g3 = v2_to_f32(row_gate[c0 + 3]);
+                        u0 = v2_to_f32(row_up[c0 + 0]); u1 = v2_to_f32(row_up[c0 + 1]);
+                        u2 = v2_to_f32(row_up[c0 + 2]); u3 = v2_to_f32(row_up[c0 + 3]);
+                    }
+                } else {
+                    if ((((reinterpret_cast<uintptr_t>(row_gate) | reinterpret_cast<uintptr_t>(row_up)) & 15u) == 0u)) {
+                        const float4 gf = *reinterpret_cast<const float4*>(row_gate + c0);
+                        const float4 uf = *reinterpret_cast<const float4*>(row_up + c0);
+                        g0 = gf.x; g1 = gf.y; g2 = gf.z; g3 = gf.w;
+                        u0 = uf.x; u1 = uf.y; u2 = uf.z; u3 = uf.w;
+                    } else {
+                        g0 = v2_to_f32(row_gate[c0 + 0]); g1 = v2_to_f32(row_gate[c0 + 1]);
+                        g2 = v2_to_f32(row_gate[c0 + 2]); g3 = v2_to_f32(row_gate[c0 + 3]);
+                        u0 = v2_to_f32(row_up[c0 + 0]); u1 = v2_to_f32(row_up[c0 + 1]);
+                        u2 = v2_to_f32(row_up[c0 + 2]); u3 = v2_to_f32(row_up[c0 + 3]);
+                    }
+                }
+
+                float s0, s1, s2, s3;
+                if constexpr (std::is_same<SignT, int8_t>::value) {
+                    if ((reinterpret_cast<uintptr_t>(signs_in) & 3u) == 0u) {
+                        const uint32_t sv = *reinterpret_cast<const uint32_t*>(signs_in + c0);
+                        s0 = static_cast<float>(static_cast<int8_t>(sv & 0xFFu));
+                        s1 = static_cast<float>(static_cast<int8_t>((sv >> 8) & 0xFFu));
+                        s2 = static_cast<float>(static_cast<int8_t>((sv >> 16) & 0xFFu));
+                        s3 = static_cast<float>(static_cast<int8_t>((sv >> 24) & 0xFFu));
+                    } else {
+                        s0 = v2_to_f32(signs_in[c0 + 0]); s1 = v2_to_f32(signs_in[c0 + 1]);
+                        s2 = v2_to_f32(signs_in[c0 + 2]); s3 = v2_to_f32(signs_in[c0 + 3]);
+                    }
+                } else {
+                    if ((reinterpret_cast<uintptr_t>(signs_in) & 15u) == 0u) {
+                        const float4 sf = *reinterpret_cast<const float4*>(signs_in + c0);
+                        s0 = sf.x; s1 = sf.y; s2 = sf.z; s3 = sf.w;
+                    } else {
+                        s0 = v2_to_f32(signs_in[c0 + 0]); s1 = v2_to_f32(signs_in[c0 + 1]);
+                        s2 = v2_to_f32(signs_in[c0 + 2]); s3 = v2_to_f32(signs_in[c0 + 3]);
+                    }
+                }
+                v0 = glu_act_mul_f32<USE_GELU>(g0, u0) * s0;
+                v1 = glu_act_mul_f32<USE_GELU>(g1, u1) * s1;
+                v2 = glu_act_mul_f32<USE_GELU>(g2, u2) * s2;
+                v3 = glu_act_mul_f32<USE_GELU>(g3, u3) * s3;
+            } else {
+                v0 = (c0 + 0 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0 + 0]), v2_to_f32(row_up[c0 + 0])) * v2_to_f32(signs_in[c0 + 0])) : 0.0f;
+                v1 = (c0 + 1 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0 + 1]), v2_to_f32(row_up[c0 + 1])) * v2_to_f32(signs_in[c0 + 1])) : 0.0f;
+                v2 = (c0 + 2 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0 + 2]), v2_to_f32(row_up[c0 + 2])) * v2_to_f32(signs_in[c0 + 2])) : 0.0f;
+                v3 = (c0 + 3 < inter_dim) ? (glu_act_mul_f32<USE_GELU>(v2_to_f32(row_gate[c0 + 3]), v2_to_f32(row_up[c0 + 3])) * v2_to_f32(signs_in[c0 + 3])) : 0.0f;
+            }
             v2_fwht_128(v0, v1, v2, v3, lane);
             v2_warp_store_i8_128(v0, v1, v2, v3, lane, x_i8_out + out_off, x_sc_out + grp_global);
         }
@@ -3369,9 +3512,12 @@ template <typename InT, typename SignT, bool USE_GELU = false>
 static void dispatch_swiglu_packed_fwht_i8_dim(
     const InT* gate_ptr, const SignT* s_ptr, int8_t* x_i8_ptr, float* x_sc_ptr,
     int64_t total_groups, int inter_dim, int padded_in, int n_groups, int64_t subspace_dim, cudaStream_t stream) {
-    const int threads = (total_groups <= 256) ? 32 : 128;
-    const int warps_per_blk = threads >> 5;
+    constexpr int threads = 128;
+    constexpr int warps_per_blk = 4;
     const int grid = static_cast<int>((total_groups + warps_per_blk - 1) / warps_per_blk);
+    if (grid <= 0) {
+        return;
+    }
     if (subspace_dim == 128) {
         swiglu_packed_fwht_i8_kernel<InT, SignT, 128, USE_GELU><<<grid, threads, 0, stream>>>(
             gate_ptr, s_ptr, x_i8_ptr, x_sc_ptr, total_groups, inter_dim, padded_in, n_groups);

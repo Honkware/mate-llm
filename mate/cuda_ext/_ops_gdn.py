@@ -381,6 +381,108 @@ def conv1d_gdn_decode_step_fwht_i8(
     return out_i8, out_sc
 
 
+def has_conv1d_gdn_ab_decode_step_fwht_i8() -> bool:
+    """Return True if the compiled CUDA extension exports mate_cuda_conv1d_gdn_ab_decode_step_fwht_i8."""
+    try:
+        ext = get_cuda_ext()
+    except Exception:
+        return False
+    return hasattr(ext, "mate_cuda_conv1d_gdn_ab_decode_step_fwht_i8")
+
+
+def precompute_ab_rot_i8(
+    ab_weight: torch.Tensor,
+    signs_in: torch.Tensor,
+    num_v_heads: int,
+    subspace_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rotate stacked [2*H_v, H] in_proj_ab rows by signs_in + FWHT and quantize per-row INT8.
+
+    Returns (ab_w_rot_i8 [H_v, 2, H] int8, ab_row_sc [H_v, 2] float32).
+    """
+    hv = int(num_v_heads)
+    sub = int(subspace_dim)
+    hidden = int(ab_weight.shape[1])
+    if int(ab_weight.shape[0]) != hv * 2:
+        raise ValueError(f"ab_weight must have shape [2*H_v, H], got {tuple(ab_weight.shape)}")
+    if hidden <= 0 or (hidden % sub) != 0:
+        raise ValueError(f"hidden_dim={hidden} must be a positive multiple of subspace_dim={sub}")
+    wa = ab_weight[:hv]
+    wb = ab_weight[hv:]
+    ab_paired = torch.stack([wa, wb], dim=1).to(torch.float32)  # [H_v, 2, H]
+    sg = signs_in[:hidden].to(device=ab_paired.device, dtype=torch.float32).view(1, 1, hidden)
+    ab_rot = _fwht_last_dim_gdn(
+        (ab_paired * sg).view(hv, 2, hidden // sub, sub)
+    ).reshape(hv, 2, hidden)
+    amax = ab_rot.abs().amax(dim=-1)
+    ab_row_sc = torch.where(
+        amax > 1e-8, amax * (1.0 / 127.0), torch.ones_like(amax)
+    ).to(torch.float32).contiguous()
+    inv_sc = torch.where(
+        amax > 1e-8, 127.0 / amax.clamp_min(1e-8), torch.zeros_like(amax)
+    )
+    ab_w_rot_i8 = (
+        torch.round(ab_rot * inv_sc.unsqueeze(-1))
+        .clamp(-127, 127)
+        .to(torch.int8)
+        .contiguous()
+    )
+    return ab_w_rot_i8, ab_row_sc
+
+
+def conv1d_gdn_ab_decode_step_fwht_i8(
+    qkv_raw: torch.Tensor,
+    conv_state: torch.Tensor,
+    conv_weight: torch.Tensor,
+    conv_bias: torch.Tensor | None,
+    pos_t: torch.Tensor,
+    z: torch.Tensor,
+    x_i8: torch.Tensor,
+    x_sc: torch.Tensor,
+    ab_w_rot_i8: torch.Tensor,
+    ab_row_sc: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    norm_w: torch.Tensor,
+    state: torch.Tensor,
+    out_signs: torch.Tensor,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    ab_subspace_dim: int,
+    out_subspace_dim: int,
+    norm_eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused ring-buffer conv1d + rotated INT8 in_proj_ab + 128x128 GDN decode + out_proj FWHT-INT8."""
+    ext = get_cuda_ext()
+    out_i8, out_sc = ext.mate_cuda_conv1d_gdn_ab_decode_step_fwht_i8(
+        qkv_raw,
+        conv_state,
+        conv_weight,
+        conv_bias,
+        pos_t,
+        z,
+        x_i8,
+        x_sc,
+        ab_w_rot_i8,
+        ab_row_sc,
+        A_log,
+        dt_bias,
+        norm_w,
+        state,
+        out_signs,
+        int(num_k_heads),
+        int(num_v_heads),
+        int(head_k_dim),
+        int(head_v_dim),
+        int(ab_subspace_dim),
+        int(out_subspace_dim),
+        float(norm_eps),
+    )
+    return out_i8, out_sc
+
+
 def bf16_skinny_gemv(
     x_bf16: torch.Tensor,
     w_bf16: torch.Tensor,
@@ -1127,6 +1229,7 @@ def spec_verify_and_advance(
 
 # Direct C++-name aliases for callers matching kernel names verbatim
 mate_cuda_conv1d_gdn_decode_step_fwht_i8 = conv1d_gdn_decode_step_fwht_i8
+mate_cuda_conv1d_gdn_ab_decode_step_fwht_i8 = conv1d_gdn_ab_decode_step_fwht_i8
 mate_cuda_bf16_skinny_gemv = bf16_skinny_gemv
 mate_cuda_step_advance = step_advance
 mate_cuda_gdn_prefill_chunk = gdn_prefill_chunk

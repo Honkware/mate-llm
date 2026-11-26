@@ -1176,6 +1176,46 @@ def trellis_gemv_v3_i8_preq(
     return y_2d.reshape(*orig_shape[:-1], out_features)
 
 
+def has_trellis_gemv_v3_i8_argmax_preq() -> bool:
+    """Return True if the compiled CUDA extension exports fused greedy argmax GEMV."""
+    try:
+        ext = get_cuda_ext()
+        return hasattr(ext, "mate_cuda_trellis_gemv_v3_i8_argmax_preq")
+    except Exception:
+        return False
+
+
+def trellis_gemv_v3_i8_argmax_preq(
+    x_i8: torch.Tensor,
+    x_scales: torch.Tensor,
+    packed: torch.Tensor,
+    tile_scales: torch.Tensor,
+    lut_f32: torch.Tensor,
+    out_features: int,
+    padded_in: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    subspace_dim: int = 128,
+    next_token_out: torch.Tensor | None = None,
+    token_id_opt: torch.Tensor | None = None,
+    pos_opt: torch.Tensor | None = None,
+    seq_len_opt: torch.Tensor | None = None,
+    max_seq_len: int = 0,
+) -> torch.Tensor:
+    """Fused DP4A INT8 trellis GEMV + greedy argmax + optional step advance (zero logit HBM)."""
+    ext = get_cuda_ext()
+    xi_1d = x_i8.reshape(-1)
+    xs_1d = x_scales.reshape(-1)
+    return ext.mate_cuda_trellis_gemv_v3_i8_argmax_preq(
+        xi_1d, xs_1d, packed, tile_scales, lut_f32,
+        int(out_features), int(padded_in), int(bits), int(trellis_depth),
+        int(a0), int(a1), int(subspace_dim),
+        next_token_out, token_id_opt, pos_opt, seq_len_opt, int(max_seq_len),
+    )
+
+
 @torch.library.custom_op("mate::trellis_gemm_t2tc", mutates_args=())
 def _op_trellis_gemm_t2tc(
     x_rot_i8: torch.Tensor,
@@ -1528,6 +1568,7 @@ mate_cuda_swiglu_packed_fwht = swiglu_packed_fwht
 mate_cuda_swiglu_packed_fwht_i8 = swiglu_packed_fwht_i8
 mate_cuda_geglu_packed_fwht_i8 = geglu_packed_fwht_i8
 mate_cuda_trellis_gemv_v3_i8_preq = trellis_gemv_v3_i8_preq
+mate_cuda_trellis_gemv_v3_i8_argmax_preq = trellis_gemv_v3_i8_argmax_preq
 mate_cuda_rmsnorm_fwht = rmsnorm_fwht
 mate_cuda_cptc_encode_tiles = cptc_encode_tiles
 mate_cuda_cptc_decode_tiles = cptc_decode_tiles

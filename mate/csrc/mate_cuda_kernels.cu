@@ -2916,6 +2916,17 @@ torch::Tensor mate_cuda_trellis_gemv_v3_i8_preq(
     int64_t bits, int64_t trellis_depth, int64_t a0, int64_t a1,
     int64_t subspace_dim, int64_t out_dtype_code,
     c10::optional<torch::Tensor> residual);
+torch::Tensor mate_cuda_trellis_gemv_v3_i8_argmax_preq(
+    torch::Tensor x_i8, torch::Tensor x_scales,
+    torch::Tensor packed, torch::Tensor tile_scales,
+    torch::Tensor lut_f32, int64_t out_features, int64_t padded_in,
+    int64_t bits, int64_t trellis_depth, int64_t a0, int64_t a1,
+    int64_t subspace_dim,
+    c10::optional<torch::Tensor> next_token_out,
+    c10::optional<torch::Tensor> token_id_opt,
+    c10::optional<torch::Tensor> pos_opt,
+    c10::optional<torch::Tensor> seq_len_opt,
+    int64_t max_seq_len);
 torch::Tensor mate_cuda_trellis_gemv_tc_v3(
     torch::Tensor x_rot, torch::Tensor packed, torch::Tensor tile_scales,
     torch::Tensor lut_f32, int64_t out_features, int64_t padded_in,
@@ -3389,6 +3400,25 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "DP4A INT8 pair-LUT trellis GEMV v3.5 (M=1, K=2..4, L<=10)");
     m.def("mate_cuda_trellis_gemv_v3_i8_preq", &mate_v3::mate_cuda_trellis_gemv_v3_i8_preq,
           "DP4A INT8 pair-LUT trellis GEMV from pre-quantized INT8 activations");
+    m.def("mate_cuda_trellis_gemv_v3_i8_argmax_preq", &mate_v3::mate_cuda_trellis_gemv_v3_i8_argmax_preq,
+          "Fused DP4A INT8 trellis GEMV + greedy argmax + optional step advance (zero logit HBM)",
+          py::arg("x_i8"),
+          py::arg("x_scales"),
+          py::arg("packed"),
+          py::arg("tile_scales"),
+          py::arg("lut_f32"),
+          py::arg("out_features"),
+          py::arg("padded_in"),
+          py::arg("bits"),
+          py::arg("trellis_depth"),
+          py::arg("a0"),
+          py::arg("a1"),
+          py::arg("subspace_dim"),
+          py::arg("next_token_out") = c10::nullopt,
+          py::arg("token_id_opt") = c10::nullopt,
+          py::arg("pos_opt") = c10::nullopt,
+          py::arg("seq_len_opt") = c10::nullopt,
+          py::arg("max_seq_len") = 0);
     m.def("mate_cuda_trellis_gemv_tc_v3", &mate_v3::mate_cuda_trellis_gemv_tc_v3,
           "Precomputed BF16 state_lut swap-AB m16n8k16 Tensor-Core trellis GEMV v3");
     m.def("mate_cuda_nf12_gemv", &mate_v3::mate_cuda_nf12_gemv,

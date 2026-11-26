@@ -1349,6 +1349,7 @@ class StaticR4KVCache:
         self._use_cuda = bool(self.device.type == "cuda" and cuda_ext.is_available())
         self.supports_cuda_graph = self._use_cuda
         self._scratch_by_q: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        self._o_i8_scratch: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
         self._prefill_fast_kv: tuple[int, int, torch.Tensor, torch.Tensor] | None = None
 
     def set_rope_inv_freq(self, inv_freq: torch.Tensor) -> None:
@@ -1419,6 +1420,20 @@ class StaticR4KVCache:
             entry = (p_out, p_m, p_l)
             self._scratch_by_q[n_q_heads] = entry
         return max_splits, entry[0], entry[1], entry[2]
+
+    def _ensure_o_i8_scratch(
+        self, n_q_heads: int, sub_d: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        key = (int(n_q_heads), int(sub_d))
+        entry = self._o_i8_scratch.get(key)
+        if entry is None:
+            total_d = int(n_q_heads) * self.padded_dim
+            n_groups = total_d // int(sub_d)
+            o_i8 = torch.empty((1, 1, total_d), dtype=torch.int8, device=self.device)
+            o_sc = torch.empty((1, 1, n_groups), dtype=torch.float32, device=self.device)
+            entry = (o_i8, o_sc)
+            self._o_i8_scratch[key] = entry
+        return entry
 
     def write_range(
         self,
@@ -1588,7 +1603,9 @@ class StaticR4KVCache:
         v_norm_eps: float = 0.0,
         attn_gate: torch.Tensor | None = None,
         dual_res_q: bool | None = None,
+        skip_o_fwht: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        b_sz = int(q_raw.shape[0])
         n_q_heads = int(q_raw.shape[2])
         q_nw = q_norm_params[0] if q_norm_params is not None else None
         k_nw = k_norm_params[0] if k_norm_params is not None else None
@@ -1596,6 +1613,7 @@ class StaticR4KVCache:
         weight_offset = q_norm_params[2] if q_norm_params is not None else (k_norm_params[2] if k_norm_params is not None else 0.0)
         bk_opt, inv_freq_opt = self._active_carrier(layer_idx)
         use_dual_res = self.dual_res_q if dual_res_q is None else bool(dual_res_q)
+        eff_skip_o_fwht = bool(skip_o_fwht) and (attn_gate is None)
 
         q_rot_4d = _ops_kv.qk_norm_rope_r4_pack(
             q_raw.contiguous(), k_raw.contiguous(), v_raw.contiguous(),
@@ -1608,27 +1626,32 @@ class StaticR4KVCache:
         )
         max_splits, p_out, p_m, p_l = self._ensure_scratch(n_q_heads)
         q_for_attn = q_rot_4d[:, :, 0, :].contiguous()
+        if o_quant_i8 and (o_signs is not None or eff_skip_o_fwht):
+            sub_d = self.padded_dim if o_subspace_dim is None else int(o_subspace_dim)
+            if b_sz == 1:
+                o_i8, o_sc = self._ensure_o_i8_scratch(n_q_heads, sub_d)
+            else:
+                total_d = n_q_heads * self.padded_dim
+                n_groups = total_d // sub_d
+                o_i8 = torch.empty((b_sz, 1, total_d), dtype=torch.int8, device=self.device)
+                o_sc = torch.empty((b_sz, 1, n_groups), dtype=torch.float32, device=self.device)
+            _ops_kv.r4kv_decode_attn(
+                q_for_attn,
+                self.k_packed[layer_idx], self.k_scales[layer_idx],
+                self.v_packed[layer_idx], self.v_scales[layer_idx],
+                seq_len_t, self.k_bits, self.v_bits, float(scaling),
+                q_is_rotated=True,
+                partial_out=p_out, partial_m=p_m, partial_l=p_l,
+                seq_len_hint=self.max_seq_len, max_splits=max_splits,
+                o_signs=o_signs, out_i8=o_i8, out_sc=o_sc,
+                attn_gate=attn_gate,
+                skip_o_fwht=eff_skip_o_fwht,
+                carrier_bk=bk_opt,
+                rope_inv_freq=inv_freq_opt,
+                dual_res_q=use_dual_res,
+            )
+            return o_i8, o_sc
         if o_signs is not None:
-            if o_quant_i8:
-                sub_d = self.padded_dim if o_subspace_dim is None else int(o_subspace_dim)
-                n_groups = (n_q_heads * self.padded_dim) // sub_d
-                o_i8 = torch.empty((1, 1, n_q_heads * self.padded_dim), dtype=torch.int8, device=self.device)
-                o_sc = torch.empty((1, 1, n_groups), dtype=torch.float32, device=self.device)
-                _ops_kv.r4kv_decode_attn(
-                    q_for_attn,
-                    self.k_packed[layer_idx], self.k_scales[layer_idx],
-                    self.v_packed[layer_idx], self.v_scales[layer_idx],
-                    seq_len_t, self.k_bits, self.v_bits, float(scaling),
-                    q_is_rotated=True,
-                    partial_out=p_out, partial_m=p_m, partial_l=p_l,
-                    seq_len_hint=self.max_seq_len, max_splits=max_splits,
-                    o_signs=o_signs, out_i8=o_i8, out_sc=o_sc,
-                    attn_gate=attn_gate,
-                    carrier_bk=bk_opt,
-                    rope_inv_freq=inv_freq_opt,
-                    dual_res_q=use_dual_res,
-                )
-                return o_i8, o_sc
             out = _ops_kv.r4kv_decode_attn(
                 q_for_attn,
                 self.k_packed[layer_idx], self.k_scales[layer_idx],
@@ -1639,11 +1662,12 @@ class StaticR4KVCache:
                 seq_len_hint=self.max_seq_len, max_splits=max_splits,
                 o_signs=o_signs,
                 attn_gate=attn_gate,
+                skip_o_fwht=eff_skip_o_fwht,
                 carrier_bk=bk_opt,
                 rope_inv_freq=inv_freq_opt,
                 dual_res_q=use_dual_res,
             )
-            return out.view(1, 1, n_q_heads * self.padded_dim)
+            return out.view(b_sz, 1, n_q_heads * self.padded_dim)
         out = _ops_kv.r4kv_decode_attn(
             q_for_attn,
             self.k_packed[layer_idx], self.k_scales[layer_idx],
@@ -1653,6 +1677,7 @@ class StaticR4KVCache:
             partial_out=p_out, partial_m=p_m, partial_l=p_l,
             seq_len_hint=self.max_seq_len, max_splits=max_splits,
             attn_gate=attn_gate,
+            skip_o_fwht=eff_skip_o_fwht,
             carrier_bk=bk_opt,
             rope_inv_freq=inv_freq_opt,
             dual_res_q=use_dual_res,

@@ -622,6 +622,10 @@ class FastDecodeRunner:
         self._graph: Any = None
         self._graph_captured: bool = False
         self._graph_has_step_advance: bool = False
+        self._greedy_graph: Any = None
+        self._greedy_graph_captured: bool = False
+        self._greedy_next_token: torch.Tensor | None = None
+        self._greedy_has_step_advance: bool = False
 
         self._verify_graphs: dict[int, Any] = {}
         self._verify_static_ids: dict[int, torch.Tensor] = {}
@@ -633,7 +637,7 @@ class FastDecodeRunner:
 
     @property
     def cuda_graph_active(self) -> bool:
-        return self._graph_captured
+        return bool(self._graph_captured or self._greedy_graph_captured)
 
     def reset_cache(self) -> None:
         """Reset KV cache sequence position without reallocating static buffers."""
@@ -682,7 +686,12 @@ class FastDecodeRunner:
         seq_len_t: torch.Tensor,
         m_tok: int,
         hidden_override: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        greedy_argmax_only: bool = False,
+        advance_token_id: torch.Tensor | None = None,
+        advance_pos: torch.Tensor | None = None,
+        advance_seq_len: torch.Tensor | None = None,
+        next_token_out: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor]:
         use_fusions = self._use_cuda_v2_fusions and m_tok <= 8
         use_fused_e8 = (
             use_fusions
@@ -801,7 +810,7 @@ class FastDecodeRunner:
                 and m_tok == 1
                 and has_bhsd_fwht
                 and layer.o_is_trellis
-                and layer.head_dim in (64, 128)
+                and layer.head_dim in (64, 128, 256, 512)
                 and self.kv_cache.padded_dim == layer.head_dim
                 and isinstance(layer.o_proj, TrellisLinear)
                 and layer.o_proj.padded_in == layer.num_heads * layer.head_dim
@@ -809,8 +818,8 @@ class FastDecodeRunner:
                 and (
                     layer.o_proj.subspace_dim == layer.head_dim
                     or (
-                        layer.head_dim == 128
-                        and layer.o_proj.subspace_dim == 64
+                        layer.head_dim in (128, 256, 512)
+                        and layer.o_proj.subspace_dim in (64, 128)
                         and layer.o_proj.uses_dp4a_i8(hidden.dtype)
                     )
                 )
@@ -1238,6 +1247,34 @@ class FastDecodeRunner:
                         subspace_dim=lm_lin.subspace_dim,
                         weight_offset=n_off,
                     )
+                if (
+                    greedy_argmax_only
+                    and lm_lin.bias is None
+                    and lm_lin.bits in (2, 3, 4)
+                    and lm_lin.trellis_depth <= 10
+                    and lm_lin.subspace_dim in (64, 128)
+                    and cuda_ext.has_trellis_gemv_v3_i8_argmax_preq()
+                ):
+                    next_token = cuda_ext.trellis_gemv_v3_i8_argmax_preq(
+                        lm_i8,
+                        lm_sc,
+                        lm_lin.packed,
+                        lm_lin.tile_scales,
+                        lm_lin.lut_f32,
+                        lm_lin.out_features,
+                        lm_lin.padded_in,
+                        lm_lin.bits,
+                        lm_lin.trellis_depth,
+                        lm_lin.a0,
+                        lm_lin.a1,
+                        lm_lin.subspace_dim,
+                        next_token_out=next_token_out,
+                        token_id_opt=advance_token_id,
+                        pos_opt=advance_pos,
+                        seq_len_opt=advance_seq_len,
+                        max_seq_len=self.max_seq_len,
+                    )
+                    return None, next_token
                 logits = lm_lin.forward_from_rotated_i8(lm_i8, lm_sc, out_dtype=hidden.dtype)
             else:
                 if pending_mlp_out is not None:
@@ -1278,6 +1315,24 @@ class FastDecodeRunner:
         next_tokens = torch.argmax(logits[0], dim=-1)
         return logits, next_tokens
 
+    def _can_use_fused_greedy_argmax(self) -> bool:
+        if not (
+            self._use_cuda_v2_fusions
+            and isinstance(self._lm_head, TrellisLinear)
+            and self._final_norm_params is not None
+            and self._pinned_embed_weight is None
+        ):
+            return False
+        lm_lin = self._lm_head
+        return bool(
+            lm_lin.uses_dp4a_i8(self.dtype)
+            and lm_lin.bias is None
+            and lm_lin.bits in (2, 3, 4)
+            and lm_lin.trellis_depth <= 10
+            and lm_lin.subspace_dim in (64, 128)
+            and cuda_ext.has_trellis_gemv_v3_i8_argmax_preq()
+        )
+
     def _forward_m1_step_body(
         self,
         token_id_2d: torch.Tensor,
@@ -1285,9 +1340,11 @@ class FastDecodeRunner:
         seq_len_t: torch.Tensor,
         hidden_override: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self._forward_m_step_body(
+        logits, next_tok = self._forward_m_step_body(
             token_id_2d, pos_t, pos_t, seq_len_t, m_tok=1, hidden_override=hidden_override
         )
+        assert logits is not None
+        return logits, next_tok
 
     def _capture_m1_graph(self, pos: int) -> None:
         saved_tok = self._static_token_id.clone()
@@ -1352,6 +1409,63 @@ class FastDecodeRunner:
         self._static_next_token = next_tok
         self._graph_captured = True
         self._graph_has_step_advance = use_step_advance
+        self._static_token_id.copy_(saved_tok)
+        self._static_pos.fill_(pos)
+        self._static_seq_len.fill_(pos + 1)
+
+    def _capture_m1_greedy_graph(self, pos: int) -> None:
+        saved_tok = self._static_token_id.clone()
+        next_out = torch.zeros((1,), dtype=torch.long, device=self.device)
+        self._static_pos.fill_(pos)
+        self._static_seq_len.fill_(pos + 1)
+
+        side_stream = torch.cuda.Stream(device=self.device)
+        side_stream.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(side_stream):
+            with torch.no_grad():
+                for _ in range(2):
+                    self._static_token_id.copy_(saved_tok)
+                    self._static_pos.fill_(pos)
+                    self._static_seq_len.fill_(pos + 1)
+                    self._forward_m_step_body(
+                        self._static_token_id,
+                        self._static_pos,
+                        self._static_pos,
+                        self._static_seq_len,
+                        m_tok=1,
+                        greedy_argmax_only=True,
+                        advance_token_id=self._static_token_id,
+                        advance_pos=self._static_pos,
+                        advance_seq_len=self._static_seq_len,
+                        next_token_out=next_out,
+                    )
+        torch.cuda.current_stream(self.device).wait_stream(side_stream)
+        torch.cuda.synchronize(self.device)
+
+        self._static_token_id.copy_(saved_tok)
+        self._static_pos.fill_(pos)
+        self._static_seq_len.fill_(pos + 1)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, pool=self._graph_pool):
+            with torch.no_grad():
+                _, next_tok = self._forward_m_step_body(
+                    self._static_token_id,
+                    self._static_pos,
+                    self._static_pos,
+                    self._static_seq_len,
+                    m_tok=1,
+                    greedy_argmax_only=True,
+                    advance_token_id=self._static_token_id,
+                    advance_pos=self._static_pos,
+                    advance_seq_len=self._static_seq_len,
+                    next_token_out=next_out,
+                )
+
+        self._greedy_graph = graph
+        self._greedy_next_token = next_tok
+        self._greedy_graph_captured = True
+        self._greedy_has_step_advance = True
         self._static_token_id.copy_(saved_tok)
         self._static_pos.fill_(pos)
         self._static_seq_len.fill_(pos + 1)
@@ -1780,7 +1894,7 @@ class FastDecodeRunner:
                 "tok_per_sec": 0.0,
                 "decode_tok_per_sec": 0.0,
                 "kv_compression_ratio": float(self.kv_cache.memory_stats()["compression_ratio"]),
-                "cuda_graph_active": self._graph_captured,
+                "cuda_graph_active": self.cuda_graph_active,
                 "speculative_stats": None,
             }
 
@@ -1866,9 +1980,19 @@ class FastDecodeRunner:
         ):
             cur_pos = len(context_ids) - 1
             if cur_pos < self.max_seq_len:
-                if not self._graph_captured:
-                    self._capture_m1_graph(cur_pos)
-                assert self._graph is not None and self._static_next_token is not None
+                if self._can_use_fused_greedy_argmax():
+                    if not self._greedy_graph_captured:
+                        self._capture_m1_greedy_graph(cur_pos)
+                    active_graph = self._greedy_graph
+                    active_next_tok = self._greedy_next_token
+                    active_has_advance = self._greedy_has_step_advance
+                else:
+                    if not self._graph_captured:
+                        self._capture_m1_graph(cur_pos)
+                    active_graph = self._graph
+                    active_next_tok = self._static_next_token
+                    active_has_advance = self._graph_has_step_advance
+                assert active_graph is not None and active_next_tok is not None
                 host_bufs = (
                     torch.empty((1,), dtype=torch.long, pin_memory=True),
                     torch.empty((1,), dtype=torch.long, pin_memory=True),
@@ -1878,8 +2002,8 @@ class FastDecodeRunner:
                 self._load_static_token_id(pending_tok_t if pending_tok_t is not None else pending_tok)
                 self._static_pos.fill_(cur_pos)
                 self._static_seq_len.fill_(cur_pos + 1)
-                self._graph.replay()
-                host_bufs[0].copy_(self._static_next_token, non_blocking=True)
+                active_graph.replay()
+                host_bufs[0].copy_(active_next_tok, non_blocking=True)
                 evs[0].record()
                 slot = 0
                 in_flight_pos = cur_pos
@@ -1893,13 +2017,13 @@ class FastDecodeRunner:
                     )
                     next_slot = 1 - slot
                     if can_lookahead:
-                        if not self._graph_has_step_advance:
-                            # Feed GPU-resident _static_next_token straight into next graph replay.
-                            self._static_token_id.copy_(self._static_next_token.view(1, 1))
+                        if not active_has_advance:
+                            # Feed GPU-resident active_next_tok straight into next graph replay.
+                            self._static_token_id.copy_(active_next_tok.view(1, 1))
                             self._static_pos.fill_(next_pos)
                             self._static_seq_len.fill_(next_pos + 1)
-                        self._graph.replay()
-                        host_bufs[next_slot].copy_(self._static_next_token, non_blocking=True)
+                        active_graph.replay()
+                        host_bufs[next_slot].copy_(active_next_tok, non_blocking=True)
                         evs[next_slot].record()
                         enqueued += 1
 
@@ -2066,6 +2190,6 @@ class FastDecodeRunner:
             "tok_per_sec": tok_per_sec,
             "decode_tok_per_sec": decode_tok_per_sec,
             "kv_compression_ratio": float(self.kv_cache.memory_stats()["compression_ratio"]),
-            "cuda_graph_active": self._graph_captured,
+            "cuda_graph_active": self.cuda_graph_active,
             "speculative_stats": spec_stats,
         }
