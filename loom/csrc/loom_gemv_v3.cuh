@@ -6873,62 +6873,52 @@ static void dispatch_t2tc_mtile(
     int split_k,
     cudaStream_t stream) {
 #if defined(LOOM_ARCH_SM120A)
-    if (launch_nvfp4) {
-        if (m_tile == 8) {
-            v3_launch_pdl(
-                trellis_gemm_t2tc_nvfp4_sm120a_kernel<SUBSPACE_DIM, BITS, LUT_MODE, 8>,
-                grid, dim3(T2TC_BLOCK_THREADS), smem_bytes, stream, use_pdl,
-                x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
-                residual_ptr, y_out, partials, batch_m, out_features, padded_in,
-                trellis_depth, a0, a1, x_scales_fp16, w_scales_fp16,
-                res_dtype_code, out_dtype_code, split_k);
-        } else if (m_tile == 16) {
-            v3_launch_pdl(
-                trellis_gemm_t2tc_nvfp4_sm120a_kernel<SUBSPACE_DIM, BITS, LUT_MODE, 16>,
-                grid, dim3(T2TC_BLOCK_THREADS), smem_bytes, stream, use_pdl,
-                x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
-                residual_ptr, y_out, partials, batch_m, out_features, padded_in,
-                trellis_depth, a0, a1, x_scales_fp16, w_scales_fp16,
-                res_dtype_code, out_dtype_code, split_k);
-        } else {
-            v3_launch_pdl(
-                trellis_gemm_t2tc_nvfp4_sm120a_kernel<SUBSPACE_DIM, BITS, LUT_MODE, 32>,
-                grid, dim3(T2TC_BLOCK_THREADS), smem_bytes, stream, use_pdl,
-                x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
-                residual_ptr, y_out, partials, batch_m, out_features, padded_in,
-                trellis_depth, a0, a1, x_scales_fp16, w_scales_fp16,
-                res_dtype_code, out_dtype_code, split_k);
+    if constexpr (LUT_MODE == 0 && (BITS == 2 || BITS == 3 || BITS == 4)) {
+        if (launch_nvfp4) {
+            if (m_tile == 16) {
+                v3_launch_pdl(
+                    trellis_gemm_t2tc_nvfp4_sm120a_kernel<SUBSPACE_DIM, BITS, 0, 16>,
+                    grid, dim3(T2TC_BLOCK_THREADS), smem_bytes, stream, use_pdl,
+                    x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+                    residual_ptr, y_out, partials, batch_m, out_features, padded_in,
+                    trellis_depth, a0, a1, x_scales_fp16, w_scales_fp16,
+                    res_dtype_code, out_dtype_code, split_k);
+            } else {
+                v3_launch_pdl(
+                    trellis_gemm_t2tc_nvfp4_sm120a_kernel<SUBSPACE_DIM, BITS, 0, 32>,
+                    grid, dim3(T2TC_BLOCK_THREADS), smem_bytes, stream, use_pdl,
+                    x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+                    residual_ptr, y_out, partials, batch_m, out_features, padded_in,
+                    trellis_depth, a0, a1, x_scales_fp16, w_scales_fp16,
+                    res_dtype_code, out_dtype_code, split_k);
+            }
+            return;
         }
-        return;
+    } else {
+        (void)launch_nvfp4;
     }
 #else
     (void)launch_nvfp4;
 #endif
-    if (m_tile == 8) {
-        v3_launch_pdl(
-            trellis_gemm_t2tc_imma_kernel<SUBSPACE_DIM, BITS, LUT_MODE, 8>,
-            grid, dim3(T2TC_BLOCK_THREADS), smem_bytes, stream, use_pdl,
-            x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
-            residual_ptr, y_out, partials, batch_m, out_features, padded_in,
-            trellis_depth, a0, a1, x_scales_fp16, w_scales_fp16,
-            res_dtype_code, out_dtype_code, split_k);
-    } else if (m_tile == 16) {
-        v3_launch_pdl(
-            trellis_gemm_t2tc_imma_kernel<SUBSPACE_DIM, BITS, LUT_MODE, 16>,
-            grid, dim3(T2TC_BLOCK_THREADS), smem_bytes, stream, use_pdl,
-            x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
-            residual_ptr, y_out, partials, batch_m, out_features, padded_in,
-            trellis_depth, a0, a1, x_scales_fp16, w_scales_fp16,
-            res_dtype_code, out_dtype_code, split_k);
-    } else {
-        v3_launch_pdl(
-            trellis_gemm_t2tc_imma_kernel<SUBSPACE_DIM, BITS, LUT_MODE, 32>,
-            grid, dim3(T2TC_BLOCK_THREADS), smem_bytes, stream, use_pdl,
-            x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
-            residual_ptr, y_out, partials, batch_m, out_features, padded_in,
-            trellis_depth, a0, a1, x_scales_fp16, w_scales_fp16,
-            res_dtype_code, out_dtype_code, split_k);
+    if constexpr (LUT_MODE == 0 && (BITS == 2 || BITS == 3 || BITS == 4)) {
+        if (m_tile == 32) {
+            v3_launch_pdl(
+                trellis_gemm_t2tc_imma_kernel<SUBSPACE_DIM, BITS, LUT_MODE, 32>,
+                grid, dim3(T2TC_BLOCK_THREADS), smem_bytes, stream, use_pdl,
+                x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+                residual_ptr, y_out, partials, batch_m, out_features, padded_in,
+                trellis_depth, a0, a1, x_scales_fp16, w_scales_fp16,
+                res_dtype_code, out_dtype_code, split_k);
+            return;
+        }
     }
+    v3_launch_pdl(
+        trellis_gemm_t2tc_imma_kernel<SUBSPACE_DIM, BITS, LUT_MODE, 16>,
+        grid, dim3(T2TC_BLOCK_THREADS), smem_bytes, stream, use_pdl,
+        x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+        residual_ptr, y_out, partials, batch_m, out_features, padded_in,
+        trellis_depth, a0, a1, x_scales_fp16, w_scales_fp16,
+        res_dtype_code, out_dtype_code, split_k);
 }
 
 template <int SUBSPACE_DIM, int BITS>
@@ -6960,14 +6950,6 @@ static void dispatch_t2tc_lut(
     if (trellis_depth <= 10) {
         dispatch_t2tc_mtile<SUBSPACE_DIM, BITS, 0>(
             grid, 0, use_pdl, launch_nvfp4, m_tile,
-            x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
-            residual_ptr, y_out, partials, batch_m, out_features, padded_in,
-            trellis_depth, a0, a1, x_scales_fp16, w_scales_fp16,
-            res_dtype_code, out_dtype_code, split_k, stream);
-    } else if (trellis_depth <= 12) {
-        const size_t smem_bytes = static_cast<size_t>(1 << trellis_depth) * sizeof(uint8_t);
-        dispatch_t2tc_mtile<SUBSPACE_DIM, BITS, 1>(
-            grid, smem_bytes, use_pdl, launch_nvfp4, m_tile,
             x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
             residual_ptr, y_out, partials, batch_m, out_features, padded_in,
             trellis_depth, a0, a1, x_scales_fp16, w_scales_fp16,
@@ -7148,16 +7130,9 @@ torch::Tensor loom_cuda_trellis_gemm_t2tc(
 
     // Deterministic mode pins M_TILE=16 and split_k=1 independent of M so row m
     // produces bit-identical output across M=1, 2, 8, 64, 512.
-    int m_tile = 16;
-    if (!deterministic) {
-        if (batch_m <= 8) {
-            m_tile = 8;
-        } else if (batch_m <= 16) {
-            m_tile = 16;
-        } else {
-            m_tile = 32;
-        }
-    }
+    const bool allow_m32 = (!deterministic && trellis_depth <= 10 &&
+                            (bits == 2 || bits == 3 || bits == 4));
+    const int m_tile = (allow_m32 && batch_m > 16) ? 32 : 16;
 
     const int64_t grid_n = (out_features + 63) / 64;
     const int64_t grid_m = (batch_m + m_tile - 1) / m_tile;
@@ -7182,7 +7157,8 @@ torch::Tensor loom_cuda_trellis_gemm_t2tc(
 
     bool launch_nvfp4 = false;
 #if defined(LOOM_ARCH_SM120A)
-    if (use_nvfp4_sm120a && dev_prop->major >= 12) {
+    if (use_nvfp4_sm120a && dev_prop->major >= 12 &&
+        trellis_depth <= 10 && (bits == 2 || bits == 3 || bits == 4)) {
         launch_nvfp4 = true;
     }
 #else
@@ -7263,7 +7239,7 @@ __device__ __forceinline__ bool v3_cand_better(
     return idx_a < idx_b;
 }
 
-template <int SUBSPACE_DIM, int BITS, int LUT_MODE, bool GREEDY_ONLY>
+template <int SUBSPACE_DIM, int BITS, int LUT_MODE>
 __global__ void __launch_bounds__(HEAD_SAMPLE_THREADS, 4)
 head_sample_rowsplit_kernel(
     const int8_t* __restrict__ x_rot_i8,
@@ -7285,7 +7261,8 @@ head_sample_rowsplit_kernel(
     bool w_scales_fp16,
     int num_v_splits,
     int k_local,
-    float inv_temp) {
+    float inv_temp,
+    bool greedy_only) {
     constexpr int TILE_ROWS = 256 / SUBSPACE_DIM;          // 2 for B=128, 4 for B=64
     constexpr int LANES_PER_ROW = SUBSPACE_DIM / 8;        // 16 for B=128, 8 for B=64
     constexpr int WORDS_PER_TILE = 8 * BITS;
@@ -7349,7 +7326,7 @@ head_sample_rowsplit_kernel(
         }
     }
 
-    if constexpr (!GREEDY_ONLY) {
+    if (!greedy_only) {
         if (tid < HEAD_SAMPLE_MAX_K) {
             sh_top_val[tid] = -1e30f;
             sh_top_idx[tid] = -1;
@@ -7440,7 +7417,7 @@ head_sample_rowsplit_kernel(
             }
         }
 
-        if constexpr (!GREEDY_ONLY) {
+        if (!greedy_only) {
             int beat = 0;
             if (is_row_leader) {
                 const int slot = w * TILE_ROWS + rr_lane;
@@ -7498,7 +7475,7 @@ head_sample_rowsplit_kernel(
         }
     }
 
-    if constexpr (GREEDY_ONLY) {
+    if (greedy_only) {
         #pragma unroll
         for (int off = 16; off >= 1; off >>= 1) {
             const float ov = __shfl_down_sync(0xFFFFFFFFu, best_val, off);
@@ -7807,52 +7784,6 @@ head_sample_merge_kernel(
     }
 }
 
-template <int SUBSPACE_DIM, int BITS, int LUT_MODE>
-static void dispatch_head_sample_greedy(
-    dim3 grid,
-    size_t smem_bytes,
-    bool use_pdl,
-    bool greedy_only,
-    const int8_t* x_rot_i8,
-    const void* x_scales,
-    const uint32_t* packed_u32,
-    const void* tile_scales,
-    const float* lut_f32,
-    float* split_top_vals,
-    int32_t* split_top_idxs,
-    float* split_max_out,
-    float* split_sum_out,
-    int batch_m,
-    int vocab_size,
-    int padded_in,
-    int trellis_depth,
-    uint32_t a0,
-    uint32_t a1,
-    bool x_scales_fp16,
-    bool w_scales_fp16,
-    int num_v_splits,
-    int k_local,
-    float inv_temp,
-    cudaStream_t stream) {
-    if (greedy_only) {
-        v3_launch_pdl(
-            head_sample_rowsplit_kernel<SUBSPACE_DIM, BITS, LUT_MODE, true>,
-            grid, dim3(HEAD_SAMPLE_THREADS), smem_bytes, stream, use_pdl,
-            x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
-            split_top_vals, split_top_idxs, split_max_out, split_sum_out,
-            batch_m, vocab_size, padded_in, trellis_depth, a0, a1,
-            x_scales_fp16, w_scales_fp16, num_v_splits, k_local, inv_temp);
-    } else {
-        v3_launch_pdl(
-            head_sample_rowsplit_kernel<SUBSPACE_DIM, BITS, LUT_MODE, false>,
-            grid, dim3(HEAD_SAMPLE_THREADS), smem_bytes, stream, use_pdl,
-            x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
-            split_top_vals, split_top_idxs, split_max_out, split_sum_out,
-            batch_m, vocab_size, padded_in, trellis_depth, a0, a1,
-            x_scales_fp16, w_scales_fp16, num_v_splits, k_local, inv_temp);
-    }
-}
-
 template <int SUBSPACE_DIM, int BITS>
 static void dispatch_head_sample_lut(
     dim3 grid,
@@ -7880,27 +7811,23 @@ static void dispatch_head_sample_lut(
     float inv_temp,
     cudaStream_t stream) {
     if (trellis_depth <= 10) {
-        dispatch_head_sample_greedy<SUBSPACE_DIM, BITS, 0>(
-            grid, 0, use_pdl, greedy_only,
+        v3_launch_pdl(
+            head_sample_rowsplit_kernel<SUBSPACE_DIM, BITS, 0>,
+            grid, dim3(HEAD_SAMPLE_THREADS), 0, stream, use_pdl,
             x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
             split_top_vals, split_top_idxs, split_max_out, split_sum_out,
             batch_m, vocab_size, padded_in, trellis_depth, a0, a1,
-            x_scales_fp16, w_scales_fp16, num_v_splits, k_local, inv_temp, stream);
-    } else if (trellis_depth <= 12) {
-        const size_t smem_bytes = static_cast<size_t>(1 << trellis_depth) * sizeof(uint8_t);
-        dispatch_head_sample_greedy<SUBSPACE_DIM, BITS, 1>(
-            grid, smem_bytes, use_pdl, greedy_only,
-            x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
-            split_top_vals, split_top_idxs, split_max_out, split_sum_out,
-            batch_m, vocab_size, padded_in, trellis_depth, a0, a1,
-            x_scales_fp16, w_scales_fp16, num_v_splits, k_local, inv_temp, stream);
+            x_scales_fp16, w_scales_fp16, num_v_splits, k_local, inv_temp,
+            greedy_only);
     } else {
-        dispatch_head_sample_greedy<SUBSPACE_DIM, BITS, 2>(
-            grid, 0, use_pdl, greedy_only,
+        v3_launch_pdl(
+            head_sample_rowsplit_kernel<SUBSPACE_DIM, BITS, 2>,
+            grid, dim3(HEAD_SAMPLE_THREADS), 0, stream, use_pdl,
             x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
             split_top_vals, split_top_idxs, split_max_out, split_sum_out,
             batch_m, vocab_size, padded_in, trellis_depth, a0, a1,
-            x_scales_fp16, w_scales_fp16, num_v_splits, k_local, inv_temp, stream);
+            x_scales_fp16, w_scales_fp16, num_v_splits, k_local, inv_temp,
+            greedy_only);
     }
 }
 

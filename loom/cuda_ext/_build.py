@@ -207,6 +207,9 @@ def get_cuda_ext() -> Any:
     build_dir = _cache_build_dir()
     verbose = os.environ.get("LOOM_CUDA_EXT_VERBOSE", "").strip() == "1"
     cuda_flags = _extra_cuda_cflags()
+    if "MAX_JOBS" not in os.environ:
+        env_jobs = os.environ.get("LOOM_CUDA_MAX_JOBS", "").strip()
+        os.environ["MAX_JOBS"] = env_jobs if env_jobs else "2"
     try:
         _EXT_MOD = load(
             name="loom_cuda_ext_native",

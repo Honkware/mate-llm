@@ -4429,29 +4429,30 @@ static void dispatch_r4_gtile_flags(
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
+        if (g_tile == 2) {
+            r4kv_decode_attn_kernel<K_BITS, V_BITS, 2, false, false><<<grid1, R4_ATTN_THREADS, 0, stream>>>(
+                q_ptr, kp_ptr, ks_ptr, vp_ptr, vs_ptr, seq_ptr,
+                partial_out_ptr, pm_ptr, pl_ptr, out_final_ptr,
+                o_signs_ptr, out_i8_ptr, out_sc_ptr,
+                attn_gate_ptr, gate_dtype, gate_b_stride, gate_h_stride,
+                carrier_bk_ptr, rope_inv_freq_ptr, carrier_head_dim, rope_half,
+                n_q_heads, n_kv_heads, gqa_ratio, n_g_tiles, max_seq_len, dim, k_bpt, v_bpt,
+                n_groups, seq_is_i64, num_splits, q_is_rotated, scale_log2, o_sub64, skip_o_fwht,
+                partial_is_fp16, single_launch_merge);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            return;
+        }
     }
 
-    if (g_tile == 2) {
-        r4kv_decode_attn_kernel<K_BITS, V_BITS, 2, HAS_CARRIER, DUAL_RES_Q><<<grid1, R4_ATTN_THREADS, 0, stream>>>(
-            q_ptr, kp_ptr, ks_ptr, vp_ptr, vs_ptr, seq_ptr,
-            partial_out_ptr, pm_ptr, pl_ptr, out_final_ptr,
-            o_signs_ptr, out_i8_ptr, out_sc_ptr,
-            attn_gate_ptr, gate_dtype, gate_b_stride, gate_h_stride,
-            carrier_bk_ptr, rope_inv_freq_ptr, carrier_head_dim, rope_half,
-            n_q_heads, n_kv_heads, gqa_ratio, n_g_tiles, max_seq_len, dim, k_bpt, v_bpt,
-            n_groups, seq_is_i64, num_splits, q_is_rotated, scale_log2, o_sub64, skip_o_fwht,
-            partial_is_fp16, single_launch_merge);
-    } else {
-        r4kv_decode_attn_kernel<K_BITS, V_BITS, 1, HAS_CARRIER, DUAL_RES_Q><<<grid1, R4_ATTN_THREADS, 0, stream>>>(
-            q_ptr, kp_ptr, ks_ptr, vp_ptr, vs_ptr, seq_ptr,
-            partial_out_ptr, pm_ptr, pl_ptr, out_final_ptr,
-            o_signs_ptr, out_i8_ptr, out_sc_ptr,
-            attn_gate_ptr, gate_dtype, gate_b_stride, gate_h_stride,
-            carrier_bk_ptr, rope_inv_freq_ptr, carrier_head_dim, rope_half,
-            n_q_heads, n_kv_heads, gqa_ratio, n_g_tiles, max_seq_len, dim, k_bpt, v_bpt,
-            n_groups, seq_is_i64, num_splits, q_is_rotated, scale_log2, o_sub64, skip_o_fwht,
-            partial_is_fp16, single_launch_merge);
-    }
+    r4kv_decode_attn_kernel<K_BITS, V_BITS, 1, HAS_CARRIER, DUAL_RES_Q><<<grid1, R4_ATTN_THREADS, 0, stream>>>(
+        q_ptr, kp_ptr, ks_ptr, vp_ptr, vs_ptr, seq_ptr,
+        partial_out_ptr, pm_ptr, pl_ptr, out_final_ptr,
+        o_signs_ptr, out_i8_ptr, out_sc_ptr,
+        attn_gate_ptr, gate_dtype, gate_b_stride, gate_h_stride,
+        carrier_bk_ptr, rope_inv_freq_ptr, carrier_head_dim, rope_half,
+        n_q_heads, n_kv_heads, gqa_ratio, n_g_tiles, max_seq_len, dim, k_bpt, v_bpt,
+        n_groups, seq_is_i64, num_splits, q_is_rotated, scale_log2, o_sub64, skip_o_fwht,
+        partial_is_fp16, single_launch_merge);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -4683,9 +4684,9 @@ torch::Tensor loom_cuda_r4kv_decode_attn_ext(
     bool use_8e = false;
     int g_tile = 1;
     if (has_carrier || dual_res_q) {
-        // Cap G_TILE <= 2 for CarrierKV / Dual-Res-Q so SM120 regs/thread stays <= 112 (STACK == 0).
+        // Cap G_TILE = 1 for CarrierKV / Dual-Res-Q so regs/thread stays low (STACK == 0) and compile is fast.
         use_8e = false;
-        g_tile = (gqa_ratio >= 2) ? 2 : 1;
+        g_tile = 1;
     } else if (dim == 512 && gqa_ratio >= 5) {
         use_8e = true;
         g_tile = 8;
@@ -4909,22 +4910,23 @@ static void dispatch_r4_tree_mtile(
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
+        if (m_tile == 2) {
+            r4kv_tree_verify_attn_kernel<K_BITS, V_BITS, 2, false, false><<<grid, R4_ATTN_THREADS, 0, stream>>>(
+                q_ptr, kp_ptr, ks_ptr, vp_ptr, vs_ptr, prefix_ptr, mask_ptr,
+                k_tree_ptr, v_tree_ptr, bk_ptr, inv_ptr, tpos_ptr, out_ptr,
+                n_q_heads, n_kv_heads, gqa_ratio, m_tok, n_m_tiles, max_seq_len,
+                dim, head_dim, carrier_head_dim, rope_half, k_bpt, v_bpt, n_groups,
+                prefix_is_i64, tpos_is_i64, tree_kv_dtype, q_is_rotated, scale_log2);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            return;
+        }
     }
-    if (m_tile == 2) {
-        r4kv_tree_verify_attn_kernel<K_BITS, V_BITS, 2, HAS_CARRIER, DUAL_RES_Q><<<grid, R4_ATTN_THREADS, 0, stream>>>(
-            q_ptr, kp_ptr, ks_ptr, vp_ptr, vs_ptr, prefix_ptr, mask_ptr,
-            k_tree_ptr, v_tree_ptr, bk_ptr, inv_ptr, tpos_ptr, out_ptr,
-            n_q_heads, n_kv_heads, gqa_ratio, m_tok, n_m_tiles, max_seq_len,
-            dim, head_dim, carrier_head_dim, rope_half, k_bpt, v_bpt, n_groups,
-            prefix_is_i64, tpos_is_i64, tree_kv_dtype, q_is_rotated, scale_log2);
-    } else {
-        r4kv_tree_verify_attn_kernel<K_BITS, V_BITS, 1, HAS_CARRIER, DUAL_RES_Q><<<grid, R4_ATTN_THREADS, 0, stream>>>(
-            q_ptr, kp_ptr, ks_ptr, vp_ptr, vs_ptr, prefix_ptr, mask_ptr,
-            k_tree_ptr, v_tree_ptr, bk_ptr, inv_ptr, tpos_ptr, out_ptr,
-            n_q_heads, n_kv_heads, gqa_ratio, m_tok, n_m_tiles, max_seq_len,
-            dim, head_dim, carrier_head_dim, rope_half, k_bpt, v_bpt, n_groups,
-            prefix_is_i64, tpos_is_i64, tree_kv_dtype, q_is_rotated, scale_log2);
-    }
+    r4kv_tree_verify_attn_kernel<K_BITS, V_BITS, 1, HAS_CARRIER, DUAL_RES_Q><<<grid, R4_ATTN_THREADS, 0, stream>>>(
+        q_ptr, kp_ptr, ks_ptr, vp_ptr, vs_ptr, prefix_ptr, mask_ptr,
+        k_tree_ptr, v_tree_ptr, bk_ptr, inv_ptr, tpos_ptr, out_ptr,
+        n_q_heads, n_kv_heads, gqa_ratio, m_tok, n_m_tiles, max_seq_len,
+        dim, head_dim, carrier_head_dim, rope_half, k_bpt, v_bpt, n_groups,
+        prefix_is_i64, tpos_is_i64, tree_kv_dtype, q_is_rotated, scale_log2);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -5092,7 +5094,7 @@ torch::Tensor loom_cuda_r4kv_tree_verify_attn(
 
     const int gqa_ratio = static_cast<int>(n_q_heads / n_kv_heads);
     const int m_tile = (has_carrier || dual_res_q)
-        ? ((m_tok >= 2) ? 2 : 1)
+        ? 1
         : ((m_tok >= 4) ? 4 : ((m_tok >= 2) ? 2 : 1));
     const int n_m_tiles = static_cast<int>((m_tok + m_tile - 1) / m_tile);
 
@@ -5298,24 +5300,25 @@ static void dispatch_r4_paged_gtile(
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
+        if (g_tile == 2) {
+            r4kv_paged_decode_attn_kernel<K_BITS, V_BITS, 2, false, false><<<grid1, R4_ATTN_THREADS, 0, stream>>>(
+                q_ptr, kp_ptr, ks_ptr, vp_ptr, vs_ptr, bt_ptr, seq_ptr,
+                partial_out_ptr, pm_ptr, pl_ptr, out_final_ptr,
+                bk_ptr, inv_ptr, carrier_head_dim, rope_half,
+                n_q_heads, n_kv_heads, gqa_ratio, n_g_tiles, max_blocks, page_size, num_blocks,
+                dim, k_bpt, v_bpt, n_groups, seq_is_i64, num_splits, q_is_rotated, scale_log2,
+                partial_is_fp16, single_launch_merge);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            return;
+        }
     }
-    if (g_tile == 2) {
-        r4kv_paged_decode_attn_kernel<K_BITS, V_BITS, 2, HAS_CARRIER, DUAL_RES_Q><<<grid1, R4_ATTN_THREADS, 0, stream>>>(
-            q_ptr, kp_ptr, ks_ptr, vp_ptr, vs_ptr, bt_ptr, seq_ptr,
-            partial_out_ptr, pm_ptr, pl_ptr, out_final_ptr,
-            bk_ptr, inv_ptr, carrier_head_dim, rope_half,
-            n_q_heads, n_kv_heads, gqa_ratio, n_g_tiles, max_blocks, page_size, num_blocks,
-            dim, k_bpt, v_bpt, n_groups, seq_is_i64, num_splits, q_is_rotated, scale_log2,
-            partial_is_fp16, single_launch_merge);
-    } else {
-        r4kv_paged_decode_attn_kernel<K_BITS, V_BITS, 1, HAS_CARRIER, DUAL_RES_Q><<<grid1, R4_ATTN_THREADS, 0, stream>>>(
-            q_ptr, kp_ptr, ks_ptr, vp_ptr, vs_ptr, bt_ptr, seq_ptr,
-            partial_out_ptr, pm_ptr, pl_ptr, out_final_ptr,
-            bk_ptr, inv_ptr, carrier_head_dim, rope_half,
-            n_q_heads, n_kv_heads, gqa_ratio, n_g_tiles, max_blocks, page_size, num_blocks,
-            dim, k_bpt, v_bpt, n_groups, seq_is_i64, num_splits, q_is_rotated, scale_log2,
-            partial_is_fp16, single_launch_merge);
-    }
+    r4kv_paged_decode_attn_kernel<K_BITS, V_BITS, 1, HAS_CARRIER, DUAL_RES_Q><<<grid1, R4_ATTN_THREADS, 0, stream>>>(
+        q_ptr, kp_ptr, ks_ptr, vp_ptr, vs_ptr, bt_ptr, seq_ptr,
+        partial_out_ptr, pm_ptr, pl_ptr, out_final_ptr,
+        bk_ptr, inv_ptr, carrier_head_dim, rope_half,
+        n_q_heads, n_kv_heads, gqa_ratio, n_g_tiles, max_blocks, page_size, num_blocks,
+        dim, k_bpt, v_bpt, n_groups, seq_is_i64, num_splits, q_is_rotated, scale_log2,
+        partial_is_fp16, single_launch_merge);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -5457,7 +5460,7 @@ torch::Tensor loom_cuda_r4kv_paged_decode_attn(
 
     const int gqa_ratio = static_cast<int>(n_q_heads / n_kv_heads);
     int g_tile = (has_carrier || dual_res_q)
-        ? ((gqa_ratio >= 2) ? 2 : 1)
+        ? 1
         : ((gqa_ratio >= 4) ? 4 : ((gqa_ratio >= 2) ? 2 : 1));
     int n_g_tiles = (gqa_ratio + g_tile - 1) / g_tile;
 
