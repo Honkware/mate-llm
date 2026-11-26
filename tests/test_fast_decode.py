@@ -1,4 +1,4 @@
-"""Tests for loom.fast_decode (FastDecodeRunner, StaticFP16KVCache, StaticE8KVCache)."""
+"""Tests for mate.fast_decode (FastDecodeRunner, StaticFP16KVCache, StaticE8KVCache)."""
 from __future__ import annotations
 
 import copy
@@ -20,17 +20,17 @@ from transformers import (
     Qwen3ForCausalLM,
 )
 
-from loom.double_hadamard import DoubleHadamardTrellisLinear
-from loom.fast_decode import (
+from mate.double_hadamard import DoubleHadamardTrellisLinear
+from mate.fast_decode import (
     FastDecodeRunner,
     StaticE8KVCache,
     StaticFP16KVCache,
     is_supported_model,
 )
-from loom.hf import quantize_model
-from loom.hf_cache import IsoQuantHFCache
-from loom.linear import TrellisLinear
-from loom.moe import RoleQuantPolicy
+from mate.hf import quantize_model
+from mate.hf_cache import IsoQuantHFCache
+from mate.linear import TrellisLinear
+from mate.moe import RoleQuantPolicy
 
 
 class _SimpleTokenizer:

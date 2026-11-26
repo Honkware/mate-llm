@@ -3,7 +3,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from loom.fused import FusedRMSNorm, fused_chunked_cross_entropy, fused_rope, fused_swiglu
+from mate.fused import FusedRMSNorm, fused_chunked_cross_entropy, fused_rope, fused_swiglu
 
 
 def test_fused_rmsnorm_forward_and_backward_match_pytorch():

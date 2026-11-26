@@ -1,4 +1,4 @@
-"""Standalone native Mojo CLI benchmarker for loom kernels (zero Python dependency)."""
+"""Standalone native Mojo CLI benchmarker for MATE (Memory-Aligned Trellis Engine) kernels (zero Python dependency)."""
 from std.time import perf_counter_ns
 from std.math import log, sqrt
 from hadamard import fwht_rows_inplace, SUBSPACE_DIM

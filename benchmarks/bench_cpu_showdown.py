@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Head-to-head CPU decode benchmark: loom (HRQ & IH4 Mojo 1.2) vs llama.cpp & ik_llama.cpp."""
+"""Head-to-head CPU decode benchmark: mate (HRQ & IH4 Mojo 1.2) vs llama.cpp & ik_llama.cpp."""
 from __future__ import annotations
 
 import argparse
@@ -14,10 +14,10 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from loom.cpu_runner import CpuFastDecodeRunner
-from loom.cptc import make_codebook
-from loom.linear import HRQLinear, TrellisLinear
-from loom.quantize import (
+from mate.cpu_runner import CpuFastDecodeRunner
+from mate.cptc import make_codebook
+from mate.linear import HRQLinear, TrellisLinear
+from mate.quantize import (
     HRQMatrix,
     HRQ_PAIR2D_25B,
     QuantizedMatrix,
@@ -254,7 +254,7 @@ def bench_model(
                 }
                 res["runs"].append(row)
                 print(
-                    f"[loom-cpu {arch_name} {codec} {bits_tag} {kern} t={n_threads} pp{pp_len}@d{depth}] "
+                    f"[mate-cpu {arch_name} {codec} {bits_tag} {kern} t={n_threads} pp{pp_len}@d{depth}] "
                     f"{pp_ts:6.2f} tok/s ({pp_ms:6.2f} ms)",
                     flush=True,
                 )
@@ -284,7 +284,7 @@ def bench_model(
                 }
                 res["runs"].append(row)
                 print(
-                    f"[loom-cpu {arch_name} {codec} {bits_tag} {kern} t={n_threads} d={depth:4d} M={m}] "
+                    f"[mate-cpu {arch_name} {codec} {bits_tag} {kern} t={n_threads} d={depth:4d} M={m}] "
                     f"{tok_s:6.2f} tok/s ({ms_step:6.2f} ms/step)",
                     flush=True,
                 )
@@ -370,7 +370,7 @@ def main() -> int:
     p.add_argument("--steps", type=int, default=16)
     p.add_argument("--pp", type=int, default=128)
     p.add_argument("--baselines", type=str, default="/tmp/cpu_bench_engines/cpu_baselines.json")
-    p.add_argument("--out", type=str, default="/tmp/cpu_bench_engines/loom_cpu_results.json")
+    p.add_argument("--out", type=str, default="/tmp/cpu_bench_engines/mate_cpu_results.json")
     args = p.parse_args()
 
     codecs = ["hrq", "ih4"] if args.codec == "both" else [args.codec]

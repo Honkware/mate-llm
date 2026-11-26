@@ -1,4 +1,4 @@
-"""Tests for native CUDA C++ decode extension (loom.cuda_ext)."""
+"""Tests for native CUDA C++ decode extension (mate.cuda_ext)."""
 from __future__ import annotations
 
 import math
@@ -9,9 +9,9 @@ import torch
 import torch.nn.functional as F
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from loom import cuda_ext
-from loom.cptc import make_codebook
-from loom.e8_kv import (
+from mate import cuda_ext
+from mate.cptc import make_codebook
+from mate.e8_kv import (
     E8_RATE_CONFIGS,
     E8RateConfig,
     _E8_G_CPU,
@@ -22,8 +22,8 @@ from loom.e8_kv import (
     _rotate_forward,
     _rotate_inverse,
 )
-from loom.kv_cache import random_so4_quaternions
-from loom.linear import _fwht_torch_subspace, _gpu_tile_decode_chunk
+from mate.kv_cache import random_so4_quaternions
+from mate.linear import _fwht_torch_subspace, _gpu_tile_decode_chunk
 
 
 # ---------------------------------------------------------------------------
@@ -98,9 +98,9 @@ def test_is_available_graceful_and_disable_toggle(monkeypatch: pytest.MonkeyPatc
     if not torch.cuda.is_available():
         assert avail is False
 
-    monkeypatch.setenv("LOOM_DISABLE_CUDA_EXT", "1")
+    monkeypatch.setenv("MATE_DISABLE_CUDA_EXT", "1")
     assert cuda_ext.is_available() is False
-    with pytest.raises(RuntimeError, match="LOOM_DISABLE_CUDA_EXT"):
+    with pytest.raises(RuntimeError, match="MATE_DISABLE_CUDA_EXT"):
         cuda_ext.get_cuda_ext()
 
 
@@ -142,7 +142,7 @@ def test_custom_ops_registered_and_fake_tensor_tracing() -> None:
         "e8_rotate",
         "rmsnorm_fwht",
     ):
-        assert hasattr(torch.ops.loom, op_name), f"missing torch.ops.loom.{op_name}"
+        assert hasattr(torch.ops.mate, op_name), f"missing torch.ops.mate.{op_name}"
 
     with FakeTensorMode():
         x = torch.empty((4, 256), dtype=torch.bfloat16)
@@ -693,7 +693,7 @@ def test_cuda_trellis_gemv_v3_and_tc_v3_parity(
 @pytest.mark.parametrize("batch_m", [1, 4, 8])
 @pytest.mark.parametrize("in_features", [256, 261])
 def test_cuda_nf12_gemv_exact_parity_and_graph(batch_m: int, in_features: int) -> None:
-    from loom.nf12 import NF12Linear
+    from mate.nf12 import NF12Linear
 
     dev = torch.device("cuda")
     torch.manual_seed(77 + batch_m * 13 + in_features)
@@ -758,12 +758,12 @@ def test_cuda_bhsd_to_fwht_parity(m_tok: int, head_dim: int, subspace_dim: int) 
 
 
 def test_cuda_e8_v3_source_syntax() -> None:
-    src = cuda_ext.cuda_source_path().parent / "loom_e8_v3.cu"
+    src = cuda_ext.cuda_source_path().parent / "mate_e8_v3.cu"
     assert src.is_file()
     raw = src.read_bytes()
-    assert all(b < 128 for b in raw), "loom_e8_v3.cu must be plain ASCII"
+    assert all(b < 128 for b in raw), "mate_e8_v3.cu must be plain ASCII"
     text = raw.decode("ascii")
-    assert "loom_cuda_e8_decode_attn_v3" in text
+    assert "mate_cuda_e8_decode_attn_v3" in text
     assert "e8v3_d8_packed" in text
     assert "e8v3_unpack_warp" in text
 
@@ -772,7 +772,7 @@ def test_cuda_e8_v3_source_syntax() -> None:
 @pytest.mark.parametrize("bits", [2, 3, 4])
 @pytest.mark.parametrize("subspace_dim", [64, 128])
 def test_cuda_trellis_gemv_v3_poly_alu_parity(bits: int, subspace_dim: int) -> None:
-    from loom.cptc import is_ih4_dp4a_lut, make_codebook
+    from mate.cptc import is_ih4_dp4a_lut, make_codebook
 
     dev = torch.device("cuda")
     rng = torch.Generator(device="cpu").manual_seed(909 + bits * 31 + subspace_dim)
@@ -822,7 +822,7 @@ def test_cuda_trellis_gemv_v3_poly_alu_parity(bits: int, subspace_dim: int) -> N
 def test_cuda_e8_decode_attn_v3_parity_and_graph(
     rate_name: str, head_dim: int, seq_len: int, g_tile: int
 ) -> None:
-    from loom.e8_kv import E8LatticeKVCache
+    from mate.e8_kv import E8LatticeKVCache
 
     dev = torch.device("cuda")
     torch.manual_seed(555 + head_dim + seq_len + g_tile)
@@ -958,7 +958,7 @@ def test_cuda_gdn_decode_step_parity_and_graph() -> None:
 @pytest.mark.parametrize("rate", ["r4v4", "r4v2", "r2v2"])
 @pytest.mark.parametrize("head_dim,seq_len", [(128, 257), (64, 129), (256, 65), (512, 65), (512, 1299)])
 def test_cuda_r4kv_parity_and_graph(rate: str, head_dim: int, seq_len: int) -> None:
-    from loom.fast_decode import StaticR4KVCache
+    from mate.fast_decode import StaticR4KVCache
 
     dev = torch.device("cuda")
     torch.manual_seed(818 + head_dim + seq_len)
@@ -1060,8 +1060,8 @@ def test_cuda_gdn_decode_step_fwht_i8_parity(subspace_dim: int) -> None:
 def test_cuda_r4kv_partial_rope_and_gtile_parity(
     head_dim: int, rope_dim: int, n_kv_heads: int, gqa_ratio: int
 ) -> None:
-    from loom.fast_decode import StaticR4KVCache
-    from loom.hybrid_decode import _apply_partial_rope
+    from mate.fast_decode import StaticR4KVCache
+    from mate.hybrid_decode import _apply_partial_rope
 
     dev = torch.device("cuda")
     torch.manual_seed(977 + head_dim + rope_dim + gqa_ratio)
@@ -1140,7 +1140,7 @@ def test_cuda_gemma_postnorm_res_rmsnorm_fwht_i8_parity(subspace_dim: int, use_s
 @_CUDA_SKIP
 @pytest.mark.parametrize("head_dim,subspace_dim,seq_len", [(256, 64, 1024), (256, 128, 1024), (512, 128, 1311)])
 def test_cuda_r4kv_o_signs_256_512_and_vnorm_parity(head_dim: int, subspace_dim: int, seq_len: int) -> None:
-    from loom.fast_decode import StaticR4KVCache
+    from mate.fast_decode import StaticR4KVCache
 
     dev = torch.device("cuda")
     torch.manual_seed(991 + head_dim + subspace_dim)
@@ -1386,7 +1386,7 @@ def test_cuda_r4kv_decode_attn_attn_gate_parity(
     subspace_dim: int,
     seq_len: int,
 ) -> None:
-    from loom.fast_decode import StaticR4KVCache
+    from mate.fast_decode import StaticR4KVCache
 
     dev = torch.device("cuda")
     torch.manual_seed(1409 + head_dim + subspace_dim + seq_len)
@@ -1590,7 +1590,7 @@ def test_cuda_gdn_prefill_chunk_parity(nk: int, nv: int, dk: int, dv: int) -> No
 @pytest.mark.parametrize("k_bits,v_bits", [(4, 4), (4, 2), (2, 2)])
 @pytest.mark.parametrize("head_dim", [64, 128, 256])
 def test_cuda_r4_unpack_range_parity(k_bits: int, v_bits: int, head_dim: int) -> None:
-    from loom.fast_decode import StaticR4KVCache
+    from mate.fast_decode import StaticR4KVCache
 
     dev = torch.device("cuda")
     torch.manual_seed(1607 + k_bits * 13 + v_bits * 5 + head_dim)
@@ -1665,7 +1665,7 @@ def test_cuda_r4_unpack_range_parity(k_bits: int, v_bits: int, head_dim: int) ->
 @pytest.mark.parametrize("head_dim", [128, 256])
 @pytest.mark.parametrize("seq_len", [128, 2048])
 def test_cuda_r4kv_skip_o_fwht_parity(head_dim: int, seq_len: int) -> None:
-    from loom.fast_decode import StaticR4KVCache, _fwht_last_dim_torch
+    from mate.fast_decode import StaticR4KVCache, _fwht_last_dim_torch
 
     dev = torch.device("cuda")
     torch.manual_seed(1709 + head_dim + seq_len)

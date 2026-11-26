@@ -5,10 +5,10 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 
-from loom.hf import attach_trellis_qlora, export_quantized_model, quantize_model
-from loom.linear import TrellisLinear
-from loom.moe import Int8Linear, RoleQuantPolicy, TrellisMoEBlock
-from loom.quantize import dequantize_matrix, load_checkpoint, quantize_matrix, save_checkpoint
+from mate.hf import attach_trellis_qlora, export_quantized_model, quantize_model
+from mate.linear import TrellisLinear
+from mate.moe import Int8Linear, RoleQuantPolicy, TrellisMoEBlock
+from mate.quantize import dequantize_matrix, load_checkpoint, quantize_matrix, save_checkpoint
 
 
 def test_safetensors_checkpoint_roundtrip_is_bit_exact(tmp_path: Path):

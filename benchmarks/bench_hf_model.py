@@ -16,9 +16,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from loom.fused import fused_chunked_cross_entropy
-from loom.hf import DEFAULT_SKIP_NAMES, attach_trellis_qlora, quantize_model
-from loom.moe import RoleQuantPolicy
+from mate.fused import fused_chunked_cross_entropy
+from mate.hf import DEFAULT_SKIP_NAMES, attach_trellis_qlora, quantize_model
+from mate.moe import RoleQuantPolicy
 
 EVAL_TEXTS = [
     "Fast Walsh-Hadamard transforms spread outlier weight magnitudes across subspace channels "
@@ -393,7 +393,7 @@ def main() -> None:
         tok, args.eval_dataset, args.seq_len, args.eval_tokens, args.cal_chunks
     )
     if args.cal_mixture:
-        from loom.sensitivity import build_calibration_mixture
+        from mate.sensitivity import build_calibration_mixture
 
         cal_chunks = build_calibration_mixture(
             tok,
@@ -463,7 +463,7 @@ def main() -> None:
     cal_tune_batches = [{"input_ids": c[:, :128]} for c in cal_chunks[:4]]
     cal_ref_log_probs = None
     if args.scale_tune_steps > 0:
-        from loom.scale_tune import cache_reference_logits
+        from mate.scale_tune import cache_reference_logits
 
         cal_ref_log_probs = cache_reference_logits(model, cal_tune_batches, device=device)
 
@@ -472,7 +472,7 @@ def main() -> None:
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
-    # 2. loom CPTC-TQIR evaluation for each requested bitwidth or dynamic target_bpw
+    # 2. mate CPTC-TQIR evaluation for each requested bitwidth or dynamic target_bpw
     cal_batches = [{"input_ids": c.to(device)} for c in cal_chunks]
     qlora_summary = None
 
@@ -519,7 +519,7 @@ def main() -> None:
         if args.double_hadamard:
             tag += "+DH"
         print(
-            f"loom {tag} ({args.mode}, L={args.depth}) | PPL={q_res['ppl']:.3f} | "
+            f"mate {tag} ({args.mode}, L={args.depth}) | PPL={q_res['ppl']:.3f} | "
             f"KL={q_res['kl']:.5f} | Top1={q_res['top1_acc']:.2f}% | "
             f"weight_mem={rep.quantized_bytes / (1024 * 1024):.2f} MB "
             f"({rep.avg_bpw:.2f} bpw{vs_nf4}) | quant_time={q_sec:.1f}s | roles={rep.by_role}"
@@ -527,7 +527,7 @@ def main() -> None:
             flush=True,
         )
         variant_rec: dict[str, object] = {
-            "name": f"loom {tag} ({args.mode}, L={args.depth})",
+            "name": f"mate {tag} ({args.mode}, L={args.depth})",
             "bits": bits if target_bpw is None else "mixed",
             "target_bpw": target_bpw,
             "bpw": round(rep.avg_bpw, 3),
@@ -543,7 +543,7 @@ def main() -> None:
             variant_rec["bit_histogram"] = rep.bit_histogram
 
         if args.scale_tune_steps > 0 and cal_ref_log_probs is not None:
-            from loom.scale_tune import tune_quantized_scales
+            from mate.scale_tune import tune_quantized_scales
 
             st_rep = tune_quantized_scales(
                 q_model,
@@ -561,7 +561,7 @@ def main() -> None:
                 ref_log_probs=ref_log_probs, ref_top1=ref_top1, kld_chunks=args.kld_chunks,
             )
             print(
-                f"loom {tag}+scale_tune ({args.scale_tune_steps} steps, {st_rep.elapsed_sec:.1f}s) | "
+                f"mate {tag}+scale_tune ({args.scale_tune_steps} steps, {st_rep.elapsed_sec:.1f}s) | "
                 f"PPL={post_res['ppl']:.3f} | KL={post_res['kl']:.5f} | Top1={post_res['top1_acc']:.2f}% | "
                 f"cal_kl={st_rep.kl_start:.4f}->{st_rep.kl_end:.4f} (-{st_rep.kl_reduction_pct:.1f}%)",
                 flush=True,

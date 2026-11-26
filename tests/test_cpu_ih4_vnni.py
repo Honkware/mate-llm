@@ -19,7 +19,7 @@ from transformers import (
     Qwen3ForCausalLM,
 )
 
-from loom._bridge import (
+from mate._bridge import (
     alloc_aligned_u8,
     build_ih4_u7_luts,
     cpu_arena_create,
@@ -41,13 +41,13 @@ from loom._bridge import (
     repack_cptc_u7_row_size,
     repack_cptc_u7_rows,
 )
-from loom._hadamard import _hadamard_matrix
-from loom.cpu_runner import CpuFastDecodeRunner
-from loom.cptc import IH4_DP4A_A0, IH4_DP4A_A1, IH4_DP4A_INV_SCALE, decode_state_table, make_codebook
-from loom.hf import quantize_model
-from loom.linear import TrellisLinear
-from loom.moe import RoleQuantPolicy
-from loom.quantize import quantize_matrix
+from mate._hadamard import _hadamard_matrix
+from mate.cpu_runner import CpuFastDecodeRunner
+from mate.cptc import IH4_DP4A_A0, IH4_DP4A_A1, IH4_DP4A_INV_SCALE, decode_state_table, make_codebook
+from mate.hf import quantize_model
+from mate.linear import TrellisLinear
+from mate.moe import RoleQuantPolicy
+from mate.quantize import quantize_matrix
 
 
 def _cos_sim(a: np.ndarray, b: np.ndarray) -> float:
@@ -91,15 +91,15 @@ def _quantize_ih4_model(
 
     q_model = copy.deepcopy(model).eval()
     policy = RoleQuantPolicy(dense_bits=bits, trellis_depth=trellis_depth)
-    prev = os.environ.get("LOOM_CPTC_IH4")
-    os.environ["LOOM_CPTC_IH4"] = "1"
+    prev = os.environ.get("MATE_CPTC_IH4")
+    os.environ["MATE_CPTC_IH4"] = "1"
     try:
         quantize_model(q_model, policy=policy, mode="mse", seed=13)
     finally:
         if prev is None:
-            os.environ.pop("LOOM_CPTC_IH4", None)
+            os.environ.pop("MATE_CPTC_IH4", None)
         else:
-            os.environ["LOOM_CPTC_IH4"] = prev
+            os.environ["MATE_CPTC_IH4"] = prev
     if quantize_head and isinstance(q_model.lm_head, nn.Linear):
         qm = quantize_matrix(
             q_model.lm_head.weight.data,
@@ -299,7 +299,7 @@ def test_fused_swiglu_fwht_i16_xsum_c_abi() -> None:
     out_i16 = np.empty((m, inter), dtype=np.int16)
     out_sc = np.empty((m, inter // grp), dtype=np.float32)
     out_sum = np.empty((m, inter // grp), dtype=np.int32)
-    lib.loom_cpu_fused_swiglu_fwht_i16_xsum(
+    lib.mate_cpu_fused_swiglu_fwht_i16_xsum(
         np_ptr(gate_up),
         np_ptr(gate_up) + inter * 4,
         np_ptr(signs),
@@ -345,13 +345,13 @@ def test_r4kv_decode_attn_m_direct_quant_and_pool() -> None:
     # Pack prefix [0 .. start_pos-1] then active M tokens [start_pos .. seq_len-1].
     q_dummy = np.zeros((start_pos, n_qh, hd), dtype=np.float32)
     q_rot_pre = np.empty((n_qh, start_pos, hd), dtype=np.float32)
-    lib.loom_cpu_fused_qk_norm_rope_r4_pack(
+    lib.mate_cpu_fused_qk_norm_rope_r4_pack(
         np_ptr(q_dummy), np_ptr(np.ascontiguousarray(k_raw[:start_pos])), np_ptr(np.ascontiguousarray(v_raw[:start_pos])),
         np_ptr(dummy_nw), np_ptr(dummy_nw), np_ptr(cos_c), np_ptr(sin_c),
         np_ptr(q_rot_pre), np_ptr(kp), np_ptr(ks), np_ptr(vp), np_ptr(vs),
         0, start_pos, n_qh, n_kvh, hd, hd, max_seq, 1e-6, 0.0, 0, 0, 0, 1, 0, 0, 0,
     )
-    lib.loom_cpu_fused_qk_norm_rope_r4_pack(
+    lib.mate_cpu_fused_qk_norm_rope_r4_pack(
         np_ptr(np.ascontiguousarray(q_raw)),
         np_ptr(np.ascontiguousarray(k_raw[start_pos:])),
         np_ptr(np.ascontiguousarray(v_raw[start_pos:])),
@@ -479,7 +479,7 @@ def _make_tiny_qwen2(seed: int = 29, hidden: int = 128) -> Qwen2ForCausalLM:
 
 
 def test_single_transformer_layer_c_abi_exact_parity() -> None:
-    """Verify loom_cpu_transformer_layer_m matches HF layer 0 on identical R4KV attention."""
+    """Verify mate_cpu_transformer_layer_m matches HF layer 0 on identical R4KV attention."""
     q_model = _quantize_ih4_model(_make_tiny_qwen3(seed=31, hidden=128, head_dim=128), bits=3, trellis_depth=10)
     prompt = [5, 17, 42, 9]
     with torch.no_grad():
@@ -491,7 +491,7 @@ def test_single_transformer_layer_c_abi_exact_parity() -> None:
 
     with CpuFastDecodeRunner(q_model, max_seq_len=64, m_max=4, num_threads=2, use_u7_lut=False) as runner:
         h_cpu = h_in[0].numpy().astype(np.float32).copy()
-        runner._lib.loom_cpu_transformer_layer_m(
+        runner._lib.mate_cpu_transformer_layer_m(
             np_ptr(h_cpu),
             int(runner._in_norm_w_ptrs[0]),
             int(runner._post_norm_w_ptrs[0]),
@@ -612,8 +612,8 @@ def test_cpu_runner_whole_model_parity_vs_hf(builder, quantize_head: bool) -> No
     runner.close()
 
 
-def test_loom_package_has_zero_import_cycles() -> None:
-    pkg_dir = Path(__file__).resolve().parent.parent / "loom"
+def test_mate_package_has_zero_import_cycles() -> None:
+    pkg_dir = Path(__file__).resolve().parent.parent / "mate"
     modules = {p.stem: p for p in pkg_dir.glob("*.py") if p.stem != "__init__"}
     graph: dict[str, set[str]] = {m: set() for m in modules}
 
@@ -665,4 +665,4 @@ def test_loom_package_has_zero_import_cycles() -> None:
         if node not in indices:
             strongconnect(node)
 
-    assert sccs == [], f"import cycle(s) detected in loom package: {sccs}"
+    assert sccs == [], f"import cycle(s) detected in mate package: {sccs}"

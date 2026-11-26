@@ -9,9 +9,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers import LlamaConfig, LlamaForCausalLM
 
-from loom.hf_cache import IsoQuantHFCache
-from loom.server import LoomEngine, _forward_step
-from loom.speculative import (
+from mate.hf_cache import IsoQuantHFCache
+from mate.server import MateEngine, _forward_step
+from mate.speculative import (
     FRSpecVocabHead,
     NativeMTPDrafter,
     SpeculativeConfig,
@@ -173,7 +173,7 @@ def test_isoquant_e8_crop_and_recurrent_state_hooks_consistency():
             bad1 = (t1 + 7) % 32
             bad2 = (t1 + 13) % 32
             draft = [t1, bad1, bad2][:k]
-            from loom.speculative import _DraftDistribution
+            from mate.speculative import _DraftDistribution
 
             return draft, [_DraftDistribution(t, 1.0, is_point_mass=True) for t in draft]
 
@@ -462,7 +462,7 @@ def test_dynamic_ema_tau_guard_backoff_and_probe_recovery():
     # Drafter that always proposes a guaranteed-wrong valid token (always 0 accepts).
     class _AlwaysWrongDrafter:
         def propose_with_dists(self, last_token_id, last_hidden, k=3, **_kw):
-            from loom.speculative import _DraftDistribution
+            from mate.speculative import _DraftDistribution
 
             wrong = [bad_tok] * k
             return wrong, [_DraftDistribution(bad_tok, 1.0, is_point_mass=True) for _ in range(k)]
@@ -497,7 +497,7 @@ def test_dynamic_ema_tau_guard_backoff_and_probe_recovery():
             self._calls = 0
 
         def propose_with_dists(self, last_token_id, last_hidden, k=3, **_kw):
-            from loom.speculative import _DraftDistribution
+            from mate.speculative import _DraftDistribution
 
             self._calls += 1
             if self._calls <= 4:
@@ -580,7 +580,7 @@ def test_think_relaxed_acceptance_scoped_strictly_inside_think_block():
     # - is(11) is #2 OUTSIDE </think> -> MUST BE REJECTED and corrected to answer(10)!
     class _FixedSequenceDrafter:
         def propose_with_dists(self, last_token_id, last_hidden, k=3, **_kw):
-            from loom.speculative import _DraftDistribution
+            from mate.speculative import _DraftDistribution
 
             if last_token_id == 3:
                 toks = [14, 4, 11][:k]
@@ -628,7 +628,7 @@ def test_think_relaxed_acceptance_scoped_strictly_inside_think_block():
 
 
 def test_stochastic_rejection_sampling_preserves_exact_target_distribution():
-    from loom.speculative import _DraftDistribution, _verify_draft_step
+    from mate.speculative import _DraftDistribution, _verify_draft_step
 
     # Target distribution over 5 tokens (token 4 is out-of-shortlist for FR-Spec test).
     target_logits = torch.tensor(
@@ -682,10 +682,10 @@ def test_stochastic_rejection_sampling_preserves_exact_target_distribution():
 def test_from_engine_streaming_and_stop_sequences():
     model = _make_tiny_llama(seed=71, vocab_size=16, hidden_size=64)
     tok = _WordTokenizer()
-    engine = LoomEngine(
+    engine = MateEngine(
         model=model,
         tokenizer=tok,
-        model_name="loom-spec-test",
+        model_name="mate-spec-test",
         use_isoquant_kv=True,
         max_seq_len=128,
         kv_backend="e8",
@@ -707,7 +707,7 @@ def test_from_engine_streaming_and_stop_sequences():
     assert final.stats.tok_per_sec > 0.0
     assert final.kv_compression_ratio > 0.0
 
-    # Verify stop sequence clipping matches LoomEngine output.
+    # Verify stop sequence clipping matches MateEngine output.
     words = ref["text"].split()
     if len(words) >= 3:
         stop_word = words[2]

@@ -7,7 +7,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from loom.e8_kv import (
+from mate.e8_kv import (
     E8_RATE_CONFIGS,
     E8LatticeKVCache,
     _decode_e8_blocks,
@@ -369,7 +369,7 @@ def test_nova_key_preconditioner_preserves_inner_products_and_cuts_logit_mse() -
 
 
 def test_hf_cache_e8_backend() -> None:
-    from loom.hf_cache import IsoQuantHFCache
+    from mate.hf_cache import IsoQuantHFCache
 
     torch.manual_seed(19)
     cache = IsoQuantHFCache(max_seq_len=128, backend="e8", e8_rate="3.375", seed=5)

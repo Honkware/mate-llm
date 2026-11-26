@@ -1,54 +1,54 @@
-# loom
+# MATE: Memory-Aligned Trellis Engine
 
-`loom` is a Mojo- and CUDA-backed quantization, fine-tuning, and compressed-space inference library for large language models. It combines CPTC-TQIR trellis weight quantization (2 to 4 bits per weight), lossless 12-bit `NF12` and 4-bit trellis `lm_head` compression, exact knapsack dynamic mixed-precision allocation, zero-materialization Trellis-QLoRA and LoftQ training, 8D E8 lattice, dual-scaled `KVarN`, and 3-bit IsoQuant KV caching (up to 6.4x KV compression), bucketed `M=1..8` CUDA-Graph static decode, speculative decoding (suffix tree, FR-Spec, native MTP, and `DFlash 2`), hybrid CPU-GPU MoE serving, and universal checkpoint import (GGUF v2/v3, EXL3, MLX, and Hugging Face).
+`mate` is a Mojo- and CUDA-backed quantization, fine-tuning, and compressed-space inference library for large language models. It combines CPTC-TQIR trellis weight quantization (2 to 4 bits per weight), lossless 12-bit `NF12` and 4-bit trellis `lm_head` compression, exact knapsack dynamic mixed-precision allocation, zero-materialization Trellis-QLoRA and LoftQ training, 8D E8 lattice, dual-scaled `KVarN`, and 3-bit IsoQuant KV caching (up to 6.4x KV compression), bucketed `M=1..8` CUDA-Graph static decode, speculative decoding (suffix tree, FR-Spec, native MTP, and `DFlash 2`), hybrid CPU-GPU MoE serving, and universal checkpoint import (GGUF v2/v3, EXL3, MLX, and Hugging Face).
 
 ## Install and build
 
-Requires Python 3.11+ and PyTorch 2.3+. On NVIDIA GPUs with `nvcc` and `ninja`, `loom` runs full quantization and CUDA-Graph decode natively via its JIT-compiled CUDA extension (`loom/csrc/`) without requiring Mojo or MAX to be installed. The Mojo 1.2+ compiler is optional on CUDA machines and is only loaded lazily when calling CPU SIMD or MAX GPU ops (`loom/_bridge.py`).
+Requires Python 3.11+ and PyTorch 2.3+. On NVIDIA GPUs with `nvcc` and `ninja`, `mate` runs full quantization and CUDA-Graph decode natively via its JIT-compiled CUDA extension (`mate/csrc/`) without requiring Mojo or MAX to be installed. The Mojo 1.2+ compiler is optional on CUDA machines and is only loaded lazily when calling CPU SIMD or MAX GPU ops (`mate/_bridge.py`).
 
 ```bash
 pip install -e ".[hf,dev]"
 ```
 
-When using CPU Mojo kernels, `loom/libloom.so` builds automatically from `mojo/abi.mojo` on first call. To build the shared library or standalone native benchmarker manually:
+When using CPU Mojo kernels, `mate/libmate.so` builds automatically from `mojo/abi.mojo` on first call. To build the shared library or standalone native benchmarker manually:
 
 ```bash
-mojo build --emit shared-lib -O3 -I mojo mojo/abi.mojo -o loom/libloom.so
-mojo build -O3 -I mojo mojo/bench.mojo -o mojo/loom_bench
+mojo build --emit shared-lib -O3 -I mojo mojo/abi.mojo -o mate/libmate.so
+mojo build -O3 -I mojo mojo/bench.mojo -o mojo/mate_bench
 ```
 
 ## Architecture
 
 | Subsystem | Design | Core files |
 |---|---|---|
-| CPTC-TQIR weights and `NF12` | Adaptive 128- or 64-dim signed FWHT with shared sibling `signs_in` across QKV and Gate+Up, `FusedTrellisProjection`, optional double-Hadamard `U W V^T`, XOR-Trellis block energy ordering in LDLQ, 256-weight subspace-aligned tiles, 64-entry symmetric triangular-law Gaussian LUT (E2M5 / INT8), CPTC-IH4 DP4A integer-tiled encode/decode, SIMD Viterbi encoder with optional beam pruning, and lossless 12-bit `NF12` / 4-bit `trellis4` / probability-banded `lm_head` compression. | `mojo/cptc.mojo`, `mojo/hadamard.mojo`, `mojo/gemm.mojo`, `loom/cptc.py`, `loom/quantize.py`, `loom/double_hadamard.py`, `loom/linear.py`, `loom/fused_proj.py`, `loom/nf12.py`, `loom/exl3_codec.py` |
-| Native CUDA + CUDA-Graph decode | JIT-compiled `torch.library` custom CUDA ops: `trellis_gemv_v3` (zero-PRMT CPTC-IH4 `dp4a` GEMV for `2b/3b/4b` with INT8 FWHT activations and `L=10` templates), `trellis_gemv_v2` + zero-spill swap-AB `m16n8k16` Tensor-Core `trellis_gemv_tc` for `M=2..8`, zero-spill `r4kv_decode_attn` (`STACK=0`, `G_TILE<=4`, `D=64..512`, up to 128-split Blackwell merge, sliding ring-buffer split-KV, fused partial RoPE, `v_norm`, `attn_gate`, and `o_signs` FWHT-i8), single-pass fused `conv1d+GDN` and chunked GDN prefill (`gdn_prefill_chunk`), and fused norm/activation ops, driven by `FastDecodeRunner` and `HybridFastDecodeRunner` in shared-pool CUDA Graphs. | `loom/csrc/loom_cuda_kernels.cu`, `loom/csrc/loom_gemv_v3.cu`, `loom/csrc/loom_gemv_v3.cuh`, `loom/csrc/loom_gemv_v2.cuh`, `loom/csrc/loom_r4kv.cu`, `loom/csrc/loom_gdn.cu`, `loom/csrc/loom_e8_v3.cu`, `loom/cuda_ext.py`, `loom/fast_decode.py`, `loom/hybrid_decode.py` |
-| Mojo 1.2 CPU SIMD decode | Pure-Mojo C-ABI whole-model CPU decode (`CpuFastDecodeRunner`): gather-free `IH4-VNNI-BiasHoist` (`vpmulld` + `vpdpbusd` on AVX-512 VNNI, `vpmaddubsw`/`vpmaddwd` + register-only `u7` LUT on AVX2) with `R8` K-interleaved and row-major pre-shifted repacking, decode-once `M=1..8` multi-token verify, persistent POSIX spin-barrier `CpuThreadPool`, static 64B-aligned `CpuDecodeArena`, fused `RMSNorm+FWHT+i16+xsum` and `SwiGLU+FWHT+i16+xsum`, multi-token 4-bit `R4KV` SIMD attention, and zero-alloc `SuffixSpeculator`. | `mojo/cptc_ih4_cpu.mojo`, `mojo/runtime.mojo`, `mojo/cpu_decode.mojo`, `mojo/abi.mojo`, `loom/_bridge.py`, `loom/cpu_runner.py` |
-| Dynamic mixed precision and distillation | Scale-invariant Hessian / KL-gradient layer sensitivity, exact Multiple-Choice Knapsack DP bit allocation, probability-banded `lm_head` plans, and joint tile-scale + RMSNorm distillation. | `loom/sensitivity.py`, `loom/scale_tune.py` |
-| Trellis-QLoRA and LoftQ training | Frozen 2-4 bit base weights with tile-transposed backward `dX` kernel, alternating Trellis-LoftQ low-rank initialization, trainable LoRA adapters, and fused Mojo autograd ops for RMSNorm, RoPE, SwiGLU, and chunked cross-entropy. | `mojo/gemm.mojo`, `mojo/fused_ops.mojo`, `max_ops/loom_ops.mojo`, `loom/linear.py`, `loom/loftq.py`, `loom/fused.py`, `loom/hf.py` |
-| Compressed KV caches (`R4KV`, E8, `KVarN`, IsoQuant) | Rotated 4-bit/2-bit `R4KV` (`r4v4`, `r4v2`, `r2v2`, `dp4a` scores with V-skip, heterogeneous sliding+full grouped cache), 8D E8 lattice KV (`2.0` to `4.0` bits/dim, asymmetric `rate_k`/`rate_v`, `e8_decode_attn_v3`), dual-scaled log-Sinkhorn `KVarN` KV (`k4v2`, `k4v4`, `k2v2`), and 3-bit scalar IsoQuant with Hugging Face `IsoQuantHFCache`. | `loom/csrc/loom_r4kv.cu`, `loom/csrc/loom_e8_v3.cu`, `loom/e8_kv.py`, `loom/kvarn_kv.py`, `loom/static_kv.py`, `loom/fast_decode.py`, `mojo/e8_kv.mojo`, `loom/kv_cache.py`, `mojo/isoquant.mojo`, `loom/hf_cache.py` |
-| Speculative decoding and serving | Zero-VRAM `SuffixSpeculator` with session memory, `FRSpecVocabHead`, `NativeMTPDrafter`, `DFlash2Drafter`, `DSparkBucketScheduler`, branchless GPU greedy/rejection verification with O(1) KV rollback, and an OpenAI-compatible HTTP server (`loom serve`). | `loom/speculative.py`, `loom/server.py` |
-| Role-based MoE and universal import | Role-based MoE (2-bit routed, 3-4 bit dense, 8-bit shared), LRC expert cache policy, hybrid CPU-GPU cold-expert execution, auto-bypass Safetensors pager, plus pure-Python GGUF v2/v3, EXL3, and MLX importers. | `loom/moe.py`, `loom/gguf_import.py`, `loom/exl3_import.py`, `loom/mlx_import.py`, `loom/cli.py` |
+| CPTC-TQIR weights and `NF12` | Adaptive 128- or 64-dim signed FWHT with shared sibling `signs_in` across QKV and Gate+Up, `FusedTrellisProjection`, optional double-Hadamard `U W V^T`, XOR-Trellis block energy ordering in LDLQ, 256-weight subspace-aligned tiles, 64-entry symmetric triangular-law Gaussian LUT (E2M5 / INT8), CPTC-IH4 DP4A integer-tiled encode/decode, SIMD Viterbi encoder with optional beam pruning, and lossless 12-bit `NF12` / 4-bit `trellis4` / probability-banded `lm_head` compression. | `mojo/cptc.mojo`, `mojo/hadamard.mojo`, `mojo/gemm.mojo`, `mate/cptc.py`, `mate/quantize.py`, `mate/double_hadamard.py`, `mate/linear.py`, `mate/fused_proj.py`, `mate/nf12.py`, `mate/exl3_codec.py` |
+| Native CUDA + CUDA-Graph decode | JIT-compiled `torch.library` custom CUDA ops: `trellis_gemv_v3` (zero-PRMT CPTC-IH4 `dp4a` GEMV for `2b/3b/4b` with INT8 FWHT activations and `L=10` templates), `trellis_gemv_v2` + zero-spill swap-AB `m16n8k16` Tensor-Core `trellis_gemv_tc` for `M=2..8`, zero-spill `r4kv_decode_attn` (`STACK=0`, `G_TILE<=4`, `D=64..512`, up to 128-split Blackwell merge, sliding ring-buffer split-KV, fused partial RoPE, `v_norm`, `attn_gate`, and `o_signs` FWHT-i8), single-pass fused `conv1d+GDN` and chunked GDN prefill (`gdn_prefill_chunk`), and fused norm/activation ops, driven by `FastDecodeRunner` and `HybridFastDecodeRunner` in shared-pool CUDA Graphs. | `mate/csrc/mate_cuda_kernels.cu`, `mate/csrc/mate_gemv_v3.cu`, `mate/csrc/mate_gemv_v3.cuh`, `mate/csrc/mate_gemv_v2.cuh`, `mate/csrc/mate_r4kv.cu`, `mate/csrc/mate_gdn.cu`, `mate/csrc/mate_e8_v3.cu`, `mate/cuda_ext/`, `mate/fast_decode.py`, `mate/hybrid_decode.py` |
+| Mojo 1.2 CPU SIMD decode | Pure-Mojo C-ABI whole-model CPU decode (`CpuFastDecodeRunner`): gather-free `IH4-VNNI-BiasHoist` (`vpmulld` + `vpdpbusd` on AVX-512 VNNI, `vpmaddubsw`/`vpmaddwd` + register-only `u7` LUT on AVX2) with `R8` K-interleaved and row-major pre-shifted repacking, decode-once `M=1..8` multi-token verify, persistent POSIX spin-barrier `CpuThreadPool`, static 64B-aligned `CpuDecodeArena`, fused `RMSNorm+FWHT+i16+xsum` and `SwiGLU+FWHT+i16+xsum`, multi-token 4-bit `R4KV` SIMD attention, and zero-alloc `SuffixSpeculator`. | `mojo/cptc_ih4_cpu.mojo`, `mojo/runtime.mojo`, `mojo/cpu_decode.mojo`, `mojo/abi.mojo`, `mate/_bridge.py`, `mate/cpu_runner.py` |
+| Dynamic mixed precision and distillation | Scale-invariant Hessian / KL-gradient layer sensitivity, exact Multiple-Choice Knapsack DP bit allocation, probability-banded `lm_head` plans, and joint tile-scale + RMSNorm distillation. | `mate/sensitivity.py`, `mate/scale_tune.py` |
+| Trellis-QLoRA and LoftQ training | Frozen 2-4 bit base weights with tile-transposed backward `dX` kernel, alternating Trellis-LoftQ low-rank initialization, trainable LoRA adapters, and fused Mojo autograd ops for RMSNorm, RoPE, SwiGLU, and chunked cross-entropy. | `mojo/gemm.mojo`, `mojo/fused_ops.mojo`, `max_ops/mate_ops.mojo`, `mate/linear.py`, `mate/loftq.py`, `mate/fused.py`, `mate/hf.py` |
+| Compressed KV caches (`R4KV`, E8, `KVarN`, IsoQuant) | Rotated 4-bit/2-bit `R4KV` (`r4v4`, `r4v2`, `r2v2`, `dp4a` scores with V-skip, heterogeneous sliding+full grouped cache), 8D E8 lattice KV (`2.0` to `4.0` bits/dim, asymmetric `rate_k`/`rate_v`, `e8_decode_attn_v3`), dual-scaled log-Sinkhorn `KVarN` KV (`k4v2`, `k4v4`, `k2v2`), and 3-bit scalar IsoQuant with Hugging Face `IsoQuantHFCache`. | `mate/csrc/mate_r4kv.cu`, `mate/csrc/mate_e8_v3.cu`, `mate/e8_kv.py`, `mate/kvarn_kv.py`, `mate/static_kv.py`, `mate/fast_decode.py`, `mojo/e8_kv.mojo`, `mate/kv_cache.py`, `mojo/isoquant.mojo`, `mate/hf_cache.py` |
+| Speculative decoding and serving | Zero-VRAM `SuffixSpeculator` with session memory, `FRSpecVocabHead`, `NativeMTPDrafter`, `DFlash2Drafter`, `DSparkBucketScheduler`, branchless GPU greedy/rejection verification with O(1) KV rollback, and an OpenAI-compatible HTTP server (`mate serve`). | `mate/speculative.py`, `mate/server.py` |
+| Role-based MoE and universal import | Role-based MoE (2-bit routed, 3-4 bit dense, 8-bit shared), LRC expert cache policy, hybrid CPU-GPU cold-expert execution, auto-bypass Safetensors pager, plus pure-Python GGUF v2/v3, EXL3, and MLX importers. | `mate/moe.py`, `mate/gguf_import.py`, `mate/exl3_import.py`, `mate/mlx_import.py`, `mate/cli.py` |
 
 ## CLI
 
-Quantize a GGUF v2/v3 file or Hugging Face model to a loom `.safetensors` checkpoint, inspect a checkpoint, serve an OpenAI-compatible API, or run native Mojo kernel benchmarks:
+Quantize a GGUF v2/v3 file or Hugging Face model to a mate `.safetensors` checkpoint, inspect a checkpoint, serve an OpenAI-compatible API, or run native Mojo kernel benchmarks:
 
 ```bash
 # Quantize a GGUF file directly
-loom quantize model.gguf -o model-3b.safetensors --bits 3 --routed-bits 2 --depth 10 --beam 0
+mate quantize model.gguf -o model-3b.safetensors --bits 3 --routed-bits 2 --depth 10 --beam 0
 
-# Quantize a Hugging Face model ID or local directory (requires loom-quant[hf])
-loom quantize HuggingFaceTB/SmolLM2-135M -o smollm2-3b.safetensors --bits 3 --depth 10
+# Quantize a Hugging Face model ID or local directory (requires mate-quant[hf])
+mate quantize HuggingFaceTB/SmolLM2-135M -o smollm2-3b.safetensors --bits 3 --depth 10
 
 # Inspect layer counts, bitwidth, compressed size, and metadata
-loom inspect model-3b.safetensors
+mate inspect model-3b.safetensors
 
 # Serve locally with compressed E8 KV cache
-loom serve Qwen/Qwen3-8B --kv-backend e8 --e8-rate 3.375
+mate serve Qwen/Qwen3-8B --kv-backend e8 --e8-rate 3.375
 
 # Run native Mojo kernel microbenchmarks
-loom bench
+mate bench
 ```
 
 ## Python usage
@@ -59,7 +59,7 @@ Quantize a Hugging Face model, run single-CUDA-Graph decode with compressed 8D E
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from loom import FastDecodeRunner, RoleQuantPolicy, quantize_model
+from mate import FastDecodeRunner, RoleQuantPolicy, quantize_model
 
 tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-8B")
 model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-8B", dtype=torch.bfloat16, device_map="cuda")
@@ -73,7 +73,7 @@ print(out["tok_per_sec"], out["kv_compression_ratio"], out["text"])
 For Hessian-aware dynamic mixed precision and Trellis-QLoRA training:
 
 ```python
-from loom import RoleQuantPolicy, attach_trellis_qlora, export_quantized_model, quantize_model
+from mate import RoleQuantPolicy, attach_trellis_qlora, export_quantized_model, quantize_model
 
 policy = RoleQuantPolicy(dense_bits=3, routed_expert_bits=2, shared_expert_bits=8, trellis_depth=10)
 report = quantize_model(model, policy=policy, mode="mse")
@@ -85,7 +85,7 @@ Use the 8D E8 lattice KV cache directly for batched GQA decode attention (suppor
 
 ```python
 import torch
-from loom import E8LatticeKVCache
+from mate import E8LatticeKVCache
 
 cache = E8LatticeKVCache(
     n_kv_heads=8,
@@ -103,7 +103,7 @@ out = cache.decode_attention(torch.randn(32, 128, device="cuda"))
 
 All numbers below were measured on an `x86_64` Linux VM (2 vCPUs, AVX2 8-wide float32, Mojo 1.2.0, PyTorch 2.15.0+cpu).
 
-### Native Mojo kernels (`loom bench`)
+### Native Mojo kernels (`mate bench`)
 
 | Kernel | Shape / config | Measured result |
 |---|---|---|
@@ -130,7 +130,7 @@ Measured over 64 tiles x 256 weights (16,384 iid Gaussian weights).
 | CPTC-TQIR 4b (`L=12`) | 4.12 | 0.005110 | 3.811 | 22.94 | 27.7 ms |
 | CPTC-TQIR 4b (`L=14, beam=512`) | 4.12 | 0.004789 | 3.858 | 23.23 | 1435.7 ms |
 
-Head-to-head on identical tiles (`loom.compare_cptc_vs_qtip`), CPTC-TQIR beats the lookup-free EXL3/QTIP 1MAD codec at every tested bitwidth and depth (`+0.074` eff_bits at `K=2, L=12`; `+0.058` at `K=3, L=12`; `+0.096` at `K=4, L=12`).
+Head-to-head on identical tiles (`mate.compare_cptc_vs_qtip`), CPTC-TQIR beats the lookup-free EXL3/QTIP 1MAD codec at every tested bitwidth and depth (`+0.074` eff_bits at `K=2, L=12`; `+0.058` at `K=3, L=12`; `+0.096` at `K=4, L=12`).
 
 ### Hugging Face `SmolLM2-135M` quantization and Trellis-QLoRA
 
@@ -139,19 +139,19 @@ Head-to-head on identical tiles (`loom.compare_cptc_vs_qtip`), CPTC-TQIR beats t
 | Model variant | Storage (bpw) | Weight mem | PPL (ref 412.165) | KL vs FP32 | Quant time |
 |---|---:|---:|---:|---:|---:|
 | NF4 baseline (`blk=64`) | 4.50 | 7.59 MB | 436.865 | 0.09980 | - |
-| `loom` 4-bit LDLQ | 4.14 | 6.98 MB (-8.1%) | 417.956 | 0.03272 | 45.1 s |
-| `loom` 3-bit LDLQ | 3.14 | 5.29 MB (-30.3%) | 489.480 | 0.14199 | 9.0 s |
+| `mate` 4-bit LDLQ | 4.14 | 6.98 MB (-8.1%) | 417.956 | 0.03272 | 45.1 s |
+| `mate` 3-bit LDLQ | 3.14 | 5.29 MB (-30.3%) | 489.480 | 0.14199 | 9.0 s |
 
 Trellis-QLoRA vs NF4 QLoRA (`benchmarks/bench_qlora_compare.py`, LoRA `r=8`, `alpha=16`, `L=10`):
 
 | Suite & method | Base weight mem | BPW | vs NF4 | Loss (step 1 -> N) | ms/step |
 |---|---:|---:|---:|---|---:|
 | Synthetic 4-layer Llama (25 steps): NF4 | 1.41 MB | 4.50 | baseline | 6.3170 -> 1.8097 | 54.22 |
-| Synthetic 4-layer Llama (25 steps): `loom` 3-bit | 0.99 MB | 3.16 | -29.9% | 6.2852 -> 1.7487 | 70.31 |
-| Synthetic 4-layer Llama (25 steps): `loom` 2-bit | 0.67 MB | 2.16 | -52.1% | 6.3256 -> 1.7892 | 71.28 |
+| Synthetic 4-layer Llama (25 steps): `mate` 3-bit | 0.99 MB | 3.16 | -29.9% | 6.2852 -> 1.7487 | 70.31 |
+| Synthetic 4-layer Llama (25 steps): `mate` 2-bit | 0.67 MB | 2.16 | -52.1% | 6.3256 -> 1.7892 | 71.28 |
 | `SmolLM2-135M` (2 blocks, 5 steps): NF4 | 3.80 MB | 4.50 | baseline | 6.0902 -> 5.0473 | 3276.97 |
-| `SmolLM2-135M` (2 blocks, 5 steps): `loom` 3-bit | 2.65 MB | 3.14 | -30.3% | 6.2194 -> 5.1315 | 2874.90 |
-| `SmolLM2-135M` (2 blocks, 5 steps): `loom` 2-bit | 1.80 MB | 2.14 | -52.5% | 6.7314 -> 4.9642 | 2852.13 |
+| `SmolLM2-135M` (2 blocks, 5 steps): `mate` 3-bit | 2.65 MB | 3.14 | -30.3% | 6.2194 -> 5.1315 | 2874.90 |
+| `SmolLM2-135M` (2 blocks, 5 steps): `mate` 2-bit | 1.80 MB | 2.14 | -52.5% | 6.7314 -> 4.9642 | 2852.13 |
 
 ### 3-bit IsoQuant KV cache and role-based MoE (`benchmarks/bench_moe_kv.py`)
 
@@ -176,9 +176,9 @@ Measured on an NVIDIA L4 (`sm_89`, 24 GB VRAM, 72 W TDP, CUDA 13.0, PyTorch 2.14
 
 #### 5-Model x 4-Engine Single-Stream (`M=1`) Decode Showdown (Same NVIDIA L4)
 
-All four engines (`loom` CPTC-IH4 DP4A + zero-spill `R4KV` 4b/4b, `llama.cpp` CUDA `sm_89`, `ik_llama.cpp` CUDA `sm_89` `-fa 1 -mqkv`, and `ExLlamaV3`) were measured on the exact same NVIDIA L4 at pure autoregressive `M=1` (no speculation) across four context depths (`d = 128 / 4,096 / 16,384 / 32,768`; competitor columns show the fastest of `fp16kv` / `q8kv` / `q4kv` at each depth using `IQ4_XS` for 4b, `Q3_K_M` for 3b, `Q2_K` for 2b, and `4.0/3.0/2.0bpw` for `ExLlamaV3`).
+All four engines (`mate` CPTC-IH4 DP4A + zero-spill `R4KV` 4b/4b, `llama.cpp` CUDA `sm_89`, `ik_llama.cpp` CUDA `sm_89` `-fa 1 -mqkv`, and `ExLlamaV3`) were measured on the exact same NVIDIA L4 at pure autoregressive `M=1` (no speculation) across four context depths (`d = 128 / 4,096 / 16,384 / 32,768`; competitor columns show the fastest of `fp16kv` / `q8kv` / `q4kv` at each depth using `IQ4_XS` for 4b, `Q3_K_M` for 3b, `Q2_K` for 2b, and `4.0/3.0/2.0bpw` for `ExLlamaV3`).
 
-| Model | Bitrate | `loom` (`d128 / 4K / 16K / 32K` tok/s) | `loom` 32K VRAM | `llama.cpp` best | `ik_llama.cpp` best | `ExLlamaV3` best |
+| Model | Bitrate | `mate` (`d128 / 4K / 16K / 32K` tok/s) | `mate` 32K VRAM | `llama.cpp` best | `ik_llama.cpp` best | `ExLlamaV3` best |
 |---|---|---|---:|---|---|---|
 | `Qwen/Qwen3-8B` | 4b | **56.01 / 50.17 / 43.67 / 37.27** | 8.73 GB | 55.49 / 48.46 / 36.11 / 26.24 | 55.30 / 50.12 / 43.36 / 36.40 | 52.58 / 44.70 / 39.58 / 34.97 |
 | `Qwen/Qwen3-8B` | 3b | **64.99 / 58.35 / 48.93 / 40.48** | 7.86 GB | 58.49 / 50.71 / 36.75 / 26.32 | 48.26 / 45.63 / 40.04 / 33.90 | 54.34 / 46.95 / 40.96 / 35.56 |
@@ -196,13 +196,13 @@ All four engines (`loom` CPTC-IH4 DP4A + zero-spill `R4KV` 4b/4b, `llama.cpp` CU
 | `Qwen/Qwen3.8-27B` | 3b | **20.10 / 19.51 / 18.62 / 17.62** | 13.87 GB | 17.46 / 17.07 / 16.29 / 15.26 | 13.82 / 13.67 / 13.73 / 13.60 | 19.48 / 18.95 / 18.10 / 17.31 |
 | `Qwen/Qwen3.8-27B` | 2b | 22.91 / 22.38 / 21.75 / 20.49 | 10.80 GB | 21.40 / 20.83 / 19.60 / 18.13 | 19.22 / 19.12 / 19.02 / 18.44 | 25.68 / 24.77 / 23.40 / 22.36 |
 
-*Notes: `ExLlamaV3 4.0bpw fp16kv` OOMs on the 24 GB L4 on `Qwen/Qwen3.8-27B` (`4.0bpw q4kv` requires >21.5 GB vs `loom`'s `16.91 GB` at 32K). Across all 60 L4 cells, `loom` wins **59/60 vs `llama.cpp`**, **59/60 vs `ik_llama.cpp`**, **55/60 vs `ExLlamaV3`**, and **54/60** overall 3-way sweeps (sweeping `Qwen3-8B`, `Qwen3-14B`, `Gemma-4-12B`, and `Qwen3.8-27B 3b` cleanly).
+*Notes: `ExLlamaV3 4.0bpw fp16kv` OOMs on the 24 GB L4 on `Qwen/Qwen3.8-27B` (`4.0bpw q4kv` requires >21.5 GB vs `mate`'s `16.91 GB` at 32K). Across all 60 L4 cells, `mate` wins **59/60 vs `llama.cpp`**, **59/60 vs `ik_llama.cpp`**, **55/60 vs `ExLlamaV3`**, and **54/60** overall 3-way sweeps (sweeping `Qwen3-8B`, `Qwen3-14B`, `Gemma-4-12B`, and `Qwen3.8-27B 3b` cleanly).
 
 ### NVIDIA RTX PRO 6000 Blackwell (`sm_120`) verification
 
 Measured on an NVIDIA RTX PRO 6000 Blackwell Server Edition (`sm_120`, 96 GB VRAM, 188 SMs, 600 W TDP, CUDA 13.0, PyTorch 2.14.1+cu130) with all four engines built natively for `sm_120`.
 
-| Model | Bitrate | `loom` (`d128 / 4K / 16K / 32K` tok/s) | `loom` 32K VRAM | `llama.cpp` best | `ik_llama.cpp` best | `ExLlamaV3` best |
+| Model | Bitrate | `mate` (`d128 / 4K / 16K / 32K` tok/s) | `mate` 32K VRAM | `llama.cpp` best | `ik_llama.cpp` best | `ExLlamaV3` best |
 |---|---|---|---:|---|---|---|
 | `Qwen/Qwen3-8B` | 4b | 228.05 / 212.06 / 190.45 / **168.60** | 6.77 GB | 263.61 / 235.69 / 181.86 / 140.00 | 252.34 / 218.31 / 191.05 / 167.47 | 181.01 / 161.97 / 150.98 / 141.98 |
 | `Qwen/Qwen3-8B` | 3b | **275.08 / 251.79 / 214.28 / 185.99** | 5.91 GB | 266.67 / 238.19 / 183.33 / 140.72 | 258.56 / 222.60 / 194.94 / 170.25 | 184.12 / 165.20 / 154.00 / 143.90 |
@@ -220,7 +220,7 @@ Measured on an NVIDIA RTX PRO 6000 Blackwell Server Edition (`sm_120`, 96 GB VRA
 | `Qwen/Qwen3.8-27B` | 3b | **94.14 / 92.04 / 89.50 / 85.64** | 14.02 GB | 86.34 / 85.81 / 82.11 / 77.43 | 83.08 / 78.08 / 74.56 / 72.69 | 80.56 / 78.18 / 77.54 / 76.07 |
 | `Qwen/Qwen3.8-27B` | 2b | **114.71 / 111.75 / 108.02 / 102.42** | 10.96 GB | 100.86 / 99.91 / 94.82 / 88.66 | 96.91 / 90.15 / 85.50 / 83.04 | 96.07 / 93.49 / 92.12 / 90.01 |
 
-On Blackwell `sm_120`, `loom` sweeps **60/60 vs `ExLlamaV3`** (all 48 available EXL3 cells, up to `+78%` faster), sweeps **20/20** across all 5 models x 4 depths at `2b` and **19/20** at `3b`, and wins **49/60 vs `ik_llama.cpp`** and **44/60 vs `llama.cpp`**.
+On Blackwell `sm_120`, `mate` sweeps **60/60 vs `ExLlamaV3`** (all 48 available EXL3 cells, up to `+78%` faster), sweeps **20/20** across all 5 models x 4 depths at `2b` and **19/20** at `3b`, and wins **49/60 vs `ik_llama.cpp`** and **44/60 vs `llama.cpp`**.
 
 ### Mojo 1.2 CPU SIMD verification (`CpuFastDecodeRunner`, `benchmarks/bench_cpu_showdown.py`)
 
@@ -228,9 +228,9 @@ Measured on an idle 2-vCPU Haswell Xeon (`2.30 GHz`, AVX2 + FMA + BMI2, no AVX-5
 
 Single-layer `4096x4096` CPTC-IH4 GEMV (`L=10`, `B=128`, 2-thread persistent `CpuThreadPool`) reaches `1.82 ms` (`2b`), `1.84 ms` (`3b`), and `1.91 ms` (`4b`) at `M=1` in `R8` (`25x` to `48x` faster than the prior single-threaded FP32 loop), and `0.48 ms/tok` (`2b`) / `0.60 ms/tok` (`4b`) at `M=8` with the AVX2 register-only `u7` LUT (`vpmaddubsw + vpmaddwd` + `-63.75 * x_sum` bias hoisting).
 
-End-to-end 2-thread `Qwen3-1.7B` and `Qwen3-4B` CPU decode (`tok/s`; `llama.cpp` `-DGGML_NATIVE=ON --repack 1 -fa on`, `ik_llama.cpp` `-DGGML_NATIVE=ON -rtr 1 -fa 1`; `loom` reports `R8` for `M=1` and `u7_lut` for decode-once `M=4`/`M=8` speculative verify):
+End-to-end 2-thread `Qwen3-1.7B` and `Qwen3-4B` CPU decode (`tok/s`; `llama.cpp` `-DGGML_NATIVE=ON --repack 1 -fa on`, `ik_llama.cpp` `-DGGML_NATIVE=ON -rtr 1 -fa 1`; `mate` reports `R8` for `M=1` and `u7_lut` for decode-once `M=4`/`M=8` speculative verify):
 
-| Model & Bitrate | `loom` `M=1` (`d0 / d1024`) | `loom` `M=4` verify (`d0 / d1024`) | `loom` `M=8` verify (`d0 / d1024`) | `llama.cpp` `M=1` (`d0 / d1024`) | `ik_llama.cpp` `M=1` (`d0 / d1024`) |
+| Model & Bitrate | `mate` `M=1` (`d0 / d1024`) | `mate` `M=4` verify (`d0 / d1024`) | `mate` `M=8` verify (`d0 / d1024`) | `llama.cpp` `M=1` (`d0 / d1024`) | `ik_llama.cpp` `M=1` (`d0 / d1024`) |
 |---|---|---|---|---|---|
 | `Qwen3-1.7B` 2b / `Q2_K` | 5.31 / 4.84 | **13.36 / 10.57** | **16.10 / 13.50** | 12.30 / 7.65 | 13.00 / 10.37 |
 | `Qwen3-1.7B` 3b / `IQ4_XS` | 3.64 / 3.76 | 11.36 / 8.51 | **14.14 / 12.90** | 9.51 / 6.38 | 11.53 / 9.03 |
@@ -243,9 +243,9 @@ End-to-end 2-thread `Qwen3-1.7B` and `Qwen3-4B` CPU decode (`tok/s`; `llama.cpp`
 
 | Variant | Avg bpw | Full 16K PPL (vs BF16 `11.7250`) | First-512 TC PPL | First-512 DP4A + `R4KV` PPL | DP4A + `R4KV` drift |
 |---|---:|---:|---:|---:|---:|
-| `loom` IH4 4b | 4.127 | 12.1377 (`+0.4127`) | 9.1739 | 9.2289 | `+0.0550` |
-| `loom` IH4 3b | 3.127 | 14.5216 (`+2.7966`) | 11.4841 | 11.3405 | `-0.1437` |
-| `loom` IH4 2b | 2.127 | 57.4914 (`+45.7664`) | 37.1739 | 38.7600 | `+1.5862` |
+| `mate` IH4 4b | 4.127 | 12.1377 (`+0.4127`) | 9.1739 | 9.2289 | `+0.0550` |
+| `mate` IH4 3b | 3.127 | 14.5216 (`+2.7966`) | 11.4841 | 11.3405 | `-0.1437` |
+| `mate` IH4 2b | 2.127 | 57.4914 (`+45.7664`) | 37.1739 | 38.7600 | `+1.5862` |
 
 #### Native CUDA `trellis_gemv_v2` (`M=1`) and swap-AB Tensor-Core `trellis_gemv_tc` (`M=2..8`)
 
@@ -264,18 +264,18 @@ All shapes taken from `Qwen/Qwen3-8B` (`subspace_dim=128`, `bfloat16` activation
 
 #### End-to-end `Qwen/Qwen3-8B` CUDA-Graph decode (`FastDecodeRunner`, L4)
 
-All `loom` 3-bit (`L=10`, `3.127 bpw`, `5.12x` weight compression) runs automatically fuse all 36 QKV and 36 Gate+Up projection groups using shared sibling `signs_in`, `residual_rmsnorm_fwht`, `swiglu_fwht`, and `qk_norm_rope_e8_pack`:
+All `mate` 3-bit (`L=10`, `3.127 bpw`, `5.12x` weight compression) runs automatically fuse all 36 QKV and 36 Gate+Up projection groups using shared sibling `signs_in`, `residual_rmsnorm_fwht`, `swiglu_fwht`, and `qk_norm_rope_e8_pack`:
 
 | Configuration | Context | Decode tok/s | Speedup vs BF16 | KV compression | VRAM (GB) |
 |---|---|---:|---:|---:|---:|
 | Dense BF16 (`FastDecodeRunner`, CUDA Graph) | short (prose / code) | 15.37 / 15.36 | 1.00x | 1.00x | 16.57 |
-| `loom` 3-bit + FP16 static KV (CUDA Graph, BF16 `lm_head`) | short (prose) | 29.43 | 1.91x | 1.00x | 7.22 |
-| `loom` 3-bit + E8 `3.375` static KV (CUDA Graph, BF16 `lm_head`) | short (prose / code) | 31.05 / 30.05 | 2.02x | 4.56x | 7.17 |
-| `loom` 3-bit + E8 `3.375` + bucketed CG `SuffixSpeculator` (BF16 `lm_head`) | short (prose / code) | 35.86 / 53.12 | 2.33x / 3.46x | 4.56x | 7.17 |
-| `loom` 3-bit + E8 `3.375` + 4-bit `trellis4` `lm_head` (CUDA Graph) | short (prose) | 33.44 | 2.18x | 4.56x | 7.46 |
-| `loom` 3-bit + E8 `3.375` + 4-bit `trellis4` `lm_head` + `SuffixSpeculator` | short (code, 2.27 tok/step) | 56.47 | 3.68x | 4.56x | 7.46 |
-| `loom` 3-bit + E8 `3.375` + lossless `NF12` `lm_head` (1.000 exact match) | short (prose) | 3.29* | 0.21x | 4.56x | 6.84 |
-| `loom` 3-bit + E8 `3.375` static KV (CUDA Graph, BF16 `lm_head`) | 16,384 tokens | 18.65 | 1.21x | 4.57x | 7.65 |
+| `mate` 3-bit + FP16 static KV (CUDA Graph, BF16 `lm_head`) | short (prose) | 29.43 | 1.91x | 1.00x | 7.22 |
+| `mate` 3-bit + E8 `3.375` static KV (CUDA Graph, BF16 `lm_head`) | short (prose / code) | 31.05 / 30.05 | 2.02x | 4.56x | 7.17 |
+| `mate` 3-bit + E8 `3.375` + bucketed CG `SuffixSpeculator` (BF16 `lm_head`) | short (prose / code) | 35.86 / 53.12 | 2.33x / 3.46x | 4.56x | 7.17 |
+| `mate` 3-bit + E8 `3.375` + 4-bit `trellis4` `lm_head` (CUDA Graph) | short (prose) | 33.44 | 2.18x | 4.56x | 7.46 |
+| `mate` 3-bit + E8 `3.375` + 4-bit `trellis4` `lm_head` + `SuffixSpeculator` | short (code, 2.27 tok/step) | 56.47 | 3.68x | 4.56x | 7.46 |
+| `mate` 3-bit + E8 `3.375` + lossless `NF12` `lm_head` (1.000 exact match) | short (prose) | 3.29* | 0.21x | 4.56x | 6.84 |
+| `mate` 3-bit + E8 `3.375` static KV (CUDA Graph, BF16 `lm_head`) | 16,384 tokens | 18.65 | 1.21x | 4.57x | 7.65 |
 
 *Note: `NF12` `lm_head` reproduces 100.0% bit-exact greedy tokens vs BF16 while cutting total model VRAM to `6.84 GB`, but currently unpacks row chunks in PyTorch rather than a fused CUDA GEMV kernel. The 16,384-token row reports pure autoregressive decode throughput (`64` completion tokens after 16,384-token prefill).
 
@@ -298,16 +298,16 @@ Evaluated on 4,088 WikiText-2 tokens (`L=10`, all decoder linear layers quantize
 | Model & variant | Storage (bpw) | Weight mem | PPL | KL vs BF16 | Top-1 acc |
 |---|---:|---:|---:|---:|---:|
 | `Qwen/Qwen3-8B` BF16 reference (252 layers) | 16.000 | - | 14.0179 | 0.0000 | 100.00% |
-| `Qwen/Qwen3-8B` `loom` 3b LDLQ | 3.127 | 2,588.8 MB | 15.6659 | 0.2022 | 83.37% |
-| `Qwen/Qwen3-8B` `loom` dyn-3.00bpw LDLQ | 3.000 | 2,484.3 MB | 16.1650 | 0.2863 | 81.46% |
-| `Qwen/Qwen3-8B` `loom` dyn-2.50bpw LDLQ | 2.501 | 2,070.8 MB | 19.1819 | 0.5544 | 72.02% |
-| `Qwen/Qwen3-8B` `loom` 2b LDLQ | 2.127 | 1,760.8 MB | 23.9044 | 0.8650 | 66.68% |
+| `Qwen/Qwen3-8B` `mate` 3b LDLQ | 3.127 | 2,588.8 MB | 15.6659 | 0.2022 | 83.37% |
+| `Qwen/Qwen3-8B` `mate` dyn-3.00bpw LDLQ | 3.000 | 2,484.3 MB | 16.1650 | 0.2863 | 81.46% |
+| `Qwen/Qwen3-8B` `mate` dyn-2.50bpw LDLQ | 2.501 | 2,070.8 MB | 19.1819 | 0.5544 | 72.02% |
+| `Qwen/Qwen3-8B` `mate` 2b LDLQ | 2.127 | 1,760.8 MB | 23.9044 | 0.8650 | 66.68% |
 | `Qwen/Qwen3.5-9B` BF16 reference (248 layers) | 16.000 | - | 11.2699 | 0.0000 | 100.00% |
 | `Qwen/Qwen3.5-9B` NF4 (`blk=64`) | 4.500 | 3,711.4 MB | 11.8659 | 0.0594 | 89.48% |
-| `Qwen/Qwen3.5-9B` `loom` 4b LDLQ | 4.126 | 3,403.3 MB | 11.5087 | 0.0379 | 92.12% |
-| `Qwen/Qwen3.5-9B` `loom` 3b LDLQ | 3.126 | 2,578.6 MB | 12.3976 | 0.1321 | 85.52% |
-| `Qwen/Qwen3.5-9B` `loom` dyn-2.50bpw LDLQ | 2.500 | 2,061.9 MB | 14.4654 | 0.3245 | 76.86% |
-| `Qwen/Qwen3.5-9B` `loom` 2b LDLQ | 2.126 | 1,753.8 MB | 18.2338 | 0.5919 | 70.21% |
+| `Qwen/Qwen3.5-9B` `mate` 4b LDLQ | 4.126 | 3,403.3 MB | 11.5087 | 0.0379 | 92.12% |
+| `Qwen/Qwen3.5-9B` `mate` 3b LDLQ | 3.126 | 2,578.6 MB | 12.3976 | 0.1321 | 85.52% |
+| `Qwen/Qwen3.5-9B` `mate` dyn-2.50bpw LDLQ | 2.500 | 2,061.9 MB | 14.4654 | 0.3245 | 76.86% |
+| `Qwen/Qwen3.5-9B` `mate` 2b LDLQ | 2.126 | 1,753.8 MB | 18.2338 | 0.5919 | 70.21% |
 
 Trellis-QLoRA training on L4 (`r=8`, chunked MAX GPU prefill):
 - `Qwen/Qwen3-8B` (10 steps): `2,237.5 ms/step` steady (`3.7x` faster than `8,325.6 ms/step` before chunked prefill), loss `3.6875 -> 0.0576`, peak VRAM `10.10 GB`.
@@ -315,14 +315,14 @@ Trellis-QLoRA training on L4 (`r=8`, chunked MAX GPU prefill):
 
 #### Real GGUF checkpoint conversion (L4)
 
-| Source GGUF | Input MB | Output loom MB | Disk savings | Layers | Avg bpw | Convert time |
+| Source GGUF | Input MB | Output mate MB | Disk savings | Layers | Avg bpw | Convert time |
 |---|---:|---:|---:|---:|---:|---:|
 | `Qwen3-0.6B-Q8_0.gguf` | 609.8 | 461.6 | -24.3% | 196 | 3.13 | 20.5 s |
 | `Inkling-2-Mini-UD-Q4_K_M.gguf` (incl. 48 3D MoE tensors) | 15,841.1 | 8,254.9 | -47.9% | 336 | 2.15 | 574.2 s |
 
 #### MAX Mojo GPU training ops and `SmolLM2-135M` (`notebooks/colab_gpu_verify.ipynb`)
 
-`TrellisLinear` 3-bit (`L=10`, batch `M=32`) steady-state GPU latency and temporary VRAM delta vs CPU `libloom.so`:
+`TrellisLinear` 3-bit (`L=10`, batch `M=32`) steady-state GPU latency and temporary VRAM delta vs CPU `libmate.so`:
 
 | Layer / backend | Packed vs FP16 | Fwd err | Bwd err | Fwd ms | Fwd+Bwd ms | Peak VRAM delta |
 |---|---|---:|---:|---:|---:|---:|
@@ -336,15 +336,15 @@ Full 30-layer `SmolLM2-135M` on L4 (`L=10`, all 210 decoder linears; reference F
 | Variant | Storage (bpw) | Weight mem | PPL | KL vs FP32 | Peak QLoRA VRAM (10 steps, `r=8`) |
 |---|---:|---:|---:|---:|---:|
 | NF4 (`blk=64`) | 4.50 | 56.95 MB | 565.880 | 0.55973 | 724.0 MB (loss `6.56 -> 0.19`) |
-| `loom` 4-bit LDLQ | 4.14 | 52.36 MB (-8.1%) | 448.057 | 0.24103 | - |
-| `loom` 3-bit LDLQ / QLoRA | 3.14 | 39.71 MB (-30.3%) | 807.479 | 0.66514 | 285.3 MB (-60.6%, loss `7.57 -> 0.25`) |
-| `loom` 2-bit QLoRA | 2.14 | 27.05 MB (-52.5%) | - | - | 272.7 MB (-62.3%, loss `11.57 -> 0.28`) |
+| `mate` 4-bit LDLQ | 4.14 | 52.36 MB (-8.1%) | 448.057 | 0.24103 | - |
+| `mate` 3-bit LDLQ / QLoRA | 3.14 | 39.71 MB (-30.3%) | 807.479 | 0.66514 | 285.3 MB (-60.6%, loss `7.57 -> 0.25`) |
+| `mate` 2-bit QLoRA | 2.14 | 27.05 MB (-52.5%) | - | - | 272.7 MB (-62.3%, loss `11.57 -> 0.28`) |
 
 Reproduce any table from the repository root:
 
 ```bash
 pytest
-loom bench
+mate bench
 python benchmarks/bench_gaussian.py
 python benchmarks/bench_qlora_compare.py
 python benchmarks/bench_qlora_compare.py --mode hf --hf-layers 2 --steps 5 --depth 10
@@ -357,7 +357,7 @@ python benchmarks/bench_kv_longctx.py
 
 ### CPU C-ABI, native CUDA decode, MAX GPU ops, and fallback path
 
-CPU execution runs through `loom/libloom.so` compiled from `mojo/abi.mojo` with no Modular MAX runtime required, and offline CPTC tile encoding scales across CPU cores (`LOOM_NUM_THREADS`, defaulting to `os.cpu_count()`). On NVIDIA GPUs, low-batch inference (`M=1` via `trellis_gemv_v2` and `2 <= M <= 16` via swap-AB Tensor-Core `trellis_gemv_tc` for `trellis_depth` 8 to 16 and `bits` 1 to 6) and compressed E8 / `KVarN` KV operations dispatch to the JIT-compiled `loom/csrc/loom_cuda_kernels.cu` extension registered via `torch.library.custom_op` so they remain compatible with `torch.cuda.CUDAGraph` and `torch.compile` (set `LOOM_USE_GEMV_V1=1` to fall back to the v1 GEMV kernel). High-batch prefill and training (`TrellisLinear` forward/backward `dX`) dispatch to `max_ops/loom_ops.mojo` when Modular MAX 26.7 is installed (set `LOOM_DISABLE_MAX_OPS=1` to force the chunked PyTorch fallback).
+CPU execution runs through `mate/libmate.so` compiled from `mojo/abi.mojo` with no Modular MAX runtime required, and offline CPTC tile encoding scales across CPU cores (`MATE_NUM_THREADS`, defaulting to `os.cpu_count()`). On NVIDIA GPUs, low-batch inference (`M=1` via `trellis_gemv_v2` and `2 <= M <= 16` via swap-AB Tensor-Core `trellis_gemv_tc` for `trellis_depth` 8 to 16 and `bits` 1 to 6) and compressed E8 / `KVarN` KV operations dispatch to the JIT-compiled `mate/csrc/mate_cuda_kernels.cu` extension registered via `torch.library.custom_op` so they remain compatible with `torch.cuda.CUDAGraph` and `torch.compile` (set `MATE_USE_GEMV_V1=1` to fall back to the v1 GEMV kernel). High-batch prefill and training (`TrellisLinear` forward/backward `dX`) dispatch to `max_ops/mate_ops.mojo` when Modular MAX 26.7 is installed (set `MATE_DISABLE_MAX_OPS=1` to force the chunked PyTorch fallback).
 
 ### Compressed KV cache trade-offs
 
@@ -365,7 +365,7 @@ CPU execution runs through `loom/libloom.so` compiled from `mojo/abi.mojo` with 
 
 ### Universal checkpoint import
 
-`loom/gguf_import.py` parses little-endian and big-endian GGUF v2/v3 metadata (including 3D MoE expert tensors) and decodes all 36 active GGML tensor types from `ggml.h` with zero extra dependencies (`F32`, `F16`, `BF16`, `F64`, `F8_E4M3`, `I8`/`I16`/`I32`/`I64`, legacy `Q4_0`..`Q8_1`, `Q1_0`, `Q2_0`, K-quants `Q2_K`..`Q8_K`, importance quants `IQ1_S`..`IQ4_XS`, ternary `TQ1_0`/`TQ2_0`, and microscaling `MXFP4`/`NVFP4`). `loom/exl3_import.py` loads EXL3 checkpoints (`EXL3Linear` + native conversion), `loom/mlx_import.py` imports MLX affine-quantized checkpoints, and `loom/hf.py` handles Hugging Face BF16/FP16/FP8/MXFP4/AWQ/GPTQ/BNB models.
+`mate/gguf_import.py` parses little-endian and big-endian GGUF v2/v3 metadata (including 3D MoE expert tensors) and decodes all 36 active GGML tensor types from `ggml.h` with zero extra dependencies (`F32`, `F16`, `BF16`, `F64`, `F8_E4M3`, `I8`/`I16`/`I32`/`I64`, legacy `Q4_0`..`Q8_1`, `Q1_0`, `Q2_0`, K-quants `Q2_K`..`Q8_K`, importance quants `IQ1_S`..`IQ4_XS`, ternary `TQ1_0`/`TQ2_0`, and microscaling `MXFP4`/`NVFP4`). `mate/exl3_import.py` loads EXL3 checkpoints (`EXL3Linear` + native conversion), `mate/mlx_import.py` imports MLX affine-quantized checkpoints, and `mate/hf.py` handles Hugging Face BF16/FP16/FP8/MXFP4/AWQ/GPTQ/BNB models.
 
 ### Bitwidth bounds and subspace sizing
 

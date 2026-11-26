@@ -1626,7 +1626,7 @@ def _init_hrq_ws_addr() -> Int:
     return 0
 
 
-comptime _HRQ_WS_SLOT = _Global["loom_hrq_ws_slot", _init_hrq_ws_addr]()
+comptime _HRQ_WS_SLOT = _Global["mate_hrq_ws_slot", _init_hrq_ws_addr]()
 
 
 def _get_hrq_workspace(

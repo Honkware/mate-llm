@@ -8,10 +8,10 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from loom import cuda_ext
-from loom._protocols import KVCacheProtocol, PagePoolProtocol
-from loom.cuda_ext import _ops_kv
-from loom.static_kv import (
+from mate import cuda_ext
+from mate._protocols import KVCacheProtocol, PagePoolProtocol
+from mate.cuda_ext import _ops_kv
+from mate.static_kv import (
     PagedR4KVCache,
     ResidualQuantLoopKVCache,
     StaticR4KVCache,
@@ -719,7 +719,7 @@ def test_new_r4kv_custom_ops_fake_tensor_meta() -> None:
         pref = torch.empty((1,), dtype=torch.int64)
         amask = torch.empty((6,), dtype=torch.int32)
 
-        out_tree = torch.ops.loom.r4kv_tree_verify_attn(
+        out_tree = torch.ops.mate.r4kv_tree_verify_attn(
             q_tree, kp, ks, vp, vs, pref, 4, 4, 0.088388, True,
             amask, None, None, None, None, None, True,
         )
@@ -734,7 +734,7 @@ def test_new_r4kv_custom_ops_fake_tensor_meta() -> None:
         v_pool_s = torch.empty((16, 2, 16, 4), dtype=torch.float16)
         slots = torch.empty((4,), dtype=torch.int32)
 
-        res_w = torch.ops.loom.r4kv_paged_write(
+        res_w = torch.ops.mate.r4kv_paged_write(
             k_tok, v_tok, k_pool_p, k_pool_s, v_pool_p, v_pool_s,
             slots, 4, 4, 16, None, None, None, None, None, False,
         )
@@ -743,7 +743,7 @@ def test_new_r4kv_custom_ops_fake_tensor_meta() -> None:
         q_paged = torch.empty((4, 8, 128), dtype=torch.float32)
         bt = torch.empty((4, 8), dtype=torch.int32)
         sl = torch.empty((4,), dtype=torch.int32)
-        out_paged = torch.ops.loom.r4kv_paged_decode_attn(
+        out_paged = torch.ops.mate.r4kv_paged_decode_attn(
             q_paged, k_pool_p, k_pool_s, v_pool_p, v_pool_s,
             bt, sl, 4, 4, 0.088388, 16, False, None, None, True,
             None, None, None, 128, 16,

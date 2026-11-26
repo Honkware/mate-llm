@@ -1,4 +1,4 @@
-"""Head-to-head benchmark: NF4 QLoRA (4.5 bpw) vs loom 3-bit and 2-bit Trellis-QLoRA."""
+"""Head-to-head benchmark: NF4 QLoRA (4.5 bpw) vs mate 3-bit and 2-bit Trellis-QLoRA."""
 from __future__ import annotations
 
 import argparse
@@ -11,9 +11,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from loom.fused import FusedRMSNorm, fused_chunked_cross_entropy, fused_rope, fused_swiglu
-from loom.hf import attach_trellis_qlora, quantize_model
-from loom.moe import RoleQuantPolicy
+from mate.fused import FusedRMSNorm, fused_chunked_cross_entropy, fused_rope, fused_swiglu
+from mate.hf import attach_trellis_qlora, quantize_model
+from mate.moe import RoleQuantPolicy
 
 # Exact 16-level bitsandbytes / Unsloth NormalFloat4 (NF4) codebook.
 NF4_LEVELS = torch.tensor(
@@ -379,7 +379,7 @@ def _run_benchmark(args: argparse.Namespace) -> list[RunResult]:
     )
     del nf4_model
 
-    # 2. loom 3-bit and 2-bit Trellis-QLoRA
+    # 2. mate 3-bit and 2-bit Trellis-QLoRA
     for bits in (3, 2):
         q_model = copy.deepcopy(base_model)
         t_q0 = time.perf_counter()
@@ -393,7 +393,7 @@ def _run_benchmark(args: argparse.Namespace) -> list[RunResult]:
         losses, avg_ms = _train_qlora(q_model, input_ids, args.steps, args.lr, is_hf)
         results.append(
             RunResult(
-                label=f"loom {bits}-bit Trellis-QLoRA",
+                label=f"mate {bits}-bit Trellis-QLoRA",
                 base_bytes=q_bytes,
                 base_params=base_params,
                 trainable_params=trainable,
@@ -434,7 +434,7 @@ def _print_report(results: list[RunResult], total_sec: float) -> None:
 
     print("\nStep-by-step training loss")
     print("-" * 64)
-    print(f"{'Step':>4s} | {'NF4 (4.50 bpw)':>16s} | {'loom 3-bit':>16s} | {'loom 2-bit':>16s}")
+    print(f"{'Step':>4s} | {'NF4 (4.50 bpw)':>16s} | {'mate 3-bit':>16s} | {'mate 2-bit':>16s}")
     print("-" * 64)
     n_steps = len(results[0].losses)
     for s in range(n_steps):
@@ -445,7 +445,7 @@ def _print_report(results: list[RunResult], total_sec: float) -> None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Compare NF4 QLoRA vs loom 3-bit and 2-bit Trellis-QLoRA.")
+    p = argparse.ArgumentParser(description="Compare NF4 QLoRA vs mate 3-bit and 2-bit Trellis-QLoRA.")
     p.add_argument("--mode", choices=["synthetic", "hf"], default="synthetic")
     p.add_argument("--steps", type=int, default=25)
     p.add_argument("--depth", type=int, default=10)

@@ -9,9 +9,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers import LlamaConfig, LlamaForCausalLM
 
-from loom.hf_cache import IsoQuantHFCache
-from loom.server import _forward_step
-from loom.speculative import (
+from mate.hf_cache import IsoQuantHFCache
+from mate.server import _forward_step
+from mate.speculative import (
     BilinearPathSelector,
     DFlash2Config,
     DFlash2Drafter,

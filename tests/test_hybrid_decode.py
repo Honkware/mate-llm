@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from loom.hybrid_decode import HybridFastDecodeRunner, is_hybrid_supported_model
+from mate.hybrid_decode import HybridFastDecodeRunner, is_hybrid_supported_model
 
 
 def test_hybrid_qwen35_exact_parity() -> None:

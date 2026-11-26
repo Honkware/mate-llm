@@ -24,8 +24,8 @@ jobs:
           pip install --no-build-isolation --no-deps -e .
       - name: Build Mojo shared library and standalone benchmarker
         run: |
-          mojo build --emit shared-lib -O3 -I mojo mojo/abi.mojo -o loom/libloom.so
-          mojo build -O3 -I mojo mojo/bench.mojo -o mojo/loom_bench
-          ./mojo/loom_bench
+          mojo build --emit shared-lib -O3 -I mojo mojo/abi.mojo -o mate/libmate.so
+          mojo build -O3 -I mojo mojo/bench.mojo -o mojo/mate_bench
+          ./mojo/mate_bench
       - name: Run pytest
         run: pytest -v

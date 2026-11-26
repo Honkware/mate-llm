@@ -6,8 +6,8 @@ import time
 
 import numpy as np
 
-from loom.cptc import effective_bits_from_mse
-from loom.quantize import CPTCTQIRCodec
+from mate.cptc import effective_bits_from_mse
+from mate.quantize import CPTCTQIRCodec
 
 # Exact 16-level bitsandbytes / Unsloth NormalFloat4 (NF4) codebook.
 NF4_LEVELS = np.array(

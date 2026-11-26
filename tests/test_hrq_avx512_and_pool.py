@@ -9,7 +9,7 @@ import torch
 import torch.nn.functional as F
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
-from loom._bridge import (
+from mate._bridge import (
     cpu_pool_create,
     cpu_pool_destroy,
     hrq_available,
@@ -20,11 +20,11 @@ from loom._bridge import (
     hrq_repack,
     np_ptr,
 )
-from loom._protocols import EngineStepBackend
-from loom.cpu_runner import CpuFastDecodeRunner
-from loom.hf import quantize_model
-from loom.linear import HRQLinear
-from loom.quantize import (
+from mate._protocols import EngineStepBackend
+from mate.cpu_runner import CpuFastDecodeRunner
+from mate.hf import quantize_model
+from mate.linear import HRQLinear
+from mate.quantize import (
     HRQ_BITPLANE_2B,
     HRQ_BITPLANE_3B,
     HRQ_PAIR2D_25B,
@@ -62,7 +62,7 @@ def _snr_db(ref: np.ndarray, rec: np.ndarray) -> float:
 @pytest.mark.parametrize("batch_m", [1, 2, 4, 7])
 def test_hrq_tile_stealing_determinism_across_threads(fmt: int, batch_m: int) -> None:
     if not hrq_available():
-        pytest.skip("libloom.so does not export HRQ C-ABI kernels")
+        pytest.skip("libmate.so does not export HRQ C-ABI kernels")
     rng = np.random.default_rng(1400 + fmt * 31 + batch_m)
     # Use non-multiple output rows (211) to exercise tile boundaries and tail rows under work-stealing.
     n_out, k_in = 211, 384
@@ -184,7 +184,7 @@ def _ref_moe_cold_experts(
 @pytest.mark.parametrize("act_kind", [0, 1])
 def test_hrq_moe_cold_experts_pool_parity_and_psr_determinism(fmt: int, act_kind: int) -> None:
     if not hrq_moe_cold_experts_available():
-        pytest.skip("libloom.so does not export loom_hrq_moe_cold_experts_pool")
+        pytest.skip("libmate.so does not export mate_hrq_moe_cold_experts_pool")
 
     hidden_size = 256
     inter_size = 384
@@ -286,7 +286,7 @@ def test_hrq_moe_cold_experts_pool_parity_and_psr_determinism(fmt: int, act_kind
 
 def test_hrq_moe_cold_experts_accumulation_ptr_table_and_empty() -> None:
     if not hrq_moe_cold_experts_available():
-        pytest.skip("libloom.so does not export loom_hrq_moe_cold_experts_pool")
+        pytest.skip("libmate.so does not export mate_hrq_moe_cold_experts_pool")
 
     hidden_size = 128
     inter_size = 256
@@ -368,7 +368,7 @@ def test_hrq_moe_cold_experts_accumulation_ptr_table_and_empty() -> None:
 
 def test_cpu_fast_decode_runner_engine_step_backend_conformance() -> None:
     if not hrq_forward_layers_available():
-        pytest.skip("libloom.so does not export loom_cpu_forward_layers_hrq_m")
+        pytest.skip("libmate.so does not export mate_cpu_forward_layers_hrq_m")
 
     torch.manual_seed(321)
     cfg = Qwen3Config(

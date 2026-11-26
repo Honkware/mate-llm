@@ -3,8 +3,8 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from loom._bridge import get_lib, np_ptr
-from loom.cptc import (
+from mate._bridge import get_lib, np_ptr
+from mate.cptc import (
     decode_e2m5_unsigned,
     decode_state_table,
     effective_bits_from_mse,
@@ -12,7 +12,7 @@ from loom.cptc import (
     make_codebook,
     triangular_gaussian_lut,
 )
-from loom.quantize import CPTCTQIRCodec, SUBSPACE_DIM, dequantize_matrix, quantize_matrix
+from mate.quantize import CPTCTQIRCodec, SUBSPACE_DIM, dequantize_matrix, quantize_matrix
 
 
 def test_triangular_lut_matches_paper_outer_tail_and_zero_center():
@@ -37,9 +37,9 @@ def test_subspace_fwht_is_self_inverse_and_norm_preserving():
     x = rng.standard_normal((16, 256), dtype=np.float32)
     y = x.copy()
     lib = get_lib()
-    lib.loom_fwht_rows(np_ptr(y), 16, 256, SUBSPACE_DIM)
+    lib.mate_fwht_rows(np_ptr(y), 16, 256, SUBSPACE_DIM)
     assert np.allclose(np.linalg.norm(y, axis=1), np.linalg.norm(x, axis=1), atol=1e-4)
-    lib.loom_fwht_rows(np_ptr(y), 16, 256, SUBSPACE_DIM)
+    lib.mate_fwht_rows(np_ptr(y), 16, 256, SUBSPACE_DIM)
     assert np.allclose(y, x, atol=1e-4)
 
 
@@ -50,8 +50,8 @@ def test_signed_fwht_inverse_recovers_original_matrix():
     rot = np.empty_like(x)
     rec = np.empty_like(x)
     lib = get_lib()
-    lib.loom_signed_fwht_rows(np_ptr(x), np_ptr(signs), np_ptr(rot), 8, 256, SUBSPACE_DIM, 0)
-    lib.loom_signed_fwht_rows(np_ptr(rot), np_ptr(signs), np_ptr(rec), 8, 256, SUBSPACE_DIM, 1)
+    lib.mate_signed_fwht_rows(np_ptr(x), np_ptr(signs), np_ptr(rot), 8, 256, SUBSPACE_DIM, 0)
+    lib.mate_signed_fwht_rows(np_ptr(rot), np_ptr(signs), np_ptr(rec), 8, 256, SUBSPACE_DIM, 1)
     assert np.allclose(rec, x, atol=1e-4)
 
 
@@ -84,7 +84,7 @@ def test_cptc_int8_decode_matches_float_decode_times_scale():
 
     dec_i8 = np.empty((8, 256), dtype=np.int8)
     cb = codec.codebook
-    get_lib().loom_cptc_decode_tiles_i8(
+    get_lib().mate_cptc_decode_tiles_i8(
         np_ptr(packed), np_ptr(cb.lut_i8), np_ptr(dec_i8),
         8, 256, cb.bits, cb.trellis_depth, cb.a0, cb.a1,
     )
@@ -133,11 +133,11 @@ def test_multithreaded_tile_encode_and_decode_are_bit_exact(monkeypatch):
     tiles = rng.standard_normal((320, 256)).astype(np.float32)
     codec = CPTCTQIRCodec(bits=3, trellis_depth=10)
 
-    monkeypatch.setenv("LOOM_NUM_THREADS", "1")
+    monkeypatch.setenv("MATE_NUM_THREADS", "1")
     p1, s1 = codec.encode_tiles(tiles)
     d1 = codec.decode_tiles(p1, s1)
 
-    monkeypatch.setenv("LOOM_NUM_THREADS", "4")
+    monkeypatch.setenv("MATE_NUM_THREADS", "4")
     p4, s4 = codec.encode_tiles(tiles)
     d4 = codec.decode_tiles(p4, s4)
 
@@ -147,7 +147,7 @@ def test_multithreaded_tile_encode_and_decode_are_bit_exact(monkeypatch):
 
 
 def test_collect_hessians_deduplicates_shared_inputs():
-    from loom.hf import collect_hessians
+    from mate.hf import collect_hessians
 
     class SharedInputBlock(torch.nn.Module):
         def __init__(self):

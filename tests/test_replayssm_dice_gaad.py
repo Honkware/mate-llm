@@ -12,8 +12,8 @@ import torch
 import torch.nn as nn
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
-from loom._protocols import EngineStepBackend, SpeculatorProtocol
-from loom.cuda_ext._ops_gdn import (
+from mate._protocols import EngineStepBackend, SpeculatorProtocol
+from mate.cuda_ext._ops_gdn import (
     e4m3fn_dequantize_rows,
     e4m3fn_quantize_rows,
     gdn_replay_fold_h2_fp8,
@@ -23,13 +23,13 @@ from loom.cuda_ext._ops_gdn import (
     gdn_tree_verify_ref,
     spec_verify_and_advance,
 )
-from loom.fast_decode import FastDecodeRunner
-from loom.hybrid_decode import (
+from mate.fast_decode import FastDecodeRunner
+from mate.hybrid_decode import (
     HybridFastDecodeRunner,
     LoopExecutionConfig,
     is_hybrid_supported_model,
 )
-from loom.speculative import (
+from mate.speculative import (
     CopyLoopSpeculator,
     DICESampler,
     GaaDGrammarDrafter,
@@ -642,9 +642,9 @@ def test_gaad_regex_forced_span_and_fallback_composition() -> None:
 
 
 def test_fast_decode_has_zero_speculative_imports_and_zero_scc_cycles() -> None:
-    """AST verification that fast_decode.py never imports speculative.py and loom has 0 SCC cycles."""
-    loom_dir = Path(__file__).resolve().parent.parent / "loom"
-    fast_decode_src = (loom_dir / "fast_decode.py").read_text(encoding="utf-8")
+    """AST verification that fast_decode.py never imports speculative.py and mate has 0 SCC cycles."""
+    mate_dir = Path(__file__).resolve().parent.parent / "mate"
+    fast_decode_src = (mate_dir / "fast_decode.py").read_text(encoding="utf-8")
     tree = ast.parse(fast_decode_src)
 
     for node in ast.walk(tree):
@@ -657,8 +657,8 @@ def test_fast_decode_has_zero_speculative_imports_and_zero_scc_cycles() -> None:
             for alias in node.names:
                 assert alias.name != "speculative", "forbidden import of speculative in fast_decode.py"
 
-    # Full Tarjan SCC cycle check across all loom/*.py modules.
-    py_files = sorted(loom_dir.glob("*.py"))
+    # Full Tarjan SCC cycle check across all mate/*.py modules.
+    py_files = sorted(mate_dir.glob("*.py"))
     mod_names = {p.stem for p in py_files}
     graph: dict[str, set[str]] = {m: set() for m in mod_names}
     for p in py_files:
@@ -675,7 +675,7 @@ def test_fast_decode_has_zero_speculative_imports_and_zero_scc_cycles() -> None:
                             graph[src_mod].add(alias.name)
             elif isinstance(node, ast.Import):
                 for alias in node.names:
-                    if alias.name.startswith("loom."):
+                    if alias.name.startswith("mate."):
                         target = alias.name.split(".")[1]
                         if target in mod_names and target != src_mod:
                             graph[src_mod].add(target)
@@ -714,4 +714,4 @@ def test_fast_decode_has_zero_speculative_imports_and_zero_scc_cycles() -> None:
         if node_m not in indices:
             strongconnect(node_m)
 
-    assert sccs == [], f"Found cyclic import SCCs in loom/: {sccs}"
+    assert sccs == [], f"Found cyclic import SCCs in mate/: {sccs}"

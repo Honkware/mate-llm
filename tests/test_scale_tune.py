@@ -9,12 +9,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers import LlamaConfig, LlamaForCausalLM
 
-from loom.double_hadamard import DoubleHadamardTrellisLinear, build_dense_signed_hadamard
-from loom.hf import export_quantized_model, quantize_model
-from loom.linear import TrellisLinear
-from loom.moe import RoleQuantPolicy
-from loom.quantize import TILE_LEN, load_checkpoint
-from loom.scale_tune import (
+from mate.double_hadamard import DoubleHadamardTrellisLinear, build_dense_signed_hadamard
+from mate.hf import export_quantized_model, quantize_model
+from mate.linear import TrellisLinear
+from mate.moe import RoleQuantPolicy
+from mate.quantize import TILE_LEN, load_checkpoint
+from mate.scale_tune import (
     ScaleTunableTrellisLinear,
     ScaleTuneReport,
     _TunableTrellisLinearFn,

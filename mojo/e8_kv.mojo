@@ -51,7 +51,7 @@ def q_d8(x: SIMD[DType.float32, 8]) -> SIMD[DType.float32, 8]:
     """Exact branchless Conway & Sloane nearest-point decoder for the 8D D8 lattice.
 
     Matches torch.round (round-half-to-even), first-index argmax tie-breaking,
-    and >= 0.0 sign step in loom/e8_kv.py with zero branches or stack spills.
+    and >= 0.0 sign step in mate/e8_kv.py with zero branches or stack spills.
     """
     comptime BIT_MASKS = SIMD[DType.int32, 8](1, 2, 4, 8, 16, 32, 64, 128)
     comptime ZERO_I32 = SIMD[DType.int32, 8](0)
@@ -514,8 +514,8 @@ def e8_decode_attention_f32[
         )
 
 
-@export("loom_e8_decode_attn_f32")
-def loom_e8_decode_attn_f32(
+@export("mate_e8_decode_attn_f32")
+def mate_e8_decode_attn_f32(
     q_rot: Pointer[Float32, ImmutAnyOrigin],
     k_packed: Pointer[UInt8, ImmutAnyOrigin],
     k_rms: Pointer[Float32, ImmutAnyOrigin],
@@ -535,8 +535,8 @@ def loom_e8_decode_attn_f32(
     )
 
 
-@export("loom_e8_decode_block_f32")
-def loom_e8_decode_block_f32(
+@export("mate_e8_decode_block_f32")
+def mate_e8_decode_block_f32(
     code: Int32,
     beta: Float32,
     rms: Float32,

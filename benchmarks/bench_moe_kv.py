@@ -6,8 +6,8 @@ import time
 
 import torch
 
-from loom.kv_cache import IsoQuantKVCache
-from loom.moe import RoleQuantPolicy, TrellisMoEBlock
+from mate.kv_cache import IsoQuantKVCache
+from mate.moe import RoleQuantPolicy, TrellisMoEBlock
 
 
 def bench_long_context_kv() -> None:

@@ -2,7 +2,7 @@
 
 Compile and load through Modular MAX (`max.experimental.torch.CustomOpLibrary`)
 on NVIDIA CUDA, AMD ROCm, Apple Metal, or CPU for zero-copy PyTorch dispatch.
-Core E8 nearest-point decoding and bit-unpacking match `loom/e8_kv.py` and `mojo/e8_kv.mojo`.
+Core E8 nearest-point decoding and bit-unpacking match `mate/e8_kv.py` and `mojo/e8_kv.mojo`.
 """
 import extensibility
 from extensibility import Input, Output, Tensor, TileTensorable
@@ -705,8 +705,8 @@ def _e8_decode_attn_cpu(
                 out_ptr.unsafe_store[width=8](base, out_ptr.unsafe_load[width=8](base) * inv_l)
 
 
-@extensibility.register("loom_e8_decode_attn")
-struct LoomE8DecodeAttnOp:
+@extensibility.register("mate_e8_decode_attn")
+struct MateE8DecodeAttnOp:
     @staticmethod
     def execute[
         target: StaticString,

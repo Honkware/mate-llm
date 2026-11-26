@@ -14,7 +14,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from loom.e8_kv import (
+from mate.e8_kv import (
     E8_RATE_CONFIGS,
     E8LatticeKVCache,
     E8RateConfig,
@@ -228,7 +228,7 @@ def e8_lib(tmp_path_factory: pytest.TempPathFactory) -> ctypes.CDLL:
     i64 = ctypes.c_int64
     f32 = ctypes.c_float
 
-    lib.loom_e8_decode_attn_f32.argtypes = [
+    lib.mate_e8_decode_attn_f32.argtypes = [
         vp,  # q_rot
         vp,  # k_packed
         vp,  # k_rms
@@ -242,16 +242,16 @@ def e8_lib(tmp_path_factory: pytest.TempPathFactory) -> ctypes.CDLL:
         i64,  # bits_per_block
         f32,  # attn_scale
     ]
-    lib.loom_e8_decode_attn_f32.restype = None
+    lib.mate_e8_decode_attn_f32.restype = None
 
-    lib.loom_e8_decode_block_f32.argtypes = [
+    lib.mate_e8_decode_block_f32.argtypes = [
         i32,  # code
         f32,  # beta
         f32,  # rms
         i64,  # q_mod
         vp,  # out_vals
     ]
-    lib.loom_e8_decode_block_f32.restype = None
+    lib.mate_e8_decode_block_f32.restype = None
     return lib
 
 
@@ -314,8 +314,8 @@ def _max_e8_typecheck_op_execute(raw: Pointer[UInt8, MutUntrackedOrigin]) abi("C
     var t = _StubTensor(raw)
     var ctx = DeviceContext()
     try:
-        LoomE8DecodeAttnOp.execute["cpu"](t, t, t, t, t, t, t, t, t, ctx)
-        LoomE8DecodeAttnOp.execute["gpu"](t, t, t, t, t, t, t, t, t, ctx)
+        MateE8DecodeAttnOp.execute["cpu"](t, t, t, t, t, t, t, t, t, ctx)
+        MateE8DecodeAttnOp.execute["gpu"](t, t, t, t, t, t, t, t, t, ctx)
     except:
         pass
 
@@ -461,7 +461,7 @@ def _run_mojo_decode_attention(
             vr_ptr = int(v_rms_np[b, kvh].ctypes.data)
             betas_ptr = int(betas_np.ctypes.data)
             for g in range(gqa_ratio):
-                lib.loom_e8_decode_attn_f32(
+                lib.mate_e8_decode_attn_f32(
                     int(q_rot_np[b, kvh, g].ctypes.data),
                     kp_ptr,
                     kr_ptr,
@@ -818,7 +818,7 @@ def test_e8_decode_block_exact_parity(e8_lib: ctypes.CDLL, rate: str) -> None:
 
     got = np.empty((len(all_codes), 8), dtype=np.float32)
     for i in range(len(all_codes)):
-        e8_lib.loom_e8_decode_block_f32(
+        e8_lib.mate_e8_decode_block_f32(
             int(all_codes[i]),
             float(cfg.betas[int(beta_idx[i])]),
             float(rms_vals[i]),
@@ -959,7 +959,7 @@ def test_e8_mojo_cpu_speedup_seq2048(e8_lib: ctypes.CDLL) -> None:
             n_iters_mojo = 30
             t1 = time.perf_counter()
             for _ in range(n_iters_mojo):
-                e8_lib.loom_e8_decode_attn_f32(
+                e8_lib.mate_e8_decode_attn_f32(
                     q_ptr,
                     kp_ptr,
                     kr_ptr,

@@ -7,9 +7,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from loom._bridge import get_max_gpu_ops
-from loom.kv_cache import IsoQuantKVCache
-from loom.linear import (
+from mate._bridge import get_max_gpu_ops
+from mate.kv_cache import IsoQuantKVCache
+from mate.linear import (
     TrellisLinear,
     TrellisQLoRALinear,
     _fwht_torch_subspace,
@@ -70,7 +70,7 @@ def test_trellis_linear_op_cfg_buffer_and_b64_chunked_fallback_parity():
 
 
 def test_disable_max_ops_env_toggle(monkeypatch):
-    monkeypatch.setenv("LOOM_DISABLE_MAX_OPS", "1")
+    monkeypatch.setenv("MATE_DISABLE_MAX_OPS", "1")
     assert get_max_gpu_ops() is None
 
 
@@ -78,9 +78,9 @@ def test_max_custom_op_library_cpu_parity():
     pytest.importorskip("max.experimental.torch")
     ops = get_max_gpu_ops()
     assert ops is not None
-    assert hasattr(ops, "loom_trellis_linear_fwd")
-    assert hasattr(ops, "loom_trellis_linear_bwd_dx")
-    assert hasattr(ops, "loom_isoquant_decode_attn")
+    assert hasattr(ops, "mate_trellis_linear_fwd")
+    assert hasattr(ops, "mate_trellis_linear_bwd_dx")
+    assert hasattr(ops, "mate_isoquant_decode_attn")
 
     # Forward + backward dX for both B=128 (2x128 tiles) and B=64 (4x64 tiles) with partial tail rows.
     for in_f, out_f, expected_b in [(256, 129, 128), (192, 67, 64), (100, 35, 64)]:
@@ -98,13 +98,13 @@ def test_max_custom_op_library_cpu_parity():
         x_in = F.pad(x.detach(), (0, tl.padded_in - in_f)).contiguous()
         x_rot = _fwht_torch_subspace(x_in, tl.signs_in, tl.subspace_dim, inverse=False).contiguous()
         y_max = torch.empty((4, out_f), dtype=torch.float32)
-        ops.loom_trellis_linear_fwd[{"subspace_dim": tl.subspace_dim}](
+        ops.mate_trellis_linear_fwd[{"subspace_dim": tl.subspace_dim}](
             y_max, x_rot, tl.packed, tl.tile_scales, tl.lut_f32, tl.op_cfg,
         )
         assert torch.allclose(y_max, y_ref.detach(), atol=1e-4, rtol=1e-4)
 
         dx_rot = torch.empty((4, tl.padded_in), dtype=torch.float32)
-        ops.loom_trellis_linear_bwd_dx[{"subspace_dim": tl.subspace_dim}](
+        ops.mate_trellis_linear_bwd_dx[{"subspace_dim": tl.subspace_dim}](
             dx_rot, dy.contiguous(), tl.packed, tl.tile_scales, tl.lut_f32, tl.op_cfg,
         )
         dx_max = _fwht_torch_subspace(dx_rot, tl.signs_in, tl.subspace_dim, inverse=True)[:, :in_f]
@@ -131,7 +131,7 @@ def test_max_custom_op_library_cpu_parity():
         cb = torch.from_numpy(cache.codebook).contiguous()
         sc = torch.tensor([1.0 / math.sqrt(float(head_dim))], dtype=torch.float32)
         out_max = torch.empty((bsz, n_q, cache.padded_dim), dtype=torch.float32)
-        ops.loom_isoquant_decode_attn(out_max, q_pad, kp, ks, vp, vs, qk, qv, cb, sc)
+        ops.mate_isoquant_decode_attn(out_max, q_pad, kp, ks, vp, vs, qk, qv, cb, sc)
         assert torch.allclose(out_max[:, :, :head_dim], out_ref, atol=1e-4, rtol=1e-4)
 
 
@@ -144,9 +144,9 @@ def test_cuda_trellis_linear_qlora_and_isoquant_parity(monkeypatch):
 
     for mode_name, disable_val in modes:
         if disable_val is None:
-            monkeypatch.delenv("LOOM_DISABLE_MAX_OPS", raising=False)
+            monkeypatch.delenv("MATE_DISABLE_MAX_OPS", raising=False)
         else:
-            monkeypatch.setenv("LOOM_DISABLE_MAX_OPS", disable_val)
+            monkeypatch.setenv("MATE_DISABLE_MAX_OPS", disable_val)
 
         for in_f, out_f in [(256, 129), (192, 67)]:
             torch.manual_seed(in_f + out_f)
@@ -189,7 +189,7 @@ def test_cuda_trellis_linear_qlora_and_isoquant_parity(monkeypatch):
 
 
 def test_collect_hessians_no_cross_layer_aliasing():
-    from loom.hf import collect_hessians
+    from mate.hf import collect_hessians
 
     class TwoBlockNet(nn.Module):
         def __init__(self):
@@ -215,10 +215,10 @@ def test_collect_hessians_no_cross_layer_aliasing():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required")
 def test_cuda_cptc_viterbi_encode_decode_parity(monkeypatch):
     import numpy as np
-    from loom.quantize import CPTCTQIRCodec
+    from mate.quantize import CPTCTQIRCodec
 
     ops = get_max_gpu_ops()
-    if ops is None or not hasattr(ops, "loom_cptc_encode_tiles"):
+    if ops is None or not hasattr(ops, "mate_cptc_encode_tiles"):
         pytest.skip("MAX GPU CPTC encode op unavailable")
 
     rng = np.random.default_rng(11)
@@ -228,10 +228,10 @@ def test_cuda_cptc_viterbi_encode_decode_parity(monkeypatch):
         p_gpu, s_gpu = codec.encode_tiles_gpu(torch.from_numpy(tiles).cuda())
         d_gpu = codec.decode_tiles_gpu(p_gpu, s_gpu).cpu().numpy()
 
-        monkeypatch.setenv("LOOM_DISABLE_MAX_OPS", "1")
+        monkeypatch.setenv("MATE_DISABLE_MAX_OPS", "1")
         p_cpu, s_cpu = codec.encode_tiles(tiles)
         d_cpu = codec.decode_tiles(p_cpu, s_cpu)
-        monkeypatch.delenv("LOOM_DISABLE_MAX_OPS", raising=False)
+        monkeypatch.delenv("MATE_DISABLE_MAX_OPS", raising=False)
 
         mse_gpu = float(np.mean((tiles - d_gpu) ** 2))
         mse_cpu = float(np.mean((tiles - d_cpu) ** 2))

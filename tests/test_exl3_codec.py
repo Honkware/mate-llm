@@ -3,13 +3,13 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from loom.cptc import effective_bits_from_mse
-from loom.exl3_codec import (
+from mate.cptc import effective_bits_from_mse
+from mate.exl3_codec import (
     EXL3CompatCodec,
     compare_cptc_vs_qtip,
     qtip_1mad_state_table,
 )
-from loom.quantize import CPTCTQIRCodec, TILE_LEN, TrellisCodec
+from mate.quantize import CPTCTQIRCodec, TILE_LEN, TrellisCodec
 
 
 def _run_via_protocol(codec: TrellisCodec, tiles: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:

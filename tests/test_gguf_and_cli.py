@@ -10,8 +10,8 @@ import numpy as np
 import pytest
 import torch
 
-from loom._gguf_tables import KSIGNS_IQ2XS, KVALUES_FP4_E2M1, KVALUES_IQ4NL, get_iq_grid
-from loom.gguf_import import (
+from mate._gguf_tables import KSIGNS_IQ2XS, KVALUES_FP4_E2M1, KVALUES_IQ4NL, get_iq_grid
+from mate.gguf_import import (
     GGML_TYPE_BF16,
     GGML_TYPE_F16,
     GGML_TYPE_F32,
@@ -60,18 +60,18 @@ from loom.gguf_import import (
     GGUFReader,
     GGUFValue,
     decode_gguf_tensor,
-    quantize_gguf_to_loom,
+    quantize_gguf_to_mate,
     write_minimal_gguf,
 )
-from loom.moe import RoleQuantPolicy
-from loom.quantize import dequantize_matrix, load_checkpoint
+from mate.moe import RoleQuantPolicy
+from mate.quantize import dequantize_matrix, load_checkpoint
 
 
-def _loom_cli_cmd() -> list[str]:
-    cli_bin = Path(sys.executable).parent / "loom"
+def _mate_cli_cmd() -> list[str]:
+    cli_bin = Path(sys.executable).parent / "mate"
     if cli_bin.is_file():
         return [str(cli_bin)]
-    return [sys.executable, "-m", "loom.cli"]
+    return [sys.executable, "-m", "mate.cli"]
 
 
 def test_gguf_v3_roundtrip_all_metadata_types_and_f32_f16_q8_0_tensors(tmp_path: Path):
@@ -196,7 +196,7 @@ def test_gguf_v2_supported_and_invalid_files_rejected(tmp_path: Path):
         r_unsup.read_tensor("blk.0.attn_q.weight")
 
 
-def test_quantize_gguf_to_loom_respects_roles_and_preserves_norms_and_embeddings(tmp_path: Path):
+def test_quantize_gguf_to_mate_respects_roles_and_preserves_norms_and_embeddings(tmp_path: Path):
     rng = np.random.default_rng(42)
     w_dense = (rng.standard_normal((128, 128)) * 0.04).astype(np.float32)
     w_routed = (rng.standard_normal((128, 128)) * 0.04).astype(np.float32)
@@ -221,7 +221,7 @@ def test_quantize_gguf_to_loom_respects_roles_and_preserves_norms_and_embeddings
 
     out_path = tmp_path / "hybrid.safetensors"
     policy = RoleQuantPolicy(dense_bits=3, routed_expert_bits=2, shared_expert_bits=8, trellis_depth=8)
-    report = quantize_gguf_to_loom(gguf_path, out_path, policy=policy, mode="mse", seed=7)
+    report = quantize_gguf_to_mate(gguf_path, out_path, policy=policy, mode="mse", seed=7)
 
     assert report.layers_quantized == 3
     assert report.by_role == {"dense": 1, "routed_expert": 1, "shared_expert": 1}
@@ -273,7 +273,7 @@ def test_cli_quantize_and_inspect_gguf_and_hf_end_to_end(tmp_path: Path):
     )
 
     out_ckpt = tmp_path / "cli_out.safetensors"
-    cli = _loom_cli_cmd()
+    cli = _mate_cli_cmd()
     res_q = subprocess.run(
         [
             *cli,
@@ -335,7 +335,7 @@ def test_cli_quantize_and_inspect_gguf_and_hf_end_to_end(tmp_path: Path):
     hf_dir = tmp_path / "tiny_llama_hf"
     transformers.LlamaForCausalLM(cfg).save_pretrained(hf_dir)
 
-    hf_out = tmp_path / "tiny_llama_loom.safetensors"
+    hf_out = tmp_path / "tiny_llama_mate.safetensors"
     res_hf = subprocess.run(
         [*cli, "quantize", str(hf_dir), "-o", str(hf_out), "--bits", "3", "--depth", "8"],
         capture_output=True,
@@ -765,7 +765,7 @@ def test_gguf_v3_big_endian_roundtrip(tmp_path: Path):
             assert torch.from_numpy(arr_be).shape == arr_le.shape
 
 
-def test_quantize_gguf_to_loom_multi_quant_with_q4_k_and_q6_k(tmp_path: Path):
+def test_quantize_gguf_to_mate_multi_quant_with_q4_k_and_q6_k(tmp_path: Path):
     rng = np.random.default_rng(1337)
     w_q4k = (rng.standard_normal((128, 256)) * 0.04).astype(np.float32)
     w_q6k = (rng.standard_normal((128, 256)) * 0.04).astype(np.float32)
@@ -790,9 +790,9 @@ def test_quantize_gguf_to_loom_multi_quant_with_q4_k_and_q6_k(tmp_path: Path):
         metadata={"general.architecture": "qwen2moe", "general.name": "multi-quant-mix"},
     )
 
-    out_path = tmp_path / "multi_quant_loom.safetensors"
+    out_path = tmp_path / "multi_quant_mate.safetensors"
     policy = RoleQuantPolicy(dense_bits=3, routed_expert_bits=2, shared_expert_bits=8, trellis_depth=8)
-    report = quantize_gguf_to_loom(gguf_path, out_path, policy=policy, mode="mse", seed=11)
+    report = quantize_gguf_to_mate(gguf_path, out_path, policy=policy, mode="mse", seed=11)
 
     assert report.layers_quantized == 5
     assert report.by_role == {"dense": 3, "routed_expert": 1, "shared_expert": 1}
@@ -1427,7 +1427,7 @@ def test_gguf_v3_big_endian_extended_types(tmp_path: Path):
             assert np.array_equal(r_be.read_tensor(name), r_le.read_tensor(name))
 
 
-def test_quantize_gguf_to_loom_with_q5_k_and_iq_types(tmp_path: Path):
+def test_quantize_gguf_to_mate_with_q5_k_and_iq_types(tmp_path: Path):
     rng = np.random.default_rng(9001)
     w_q5k = (rng.standard_normal((128, 256)) * 0.04).astype(np.float32)
     w_iq4xs = (rng.standard_normal((128, 256)) * 0.04).astype(np.float32)
@@ -1452,9 +1452,9 @@ def test_quantize_gguf_to_loom_with_q5_k_and_iq_types(tmp_path: Path):
         metadata={"general.architecture": "qwen2moe", "general.name": "q5k-iq-mix"},
     )
 
-    out_path = tmp_path / "q5k_and_iq_loom.safetensors"
+    out_path = tmp_path / "q5k_and_iq_mate.safetensors"
     policy = RoleQuantPolicy(dense_bits=3, routed_expert_bits=2, trellis_depth=8)
-    report = quantize_gguf_to_loom(gguf_path, out_path, policy=policy, mode="mse", seed=5)
+    report = quantize_gguf_to_mate(gguf_path, out_path, policy=policy, mode="mse", seed=5)
 
     assert report.layers_quantized == 4
     assert report.by_role == {"dense": 2, "routed_expert": 2}

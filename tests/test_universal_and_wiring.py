@@ -8,21 +8,21 @@ import torch
 import torch.nn as nn
 from safetensors.torch import save_file
 
-from loom.double_hadamard import DoubleHadamardTrellisLinear
-from loom.hf import attach_trellis_qlora, export_quantized_model, quantize_model
-from loom.linear import TrellisLinear
-from loom.mlx_import import (
+from mate.double_hadamard import DoubleHadamardTrellisLinear
+from mate.hf import attach_trellis_qlora, export_quantized_model, quantize_model
+from mate.linear import TrellisLinear
+from mate.mlx_import import (
     _AWQ_ORDER_MAP,
     _BNB_NF4_TABLE,
-    convert_awq_gptq_to_loom,
-    convert_bnb_nf4_to_loom,
+    convert_awq_gptq_to_mate,
+    convert_bnb_nf4_to_mate,
     dequantize_awq,
     dequantize_bnb_nf4,
     dequantize_gptq,
     detect_checkpoint_format,
 )
-from loom.moe import RoleQuantPolicy
-from loom.quantize import load_checkpoint
+from mate.moe import RoleQuantPolicy
+from mate.quantize import load_checkpoint
 
 
 def _pack_awq_4bit(q_in_out: torch.Tensor) -> torch.Tensor:
@@ -89,7 +89,7 @@ def test_awq_dequantize_detect_and_convert(tmp_path: Path) -> None:
     assert detect_checkpoint_format(src_dir) == "awq"
 
     out_st = tmp_path / "awq_out.safetensors"
-    rep = convert_awq_gptq_to_loom(src_dir, out_st, policy=RoleQuantPolicy(dense_bits=3, trellis_depth=8))
+    rep = convert_awq_gptq_to_mate(src_dir, out_st, policy=RoleQuantPolicy(dense_bits=3, trellis_depth=8))
     assert rep.layers_quantized == 1
     qms, extra, meta = load_checkpoint(out_st)
     assert "model.layers.0.self_attn.q_proj" in qms
@@ -132,7 +132,7 @@ def test_gptq_dequantize_detect_and_convert(tmp_path: Path) -> None:
     assert detect_checkpoint_format(src_dir) == "gptq"
 
     out_st = tmp_path / "gptq_out.safetensors"
-    rep = convert_awq_gptq_to_loom(src_dir, out_st, policy=RoleQuantPolicy(dense_bits=3, trellis_depth=8))
+    rep = convert_awq_gptq_to_mate(src_dir, out_st, policy=RoleQuantPolicy(dense_bits=3, trellis_depth=8))
     assert rep.layers_quantized == 1
     qms, _, meta = load_checkpoint(out_st)
     assert "model.layers.0.mlp.down_proj" in qms
@@ -166,7 +166,7 @@ def test_bnb_nf4_dequantize_detect_and_convert(tmp_path: Path) -> None:
     assert detect_checkpoint_format(src_dir) == "bnb_nf4"
 
     out_st = tmp_path / "bnb_out.safetensors"
-    rep = convert_bnb_nf4_to_loom(src_dir, out_st, policy=RoleQuantPolicy(dense_bits=3, trellis_depth=8))
+    rep = convert_bnb_nf4_to_mate(src_dir, out_st, policy=RoleQuantPolicy(dense_bits=3, trellis_depth=8))
     assert rep.layers_quantized == 1
     qms, _, meta = load_checkpoint(out_st)
     assert "model.layers.0.self_attn.v_proj" in qms

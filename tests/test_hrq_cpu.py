@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 from transformers import LlamaConfig, LlamaForCausalLM, Qwen3Config, Qwen3ForCausalLM
 
-from loom._bridge import (
+from mate._bridge import (
     hrq_available,
     hrq_dequant_f32,
     hrq_forward_layers_available,
@@ -19,10 +19,10 @@ from loom._bridge import (
     hrq_repacked_nbytes,
     hrq_scales_nbytes,
 )
-from loom.cpu_runner import CpuFastDecodeRunner
-from loom.hf import quantize_model
-from loom.linear import HRQLinear
-from loom.quantize import (
+from mate.cpu_runner import CpuFastDecodeRunner
+from mate.hf import quantize_model
+from mate.linear import HRQLinear
+from mate.quantize import (
     HRQMatrix,
     HRQ_BITPLANE_2B,
     HRQ_BITPLANE_3B,
@@ -228,7 +228,7 @@ def test_quantize_model_hrq_qwen3_and_llama_state_dict(
 @pytest.mark.parametrize("fmt", [HRQ_PAIR2D_2B, HRQ_BITPLANE_2B, HRQ_PAIR2D_25B, HRQ_BITPLANE_3B, HRQ_VSHUF_4B])
 def test_mojo_hrq_dequant_exact_parity(fmt: int) -> None:
     if not hrq_available():
-        pytest.skip("libloom.so does not export HRQ C-ABI kernels yet")
+        pytest.skip("libmate.so does not export HRQ C-ABI kernels yet")
     rng = np.random.default_rng(500 + fmt)
     n_out, k_in = 77, 256
     w = torch.from_numpy(rng.standard_normal((n_out, k_in)).astype(np.float32))
@@ -251,7 +251,7 @@ def test_mojo_hrq_dequant_exact_parity(fmt: int) -> None:
 @pytest.mark.parametrize("batch_m", [1, 4])
 def test_mojo_hrq_gemv_pool_parity_and_threads(fmt: int, batch_m: int) -> None:
     if not hrq_available():
-        pytest.skip("libloom.so does not export HRQ C-ABI kernels yet")
+        pytest.skip("libmate.so does not export HRQ C-ABI kernels yet")
     rng = np.random.default_rng(700 + fmt * 13 + batch_m)
     # Exercise non-multiple of 32/128 output rows to verify tail handling.
     n_out, k_in = 149, 384
@@ -292,7 +292,7 @@ def test_mojo_hrq_gemv_pool_parity_and_threads(fmt: int, batch_m: int) -> None:
 def test_mojo_hrq_gemv_qwen3_non_multiple_shapes(n_out: int, k_in: int, fmt: int) -> None:
     """Verify real Qwen3-1.7B/4B non-multiple shapes (2560x2560, 2560x9728, 151936x2048)."""
     if not hrq_available():
-        pytest.skip("libloom.so does not export HRQ C-ABI kernels yet")
+        pytest.skip("libmate.so does not export HRQ C-ABI kernels yet")
     rng = np.random.default_rng(900 + fmt + (n_out % 97))
     n_groups = k_in // 128
     high = 32 if fmt == HRQ_PAIR2D_25B else 256
@@ -317,7 +317,7 @@ def test_mojo_hrq_gemv_qwen3_non_multiple_shapes(n_out: int, k_in: int, fmt: int
 @pytest.mark.parametrize("bits", [2, 2.5, 3, 4])
 def test_cpu_runner_hrq_qwen3_parity_m1_and_m4(bits: int | float) -> None:
     if not hrq_forward_layers_available():
-        pytest.skip("libloom.so does not export loom_cpu_forward_layers_hrq_m yet")
+        pytest.skip("libmate.so does not export mate_cpu_forward_layers_hrq_m yet")
     torch.manual_seed(123)
     cfg = Qwen3Config(
         vocab_size=256,

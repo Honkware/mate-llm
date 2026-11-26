@@ -1020,8 +1020,8 @@ def _trellis_gemv_m1_cpu(
             )
 
 
-@export("loom_trellis_gemv_m1_cpu")
-def loom_trellis_gemv_m1_cpu(
+@export("mate_trellis_gemv_m1_cpu")
+def mate_trellis_gemv_m1_cpu(
     y_out: Pointer[Float32, MutAnyOrigin],
     x_rot: Pointer[Float32, ImmutAnyOrigin],
     packed: Pointer[UInt8, ImmutAnyOrigin],
@@ -1030,7 +1030,7 @@ def loom_trellis_gemv_m1_cpu(
     cfg: Pointer[Int32, ImmutAnyOrigin],
     batch_m: Int,
 ) abi("C"):
-    """Standalone C-ABI CPU entrypoint matching loom_trellis_gemv_m1 tensor layout."""
+    """Standalone C-ABI CPU entrypoint matching mate_trellis_gemv_m1 tensor layout."""
     var trellis_depth = Int(cfg.unsafe_load(1))
     var sv_len = GEMV_LUT64_LEN if trellis_depth > 10 else GEMV_STATE_TABLE_LEN
     _trellis_gemv_m1_cpu(
@@ -1038,8 +1038,8 @@ def loom_trellis_gemv_m1_cpu(
     )
 
 
-@extensibility.register("loom_trellis_gemv_m1")
-struct LoomTrellisGemvM1Op:
+@extensibility.register("mate_trellis_gemv_m1")
+struct MateTrellisGemvM1Op:
     @staticmethod
     def execute[
         target: StaticString,

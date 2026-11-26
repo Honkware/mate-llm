@@ -7,10 +7,10 @@ import numpy as np
 import pytest
 import torch
 
-from loom import _trellis_dispatch, cuda_ext
-from loom.cptc import make_codebook
-from loom.cuda_ext import _ops_gemv
-from loom.quantize import (
+from mate import _trellis_dispatch, cuda_ext
+from mate.cptc import make_codebook
+from mate.cuda_ext import _ops_gemv
+from mate.quantize import (
     CPTCTQIRCodec,
     TILE_LEN,
     dequantize_matrix,
@@ -18,7 +18,7 @@ from loom.quantize import (
     quantize_matrix,
     schur_replay_block_scales,
 )
-from loom.sensitivity import (
+from mate.sensitivity import (
     LayerSpec,
     apply_minima_gdn_policy,
     compute_minima_aligned_gdn_scales,
@@ -147,14 +147,14 @@ def test_custom_op_fake_registrations_on_meta():
     lut = torch.empty((64,), dtype=torch.float32, device="meta")
     seeds = torch.empty((16,), dtype=torch.int64, device="meta")
 
-    y = torch.ops.loom.trellis_gemm_t2tc(
+    y = torch.ops.mate.trellis_gemm_t2tc(
         x_i8, x_sc, packed, scales, lut, None,
         64, 256, 128, 3, 10, 46513, 5718, 2, False, True,
     )
     assert y.shape == (16, 64)
     assert y.dtype == torch.bfloat16
 
-    toks, probs = torch.ops.loom.head_sample_trellis(
+    toks, probs = torch.ops.mate.head_sample_trellis(
         x_i8, x_sc, packed, scales, lut,
         128, 256, 128, 3, 10, 46513, 5718, 0.7, 32, 0.9, seeds,
     )
@@ -318,23 +318,23 @@ def test_minima_gdn_policy_classification_allocation_and_scale_alignment():
 
 
 def test_gemv_v3_cuda_source_invariants():
-    root = Path(__file__).resolve().parent.parent / "loom" / "csrc"
-    cuh = (root / "loom_gemv_v3.cuh").read_text(encoding="ascii")
-    cu = (root / "loom_gemv_v3.cu").read_text(encoding="ascii")
+    root = Path(__file__).resolve().parent.parent / "mate" / "csrc"
+    cuh = (root / "mate_gemv_v3.cuh").read_text(encoding="ascii")
+    cu = (root / "mate_gemv_v3.cu").read_text(encoding="ascii") + (root / "mate_t2tc.cu").read_text(encoding="ascii")
 
     for required in (
-        "loom_cuda_trellis_gemm_t2tc",
-        "loom_cuda_head_sample_trellis",
+        "mate_cuda_trellis_gemm_t2tc",
+        "mate_cuda_head_sample_trellis",
         "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32",
         "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3",
-        "LOOM_ARCH_SM120A",
+        "MATE_ARCH_SM120A",
         "L2::256B",
         "v3_splitmix64_uniform",
     ):
-        assert required in cuh, f"missing {required} in loom_gemv_v3.cuh"
+        assert required in cuh, f"missing {required} in mate_gemv_v3.cuh"
 
-    assert "loom_cuda_trellis_gemm_t2tc" in cu
-    assert "loom_cuda_head_sample_trellis" in cu
+    assert "mate_cuda_trellis_gemm_t2tc" in cu
+    assert "mate_cuda_head_sample_trellis" in cu
     assert "roundf(" not in cuh
 
 

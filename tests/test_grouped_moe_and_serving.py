@@ -11,10 +11,10 @@ import pytest
 import torch
 import torch.nn as nn
 
-from loom import _bridge
-from loom._protocols import EngineStepBackend, GroupedMoEProtocol, PagePoolProtocol
-from loom.cuda_ext import _ops_moe
-from loom.moe import (
+from mate import _bridge
+from mate._protocols import EngineStepBackend, GroupedMoEProtocol, PagePoolProtocol
+from mate.cuda_ext import _ops_moe
+from mate.moe import (
     FreeTokenCoExecutor,
     PSRExpertCache,
     RimuruPagePool,
@@ -23,11 +23,11 @@ from loom.moe import (
     _quantize_rot_i8,
     compute_freetoken_q_star,
 )
-from loom.server import (
+from mate.server import (
     BasinAdmissionController,
     ContinuousBatchScheduler,
     KVProvenance,
-    LoomEngine,
+    MateEngine,
     RadixPrefixCache,
     compute_kv_provenance_hash,
     create_server,
@@ -36,7 +36,7 @@ from loom.server import (
 
 class _SimpleTokenizer:
     def __init__(self) -> None:
-        self._words = ["<pad>", "<bos>", "<eos>", "alpha", "beta", "gamma", "delta", "loom"]
+        self._words = ["<pad>", "<bos>", "<eos>", "alpha", "beta", "gamma", "delta", "mate"]
         self._w2i = {w: i for i, w in enumerate(self._words)}
         self.eos_token_id = 2
 
@@ -57,7 +57,7 @@ class _SimpleTokenizer:
 
 
 class _StubEngineBackend:
-    """Minimal EngineStepBackend-conforming stub for scheduler and LoomEngine tests."""
+    """Minimal EngineStepBackend-conforming stub for scheduler and MateEngine tests."""
 
     def __init__(self, seq_tokens: list[int], vocab_size: int = 16) -> None:
         self.seq_tokens = list(seq_tokens)
@@ -196,7 +196,7 @@ def test_freetoken_q_star_math_fallback_parity_and_pre_attn_prefetch(monkeypatch
         y_ref[t_i] = y_ref[t_i] + moe.routed_experts[e_i](x[t_i : t_i + 1])[0] * w_i
     assert torch.equal(y_co, y_ref)
 
-    # Verify native Mojo C-ABI hook is invoked when present on loom._bridge.
+    # Verify native Mojo C-ABI hook is invoked when present on mate._bridge.
     called_native: list[int] = []
 
     def _fake_native_pool(*args):
@@ -482,7 +482,7 @@ def test_continuous_batch_scheduler_multi_request_batching_and_backend():
             elif step == 1:
                 next_t = 4  # "beta"
             elif step == 2:
-                next_t = 7  # "loom"
+                next_t = 7  # "mate"
             else:
                 next_t = 2  # "<eos>"
             logits[i, 0, next_t] = 10.0
@@ -511,7 +511,7 @@ def test_continuous_batch_scheduler_multi_request_batching_and_backend():
     assert steps >= 4
     results = [h.collect() for h in handles]
     for r in results:
-        assert r["text"] == "alpha beta loom"
+        assert r["text"] == "alpha beta mate"
         assert r["finish_reason"] == "stop"
         assert r["completion_tokens"] == 3
 
@@ -522,10 +522,10 @@ def test_continuous_batch_scheduler_multi_request_batching_and_backend():
     assert st["basin"]["active_sessions"] == 0
     assert max(observed_batch_sizes) == 16
 
-    # EngineStepBackend wiring via LoomEngine + HTTP /v1/stats check.
+    # EngineStepBackend wiring via MateEngine + HTTP /v1/stats check.
     stub_backend = _StubEngineBackend(seq_tokens=[3, 4, 7, 2])
     assert isinstance(stub_backend, EngineStepBackend)
-    engine = LoomEngine(
+    engine = MateEngine(
         model=None,
         tokenizer=tok,
         model_name="stub-runner-4b",
@@ -534,7 +534,7 @@ def test_continuous_batch_scheduler_multi_request_batching_and_backend():
     )
     try:
         res = engine.generate("alpha beta", max_tokens=8, tenant_id="org_a")
-        assert res["text"] == "alpha beta loom"
+        assert res["text"] == "alpha beta mate"
         assert res["finish_reason"] == "stop"
         assert res["kv_compression_ratio"] == 4.25
         assert stub_backend.prefill_calls == 1

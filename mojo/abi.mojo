@@ -1,4 +1,4 @@
-"""C-ABI shared library exports for loom (pure Apache-2.0 Mojo 1.2 core)."""
+"""C-ABI shared library exports for MATE (Memory-Aligned Trellis Engine, pure Apache-2.0 Mojo 1.2 core)."""
 from std.ffi import external_call
 from std.math import cos, pow, sin, sqrt
 from std.memory import Pointer, stack_allocation
@@ -66,8 +66,8 @@ from hrq_cpu import (
 )
 
 
-@export("loom_fwht_rows")
-def loom_fwht_rows(
+@export("mate_fwht_rows")
+def mate_fwht_rows(
     data: Pointer[Float32, MutAnyOrigin],
     rows: Int,
     cols: Int,
@@ -76,8 +76,8 @@ def loom_fwht_rows(
     fwht_rows_inplace(data, rows, cols, block_size)
 
 
-@export("loom_signed_fwht_rows")
-def loom_signed_fwht_rows(
+@export("mate_signed_fwht_rows")
+def mate_signed_fwht_rows(
     src: Pointer[Float32, ImmutAnyOrigin],
     signs: Pointer[Int8, ImmutAnyOrigin],
     dst: Pointer[Float32, MutAnyOrigin],
@@ -89,8 +89,8 @@ def loom_signed_fwht_rows(
     signed_fwht_rows(src, signs, dst, rows, cols, block_size, inverse != 0)
 
 
-@export("loom_cptc_encode_tiles")
-def loom_cptc_encode_tiles(
+@export("mate_cptc_encode_tiles")
+def mate_cptc_encode_tiles(
     weights: Pointer[Float32, ImmutAnyOrigin],
     lut: Pointer[Float32, ImmutAnyOrigin],
     packed_out: Pointer[UInt8, MutAnyOrigin],
@@ -109,8 +109,8 @@ def loom_cptc_encode_tiles(
     )
 
 
-@export("loom_cptc_decode_tiles_f32")
-def loom_cptc_decode_tiles_f32(
+@export("mate_cptc_decode_tiles_f32")
+def mate_cptc_decode_tiles_f32(
     packed: Pointer[UInt8, ImmutAnyOrigin],
     scales: Pointer[Float32, ImmutAnyOrigin],
     lut: Pointer[Float32, ImmutAnyOrigin],
@@ -152,8 +152,8 @@ def loom_cptc_decode_tiles_f32(
         )
 
 
-@export("loom_cptc_decode_tiles_i8")
-def loom_cptc_decode_tiles_i8(
+@export("mate_cptc_decode_tiles_i8")
+def mate_cptc_decode_tiles_i8(
     packed: Pointer[UInt8, ImmutAnyOrigin],
     lut_i8: Pointer[Int8, ImmutAnyOrigin],
     out_buf: Pointer[Int8, MutAnyOrigin],
@@ -178,8 +178,8 @@ def loom_cptc_decode_tiles_i8(
         )
 
 
-@export("loom_trellis_linear_fwd_f32")
-def loom_trellis_linear_fwd_f32(
+@export("mate_trellis_linear_fwd_f32")
+def mate_trellis_linear_fwd_f32(
     x: Pointer[Float32, ImmutAnyOrigin],
     packed_w: Pointer[UInt8, ImmutAnyOrigin],
     tile_scales: Pointer[Float32, ImmutAnyOrigin],
@@ -209,8 +209,8 @@ def loom_trellis_linear_fwd_f32(
     )
 
 
-@export("loom_trellis_linear_fwd_i8")
-def loom_trellis_linear_fwd_i8(
+@export("mate_trellis_linear_fwd_i8")
+def mate_trellis_linear_fwd_i8(
     x: Pointer[Float32, ImmutAnyOrigin],
     packed_w: Pointer[UInt8, ImmutAnyOrigin],
     tile_scales: Pointer[Float32, ImmutAnyOrigin],
@@ -233,8 +233,8 @@ def loom_trellis_linear_fwd_i8(
     )
 
 
-@export("loom_trellis_linear_bwd_dx")
-def loom_trellis_linear_bwd_dx(
+@export("mate_trellis_linear_bwd_dx")
+def mate_trellis_linear_bwd_dx(
     dy: Pointer[Float32, ImmutAnyOrigin],
     packed_w: Pointer[UInt8, ImmutAnyOrigin],
     tile_scales: Pointer[Float32, ImmutAnyOrigin],
@@ -256,8 +256,8 @@ def loom_trellis_linear_bwd_dx(
     )
 
 
-@export("loom_rmsnorm_fwd")
-def loom_rmsnorm_fwd(
+@export("mate_rmsnorm_fwd")
+def mate_rmsnorm_fwd(
     x: Pointer[Float32, ImmutAnyOrigin],
     weight: Pointer[Float32, ImmutAnyOrigin],
     out_y: Pointer[Float32, MutAnyOrigin],
@@ -269,8 +269,8 @@ def loom_rmsnorm_fwd(
     rmsnorm_forward(x, weight, out_y, rstd_out, rows, cols, eps)
 
 
-@export("loom_rmsnorm_bwd")
-def loom_rmsnorm_bwd(
+@export("mate_rmsnorm_bwd")
+def mate_rmsnorm_bwd(
     dy: Pointer[Float32, ImmutAnyOrigin],
     x: Pointer[Float32, ImmutAnyOrigin],
     weight: Pointer[Float32, ImmutAnyOrigin],
@@ -283,8 +283,8 @@ def loom_rmsnorm_bwd(
     rmsnorm_backward(dy, x, weight, rstd, dx_out, dw_out, rows, cols)
 
 
-@export("loom_rope_apply")
-def loom_rope_apply(
+@export("mate_rope_apply")
+def mate_rope_apply(
     x: Pointer[Float32, MutAnyOrigin],
     positions: Pointer[Int32, ImmutAnyOrigin],
     batch: Int,
@@ -297,8 +297,8 @@ def loom_rope_apply(
     rope_apply(x, positions, batch, seq_len, n_heads, head_dim, theta, inverse != 0)
 
 
-@export("loom_swiglu_fwd")
-def loom_swiglu_fwd(
+@export("mate_swiglu_fwd")
+def mate_swiglu_fwd(
     gate: Pointer[Float32, ImmutAnyOrigin],
     up: Pointer[Float32, ImmutAnyOrigin],
     out_y: Pointer[Float32, MutAnyOrigin],
@@ -307,8 +307,8 @@ def loom_swiglu_fwd(
     swiglu_forward(gate, up, out_y, n)
 
 
-@export("loom_swiglu_bwd")
-def loom_swiglu_bwd(
+@export("mate_swiglu_bwd")
+def mate_swiglu_bwd(
     dy: Pointer[Float32, ImmutAnyOrigin],
     gate: Pointer[Float32, ImmutAnyOrigin],
     up: Pointer[Float32, ImmutAnyOrigin],
@@ -319,8 +319,8 @@ def loom_swiglu_bwd(
     swiglu_backward(dy, gate, up, dgate_out, dup_out, n)
 
 
-@export("loom_chunked_ce_fwd_bwd")
-def loom_chunked_ce_fwd_bwd(
+@export("mate_chunked_ce_fwd_bwd")
+def mate_chunked_ce_fwd_bwd(
     hidden: Pointer[Float32, ImmutAnyOrigin],
     lm_head_w: Pointer[Float32, ImmutAnyOrigin],
     targets: Pointer[Int64, ImmutAnyOrigin],
@@ -340,8 +340,8 @@ def loom_chunked_ce_fwd_bwd(
     )
 
 
-@export("loom_isoquant_rotate")
-def loom_isoquant_rotate(
+@export("mate_isoquant_rotate")
+def mate_isoquant_rotate(
     buf: Pointer[Float32, MutAnyOrigin],
     quats: Pointer[Float32, ImmutAnyOrigin],
     dim: Int,
@@ -350,8 +350,8 @@ def loom_isoquant_rotate(
     isoquant_rotate_inplace(buf, quats, dim, inverse != 0)
 
 
-@export("loom_isoquant_pack_3bit")
-def loom_isoquant_pack_3bit(
+@export("mate_isoquant_pack_3bit")
+def mate_isoquant_pack_3bit(
     src: Pointer[Float32, ImmutAnyOrigin],
     quats: Pointer[Float32, ImmutAnyOrigin],
     codebook: Pointer[Float32, ImmutAnyOrigin],
@@ -363,8 +363,8 @@ def loom_isoquant_pack_3bit(
     isoquant_pack_3bit(src, quats, codebook, packed_out, scales_out, n_vecs, dim)
 
 
-@export("loom_isoquant_decode_attn")
-def loom_isoquant_decode_attn(
+@export("mate_isoquant_decode_attn")
+def mate_isoquant_decode_attn(
     q: Pointer[Float32, ImmutAnyOrigin],
     k_packed: Pointer[UInt8, ImmutAnyOrigin],
     k_scales: Pointer[Float32, ImmutAnyOrigin],
@@ -384,8 +384,8 @@ def loom_isoquant_decode_attn(
     )
 
 
-@export("loom_e8_decode_attn_f32")
-def loom_e8_decode_attn_f32(
+@export("mate_e8_decode_attn_f32")
+def mate_e8_decode_attn_f32(
     q_rot: Pointer[Float32, ImmutAnyOrigin],
     k_packed: Pointer[UInt8, ImmutAnyOrigin],
     k_rms: Pointer[Float32, ImmutAnyOrigin],
@@ -1052,8 +1052,8 @@ def _run_transformer_layer_m(
     _add_bias_rows(pending_res, down_bias_addr, m_tokens, hidden_dim)
 
 
-@export("loom_cpu_pool_create")
-def loom_cpu_pool_create(num_threads: Int) abi("C") -> Int:
+@export("mate_cpu_pool_create")
+def mate_cpu_pool_create(num_threads: Int) abi("C") -> Int:
     var addr = external_call["malloc", Int](size_of[CpuThreadPool]())
     if addr == 0:
         return 0
@@ -1062,8 +1062,8 @@ def loom_cpu_pool_create(num_threads: Int) abi("C") -> Int:
     return addr
 
 
-@export("loom_cpu_pool_destroy")
-def loom_cpu_pool_destroy(pool_ptr: Int) abi("C"):
+@export("mate_cpu_pool_destroy")
+def mate_cpu_pool_destroy(pool_ptr: Int) abi("C"):
     if pool_ptr == 0:
         return
     var ptr = Pointer[CpuThreadPool, MutAnyOrigin](unsafe_from_address=pool_ptr)
@@ -1071,8 +1071,8 @@ def loom_cpu_pool_destroy(pool_ptr: Int) abi("C"):
     _ = external_call["free", NoneType](pool_ptr)
 
 
-@export("loom_cpu_arena_create")
-def loom_cpu_arena_create(
+@export("mate_cpu_arena_create")
+def mate_cpu_arena_create(
     m_max: Int,
     hidden: Int,
     qkv_dim: Int,
@@ -1107,8 +1107,8 @@ def loom_cpu_arena_create(
     return addr
 
 
-@export("loom_cpu_arena_destroy")
-def loom_cpu_arena_destroy(arena_ptr: Int) abi("C"):
+@export("mate_cpu_arena_destroy")
+def mate_cpu_arena_destroy(arena_ptr: Int) abi("C"):
     if arena_ptr == 0:
         return
     var ptr = Pointer[CpuDecodeArena, MutAnyOrigin](unsafe_from_address=arena_ptr)
@@ -1116,13 +1116,13 @@ def loom_cpu_arena_destroy(arena_ptr: Int) abi("C"):
     _ = external_call["free", NoneType](arena_ptr)
 
 
-@export("loom_repack_cptc_r8_size")
-def loom_repack_cptc_r8_size(n_blocks: Int, n_groups: Int, bits: Int) abi("C") -> Int:
+@export("mate_repack_cptc_r8_size")
+def mate_repack_cptc_r8_size(n_blocks: Int, n_groups: Int, bits: Int) abi("C") -> Int:
     return repack_cptc_r8_size(n_blocks, n_groups, bits)
 
 
-@export("loom_repack_cptc_r8")
-def loom_repack_cptc_r8(
+@export("mate_repack_cptc_r8")
+def mate_repack_cptc_r8(
     packed_w: Pointer[UInt8, ImmutAnyOrigin],
     r8_out: Pointer[UInt8, MutAnyOrigin],
     n_blocks: Int,
@@ -1133,8 +1133,8 @@ def loom_repack_cptc_r8(
     repack_cptc_r8_k_interleaved(packed_w, r8_out, n_blocks, n_groups, bits, trellis_depth)
 
 
-@export("loom_ih4_cpu_gemv_r8")
-def loom_ih4_cpu_gemv_r8(
+@export("mate_ih4_cpu_gemv_r8")
+def mate_ih4_cpu_gemv_r8(
     packed_r8: Pointer[UInt8, ImmutAnyOrigin],
     tile_scales: Pointer[Float32, ImmutAnyOrigin],
     x_i16: Pointer[Int16, ImmutAnyOrigin],
@@ -1174,8 +1174,8 @@ def loom_ih4_cpu_gemv_r8(
     )
 
 
-@export("loom_cpu_fwht_quant_i16_xsum")
-def loom_cpu_fwht_quant_i16_xsum(
+@export("mate_cpu_fwht_quant_i16_xsum")
+def mate_cpu_fwht_quant_i16_xsum(
     x: Pointer[Float32, ImmutAnyOrigin],
     signs_in: Pointer[Int8, ImmutAnyOrigin],
     x_i16_out: Pointer[Int16, MutAnyOrigin],
@@ -1190,8 +1190,8 @@ def loom_cpu_fwht_quant_i16_xsum(
     )
 
 
-@export("loom_cpu_fused_res_rmsnorm_fwht_i16_xsum")
-def loom_cpu_fused_res_rmsnorm_fwht_i16_xsum(
+@export("mate_cpu_fused_res_rmsnorm_fwht_i16_xsum")
+def mate_cpu_fused_res_rmsnorm_fwht_i16_xsum(
     hidden: Pointer[Float32, MutAnyOrigin],
     res_in: Pointer[Float32, ImmutAnyOrigin],
     norm_weight: Pointer[Float32, ImmutAnyOrigin],
@@ -1225,8 +1225,8 @@ def loom_cpu_fused_res_rmsnorm_fwht_i16_xsum(
     )
 
 
-@export("loom_cpu_fused_swiglu_fwht_i16_xsum")
-def loom_cpu_fused_swiglu_fwht_i16_xsum(
+@export("mate_cpu_fused_swiglu_fwht_i16_xsum")
+def mate_cpu_fused_swiglu_fwht_i16_xsum(
     gate: Pointer[Float32, ImmutAnyOrigin],
     up: Pointer[Float32, ImmutAnyOrigin],
     signs: Pointer[Int8, ImmutAnyOrigin],
@@ -1254,8 +1254,8 @@ def loom_cpu_fused_swiglu_fwht_i16_xsum(
     )
 
 
-@export("loom_cpu_fused_qk_norm_rope_r4_pack")
-def loom_cpu_fused_qk_norm_rope_r4_pack(
+@export("mate_cpu_fused_qk_norm_rope_r4_pack")
+def mate_cpu_fused_qk_norm_rope_r4_pack(
     q_in: Pointer[Float32, ImmutAnyOrigin],
     k_in: Pointer[Float32, ImmutAnyOrigin],
     v_in: Pointer[Float32, ImmutAnyOrigin],
@@ -1318,8 +1318,8 @@ def loom_cpu_fused_qk_norm_rope_r4_pack(
     )
 
 
-@export("loom_cpu_r4kv_decode_attn_m")
-def loom_cpu_r4kv_decode_attn_m(
+@export("mate_cpu_r4kv_decode_attn_m")
+def mate_cpu_r4kv_decode_attn_m(
     q_in: Pointer[Float32, ImmutAnyOrigin],
     k_packed: Pointer[UInt8, ImmutAnyOrigin],
     k_scales: Pointer[Float16, ImmutAnyOrigin],
@@ -1401,8 +1401,8 @@ def loom_cpu_r4kv_decode_attn_m(
         )
 
 
-@export("loom_cpu_suffix_speculate")
-def loom_cpu_suffix_speculate(
+@export("mate_cpu_suffix_speculate")
+def mate_cpu_suffix_speculate(
     history: Pointer[Int32, ImmutAnyOrigin],
     hist_len: Int,
     draft_out: Pointer[Int32, MutAnyOrigin],
@@ -1415,8 +1415,8 @@ def loom_cpu_suffix_speculate(
     )
 
 
-@export("loom_cpu_rmsnorm_f32")
-def loom_cpu_rmsnorm_f32(
+@export("mate_cpu_rmsnorm_f32")
+def mate_cpu_rmsnorm_f32(
     x: Pointer[Float32, ImmutAnyOrigin],
     weight: Pointer[Float32, ImmutAnyOrigin],
     out_y: Pointer[Float32, MutAnyOrigin],
@@ -1428,16 +1428,16 @@ def loom_cpu_rmsnorm_f32(
     cpu_rmsnorm_f32_fast(x, weight, out_y, rows, cols, eps, weight_offset)
 
 
-@export("loom_cpu_argmax_f32")
-def loom_cpu_argmax_f32(
+@export("mate_cpu_argmax_f32")
+def mate_cpu_argmax_f32(
     logits: Pointer[Float32, ImmutAnyOrigin],
     vocab_size: Int,
 ) abi("C") -> Int:
     return Int(cpu_argmax_f32_simd(logits, vocab_size))
 
 
-@export("loom_cpu_transformer_layer_m")
-def loom_cpu_transformer_layer_m(
+@export("mate_cpu_transformer_layer_m")
+def mate_cpu_transformer_layer_m(
     hidden: Pointer[Float32, MutAnyOrigin],
     in_norm_w: Pointer[Float32, ImmutAnyOrigin],
     post_norm_w: Pointer[Float32, ImmutAnyOrigin],
@@ -1748,8 +1748,8 @@ def _forward_layers_m_impl(
         tok_off += chunk
 
 
-@export("loom_cpu_forward_layers_m")
-def loom_cpu_forward_layers_m(
+@export("mate_cpu_forward_layers_m")
+def mate_cpu_forward_layers_m(
     hidden: Pointer[Float32, MutAnyOrigin],
     in_norm_w_ptrs: Pointer[Int, ImmutAnyOrigin],
     post_norm_w_ptrs: Pointer[Int, ImmutAnyOrigin],
@@ -1864,8 +1864,8 @@ def loom_cpu_forward_layers_m(
     )
 
 
-@export("loom_cpu_forward_layers_u7_m")
-def loom_cpu_forward_layers_u7_m(
+@export("mate_cpu_forward_layers_u7_m")
+def mate_cpu_forward_layers_u7_m(
     hidden: Pointer[Float32, MutAnyOrigin],
     in_norm_w_ptrs: Pointer[Int, ImmutAnyOrigin],
     post_norm_w_ptrs: Pointer[Int, ImmutAnyOrigin],
@@ -1986,21 +1986,21 @@ def loom_cpu_forward_layers_u7_m(
     )
 
 
-@export("loom_cpu_prefer_u7_lut")
-def loom_cpu_prefer_u7_lut() abi("C") -> Int:
+@export("mate_cpu_prefer_u7_lut")
+def mate_cpu_prefer_u7_lut() abi("C") -> Int:
     """Return 1 on non-VNNI AVX2 CPUs where u7-LUT beats R8, else 0."""
     comptime if CompilationTarget.has_avx2() and not CompilationTarget.has_vnni():
         return 1
     return 0
 
 
-@export("loom_repack_cptc_u7_row_size")
-def loom_repack_cptc_u7_row_size(n_blocks: Int, n_groups: Int, bits: Int) abi("C") -> Int:
+@export("mate_repack_cptc_u7_row_size")
+def mate_repack_cptc_u7_row_size(n_blocks: Int, n_groups: Int, bits: Int) abi("C") -> Int:
     return repack_cptc_u7_row_size(n_blocks, n_groups, bits)
 
 
-@export("loom_repack_cptc_u7_rows")
-def loom_repack_cptc_u7_rows(
+@export("mate_repack_cptc_u7_rows")
+def mate_repack_cptc_u7_rows(
     packed_w: Pointer[UInt8, ImmutAnyOrigin],
     u7_out: Pointer[UInt8, MutAnyOrigin],
     n_blocks: Int,
@@ -2011,8 +2011,8 @@ def loom_repack_cptc_u7_rows(
     repack_cptc_u7_rows(packed_w, u7_out, n_blocks, n_groups, bits, trellis_depth)
 
 
-@export("loom_build_ih4_u7_luts")
-def loom_build_ih4_u7_luts(
+@export("mate_build_ih4_u7_luts")
+def mate_build_ih4_u7_luts(
     a0: Int,
     a1: Int,
     quad2_u32_addr: Int,
@@ -2041,8 +2041,8 @@ def loom_build_ih4_u7_luts(
         )
 
 
-@export("loom_ih4_cpu_gemv_u7")
-def loom_ih4_cpu_gemv_u7(
+@export("mate_ih4_cpu_gemv_u7")
+def mate_ih4_cpu_gemv_u7(
     packed_u7: Pointer[UInt8, ImmutAnyOrigin],
     tile_scales: Pointer[Float32, ImmutAnyOrigin],
     x_i16: Pointer[Int16, ImmutAnyOrigin],
@@ -2088,18 +2088,18 @@ def loom_ih4_cpu_gemv_u7(
     )
 
 
-@export("loom_hrq_repacked_nbytes")
-def loom_hrq_repacked_nbytes(fmt: Int32, N: Int32, K: Int32) abi("C") -> Int64:
+@export("mate_hrq_repacked_nbytes")
+def mate_hrq_repacked_nbytes(fmt: Int32, N: Int32, K: Int32) abi("C") -> Int64:
     return hrq_repacked_nbytes(fmt, N, K)
 
 
-@export("loom_hrq_scales_nbytes")
-def loom_hrq_scales_nbytes(fmt: Int32, N: Int32, K: Int32) abi("C") -> Int64:
+@export("mate_hrq_scales_nbytes")
+def mate_hrq_scales_nbytes(fmt: Int32, N: Int32, K: Int32) abi("C") -> Int64:
     return hrq_scales_nbytes(fmt, N, K)
 
 
-@export("loom_hrq_repack")
-def loom_hrq_repack(
+@export("mate_hrq_repack")
+def mate_hrq_repack(
     fmt: Int32,
     codes_ptr: Pointer[UInt8, ImmutAnyOrigin],
     scales_f16_ptr: Pointer[UInt16, ImmutAnyOrigin],
@@ -2111,8 +2111,8 @@ def loom_hrq_repack(
     return hrq_repack(fmt, codes_ptr, scales_f16_ptr, N, K, out_packed_ptr, out_scales_f16_ptr)
 
 
-@export("loom_hrq_gemv_pool")
-def loom_hrq_gemv_pool(
+@export("mate_hrq_gemv_pool")
+def mate_hrq_gemv_pool(
     fmt: Int32,
     packed_ptr: Pointer[UInt8, ImmutAnyOrigin],
     scales_f16_ptr: Pointer[UInt16, ImmutAnyOrigin],
@@ -2140,8 +2140,8 @@ def loom_hrq_gemv_pool(
     )
 
 
-@export("loom_hrq_dequant_f32")
-def loom_hrq_dequant_f32(
+@export("mate_hrq_dequant_f32")
+def mate_hrq_dequant_f32(
     fmt: Int32,
     codes_ptr: Pointer[UInt8, ImmutAnyOrigin],
     scales_f16_ptr: Pointer[UInt16, ImmutAnyOrigin],
@@ -2156,8 +2156,8 @@ def loom_hrq_dequant_f32(
     )
 
 
-@export("loom_cpu_forward_layers_hrq_m")
-def loom_cpu_forward_layers_hrq_m(
+@export("mate_cpu_forward_layers_hrq_m")
+def mate_cpu_forward_layers_hrq_m(
     x_in_out: Pointer[Float32, MutAnyOrigin],
     M: Int32,
     n_layers: Int32,
@@ -2259,8 +2259,8 @@ def loom_cpu_forward_layers_hrq_m(
     )
 
 
-@export("loom_hrq_moe_cold_experts_pool")
-def loom_hrq_moe_cold_experts_pool(
+@export("mate_hrq_moe_cold_experts_pool")
+def mate_hrq_moe_cold_experts_pool(
     pool_ptr: Int,
     x_f32: Pointer[Float32, ImmutAnyOrigin],
     cold_tok_ids: Pointer[Int32, ImmutAnyOrigin],

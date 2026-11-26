@@ -5,8 +5,8 @@ import math
 import numpy as np
 import torch
 
-from loom._bridge import get_lib, np_ptr
-from loom.kv_cache import IsoQuantKVCache, random_so4_quaternions
+from mate._bridge import get_lib, np_ptr
+from mate.kv_cache import IsoQuantKVCache, random_so4_quaternions
 
 
 def test_isoquant_wht_so4_rotation_is_orthogonal_and_invertible():
@@ -17,15 +17,15 @@ def test_isoquant_wht_so4_rotation_is_orthogonal_and_invertible():
     buf = x.copy()
     lib = get_lib()
 
-    lib.loom_isoquant_rotate(np_ptr(buf), np_ptr(quats), dim, 0)
+    lib.mate_isoquant_rotate(np_ptr(buf), np_ptr(quats), dim, 0)
     assert abs(float(np.linalg.norm(buf)) - float(np.linalg.norm(x))) < 1e-4
 
     y = rng.standard_normal(dim).astype(np.float32)
     y_rot = y.copy()
-    lib.loom_isoquant_rotate(np_ptr(y_rot), np_ptr(quats), dim, 0)
+    lib.mate_isoquant_rotate(np_ptr(y_rot), np_ptr(quats), dim, 0)
     assert abs(float(np.dot(buf, y_rot)) - float(np.dot(x, y))) < 1e-3
 
-    lib.loom_isoquant_rotate(np_ptr(buf), np_ptr(quats), dim, 1)
+    lib.mate_isoquant_rotate(np_ptr(buf), np_ptr(quats), dim, 1)
     assert np.allclose(buf, x, atol=1e-4)
 
 

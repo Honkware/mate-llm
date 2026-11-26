@@ -5,14 +5,14 @@ import pytest
 import torch
 import torch.nn as nn
 
-from loom._bridge import get_lib, np_ptr
-from loom.double_hadamard import (
+from mate._bridge import get_lib, np_ptr
+from mate.double_hadamard import (
     DoubleHadamardTrellisLinear,
     build_dense_signed_hadamard,
     compare_single_vs_double_hadamard,
     signed_fwht,
 )
-from loom.quantize import TILE_LEN, _unpack_from_tiles
+from mate.quantize import TILE_LEN, _unpack_from_tiles
 
 
 def _explicit_dense_w_hat(layer: DoubleHadamardTrellisLinear) -> torch.Tensor:
@@ -26,7 +26,7 @@ def _explicit_dense_w_hat(layer: DoubleHadamardTrellisLinear) -> torch.Tensor:
 
     out_tiles = np.zeros((n_tiles, TILE_LEN), dtype=np.float32)
     lib = get_lib()
-    lib.loom_cptc_decode_tiles_f32(
+    lib.mate_cptc_decode_tiles_f32(
         np_ptr(packed),
         np_ptr(scales),
         np_ptr(lut),

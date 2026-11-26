@@ -10,19 +10,19 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers import LlamaConfig, LlamaForCausalLM
 
-from loom.hf import export_quantized_model, quantize_model
-from loom.moe import RoleQuantPolicy
-from loom.quantize import (
+from mate.hf import export_quantized_model, quantize_model
+from mate.moe import RoleQuantPolicy
+from mate.quantize import (
     compute_esg_permutation,
     dequantize_matrix,
     quantize_matrix,
 )
-from loom.scale_tune import (
+from mate.scale_tune import (
     cache_reference_logits,
     mix_calibration_batches,
     tune_quantized_scales,
 )
-from loom.sensitivity import (
+from mate.sensitivity import (
     CPTC_RD_RATIO_PER_BIT,
     LMHeadBandPlan,
     LayerSpec,

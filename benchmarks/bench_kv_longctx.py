@@ -18,9 +18,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from loom._bridge import get_lib, np_ptr
-from loom.e8_kv import E8LatticeKVCache
-from loom.kv_cache import IsoQuantKVCache
+from mate._bridge import get_lib, np_ptr
+from mate.e8_kv import E8LatticeKVCache
+from mate.kv_cache import IsoQuantKVCache
 
 NEEDLE_FRACTIONS = (0.10, 0.30, 0.50, 0.70, 0.90)
 
@@ -277,7 +277,7 @@ def _isoquant_attention_scores(cache: IsoQuantKVCache, q: torch.Tensor) -> torch
     for qh in range(n_q_heads):
         kvh = qh // gqa_ratio
         q_rot = np.ascontiguousarray(q_np[qh].copy(), dtype=np.float32)
-        lib.loom_isoquant_rotate(np_ptr(q_rot), np_ptr(cache.quats_k[kvh]), padded_dim, 0)
+        lib.mate_isoquant_rotate(np_ptr(q_rot), np_ptr(cache.quats_k[kvh]), padded_dim, 0)
         scores[qh] = (k_rot_by_head[kvh] @ q_rot) * attn_scale
 
     return torch.from_numpy(scores)

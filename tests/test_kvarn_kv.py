@@ -1,4 +1,4 @@
-"""Unit tests for Huawei CSL KVarN KV cache (loom/kvarn_kv.py) and optional CUDA v2 kernels."""
+"""Unit tests for Huawei CSL KVarN KV cache (mate/kvarn_kv.py) and optional CUDA v2 kernels."""
 from __future__ import annotations
 
 import math
@@ -7,8 +7,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from loom import cuda_ext
-from loom.kvarn_kv import KVARN_PRESETS, KVarNKVCache, log_sinkhorn_varn
+from mate import cuda_ext
+from mate.kvarn_kv import KVARN_PRESETS, KVarNKVCache, log_sinkhorn_varn
 
 
 def _causal_ref_attention(
@@ -369,10 +369,10 @@ def test_kvarn_crop_reset_and_incremental_append() -> None:
 @pytest.mark.parametrize("m_q", [1, 2, 4, 8])
 def test_kvarn_cuda_native_parity(preset: str, m_q: int) -> None:
     if not cuda_ext.is_available():
-        pytest.skip("loom CUDA extension unavailable")
+        pytest.skip("mate CUDA extension unavailable")
     ext = cuda_ext.get_cuda_ext()
-    if not hasattr(ext, "loom_cuda_kvarn_decode_attn"):
-        pytest.skip("loom_cuda_kvarn_decode_attn not yet bound in cuda_ext")
+    if not hasattr(ext, "mate_cuda_kvarn_decode_attn"):
+        pytest.skip("mate_cuda_kvarn_decode_attn not yet bound in cuda_ext")
 
     torch.manual_seed(33 + m_q)
     b_sz, h_kv, h_q, d = 1, 2, 8, 128

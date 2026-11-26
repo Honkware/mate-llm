@@ -3,7 +3,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
-from loom.linear import TrellisLinear, TrellisQLoRALinear
+from mate.linear import TrellisLinear, TrellisQLoRALinear
 
 
 def test_trellis_linear_fp32_and_int8_match_dequantized_dense_matmul():
@@ -98,8 +98,8 @@ def test_trellis_qlora_2bit_cuts_base_memory_well_below_nf4():
 
 
 def test_chunked_gpu_fallback_fwd_and_bwd_match_mojo_cpu_kernels():
-    from loom.fused import _chunked_cross_entropy_torch
-    from loom.linear import _gpu_fallback_bwd_dx, _gpu_fallback_fwd
+    from mate.fused import _chunked_cross_entropy_torch
+    from mate.linear import _gpu_fallback_bwd_dx, _gpu_fallback_fwd
 
     torch.manual_seed(33)
     lin = nn.Linear(256, 130, bias=False)

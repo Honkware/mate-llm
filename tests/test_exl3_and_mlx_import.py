@@ -12,7 +12,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from safetensors.torch import save_file
 
-from loom.exl3_import import (
+from mate.exl3_import import (
     EXL3_3INST_ADD,
     EXL3_3INST_MULT,
     EXL3_FP16_MASK,
@@ -22,7 +22,7 @@ from loom.exl3_import import (
     EXL3_MUL1_MULT,
     EXL3_MUL1_SCALE_F16_BITS,
     EXL3Linear,
-    convert_exl3_to_loom,
+    convert_exl3_to_mate,
     decode_exl3_codebook,
     decode_exl3_tiles,
     exl3_codebook_table,
@@ -32,12 +32,12 @@ from loom.exl3_import import (
     read_exl3_dir,
     reconstruct_exl3_weight,
 )
-from loom.gguf_import import write_minimal_gguf
-from loom.mlx_import import (
+from mate.gguf_import import write_minimal_gguf
+from mate.mlx_import import (
     FP4_E2M1_VALUES,
-    convert_fp4_to_loom,
-    convert_fp8_to_loom,
-    convert_mlx_to_loom,
+    convert_fp4_to_mate,
+    convert_fp8_to_mate,
+    convert_mlx_to_mate,
     dequantize_fp8_block_scaled,
     dequantize_mlx_affine,
     dequantize_mxfp4,
@@ -46,8 +46,8 @@ from loom.mlx_import import (
     pack_fp4_e2m1_nibbles,
     pack_mlx_affine,
 )
-from loom.moe import RoleQuantPolicy
-from loom.quantize import dequantize_matrix, load_checkpoint
+from mate.moe import RoleQuantPolicy
+from mate.quantize import dequantize_matrix, load_checkpoint
 
 
 def _reference_pack_bitstream_le(q: torch.Tensor, bits: int) -> torch.Tensor:
@@ -282,7 +282,7 @@ def test_exl3_linear_forward_backward_parity(codebook: str):
     assert torch.isfinite(lora_a.grad).all() and torch.isfinite(lora_b.grad).all()
 
 
-def test_exl3_dir_and_convert_to_loom_sharded(tmp_path: Path):
+def test_exl3_dir_and_convert_to_mate_sharded(tmp_path: Path):
     exl3_dir = tmp_path / "exl3_model"
     exl3_dir.mkdir()
 
@@ -331,13 +331,13 @@ def test_exl3_dir_and_convert_to_loom_sharded(tmp_path: Path):
     assert "model.embed_tokens.weight" in ckpt.extra_tensors
     assert "model.norm.weight" in ckpt.extra_tensors
 
-    out_path = tmp_path / "exl3_out.loom.safetensors"
+    out_path = tmp_path / "exl3_out.mate.safetensors"
     policy = RoleQuantPolicy(dense_bits=4, trellis_depth=8)
-    report = convert_exl3_to_loom(exl3_dir, out_path, policy=policy, mode="mse", seed=0)
+    report = convert_exl3_to_mate(exl3_dir, out_path, policy=policy, mode="mse", seed=0)
     assert report.layers_quantized == 3
     assert report.original_bytes == 3 * 128 * 128 * 2
     assert report.quantized_bytes > 0
-    assert detect_checkpoint_format(out_path) == "loom"
+    assert detect_checkpoint_format(out_path) == "mate"
 
     qms, extra, meta = load_checkpoint(out_path)
     assert meta["source_format"] == "exl3"
@@ -349,10 +349,10 @@ def test_exl3_dir_and_convert_to_loom_sharded(tmp_path: Path):
     assert extra["model.embed_tokens.weight"].dtype == torch.bfloat16
     assert extra["model.norm.weight"].dtype == torch.float32
 
-    # Reconstructed Loom matrix should closely track the reconstructed EXL3 weight.
+    # Reconstructed Mate matrix should closely track the reconstructed EXL3 weight.
     w_exl3 = reconstruct_exl3_weight(t_q, suh_q, svh_q, codebook="mcg")
-    w_loom = dequantize_matrix(qms["model.layers.0.self_attn.q_proj"])
-    cos = F.cosine_similarity(w_exl3.reshape(1, -1), w_loom.reshape(1, -1)).item()
+    w_mate = dequantize_matrix(qms["model.layers.0.self_attn.q_proj"])
+    cos = F.cosine_similarity(w_exl3.reshape(1, -1), w_mate.reshape(1, -1)).item()
     assert cos > 0.99
 
 
@@ -402,7 +402,7 @@ def test_mlx_affine_dequantize_roundtrip(bits: int, use_bias: bool):
     assert (w_3d_got - w_3d_ref.reshape(3, 16, 128)).abs().max().item() < 1e-5
 
 
-def test_mlx_dir_convert_to_loom(tmp_path: Path):
+def test_mlx_dir_convert_to_mate(tmp_path: Path):
     mlx_dir = tmp_path / "mlx_model"
     mlx_dir.mkdir()
     rng = torch.Generator().manual_seed(303)
@@ -446,12 +446,12 @@ def test_mlx_dir_convert_to_loom(tmp_path: Path):
 
     assert detect_checkpoint_format(mlx_dir) == "mlx"
 
-    out_path = tmp_path / "mlx_out.loom.safetensors"
-    report = convert_mlx_to_loom(
+    out_path = tmp_path / "mlx_out.mate.safetensors"
+    report = convert_mlx_to_mate(
         mlx_dir, out_path, policy=RoleQuantPolicy(dense_bits=4, trellis_depth=8), seed=0
     )
     assert report.layers_quantized == 2
-    assert detect_checkpoint_format(out_path) == "loom"
+    assert detect_checkpoint_format(out_path) == "mate"
 
     qms, extra, meta = load_checkpoint(out_path)
     assert meta["source_format"] == "mlx"
@@ -464,8 +464,8 @@ def test_mlx_dir_convert_to_loom(tmp_path: Path):
     assert extra["model.norm.weight"].dtype == torch.float32
 
     w_mlx = dequantize_mlx_affine(qw_d, sc_d, bi_d, bits=6, group_size=64)
-    w_loom = dequantize_matrix(qms["model.layers.0.mlp.down_proj"])
-    cos = F.cosine_similarity(w_mlx.reshape(1, -1), w_loom.reshape(1, -1)).item()
+    w_mate = dequantize_matrix(qms["model.layers.0.mlp.down_proj"])
+    cos = F.cosine_similarity(w_mlx.reshape(1, -1), w_mate.reshape(1, -1)).item()
     assert cos > 0.99
 
 
@@ -533,8 +533,8 @@ def test_fp8_block_scaled_dequantize_and_convert(tmp_path: Path):
 
     assert detect_checkpoint_format(fp8_dir) == "fp8"
 
-    out_path = tmp_path / "fp8_out.loom.safetensors"
-    report = convert_fp8_to_loom(
+    out_path = tmp_path / "fp8_out.mate.safetensors"
+    report = convert_fp8_to_mate(
         fp8_dir, out_path, policy=RoleQuantPolicy(dense_bits=4, trellis_depth=8), seed=0
     )
     assert report.layers_quantized == 1
@@ -618,7 +618,7 @@ def test_nvfp4_dequantize_all_scale_dtypes():
     torch.testing.assert_close(got3, ref3, atol=1e-6, rtol=1e-6)
 
 
-def test_convert_fp4_to_loom_mxfp4_and_nvfp4(tmp_path: Path):
+def test_convert_fp4_to_mate_mxfp4_and_nvfp4(tmp_path: Path):
     rng = torch.Generator().manual_seed(707)
 
     # --- 1. MXFP4 checkpoint (gpt-oss *_blocks/*_scales 3D MoE + 2D *.weight/*.weight_scale) ---
@@ -646,8 +646,8 @@ def test_convert_fp4_to_loom_mxfp4_and_nvfp4(tmp_path: Path):
     )
     assert detect_checkpoint_format(mxfp4_dir) == "mxfp4"
 
-    mxfp4_out = tmp_path / "mxfp4_out.loom.safetensors"
-    rep_mx = convert_fp4_to_loom(
+    mxfp4_out = tmp_path / "mxfp4_out.mate.safetensors"
+    rep_mx = convert_fp4_to_mate(
         mxfp4_dir, mxfp4_out, policy=RoleQuantPolicy(dense_bits=4, routed_expert_bits=3, trellis_depth=8), seed=0
     )
     assert rep_mx.layers_quantized == 2
@@ -692,8 +692,8 @@ def test_convert_fp4_to_loom_mxfp4_and_nvfp4(tmp_path: Path):
     )
     assert detect_checkpoint_format(nvfp4_dir) == "nvfp4"
 
-    nvfp4_out = tmp_path / "nvfp4_out.loom.safetensors"
-    rep_nv = convert_fp4_to_loom(
+    nvfp4_out = tmp_path / "nvfp4_out.mate.safetensors"
+    rep_nv = convert_fp4_to_mate(
         nvfp4_dir, nvfp4_out, policy=RoleQuantPolicy(dense_bits=4, routed_expert_bits=3, trellis_depth=8), seed=1
     )
     assert rep_nv.layers_quantized == 2

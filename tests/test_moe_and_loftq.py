@@ -5,9 +5,9 @@ import math
 import torch
 import torch.nn as nn
 
-from loom.linear import TrellisLinear, TrellisQLoRALinear
-from loom.loftq import loftq_trellis_init, make_loftq_trellis_qlora
-from loom.moe import (
+from mate.linear import TrellisLinear, TrellisQLoRALinear
+from mate.loftq import loftq_trellis_init, make_loftq_trellis_qlora
+from mate.moe import (
     DeferredColdResidual,
     HybridMoERouterRunner,
     Int8Linear,
@@ -16,7 +16,7 @@ from loom.moe import (
     QuantizedExpertFFN,
     allocate_moe_expert_bits,
 )
-from loom.quantize import dequantize_matrix, quantize_matrix
+from mate.quantize import dequantize_matrix, quantize_matrix
 
 
 def _make_structured_weight(out_dim: int, in_dim: int, seed: int = 0) -> torch.Tensor:

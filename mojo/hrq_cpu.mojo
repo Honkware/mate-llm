@@ -3050,9 +3050,9 @@ def _init_zero_addr() -> Int:
     return 0
 
 
-comptime _HRQ_POOL_SLOT = _Global["loom_hrq_pool_slot", _init_zero_addr]()
-comptime _HRQ_SCRATCH_SLOT = _Global["loom_hrq_scratch_slot", _init_zero_addr]()
-comptime _HRQ_MOE_WS_SLOT = _Global["loom_hrq_moe_ws_slot", _init_zero_addr]()
+comptime _HRQ_POOL_SLOT = _Global["mate_hrq_pool_slot", _init_zero_addr]()
+comptime _HRQ_SCRATCH_SLOT = _Global["mate_hrq_scratch_slot", _init_zero_addr]()
+comptime _HRQ_MOE_WS_SLOT = _Global["mate_hrq_moe_ws_slot", _init_zero_addr]()
 
 
 def hrq_get_pool_ptr(n_threads: Int) -> Int:

@@ -10,15 +10,15 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from loom.hf_cache import IsoQuantHFCache, generate_with_isoquant
-from loom.server import LoomEngine, create_server
+from mate.hf_cache import IsoQuantHFCache, generate_with_isoquant
+from mate.server import MateEngine, create_server
 
 
 class _TinyVocabTokenizer:
     """Minimal deterministic word-level tokenizer for server and engine tests."""
 
     def __init__(self, use_template: bool = True) -> None:
-        self._words = ["<pad>", "<bos>", "<eos>", "hello", "world", "from", "loom", "kv", "cache"]
+        self._words = ["<pad>", "<bos>", "<eos>", "hello", "world", "from", "mate", "kv", "cache"]
         self._w2i = {w: i for i, w in enumerate(self._words)}
         self.eos_token_id = 2
         self._use_template = use_template
@@ -219,7 +219,7 @@ def test_generate_with_isoquant_on_tiny_hf_llama():
     model = LlamaForCausalLM(cfg).eval()
     tok = _TinyVocabTokenizer()
 
-    result = generate_with_isoquant(model, tok, "hello loom", max_new_tokens=5, max_seq_len=64)
+    result = generate_with_isoquant(model, tok, "hello mate", max_new_tokens=5, max_seq_len=64)
     assert result["prompt_tokens"] == 3
     assert result["completion_tokens"] == 5
     assert result["tokens_per_sec"] > 0.0
@@ -229,10 +229,10 @@ def test_generate_with_isoquant_on_tiny_hf_llama():
 
 
 def test_openai_server_endpoints_and_sse_streaming():
-    # Tokens: "hello", "from", "loom", "kv", "cache", <eos>
+    # Tokens: "hello", "from", "mate", "kv", "cache", <eos>
     model = _DeterministicKVModel(output_token_ids=[3, 5, 6, 7, 8, 2])
     tokenizer = _TinyVocabTokenizer(use_template=True)
-    engine = LoomEngine(model=model, tokenizer=tokenizer, model_name="loom-test-3b", use_isoquant_kv=True)
+    engine = MateEngine(model=model, tokenizer=tokenizer, model_name="mate-test-3b", use_isoquant_kv=True)
 
     server = create_server(engine, host="127.0.0.1", port=0)
     port = server.server_address[1]
@@ -244,19 +244,19 @@ def test_openai_server_endpoints_and_sse_streaming():
         # GET /health
         status, health = _http_json(f"{base_url}/health")
         assert status == 200
-        assert health == {"status": "ok", "model": "loom-test-3b", "backend": "loom"}
+        assert health == {"status": "ok", "model": "mate-test-3b", "backend": "mate"}
 
         # GET /v1/models
         status, models = _http_json(f"{base_url}/v1/models")
         assert status == 200
         assert models["object"] == "list"
         assert len(models["data"]) == 1
-        assert models["data"][0]["id"] == "loom-test-3b"
-        assert models["data"][0]["owned_by"] == "loom"
+        assert models["data"][0]["id"] == "mate-test-3b"
+        assert models["data"][0]["owned_by"] == "mate"
 
         # POST /v1/chat/completions (non-streaming)
         chat_payload = {
-            "model": "loom-test-3b",
+            "model": "mate-test-3b",
             "messages": [{"role": "user", "content": "hello world"}],
             "max_tokens": 16,
             "temperature": 0.0,
@@ -266,12 +266,12 @@ def test_openai_server_endpoints_and_sse_streaming():
         assert status == 200
         assert chat_resp["object"] == "chat.completion"
         assert chat_resp["choices"][0]["message"]["role"] == "assistant"
-        assert chat_resp["choices"][0]["message"]["content"] == "hello from loom kv cache"
+        assert chat_resp["choices"][0]["message"]["content"] == "hello from mate kv cache"
         assert chat_resp["choices"][0]["finish_reason"] == "stop"
         assert chat_resp["usage"]["completion_tokens"] == 5
         assert chat_resp["usage"]["total_tokens"] == chat_resp["usage"]["prompt_tokens"] + 5
-        assert chat_resp["loom_stats"]["tok_per_sec"] > 0.0
-        assert chat_resp["loom_stats"]["kv_compression_ratio"] > 0.0
+        assert chat_resp["mate_stats"]["tok_per_sec"] > 0.0
+        assert chat_resp["mate_stats"]["kv_compression_ratio"] > 0.0
 
         # POST /v1/chat/completions (streaming SSE)
         stream_payload = dict(chat_payload, stream=True)
@@ -284,13 +284,13 @@ def test_openai_server_endpoints_and_sse_streaming():
         assert chunks[0]["object"] == "chat.completion.chunk"
         assert chunks[0]["choices"][0]["delta"].get("role") == "assistant"
         assembled = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks)
-        assert assembled == "hello from loom kv cache"
+        assert assembled == "hello from mate kv cache"
         assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
-        assert chunks[-1]["loom_stats"]["tok_per_sec"] > 0.0
+        assert chunks[-1]["mate_stats"]["tok_per_sec"] > 0.0
 
         # POST /v1/completions (non-streaming)
         cmpl_payload = {
-            "model": "loom-test-3b",
+            "model": "mate-test-3b",
             "prompt": "hello world",
             "max_tokens": 16,
             "temperature": 0.0,
@@ -299,9 +299,9 @@ def test_openai_server_endpoints_and_sse_streaming():
         status, cmpl_resp = _http_json(f"{base_url}/v1/completions", method="POST", payload=cmpl_payload)
         assert status == 200
         assert cmpl_resp["object"] == "text_completion"
-        assert cmpl_resp["choices"][0]["text"] == "hello from loom kv cache"
+        assert cmpl_resp["choices"][0]["text"] == "hello from mate kv cache"
         assert cmpl_resp["choices"][0]["finish_reason"] == "stop"
-        assert cmpl_resp["loom_stats"]["kv_compression_ratio"] > 0.0
+        assert cmpl_resp["mate_stats"]["kv_compression_ratio"] > 0.0
 
         # POST /v1/completions (streaming SSE)
         status, ctype, events = _http_sse(f"{base_url}/v1/completions", dict(cmpl_payload, stream=True))
@@ -309,7 +309,7 @@ def test_openai_server_endpoints_and_sse_streaming():
         assert "text/event-stream" in ctype
         assert events[-1] == "[DONE]"
         cmpl_chunks = [json.loads(ev) for ev in events[:-1]]
-        assert "".join(c["choices"][0]["text"] for c in cmpl_chunks) == "hello from loom kv cache"
+        assert "".join(c["choices"][0]["text"] for c in cmpl_chunks) == "hello from mate kv cache"
         assert cmpl_chunks[-1]["choices"][0]["finish_reason"] == "stop"
 
         # 404 and 400 checks
@@ -325,15 +325,15 @@ def test_openai_server_endpoints_and_sse_streaming():
         thread.join(timeout=5)
 
 
-def test_loom_engine_chat_template_fallback_and_stop_sequence():
+def test_mate_engine_chat_template_fallback_and_stop_sequence():
     model = _DeterministicKVModel(output_token_ids=[3, 5, 6, 7, 8, 2])
     tokenizer = _TinyVocabTokenizer(use_template=False)
-    engine = LoomEngine(model=model, tokenizer=tokenizer, model_name="loom-fallback", use_isoquant_kv=True)
+    engine = MateEngine(model=model, tokenizer=tokenizer, model_name="mate-fallback", use_isoquant_kv=True)
 
     rendered = engine.format_chat([{"role": "user", "content": "hello"}])
     assert "user: hello" in rendered
     assert rendered.endswith("assistant:")
 
-    res = engine.chat([{"role": "user", "content": "hello"}], max_tokens=16, stop=["loom"])
+    res = engine.chat([{"role": "user", "content": "hello"}], max_tokens=16, stop=["mate"])
     assert res["text"] == "hello from "
     assert res["finish_reason"] == "stop"

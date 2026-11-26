@@ -3,8 +3,8 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
-from loom.quantize import quantize_matrix
-from loom.sensitivity import (
+from mate.quantize import quantize_matrix
+from mate.sensitivity import (
     LayerSpec,
     SensitivityPlan,
     allocate_mixed_precision,

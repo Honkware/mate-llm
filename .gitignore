@@ -10,7 +10,7 @@ dist/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
-mojo/loom_bench
+mojo/mate_bench
 checkpoints/
 *.safetensors
 .DS_Store

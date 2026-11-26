@@ -7,16 +7,16 @@ import pytest
 import torch
 import torch.nn as nn
 
-from loom.fused_proj import (
+from mate.fused_proj import (
     BandedLMHeadLinear,
     FusedTrellisProjection,
     can_fuse,
     quantize_lm_head,
 )
-from loom.hf import quantize_model
-from loom.linear import TrellisLinear, _fwht_torch_subspace
-from loom.moe import RoleQuantPolicy
-from loom.nf12 import NF12Embedding, NF12Linear, nf12_pack, nf12_unpack
+from mate.hf import quantize_model
+from mate.linear import TrellisLinear, _fwht_torch_subspace
+from mate.moe import RoleQuantPolicy
+from mate.nf12 import NF12Embedding, NF12Linear, nf12_pack, nf12_unpack
 
 
 # ---------------------------------------------------------------------------

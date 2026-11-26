@@ -11,8 +11,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from loom._bridge import get_max_gpu_ops
-from loom.linear import (
+from mate._bridge import get_max_gpu_ops
+from mate.linear import (
     TrellisLinear,
     _build_state_vals_1024,
     _fwht_torch_subspace,
@@ -20,7 +20,7 @@ from loom.linear import (
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 GEMV_MOJO_PATH = REPO_ROOT / "max_ops" / "gemv_m1_ops.mojo"
-LOOM_OPS_MOJO_PATH = REPO_ROOT / "max_ops" / "loom_ops.mojo"
+MATE_OPS_MOJO_PATH = REPO_ROOT / "max_ops" / "mate_ops.mojo"
 
 REQUIRED_SHAPES = [
     (512, 512, 128),
@@ -216,7 +216,7 @@ struct _StubTensor(Input, Output, Tensor, TileTensorable):
         return self._tt.copy()
 
 
-@export("loom_gemv_m1_typecheck_gpu")
+@export("mate_gemv_m1_typecheck_gpu")
 def _typecheck_gpu_kernel(
     x_rot: Pointer[Float32, ImmutAnyOrigin],
     packed: Pointer[UInt8, ImmutAnyOrigin],
@@ -234,18 +234,18 @@ def _typecheck_gpu_kernel(
     )
 
 
-@export("loom_gemv_m1_typecheck_op_execute")
+@export("mate_gemv_m1_typecheck_op_execute")
 def _typecheck_op_execute(raw: Pointer[UInt8, MutUntrackedOrigin]) abi("C"):
     var t = _StubTensor(raw)
     var ctx = DeviceContext()
     try:
-        LoomTrellisGemvM1Op.execute["cpu"](t, t, t, t, t, t, ctx)
-        LoomTrellisGemvM1Op.execute["gpu"](t, t, t, t, t, t, ctx)
+        MateTrellisGemvM1Op.execute["cpu"](t, t, t, t, t, t, ctx)
+        MateTrellisGemvM1Op.execute["gpu"](t, t, t, t, t, t, ctx)
     except:
         pass
 
 
-@export("loom_trellis_gemv_m1_cpu_svlen")
+@export("mate_trellis_gemv_m1_cpu_svlen")
 def _gemv_m1_cpu_svlen(
     y_out: Pointer[Float32, MutAnyOrigin],
     x_rot: Pointer[Float32, ImmutAnyOrigin],
@@ -625,7 +625,7 @@ def _dispatch_emul_bits[TILE_ROWS: Int, SUBSPACE_DIM: Int, USE_LUT64: Bool](
         )
 
 
-@export("loom_gemv_m1_verify_staged_warp")
+@export("mate_gemv_m1_verify_staged_warp")
 def _verify_staged_warp(
     y_out: Pointer[Float32, MutAnyOrigin],
     x_rot: Pointer[Float32, ImmutAnyOrigin],
@@ -694,14 +694,14 @@ def _verify_staged_warp(
     lib = ctypes.CDLL(str(so_path))
     vp = ctypes.c_void_p
     i64 = ctypes.c_int64
-    lib.loom_trellis_gemv_m1_cpu.argtypes = [vp, vp, vp, vp, vp, vp, i64]
-    lib.loom_trellis_gemv_m1_cpu.restype = None
-    lib.loom_trellis_gemv_m1_cpu_svlen.argtypes = [vp, vp, vp, vp, vp, vp, i64, i64]
-    lib.loom_trellis_gemv_m1_cpu_svlen.restype = None
-    lib.loom_gemv_m1_verify_staged_warp.argtypes = [vp, vp, vp, vp, vp, vp, i64, i64]
-    lib.loom_gemv_m1_verify_staged_warp.restype = None
-    assert hasattr(lib, "loom_gemv_m1_typecheck_gpu")
-    assert hasattr(lib, "loom_gemv_m1_typecheck_op_execute")
+    lib.mate_trellis_gemv_m1_cpu.argtypes = [vp, vp, vp, vp, vp, vp, i64]
+    lib.mate_trellis_gemv_m1_cpu.restype = None
+    lib.mate_trellis_gemv_m1_cpu_svlen.argtypes = [vp, vp, vp, vp, vp, vp, i64, i64]
+    lib.mate_trellis_gemv_m1_cpu_svlen.restype = None
+    lib.mate_gemv_m1_verify_staged_warp.argtypes = [vp, vp, vp, vp, vp, vp, i64, i64]
+    lib.mate_gemv_m1_verify_staged_warp.restype = None
+    assert hasattr(lib, "mate_gemv_m1_typecheck_gpu")
+    assert hasattr(lib, "mate_gemv_m1_typecheck_op_execute")
     return lib
 
 
@@ -716,7 +716,7 @@ def _call_mojo_gemv_cpu(
     batch_m = x_rot.shape[0]
     y_out = torch.empty((batch_m, tl.out_features), dtype=torch.float32)
     if use_lut64:
-        lib.loom_trellis_gemv_m1_cpu_svlen(
+        lib.mate_trellis_gemv_m1_cpu_svlen(
             y_out.data_ptr(),
             x_rot.data_ptr(),
             tl.packed.data_ptr(),
@@ -727,7 +727,7 @@ def _call_mojo_gemv_cpu(
             sv.numel(),
         )
     else:
-        lib.loom_trellis_gemv_m1_cpu(
+        lib.mate_trellis_gemv_m1_cpu(
             y_out.data_ptr(),
             x_rot.data_ptr(),
             tl.packed.data_ptr(),
@@ -744,9 +744,9 @@ def test_gemv_m1_mojo_plain_ascii_and_max_contract():
     assert all(b < 128 for b in raw_bytes), "max_ops/gemv_m1_ops.mojo must be plain ASCII"
 
     src = raw_bytes.decode("ascii")
-    loom_src = LOOM_OPS_MOJO_PATH.read_text(encoding="utf-8")
+    mate_src = MATE_OPS_MOJO_PATH.read_text(encoding="utf-8")
 
-    # Verify MAX 26.7 import parity with max_ops/loom_ops.mojo.
+    # Verify MAX 26.7 import parity with max_ops/mate_ops.mojo.
     required_imports = [
         "import extensibility",
         "from extensibility import Input, Output, Tensor, TileTensorable",
@@ -757,17 +757,17 @@ def test_gemv_m1_mojo_plain_ascii_and_max_contract():
         "from std.memory import Pointer, stack_allocation",
     ]
     for imp in required_imports:
-        assert imp in loom_src, f"expected {imp!r} in loom_ops.mojo"
+        assert imp in mate_src, f"expected {imp!r} in mate_ops.mojo"
         assert imp in src, f"missing {imp!r} in gemv_m1_ops.mojo"
 
     assert "from max.gpu.primitives.warp import shuffle_down, shuffle_idx" in src
-    assert '@extensibility.register("loom_trellis_gemv_m1")' in src
+    assert '@extensibility.register("mate_trellis_gemv_m1")' in src
     assert "def trellis_gemv_m1_gpu_kernel(" in src
     assert "def _stage_packed_warp[" in src
     assert "def _decode_cptc_lut64_shfl(" in src
     assert "def _warp_reduce_sum_vec[" in src
     assert "def _trellis_gemv_m1_cpu(" in src
-    assert '@export("loom_trellis_gemv_m1_cpu")' in src
+    assert '@export("mate_trellis_gemv_m1_cpu")' in src
     assert "AddressSpace.SHARED" in src
     assert "barrier()" in src
     assert "sh_red" not in src
@@ -777,11 +777,11 @@ def test_gemv_m1_mojo_plain_ascii_and_max_contract():
 
 
 def test_gemv_m1_mojo_compiles_gpu_and_cpu_kernels(gemv_m1_cpu_lib: ctypes.CDLL):
-    assert hasattr(gemv_m1_cpu_lib, "loom_trellis_gemv_m1_cpu")
-    assert hasattr(gemv_m1_cpu_lib, "loom_trellis_gemv_m1_cpu_svlen")
-    assert hasattr(gemv_m1_cpu_lib, "loom_gemv_m1_typecheck_gpu")
-    assert hasattr(gemv_m1_cpu_lib, "loom_gemv_m1_typecheck_op_execute")
-    assert hasattr(gemv_m1_cpu_lib, "loom_gemv_m1_verify_staged_warp")
+    assert hasattr(gemv_m1_cpu_lib, "mate_trellis_gemv_m1_cpu")
+    assert hasattr(gemv_m1_cpu_lib, "mate_trellis_gemv_m1_cpu_svlen")
+    assert hasattr(gemv_m1_cpu_lib, "mate_gemv_m1_typecheck_gpu")
+    assert hasattr(gemv_m1_cpu_lib, "mate_gemv_m1_typecheck_op_execute")
+    assert hasattr(gemv_m1_cpu_lib, "mate_gemv_m1_verify_staged_warp")
 
 
 def test_gemv_m1_staged_warp_mojo_parity(gemv_m1_cpu_lib: ctypes.CDLL):
@@ -809,7 +809,7 @@ def test_gemv_m1_staged_warp_mojo_parity(gemv_m1_cpu_lib: ctypes.CDLL):
                 y_ref = tl(x)
             x_rot, sv, cfg = _make_gemv_inputs(tl, x)
             y_got = torch.empty((1, out_f), dtype=torch.float32)
-            gemv_m1_cpu_lib.loom_gemv_m1_verify_staged_warp(
+            gemv_m1_cpu_lib.mate_gemv_m1_verify_staged_warp(
                 y_got.data_ptr(),
                 x_rot.data_ptr(),
                 tl.packed.data_ptr(),
@@ -848,7 +848,7 @@ def test_gemv_m1_staged_warp_batched_m4_parity(gemv_m1_cpu_lib: ctypes.CDLL):
                     y_ref = tl(x)
                 x_rot, sv, cfg = _make_gemv_inputs(tl, x)
                 y_got = torch.empty((batch_m, out_f), dtype=torch.float32)
-                gemv_m1_cpu_lib.loom_gemv_m1_verify_staged_warp(
+                gemv_m1_cpu_lib.mate_gemv_m1_verify_staged_warp(
                     y_got.data_ptr(),
                     x_rot.data_ptr(),
                     tl.packed.data_ptr(),
@@ -892,7 +892,7 @@ def test_gemv_m1_lut64_and_depth12_parity(gemv_m1_cpu_lib: ctypes.CDLL):
 
             # Verify staged warp 2-register 64-entry LUT path.
             y_warp = torch.empty((batch_m, out_f), dtype=torch.float32)
-            gemv_m1_cpu_lib.loom_gemv_m1_verify_staged_warp(
+            gemv_m1_cpu_lib.mate_gemv_m1_verify_staged_warp(
                 y_warp.data_ptr(),
                 x_rot.data_ptr(),
                 tl.packed.data_ptr(),
@@ -1028,7 +1028,7 @@ def test_max_gemv_m1_cpu_dispatch():
     pytest.importorskip("max.experimental.torch")
     ops = get_max_gpu_ops()
     assert ops is not None
-    assert hasattr(ops, "loom_trellis_gemv_m1")
+    assert hasattr(ops, "mate_trellis_gemv_m1")
 
     for in_f, out_f, expected_b in REQUIRED_SHAPES:
         for bits in (2, 3, 4):
@@ -1042,15 +1042,15 @@ def test_max_gemv_m1_cpu_dispatch():
                     y_ref = tl(x)
                 x_rot, sv, cfg = _make_gemv_inputs(tl, x)
                 y_max = torch.empty((batch_m, out_f), dtype=torch.float32)
-                ops.loom_trellis_gemv_m1(y_max, x_rot, tl.packed, tl.tile_scales, sv, cfg)
+                ops.mate_trellis_gemv_m1(y_max, x_rot, tl.packed, tl.tile_scales, sv, cfg)
                 assert float((y_max - y_ref).abs().max().item()) < 1e-4
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required")
 def test_max_gemv_m1_cuda_dispatch():
     ops = get_max_gpu_ops()
-    if ops is None or not hasattr(ops, "loom_trellis_gemv_m1"):
-        pytest.skip("MAX GPU loom_trellis_gemv_m1 op unavailable")
+    if ops is None or not hasattr(ops, "mate_trellis_gemv_m1"):
+        pytest.skip("MAX GPU mate_trellis_gemv_m1 op unavailable")
 
     for in_f, out_f, expected_b in REQUIRED_SHAPES:
         for bits in (2, 3, 4):
@@ -1066,7 +1066,7 @@ def test_max_gemv_m1_cuda_dispatch():
                     y_ref = tl_cpu(x_cpu)
                 x_rot, sv, cfg = _make_gemv_inputs(tl_gpu, x_cpu.cuda())
                 y_gpu = torch.empty((batch_m, out_f), dtype=torch.float32, device="cuda")
-                ops.loom_trellis_gemv_m1(
+                ops.mate_trellis_gemv_m1(
                     y_gpu, x_rot, tl_gpu.packed, tl_gpu.tile_scales, sv, cfg
                 )
                 max_err = float((y_gpu.cpu() - y_ref).abs().max().item())
