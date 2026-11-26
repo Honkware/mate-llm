@@ -1181,6 +1181,571 @@ def test_cuda_r4kv_o_signs_256_512_and_vnorm_parity(head_dim: int, subspace_dim:
     assert max_err < 6e-2, f"o_signs_{head_dim}_sub{subspace_dim}_vnorm err={max_err}"
 
 
+@_CUDA_SKIP
+@pytest.mark.parametrize(
+    "bits,out_features,padded_in,subspace_dim",
+    [
+        (3, 512, 5120, 128),
+        (3, 5120, 5120, 128),
+        (3, 10240, 5120, 128),
+        (3, 512, 5120, 64),
+        (3, 5120, 5120, 64),
+        (3, 10240, 5120, 64),
+        (2, 5120, 5120, 128),
+        (2, 5120, 5120, 64),
+    ],
+)
+def test_cuda_trellis_gemv_v3_i8_preq_parity(
+    bits: int,
+    out_features: int,
+    padded_in: int,
+    subspace_dim: int,
+) -> None:
+    dev = torch.device("cuda")
+    rng = torch.Generator(device="cpu").manual_seed(1101 + bits * 29 + out_features + subspace_dim)
+    trellis_depth = 10
+    cb = make_codebook(bits=bits, trellis_depth=trellis_depth)
+    tile_rows = 256 // subspace_dim
+    n_blocks = (out_features + tile_rows - 1) // tile_rows
+    n_groups = padded_in // subspace_dim
+    words_per_tile = 8 * bits
+
+    packed = torch.randint(
+        0, 256, (n_blocks * n_groups * words_per_tile * 4,), generator=rng, dtype=torch.uint8
+    ).to(dev)
+    scales = (torch.rand((n_blocks * n_groups,), generator=rng, dtype=torch.float32) * 0.4 + 0.05).to(
+        device=dev, dtype=torch.float16
+    )
+    lut = torch.as_tensor(cb.lut_f32, dtype=torch.float32, device=dev)
+
+    x_rot = torch.randn((1, padded_in), generator=rng, dtype=torch.float32).to(dev)
+    xg = x_rot.view(1, n_groups, subspace_dim)
+    x_sc = (xg.abs().amax(dim=-1) / 127.0).clamp_min(1e-8).contiguous()
+    x_i8 = torch.round(xg / x_sc.unsqueeze(-1)).clamp(-127, 127).to(torch.int8).reshape(1, padded_in).contiguous()
+    x_deq = (x_i8.float().view(1, n_groups, subspace_dim) * x_sc.unsqueeze(-1)).reshape(1, padded_in)
+
+    y_ref = cuda_ext.trellis_gemv(
+        x_deq, packed, scales.float(), lut,
+        out_features, padded_in, bits, trellis_depth,
+        cb.a0, cb.a1, subspace_dim=subspace_dim, out_dtype=torch.float32,
+    )
+    y_got = cuda_ext.trellis_gemv_v3_i8_preq(
+        x_i8, x_sc, packed, scales, lut,
+        out_features, padded_in, bits, trellis_depth,
+        cb.a0, cb.a1, subspace_dim=subspace_dim, out_dtype=torch.float32,
+    )
+    cos_sim = float(F.cosine_similarity(y_got.reshape(-1), y_ref.reshape(-1), dim=0).item())
+    rel_l2 = float(((y_got - y_ref).norm() / y_ref.norm().clamp_min(1e-6)).item())
+    assert cos_sim > 0.999, (
+        f"trellis_gemv_v3_i8_preq cos_sim={cos_sim} (K={bits}, out={out_features}, in={padded_in}, B={subspace_dim})"
+    )
+    assert rel_l2 < 2e-2, (
+        f"trellis_gemv_v3_i8_preq rel_l2={rel_l2} (K={bits}, out={out_features}, in={padded_in}, B={subspace_dim})"
+    )
+
+    y_bf16 = cuda_ext.trellis_gemv_v3_i8_preq(
+        x_i8, x_sc, packed, scales, lut,
+        out_features, padded_in, bits, trellis_depth,
+        cb.a0, cb.a1, subspace_dim=subspace_dim, out_dtype=torch.bfloat16,
+    )
+    assert y_bf16.dtype == torch.bfloat16
+    assert torch.allclose(y_bf16.float(), y_got.to(torch.bfloat16).float(), rtol=1.5e-2, atol=0.25)
 
 
+@_CUDA_SKIP
+@pytest.mark.parametrize("x_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("subspace_dim", [64, 128])
+@pytest.mark.parametrize("with_residual", [True, False])
+@pytest.mark.parametrize("weight_offset", [0.0, 1.0])
+def test_cuda_residual_rmsnorm_fwht_i8_normed_out_parity(
+    x_dtype: torch.dtype,
+    subspace_dim: int,
+    with_residual: bool,
+    weight_offset: float,
+) -> None:
+    dev = torch.device("cuda")
+    torch.manual_seed(1203 + subspace_dim + (17 if with_residual else 0) + int(weight_offset * 5))
+    dim = 2048
+    eps = 1e-6
 
+    x = (torch.randn((1, 1, dim), device=dev, dtype=torch.float32) * 0.5).to(x_dtype)
+    res = (
+        (torch.randn((1, 1, dim), device=dev, dtype=torch.float32) * 0.5).to(x_dtype)
+        if with_residual
+        else None
+    )
+    nw = (torch.randn((dim,), device=dev, dtype=torch.float32) * 0.25 + (0.0 if weight_offset == 1.0 else 1.0)).to(
+        x_dtype
+    )
+    signs = (torch.randint(0, 2, (dim,), device=dev, dtype=torch.int8) * 2 - 1)
+
+    x_i8_ref, x_sc_ref, res_ref = cuda_ext.residual_rmsnorm_fwht_i8(
+        x, res, nw, signs,
+        eps=eps, padded_in=dim, subspace_dim=subspace_dim, weight_offset=weight_offset,
+    )
+    normed_out = torch.empty_like(x)
+    x_i8, x_sc, res_got = cuda_ext.residual_rmsnorm_fwht_i8(
+        x, res, nw, signs,
+        eps=eps, padded_in=dim, subspace_dim=subspace_dim, weight_offset=weight_offset,
+        normed_out=normed_out,
+    )
+
+    assert torch.equal(x_i8, x_i8_ref)
+    assert torch.equal(x_sc, x_sc_ref)
+    assert torch.equal(res_got, res_ref)
+
+    h_in = res_got.float() if x_dtype == torch.bfloat16 else ((x.float() + res.float()) if res is not None else x.float())
+    eff_w = nw.float() + weight_offset
+    norm_ref = F.rms_norm(h_in, (dim,), eff_w, eps)
+    if x_dtype == torch.bfloat16:
+        norm_ref = norm_ref.to(torch.bfloat16).float()
+    atol = 2.5e-2 if x_dtype == torch.bfloat16 else 1e-5
+    max_err = float((normed_out.float() - norm_ref).abs().max().item())
+    assert max_err < atol, (
+        f"residual_rmsnorm_fwht_i8 normed_out max_err={max_err} >= {atol} "
+        f"(dtype={x_dtype}, B={subspace_dim}, res={with_residual}, off={weight_offset})"
+    )
+
+
+@_CUDA_SKIP
+@pytest.mark.parametrize("subspace_dim", [64, 128])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_cuda_conv1d_gdn_decode_step_fwht_i8_parity(subspace_dim: int, with_bias: bool) -> None:
+    dev = torch.device("cuda")
+    torch.manual_seed(1307 + subspace_dim + (23 if with_bias else 0))
+    b_sz, nk, nv, dk, dv, ksz = 1, 16, 48, 128, 128, 4
+    c_dim = 2 * nk * dk + nv * dv
+    prefill_len = 5
+    n_steps = 6
+
+    conv_w = torch.randn((c_dim, ksz), device=dev, dtype=torch.bfloat16) * 0.25
+    conv_bias = (
+        torch.randn((c_dim,), device=dev, dtype=torch.bfloat16) * 0.1 if with_bias else None
+    )
+    A_log = torch.randn((nv,), device=dev, dtype=torch.float32) * 0.5
+    dt_bias = torch.ones((nv,), device=dev, dtype=torch.float32)
+    norm_w = torch.ones((dv,), device=dev, dtype=torch.bfloat16) + 0.1 * torch.randn(
+        (dv,), device=dev, dtype=torch.bfloat16
+    )
+    out_signs = (torch.randint(0, 2, (nv * dv,), device=dev, dtype=torch.int8) * 2 - 1)
+
+    # Simulate a 5-token prefill leaving conv_st_ref in standard shift order [t_1..t_4],
+    # then roll conv_st_ring into ring order indexed by pos % ksz.
+    prefill_qkv = torch.randn((b_sz, prefill_len, c_dim), device=dev, dtype=torch.bfloat16)
+    conv_st_ref = prefill_qkv[:, -ksz:, :].transpose(1, 2).contiguous()
+    conv_st_ring = conv_st_ref.clone()
+    shift = prefill_len % ksz
+    if shift != 0:
+        conv_st_ring.copy_(torch.roll(conv_st_ring, shifts=shift, dims=-1))
+
+    state_ref = torch.randn((b_sz, nv, dk, dv), device=dev, dtype=torch.float32) * 0.1
+    state_got = state_ref.clone()
+
+    for step in range(n_steps):
+        pos = prefill_len + step
+        qkv_raw = torch.randn((b_sz, c_dim), device=dev, dtype=torch.bfloat16)
+        z = torch.randn((b_sz, nv * dv), device=dev, dtype=torch.bfloat16)
+        a = torch.randn((b_sz, nv), device=dev, dtype=torch.bfloat16)
+        b = torch.randn((b_sz, nv), device=dev, dtype=torch.bfloat16)
+
+        qkv_conv = cuda_ext.causal_conv1d_update(qkv_raw, conv_st_ref, conv_w, conv_bias, True)
+        ref_i8, ref_sc = cuda_ext.gdn_decode_step_fwht_i8(
+            qkv_conv, z, a, b, A_log, dt_bias, norm_w, state_ref,
+            out_signs, nk, nv, dk, dv, subspace_dim, 1e-6,
+        )
+
+        pos_t = torch.tensor([pos], dtype=torch.int64, device=dev)
+        got_i8, got_sc = cuda_ext.conv1d_gdn_decode_step_fwht_i8(
+            qkv_raw, conv_st_ring, conv_w, conv_bias, pos_t, z, a, b,
+            A_log, dt_bias, norm_w, state_got, out_signs,
+            nk, nv, dk, dv, subspace_dim, 1e-6,
+        )
+
+        state_err = float((state_got - state_ref).abs().max().item())
+        assert state_err < 3e-2, f"step {step} state_err={state_err} (sub={subspace_dim}, bias={with_bias})"
+
+        deq_ref = (ref_i8.float().view(b_sz, 1, -1, subspace_dim) * ref_sc.unsqueeze(-1)).reshape(-1)
+        deq_got = (got_i8.float().view(b_sz, 1, -1, subspace_dim) * got_sc.unsqueeze(-1)).reshape(-1)
+        cos_sim = float(F.cosine_similarity(deq_got, deq_ref, dim=0).item())
+        max_err = float((deq_got - deq_ref).abs().max().item())
+        assert cos_sim > 0.999, f"step {step} cos_sim={cos_sim} (sub={subspace_dim}, bias={with_bias})"
+        assert max_err < 8e-2, f"step {step} max_err={max_err} (sub={subspace_dim}, bias={with_bias})"
+
+    # Verify final ring buffer matches standard shift buffer bit-for-bit after unrolling.
+    unroll_shift = -((prefill_len + n_steps) % ksz)
+    unrolled = torch.roll(conv_st_ring, shifts=unroll_shift, dims=-1)
+    assert torch.equal(unrolled, conv_st_ref)
+
+
+@_CUDA_SKIP
+@pytest.mark.parametrize("head_dim", [128, 256])
+@pytest.mark.parametrize("subspace_dim", [64, 128])
+@pytest.mark.parametrize("seq_len", [128, 2048])
+def test_cuda_r4kv_decode_attn_attn_gate_parity(
+    head_dim: int,
+    subspace_dim: int,
+    seq_len: int,
+) -> None:
+    from loom.fast_decode import StaticR4KVCache
+
+    dev = torch.device("cuda")
+    torch.manual_seed(1409 + head_dim + subspace_dim + seq_len)
+    n_kv_heads = 4
+    n_q_heads = 16
+    max_seq = seq_len + 16
+    cache = StaticR4KVCache(
+        num_layers=1,
+        n_kv_heads=n_kv_heads,
+        head_dim=head_dim,
+        max_seq_len=max_seq,
+        rate="r4v4",
+        device=dev,
+        dtype=torch.bfloat16,
+    )
+    k_pre = torch.randn((1, n_kv_heads, seq_len, head_dim), device=dev, dtype=torch.bfloat16)
+    v_pre = torch.randn((1, n_kv_heads, seq_len, head_dim), device=dev, dtype=torch.bfloat16)
+    cache.write_range(0, k_pre, v_pre, 0)
+
+    # Strided non-contiguous attn_gate sliced from interleaved [q, gate] projection output.
+    q_and_gate = torch.randn((1, 1, n_q_heads, head_dim * 2), device=dev, dtype=torch.bfloat16)
+    q_in = q_and_gate[:, 0, :, :head_dim].float().contiguous()
+    attn_gate = q_and_gate[:, 0, :, head_dim:]
+    assert not attn_gate.is_contiguous()
+    assert attn_gate.stride(-1) == 1
+
+    o_signs = (torch.randint(0, 2, (n_q_heads * head_dim,), device=dev, dtype=torch.int8) * 2 - 1)
+    seq_t = torch.tensor([seq_len], dtype=torch.int64, device=dev)
+    scale = head_dim ** -0.5
+
+    eff_max_splits = 1 if seq_len <= 128 else 16
+    p_out = torch.empty((1, n_q_heads, eff_max_splits, head_dim), dtype=torch.float32, device=dev)
+    p_m = torch.empty((1, n_q_heads, eff_max_splits), dtype=torch.float32, device=dev)
+    p_l = torch.empty((1, n_q_heads, eff_max_splits), dtype=torch.float32, device=dev)
+
+    n_groups = (n_q_heads * head_dim) // subspace_dim
+    out_i8 = torch.empty((1, 1, n_q_heads * head_dim), dtype=torch.int8, device=dev)
+    out_sc = torch.empty((1, 1, n_groups), dtype=torch.float32, device=dev)
+
+    cuda_ext.r4kv_decode_attn(
+        q_in,
+        cache.k_packed[0], cache.k_scales[0],
+        cache.v_packed[0], cache.v_scales[0],
+        seq_t, cache.k_bits, cache.v_bits, scale,
+        q_is_rotated=False,
+        partial_out=p_out, partial_m=p_m, partial_l=p_l,
+        seq_len_hint=seq_len, max_splits=eff_max_splits,
+        o_signs=o_signs, out_i8=out_i8, out_sc=out_sc,
+        attn_gate=attn_gate,
+    )
+
+    y_unfused = cuda_ext.r4kv_decode_attn(
+        q_in,
+        cache.k_packed[0], cache.k_scales[0],
+        cache.v_packed[0], cache.v_scales[0],
+        seq_t, cache.k_bits, cache.v_bits, scale,
+        q_is_rotated=False,
+        partial_out=p_out, partial_m=p_m, partial_l=p_l,
+        seq_len_hint=seq_len, max_splits=eff_max_splits,
+    )
+    gated_ref = (y_unfused * torch.sigmoid(attn_gate.float())).reshape(1, n_q_heads * head_dim)
+    rot_ref = cuda_ext.signed_fwht(gated_ref, o_signs, subspace_dim=subspace_dim).reshape(1, 1, -1)
+    deq_got = (out_i8.float().view(1, 1, -1, subspace_dim) * out_sc.unsqueeze(-1)).reshape_as(rot_ref)
+
+    max_err = float((deq_got - rot_ref).abs().max().item())
+    cos_sim = float(F.cosine_similarity(deq_got.reshape(-1), rot_ref.reshape(-1), dim=0).item())
+    assert max_err < 5e-2, (
+        f"r4kv attn_gate max_err={max_err} (D={head_dim}, sub={subspace_dim}, S={seq_len})"
+    )
+    assert cos_sim > 0.9995, (
+        f"r4kv attn_gate cos_sim={cos_sim} (D={head_dim}, sub={subspace_dim}, S={seq_len})"
+    )
+
+
+@_CUDA_SKIP
+def test_cuda_step_advance_parity() -> None:
+    dev = torch.device("cuda")
+    max_seq_len = 8
+    token_id = torch.tensor([[11]], dtype=torch.int64, device=dev)
+    next_token = torch.tensor([42], dtype=torch.int64, device=dev)
+    pos_t = torch.tensor([5], dtype=torch.int64, device=dev)
+    seq_len_t = torch.tensor([6], dtype=torch.int64, device=dev)
+
+    expected = [
+        (42, 6, 7),
+        (77, 7, 8),
+        (99, 7, 8),
+        (123, 7, 8),
+    ]
+    next_vals = [42, 77, 99, 123]
+    for nxt_v, (exp_tok, exp_pos, exp_seq) in zip(next_vals, expected):
+        next_token.fill_(nxt_v)
+        cuda_ext.step_advance(token_id, next_token, pos_t, seq_len_t, max_seq_len)
+        assert int(token_id.item()) == exp_tok
+        assert int(pos_t.item()) == exp_pos
+        assert int(seq_len_t.item()) == exp_seq
+
+    # Verify CUDA-Graph capture + replay safety with 0-d next_token tensor.
+    token_id.fill_(0)
+    next_tok_0d = torch.tensor(55, dtype=torch.int64, device=dev)
+    pos_t.fill_(2)
+    seq_len_t.fill_(3)
+
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        cuda_ext.step_advance(token_id, next_tok_0d, pos_t, seq_len_t, max_seq_len)
+    torch.cuda.current_stream().wait_stream(s)
+
+    token_id.fill_(0)
+    pos_t.fill_(2)
+    seq_len_t.fill_(3)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        cuda_ext.step_advance(token_id, next_tok_0d, pos_t, seq_len_t, max_seq_len)
+
+    next_tok_0d.fill_(88)
+    pos_t.fill_(6)
+    seq_len_t.fill_(7)
+    g.replay()
+    torch.cuda.synchronize()
+    assert int(token_id.item()) == 88
+    assert int(pos_t.item()) == 7
+    assert int(seq_len_t.item()) == 8
+
+
+@_CUDA_SKIP
+@pytest.mark.parametrize(
+    "nk,nv,dk,dv",
+    [
+        (4, 8, 128, 128),
+        (4, 8, 64, 64),
+    ],
+)
+def test_cuda_gdn_prefill_chunk_parity(nk: int, nv: int, dk: int, dv: int) -> None:
+    dev = torch.device("cuda")
+    torch.manual_seed(1511 + dk * 7 + nv)
+    b_sz, m = 1, 16
+    c_dim = 2 * nk * dk + nv * dv
+    norm_eps = 1e-6
+
+    qkv = torch.randn((b_sz, m, c_dim), device=dev, dtype=torch.bfloat16) * 0.5
+    z = torch.randn((b_sz, m, nv * dv), device=dev, dtype=torch.bfloat16) * 0.5
+    a = torch.randn((b_sz, m, nv), device=dev, dtype=torch.bfloat16) * 0.5
+    b = torch.randn((b_sz, m, nv), device=dev, dtype=torch.bfloat16) * 0.5
+    A_log = torch.randn((nv,), device=dev, dtype=torch.float32) * 0.5
+    dt_bias = torch.ones((nv,), device=dev, dtype=torch.float32)
+    norm_w = (torch.ones((dv,), device=dev, dtype=torch.float32) + 0.1 * torch.randn((dv,), device=dev)).to(
+        torch.bfloat16
+    )
+
+    state_init = torch.randn((b_sz, nv, dk, dv), device=dev, dtype=torch.float32) * 0.1
+    state_ref = state_init.clone()
+    state_got = state_init.clone()
+
+    ref_outs = []
+    for t_i in range(m):
+        o_i = cuda_ext.gdn_decode_step(
+            qkv[:, t_i, :].contiguous(),
+            z[:, t_i, :].contiguous(),
+            a[:, t_i, :].contiguous(),
+            b[:, t_i, :].contiguous(),
+            A_log,
+            dt_bias,
+            norm_w,
+            state_ref,
+            nk,
+            nv,
+            dk,
+            dv,
+            norm_eps,
+        )
+        ref_outs.append(o_i)
+    out_ref = torch.stack(ref_outs, dim=1)
+
+    out_got = cuda_ext.gdn_prefill_chunk(
+        qkv,
+        z,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        norm_w,
+        state_got,
+        nk,
+        nv,
+        dk,
+        dv,
+        norm_eps,
+    )
+
+    assert out_got.shape == out_ref.shape
+    assert out_got.dtype == out_ref.dtype
+    out_err = float((out_got.float() - out_ref.float()).abs().max().item())
+    state_err = float((state_got - state_ref).abs().max().item())
+    assert out_err < 2e-2, f"gdn_prefill_chunk out_err={out_err} (dk={dk}, dv={dv})"
+    assert state_err < 1e-2, f"gdn_prefill_chunk state_err={state_err} (dk={dk}, dv={dv})"
+
+
+@_CUDA_SKIP
+@pytest.mark.parametrize("k_bits,v_bits", [(4, 4), (4, 2), (2, 2)])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+def test_cuda_r4_unpack_range_parity(k_bits: int, v_bits: int, head_dim: int) -> None:
+    from loom.fast_decode import StaticR4KVCache
+
+    dev = torch.device("cuda")
+    torch.manual_seed(1607 + k_bits * 13 + v_bits * 5 + head_dim)
+    rate_map = {(4, 4): "r4v4", (4, 2): "r4v2", (2, 2): "r2v2"}
+    n_kv_heads = 4
+    max_seq = 48
+    seq_len = 35
+
+    cache = StaticR4KVCache(
+        num_layers=1,
+        n_kv_heads=n_kv_heads,
+        head_dim=head_dim,
+        max_seq_len=max_seq,
+        rate=rate_map[(k_bits, v_bits)],
+        device=dev,
+        dtype=torch.bfloat16,
+    )
+    k_in = torch.randn((1, n_kv_heads, seq_len, head_dim), device=dev, dtype=torch.bfloat16)
+    v_in = torch.randn((1, n_kv_heads, seq_len, head_dim), device=dev, dtype=torch.bfloat16)
+    cache.write_range(0, k_in, v_in, 0)
+
+    for start_pos, end_pos in ((0, seq_len), (7, 29)):
+        k_ref = cache._unpack_packed(
+            cache.k_packed[0][:, :, start_pos:end_pos, :],
+            cache.k_scales[0][:, :, start_pos:end_pos, :],
+            k_bits,
+        )
+        v_ref = cache._unpack_packed(
+            cache.v_packed[0][:, :, start_pos:end_pos, :],
+            cache.v_scales[0][:, :, start_pos:end_pos, :],
+            v_bits,
+        )
+
+        k_got_f32, v_got_f32 = cuda_ext.r4_unpack_range(
+            cache.k_packed[0],
+            cache.k_scales[0],
+            cache.v_packed[0],
+            cache.v_scales[0],
+            start_pos,
+            end_pos,
+            k_bits,
+            v_bits,
+            out_dtype=torch.float32,
+        )
+        assert k_got_f32.shape == k_ref.shape
+        assert v_got_f32.shape == v_ref.shape
+        assert k_got_f32.dtype == torch.float32
+        assert v_got_f32.dtype == torch.float32
+        k_err = float((k_got_f32 - k_ref).abs().max().item())
+        v_err = float((v_got_f32 - v_ref).abs().max().item())
+        assert k_err < 1e-4, f"r4_unpack_range K err={k_err} ({k_bits}/{v_bits}, D={head_dim})"
+        assert v_err < 1e-4, f"r4_unpack_range V err={v_err} ({k_bits}/{v_bits}, D={head_dim})"
+
+        k_got_bf16, v_got_bf16 = cuda_ext.r4_unpack_range(
+            cache.k_packed[0],
+            cache.k_scales[0],
+            cache.v_packed[0],
+            cache.v_scales[0],
+            start_pos,
+            end_pos,
+            k_bits,
+            v_bits,
+            out_dtype=torch.bfloat16,
+        )
+        assert k_got_bf16.dtype == torch.bfloat16
+        assert v_got_bf16.dtype == torch.bfloat16
+        assert torch.allclose(k_got_bf16.float(), k_ref.to(torch.bfloat16).float(), atol=2e-2, rtol=1e-2)
+        assert torch.allclose(v_got_bf16.float(), v_ref.to(torch.bfloat16).float(), atol=2e-2, rtol=1e-2)
+
+
+@_CUDA_SKIP
+@pytest.mark.parametrize("head_dim", [128, 256])
+@pytest.mark.parametrize("seq_len", [128, 2048])
+def test_cuda_r4kv_skip_o_fwht_parity(head_dim: int, seq_len: int) -> None:
+    from loom.fast_decode import StaticR4KVCache, _fwht_last_dim_torch
+
+    dev = torch.device("cuda")
+    torch.manual_seed(1709 + head_dim + seq_len)
+    n_kv_heads = 4
+    n_q_heads = 16
+    subspace_dim = 128
+    max_seq = seq_len + 16
+    cache = StaticR4KVCache(
+        num_layers=1,
+        n_kv_heads=n_kv_heads,
+        head_dim=head_dim,
+        max_seq_len=max_seq,
+        rate="r4v4",
+        device=dev,
+        dtype=torch.bfloat16,
+    )
+    k_pre = torch.randn((1, n_kv_heads, seq_len, head_dim), device=dev, dtype=torch.bfloat16)
+    v_pre = torch.randn((1, n_kv_heads, seq_len, head_dim), device=dev, dtype=torch.bfloat16)
+    cache.write_range(0, k_pre, v_pre, 0)
+
+    q_in = torch.randn((1, n_q_heads, head_dim), device=dev, dtype=torch.float32)
+    seq_t = torch.tensor([seq_len], dtype=torch.int64, device=dev)
+    scale = head_dim ** -0.5
+
+    eff_max_splits = 1 if seq_len <= 128 else 16
+    p_out = torch.empty((1, n_q_heads, eff_max_splits, head_dim), dtype=torch.float32, device=dev)
+    p_m = torch.empty((1, n_q_heads, eff_max_splits), dtype=torch.float32, device=dev)
+    p_l = torch.empty((1, n_q_heads, eff_max_splits), dtype=torch.float32, device=dev)
+
+    n_groups = (n_q_heads * head_dim) // subspace_dim
+    out_i8 = torch.empty((1, 1, n_q_heads * head_dim), dtype=torch.int8, device=dev)
+    out_sc = torch.empty((1, 1, n_groups), dtype=torch.float32, device=dev)
+
+    cuda_ext.r4kv_decode_attn(
+        q_in,
+        cache.k_packed[0],
+        cache.k_scales[0],
+        cache.v_packed[0],
+        cache.v_scales[0],
+        seq_t,
+        cache.k_bits,
+        cache.v_bits,
+        scale,
+        q_is_rotated=False,
+        partial_out=p_out,
+        partial_m=p_m,
+        partial_l=p_l,
+        seq_len_hint=seq_len,
+        max_splits=eff_max_splits,
+        out_i8=out_i8,
+        out_sc=out_sc,
+        skip_o_fwht=True,
+    )
+
+    y_unfused = cuda_ext.r4kv_decode_attn(
+        q_in,
+        cache.k_packed[0],
+        cache.k_scales[0],
+        cache.v_packed[0],
+        cache.v_scales[0],
+        seq_t,
+        cache.k_bits,
+        cache.v_bits,
+        scale,
+        q_is_rotated=False,
+        partial_out=p_out,
+        partial_m=p_m,
+        partial_l=p_l,
+        seq_len_hint=seq_len,
+        max_splits=eff_max_splits,
+    )
+    # y_unfused = H_D * acc_rot, so acc_rot = H_D * y_unfused (H_D is self-inverse).
+    acc_rot_ref = _fwht_last_dim_torch(y_unfused).reshape(1, 1, n_q_heads * head_dim)
+    ref_g = acc_rot_ref.view(1, 1, n_groups, subspace_dim)
+    ref_sc = (ref_g.abs().amax(dim=-1) / 127.0).clamp_min(1e-8)
+    ref_i8 = torch.round(ref_g / ref_sc.unsqueeze(-1)).clamp(-127, 127).to(torch.int8)
+    deq_ref = (ref_i8.float() * ref_sc.unsqueeze(-1)).reshape_as(acc_rot_ref)
+    deq_got = (out_i8.float().view(1, 1, n_groups, subspace_dim) * out_sc.unsqueeze(-1)).reshape_as(acc_rot_ref)
+
+    max_err = float((deq_got - deq_ref).abs().max().item())
+    cos_sim = float(F.cosine_similarity(deq_got.reshape(-1), deq_ref.reshape(-1), dim=0).item())
+    assert max_err < 5e-2, f"r4kv skip_o_fwht max_err={max_err} (D={head_dim}, S={seq_len})"
+    assert cos_sim > 0.9995, f"r4kv skip_o_fwht cos_sim={cos_sim} (D={head_dim}, S={seq_len})"

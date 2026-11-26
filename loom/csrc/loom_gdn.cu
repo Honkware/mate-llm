@@ -278,9 +278,48 @@ __device__ __forceinline__ void gdn_fwht_warp_4(
     v0 *= scale; v1 *= scale; v2 *= scale; v3 *= scale;
 }
 
+__device__ __forceinline__ float gdn_conv1d_ring_silu(
+    const void* __restrict__ qkv,
+    void* __restrict__ conv_state,
+    const void* __restrict__ conv_weight,
+    const void* __restrict__ conv_bias,
+    int64_t bs,
+    int64_t channels,
+    int64_t c,
+    int kernel_size,
+    int write_slot,
+    int qkv_dtype,
+    int conv_st_dtype,
+    int conv_w_dtype,
+    int conv_bias_dtype,
+    bool do_write) {
+    const int64_t idx = bs * channels + c;
+    const int64_t st_base = idx * kernel_size;
+    const int64_t w_base = c * kernel_size;
+    float acc = (conv_bias != nullptr) ? gdn_load_typed(conv_bias, c, conv_bias_dtype) : 0.0f;
+    for (int k = 0; k < kernel_size - 1; ++k) {
+        int rslot = write_slot + 1 + k;
+        if (rslot >= kernel_size) {
+            rslot -= kernel_size;
+        }
+        acc = fmaf(
+            gdn_load_typed(conv_state, st_base + rslot, conv_st_dtype),
+            gdn_load_typed(conv_weight, w_base + k, conv_w_dtype),
+            acc);
+    }
+    const float xv = gdn_load_typed(qkv, idx, qkv_dtype);
+    acc = fmaf(xv, gdn_load_typed(conv_weight, w_base + (kernel_size - 1), conv_w_dtype), acc);
+    if (do_write) {
+        gdn_store_typed(conv_state, st_base + write_slot, xv, conv_st_dtype);
+    }
+    return gdn_silu(acc);
+}
+
 // Single-pass register-cached 128x128 GDN decode kernel (512 threads = 4 row-groups x 128 cols).
-// Reads state[hv, 128, 128] ONCE into s_reg[32], writes ONCE, and optionally fuses
-// out_proj signs + FWHT + INT8 quantization directly in registers (zero BF16 round-trip).
+// Reads state[hv, 128, 128] ONCE into s_reg[32], writes ONCE, optionally fuses causal conv1d
+// ring-buffer update + SiLU on Q/K/V, and optionally fuses out_proj signs + FWHT + INT8
+// quantization directly in registers (zero BF16 round-trip).
+template <bool FUSE_CONV1D>
 __global__ void gdn_decode_step_128_kernel(
     const void* __restrict__ qkv,
     const void* __restrict__ z,
@@ -294,6 +333,10 @@ __global__ void gdn_decode_step_128_kernel(
     const int8_t* __restrict__ out_signs,
     int8_t* __restrict__ out_i8,
     float* __restrict__ out_sc,
+    void* __restrict__ conv_state,
+    const void* __restrict__ conv_weight,
+    const void* __restrict__ conv_bias,
+    const void* __restrict__ pos_ptr,
     int num_k_heads,
     int num_v_heads,
     int qkv_dtype,
@@ -304,7 +347,12 @@ __global__ void gdn_decode_step_128_kernel(
     int dt_dtype,
     int nw_dtype,
     float norm_eps,
-    int out_sub64) {
+    int out_sub64,
+    int conv_kernel_size,
+    int conv_st_dtype,
+    int conv_w_dtype,
+    int conv_bias_dtype,
+    int pos_is_i64) {
     const int hv = static_cast<int>(blockIdx.x);
     const int bs = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
@@ -321,6 +369,19 @@ __global__ void gdn_decode_step_128_kernel(
     const int64_t qkv_stride = key_dim * 2 + val_dim;
     const int64_t qkv_base = static_cast<int64_t>(bs) * qkv_stride;
 
+    int write_slot = 0;
+    if constexpr (FUSE_CONV1D) {
+        if (rg == 0) {
+            int64_t pos = pos_is_i64
+                ? reinterpret_cast<const int64_t*>(pos_ptr)[0]
+                : static_cast<int64_t>(reinterpret_cast<const int32_t*>(pos_ptr)[0]);
+            write_slot = static_cast<int>(pos % conv_kernel_size);
+            if (write_slot < 0) {
+                write_slot += conv_kernel_size;
+            }
+        }
+    }
+
     __shared__ float sh_q[128];
     __shared__ float sh_k[128];
     __shared__ float sh_buf[512];   // [4, 128]
@@ -333,8 +394,24 @@ __global__ void gdn_decode_step_128_kernel(
     float q_sq = 0.0f;
     float k_sq = 0.0f;
     if (rg == 0) {
-        const float qv = gdn_load_typed(qkv, qkv_base + static_cast<int64_t>(hk) * 128 + col, qkv_dtype);
-        const float kv = gdn_load_typed(qkv, qkv_base + key_dim + static_cast<int64_t>(hk) * 128 + col, qkv_dtype);
+        float qv;
+        float kv;
+        if constexpr (FUSE_CONV1D) {
+            const bool write_qk = ((hv % kv_repeat) == 0);
+            const int64_t q_c = static_cast<int64_t>(hk) * 128 + col;
+            const int64_t k_c = key_dim + static_cast<int64_t>(hk) * 128 + col;
+            qv = gdn_conv1d_ring_silu(
+                qkv, conv_state, conv_weight, conv_bias, bs, qkv_stride, q_c,
+                conv_kernel_size, write_slot, qkv_dtype, conv_st_dtype,
+                conv_w_dtype, conv_bias_dtype, write_qk);
+            kv = gdn_conv1d_ring_silu(
+                qkv, conv_state, conv_weight, conv_bias, bs, qkv_stride, k_c,
+                conv_kernel_size, write_slot, qkv_dtype, conv_st_dtype,
+                conv_w_dtype, conv_bias_dtype, write_qk);
+        } else {
+            qv = gdn_load_typed(qkv, qkv_base + static_cast<int64_t>(hk) * 128 + col, qkv_dtype);
+            kv = gdn_load_typed(qkv, qkv_base + key_dim + static_cast<int64_t>(hk) * 128 + col, qkv_dtype);
+        }
         sh_q[col] = qv;
         sh_k[col] = kv;
         q_sq = qv * qv;
@@ -382,7 +459,7 @@ __global__ void gdn_decode_step_128_kernel(
     float s_reg[32];
     float partial_kv = 0.0f;
     const int row0 = rg * 32;
-    #pragma unroll 8
+    #pragma unroll
     for (int r = 0; r < 32; ++r) {
         const int i = row0 + r;
         const float sv = s_head[i * 128 + col] * decay;
@@ -394,15 +471,24 @@ __global__ void gdn_decode_step_128_kernel(
 
     if (rg == 0) {
         const float kv_mem = sh_buf[col] + sh_buf[128 + col] + sh_buf[256 + col] + sh_buf[384 + col];
-        const int64_t v_off = qkv_base + key_dim * 2 + static_cast<int64_t>(hv) * 128 + col;
-        const float v_j = gdn_load_typed(qkv, v_off, qkv_dtype);
+        float v_j;
+        if constexpr (FUSE_CONV1D) {
+            const int64_t v_c = key_dim * 2 + static_cast<int64_t>(hv) * 128 + col;
+            v_j = gdn_conv1d_ring_silu(
+                qkv, conv_state, conv_weight, conv_bias, bs, qkv_stride, v_c,
+                conv_kernel_size, write_slot, qkv_dtype, conv_st_dtype,
+                conv_w_dtype, conv_bias_dtype, true);
+        } else {
+            const int64_t v_off = qkv_base + key_dim * 2 + static_cast<int64_t>(hv) * 128 + col;
+            v_j = gdn_load_typed(qkv, v_off, qkv_dtype);
+        }
         sh_delta[col] = (v_j - kv_mem) * beta;
     }
     __syncthreads();
 
     const float delta_j = sh_delta[col];
     float partial_out = 0.0f;
-    #pragma unroll 8
+    #pragma unroll
     for (int r = 0; r < 32; ++r) {
         const int i = row0 + r;
         const float s_new = fmaf(sh_k[i], delta_j, s_reg[r]);
@@ -504,6 +590,382 @@ __global__ void gdn_decode_step_128_kernel(
     }
 }
 
+// Single-launch register-resident 128x128 GDN prefill chunk kernel.
+// Grid: (num_v_heads, batch_sz), Block: 512 threads (4 row-groups x 128 cols).
+// Loads state[bs, hv, 128, 128] into s_reg[32] ONCE at kernel entry, loops over
+// t = 0..seq_m-1 keeping s_reg[32] entirely in registers, and writes back ONCE at exit.
+__global__ void gdn_prefill_chunk_128_kernel(
+    const void* __restrict__ qkv,
+    const void* __restrict__ z,
+    const void* __restrict__ a_in,
+    const void* __restrict__ b_in,
+    const void* __restrict__ A_log,
+    const void* __restrict__ dt_bias,
+    const void* __restrict__ norm_w,
+    float* __restrict__ state,
+    void* __restrict__ out,
+    int seq_m,
+    int num_k_heads,
+    int num_v_heads,
+    int qkv_dtype,
+    int z_dtype,
+    int a_dtype,
+    int b_dtype,
+    int alog_dtype,
+    int dt_dtype,
+    int nw_dtype,
+    float norm_eps) {
+    const int hv = static_cast<int>(blockIdx.x);
+    const int bs = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int rg = tid >> 7;      // 0..3
+    const int col = tid & 127;    // 0..127
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    const int kv_repeat = num_v_heads / num_k_heads;
+    const int hk = hv / kv_repeat;
+
+    const int64_t key_dim = static_cast<int64_t>(num_k_heads) * 128;
+    const int64_t val_dim = static_cast<int64_t>(num_v_heads) * 128;
+    const int64_t qkv_stride = key_dim * 2 + val_dim;
+
+    const int64_t bs_seq_base = static_cast<int64_t>(bs) * seq_m;
+    const int64_t q_head_off = static_cast<int64_t>(hk) * 128 + col;
+    const int64_t k_head_off = key_dim + q_head_off;
+    const int64_t v_head_off = key_dim * 2 + static_cast<int64_t>(hv) * 128 + col;
+    const int64_t z_head_off = static_cast<int64_t>(hv) * 128 + col;
+
+    __shared__ float sh_q[128];
+    __shared__ float sh_k[128];
+    __shared__ float sh_buf[512];   // [4, 128]
+    __shared__ float sh_delta[128];
+    __shared__ float sh_reduce[8];
+    __shared__ float sh_decay;
+    __shared__ float sh_beta;
+    __shared__ float sh_inv_rms;
+
+    // Load recurrent state S[bs, hv, 128, 128] into 32 registers ONCE at entry.
+    const int64_t s_head_off =
+        (static_cast<int64_t>(bs) * num_v_heads + hv) * static_cast<int64_t>(128 * 128);
+    float* __restrict__ s_head = state + s_head_off;
+
+    float s_reg[32];
+    const int row0 = rg * 32;
+    #pragma unroll
+    for (int r = 0; r < 32; ++r) {
+        s_reg[r] = s_head[(row0 + r) * 128 + col];
+    }
+
+    // Cache token-invariant head parameters once before the sequence loop.
+    float neg_exp_alog = 0.0f;
+    float dt_val = 0.0f;
+    if (tid == 0) {
+        const float alog_val = gdn_load_typed(A_log, hv, alog_dtype);
+        neg_exp_alog = -expf(alog_val);
+        dt_val = gdn_load_typed(dt_bias, hv, dt_dtype);
+    }
+
+    float nw = 0.0f;
+    if (rg == 0) {
+        nw = gdn_load_typed(norm_w, col, nw_dtype);
+    }
+
+    for (int t = 0; t < seq_m; ++t) {
+        const int64_t tok_idx = bs_seq_base + t;
+        const int64_t qkv_base = tok_idx * qkv_stride;
+
+        // 1. Load & L2-normalize q and k using row-group 0 (tid < 128, 4 warps).
+        if (rg == 0) {
+            const float qv = gdn_load_typed(qkv, qkv_base + q_head_off, qkv_dtype);
+            const float kv = gdn_load_typed(qkv, qkv_base + k_head_off, qkv_dtype);
+            sh_q[col] = qv;
+            sh_k[col] = kv;
+            float q_sq = qv * qv;
+            float k_sq = kv * kv;
+            #pragma unroll
+            for (int d = 16; d > 0; d >>= 1) {
+                q_sq += __shfl_xor_sync(0xFFFFFFFFu, q_sq, d);
+                k_sq += __shfl_xor_sync(0xFFFFFFFFu, k_sq, d);
+            }
+            if (lane == 0) {
+                sh_reduce[warp_id] = q_sq;
+                sh_reduce[4 + warp_id] = k_sq;
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            const float tot_q = sh_reduce[0] + sh_reduce[1] + sh_reduce[2] + sh_reduce[3];
+            const float tot_k = sh_reduce[4] + sh_reduce[5] + sh_reduce[6] + sh_reduce[7];
+            sh_reduce[0] = rsqrtf(tot_q + 1e-6f) * 0.08838834764831845f;  // 1 / sqrt(128)
+            sh_reduce[1] = rsqrtf(tot_k + 1e-6f);
+            const int64_t h_idx = tok_idx * num_v_heads + hv;
+            const float a_val = gdn_load_typed(a_in, h_idx, a_dtype);
+            const float b_val = gdn_load_typed(b_in, h_idx, b_dtype);
+            const float g_val = neg_exp_alog * gdn_softplus(a_val + dt_val);
+            sh_decay = expf(g_val);
+            sh_beta = 1.0f / (1.0f + expf(-b_val));
+        }
+        __syncthreads();
+        if (rg == 0) {
+            sh_q[col] *= sh_reduce[0];
+            sh_k[col] *= sh_reduce[1];
+        }
+        __syncthreads();
+
+        const float decay = sh_decay;
+        const float beta = sh_beta;
+
+        // 2. Decay s_reg in registers and accumulate kv_mem = S^T k.
+        float partial_kv = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            const int i = row0 + r;
+            const float sv = s_reg[r] * decay;
+            s_reg[r] = sv;
+            partial_kv = fmaf(sv, sh_k[i], partial_kv);
+        }
+        sh_buf[rg * 128 + col] = partial_kv;
+        __syncthreads();
+
+        if (rg == 0) {
+            const float kv_mem =
+                sh_buf[col] + sh_buf[128 + col] + sh_buf[256 + col] + sh_buf[384 + col];
+            const float v_j = gdn_load_typed(qkv, qkv_base + v_head_off, qkv_dtype);
+            sh_delta[col] = (v_j - kv_mem) * beta;
+        }
+        __syncthreads();
+
+        // 3. Rank-1 state update IN REGISTERS and accumulate out = S^T q.
+        const float delta_j = sh_delta[col];
+        float partial_out = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            const int i = row0 + r;
+            const float s_new = fmaf(sh_k[i], delta_j, s_reg[r]);
+            s_reg[r] = s_new;
+            partial_out = fmaf(s_new, sh_q[i], partial_out);
+        }
+        sh_buf[rg * 128 + col] = partial_out;
+        __syncthreads();
+
+        // 4. Fused Qwen3_5RMSNormGated(out_j, z_j) in row-group 0 (tid < 128).
+        float out_j = 0.0f;
+        if (rg == 0) {
+            out_j = sh_buf[col] + sh_buf[128 + col] + sh_buf[256 + col] + sh_buf[384 + col];
+            float out_sq = out_j * out_j;
+            #pragma unroll
+            for (int d = 16; d > 0; d >>= 1) {
+                out_sq += __shfl_xor_sync(0xFFFFFFFFu, out_sq, d);
+            }
+            if (lane == 0) {
+                sh_reduce[warp_id] = out_sq;
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            const float tot = sh_reduce[0] + sh_reduce[1] + sh_reduce[2] + sh_reduce[3];
+            sh_inv_rms = rsqrtf(tot * 0.0078125f + norm_eps);
+        }
+        __syncthreads();
+
+        if (rg == 0) {
+            const int64_t z_off = tok_idx * val_dim + z_head_off;
+            const float inv_rms = sh_inv_rms;
+            const float zv = gdn_load_typed(z, z_off, z_dtype);
+            const float normed = out_j * inv_rms * nw * gdn_silu(zv);
+            gdn_store_typed(out, z_off, normed, qkv_dtype);
+        }
+        __syncthreads();
+    }
+
+    // Write updated recurrent state S[bs, hv, 128, 128] back to HBM ONCE at exit.
+    #pragma unroll
+    for (int r = 0; r < 32; ++r) {
+        s_head[(row0 + r) * 128 + col] = s_reg[r];
+    }
+}
+
+// General single-launch GDN prefill chunk kernel for head_k_dim <= 256, head_v_dim <= 256.
+// Grid: (num_v_heads, batch_sz), Block: power-of-2 threads >= head_v_dim (up to 256).
+__global__ void gdn_prefill_chunk_general_kernel(
+    const void* __restrict__ qkv,
+    const void* __restrict__ z,
+    const void* __restrict__ a_in,
+    const void* __restrict__ b_in,
+    const void* __restrict__ A_log,
+    const void* __restrict__ dt_bias,
+    const void* __restrict__ norm_w,
+    float* __restrict__ state,
+    void* __restrict__ out,
+    int seq_m,
+    int num_k_heads,
+    int num_v_heads,
+    int head_k_dim,
+    int head_v_dim,
+    int qkv_dtype,
+    int z_dtype,
+    int a_dtype,
+    int b_dtype,
+    int alog_dtype,
+    int dt_dtype,
+    int nw_dtype,
+    float norm_eps) {
+    const int hv = static_cast<int>(blockIdx.x);
+    const int bs = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int n_warps = static_cast<int>(blockDim.x) >> 5;
+
+    const int kv_repeat = num_v_heads / num_k_heads;
+    const int hk = hv / kv_repeat;
+
+    const int64_t key_dim = static_cast<int64_t>(num_k_heads) * head_k_dim;
+    const int64_t val_dim = static_cast<int64_t>(num_v_heads) * head_v_dim;
+    const int64_t qkv_stride = key_dim * 2 + val_dim;
+    const int64_t bs_seq_base = static_cast<int64_t>(bs) * seq_m;
+
+    const int64_t s_head_off =
+        (static_cast<int64_t>(bs) * num_v_heads + hv) *
+        static_cast<int64_t>(head_k_dim) * head_v_dim;
+    float* __restrict__ s_head = state + s_head_off;
+
+    __shared__ float sh_q[256];
+    __shared__ float sh_k[256];
+    __shared__ float sh_reduce[8];
+    __shared__ float sh_decay;
+    __shared__ float sh_beta;
+    __shared__ float sh_inv_rms;
+
+    float neg_exp_alog = 0.0f;
+    float dt_val = 0.0f;
+    float inv_sqrt_dk = 0.0f;
+    if (tid == 0) {
+        const float alog_val = gdn_load_typed(A_log, hv, alog_dtype);
+        neg_exp_alog = -expf(alog_val);
+        dt_val = gdn_load_typed(dt_bias, hv, dt_dtype);
+        inv_sqrt_dk = rsqrtf(static_cast<float>(head_k_dim));
+    }
+    const float nw = (tid < head_v_dim) ? gdn_load_typed(norm_w, tid, nw_dtype) : 0.0f;
+
+    for (int t = 0; t < seq_m; ++t) {
+        const int64_t tok_idx = bs_seq_base + t;
+        const int64_t qkv_base = tok_idx * qkv_stride;
+
+        // 1. Load q and k for head hk and compute L2-norm + q scale in FP32.
+        float q_sq = 0.0f;
+        float k_sq = 0.0f;
+        for (int i = tid; i < head_k_dim; i += static_cast<int>(blockDim.x)) {
+            const float qv = gdn_load_typed(
+                qkv, qkv_base + static_cast<int64_t>(hk) * head_k_dim + i, qkv_dtype);
+            const float kv = gdn_load_typed(
+                qkv, qkv_base + key_dim + static_cast<int64_t>(hk) * head_k_dim + i, qkv_dtype);
+            sh_q[i] = qv;
+            sh_k[i] = kv;
+            q_sq += qv * qv;
+            k_sq += kv * kv;
+        }
+
+        #pragma unroll
+        for (int delta = 16; delta > 0; delta >>= 1) {
+            q_sq += __shfl_xor_sync(0xFFFFFFFFu, q_sq, delta);
+            k_sq += __shfl_xor_sync(0xFFFFFFFFu, k_sq, delta);
+        }
+        if (lane == 0) {
+            sh_reduce[warp_id] = q_sq;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float tot_q = 0.0f;
+            for (int w = 0; w < n_warps; ++w) tot_q += sh_reduce[w];
+            sh_reduce[0] = rsqrtf(tot_q + 1e-6f) * inv_sqrt_dk;
+        }
+        __syncthreads();
+        const float q_scale = sh_reduce[0];
+        __syncthreads();
+
+        if (lane == 0) {
+            sh_reduce[warp_id] = k_sq;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float tot_k = 0.0f;
+            for (int w = 0; w < n_warps; ++w) tot_k += sh_reduce[w];
+            sh_reduce[0] = rsqrtf(tot_k + 1e-6f);
+
+            const int64_t h_idx = tok_idx * num_v_heads + hv;
+            const float a_val = gdn_load_typed(a_in, h_idx, a_dtype);
+            const float b_val = gdn_load_typed(b_in, h_idx, b_dtype);
+            const float g_val = neg_exp_alog * gdn_softplus(a_val + dt_val);
+            sh_decay = expf(g_val);
+            sh_beta = 1.0f / (1.0f + expf(-b_val));
+        }
+        __syncthreads();
+        const float k_scale = sh_reduce[0];
+        const float decay = sh_decay;
+        const float beta = sh_beta;
+
+        for (int i = tid; i < head_k_dim; i += static_cast<int>(blockDim.x)) {
+            sh_q[i] *= q_scale;
+            sh_k[i] *= k_scale;
+        }
+        __syncthreads();
+
+        // 2. Coalesced column streaming over S[head_k_dim, head_v_dim].
+        const int64_t v_off =
+            qkv_base + key_dim * 2 + static_cast<int64_t>(hv) * head_v_dim + tid;
+        const int64_t z_off =
+            tok_idx * val_dim + static_cast<int64_t>(hv) * head_v_dim + tid;
+
+        const float v_j = (tid < head_v_dim) ? gdn_load_typed(qkv, v_off, qkv_dtype) : 0.0f;
+
+        float kv_mem = 0.0f;
+        if (tid < head_v_dim) {
+            for (int i = 0; i < head_k_dim; ++i) {
+                const float s_ij = s_head[static_cast<int64_t>(i) * head_v_dim + tid] * decay;
+                kv_mem = fmaf(s_ij, sh_k[i], kv_mem);
+            }
+        }
+
+        const float delta_j = (v_j - kv_mem) * beta;
+
+        float out_j = 0.0f;
+        if (tid < head_v_dim) {
+            for (int i = 0; i < head_k_dim; ++i) {
+                const int64_t pos = static_cast<int64_t>(i) * head_v_dim + tid;
+                const float s_new = fmaf(s_head[pos], decay, sh_k[i] * delta_j);
+                s_head[pos] = s_new;
+                out_j = fmaf(s_new, sh_q[i], out_j);
+            }
+        }
+
+        // 3. Fused Qwen3_5RMSNormGated(out_j, z_j)
+        float out_sq = (tid < head_v_dim) ? (out_j * out_j) : 0.0f;
+        #pragma unroll
+        for (int delta = 16; delta > 0; delta >>= 1) {
+            out_sq += __shfl_xor_sync(0xFFFFFFFFu, out_sq, delta);
+        }
+        if (lane == 0) {
+            sh_reduce[warp_id] = out_sq;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float tot = 0.0f;
+            for (int w = 0; w < n_warps; ++w) tot += sh_reduce[w];
+            sh_inv_rms = rsqrtf(tot / static_cast<float>(head_v_dim) + norm_eps);
+        }
+        __syncthreads();
+
+        if (tid < head_v_dim) {
+            const float zv = gdn_load_typed(z, z_off, z_dtype);
+            const float normed = out_j * sh_inv_rms * nw * gdn_silu(zv);
+            gdn_store_typed(out, z_off, normed, qkv_dtype);
+        }
+        __syncthreads();
+    }
+}
+
 torch::Tensor loom_cuda_causal_conv1d_update(
     torch::Tensor x_new,
     torch::Tensor conv_state,
@@ -597,7 +1059,7 @@ torch::Tensor loom_cuda_gdn_decode_step(
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     if (head_k_dim == 128 && head_v_dim == 128) {
-        gdn_decode_step_128_kernel<<<grid, 512, 0, stream>>>(
+        gdn_decode_step_128_kernel<false><<<grid, 512, 0, stream>>>(
             qkv_c.data_ptr(),
             z_c.data_ptr(),
             a_c.data_ptr(),
@@ -607,6 +1069,10 @@ torch::Tensor loom_cuda_gdn_decode_step(
             nw_c.data_ptr(),
             state.data_ptr<float>(),
             out.data_ptr(),
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
             nullptr,
             nullptr,
             nullptr,
@@ -620,6 +1086,11 @@ torch::Tensor loom_cuda_gdn_decode_step(
             gdn_dtype_to_code(dt_c.scalar_type()),
             gdn_dtype_to_code(nw_c.scalar_type()),
             static_cast<float>(norm_eps),
+            0,
+            0,
+            0,
+            0,
+            0,
             0);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return out;
@@ -640,6 +1111,125 @@ torch::Tensor loom_cuda_gdn_decode_step(
         nw_c.data_ptr(),
         state.data_ptr<float>(),
         out.data_ptr(),
+        static_cast<int>(num_k_heads),
+        static_cast<int>(num_v_heads),
+        static_cast<int>(head_k_dim),
+        static_cast<int>(head_v_dim),
+        gdn_dtype_to_code(qkv_c.scalar_type()),
+        gdn_dtype_to_code(z_c.scalar_type()),
+        gdn_dtype_to_code(a_c.scalar_type()),
+        gdn_dtype_to_code(b_c.scalar_type()),
+        gdn_dtype_to_code(alog_c.scalar_type()),
+        gdn_dtype_to_code(dt_c.scalar_type()),
+        gdn_dtype_to_code(nw_c.scalar_type()),
+        static_cast<float>(norm_eps));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
+torch::Tensor loom_cuda_gdn_prefill_chunk(
+    torch::Tensor qkv,
+    torch::Tensor z,
+    torch::Tensor a,
+    torch::Tensor b,
+    torch::Tensor A_log,
+    torch::Tensor dt_bias,
+    torch::Tensor norm_w,
+    torch::Tensor state,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    double norm_eps) {
+    TORCH_CHECK(qkv.is_cuda() && z.is_cuda() && a.is_cuda() && b.is_cuda() &&
+                A_log.is_cuda() && dt_bias.is_cuda() && norm_w.is_cuda() && state.is_cuda(),
+                "gdn_prefill_chunk inputs must be CUDA tensors");
+    TORCH_CHECK(state.dim() == 4 && state.scalar_type() == torch::kFloat32 && state.is_contiguous(),
+                "state must be contiguous float32 [B, H_v, D_k, D_v]");
+    TORCH_CHECK(qkv.dim() == 3, "qkv must have shape [B, M, 2*H_k*D_k + H_v*D_v]");
+    TORCH_CHECK(num_k_heads > 0 && num_v_heads > 0 && (num_v_heads % num_k_heads == 0),
+                "num_v_heads must be divisible by num_k_heads");
+    TORCH_CHECK(head_k_dim > 0 && head_v_dim > 0 && head_k_dim <= 256 && head_v_dim <= 256,
+                "head dims must be in [1, 256]");
+
+    const int64_t batch_sz = state.size(0);
+    const int64_t seq_m = qkv.size(1);
+    const int64_t key_dim = num_k_heads * head_k_dim;
+    const int64_t val_dim = num_v_heads * head_v_dim;
+    const int64_t qkv_stride = key_dim * 2 + val_dim;
+
+    TORCH_CHECK(state.size(1) == num_v_heads && state.size(2) == head_k_dim &&
+                state.size(3) == head_v_dim,
+                "state shape must be [B, H_v, D_k, D_v]");
+    TORCH_CHECK(qkv.size(0) == batch_sz && qkv.size(2) == qkv_stride,
+                "qkv shape mismatch");
+    TORCH_CHECK(z.numel() == batch_sz * seq_m * val_dim, "z numel mismatch");
+    TORCH_CHECK(a.numel() == batch_sz * seq_m * num_v_heads, "a numel mismatch");
+    TORCH_CHECK(b.numel() == batch_sz * seq_m * num_v_heads, "b numel mismatch");
+    TORCH_CHECK(A_log.numel() == num_v_heads, "A_log numel mismatch");
+    TORCH_CHECK(dt_bias.numel() == num_v_heads, "dt_bias numel mismatch");
+    TORCH_CHECK(norm_w.numel() == head_v_dim, "norm_w numel mismatch");
+
+    c10::cuda::CUDAGuard device_guard(qkv.device());
+    auto qkv_c = qkv.contiguous();
+    auto z_c = z.contiguous();
+    auto a_c = a.contiguous();
+    auto b_c = b.contiguous();
+    auto alog_c = A_log.contiguous();
+    auto dt_c = dt_bias.contiguous();
+    auto nw_c = norm_w.contiguous();
+    auto out = torch::empty({batch_sz, seq_m, val_dim}, qkv_c.options());
+
+    if (batch_sz == 0 || seq_m == 0) {
+        return out;
+    }
+
+    const dim3 grid(static_cast<unsigned int>(num_v_heads),
+                    static_cast<unsigned int>(batch_sz));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    if (head_k_dim == 128 && head_v_dim == 128) {
+        gdn_prefill_chunk_128_kernel<<<grid, 512, 0, stream>>>(
+            qkv_c.data_ptr(),
+            z_c.data_ptr(),
+            a_c.data_ptr(),
+            b_c.data_ptr(),
+            alog_c.data_ptr(),
+            dt_c.data_ptr(),
+            nw_c.data_ptr(),
+            state.data_ptr<float>(),
+            out.data_ptr(),
+            static_cast<int>(seq_m),
+            static_cast<int>(num_k_heads),
+            static_cast<int>(num_v_heads),
+            gdn_dtype_to_code(qkv_c.scalar_type()),
+            gdn_dtype_to_code(z_c.scalar_type()),
+            gdn_dtype_to_code(a_c.scalar_type()),
+            gdn_dtype_to_code(b_c.scalar_type()),
+            gdn_dtype_to_code(alog_c.scalar_type()),
+            gdn_dtype_to_code(dt_c.scalar_type()),
+            gdn_dtype_to_code(nw_c.scalar_type()),
+            static_cast<float>(norm_eps));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return out;
+    }
+
+    int threads = 32;
+    while (threads < head_v_dim && threads < 256) {
+        threads <<= 1;
+    }
+
+    gdn_prefill_chunk_general_kernel<<<grid, threads, 0, stream>>>(
+        qkv_c.data_ptr(),
+        z_c.data_ptr(),
+        a_c.data_ptr(),
+        b_c.data_ptr(),
+        alog_c.data_ptr(),
+        dt_c.data_ptr(),
+        nw_c.data_ptr(),
+        state.data_ptr<float>(),
+        out.data_ptr(),
+        static_cast<int>(seq_m),
         static_cast<int>(num_k_heads),
         static_cast<int>(num_v_heads),
         static_cast<int>(head_k_dim),
@@ -706,7 +1296,7 @@ std::vector<torch::Tensor> loom_cuda_gdn_decode_step_fwht_i8(
                     static_cast<unsigned int>(batch_sz));
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
-    gdn_decode_step_128_kernel<<<grid, 512, 0, stream>>>(
+    gdn_decode_step_128_kernel<false><<<grid, 512, 0, stream>>>(
         qkv_c.data_ptr(),
         z_c.data_ptr(),
         a_c.data_ptr(),
@@ -719,6 +1309,10 @@ std::vector<torch::Tensor> loom_cuda_gdn_decode_step_fwht_i8(
         signs_c.data_ptr<int8_t>(),
         out_i8.data_ptr<int8_t>(),
         out_sc.data_ptr<float>(),
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
         static_cast<int>(num_k_heads),
         static_cast<int>(num_v_heads),
         gdn_dtype_to_code(qkv_c.scalar_type()),
@@ -729,7 +1323,144 @@ std::vector<torch::Tensor> loom_cuda_gdn_decode_step_fwht_i8(
         gdn_dtype_to_code(dt_c.scalar_type()),
         gdn_dtype_to_code(nw_c.scalar_type()),
         static_cast<float>(norm_eps),
-        (subspace_dim == 64) ? 1 : 0);
+        (subspace_dim == 64) ? 1 : 0,
+        0,
+        0,
+        0,
+        0,
+        0);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {out_i8, out_sc};
+}
+
+std::vector<torch::Tensor> loom_cuda_conv1d_gdn_decode_step_fwht_i8(
+    torch::Tensor qkv_raw,
+    torch::Tensor conv_state,
+    torch::Tensor conv_weight,
+    c10::optional<torch::Tensor> conv_bias,
+    torch::Tensor pos_t,
+    torch::Tensor z,
+    torch::Tensor a,
+    torch::Tensor b,
+    torch::Tensor A_log,
+    torch::Tensor dt_bias,
+    torch::Tensor norm_w,
+    torch::Tensor state,
+    torch::Tensor out_signs,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    int64_t subspace_dim,
+    double norm_eps) {
+    TORCH_CHECK(head_k_dim == 128 && head_v_dim == 128,
+                "conv1d_gdn_decode_step_fwht_i8 requires head_k_dim == 128 and head_v_dim == 128");
+    TORCH_CHECK(subspace_dim == 64 || subspace_dim == 128,
+                "conv1d_gdn_decode_step_fwht_i8 requires subspace_dim in {64, 128}");
+    TORCH_CHECK(num_k_heads > 0 && num_v_heads > 0 && (num_v_heads % num_k_heads == 0),
+                "num_v_heads must be divisible by num_k_heads");
+    TORCH_CHECK(qkv_raw.is_cuda() && conv_state.is_cuda() && conv_weight.is_cuda() &&
+                pos_t.is_cuda() && z.is_cuda() && a.is_cuda() && b.is_cuda() &&
+                A_log.is_cuda() && dt_bias.is_cuda() && norm_w.is_cuda() && state.is_cuda(),
+                "conv1d_gdn_decode_step_fwht_i8 inputs must be CUDA tensors");
+    TORCH_CHECK(state.dim() == 4 && state.scalar_type() == torch::kFloat32 && state.is_contiguous(),
+                "state must be contiguous float32 [B, H_v, D_k, D_v]");
+    TORCH_CHECK(conv_state.dim() == 3 && conv_state.is_contiguous(),
+                "conv_state must be contiguous [B, C, K]");
+    TORCH_CHECK(out_signs.is_cuda() && out_signs.scalar_type() == torch::kInt8,
+                "out_signs must be CUDA int8");
+    TORCH_CHECK(pos_t.numel() >= 1 &&
+                (pos_t.scalar_type() == torch::kInt64 || pos_t.scalar_type() == torch::kInt32),
+                "pos_t must be CUDA int64 or int32 with at least 1 element");
+
+    const int64_t batch_sz = state.size(0);
+    const int64_t key_dim = num_k_heads * 128;
+    const int64_t val_dim = num_v_heads * 128;
+    const int64_t channels = key_dim * 2 + val_dim;
+    const int64_t kernel_size = conv_state.size(2);
+    const int64_t n_groups = val_dim / subspace_dim;
+
+    TORCH_CHECK(state.size(1) == num_v_heads && state.size(2) == 128 && state.size(3) == 128,
+                "state shape must be [B, H_v, 128, 128]");
+    TORCH_CHECK(conv_state.size(0) == batch_sz && conv_state.size(1) == channels && kernel_size >= 1,
+                "conv_state shape must be [B, 2*H_k*128 + H_v*128, K] with K >= 1");
+    TORCH_CHECK(qkv_raw.numel() == batch_sz * channels, "qkv_raw numel mismatch");
+    TORCH_CHECK(conv_weight.numel() == channels * kernel_size, "conv_weight numel mismatch");
+    TORCH_CHECK(z.numel() == batch_sz * val_dim, "z numel mismatch");
+    TORCH_CHECK(a.numel() == batch_sz * num_v_heads, "a numel mismatch");
+    TORCH_CHECK(b.numel() == batch_sz * num_v_heads, "b numel mismatch");
+    TORCH_CHECK(A_log.numel() == num_v_heads, "A_log numel mismatch");
+    TORCH_CHECK(dt_bias.numel() == num_v_heads, "dt_bias numel mismatch");
+    TORCH_CHECK(norm_w.numel() == 128, "norm_w numel mismatch");
+    TORCH_CHECK(out_signs.numel() >= val_dim, "out_signs too small");
+
+    c10::cuda::CUDAGuard device_guard(qkv_raw.device());
+    auto qkv_c = qkv_raw.contiguous();
+    auto cw_c = conv_weight.contiguous();
+    auto pos_c = pos_t.contiguous();
+    auto z_c = z.contiguous();
+    auto a_c = a.contiguous();
+    auto b_c = b.contiguous();
+    auto alog_c = A_log.contiguous();
+    auto dt_c = dt_bias.contiguous();
+    auto nw_c = norm_w.contiguous();
+    auto signs_c = out_signs.contiguous();
+
+    torch::Tensor cb_c;
+    const void* cb_ptr = nullptr;
+    int cb_dtype = 0;
+    if (conv_bias.has_value() && conv_bias.value().defined() && conv_bias.value().numel() > 0) {
+        cb_c = conv_bias.value().contiguous();
+        TORCH_CHECK(cb_c.is_cuda() && cb_c.numel() == channels,
+                    "conv_bias must be CUDA with numel == channels");
+        cb_ptr = cb_c.data_ptr();
+        cb_dtype = gdn_dtype_to_code(cb_c.scalar_type());
+    }
+
+    auto out_i8 = torch::empty({batch_sz, 1, val_dim}, qkv_c.options().dtype(torch::kInt8));
+    auto out_sc = torch::empty({batch_sz, 1, n_groups}, qkv_c.options().dtype(torch::kFloat32));
+
+    if (batch_sz == 0) {
+        return {out_i8, out_sc};
+    }
+
+    const dim3 grid(static_cast<unsigned int>(num_v_heads),
+                    static_cast<unsigned int>(batch_sz));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    gdn_decode_step_128_kernel<true><<<grid, 512, 0, stream>>>(
+        qkv_c.data_ptr(),
+        z_c.data_ptr(),
+        a_c.data_ptr(),
+        b_c.data_ptr(),
+        alog_c.data_ptr(),
+        dt_c.data_ptr(),
+        nw_c.data_ptr(),
+        state.data_ptr<float>(),
+        nullptr,
+        signs_c.data_ptr<int8_t>(),
+        out_i8.data_ptr<int8_t>(),
+        out_sc.data_ptr<float>(),
+        conv_state.data_ptr(),
+        cw_c.data_ptr(),
+        cb_ptr,
+        pos_c.data_ptr(),
+        static_cast<int>(num_k_heads),
+        static_cast<int>(num_v_heads),
+        gdn_dtype_to_code(qkv_c.scalar_type()),
+        gdn_dtype_to_code(z_c.scalar_type()),
+        gdn_dtype_to_code(a_c.scalar_type()),
+        gdn_dtype_to_code(b_c.scalar_type()),
+        gdn_dtype_to_code(alog_c.scalar_type()),
+        gdn_dtype_to_code(dt_c.scalar_type()),
+        gdn_dtype_to_code(nw_c.scalar_type()),
+        static_cast<float>(norm_eps),
+        (subspace_dim == 64) ? 1 : 0,
+        static_cast<int>(kernel_size),
+        gdn_dtype_to_code(conv_state.scalar_type()),
+        gdn_dtype_to_code(cw_c.scalar_type()),
+        cb_dtype,
+        (pos_c.scalar_type() == torch::kInt64) ? 1 : 0);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {out_i8, out_sc};
 }

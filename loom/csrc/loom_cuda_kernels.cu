@@ -2939,6 +2939,375 @@ std::tuple<torch::Tensor, torch::Tensor> loom_cuda_bhsd_to_fwht_i8(
 #include "loom_gdn.cuh"
 #include "loom_r4kv.cuh"
 
+namespace loom_cuda {
+
+__global__ void step_advance_kernel(
+    int64_t* __restrict__ token_id,
+    const int64_t* __restrict__ next_token,
+    int64_t* __restrict__ pos_t,
+    int64_t* __restrict__ seq_len_t,
+    int64_t max_seq_len) {
+    token_id[0] = next_token[0];
+    int64_t p = pos_t[0] + 1;
+    pos_t[0] = (p < max_seq_len) ? p : (max_seq_len - 1);
+    int64_t s = seq_len_t[0] + 1;
+    seq_len_t[0] = (s <= max_seq_len) ? s : max_seq_len;
+}
+
+void loom_cuda_step_advance(
+    torch::Tensor token_id,
+    torch::Tensor next_token,
+    torch::Tensor pos_t,
+    torch::Tensor seq_len_t,
+    int64_t max_seq_len) {
+    TORCH_CHECK(token_id.is_cuda() && next_token.is_cuda() &&
+                pos_t.is_cuda() && seq_len_t.is_cuda(),
+                "step_advance tensors must be CUDA tensors");
+    TORCH_CHECK(token_id.scalar_type() == torch::kInt64 &&
+                next_token.scalar_type() == torch::kInt64 &&
+                pos_t.scalar_type() == torch::kInt64 &&
+                seq_len_t.scalar_type() == torch::kInt64,
+                "step_advance tensors must be int64");
+    TORCH_CHECK(token_id.numel() >= 1 && next_token.numel() >= 1 &&
+                pos_t.numel() >= 1 && seq_len_t.numel() >= 1,
+                "step_advance tensors must be non-empty");
+    TORCH_CHECK(max_seq_len >= 1, "max_seq_len must be >= 1");
+
+    c10::cuda::CUDAGuard device_guard(token_id.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    step_advance_kernel<<<1, 1, 0, stream>>>(
+        token_id.data_ptr<int64_t>(),
+        next_token.data_ptr<int64_t>(),
+        pos_t.data_ptr<int64_t>(),
+        seq_len_t.data_ptr<int64_t>(),
+        max_seq_len);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+__device__ __forceinline__ void cptc_write_bits_le(
+    uint8_t* __restrict__ stream,
+    int bit_pos,
+    int width,
+    int val) {
+    int byte_idx = bit_pos >> 3;
+    int bit_off = bit_pos & 7;
+    int shifted = val << bit_off;
+    stream[byte_idx] = static_cast<uint8_t>(stream[byte_idx] | (shifted & 0xFF));
+    if (bit_off + width > 8) {
+        stream[byte_idx + 1] = static_cast<uint8_t>(
+            stream[byte_idx + 1] | ((shifted >> 8) & 0xFF));
+    }
+}
+
+__device__ __forceinline__ int cptc_read_bits_le(
+    const uint8_t* __restrict__ stream,
+    int bit_pos,
+    int width) {
+    int byte_idx = bit_pos >> 3;
+    int bit_off = bit_pos & 7;
+    int word = static_cast<int>(stream[byte_idx]);
+    if (bit_off + width > 8) {
+        word |= static_cast<int>(stream[byte_idx + 1]) << 8;
+    }
+    if (bit_off + width > 16) {
+        word |= static_cast<int>(stream[byte_idx + 2]) << 16;
+    }
+    return (word >> bit_off) & ((1 << width) - 1);
+}
+
+__device__ __forceinline__ int cptc_read_bits_wrap(
+    const uint8_t* __restrict__ stream,
+    int bit_pos,
+    int width,
+    int total_bits) {
+    int pos = bit_pos % total_bits;
+    if (pos < 0) {
+        pos += total_bits;
+    }
+    if (pos + width <= total_bits) {
+        return cptc_read_bits_le(stream, pos, width);
+    }
+    int lo_w = total_bits - pos;
+    int hi_w = width - lo_w;
+    int lo = cptc_read_bits_le(stream, pos, lo_w);
+    int hi = cptc_read_bits_le(stream, 0, hi_w);
+    return lo | (hi << lo_w);
+}
+
+__global__ void __launch_bounds__(256, 2) cptc_encode_tiles_kernel(
+    const float* __restrict__ tiles,
+    const float* __restrict__ state_vals,
+    uint8_t* __restrict__ packed_out,
+    float* __restrict__ scales_out,
+    int64_t num_tiles,
+    int bits,
+    int trellis_depth) {
+    const int64_t tile_idx = static_cast<int64_t>(blockIdx.x);
+    if (tile_idx >= num_tiles) {
+        return;
+    }
+    const int tid = threadIdx.x;
+    const int m_bits = trellis_depth - bits;
+    const int n_surv = 1 << m_bits;
+    const int surv_mask = n_surv - 1;
+    const int n_sym = 1 << bits;
+    const int n_states = 1 << trellis_depth;
+    const int bytes_per_tile = (256 * bits) >> 3;
+
+    __shared__ float sh_sv[1024];
+    __shared__ float sh_norm[256];
+    __shared__ float sh_ca[256];
+    __shared__ float sh_cb[256];
+    __shared__ uint8_t sh_bp[32768];
+    __shared__ uint8_t sh_syms[256];
+    __shared__ int sh_best_s;
+
+    for (int s_idx = tid; s_idx < n_states; s_idx += 256) {
+        sh_sv[s_idx] = state_vals[s_idx];
+    }
+
+    const float w_val = tiles[tile_idx * 256 + tid];
+    sh_norm[tid] = w_val;
+    sh_ca[tid] = w_val * w_val;
+    __syncthreads();
+
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            sh_ca[tid] += sh_ca[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    float rms = sqrtf(sh_ca[0] / 256.0f);
+    if (rms < 1e-8f) {
+        rms = 1.0f;
+    }
+    if (tid == 0) {
+        scales_out[tile_idx] = rms;
+    }
+    sh_norm[tid] = w_val / rms;
+    __syncthreads();
+
+    // Pass 1: unconstrained forward pass to find the best tail-biting cycle state.
+    if (tid < n_surv) {
+        sh_ca[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    for (int t = 0; t < 256; ++t) {
+        const float tgt = sh_norm[t];
+        if (tid < n_surv) {
+            const int q_base = tid << bits;
+            float best_c = 1e30f;
+            if ((t & 1) == 0) {
+                for (int d = 0; d < n_sym; ++d) {
+                    const int q = q_base | d;
+                    const float diff = tgt - sh_sv[q];
+                    const float c = sh_ca[q & surv_mask] + diff * diff;
+                    if (c < best_c) {
+                        best_c = c;
+                    }
+                }
+                sh_cb[tid] = best_c;
+            } else {
+                for (int d = 0; d < n_sym; ++d) {
+                    const int q = q_base | d;
+                    const float diff = tgt - sh_sv[q];
+                    const float c = sh_cb[q & surv_mask] + diff * diff;
+                    if (c < best_c) {
+                        best_c = c;
+                    }
+                }
+                sh_ca[tid] = best_c;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        int best_s = 0;
+        float best_c = sh_ca[0];
+        for (int s = 1; s < n_surv; ++s) {
+            const float c = sh_ca[s];
+            if (c < best_c) {
+                best_c = c;
+                best_s = s;
+            }
+        }
+        sh_best_s = best_s;
+    }
+    __syncthreads();
+
+    const int start_s = sh_best_s;
+
+    // Pass 2: constrain start and end to start_s, packing 2 backpointers per byte.
+    if (tid < n_surv) {
+        sh_ca[tid] = (tid == start_s) ? 0.0f : 1e30f;
+    }
+    __syncthreads();
+
+    const int bp_row_off = tid * 128;
+    int saved_lo = 0;
+    for (int t = 0; t < 256; ++t) {
+        const float tgt = sh_norm[t];
+        if (tid < n_surv) {
+            const int q_base = tid << bits;
+            float best_c = 1e30f;
+            int best_d = 0;
+            if ((t & 1) == 0) {
+                for (int d = 0; d < n_sym; ++d) {
+                    const int q = q_base | d;
+                    const float diff = tgt - sh_sv[q];
+                    const float c = sh_ca[q & surv_mask] + diff * diff;
+                    if (c < best_c) {
+                        best_c = c;
+                        best_d = d;
+                    }
+                }
+                sh_cb[tid] = best_c;
+                saved_lo = best_d;
+            } else {
+                for (int d = 0; d < n_sym; ++d) {
+                    const int q = q_base | d;
+                    const float diff = tgt - sh_sv[q];
+                    const float c = sh_cb[q & surv_mask] + diff * diff;
+                    if (c < best_c) {
+                        best_c = c;
+                        best_d = d;
+                    }
+                }
+                sh_ca[tid] = best_c;
+                sh_bp[bp_row_off + (t >> 1)] = static_cast<uint8_t>(saved_lo | (best_d << 4));
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        int cur_s = start_s;
+        for (int rev = 0; rev < 256; ++rev) {
+            const int t = 255 - rev;
+            const int packed_bp = static_cast<int>(sh_bp[cur_s * 128 + (t >> 1)]);
+            const int d = ((t & 1) == 0) ? (packed_bp & 0xF) : (packed_bp >> 4);
+            const int q = (cur_s << bits) | d;
+            sh_syms[t] = static_cast<uint8_t>(q >> m_bits);
+            cur_s = q & surv_mask;
+        }
+
+        uint8_t* out_ptr = packed_out + tile_idx * static_cast<int64_t>(bytes_per_tile);
+        for (int i = 0; i < bytes_per_tile; ++i) {
+            out_ptr[i] = 0;
+        }
+        for (int t = 0; t < 256; ++t) {
+            cptc_write_bits_le(out_ptr, t * bits, bits, static_cast<int>(sh_syms[t]));
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) cptc_decode_tiles_kernel(
+    const uint8_t* __restrict__ packed,
+    const float* __restrict__ scales,
+    const float* __restrict__ state_vals,
+    float* __restrict__ out_tiles,
+    int64_t num_tiles,
+    int bits,
+    int trellis_depth) {
+    const int64_t tile_idx = static_cast<int64_t>(blockIdx.x);
+    if (tile_idx >= num_tiles) {
+        return;
+    }
+    const int tid = threadIdx.x;
+    const int m_bits = trellis_depth - bits;
+    const int total_bits = 256 * bits;
+    const int bytes_per_tile = total_bits >> 3;
+
+    const uint8_t* tptr = packed + tile_idx * static_cast<int64_t>(bytes_per_tile);
+    const float scale = __ldg(&scales[tile_idx]);
+    const int q = cptc_read_bits_wrap(tptr, tid * bits - m_bits, trellis_depth, total_bits);
+    out_tiles[tile_idx * 256 + tid] = __ldg(&state_vals[q]) * scale;
+}
+
+std::tuple<torch::Tensor, torch::Tensor> loom_cuda_cptc_encode_tiles(
+    torch::Tensor tiles,
+    torch::Tensor state_vals,
+    int64_t bits,
+    int64_t trellis_depth) {
+    TORCH_CHECK(tiles.is_cuda() && state_vals.is_cuda(),
+                "cptc_encode_tiles tensors must be CUDA tensors");
+    TORCH_CHECK(tiles.dim() == 2 && tiles.size(1) == 256,
+                "tiles must have shape [num_tiles, 256]");
+    TORCH_CHECK(bits >= 1 && bits <= 4, "cptc_encode_tiles supports 1 <= bits <= 4");
+    TORCH_CHECK(trellis_depth >= bits && trellis_depth <= 10,
+                "cptc_encode_tiles supports bits <= trellis_depth <= 10");
+    const int64_t n_surv = 1LL << (trellis_depth - bits);
+    TORCH_CHECK(n_surv <= 256, "cptc_encode_tiles requires 2^(trellis_depth - bits) <= 256");
+    TORCH_CHECK(state_vals.numel() >= (1LL << trellis_depth),
+                "state_vals must have at least 2^trellis_depth entries");
+
+    auto t_c = tiles.to(torch::kFloat32).contiguous();
+    auto sv_c = state_vals.to(torch::kFloat32).contiguous();
+    const int64_t num_tiles = t_c.size(0);
+    const int64_t bpt = (256 * bits) >> 3;
+    auto packed = torch::empty({num_tiles, bpt}, t_c.options().dtype(torch::kUInt8));
+    auto scales = torch::empty({num_tiles}, t_c.options().dtype(torch::kFloat32));
+
+    if (num_tiles > 0) {
+        c10::cuda::CUDAGuard device_guard(t_c.device());
+        cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+        cptc_encode_tiles_kernel<<<static_cast<unsigned int>(num_tiles), 256, 0, stream>>>(
+            t_c.data_ptr<float>(),
+            sv_c.data_ptr<float>(),
+            packed.data_ptr<uint8_t>(),
+            scales.data_ptr<float>(),
+            num_tiles,
+            static_cast<int>(bits),
+            static_cast<int>(trellis_depth));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return std::make_tuple(packed, scales);
+}
+
+torch::Tensor loom_cuda_cptc_decode_tiles(
+    torch::Tensor packed,
+    torch::Tensor scales,
+    torch::Tensor state_vals,
+    int64_t bits,
+    int64_t trellis_depth) {
+    TORCH_CHECK(packed.is_cuda() && scales.is_cuda() && state_vals.is_cuda(),
+                "cptc_decode_tiles tensors must be CUDA tensors");
+    TORCH_CHECK(bits >= 1 && bits <= 6, "cptc_decode_tiles supports 1 <= bits <= 6");
+    TORCH_CHECK(trellis_depth >= bits && trellis_depth <= 16,
+                "cptc_decode_tiles supports bits <= trellis_depth <= 16");
+    TORCH_CHECK(state_vals.numel() >= (1LL << trellis_depth),
+                "state_vals must have at least 2^trellis_depth entries");
+
+    auto p_c = packed.to(torch::kUInt8).contiguous();
+    auto sc_c = scales.to(torch::kFloat32).contiguous();
+    auto sv_c = state_vals.to(torch::kFloat32).contiguous();
+    const int64_t num_tiles = sc_c.numel();
+    const int64_t bpt = (256 * bits) >> 3;
+    TORCH_CHECK(p_c.numel() >= num_tiles * bpt,
+                "packed buffer smaller than num_tiles * bytes_per_tile");
+
+    auto out = torch::empty({num_tiles, 256}, sc_c.options().dtype(torch::kFloat32));
+    if (num_tiles > 0) {
+        c10::cuda::CUDAGuard device_guard(p_c.device());
+        cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+        cptc_decode_tiles_kernel<<<static_cast<unsigned int>(num_tiles), 256, 0, stream>>>(
+            p_c.data_ptr<uint8_t>(),
+            sc_c.data_ptr<float>(),
+            sv_c.data_ptr<float>(),
+            out.data_ptr<float>(),
+            num_tiles,
+            static_cast<int>(bits),
+            static_cast<int>(trellis_depth));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return out;
+}
+
+}  // namespace loom_cuda
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("loom_cuda_signed_fwht", &loom_cuda::loom_cuda_signed_fwht,
           "Warp-butterfly signed FWHT (BF16/FP16/FP32 -> FP32)");
@@ -2952,6 +3321,26 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Fused warp-register FWHT + SO(4) E8 KV rotation (D=64/128/256)");
     m.def("loom_cuda_rmsnorm_fwht", &loom_cuda::loom_cuda_rmsnorm_fwht,
           "Fused single-launch RMSNorm + signs_in + warp-butterfly FWHT");
+    m.def("loom_cuda_step_advance", &loom_cuda::loom_cuda_step_advance,
+          "In-graph 1-thread decode step advance (token_id <- next_token, pos++, seq_len++)",
+          py::arg("token_id"),
+          py::arg("next_token"),
+          py::arg("pos_t"),
+          py::arg("seq_len_t"),
+          py::arg("max_seq_len"));
+    m.def("loom_cuda_cptc_encode_tiles", &loom_cuda::loom_cuda_cptc_encode_tiles,
+          "Native CUDA 2-pass exact tail-biting Viterbi CPTC tile encoder (L<=10, K<=4)",
+          py::arg("tiles"),
+          py::arg("state_vals"),
+          py::arg("bits"),
+          py::arg("trellis_depth"));
+    m.def("loom_cuda_cptc_decode_tiles", &loom_cuda::loom_cuda_cptc_decode_tiles,
+          "Native CUDA sliding-window CPTC tail-biting tile decoder (L<=16, K<=6)",
+          py::arg("packed"),
+          py::arg("scales"),
+          py::arg("state_vals"),
+          py::arg("bits"),
+          py::arg("trellis_depth"));
     m.def("loom_cuda_trellis_gemv_v2", &loom_v2::loom_cuda_trellis_gemv_v2,
           "SMEM-LUT + 2-stage cp.async + Split-K trellis GEMV v2");
     m.def("loom_cuda_trellis_gemv_tc", &loom_v2::loom_cuda_trellis_gemv_tc,
@@ -2959,7 +3348,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("loom_cuda_residual_rmsnorm_fwht", &loom_v2::loom_cuda_residual_rmsnorm_fwht,
           "Fused residual add + RMSNorm (with offset) + pad + signed FWHT");
     m.def("loom_cuda_residual_rmsnorm_fwht_i8", &loom_v2::loom_cuda_residual_rmsnorm_fwht_i8,
-          "Fused residual add + RMSNorm + signed FWHT + per-group INT8 quantization");
+          "Fused residual add + RMSNorm + signed FWHT + per-group INT8 quantization",
+          py::arg("x"),
+          py::arg("residual"),
+          py::arg("norm_weight"),
+          py::arg("signs_in"),
+          py::arg("eps"),
+          py::arg("padded_in"),
+          py::arg("subspace_dim"),
+          py::arg("weight_offset"),
+          py::arg("normed_out") = py::none());
     m.def("loom_cuda_gemma_postnorm_res_rmsnorm_fwht_i8",
           &loom_v2::loom_cuda_gemma_postnorm_res_rmsnorm_fwht_i8,
           "Fused Gemma post-norm + residual + optional layer_scalar + next RMSNorm + FWHT + INT8 quant");
@@ -3001,12 +3399,80 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "In-place depthwise causal conv1d single-token update with optional SiLU");
     m.def("loom_cuda_gdn_decode_step", &loom_gdn::loom_cuda_gdn_decode_step,
           "CUDA-Graph-safe Gated DeltaNet recurrent decode step with RMSNormGated");
+    m.def("loom_cuda_gdn_prefill_chunk", &loom_gdn::loom_cuda_gdn_prefill_chunk,
+          "Single-launch chunked Gated DeltaNet prefill kernel",
+          py::arg("qkv"),
+          py::arg("z"),
+          py::arg("a"),
+          py::arg("b"),
+          py::arg("A_log"),
+          py::arg("dt_bias"),
+          py::arg("norm_w"),
+          py::arg("state"),
+          py::arg("num_k_heads"),
+          py::arg("num_v_heads"),
+          py::arg("head_k_dim"),
+          py::arg("head_v_dim"),
+          py::arg("norm_eps") = 1e-6);
     m.def("loom_cuda_gdn_decode_step_fwht_i8", &loom_gdn::loom_cuda_gdn_decode_step_fwht_i8,
           "Fused single-pass 128x128 GDN decode step + out_proj signs + FWHT + INT8 quant");
+    m.def("loom_cuda_conv1d_gdn_decode_step_fwht_i8",
+          &loom_gdn::loom_cuda_conv1d_gdn_decode_step_fwht_i8,
+          "Fused ring-buffer conv1d + SiLU + 128x128 GDN decode step + out_proj FWHT + INT8 quant",
+          py::arg("qkv_raw"),
+          py::arg("conv_state"),
+          py::arg("conv_weight"),
+          py::arg("conv_bias"),
+          py::arg("pos_t"),
+          py::arg("z"),
+          py::arg("a"),
+          py::arg("b"),
+          py::arg("A_log"),
+          py::arg("dt_bias"),
+          py::arg("norm_w"),
+          py::arg("state"),
+          py::arg("out_signs"),
+          py::arg("num_k_heads"),
+          py::arg("num_v_heads"),
+          py::arg("head_k_dim"),
+          py::arg("head_v_dim"),
+          py::arg("subspace_dim"),
+          py::arg("norm_eps") = 1e-6);
     m.def("loom_cuda_qk_norm_rope_r4_pack", &loom_r4kv::loom_cuda_qk_norm_rope_r4_pack,
           "Single-launch fused QK-RMSNorm + RoPE + FWHT + R4KV (4b/2b) K/V pack");
     m.def("loom_cuda_r4_pack_range", &loom_r4kv::loom_cuda_r4_pack_range,
           "Batch prefill FWHT + R4KV (4b/2b) K/V range packer");
+    m.def("loom_cuda_r4_unpack_range", &loom_r4kv::loom_cuda_r4_unpack_range,
+          "Batch FWHT-inverse + R4KV (4b/2b) K/V range unpacker",
+          py::arg("k_packed"),
+          py::arg("k_scales"),
+          py::arg("v_packed"),
+          py::arg("v_scales"),
+          py::arg("start_pos"),
+          py::arg("end_pos"),
+          py::arg("k_bits"),
+          py::arg("v_bits"),
+          py::arg("out_dtype_code") = 2);
     m.def("loom_cuda_r4kv_decode_attn", &loom_r4kv::loom_cuda_r4kv_decode_attn,
-          "High-bandwidth FWHT-rotated R4KV (4b/2b) split-KV decode attention");
+          "High-bandwidth FWHT-rotated R4KV (4b/2b) split-KV decode attention",
+          py::arg("q_in"),
+          py::arg("k_packed"),
+          py::arg("k_scales"),
+          py::arg("v_packed"),
+          py::arg("v_scales"),
+          py::arg("seq_len_tensor"),
+          py::arg("k_bits"),
+          py::arg("v_bits"),
+          py::arg("attn_scale"),
+          py::arg("q_is_rotated") = true,
+          py::arg("partial_out") = py::none(),
+          py::arg("partial_m") = py::none(),
+          py::arg("partial_l") = py::none(),
+          py::arg("seq_len_hint") = -1,
+          py::arg("max_splits") = 32,
+          py::arg("o_signs") = py::none(),
+          py::arg("out_i8") = py::none(),
+          py::arg("out_sc") = py::none(),
+          py::arg("attn_gate") = py::none(),
+          py::arg("skip_o_fwht") = false);
 }

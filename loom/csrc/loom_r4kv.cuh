@@ -2,6 +2,7 @@
 
 #include <torch/extension.h>
 #include <c10/util/Optional.h>
+#include <vector>
 
 namespace loom_r4kv {
 
@@ -36,6 +37,17 @@ void loom_cuda_r4_pack_range(
     int64_t k_bits,
     int64_t v_bits);
 
+std::vector<torch::Tensor> loom_cuda_r4_unpack_range(
+    torch::Tensor k_packed,
+    torch::Tensor k_scales,
+    torch::Tensor v_packed,
+    torch::Tensor v_scales,
+    int64_t start_pos,
+    int64_t end_pos,
+    int64_t k_bits,
+    int64_t v_bits,
+    int64_t out_dtype_code = 2);
+
 torch::Tensor loom_cuda_r4kv_decode_attn(
     torch::Tensor q_in,
     torch::Tensor k_packed,
@@ -54,6 +66,8 @@ torch::Tensor loom_cuda_r4kv_decode_attn(
     int64_t max_splits = 32,
     c10::optional<torch::Tensor> o_signs_opt = c10::nullopt,
     c10::optional<torch::Tensor> out_i8_opt = c10::nullopt,
-    c10::optional<torch::Tensor> out_sc_opt = c10::nullopt);
+    c10::optional<torch::Tensor> out_sc_opt = c10::nullopt,
+    c10::optional<torch::Tensor> attn_gate_opt = c10::nullopt,
+    bool skip_o_fwht = false);
 
 }  // namespace loom_r4kv

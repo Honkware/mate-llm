@@ -2350,6 +2350,7 @@ __global__ void residual_rmsnorm_fwht_i8_kernel(
     int8_t* __restrict__ x_i8_out,
     float* __restrict__ x_sc_out,
     InT* __restrict__ updated_res_out,
+    InT* __restrict__ normed_out,
     int in_features,
     int padded_in,
     int n_groups,
@@ -2368,6 +2369,7 @@ __global__ void residual_rmsnorm_fwht_i8_kernel(
     const int64_t row_sc_off = m * static_cast<int64_t>(n_groups);
     const InT* row_x = x_in + row_in_off;
     InT* row_res_out = updated_res_out + row_in_off;
+    InT* row_norm_out = (normed_out != nullptr) ? (normed_out + row_in_off) : nullptr;
 
     __shared__ float sh_warp_sq[32];
     __shared__ float sh_inv_rms;
@@ -2412,7 +2414,11 @@ __global__ void residual_rmsnorm_fwht_i8_kernel(
             if (c < in_features) {
                 const float hv = v2_to_f32(row_res_out[c]);
                 const float wv = v2_load_typed(norm_weight, c, w_dtype_code) + weight_offset;
-                vals[e] = hv * inv_rms * wv * v2_to_f32(signs_in[c]);
+                const float normed = hv * inv_rms * wv;
+                if (row_norm_out != nullptr) {
+                    row_norm_out[c] = v2_from_f32<InT>(normed);
+                }
+                vals[e] = normed * v2_to_f32(signs_in[c]);
             } else {
                 vals[e] = 0.0f;
             }
@@ -2436,6 +2442,7 @@ static void dispatch_res_rmsnorm_fwht_i8_dim(
     int8_t* x_i8_ptr,
     float* x_sc_ptr,
     InT* res_out_ptr,
+    InT* normed_out_ptr,
     int64_t batch_m,
     int in_features,
     int padded_in,
@@ -2450,11 +2457,11 @@ static void dispatch_res_rmsnorm_fwht_i8_dim(
     const dim3 grid(static_cast<unsigned int>(batch_m), 1u, 1u);
     if (subspace_dim == 128) {
         residual_rmsnorm_fwht_i8_kernel<InT, SignT, 128><<<grid, threads, 0, stream>>>(
-            x_ptr, res_ptr, w_ptr, s_ptr, x_i8_ptr, x_sc_ptr, res_out_ptr,
+            x_ptr, res_ptr, w_ptr, s_ptr, x_i8_ptr, x_sc_ptr, res_out_ptr, normed_out_ptr,
             in_features, padded_in, n_groups, res_dtype_code, w_dtype_code, eps, weight_offset);
     } else {
         residual_rmsnorm_fwht_i8_kernel<InT, SignT, 64><<<grid, threads, 0, stream>>>(
-            x_ptr, res_ptr, w_ptr, s_ptr, x_i8_ptr, x_sc_ptr, res_out_ptr,
+            x_ptr, res_ptr, w_ptr, s_ptr, x_i8_ptr, x_sc_ptr, res_out_ptr, normed_out_ptr,
             in_features, padded_in, n_groups, res_dtype_code, w_dtype_code, eps, weight_offset);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -2469,6 +2476,7 @@ static void dispatch_res_rmsnorm_fwht_i8_sign(
     int8_t* x_i8_ptr,
     float* x_sc_ptr,
     InT* res_out_ptr,
+    InT* normed_out_ptr,
     int64_t batch_m,
     int in_features,
     int padded_in,
@@ -2481,11 +2489,11 @@ static void dispatch_res_rmsnorm_fwht_i8_sign(
     cudaStream_t stream) {
     if (s_c.scalar_type() == torch::kChar) {
         dispatch_res_rmsnorm_fwht_i8_dim<InT, int8_t>(
-            x_ptr, res_ptr, w_ptr, s_c.data_ptr<int8_t>(), x_i8_ptr, x_sc_ptr, res_out_ptr,
+            x_ptr, res_ptr, w_ptr, s_c.data_ptr<int8_t>(), x_i8_ptr, x_sc_ptr, res_out_ptr, normed_out_ptr,
             batch_m, in_features, padded_in, n_groups, res_dtype_code, w_dtype_code, eps, weight_offset, subspace_dim, stream);
     } else {
         dispatch_res_rmsnorm_fwht_i8_dim<InT, float>(
-            x_ptr, res_ptr, w_ptr, s_c.data_ptr<float>(), x_i8_ptr, x_sc_ptr, res_out_ptr,
+            x_ptr, res_ptr, w_ptr, s_c.data_ptr<float>(), x_i8_ptr, x_sc_ptr, res_out_ptr, normed_out_ptr,
             batch_m, in_features, padded_in, n_groups, res_dtype_code, w_dtype_code, eps, weight_offset, subspace_dim, stream);
     }
 }
@@ -2498,7 +2506,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> loom_cuda_residual_rmsno
     double eps,
     int64_t padded_in,
     int64_t subspace_dim,
-    double weight_offset) {
+    double weight_offset,
+    c10::optional<torch::Tensor> normed_out_opt = c10::nullopt) {
     TORCH_CHECK(x.is_cuda() && norm_weight.is_cuda() && signs_in.is_cuda(), "inputs must be CUDA");
     TORCH_CHECK(subspace_dim == 64 || subspace_dim == 128, "subspace_dim must be 64 or 128");
     const int64_t in_features = x.size(-1);
@@ -2516,6 +2525,17 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> loom_cuda_residual_rmsno
         res_c = residual.contiguous();
         res_ptr = res_c.data_ptr();
         res_dtype_code = v2_scalar_type_to_code(res_c.scalar_type());
+    }
+
+    torch::Tensor normed_out_t;
+    bool has_normed_out = false;
+    if (normed_out_opt.has_value() && normed_out_opt.value().defined() && normed_out_opt.value().numel() > 0) {
+        normed_out_t = normed_out_opt.value();
+        TORCH_CHECK(normed_out_t.is_cuda() && normed_out_t.is_contiguous() &&
+                    normed_out_t.scalar_type() == x_c.scalar_type() &&
+                    normed_out_t.numel() == x_c.numel(),
+                    "normed_out must be a contiguous CUDA tensor matching x dtype and numel");
+        has_normed_out = true;
     }
 
     std::vector<int64_t> out_sizes(x_c.sizes().begin(), x_c.sizes().end());
@@ -2538,23 +2558,30 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> loom_cuda_residual_rmsno
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
     if (x_c.scalar_type() == torch::kFloat32) {
+        float* normed_ptr = has_normed_out ? normed_out_t.data_ptr<float>() : nullptr;
         dispatch_res_rmsnorm_fwht_i8_sign<float>(
             x_c.data_ptr<float>(), res_ptr, w_c.data_ptr(), s_c,
-            x_i8.data_ptr<int8_t>(), x_sc.data_ptr<float>(), updated_res.data_ptr<float>(),
+            x_i8.data_ptr<int8_t>(), x_sc.data_ptr<float>(), updated_res.data_ptr<float>(), normed_ptr,
             batch_m, static_cast<int>(in_features), static_cast<int>(padded_in),
             n_groups, res_dtype_code, w_dtype_code, eps_f, offset_f, subspace_dim, stream);
     } else if (x_c.scalar_type() == torch::kFloat16) {
+        __half* normed_ptr = has_normed_out
+            ? reinterpret_cast<__half*>(normed_out_t.data_ptr<at::Half>())
+            : nullptr;
         dispatch_res_rmsnorm_fwht_i8_sign<__half>(
             reinterpret_cast<const __half*>(x_c.data_ptr<at::Half>()), res_ptr, w_c.data_ptr(), s_c,
             x_i8.data_ptr<int8_t>(), x_sc.data_ptr<float>(),
-            reinterpret_cast<__half*>(updated_res.data_ptr<at::Half>()),
+            reinterpret_cast<__half*>(updated_res.data_ptr<at::Half>()), normed_ptr,
             batch_m, static_cast<int>(in_features), static_cast<int>(padded_in),
             n_groups, res_dtype_code, w_dtype_code, eps_f, offset_f, subspace_dim, stream);
     } else if (x_c.scalar_type() == torch::kBFloat16) {
+        __nv_bfloat16* normed_ptr = has_normed_out
+            ? reinterpret_cast<__nv_bfloat16*>(normed_out_t.data_ptr<at::BFloat16>())
+            : nullptr;
         dispatch_res_rmsnorm_fwht_i8_sign<__nv_bfloat16>(
             reinterpret_cast<const __nv_bfloat16*>(x_c.data_ptr<at::BFloat16>()), res_ptr, w_c.data_ptr(), s_c,
             x_i8.data_ptr<int8_t>(), x_sc.data_ptr<float>(),
-            reinterpret_cast<__nv_bfloat16*>(updated_res.data_ptr<at::BFloat16>()),
+            reinterpret_cast<__nv_bfloat16*>(updated_res.data_ptr<at::BFloat16>()), normed_ptr,
             batch_m, static_cast<int>(in_features), static_cast<int>(padded_in),
             n_groups, res_dtype_code, w_dtype_code, eps_f, offset_f, subspace_dim, stream);
     } else {

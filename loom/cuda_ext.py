@@ -23,6 +23,7 @@ _DEFAULT_CACHE_DIR = Path.home() / ".cache" / "loom_cuda_ext"
 _EXT_MOD: Any = None
 _EXT_BUILD_FAILED = False
 _LAST_ERROR: Exception | None = None
+_IS_AVAILABLE_CACHE: bool | None = None
 
 _DTYPE_TO_CODE: dict[torch.dtype, int] = {
     torch.float32: 0,
@@ -61,6 +62,13 @@ def _is_disabled_by_env() -> bool:
     return os.environ.get("LOOM_DISABLE_CUDA_EXT", "").strip() == "1"
 
 
+def _use_direct_ext() -> bool:
+    """Return True when safe to invoke the pybind11 extension directly."""
+    if hasattr(torch, "compiler"):
+        return not torch.compiler.is_compiling()
+    return True
+
+
 def _find_nvcc() -> str | None:
     """Locate the nvcc compiler binary if a CUDA toolkit is installed."""
     direct = shutil.which("nvcc")
@@ -95,17 +103,21 @@ def get_last_error() -> Exception | None:
 
 def is_available() -> bool:
     """Return True when CUDA device + nvcc toolchain are ready and not disabled."""
+    global _IS_AVAILABLE_CACHE
     if _is_disabled_by_env():
         return False
     if _EXT_BUILD_FAILED:
         return False
-    if not _CSRC_PATH.is_file():
-        return False
-    if not torch.cuda.is_available() or torch.version.cuda is None:
-        return False
-    if _find_nvcc() is None:
-        return False
-    return True
+    if _IS_AVAILABLE_CACHE is not None:
+        return _IS_AVAILABLE_CACHE
+    avail = (
+        _CSRC_PATH.is_file()
+        and bool(torch.cuda.is_available())
+        and torch.version.cuda is not None
+        and _find_nvcc() is not None
+    )
+    _IS_AVAILABLE_CACHE = avail
+    return avail
 
 
 def _cache_build_dir() -> Path:
@@ -1233,7 +1245,7 @@ def _op_r4kv_decode_attn(
         q_in, k_packed, k_scales, v_packed, v_scales, seq_len,
         int(k_bits), int(v_bits), float(attn_scale), bool(q_is_rotated),
         partial_out, partial_m, partial_l, int(seq_len_hint), int(max_splits),
-        None, None, None,
+        None, None, None, None,
     )
 
 
@@ -1819,7 +1831,57 @@ def gdn_decode_step(
     norm_eps: float = 1e-6,
 ) -> torch.Tensor:
     """CUDA-Graph-safe Gated DeltaNet recurrent decode step with fused RMSNormGated."""
+    if _use_direct_ext():
+        return get_cuda_ext().loom_cuda_gdn_decode_step(
+            qkv,
+            z,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            norm_w,
+            state,
+            int(num_k_heads),
+            int(num_v_heads),
+            int(head_k_dim),
+            int(head_v_dim),
+            float(norm_eps),
+        )
     return torch.ops.loom.gdn_decode_step(
+        qkv,
+        z,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        norm_w,
+        state,
+        int(num_k_heads),
+        int(num_v_heads),
+        int(head_k_dim),
+        int(head_v_dim),
+        float(norm_eps),
+    )
+
+
+def gdn_prefill_chunk(
+    qkv: torch.Tensor,
+    z: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    norm_w: torch.Tensor,
+    state: torch.Tensor,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    norm_eps: float = 1e-6,
+) -> torch.Tensor:
+    """Single-launch chunked Gated DeltaNet prefill kernel (mutates state in-place)."""
+    ext = get_cuda_ext()
+    return ext.loom_cuda_gdn_prefill_chunk(
         qkv,
         z,
         a,
@@ -1854,6 +1916,25 @@ def gdn_decode_step_fwht_i8(
     norm_eps: float = 1e-6,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused 128x128 Gated DeltaNet step + out_proj signs + FWHT + INT8 quantization."""
+    if _use_direct_ext():
+        out_i8, out_sc = get_cuda_ext().loom_cuda_gdn_decode_step_fwht_i8(
+            qkv,
+            z,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            norm_w,
+            state,
+            out_signs,
+            int(num_k_heads),
+            int(num_v_heads),
+            int(head_k_dim),
+            int(head_v_dim),
+            int(subspace_dim),
+            float(norm_eps),
+        )
+        return out_i8, out_sc
     return torch.ops.loom.gdn_decode_step_fwht_i8(
         qkv,
         z,
@@ -1870,6 +1951,71 @@ def gdn_decode_step_fwht_i8(
         int(head_v_dim),
         int(subspace_dim),
         float(norm_eps),
+    )
+
+
+def conv1d_gdn_decode_step_fwht_i8(
+    qkv_raw: torch.Tensor,
+    conv_state: torch.Tensor,
+    conv_weight: torch.Tensor,
+    conv_bias: torch.Tensor | None,
+    pos_t: torch.Tensor,
+    z: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    norm_w: torch.Tensor,
+    state: torch.Tensor,
+    out_signs: torch.Tensor,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    subspace_dim: int,
+    norm_eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused ring-buffer conv1d + SiLU + 128x128 GDN decode step + out_proj FWHT + INT8 quant."""
+    ext = get_cuda_ext()
+    out_i8, out_sc = ext.loom_cuda_conv1d_gdn_decode_step_fwht_i8(
+        qkv_raw,
+        conv_state,
+        conv_weight,
+        conv_bias,
+        pos_t,
+        z,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        norm_w,
+        state,
+        out_signs,
+        int(num_k_heads),
+        int(num_v_heads),
+        int(head_k_dim),
+        int(head_v_dim),
+        int(subspace_dim),
+        float(norm_eps),
+    )
+    return out_i8, out_sc
+
+
+def step_advance(
+    token_id: torch.Tensor,
+    next_token: torch.Tensor,
+    pos_t: torch.Tensor,
+    seq_len_t: torch.Tensor,
+    max_seq_len: int,
+) -> None:
+    """In-graph 1-thread decode step advance (token_id <- next_token, pos++, seq_len++)."""
+    ext = get_cuda_ext()
+    ext.loom_cuda_step_advance(
+        token_id,
+        next_token,
+        pos_t,
+        seq_len_t,
+        int(max_seq_len),
     )
 
 
@@ -1894,6 +2040,13 @@ def qk_norm_rope_r4_pack(
     v_norm_eps: float = 0.0,
 ) -> torch.Tensor:
     """Single-launch fused QK-RMSNorm + RoPE + optional V-RMSNorm + FWHT + R4KV K/V pack."""
+    if _use_direct_ext():
+        return get_cuda_ext().loom_cuda_qk_norm_rope_r4_pack(
+            q_in, k_in, v_in, q_norm_w, k_norm_w, cos_cache, sin_cache, pos_t,
+            k_packed, k_scales, v_packed, v_scales,
+            int(k_bits), int(v_bits), float(norm_eps), float(weight_offset), bool(rotate_q),
+            float(v_norm_eps),
+        )
     return torch.ops.loom.qk_norm_rope_r4_pack(
         q_in, k_in, v_in, q_norm_w, k_norm_w, cos_cache, sin_cache, pos_t,
         k_packed, k_scales, v_packed, v_scales,
@@ -1917,6 +2070,21 @@ def gemma_postnorm_res_rmsnorm_fwht_i8(
     subspace_dim: int = 128,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused Gemma post-norm + residual + optional layer_scalar + next RMSNorm + FWHT + INT8 quant."""
+    if _use_direct_ext():
+        return get_cuda_ext().loom_cuda_gemma_postnorm_res_rmsnorm_fwht_i8(
+            sub_out,
+            residual,
+            post_w,
+            float(post_eps),
+            float(post_off),
+            layer_scalar,
+            pre_w,
+            float(pre_eps),
+            float(pre_off),
+            signs_in,
+            int(padded_in),
+            int(subspace_dim),
+        )
     return torch.ops.loom.gemma_postnorm_res_rmsnorm_fwht_i8(
         sub_out,
         residual,
@@ -1952,6 +2120,34 @@ def r4_pack_range(
     )
 
 
+def r4_unpack_range(
+    k_packed: torch.Tensor,
+    k_scales: torch.Tensor,
+    v_packed: torch.Tensor,
+    v_scales: torch.Tensor,
+    start_pos: int,
+    end_pos: int,
+    k_bits: int = 4,
+    v_bits: int = 4,
+    out_dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Batch FWHT-inverse + R4KV (4b/2b) K/V range unpacker -> (k_out, v_out)."""
+    ext = get_cuda_ext()
+    code = dtype_to_code(torch.bfloat16 if out_dtype is None else out_dtype)
+    k_out, v_out = ext.loom_cuda_r4_unpack_range(
+        k_packed,
+        k_scales,
+        v_packed,
+        v_scales,
+        int(start_pos),
+        int(end_pos),
+        int(k_bits),
+        int(v_bits),
+        int(code),
+    )
+    return k_out, v_out
+
+
 def r4kv_decode_attn(
     q_in: torch.Tensor,
     k_packed: torch.Tensor,
@@ -1971,19 +2167,21 @@ def r4kv_decode_attn(
     o_signs: torch.Tensor | None = None,
     out_i8: torch.Tensor | None = None,
     out_sc: torch.Tensor | None = None,
+    attn_gate: torch.Tensor | None = None,
+    skip_o_fwht: bool = False,
 ) -> torch.Tensor:
     """High-bandwidth FWHT-rotated R4KV (4b/2b) split-KV decode attention."""
     if isinstance(seq_len, torch.Tensor):
         seq_t = seq_len
     else:
         seq_t = torch.tensor([int(seq_len)], dtype=torch.int64, device=q_in.device)
-    if o_signs is not None:
+    if _use_direct_ext() or o_signs is not None or attn_gate is not None or skip_o_fwht:
         ext = get_cuda_ext()
         return ext.loom_cuda_r4kv_decode_attn(
             q_in, k_packed, k_scales, v_packed, v_scales, seq_t,
             int(k_bits), int(v_bits), float(attn_scale), bool(q_is_rotated),
             partial_out, partial_m, partial_l, int(seq_len_hint), int(max_splits),
-            o_signs, out_i8, out_sc,
+            o_signs, out_i8, out_sc, attn_gate, bool(skip_o_fwht),
         )
     return torch.ops.loom.r4kv_decode_attn(
         q_in, k_packed, k_scales, v_packed, v_scales, seq_t,
@@ -2552,6 +2750,7 @@ def residual_rmsnorm_fwht_i8(
     padded_in: int | None = None,
     subspace_dim: int = 128,
     weight_offset: float = 0.0,
+    normed_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused residual add + RMSNorm + signed FWHT + INT8 quant -> (x_i8, x_sc, updated_res)."""
     ext = get_cuda_ext()
@@ -2559,6 +2758,7 @@ def residual_rmsnorm_fwht_i8(
     res_t = residual if residual is not None else torch.empty(0, dtype=x.dtype, device=x.device)
     return ext.loom_cuda_residual_rmsnorm_fwht_i8(
         x, res_t, norm_weight, signs_in, float(eps), pad_in, int(subspace_dim), float(weight_offset),
+        normed_out,
     )
 
 
@@ -2627,6 +2827,33 @@ def trellis_gemv_v3_i8_preq(
     return y_2d.reshape(*orig_shape[:-1], out_features)
 
 
+def cptc_encode_tiles(
+    tiles: torch.Tensor,
+    state_vals: torch.Tensor,
+    bits: int,
+    trellis_depth: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Native CUDA 2-pass exact tail-biting Viterbi CPTC tile encoder."""
+    ext = get_cuda_ext()
+    return ext.loom_cuda_cptc_encode_tiles(
+        tiles, state_vals, int(bits), int(trellis_depth),
+    )
+
+
+def cptc_decode_tiles(
+    packed: torch.Tensor,
+    scales: torch.Tensor,
+    state_vals: torch.Tensor,
+    bits: int,
+    trellis_depth: int,
+) -> torch.Tensor:
+    """Native CUDA sliding-window CPTC tail-biting tile decoder."""
+    ext = get_cuda_ext()
+    return ext.loom_cuda_cptc_decode_tiles(
+        packed, scales, state_vals, int(bits), int(trellis_depth),
+    )
+
+
 loom_cuda_signed_fwht = signed_fwht
 loom_cuda_trellis_gemv = trellis_gemv
 loom_cuda_trellis_gemv_v2 = trellis_gemv_v2
@@ -2652,6 +2879,12 @@ loom_cuda_e8_rotate = e8_rotate
 loom_cuda_rmsnorm_fwht = rmsnorm_fwht
 loom_cuda_qk_norm_rope_e8_pack = qk_norm_rope_e8_pack
 loom_cuda_kvarn_decode_attn = kvarn_decode_attn
+loom_cuda_conv1d_gdn_decode_step_fwht_i8 = conv1d_gdn_decode_step_fwht_i8
+loom_cuda_step_advance = step_advance
+loom_cuda_gdn_prefill_chunk = gdn_prefill_chunk
+loom_cuda_r4_unpack_range = r4_unpack_range
+loom_cuda_cptc_encode_tiles = cptc_encode_tiles
+loom_cuda_cptc_decode_tiles = cptc_decode_tiles
 
 
 # ---------------------------------------------------------------------------

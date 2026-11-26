@@ -128,6 +128,64 @@ __device__ __forceinline__ uint32_t v3_ldg_nc_u32(const uint32_t* __restrict__ p
 #endif
 }
 
+__device__ __forceinline__ uint32_t v3_ldg_weight_u32(const uint32_t* __restrict__ ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint32_t out;
+    asm("ld.global.cs.u32 %0, [%1];\n" : "=r"(out) : "l"(ptr));
+    return out;
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 350)
+    uint32_t out;
+    asm("ld.global.nc.u32 %0, [%1];\n" : "=r"(out) : "l"(ptr));
+    return out;
+#else
+    return *ptr;
+#endif
+}
+
+template <int POS>
+__device__ __forceinline__ uint32_t v3_bfe_u32(uint32_t val, uint32_t len) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 300)
+    uint32_t out;
+    asm("bfe.u32 %0, %1, %2, %3;\n" : "=r"(out) : "r"(val), "n"(POS), "r"(len));
+    return out;
+#else
+    return (val >> POS) & ((1u << len) - 1u);
+#endif
+}
+
+template <int POS, int LEN>
+__device__ __forceinline__ uint32_t v3_bfe_u32_c(uint32_t val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 300)
+    uint32_t out;
+    asm("bfe.u32 %0, %1, %2, %3;\n" : "=r"(out) : "r"(val), "n"(POS), "n"(LEN));
+    return out;
+#else
+    return (val >> POS) & ((1u << LEN) - 1u);
+#endif
+}
+
+template <int POS, int L_DEPTH, int BITS>
+__device__ __forceinline__ uint32_t v3_bfe(uint32_t val, uint32_t idx_bits) {
+    if constexpr (L_DEPTH > 0) {
+        (void)idx_bits;
+        return v3_bfe_u32_c<POS, L_DEPTH + BITS>(val);
+    } else {
+        return v3_bfe_u32<POS>(val, idx_bits);
+    }
+}
+
+__device__ __forceinline__ uint32_t v3_pack_u16_pair(uint16_t lo, uint16_t hi) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    uint32_t out;
+    asm("mad.lo.u32 %0, %1, 65536, %2;\n"
+        : "=r"(out)
+        : "r"(static_cast<uint32_t>(hi)), "r"(static_cast<uint32_t>(lo)));
+    return out;
+#else
+    return __byte_perm(static_cast<uint32_t>(lo), static_cast<uint32_t>(hi), 0x5410u);
+#endif
+}
+
 __device__ __forceinline__ float v3_ldg_nc_f32(const float* __restrict__ ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 350)
     float out;
@@ -227,10 +285,17 @@ __device__ __forceinline__ void v3_fwht_128(
 __device__ __forceinline__ void v3_cp_async_16b(void* dst_smem, const void* src_gmem) {
     const uint32_t smem_addr =
         static_cast<uint32_t>(__cvta_generic_to_shared(dst_smem));
+#if __CUDA_ARCH__ >= 1200
+    asm volatile(
+        "cp.async.ca.shared.global [%0], [%1], 16;\n"
+        :: "r"(smem_addr), "l"(src_gmem)
+        : "memory");
+#else
     asm volatile(
         "cp.async.cg.shared.global [%0], [%1], 16;\n"
         :: "r"(smem_addr), "l"(src_gmem)
         : "memory");
+#endif
 }
 
 __device__ __forceinline__ void v3_cp_async_4b(void* dst_smem, const void* src_gmem) {
@@ -1320,7 +1385,7 @@ static inline const uint16_t* v3_get_pair_lut_u16(
     }
 }
 
-template <int SUBSPACE_DIM, int BITS, int MIN_BLOCKS, bool SCALES_FP16, int ROW_UNROLL, int K_WARPS = 1>
+template <int SUBSPACE_DIM, int BITS, int MIN_BLOCKS, bool SCALES_FP16, int ROW_UNROLL, int K_WARPS = 1, int L_DEPTH = 0>
 __global__ void __launch_bounds__(GEMV_V3_BLOCK_THREADS, MIN_BLOCKS)
 trellis_gemv_v3_i8_kernel(
     const uint2* __restrict__ x_i8_gmem,
@@ -1344,19 +1409,44 @@ trellis_gemv_v3_i8_kernel(
 
     __shared__ float sh_kred[GEMV_V3_WARPS_PER_BLOCK][2][4];
     extern __shared__ uint16_t pair_smem[];
+    uint32_t* pair_smem32 = reinterpret_cast<uint32_t*>(pair_smem);
 
     const int tid = static_cast<int>(threadIdx.x);
     const int w = tid >> 5;
     const int lane = tid & 31;
     const int n_groups = padded_in / SUBSPACE_DIM;
+    const int eff_depth = (L_DEPTH > 0) ? L_DEPTH : trellis_depth;
 
     // 1. Load precomputed L2-resident pair_lut_u16 via coalesced LDG.128 (1 barrier total).
-    const int n_pairs = 1 << (trellis_depth + BITS);
+    // For BITS == 2, replicate each 16-bit pair as (p << 16) | p in pair_smem32 so inner
+    // lookups use single Class-S funnelshift_r(..., 16u) with zero Class-B PRMT.
+    const int n_pairs = 1 << (eff_depth + BITS);
     const int n_pairs_u4 = n_pairs >> 3;
     const uint4* __restrict__ src_u4 = reinterpret_cast<const uint4*>(pair_lut_gmem);
-    uint4* __restrict__ dst_u4 = reinterpret_cast<uint4*>(pair_smem);
-    for (int i = tid; i < n_pairs_u4; i += GEMV_V3_BLOCK_THREADS) {
-        dst_u4[i] = v3_ldg_nc_u4(src_u4 + i);
+    if constexpr (BITS == 2) {
+        uint4* __restrict__ dst32_u4 = reinterpret_cast<uint4*>(pair_smem32);
+        for (int i = tid; i < n_pairs_u4; i += GEMV_V3_BLOCK_THREADS) {
+            const uint4 v = v3_ldg_nc_u4(src_u4 + i);
+            const uint32_t p0 = v.x & 0xFFFFu;
+            const uint32_t p1 = v.x >> 16;
+            const uint32_t p2 = v.y & 0xFFFFu;
+            const uint32_t p3 = v.y >> 16;
+            dst32_u4[i * 2 + 0] = make_uint4(
+                (p0 << 16) | p0, (p1 << 16) | p1,
+                (p2 << 16) | p2, (p3 << 16) | p3);
+            const uint32_t p4 = v.z & 0xFFFFu;
+            const uint32_t p5 = v.z >> 16;
+            const uint32_t p6 = v.w & 0xFFFFu;
+            const uint32_t p7 = v.w >> 16;
+            dst32_u4[i * 2 + 1] = make_uint4(
+                (p4 << 16) | p4, (p5 << 16) | p5,
+                (p6 << 16) | p6, (p7 << 16) | p7);
+        }
+    } else {
+        uint4* __restrict__ dst_u4 = reinterpret_cast<uint4*>(pair_smem);
+        for (int i = tid; i < n_pairs_u4; i += GEMV_V3_BLOCK_THREADS) {
+            dst_u4[i] = v3_ldg_nc_u4(src_u4 + i);
+        }
     }
     __syncthreads();
 
@@ -1365,10 +1455,10 @@ trellis_gemv_v3_i8_kernel(
     const float max_abs = is_ih4 ? 510.0f : fmaxf(fabsf(lut0_val), 1e-6f);
     const float w_scale_mul = is_ih4 ? ((510.0f / 127.0f) * lut0_val) : (max_abs * (1.0f / 127.0f));
 
-    const uint32_t pair_mask = (1u << (trellis_depth + BITS)) - 1u;
+    const uint32_t idx_bits = static_cast<uint32_t>(eff_depth + BITS);
     const int total_blocks = (out_features + TILE_ROWS - 1) / TILE_ROWS;
     const int block_stride = static_cast<int>(gridDim.x);
-    const int m_bits = trellis_depth - BITS;
+    const int m_bits = eff_depth - BITS;
 
     int bit_pos0 = lane * (8 * BITS) - m_bits;
     if (bit_pos0 < 0) bit_pos0 += TOTAL_BITS;
@@ -1391,11 +1481,11 @@ trellis_gemv_v3_i8_kernel(
 
     const uint2* x_u2_base = x_i8_gmem + x_u2_off;
 
-    if constexpr ((K_WARPS == 2 || K_WARPS == 4) && ROW_UNROLL == 2 && (BITS == 2 || BITS == 4)) {
+    if constexpr ((K_WARPS == 2 || K_WARPS == 4) && ROW_UNROLL == 2) {
         constexpr int PAIRS_PER_CTA = GEMV_V3_WARPS_PER_BLOCK / K_WARPS;
         const int pair_id = w / K_WARPS;
         const int kw = w % K_WARPS;
-        const int chunk_g = (n_groups / K_WARPS) & ~1;
+        const int chunk_g = (BITS == 3) ? ((n_groups / K_WARPS) & ~3) : ((n_groups / K_WARPS) & ~1);
         const int g_start = kw * chunk_g;
         const int g_end = (kw == K_WARPS - 1) ? n_groups : (g_start + chunk_g);
         const int total_pairs = total_blocks >> 1;
@@ -1419,13 +1509,136 @@ trellis_gemv_v3_i8_kernel(
                 const uint2* xm = x_u2_base + static_cast<int64_t>(g_start) * SUBSPACE_U2;
                 int g = g_start;
 
-                if (g + 1 < g_end) {
-                    uint32_t c0_lo = v3_ldg_nc_u32(ptr0 + lane);
-                    uint32_t c1_lo = v3_ldg_nc_u32(ptr1 + lane);
+                if constexpr (BITS == 3) {
+                    if (g + 3 < g_end) {
+                        uint32_t c0_w0 = v3_ldg_weight_u32(ptr0 + lane);
+                        uint32_t c0_w1 = v3_ldg_weight_u32(ptr0 + 32 + lane);
+                        uint32_t c0_w2 = v3_ldg_weight_u32(ptr0 + 64 + lane);
+                        uint32_t c1_w0 = v3_ldg_weight_u32(ptr1 + lane);
+                        uint32_t c1_w1 = v3_ldg_weight_u32(ptr1 + 32 + lane);
+                        uint32_t c1_w2 = v3_ldg_weight_u32(ptr1 + 64 + lane);
+
+                        for (; g + 3 < g_end; g += 4) {
+                            const bool has_next = (g + 7 < g_end);
+                            uint32_t n0_w0 = 0u, n0_w1 = 0u, n0_w2 = 0u;
+                            uint32_t n1_w0 = 0u, n1_w1 = 0u, n1_w2 = 0u;
+                            if (has_next) {
+                                const uint32_t* p0_n = ptr0 + 96;
+                                const uint32_t* p1_n = ptr1 + 96;
+                                n0_w0 = v3_ldg_weight_u32(p0_n + lane);
+                                n0_w1 = v3_ldg_weight_u32(p0_n + 32 + lane);
+                                n0_w2 = v3_ldg_weight_u32(p0_n + 64 + lane);
+                                n1_w0 = v3_ldg_weight_u32(p1_n + lane);
+                                n1_w1 = v3_ldg_weight_u32(p1_n + 32 + lane);
+                                n1_w2 = v3_ldg_weight_u32(p1_n + 64 + lane);
+                            }
+
+                            // Tile 0: words [0..23] inside w0 (shared xa across p0 and p1)
+                            {
+                                const uint2 xa = v3_ldg_nc_u2(&xm[0]);
+                                const float xs = v3_ldg_nc_f32(xsc_ptr + 0) * w_scale_mul;
+                                const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + 0) * xs;
+                                const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1 + 0) * xs;
+                                const uint32_t w0a = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, c0_w0, w0_idx), __shfl_sync(0xFFFFFFFFu, c0_w0, w1_idx), b_off);
+                                int32_t ia0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(w0a, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(w0a, idx_bits)]), xa.x, 0);
+                                ia0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(w0a, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(w0a, idx_bits)]), xa.y, ia0);
+                                acc0 = fmaf(static_cast<float>(ia0), s0, acc0);
+
+                                const uint32_t w1a = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, c1_w0, w0_idx), __shfl_sync(0xFFFFFFFFu, c1_w0, w1_idx), b_off);
+                                int32_t ia1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(w1a, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(w1a, idx_bits)]), xa.x, 0);
+                                ia1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(w1a, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(w1a, idx_bits)]), xa.y, ia1);
+                                acc1 = fmaf(static_cast<float>(ia1), s1, acc1);
+                            }
+                            // Tile 1: words [24..47] across w0[24..31] and w1[0..15]
+                            {
+                                const uint2 xb = v3_ldg_nc_u2(&xm[SUBSPACE_U2]);
+                                const float xs = v3_ldg_nc_f32(xsc_ptr + 1) * w_scale_mul;
+                                const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + 1) * xs;
+                                const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1 + 1) * xs;
+                                const uint32_t r0_b0l = __shfl_sync(0xFFFFFFFFu, c0_w0, t1_0 & 31);
+                                const uint32_t r0_b0h = __shfl_sync(0xFFFFFFFFu, c0_w1, t1_0 & 31);
+                                const uint32_t r0_b0 = (t1_0 < 32) ? r0_b0l : r0_b0h;
+                                const uint32_t r0_b1l = __shfl_sync(0xFFFFFFFFu, c0_w0, t1_1 & 31);
+                                const uint32_t r0_b1h = __shfl_sync(0xFFFFFFFFu, c0_w1, t1_1 & 31);
+                                const uint32_t r0_b1 = (t1_1 < 32) ? r0_b1l : r0_b1h;
+                                const uint32_t w0b = v3_funnelshift_r(r0_b0, r0_b1, b_off);
+                                int32_t ib0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(w0b, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(w0b, idx_bits)]), xb.x, 0);
+                                ib0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(w0b, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(w0b, idx_bits)]), xb.y, ib0);
+                                acc0 = fmaf(static_cast<float>(ib0), s0, acc0);
+
+                                const uint32_t r1_b0l = __shfl_sync(0xFFFFFFFFu, c1_w0, t1_0 & 31);
+                                const uint32_t r1_b0h = __shfl_sync(0xFFFFFFFFu, c1_w1, t1_0 & 31);
+                                const uint32_t r1_b0 = (t1_0 < 32) ? r1_b0l : r1_b0h;
+                                const uint32_t r1_b1l = __shfl_sync(0xFFFFFFFFu, c1_w0, t1_1 & 31);
+                                const uint32_t r1_b1h = __shfl_sync(0xFFFFFFFFu, c1_w1, t1_1 & 31);
+                                const uint32_t r1_b1 = (t1_1 < 32) ? r1_b1l : r1_b1h;
+                                const uint32_t w1b = v3_funnelshift_r(r1_b0, r1_b1, b_off);
+                                int32_t ib1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(w1b, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(w1b, idx_bits)]), xb.x, 0);
+                                ib1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(w1b, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(w1b, idx_bits)]), xb.y, ib1);
+                                acc1 = fmaf(static_cast<float>(ib1), s1, acc1);
+                            }
+                            // Tile 2: words [48..71] across w1[16..31] and w2[0..7]
+                            {
+                                const uint2 xc = v3_ldg_nc_u2(&xm[2 * SUBSPACE_U2]);
+                                const float xs = v3_ldg_nc_f32(xsc_ptr + 2) * w_scale_mul;
+                                const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + 2) * xs;
+                                const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1 + 2) * xs;
+                                const uint32_t r0_c0l = __shfl_sync(0xFFFFFFFFu, c0_w1, t2_0 & 31);
+                                const uint32_t r0_c0h = __shfl_sync(0xFFFFFFFFu, c0_w2, t2_0 & 31);
+                                const uint32_t r0_c0 = (t2_0 < 32) ? r0_c0l : r0_c0h;
+                                const uint32_t r0_c1l = __shfl_sync(0xFFFFFFFFu, c0_w1, t2_1 & 31);
+                                const uint32_t r0_c1h = __shfl_sync(0xFFFFFFFFu, c0_w2, t2_1 & 31);
+                                const uint32_t r0_c1 = (t2_1 < 32) ? r0_c1l : r0_c1h;
+                                const uint32_t w0c = v3_funnelshift_r(r0_c0, r0_c1, b_off);
+                                int32_t ic0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(w0c, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(w0c, idx_bits)]), xc.x, 0);
+                                ic0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(w0c, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(w0c, idx_bits)]), xc.y, ic0);
+                                acc0 = fmaf(static_cast<float>(ic0), s0, acc0);
+
+                                const uint32_t r1_c0l = __shfl_sync(0xFFFFFFFFu, c1_w1, t2_0 & 31);
+                                const uint32_t r1_c0h = __shfl_sync(0xFFFFFFFFu, c1_w2, t2_0 & 31);
+                                const uint32_t r1_c0 = (t2_0 < 32) ? r1_c0l : r1_c0h;
+                                const uint32_t r1_c1l = __shfl_sync(0xFFFFFFFFu, c1_w1, t2_1 & 31);
+                                const uint32_t r1_c1h = __shfl_sync(0xFFFFFFFFu, c1_w2, t2_1 & 31);
+                                const uint32_t r1_c1 = (t2_1 < 32) ? r1_c1l : r1_c1h;
+                                const uint32_t w1c = v3_funnelshift_r(r1_c0, r1_c1, b_off);
+                                int32_t ic1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(w1c, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(w1c, idx_bits)]), xc.x, 0);
+                                ic1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(w1c, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(w1c, idx_bits)]), xc.y, ic1);
+                                acc1 = fmaf(static_cast<float>(ic1), s1, acc1);
+                            }
+                            // Tile 3: words [72..95] inside w2[8..31]
+                            {
+                                const uint2 xd = v3_ldg_nc_u2(&xm[3 * SUBSPACE_U2]);
+                                const float xs = v3_ldg_nc_f32(xsc_ptr + 3) * w_scale_mul;
+                                const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + 3) * xs;
+                                const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1 + 3) * xs;
+                                const uint32_t w0d = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, c0_w2, t3_0), __shfl_sync(0xFFFFFFFFu, c0_w2, t3_1), b_off);
+                                int32_t id0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(w0d, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(w0d, idx_bits)]), xd.x, 0);
+                                id0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(w0d, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(w0d, idx_bits)]), xd.y, id0);
+                                acc0 = fmaf(static_cast<float>(id0), s0, acc0);
+
+                                const uint32_t w1d = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, c1_w2, t3_0), __shfl_sync(0xFFFFFFFFu, c1_w2, t3_1), b_off);
+                                int32_t id1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(w1d, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(w1d, idx_bits)]), xd.x, 0);
+                                id1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(w1d, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(w1d, idx_bits)]), xd.y, id1);
+                                acc1 = fmaf(static_cast<float>(id1), s1, acc1);
+                            }
+
+                            c0_w0 = n0_w0; c0_w1 = n0_w1; c0_w2 = n0_w2;
+                            c1_w0 = n1_w0; c1_w1 = n1_w1; c1_w2 = n1_w2;
+                            ptr0 += 96;
+                            ptr1 += 96;
+                            sc0 += 4;
+                            sc1 += 4;
+                            xsc_ptr += 4;
+                            xm += 4 * SUBSPACE_U2;
+                        }
+                    }
+                } else if (g + 1 < g_end) {
+                    uint32_t c0_lo = v3_ldg_weight_u32(ptr0 + lane);
+                    uint32_t c1_lo = v3_ldg_weight_u32(ptr1 + lane);
                     uint32_t c0_hi = 0u, c1_hi = 0u;
                     if constexpr (BITS == 4) {
-                        c0_hi = v3_ldg_nc_u32(ptr0 + 32 + lane);
-                        c1_hi = v3_ldg_nc_u32(ptr1 + 32 + lane);
+                        c0_hi = v3_ldg_weight_u32(ptr0 + 32 + lane);
+                        c1_hi = v3_ldg_weight_u32(ptr1 + 32 + lane);
                     }
                     const float xs0 = v3_ldg_nc_f32(xsc_ptr) * w_scale_mul;
                     const float xs1 = v3_ldg_nc_f32(xsc_ptr + 1) * w_scale_mul;
@@ -1441,11 +1654,11 @@ trellis_gemv_v3_i8_kernel(
                         if (has_next) {
                             const uint32_t* p0_n = ptr0 + 2 * WORDS_PER_TILE;
                             const uint32_t* p1_n = ptr1 + 2 * WORDS_PER_TILE;
-                            n0_lo = v3_ldg_nc_u32(p0_n + lane);
-                            n1_lo = v3_ldg_nc_u32(p1_n + lane);
+                            n0_lo = v3_ldg_weight_u32(p0_n + lane);
+                            n1_lo = v3_ldg_weight_u32(p1_n + lane);
                             if constexpr (BITS == 4) {
-                                n0_hi = v3_ldg_nc_u32(p0_n + 32 + lane);
-                                n1_hi = v3_ldg_nc_u32(p1_n + 32 + lane);
+                                n0_hi = v3_ldg_weight_u32(p0_n + 32 + lane);
+                                n1_hi = v3_ldg_weight_u32(p1_n + 32 + lane);
                             }
                             const float nxs0 = v3_ldg_nc_f32(xsc_ptr + 2) * w_scale_mul;
                             const float nxs1 = v3_ldg_nc_f32(xsc_ptr + 3) * w_scale_mul;
@@ -1462,15 +1675,15 @@ trellis_gemv_v3_i8_kernel(
                             const uint32_t p0_aw0 = __shfl_sync(0xFFFFFFFFu, c0_lo, prev_lane);
                             const uint32_t p0_bw0 = __shfl_sync(0xFFFFFFFFu, c0_hi, prev_lane);
                             const uint32_t p0_al = v3_funnelshift_r(p0_aw0, c0_lo, b_off);
-                            const uint32_t p0_a0 = __byte_perm(pair_smem[p0_al & pair_mask], pair_smem[(p0_al >> 8) & pair_mask], 0x5410u);
-                            const uint32_t p0_a1 = __byte_perm(pair_smem[(p0_al >> 16) & pair_mask], pair_smem[c0_lo >> shift_q6], 0x5410u);
+                            const uint32_t p0_a0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p0_al, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(p0_al, idx_bits)]);
+                            const uint32_t p0_a1 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(p0_al, idx_bits)], pair_smem[c0_lo >> shift_q6]);
                             int32_t ia0 = v3_dp4a_s8(p0_a0, xa.x, 0);
                             ia0 = v3_dp4a_s8(p0_a1, xa.y, ia0);
                             acc0 = fmaf(static_cast<float>(ia0), cs0_a, acc0);
 
                             const uint32_t p0_bl = v3_funnelshift_r(p0_bw0, c0_hi, b_off);
-                            const uint32_t p0_b0 = __byte_perm(pair_smem[p0_bl & pair_mask], pair_smem[(p0_bl >> 8) & pair_mask], 0x5410u);
-                            const uint32_t p0_b1 = __byte_perm(pair_smem[(p0_bl >> 16) & pair_mask], pair_smem[c0_hi >> shift_q6], 0x5410u);
+                            const uint32_t p0_b0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p0_bl, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(p0_bl, idx_bits)]);
+                            const uint32_t p0_b1 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(p0_bl, idx_bits)], pair_smem[c0_hi >> shift_q6]);
                             int32_t ib0 = v3_dp4a_s8(p0_b0, xb.x, 0);
                             ib0 = v3_dp4a_s8(p0_b1, xb.y, ib0);
                             acc0 = fmaf(static_cast<float>(ib0), cs0_b, acc0);
@@ -1478,15 +1691,15 @@ trellis_gemv_v3_i8_kernel(
                             const uint32_t p1_aw0 = __shfl_sync(0xFFFFFFFFu, c1_lo, prev_lane);
                             const uint32_t p1_bw0 = __shfl_sync(0xFFFFFFFFu, c1_hi, prev_lane);
                             const uint32_t p1_al = v3_funnelshift_r(p1_aw0, c1_lo, b_off);
-                            const uint32_t p1_a0 = __byte_perm(pair_smem[p1_al & pair_mask], pair_smem[(p1_al >> 8) & pair_mask], 0x5410u);
-                            const uint32_t p1_a1 = __byte_perm(pair_smem[(p1_al >> 16) & pair_mask], pair_smem[c1_lo >> shift_q6], 0x5410u);
+                            const uint32_t p1_a0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p1_al, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(p1_al, idx_bits)]);
+                            const uint32_t p1_a1 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(p1_al, idx_bits)], pair_smem[c1_lo >> shift_q6]);
                             int32_t ia1 = v3_dp4a_s8(p1_a0, xa.x, 0);
                             ia1 = v3_dp4a_s8(p1_a1, xa.y, ia1);
                             acc1 = fmaf(static_cast<float>(ia1), cs1_a, acc1);
 
                             const uint32_t p1_bl = v3_funnelshift_r(p1_bw0, c1_hi, b_off);
-                            const uint32_t p1_b0 = __byte_perm(pair_smem[p1_bl & pair_mask], pair_smem[(p1_bl >> 8) & pair_mask], 0x5410u);
-                            const uint32_t p1_b1 = __byte_perm(pair_smem[(p1_bl >> 16) & pair_mask], pair_smem[c1_hi >> shift_q6], 0x5410u);
+                            const uint32_t p1_b0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p1_bl, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(p1_bl, idx_bits)]);
+                            const uint32_t p1_b1 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(p1_bl, idx_bits)], pair_smem[c1_hi >> shift_q6]);
                             int32_t ib1 = v3_dp4a_s8(p1_b0, xb.x, 0);
                             ib1 = v3_dp4a_s8(p1_b1, xb.y, ib1);
                             acc1 = fmaf(static_cast<float>(ib1), cs1_b, acc1);
@@ -1496,15 +1709,15 @@ trellis_gemv_v3_i8_kernel(
                             const uint32_t p0_bw0 = __shfl_sync(0xFFFFFFFFu, c0_lo, 16 + w0_idx);
                             const uint32_t p0_bw1 = __shfl_sync(0xFFFFFFFFu, c0_lo, 16 + w1_idx);
                             const uint32_t p0_wa = v3_funnelshift_r(p0_aw0, p0_aw1, b_off);
-                            const uint32_t p0_a0 = __byte_perm(pair_smem[p0_wa & pair_mask], pair_smem[(p0_wa >> 4) & pair_mask], 0x5410u);
-                            const uint32_t p0_a1 = __byte_perm(pair_smem[(p0_wa >> 8) & pair_mask], pair_smem[(p0_wa >> 12) & pair_mask], 0x5410u);
+                            const uint32_t p0_a0 = v3_funnelshift_r(pair_smem32[v3_bfe<0, L_DEPTH, BITS>(p0_wa, idx_bits)], pair_smem32[v3_bfe<4, L_DEPTH, BITS>(p0_wa, idx_bits)], 16u);
+                            const uint32_t p0_a1 = v3_funnelshift_r(pair_smem32[v3_bfe<8, L_DEPTH, BITS>(p0_wa, idx_bits)], pair_smem32[v3_bfe<12, L_DEPTH, BITS>(p0_wa, idx_bits)], 16u);
                             int32_t ia0 = v3_dp4a_s8(p0_a0, xa.x, 0);
                             ia0 = v3_dp4a_s8(p0_a1, xa.y, ia0);
                             acc0 = fmaf(static_cast<float>(ia0), cs0_a, acc0);
 
                             const uint32_t p0_wb = v3_funnelshift_r(p0_bw0, p0_bw1, b_off);
-                            const uint32_t p0_b0 = __byte_perm(pair_smem[p0_wb & pair_mask], pair_smem[(p0_wb >> 4) & pair_mask], 0x5410u);
-                            const uint32_t p0_b1 = __byte_perm(pair_smem[(p0_wb >> 8) & pair_mask], pair_smem[(p0_wb >> 12) & pair_mask], 0x5410u);
+                            const uint32_t p0_b0 = v3_funnelshift_r(pair_smem32[v3_bfe<0, L_DEPTH, BITS>(p0_wb, idx_bits)], pair_smem32[v3_bfe<4, L_DEPTH, BITS>(p0_wb, idx_bits)], 16u);
+                            const uint32_t p0_b1 = v3_funnelshift_r(pair_smem32[v3_bfe<8, L_DEPTH, BITS>(p0_wb, idx_bits)], pair_smem32[v3_bfe<12, L_DEPTH, BITS>(p0_wb, idx_bits)], 16u);
                             int32_t ib0 = v3_dp4a_s8(p0_b0, xb.x, 0);
                             ib0 = v3_dp4a_s8(p0_b1, xb.y, ib0);
                             acc0 = fmaf(static_cast<float>(ib0), cs0_b, acc0);
@@ -1514,15 +1727,15 @@ trellis_gemv_v3_i8_kernel(
                             const uint32_t p1_bw0 = __shfl_sync(0xFFFFFFFFu, c1_lo, 16 + w0_idx);
                             const uint32_t p1_bw1 = __shfl_sync(0xFFFFFFFFu, c1_lo, 16 + w1_idx);
                             const uint32_t p1_wa = v3_funnelshift_r(p1_aw0, p1_aw1, b_off);
-                            const uint32_t p1_a0 = __byte_perm(pair_smem[p1_wa & pair_mask], pair_smem[(p1_wa >> 4) & pair_mask], 0x5410u);
-                            const uint32_t p1_a1 = __byte_perm(pair_smem[(p1_wa >> 8) & pair_mask], pair_smem[(p1_wa >> 12) & pair_mask], 0x5410u);
+                            const uint32_t p1_a0 = v3_funnelshift_r(pair_smem32[v3_bfe<0, L_DEPTH, BITS>(p1_wa, idx_bits)], pair_smem32[v3_bfe<4, L_DEPTH, BITS>(p1_wa, idx_bits)], 16u);
+                            const uint32_t p1_a1 = v3_funnelshift_r(pair_smem32[v3_bfe<8, L_DEPTH, BITS>(p1_wa, idx_bits)], pair_smem32[v3_bfe<12, L_DEPTH, BITS>(p1_wa, idx_bits)], 16u);
                             int32_t ia1 = v3_dp4a_s8(p1_a0, xa.x, 0);
                             ia1 = v3_dp4a_s8(p1_a1, xa.y, ia1);
                             acc1 = fmaf(static_cast<float>(ia1), cs1_a, acc1);
 
                             const uint32_t p1_wb = v3_funnelshift_r(p1_bw0, p1_bw1, b_off);
-                            const uint32_t p1_b0 = __byte_perm(pair_smem[p1_wb & pair_mask], pair_smem[(p1_wb >> 4) & pair_mask], 0x5410u);
-                            const uint32_t p1_b1 = __byte_perm(pair_smem[(p1_wb >> 8) & pair_mask], pair_smem[(p1_wb >> 12) & pair_mask], 0x5410u);
+                            const uint32_t p1_b0 = v3_funnelshift_r(pair_smem32[v3_bfe<0, L_DEPTH, BITS>(p1_wb, idx_bits)], pair_smem32[v3_bfe<4, L_DEPTH, BITS>(p1_wb, idx_bits)], 16u);
+                            const uint32_t p1_b1 = v3_funnelshift_r(pair_smem32[v3_bfe<8, L_DEPTH, BITS>(p1_wb, idx_bits)], pair_smem32[v3_bfe<12, L_DEPTH, BITS>(p1_wb, idx_bits)], 16u);
                             int32_t ib1 = v3_dp4a_s8(p1_b0, xb.x, 0);
                             ib1 = v3_dp4a_s8(p1_b1, xb.y, ib1);
                             acc1 = fmaf(static_cast<float>(ib1), cs1_b, acc1);
@@ -1540,34 +1753,50 @@ trellis_gemv_v3_i8_kernel(
                         xm += 2 * SUBSPACE_U2;
                     }
                 }
-                if (g < g_end) {
-                    const uint32_t wa0 = (lane < WORDS_PER_TILE) ? v3_ldg_nc_u32(ptr0 + lane) : 0u;
-                    const uint32_t wa1 = (lane < WORDS_PER_TILE) ? v3_ldg_nc_u32(ptr1 + lane) : 0u;
+                for (; g < g_end; ++g) {
+                    const uint32_t wa0 = (lane < WORDS_PER_TILE) ? v3_ldg_weight_u32(ptr0 + lane) : 0u;
+                    const uint32_t wa1 = (lane < WORDS_PER_TILE) ? v3_ldg_weight_u32(ptr1 + lane) : 0u;
                     const float xs = v3_ldg_nc_f32(xsc_ptr) * w_scale_mul;
                     const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0) * xs;
                     const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1) * xs;
                     const uint2 xa = v3_ldg_nc_u2(&xm[0]);
                     if constexpr (BITS == 4) {
                         const uint32_t al0 = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, wa0, prev_lane), wa0, b_off);
-                        int32_t ia0 = v3_dp4a_s8(__byte_perm(pair_smem[al0 & pair_mask], pair_smem[(al0 >> 8) & pair_mask], 0x5410u), xa.x, 0);
-                        ia0 = v3_dp4a_s8(__byte_perm(pair_smem[(al0 >> 16) & pair_mask], pair_smem[wa0 >> shift_q6], 0x5410u), xa.y, ia0);
+                        int32_t ia0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(al0, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(al0, idx_bits)]), xa.x, 0);
+                        ia0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(al0, idx_bits)], pair_smem[wa0 >> shift_q6]), xa.y, ia0);
                         acc0 = fmaf(static_cast<float>(ia0), s0, acc0);
 
                         const uint32_t al1 = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, wa1, prev_lane), wa1, b_off);
-                        int32_t ia1 = v3_dp4a_s8(__byte_perm(pair_smem[al1 & pair_mask], pair_smem[(al1 >> 8) & pair_mask], 0x5410u), xa.x, 0);
-                        ia1 = v3_dp4a_s8(__byte_perm(pair_smem[(al1 >> 16) & pair_mask], pair_smem[wa1 >> shift_q6], 0x5410u), xa.y, ia1);
+                        int32_t ia1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(al1, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(al1, idx_bits)]), xa.x, 0);
+                        ia1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(al1, idx_bits)], pair_smem[wa1 >> shift_q6]), xa.y, ia1);
                         acc1 = fmaf(static_cast<float>(ia1), s1, acc1);
-                    } else {
+                    } else if constexpr (BITS == 3) {
                         const uint32_t w0a = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, wa0, w0_idx), __shfl_sync(0xFFFFFFFFu, wa0, w1_idx), b_off);
-                        int32_t ia0 = v3_dp4a_s8(__byte_perm(pair_smem[w0a & pair_mask], pair_smem[(w0a >> 4) & pair_mask], 0x5410u), xa.x, 0);
-                        ia0 = v3_dp4a_s8(__byte_perm(pair_smem[(w0a >> 8) & pair_mask], pair_smem[(w0a >> 12) & pair_mask], 0x5410u), xa.y, ia0);
+                        int32_t ia0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(w0a, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(w0a, idx_bits)]), xa.x, 0);
+                        ia0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(w0a, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(w0a, idx_bits)]), xa.y, ia0);
                         acc0 = fmaf(static_cast<float>(ia0), s0, acc0);
 
                         const uint32_t w1a = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, wa1, w0_idx), __shfl_sync(0xFFFFFFFFu, wa1, w1_idx), b_off);
-                        int32_t ia1 = v3_dp4a_s8(__byte_perm(pair_smem[w1a & pair_mask], pair_smem[(w1a >> 4) & pair_mask], 0x5410u), xa.x, 0);
-                        ia1 = v3_dp4a_s8(__byte_perm(pair_smem[(w1a >> 8) & pair_mask], pair_smem[(w1a >> 12) & pair_mask], 0x5410u), xa.y, ia1);
+                        int32_t ia1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(w1a, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(w1a, idx_bits)]), xa.x, 0);
+                        ia1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(w1a, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(w1a, idx_bits)]), xa.y, ia1);
+                        acc1 = fmaf(static_cast<float>(ia1), s1, acc1);
+                    } else {
+                        const uint32_t w0a = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, wa0, w0_idx), __shfl_sync(0xFFFFFFFFu, wa0, w1_idx), b_off);
+                        int32_t ia0 = v3_dp4a_s8(v3_funnelshift_r(pair_smem32[v3_bfe<0, L_DEPTH, BITS>(w0a, idx_bits)], pair_smem32[v3_bfe<4, L_DEPTH, BITS>(w0a, idx_bits)], 16u), xa.x, 0);
+                        ia0 = v3_dp4a_s8(v3_funnelshift_r(pair_smem32[v3_bfe<8, L_DEPTH, BITS>(w0a, idx_bits)], pair_smem32[v3_bfe<12, L_DEPTH, BITS>(w0a, idx_bits)], 16u), xa.y, ia0);
+                        acc0 = fmaf(static_cast<float>(ia0), s0, acc0);
+
+                        const uint32_t w1a = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, wa1, w0_idx), __shfl_sync(0xFFFFFFFFu, wa1, w1_idx), b_off);
+                        int32_t ia1 = v3_dp4a_s8(v3_funnelshift_r(pair_smem32[v3_bfe<0, L_DEPTH, BITS>(w1a, idx_bits)], pair_smem32[v3_bfe<4, L_DEPTH, BITS>(w1a, idx_bits)], 16u), xa.x, 0);
+                        ia1 = v3_dp4a_s8(v3_funnelshift_r(pair_smem32[v3_bfe<8, L_DEPTH, BITS>(w1a, idx_bits)], pair_smem32[v3_bfe<12, L_DEPTH, BITS>(w1a, idx_bits)], 16u), xa.y, ia1);
                         acc1 = fmaf(static_cast<float>(ia1), s1, acc1);
                     }
+                    ptr0 += WORDS_PER_TILE;
+                    ptr1 += WORDS_PER_TILE;
+                    sc0 += 1;
+                    sc1 += 1;
+                    xsc_ptr += 1;
+                    xm += SUBSPACE_U2;
                 }
 
                 #pragma unroll
@@ -1614,7 +1843,7 @@ trellis_gemv_v3_i8_kernel(
     const int p0_step = block_stride * GEMV_V3_WARPS_PER_BLOCK * ROW_UNROLL;
 
     for (int p0 = p0_init; p0 < total_blocks; p0 += p0_step) {
-        if constexpr (ROW_UNROLL == 2 && (BITS == 2 || BITS == 4)) {
+        if constexpr (ROW_UNROLL == 2) {
             if (p0 + 1 < total_blocks) {
                 const int64_t base0 = static_cast<int64_t>(p0) * n_groups;
                 const int64_t base1 = base0 + n_groups;
@@ -1629,13 +1858,136 @@ trellis_gemv_v3_i8_kernel(
                 float acc1 = 0.0f;
                 int g = 0;
 
-                if (g + 1 < n_groups) {
-                    uint32_t c0_lo = v3_ldg_nc_u32(ptr0 + lane);
-                    uint32_t c1_lo = v3_ldg_nc_u32(ptr1 + lane);
+                if constexpr (BITS == 3) {
+                    if (g + 3 < n_groups) {
+                        uint32_t c0_w0 = v3_ldg_weight_u32(ptr0 + lane);
+                        uint32_t c0_w1 = v3_ldg_weight_u32(ptr0 + 32 + lane);
+                        uint32_t c0_w2 = v3_ldg_weight_u32(ptr0 + 64 + lane);
+                        uint32_t c1_w0 = v3_ldg_weight_u32(ptr1 + lane);
+                        uint32_t c1_w1 = v3_ldg_weight_u32(ptr1 + 32 + lane);
+                        uint32_t c1_w2 = v3_ldg_weight_u32(ptr1 + 64 + lane);
+
+                        for (; g + 3 < n_groups; g += 4) {
+                            const bool has_next = (g + 7 < n_groups);
+                            uint32_t n0_w0 = 0u, n0_w1 = 0u, n0_w2 = 0u;
+                            uint32_t n1_w0 = 0u, n1_w1 = 0u, n1_w2 = 0u;
+                            if (has_next) {
+                                const uint32_t* p0_n = ptr0 + 96;
+                                const uint32_t* p1_n = ptr1 + 96;
+                                n0_w0 = v3_ldg_weight_u32(p0_n + lane);
+                                n0_w1 = v3_ldg_weight_u32(p0_n + 32 + lane);
+                                n0_w2 = v3_ldg_weight_u32(p0_n + 64 + lane);
+                                n1_w0 = v3_ldg_weight_u32(p1_n + lane);
+                                n1_w1 = v3_ldg_weight_u32(p1_n + 32 + lane);
+                                n1_w2 = v3_ldg_weight_u32(p1_n + 64 + lane);
+                            }
+
+                            // Tile 0: words [0..23] inside w0 (shared xa across p0 and p1)
+                            {
+                                const uint2 xa = v3_ldg_nc_u2(&xm[0]);
+                                const float xs = v3_ldg_nc_f32(xsc_ptr + 0) * w_scale_mul;
+                                const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + 0) * xs;
+                                const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1 + 0) * xs;
+                                const uint32_t w0a = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, c0_w0, w0_idx), __shfl_sync(0xFFFFFFFFu, c0_w0, w1_idx), b_off);
+                                int32_t ia0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(w0a, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(w0a, idx_bits)]), xa.x, 0);
+                                ia0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(w0a, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(w0a, idx_bits)]), xa.y, ia0);
+                                acc0 = fmaf(static_cast<float>(ia0), s0, acc0);
+
+                                const uint32_t w1a = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, c1_w0, w0_idx), __shfl_sync(0xFFFFFFFFu, c1_w0, w1_idx), b_off);
+                                int32_t ia1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(w1a, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(w1a, idx_bits)]), xa.x, 0);
+                                ia1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(w1a, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(w1a, idx_bits)]), xa.y, ia1);
+                                acc1 = fmaf(static_cast<float>(ia1), s1, acc1);
+                            }
+                            // Tile 1: words [24..47] across w0[24..31] and w1[0..15]
+                            {
+                                const uint2 xb = v3_ldg_nc_u2(&xm[SUBSPACE_U2]);
+                                const float xs = v3_ldg_nc_f32(xsc_ptr + 1) * w_scale_mul;
+                                const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + 1) * xs;
+                                const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1 + 1) * xs;
+                                const uint32_t r0_b0l = __shfl_sync(0xFFFFFFFFu, c0_w0, t1_0 & 31);
+                                const uint32_t r0_b0h = __shfl_sync(0xFFFFFFFFu, c0_w1, t1_0 & 31);
+                                const uint32_t r0_b0 = (t1_0 < 32) ? r0_b0l : r0_b0h;
+                                const uint32_t r0_b1l = __shfl_sync(0xFFFFFFFFu, c0_w0, t1_1 & 31);
+                                const uint32_t r0_b1h = __shfl_sync(0xFFFFFFFFu, c0_w1, t1_1 & 31);
+                                const uint32_t r0_b1 = (t1_1 < 32) ? r0_b1l : r0_b1h;
+                                const uint32_t w0b = v3_funnelshift_r(r0_b0, r0_b1, b_off);
+                                int32_t ib0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(w0b, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(w0b, idx_bits)]), xb.x, 0);
+                                ib0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(w0b, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(w0b, idx_bits)]), xb.y, ib0);
+                                acc0 = fmaf(static_cast<float>(ib0), s0, acc0);
+
+                                const uint32_t r1_b0l = __shfl_sync(0xFFFFFFFFu, c1_w0, t1_0 & 31);
+                                const uint32_t r1_b0h = __shfl_sync(0xFFFFFFFFu, c1_w1, t1_0 & 31);
+                                const uint32_t r1_b0 = (t1_0 < 32) ? r1_b0l : r1_b0h;
+                                const uint32_t r1_b1l = __shfl_sync(0xFFFFFFFFu, c1_w0, t1_1 & 31);
+                                const uint32_t r1_b1h = __shfl_sync(0xFFFFFFFFu, c1_w1, t1_1 & 31);
+                                const uint32_t r1_b1 = (t1_1 < 32) ? r1_b1l : r1_b1h;
+                                const uint32_t w1b = v3_funnelshift_r(r1_b0, r1_b1, b_off);
+                                int32_t ib1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(w1b, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(w1b, idx_bits)]), xb.x, 0);
+                                ib1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(w1b, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(w1b, idx_bits)]), xb.y, ib1);
+                                acc1 = fmaf(static_cast<float>(ib1), s1, acc1);
+                            }
+                            // Tile 2: words [48..71] across w1[16..31] and w2[0..7]
+                            {
+                                const uint2 xc = v3_ldg_nc_u2(&xm[2 * SUBSPACE_U2]);
+                                const float xs = v3_ldg_nc_f32(xsc_ptr + 2) * w_scale_mul;
+                                const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + 2) * xs;
+                                const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1 + 2) * xs;
+                                const uint32_t r0_c0l = __shfl_sync(0xFFFFFFFFu, c0_w1, t2_0 & 31);
+                                const uint32_t r0_c0h = __shfl_sync(0xFFFFFFFFu, c0_w2, t2_0 & 31);
+                                const uint32_t r0_c0 = (t2_0 < 32) ? r0_c0l : r0_c0h;
+                                const uint32_t r0_c1l = __shfl_sync(0xFFFFFFFFu, c0_w1, t2_1 & 31);
+                                const uint32_t r0_c1h = __shfl_sync(0xFFFFFFFFu, c0_w2, t2_1 & 31);
+                                const uint32_t r0_c1 = (t2_1 < 32) ? r0_c1l : r0_c1h;
+                                const uint32_t w0c = v3_funnelshift_r(r0_c0, r0_c1, b_off);
+                                int32_t ic0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(w0c, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(w0c, idx_bits)]), xc.x, 0);
+                                ic0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(w0c, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(w0c, idx_bits)]), xc.y, ic0);
+                                acc0 = fmaf(static_cast<float>(ic0), s0, acc0);
+
+                                const uint32_t r1_c0l = __shfl_sync(0xFFFFFFFFu, c1_w1, t2_0 & 31);
+                                const uint32_t r1_c0h = __shfl_sync(0xFFFFFFFFu, c1_w2, t2_0 & 31);
+                                const uint32_t r1_c0 = (t2_0 < 32) ? r1_c0l : r1_c0h;
+                                const uint32_t r1_c1l = __shfl_sync(0xFFFFFFFFu, c1_w1, t2_1 & 31);
+                                const uint32_t r1_c1h = __shfl_sync(0xFFFFFFFFu, c1_w2, t2_1 & 31);
+                                const uint32_t r1_c1 = (t2_1 < 32) ? r1_c1l : r1_c1h;
+                                const uint32_t w1c = v3_funnelshift_r(r1_c0, r1_c1, b_off);
+                                int32_t ic1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(w1c, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(w1c, idx_bits)]), xc.x, 0);
+                                ic1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(w1c, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(w1c, idx_bits)]), xc.y, ic1);
+                                acc1 = fmaf(static_cast<float>(ic1), s1, acc1);
+                            }
+                            // Tile 3: words [72..95] inside w2[8..31]
+                            {
+                                const uint2 xd = v3_ldg_nc_u2(&xm[3 * SUBSPACE_U2]);
+                                const float xs = v3_ldg_nc_f32(xsc_ptr + 3) * w_scale_mul;
+                                const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + 3) * xs;
+                                const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1 + 3) * xs;
+                                const uint32_t w0d = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, c0_w2, t3_0), __shfl_sync(0xFFFFFFFFu, c0_w2, t3_1), b_off);
+                                int32_t id0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(w0d, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(w0d, idx_bits)]), xd.x, 0);
+                                id0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(w0d, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(w0d, idx_bits)]), xd.y, id0);
+                                acc0 = fmaf(static_cast<float>(id0), s0, acc0);
+
+                                const uint32_t w1d = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, c1_w2, t3_0), __shfl_sync(0xFFFFFFFFu, c1_w2, t3_1), b_off);
+                                int32_t id1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(w1d, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(w1d, idx_bits)]), xd.x, 0);
+                                id1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(w1d, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(w1d, idx_bits)]), xd.y, id1);
+                                acc1 = fmaf(static_cast<float>(id1), s1, acc1);
+                            }
+
+                            c0_w0 = n0_w0; c0_w1 = n0_w1; c0_w2 = n0_w2;
+                            c1_w0 = n1_w0; c1_w1 = n1_w1; c1_w2 = n1_w2;
+                            ptr0 += 96;
+                            ptr1 += 96;
+                            sc0 += 4;
+                            sc1 += 4;
+                            xsc_ptr += 4;
+                            xm += 4 * SUBSPACE_U2;
+                        }
+                    }
+                } else if (g + 1 < n_groups) {
+                    uint32_t c0_lo = v3_ldg_weight_u32(ptr0 + lane);
+                    uint32_t c1_lo = v3_ldg_weight_u32(ptr1 + lane);
                     uint32_t c0_hi = 0u, c1_hi = 0u;
                     if constexpr (BITS == 4) {
-                        c0_hi = v3_ldg_nc_u32(ptr0 + 32 + lane);
-                        c1_hi = v3_ldg_nc_u32(ptr1 + 32 + lane);
+                        c0_hi = v3_ldg_weight_u32(ptr0 + 32 + lane);
+                        c1_hi = v3_ldg_weight_u32(ptr1 + 32 + lane);
                     }
                     const float xs0 = v3_ldg_nc_f32(xsc_ptr) * w_scale_mul;
                     const float xs1 = v3_ldg_nc_f32(xsc_ptr + 1) * w_scale_mul;
@@ -1651,11 +2003,11 @@ trellis_gemv_v3_i8_kernel(
                         if (has_next) {
                             const uint32_t* p0_n = ptr0 + 2 * WORDS_PER_TILE;
                             const uint32_t* p1_n = ptr1 + 2 * WORDS_PER_TILE;
-                            n0_lo = v3_ldg_nc_u32(p0_n + lane);
-                            n1_lo = v3_ldg_nc_u32(p1_n + lane);
+                            n0_lo = v3_ldg_weight_u32(p0_n + lane);
+                            n1_lo = v3_ldg_weight_u32(p1_n + lane);
                             if constexpr (BITS == 4) {
-                                n0_hi = v3_ldg_nc_u32(p0_n + 32 + lane);
-                                n1_hi = v3_ldg_nc_u32(p1_n + 32 + lane);
+                                n0_hi = v3_ldg_weight_u32(p0_n + 32 + lane);
+                                n1_hi = v3_ldg_weight_u32(p1_n + 32 + lane);
                             }
                             const float nxs0 = v3_ldg_nc_f32(xsc_ptr + 2) * w_scale_mul;
                             const float nxs1 = v3_ldg_nc_f32(xsc_ptr + 3) * w_scale_mul;
@@ -1673,15 +2025,15 @@ trellis_gemv_v3_i8_kernel(
                             const uint32_t p0_aw0 = __shfl_sync(0xFFFFFFFFu, c0_lo, prev_lane);
                             const uint32_t p0_bw0 = __shfl_sync(0xFFFFFFFFu, c0_hi, prev_lane);
                             const uint32_t p0_al = v3_funnelshift_r(p0_aw0, c0_lo, b_off);
-                            const uint32_t p0_a0 = __byte_perm(pair_smem[p0_al & pair_mask], pair_smem[(p0_al >> 8) & pair_mask], 0x5410u);
-                            const uint32_t p0_a1 = __byte_perm(pair_smem[(p0_al >> 16) & pair_mask], pair_smem[c0_lo >> shift_q6], 0x5410u);
+                            const uint32_t p0_a0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p0_al, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(p0_al, idx_bits)]);
+                            const uint32_t p0_a1 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(p0_al, idx_bits)], pair_smem[c0_lo >> shift_q6]);
                             int32_t ia0 = v3_dp4a_s8(p0_a0, xa.x, 0);
                             ia0 = v3_dp4a_s8(p0_a1, xa.y, ia0);
                             acc0 = fmaf(static_cast<float>(ia0), cs0_a, acc0);
 
                             const uint32_t p0_bl = v3_funnelshift_r(p0_bw0, c0_hi, b_off);
-                            const uint32_t p0_b0 = __byte_perm(pair_smem[p0_bl & pair_mask], pair_smem[(p0_bl >> 8) & pair_mask], 0x5410u);
-                            const uint32_t p0_b1 = __byte_perm(pair_smem[(p0_bl >> 16) & pair_mask], pair_smem[c0_hi >> shift_q6], 0x5410u);
+                            const uint32_t p0_b0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p0_bl, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(p0_bl, idx_bits)]);
+                            const uint32_t p0_b1 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(p0_bl, idx_bits)], pair_smem[c0_hi >> shift_q6]);
                             int32_t ib0 = v3_dp4a_s8(p0_b0, xb.x, 0);
                             ib0 = v3_dp4a_s8(p0_b1, xb.y, ib0);
                             acc0 = fmaf(static_cast<float>(ib0), cs0_b, acc0);
@@ -1689,15 +2041,15 @@ trellis_gemv_v3_i8_kernel(
                             const uint32_t p1_aw0 = __shfl_sync(0xFFFFFFFFu, c1_lo, prev_lane);
                             const uint32_t p1_bw0 = __shfl_sync(0xFFFFFFFFu, c1_hi, prev_lane);
                             const uint32_t p1_al = v3_funnelshift_r(p1_aw0, c1_lo, b_off);
-                            const uint32_t p1_a0 = __byte_perm(pair_smem[p1_al & pair_mask], pair_smem[(p1_al >> 8) & pair_mask], 0x5410u);
-                            const uint32_t p1_a1 = __byte_perm(pair_smem[(p1_al >> 16) & pair_mask], pair_smem[c1_lo >> shift_q6], 0x5410u);
+                            const uint32_t p1_a0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p1_al, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(p1_al, idx_bits)]);
+                            const uint32_t p1_a1 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(p1_al, idx_bits)], pair_smem[c1_lo >> shift_q6]);
                             int32_t ia1 = v3_dp4a_s8(p1_a0, xa.x, 0);
                             ia1 = v3_dp4a_s8(p1_a1, xa.y, ia1);
                             acc1 = fmaf(static_cast<float>(ia1), cs1_a, acc1);
 
                             const uint32_t p1_bl = v3_funnelshift_r(p1_bw0, c1_hi, b_off);
-                            const uint32_t p1_b0 = __byte_perm(pair_smem[p1_bl & pair_mask], pair_smem[(p1_bl >> 8) & pair_mask], 0x5410u);
-                            const uint32_t p1_b1 = __byte_perm(pair_smem[(p1_bl >> 16) & pair_mask], pair_smem[c1_hi >> shift_q6], 0x5410u);
+                            const uint32_t p1_b0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(p1_bl, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(p1_bl, idx_bits)]);
+                            const uint32_t p1_b1 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(p1_bl, idx_bits)], pair_smem[c1_hi >> shift_q6]);
                             int32_t ib1 = v3_dp4a_s8(p1_b0, xb.x, 0);
                             ib1 = v3_dp4a_s8(p1_b1, xb.y, ib1);
                             acc1 = fmaf(static_cast<float>(ib1), cs1_b, acc1);
@@ -1708,15 +2060,15 @@ trellis_gemv_v3_i8_kernel(
                             const uint32_t p0_bw0 = __shfl_sync(0xFFFFFFFFu, c0_lo, 16 + w0_idx);
                             const uint32_t p0_bw1 = __shfl_sync(0xFFFFFFFFu, c0_lo, 16 + w1_idx);
                             const uint32_t p0_wa = v3_funnelshift_r(p0_aw0, p0_aw1, b_off);
-                            const uint32_t p0_a0 = __byte_perm(pair_smem[p0_wa & pair_mask], pair_smem[(p0_wa >> 4) & pair_mask], 0x5410u);
-                            const uint32_t p0_a1 = __byte_perm(pair_smem[(p0_wa >> 8) & pair_mask], pair_smem[(p0_wa >> 12) & pair_mask], 0x5410u);
+                            const uint32_t p0_a0 = v3_funnelshift_r(pair_smem32[v3_bfe<0, L_DEPTH, BITS>(p0_wa, idx_bits)], pair_smem32[v3_bfe<4, L_DEPTH, BITS>(p0_wa, idx_bits)], 16u);
+                            const uint32_t p0_a1 = v3_funnelshift_r(pair_smem32[v3_bfe<8, L_DEPTH, BITS>(p0_wa, idx_bits)], pair_smem32[v3_bfe<12, L_DEPTH, BITS>(p0_wa, idx_bits)], 16u);
                             int32_t ia0 = v3_dp4a_s8(p0_a0, xa.x, 0);
                             ia0 = v3_dp4a_s8(p0_a1, xa.y, ia0);
                             acc0 = fmaf(static_cast<float>(ia0), cs0_a, acc0);
 
                             const uint32_t p0_wb = v3_funnelshift_r(p0_bw0, p0_bw1, b_off);
-                            const uint32_t p0_b0 = __byte_perm(pair_smem[p0_wb & pair_mask], pair_smem[(p0_wb >> 4) & pair_mask], 0x5410u);
-                            const uint32_t p0_b1 = __byte_perm(pair_smem[(p0_wb >> 8) & pair_mask], pair_smem[(p0_wb >> 12) & pair_mask], 0x5410u);
+                            const uint32_t p0_b0 = v3_funnelshift_r(pair_smem32[v3_bfe<0, L_DEPTH, BITS>(p0_wb, idx_bits)], pair_smem32[v3_bfe<4, L_DEPTH, BITS>(p0_wb, idx_bits)], 16u);
+                            const uint32_t p0_b1 = v3_funnelshift_r(pair_smem32[v3_bfe<8, L_DEPTH, BITS>(p0_wb, idx_bits)], pair_smem32[v3_bfe<12, L_DEPTH, BITS>(p0_wb, idx_bits)], 16u);
                             int32_t ib0 = v3_dp4a_s8(p0_b0, xb.x, 0);
                             ib0 = v3_dp4a_s8(p0_b1, xb.y, ib0);
                             acc0 = fmaf(static_cast<float>(ib0), cs0_b, acc0);
@@ -1726,15 +2078,15 @@ trellis_gemv_v3_i8_kernel(
                             const uint32_t p1_bw0 = __shfl_sync(0xFFFFFFFFu, c1_lo, 16 + w0_idx);
                             const uint32_t p1_bw1 = __shfl_sync(0xFFFFFFFFu, c1_lo, 16 + w1_idx);
                             const uint32_t p1_wa = v3_funnelshift_r(p1_aw0, p1_aw1, b_off);
-                            const uint32_t p1_a0 = __byte_perm(pair_smem[p1_wa & pair_mask], pair_smem[(p1_wa >> 4) & pair_mask], 0x5410u);
-                            const uint32_t p1_a1 = __byte_perm(pair_smem[(p1_wa >> 8) & pair_mask], pair_smem[(p1_wa >> 12) & pair_mask], 0x5410u);
+                            const uint32_t p1_a0 = v3_funnelshift_r(pair_smem32[v3_bfe<0, L_DEPTH, BITS>(p1_wa, idx_bits)], pair_smem32[v3_bfe<4, L_DEPTH, BITS>(p1_wa, idx_bits)], 16u);
+                            const uint32_t p1_a1 = v3_funnelshift_r(pair_smem32[v3_bfe<8, L_DEPTH, BITS>(p1_wa, idx_bits)], pair_smem32[v3_bfe<12, L_DEPTH, BITS>(p1_wa, idx_bits)], 16u);
                             int32_t ia1 = v3_dp4a_s8(p1_a0, xa.x, 0);
                             ia1 = v3_dp4a_s8(p1_a1, xa.y, ia1);
                             acc1 = fmaf(static_cast<float>(ia1), cs1_a, acc1);
 
                             const uint32_t p1_wb = v3_funnelshift_r(p1_bw0, p1_bw1, b_off);
-                            const uint32_t p1_b0 = __byte_perm(pair_smem[p1_wb & pair_mask], pair_smem[(p1_wb >> 4) & pair_mask], 0x5410u);
-                            const uint32_t p1_b1 = __byte_perm(pair_smem[(p1_wb >> 8) & pair_mask], pair_smem[(p1_wb >> 12) & pair_mask], 0x5410u);
+                            const uint32_t p1_b0 = v3_funnelshift_r(pair_smem32[v3_bfe<0, L_DEPTH, BITS>(p1_wb, idx_bits)], pair_smem32[v3_bfe<4, L_DEPTH, BITS>(p1_wb, idx_bits)], 16u);
+                            const uint32_t p1_b1 = v3_funnelshift_r(pair_smem32[v3_bfe<8, L_DEPTH, BITS>(p1_wb, idx_bits)], pair_smem32[v3_bfe<12, L_DEPTH, BITS>(p1_wb, idx_bits)], 16u);
                             int32_t ib1 = v3_dp4a_s8(p1_b0, xb.x, 0);
                             ib1 = v3_dp4a_s8(p1_b1, xb.y, ib1);
                             acc1 = fmaf(static_cast<float>(ib1), cs1_b, acc1);
@@ -1752,34 +2104,50 @@ trellis_gemv_v3_i8_kernel(
                         xm += 2 * SUBSPACE_U2;
                     }
                 }
-                if (g < n_groups) {
-                    const uint32_t wa0 = (lane < WORDS_PER_TILE) ? v3_ldg_nc_u32(ptr0 + lane) : 0u;
-                    const uint32_t wa1 = (lane < WORDS_PER_TILE) ? v3_ldg_nc_u32(ptr1 + lane) : 0u;
+                for (; g < n_groups; ++g) {
+                    const uint32_t wa0 = (lane < WORDS_PER_TILE) ? v3_ldg_weight_u32(ptr0 + lane) : 0u;
+                    const uint32_t wa1 = (lane < WORDS_PER_TILE) ? v3_ldg_weight_u32(ptr1 + lane) : 0u;
                     const float xs = v3_ldg_nc_f32(xsc_ptr) * w_scale_mul;
                     const float s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0) * xs;
                     const float s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc1) * xs;
                     const uint2 xa = v3_ldg_nc_u2(&xm[0]);
                     if constexpr (BITS == 4) {
                         const uint32_t al0 = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, wa0, prev_lane), wa0, b_off);
-                        int32_t ia0 = v3_dp4a_s8(__byte_perm(pair_smem[al0 & pair_mask], pair_smem[(al0 >> 8) & pair_mask], 0x5410u), xa.x, 0);
-                        ia0 = v3_dp4a_s8(__byte_perm(pair_smem[(al0 >> 16) & pair_mask], pair_smem[wa0 >> shift_q6], 0x5410u), xa.y, ia0);
+                        int32_t ia0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(al0, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(al0, idx_bits)]), xa.x, 0);
+                        ia0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(al0, idx_bits)], pair_smem[wa0 >> shift_q6]), xa.y, ia0);
                         acc0 = fmaf(static_cast<float>(ia0), s0, acc0);
 
                         const uint32_t al1 = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, wa1, prev_lane), wa1, b_off);
-                        int32_t ia1 = v3_dp4a_s8(__byte_perm(pair_smem[al1 & pair_mask], pair_smem[(al1 >> 8) & pair_mask], 0x5410u), xa.x, 0);
-                        ia1 = v3_dp4a_s8(__byte_perm(pair_smem[(al1 >> 16) & pair_mask], pair_smem[wa1 >> shift_q6], 0x5410u), xa.y, ia1);
+                        int32_t ia1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(al1, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(al1, idx_bits)]), xa.x, 0);
+                        ia1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(al1, idx_bits)], pair_smem[wa1 >> shift_q6]), xa.y, ia1);
                         acc1 = fmaf(static_cast<float>(ia1), s1, acc1);
-                    } else {
+                    } else if constexpr (BITS == 3) {
                         const uint32_t w0a = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, wa0, w0_idx), __shfl_sync(0xFFFFFFFFu, wa0, w1_idx), b_off);
-                        int32_t ia0 = v3_dp4a_s8(__byte_perm(pair_smem[w0a & pair_mask], pair_smem[(w0a >> 4) & pair_mask], 0x5410u), xa.x, 0);
-                        ia0 = v3_dp4a_s8(__byte_perm(pair_smem[(w0a >> 8) & pair_mask], pair_smem[(w0a >> 12) & pair_mask], 0x5410u), xa.y, ia0);
+                        int32_t ia0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(w0a, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(w0a, idx_bits)]), xa.x, 0);
+                        ia0 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(w0a, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(w0a, idx_bits)]), xa.y, ia0);
                         acc0 = fmaf(static_cast<float>(ia0), s0, acc0);
 
                         const uint32_t w1a = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, wa1, w0_idx), __shfl_sync(0xFFFFFFFFu, wa1, w1_idx), b_off);
-                        int32_t ia1 = v3_dp4a_s8(__byte_perm(pair_smem[w1a & pair_mask], pair_smem[(w1a >> 4) & pair_mask], 0x5410u), xa.x, 0);
-                        ia1 = v3_dp4a_s8(__byte_perm(pair_smem[(w1a >> 8) & pair_mask], pair_smem[(w1a >> 12) & pair_mask], 0x5410u), xa.y, ia1);
+                        int32_t ia1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(w1a, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(w1a, idx_bits)]), xa.x, 0);
+                        ia1 = v3_dp4a_s8(v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(w1a, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(w1a, idx_bits)]), xa.y, ia1);
+                        acc1 = fmaf(static_cast<float>(ia1), s1, acc1);
+                    } else {
+                        const uint32_t w0a = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, wa0, w0_idx), __shfl_sync(0xFFFFFFFFu, wa0, w1_idx), b_off);
+                        int32_t ia0 = v3_dp4a_s8(v3_funnelshift_r(pair_smem32[v3_bfe<0, L_DEPTH, BITS>(w0a, idx_bits)], pair_smem32[v3_bfe<4, L_DEPTH, BITS>(w0a, idx_bits)], 16u), xa.x, 0);
+                        ia0 = v3_dp4a_s8(v3_funnelshift_r(pair_smem32[v3_bfe<8, L_DEPTH, BITS>(w0a, idx_bits)], pair_smem32[v3_bfe<12, L_DEPTH, BITS>(w0a, idx_bits)], 16u), xa.y, ia0);
+                        acc0 = fmaf(static_cast<float>(ia0), s0, acc0);
+
+                        const uint32_t w1a = v3_funnelshift_r(__shfl_sync(0xFFFFFFFFu, wa1, w0_idx), __shfl_sync(0xFFFFFFFFu, wa1, w1_idx), b_off);
+                        int32_t ia1 = v3_dp4a_s8(v3_funnelshift_r(pair_smem32[v3_bfe<0, L_DEPTH, BITS>(w1a, idx_bits)], pair_smem32[v3_bfe<4, L_DEPTH, BITS>(w1a, idx_bits)], 16u), xa.x, 0);
+                        ia1 = v3_dp4a_s8(v3_funnelshift_r(pair_smem32[v3_bfe<8, L_DEPTH, BITS>(w1a, idx_bits)], pair_smem32[v3_bfe<12, L_DEPTH, BITS>(w1a, idx_bits)], 16u), xa.y, ia1);
                         acc1 = fmaf(static_cast<float>(ia1), s1, acc1);
                     }
+                    ptr0 += WORDS_PER_TILE;
+                    ptr1 += WORDS_PER_TILE;
+                    sc0 += 1;
+                    sc1 += 1;
+                    xsc_ptr += 1;
+                    xm += SUBSPACE_U2;
                 }
 
                 #pragma unroll
@@ -1805,7 +2173,7 @@ trellis_gemv_v3_i8_kernel(
             }
         }
 
-        // Single tile-row path (all BITS==3 with 4-group aligned 128B loads, plus BITS==2/4 ROW_UNROLL==1 or odd tail)
+        // Single tile-row path (ROW_UNROLL==1 or odd tail)
         const int64_t p0_tile_base = static_cast<int64_t>(p0) * n_groups;
         const uint32_t* __restrict__ ptr = packed_u32 + p0_tile_base * WORDS_PER_TILE;
         int64_t sc_idx = p0_tile_base;
@@ -1818,9 +2186,9 @@ trellis_gemv_v3_i8_kernel(
         if constexpr (BITS == 3) {
             // 4-group aligned 128-byte full-warp load loop: 4 tiles x 24 u32 = 96 u32 = 3 full-warp loads!
             if (g + 3 < n_groups) {
-                uint32_t cur_w0 = v3_ldg_nc_u32(ptr + lane);
-                uint32_t cur_w1 = v3_ldg_nc_u32(ptr + 32 + lane);
-                uint32_t cur_w2 = v3_ldg_nc_u32(ptr + 64 + lane);
+                uint32_t cur_w0 = v3_ldg_weight_u32(ptr + lane);
+                uint32_t cur_w1 = v3_ldg_weight_u32(ptr + 32 + lane);
+                uint32_t cur_w2 = v3_ldg_weight_u32(ptr + 64 + lane);
                 float cur_s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 0) * (v3_ldg_nc_f32(xsc_ptr + 0) * w_scale_mul);
                 float cur_s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 1) * (v3_ldg_nc_f32(xsc_ptr + 1) * w_scale_mul);
                 float cur_s2 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 2) * (v3_ldg_nc_f32(xsc_ptr + 2) * w_scale_mul);
@@ -1832,9 +2200,9 @@ trellis_gemv_v3_i8_kernel(
                     float nxt_s0 = 0.0f, nxt_s1 = 0.0f, nxt_s2 = 0.0f, nxt_s3 = 0.0f;
                     if (has_next) {
                         const uint32_t* ptr_n = ptr + 96;
-                        nxt_w0 = v3_ldg_nc_u32(ptr_n + lane);
-                        nxt_w1 = v3_ldg_nc_u32(ptr_n + 32 + lane);
-                        nxt_w2 = v3_ldg_nc_u32(ptr_n + 64 + lane);
+                        nxt_w0 = v3_ldg_weight_u32(ptr_n + lane);
+                        nxt_w1 = v3_ldg_weight_u32(ptr_n + 32 + lane);
+                        nxt_w2 = v3_ldg_weight_u32(ptr_n + 64 + lane);
                         nxt_s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 4) * (v3_ldg_nc_f32(xsc_ptr + 4) * w_scale_mul);
                         nxt_s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 5) * (v3_ldg_nc_f32(xsc_ptr + 5) * w_scale_mul);
                         nxt_s2 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 6) * (v3_ldg_nc_f32(xsc_ptr + 6) * w_scale_mul);
@@ -1847,8 +2215,8 @@ trellis_gemv_v3_i8_kernel(
                         const uint32_t w0 = __shfl_sync(0xFFFFFFFFu, cur_w0, w0_idx);
                         const uint32_t w1 = __shfl_sync(0xFFFFFFFFu, cur_w0, w1_idx);
                         const uint32_t win = v3_funnelshift_r(w0, w1, b_off);
-                        const uint32_t a0 = __byte_perm(pair_smem[win & pair_mask], pair_smem[(win >> 6) & pair_mask], 0x5410u);
-                        const uint32_t a1 = __byte_perm(pair_smem[(win >> 12) & pair_mask], pair_smem[(win >> 18) & pair_mask], 0x5410u);
+                        const uint32_t a0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(win, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(win, idx_bits)]);
+                        const uint32_t a1 = v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(win, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(win, idx_bits)]);
                         int32_t ia = v3_dp4a_s8(a0, xa.x, 0);
                         ia = v3_dp4a_s8(a1, xa.y, ia);
                         acc0 = fmaf(static_cast<float>(ia), cur_s0, acc0);
@@ -1863,8 +2231,8 @@ trellis_gemv_v3_i8_kernel(
                         const uint32_t b1_h = __shfl_sync(0xFFFFFFFFu, cur_w1, t1_1 & 31);
                         const uint32_t w1 = (t1_1 < 32) ? b1_l : b1_h;
                         const uint32_t win = v3_funnelshift_r(w0, w1, b_off);
-                        const uint32_t a0 = __byte_perm(pair_smem[win & pair_mask], pair_smem[(win >> 6) & pair_mask], 0x5410u);
-                        const uint32_t a1 = __byte_perm(pair_smem[(win >> 12) & pair_mask], pair_smem[(win >> 18) & pair_mask], 0x5410u);
+                        const uint32_t a0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(win, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(win, idx_bits)]);
+                        const uint32_t a1 = v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(win, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(win, idx_bits)]);
                         int32_t ib = v3_dp4a_s8(a0, xb.x, 0);
                         ib = v3_dp4a_s8(a1, xb.y, ib);
                         acc0 = fmaf(static_cast<float>(ib), cur_s1, acc0);
@@ -1879,8 +2247,8 @@ trellis_gemv_v3_i8_kernel(
                         const uint32_t c1_h = __shfl_sync(0xFFFFFFFFu, cur_w2, t2_1 & 31);
                         const uint32_t w1 = (t2_1 < 32) ? c1_l : c1_h;
                         const uint32_t win = v3_funnelshift_r(w0, w1, b_off);
-                        const uint32_t a0 = __byte_perm(pair_smem[win & pair_mask], pair_smem[(win >> 6) & pair_mask], 0x5410u);
-                        const uint32_t a1 = __byte_perm(pair_smem[(win >> 12) & pair_mask], pair_smem[(win >> 18) & pair_mask], 0x5410u);
+                        const uint32_t a0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(win, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(win, idx_bits)]);
+                        const uint32_t a1 = v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(win, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(win, idx_bits)]);
                         int32_t ic = v3_dp4a_s8(a0, xc.x, 0);
                         ic = v3_dp4a_s8(a1, xc.y, ic);
                         acc0 = fmaf(static_cast<float>(ic), cur_s2, acc0);
@@ -1891,8 +2259,8 @@ trellis_gemv_v3_i8_kernel(
                         const uint32_t w0 = __shfl_sync(0xFFFFFFFFu, cur_w2, t3_0);
                         const uint32_t w1 = __shfl_sync(0xFFFFFFFFu, cur_w2, t3_1);
                         const uint32_t win = v3_funnelshift_r(w0, w1, b_off);
-                        const uint32_t a0 = __byte_perm(pair_smem[win & pair_mask], pair_smem[(win >> 6) & pair_mask], 0x5410u);
-                        const uint32_t a1 = __byte_perm(pair_smem[(win >> 12) & pair_mask], pair_smem[(win >> 18) & pair_mask], 0x5410u);
+                        const uint32_t a0 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(win, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(win, idx_bits)]);
+                        const uint32_t a1 = v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(win, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(win, idx_bits)]);
                         int32_t id = v3_dp4a_s8(a0, xd.x, 0);
                         id = v3_dp4a_s8(a1, xd.y, id);
                         acc0 = fmaf(static_cast<float>(id), cur_s3, acc0);
@@ -1907,10 +2275,10 @@ trellis_gemv_v3_i8_kernel(
                 }
             }
         } else if (g + 1 < n_groups) {
-            uint32_t cur_lo = v3_ldg_nc_u32(ptr + lane);
+            uint32_t cur_lo = v3_ldg_weight_u32(ptr + lane);
             uint32_t cur_hi = 0u;
             if constexpr (BITS == 4) {
-                cur_hi = v3_ldg_nc_u32(ptr + 32 + lane);
+                cur_hi = v3_ldg_weight_u32(ptr + 32 + lane);
             }
             float cur_s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx) * (v3_ldg_nc_f32(xsc_ptr) * w_scale_mul);
             float cur_s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 1) * (v3_ldg_nc_f32(xsc_ptr + 1) * w_scale_mul);
@@ -1921,9 +2289,9 @@ trellis_gemv_v3_i8_kernel(
                 float nxt_s0 = 0.0f, nxt_s1 = 0.0f;
                 if (has_next) {
                     const uint32_t* ptr_n = ptr + 2 * WORDS_PER_TILE;
-                    nxt_lo = v3_ldg_nc_u32(ptr_n + lane);
+                    nxt_lo = v3_ldg_weight_u32(ptr_n + lane);
                     if constexpr (BITS == 4) {
-                        nxt_hi = v3_ldg_nc_u32(ptr_n + 32 + lane);
+                        nxt_hi = v3_ldg_weight_u32(ptr_n + 32 + lane);
                     }
                     nxt_s0 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 2) * (v3_ldg_nc_f32(xsc_ptr + 2) * w_scale_mul);
                     nxt_s1 = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc_idx + 3) * (v3_ldg_nc_f32(xsc_ptr + 3) * w_scale_mul);
@@ -1938,20 +2306,20 @@ trellis_gemv_v3_i8_kernel(
                     const uint32_t b_w0 = __shfl_sync(0xFFFFFFFFu, cur_lo, 16 + w0_idx);
                     const uint32_t b_w1 = __shfl_sync(0xFFFFFFFFu, cur_lo, 16 + w1_idx);
                     const uint32_t wa_win = v3_funnelshift_r(a_w0, a_w1, b_off);
-                    a0123 = __byte_perm(pair_smem[wa_win & pair_mask], pair_smem[(wa_win >> 4) & pair_mask], 0x5410u);
-                    a4567 = __byte_perm(pair_smem[(wa_win >> 8) & pair_mask], pair_smem[(wa_win >> 12) & pair_mask], 0x5410u);
+                    a0123 = v3_funnelshift_r(pair_smem32[v3_bfe<0, L_DEPTH, BITS>(wa_win, idx_bits)], pair_smem32[v3_bfe<4, L_DEPTH, BITS>(wa_win, idx_bits)], 16u);
+                    a4567 = v3_funnelshift_r(pair_smem32[v3_bfe<8, L_DEPTH, BITS>(wa_win, idx_bits)], pair_smem32[v3_bfe<12, L_DEPTH, BITS>(wa_win, idx_bits)], 16u);
                     const uint32_t wb_win = v3_funnelshift_r(b_w0, b_w1, b_off);
-                    b0123 = __byte_perm(pair_smem[wb_win & pair_mask], pair_smem[(wb_win >> 4) & pair_mask], 0x5410u);
-                    b4567 = __byte_perm(pair_smem[(wb_win >> 8) & pair_mask], pair_smem[(wb_win >> 12) & pair_mask], 0x5410u);
+                    b0123 = v3_funnelshift_r(pair_smem32[v3_bfe<0, L_DEPTH, BITS>(wb_win, idx_bits)], pair_smem32[v3_bfe<4, L_DEPTH, BITS>(wb_win, idx_bits)], 16u);
+                    b4567 = v3_funnelshift_r(pair_smem32[v3_bfe<8, L_DEPTH, BITS>(wb_win, idx_bits)], pair_smem32[v3_bfe<12, L_DEPTH, BITS>(wb_win, idx_bits)], 16u);
                 } else {
                     const uint32_t a_w0 = __shfl_sync(0xFFFFFFFFu, cur_lo, prev_lane);
                     const uint32_t b_w0 = __shfl_sync(0xFFFFFFFFu, cur_hi, prev_lane);
                     const uint32_t al = v3_funnelshift_r(a_w0, cur_lo, b_off);
-                    a0123 = __byte_perm(pair_smem[al & pair_mask], pair_smem[(al >> 8) & pair_mask], 0x5410u);
-                    a4567 = __byte_perm(pair_smem[(al >> 16) & pair_mask], pair_smem[cur_lo >> shift_q6], 0x5410u);
+                    a0123 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(al, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(al, idx_bits)]);
+                    a4567 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(al, idx_bits)], pair_smem[cur_lo >> shift_q6]);
                     const uint32_t bl = v3_funnelshift_r(b_w0, cur_hi, b_off);
-                    b0123 = __byte_perm(pair_smem[bl & pair_mask], pair_smem[(bl >> 8) & pair_mask], 0x5410u);
-                    b4567 = __byte_perm(pair_smem[(bl >> 16) & pair_mask], pair_smem[cur_hi >> shift_q6], 0x5410u);
+                    b0123 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(bl, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(bl, idx_bits)]);
+                    b4567 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(bl, idx_bits)], pair_smem[cur_hi >> shift_q6]);
                 }
                 int32_t ia = v3_dp4a_s8(a0123, xa.x, 0);
                 ia = v3_dp4a_s8(a4567, xa.y, ia);
@@ -1973,7 +2341,7 @@ trellis_gemv_v3_i8_kernel(
         }
 
         for (; g < n_groups; ++g) {
-            const uint32_t wa = (lane < WORDS_PER_TILE) ? v3_ldg_nc_u32(ptr + lane) : 0u;
+            const uint32_t wa = (lane < WORDS_PER_TILE) ? v3_ldg_weight_u32(ptr + lane) : 0u;
             const uint32_t a_w0 = (BITS == 4)
                 ? __shfl_sync(0xFFFFFFFFu, wa, prev_lane)
                 : __shfl_sync(0xFFFFFFFFu, wa, w0_idx);
@@ -1983,16 +2351,16 @@ trellis_gemv_v3_i8_kernel(
             uint32_t a0123, a4567;
             if constexpr (BITS == 2) {
                 const uint32_t win = v3_funnelshift_r(a_w0, a_w1, b_off);
-                a0123 = __byte_perm(pair_smem[win & pair_mask], pair_smem[(win >> 4) & pair_mask], 0x5410u);
-                a4567 = __byte_perm(pair_smem[(win >> 8) & pair_mask], pair_smem[(win >> 12) & pair_mask], 0x5410u);
+                a0123 = v3_funnelshift_r(pair_smem32[v3_bfe<0, L_DEPTH, BITS>(win, idx_bits)], pair_smem32[v3_bfe<4, L_DEPTH, BITS>(win, idx_bits)], 16u);
+                a4567 = v3_funnelshift_r(pair_smem32[v3_bfe<8, L_DEPTH, BITS>(win, idx_bits)], pair_smem32[v3_bfe<12, L_DEPTH, BITS>(win, idx_bits)], 16u);
             } else if constexpr (BITS == 3) {
                 const uint32_t win = v3_funnelshift_r(a_w0, a_w1, b_off);
-                a0123 = __byte_perm(pair_smem[win & pair_mask], pair_smem[(win >> 6) & pair_mask], 0x5410u);
-                a4567 = __byte_perm(pair_smem[(win >> 12) & pair_mask], pair_smem[(win >> 18) & pair_mask], 0x5410u);
+                a0123 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(win, idx_bits)], pair_smem[v3_bfe<6, L_DEPTH, BITS>(win, idx_bits)]);
+                a4567 = v3_pack_u16_pair(pair_smem[v3_bfe<12, L_DEPTH, BITS>(win, idx_bits)], pair_smem[v3_bfe<18, L_DEPTH, BITS>(win, idx_bits)]);
             } else {
                 const uint32_t al = v3_funnelshift_r(a_w0, a_w1, b_off);
-                a0123 = __byte_perm(pair_smem[al & pair_mask], pair_smem[(al >> 8) & pair_mask], 0x5410u);
-                a4567 = __byte_perm(pair_smem[(al >> 16) & pair_mask], pair_smem[a_w1 >> shift_q6], 0x5410u);
+                a0123 = v3_pack_u16_pair(pair_smem[v3_bfe<0, L_DEPTH, BITS>(al, idx_bits)], pair_smem[v3_bfe<8, L_DEPTH, BITS>(al, idx_bits)]);
+                a4567 = v3_pack_u16_pair(pair_smem[v3_bfe<16, L_DEPTH, BITS>(al, idx_bits)], pair_smem[a_w1 >> shift_q6]);
             }
             int32_t ia = v3_dp4a_s8(a0123, xa.x, 0);
             ia = v3_dp4a_s8(a4567, xa.y, ia);
@@ -2020,16 +2388,16 @@ trellis_gemv_v3_i8_kernel(
     }
 }
 
-template <int SUBSPACE_DIM, int BITS, int MIN_BLOCKS, bool SCALES_FP16, int ROW_UNROLL, int K_WARPS = 1>
-static inline void v3_prefer_max_smem_once(cudaStream_t stream) {
+template <int SUBSPACE_DIM, int BITS, int MIN_BLOCKS, bool SCALES_FP16, int ROW_UNROLL, int K_WARPS = 1, int L_DEPTH = 0>
+static inline void v3_prefer_smem_carveout_once(cudaStream_t stream, int carveout_pct = 100) {
     static bool configured = false;
     if (!configured) {
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
             cap == cudaStreamCaptureStatusNone) {
             cudaFuncSetAttribute(
-                trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, BITS, MIN_BLOCKS, SCALES_FP16, ROW_UNROLL, K_WARPS>,
-                cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, BITS, MIN_BLOCKS, SCALES_FP16, ROW_UNROLL, K_WARPS, L_DEPTH>,
+                cudaFuncAttributePreferredSharedMemoryCarveout, carveout_pct);
             configured = true;
         }
     }
@@ -2049,8 +2417,8 @@ static inline int v3_balanced_persistent_grid(int work_ctas, int eff_sm, int max
     return best_gx;
 }
 
-template <int SUBSPACE_DIM, bool SCALES_FP16>
-static void dispatch_trellis_gemv_v3_i8_bits(
+template <int SUBSPACE_DIM, bool SCALES_FP16, int L_DEPTH>
+static void dispatch_trellis_gemv_v3_i8_bits_l(
     int total_blocks,
     int sm_count,
     const uint2* x_i8_gmem,
@@ -2072,81 +2440,142 @@ static void dispatch_trellis_gemv_v3_i8_bits(
     const int n_groups = padded_in / SUBSPACE_DIM;
     const int total_ctas = (total_blocks + GEMV_V3_WARPS_PER_BLOCK - 1) / GEMV_V3_WARPS_PER_BLOCK;
     const int pair_ctas = ((total_blocks + 1) / 2 + GEMV_V3_WARPS_PER_BLOCK - 1) / GEMV_V3_WARPS_PER_BLOCK;
-    const bool use_kw4 = (total_blocks <= 1024) && ((total_blocks & 1) == 0) && (n_groups >= 32);
+    const int kw4_max_blocks = (eff_sm >= 100) ? 3072 : 1024;
+    const int kw2_max_blocks = (eff_sm >= 100) ? 8192 : 3072;
+    const bool use_kw4 = (total_blocks <= kw4_max_blocks) && ((total_blocks & 1) == 0) && (n_groups >= 32);
     const int kw4_ctas = total_blocks >> 1;
-    const bool use_kw2 = (total_blocks > 1024) && (total_blocks <= 3072) && ((total_blocks & 1) == 0) && (n_groups >= 16);
+    const bool use_kw2 = (total_blocks > kw4_max_blocks) && (total_blocks <= kw2_max_blocks) && ((total_blocks & 1) == 0) && (n_groups >= 16);
     const int kw2_ctas = ((total_blocks >> 1) + 1) >> 1;
     if (bits == 2) {
-        // 8 KB SMEM/CTA -> 4 CTAs/SM fit without touching carveout (preserves full 64 KB L1!).
-        const size_t smem = (static_cast<size_t>(1) << (trellis_depth + 2)) * sizeof(uint16_t);
+        // 16 KB replicated pair_smem32 (L=10) -> 6 CTAs/SM = 96.75 KB <= 100 KB SMEM carveout!
+        const size_t smem = (static_cast<size_t>(1) << (trellis_depth + 2)) * sizeof(uint32_t);
         if (use_kw4) {
-            const int gx = v3_balanced_persistent_grid(kw4_ctas, eff_sm, 4);
-            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 2, 4, SCALES_FP16, 2, 4>
+            v3_prefer_smem_carveout_once<SUBSPACE_DIM, 2, 6, SCALES_FP16, 2, 4, L_DEPTH>(stream, 100);
+            const int gx = v3_balanced_persistent_grid(kw4_ctas, eff_sm, 6);
+            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 2, 6, SCALES_FP16, 2, 4, L_DEPTH>
                 <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), GEMV_V3_BLOCK_THREADS, smem, stream>>>(
                     x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
                     out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
         } else if (use_kw2) {
-            const int gx = v3_balanced_persistent_grid(kw2_ctas, eff_sm, 4);
-            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 2, 4, SCALES_FP16, 2, 2>
+            v3_prefer_smem_carveout_once<SUBSPACE_DIM, 2, 6, SCALES_FP16, 2, 2, L_DEPTH>(stream, 100);
+            const int gx = v3_balanced_persistent_grid(kw2_ctas, eff_sm, 6);
+            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 2, 6, SCALES_FP16, 2, 2, L_DEPTH>
                 <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), GEMV_V3_BLOCK_THREADS, smem, stream>>>(
                     x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
                     out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
         } else if (total_blocks > 2048) {
-            const int gx = v3_balanced_persistent_grid(pair_ctas, eff_sm, 4);
-            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 2, 4, SCALES_FP16, 2, 1>
+            v3_prefer_smem_carveout_once<SUBSPACE_DIM, 2, 6, SCALES_FP16, 2, 1, L_DEPTH>(stream, 100);
+            const int gx = v3_balanced_persistent_grid(pair_ctas, eff_sm, 6);
+            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 2, 6, SCALES_FP16, 2, 1, L_DEPTH>
                 <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), GEMV_V3_BLOCK_THREADS, smem, stream>>>(
                     x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
                     out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
         } else {
-            const int gx = v3_balanced_persistent_grid(total_ctas, eff_sm, 4);
-            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 2, 4, SCALES_FP16, 1, 1>
+            v3_prefer_smem_carveout_once<SUBSPACE_DIM, 2, 6, SCALES_FP16, 1, 1, L_DEPTH>(stream, 100);
+            const int gx = v3_balanced_persistent_grid(total_ctas, eff_sm, 6);
+            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 2, 6, SCALES_FP16, 1, 1, L_DEPTH>
                 <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), GEMV_V3_BLOCK_THREADS, smem, stream>>>(
                     x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
                     out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
         }
     } else if (bits == 3) {
-        // 16 KB SMEM/CTA -> 5 CTAs/SM (80 KB SMEM + 20 KB L1 headroom avoids L1 starvation on gu!).
+        // 16 KB SMEM/CTA -> 4 CTAs/SM = 64.5 KB SMEM (100 KB carveout + 35.5 KB L1 headroom) with ROW_UNROLL=2 + K_WARPS.
         const size_t smem = (static_cast<size_t>(1) << (trellis_depth + 3)) * sizeof(uint16_t);
-        v3_prefer_max_smem_once<SUBSPACE_DIM, 3, 5, SCALES_FP16, 1, 1>(stream);
-        const int gx = v3_balanced_persistent_grid(total_ctas, eff_sm, 5);
-        trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 3, 5, SCALES_FP16, 1, 1>
-            <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), GEMV_V3_BLOCK_THREADS, smem, stream>>>(
-                x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
-                out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
-    } else {
-        // bits == 4: 32 KB pair_smem (L=10) -> 3 CTAs/SM fit in 100 KB SMEM!
-        const size_t smem = (static_cast<size_t>(1) << (trellis_depth + 4)) * sizeof(uint16_t);
         if (use_kw4) {
-            v3_prefer_max_smem_once<SUBSPACE_DIM, 4, 3, SCALES_FP16, 2, 4>(stream);
-            const int gx = v3_balanced_persistent_grid(kw4_ctas, eff_sm, 3);
-            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 4, 3, SCALES_FP16, 2, 4>
+            v3_prefer_smem_carveout_once<SUBSPACE_DIM, 3, 4, SCALES_FP16, 2, 4, L_DEPTH>(stream, 100);
+            const int gx = v3_balanced_persistent_grid(kw4_ctas, eff_sm, 4);
+            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 3, 4, SCALES_FP16, 2, 4, L_DEPTH>
                 <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), GEMV_V3_BLOCK_THREADS, smem, stream>>>(
                     x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
                     out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
         } else if (use_kw2) {
-            v3_prefer_max_smem_once<SUBSPACE_DIM, 4, 3, SCALES_FP16, 2, 2>(stream);
-            const int gx = v3_balanced_persistent_grid(kw2_ctas, eff_sm, 3);
-            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 4, 3, SCALES_FP16, 2, 2>
+            v3_prefer_smem_carveout_once<SUBSPACE_DIM, 3, 4, SCALES_FP16, 2, 2, L_DEPTH>(stream, 100);
+            const int gx = v3_balanced_persistent_grid(kw2_ctas, eff_sm, 4);
+            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 3, 4, SCALES_FP16, 2, 2, L_DEPTH>
                 <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), GEMV_V3_BLOCK_THREADS, smem, stream>>>(
                     x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
                     out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
         } else if (total_blocks > 2048) {
-            v3_prefer_max_smem_once<SUBSPACE_DIM, 4, 3, SCALES_FP16, 2, 1>(stream);
-            const int gx = v3_balanced_persistent_grid(pair_ctas, eff_sm, 3);
-            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 4, 3, SCALES_FP16, 2, 1>
+            v3_prefer_smem_carveout_once<SUBSPACE_DIM, 3, 4, SCALES_FP16, 2, 1, L_DEPTH>(stream, 100);
+            const int gx = v3_balanced_persistent_grid(pair_ctas, eff_sm, 4);
+            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 3, 4, SCALES_FP16, 2, 1, L_DEPTH>
                 <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), GEMV_V3_BLOCK_THREADS, smem, stream>>>(
                     x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
                     out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
         } else {
-            v3_prefer_max_smem_once<SUBSPACE_DIM, 4, 3, SCALES_FP16, 1, 1>(stream);
+            v3_prefer_smem_carveout_once<SUBSPACE_DIM, 3, 5, SCALES_FP16, 1, 1, L_DEPTH>(stream, 100);
+            const int gx = v3_balanced_persistent_grid(total_ctas, eff_sm, 5);
+            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 3, 5, SCALES_FP16, 1, 1, L_DEPTH>
+                <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), GEMV_V3_BLOCK_THREADS, smem, stream>>>(
+                    x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
+                    out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
+        }
+    } else {
+        // bits == 4: 32 KB pair_smem (L=10) -> 3 CTAs/SM fit in 100 KB SMEM!
+        const size_t smem = (static_cast<size_t>(1) << (trellis_depth + 4)) * sizeof(uint16_t);
+        if (use_kw4) {
+            v3_prefer_smem_carveout_once<SUBSPACE_DIM, 4, 3, SCALES_FP16, 2, 4, L_DEPTH>(stream, 100);
+            const int gx = v3_balanced_persistent_grid(kw4_ctas, eff_sm, 3);
+            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 4, 3, SCALES_FP16, 2, 4, L_DEPTH>
+                <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), GEMV_V3_BLOCK_THREADS, smem, stream>>>(
+                    x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
+                    out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
+        } else if (use_kw2) {
+            v3_prefer_smem_carveout_once<SUBSPACE_DIM, 4, 3, SCALES_FP16, 2, 2, L_DEPTH>(stream, 100);
+            const int gx = v3_balanced_persistent_grid(kw2_ctas, eff_sm, 3);
+            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 4, 3, SCALES_FP16, 2, 2, L_DEPTH>
+                <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), GEMV_V3_BLOCK_THREADS, smem, stream>>>(
+                    x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
+                    out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
+        } else if (total_blocks > 2048) {
+            v3_prefer_smem_carveout_once<SUBSPACE_DIM, 4, 3, SCALES_FP16, 2, 1, L_DEPTH>(stream, 100);
+            const int gx = v3_balanced_persistent_grid(pair_ctas, eff_sm, 3);
+            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 4, 3, SCALES_FP16, 2, 1, L_DEPTH>
+                <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), GEMV_V3_BLOCK_THREADS, smem, stream>>>(
+                    x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
+                    out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
+        } else {
+            v3_prefer_smem_carveout_once<SUBSPACE_DIM, 4, 3, SCALES_FP16, 1, 1, L_DEPTH>(stream, 100);
             const int gx = v3_balanced_persistent_grid(total_ctas, eff_sm, 3);
-            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 4, 3, SCALES_FP16, 1, 1>
+            trellis_gemv_v3_i8_kernel<SUBSPACE_DIM, 4, 3, SCALES_FP16, 1, 1, L_DEPTH>
                 <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), GEMV_V3_BLOCK_THREADS, smem, stream>>>(
                     x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem, res_ptr, y_out,
                     out_features, padded_in, trellis_depth, res_dtype_code, out_dtype_code);
         }
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template <int SUBSPACE_DIM, bool SCALES_FP16>
+static void dispatch_trellis_gemv_v3_i8_bits(
+    int total_blocks,
+    int sm_count,
+    const uint2* x_i8_gmem,
+    const float* x_scales_gmem,
+    const uint32_t* packed_u32,
+    const void* tile_scales,
+    const float* lut_f32,
+    const uint16_t* pair_lut_gmem,
+    const void* res_ptr,
+    void* y_out,
+    int out_features,
+    int padded_in,
+    int bits,
+    int trellis_depth,
+    int res_dtype_code,
+    int out_dtype_code,
+    cudaStream_t stream) {
+    if (trellis_depth == 10) {
+        dispatch_trellis_gemv_v3_i8_bits_l<SUBSPACE_DIM, SCALES_FP16, 10>(
+            total_blocks, sm_count, x_i8_gmem, x_scales_gmem, packed_u32, tile_scales,
+            lut_f32, pair_lut_gmem, res_ptr, y_out, out_features, padded_in,
+            bits, trellis_depth, res_dtype_code, out_dtype_code, stream);
+    } else {
+        dispatch_trellis_gemv_v3_i8_bits_l<SUBSPACE_DIM, SCALES_FP16, 0>(
+            total_blocks, sm_count, x_i8_gmem, x_scales_gmem, packed_u32, tile_scales,
+            lut_f32, pair_lut_gmem, res_ptr, y_out, out_features, padded_in,
+            bits, trellis_depth, res_dtype_code, out_dtype_code, stream);
+    }
 }
 
 torch::Tensor loom_cuda_trellis_gemv_v3_i8_preq(
