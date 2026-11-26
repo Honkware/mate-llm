@@ -85,4 +85,6 @@ torch::Tensor loom_cuda_bf16_skinny_gemv(
     torch::Tensor w_bf16,
     c10::optional<torch::Tensor> out_bf16_opt = c10::nullopt);
 
+void register_gdn_ops(pybind11::module_& m);
+
 }  // namespace loom_gdn

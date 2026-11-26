@@ -70,4 +70,6 @@ torch::Tensor loom_cuda_r4kv_decode_attn(
     c10::optional<torch::Tensor> attn_gate_opt = c10::nullopt,
     bool skip_o_fwht = false);
 
+void register_r4kv_ops(pybind11::module_& m);
+
 }  // namespace loom_r4kv

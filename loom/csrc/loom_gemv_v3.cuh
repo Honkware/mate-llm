@@ -5879,4 +5879,6 @@ std::tuple<torch::Tensor, torch::Tensor> loom_cuda_bhsd_to_fwht_i8(
     return {x_i8, x_sc};
 }
 
+void register_gemv_v3_ops(pybind11::module_& m);
+
 }  // namespace loom_v3

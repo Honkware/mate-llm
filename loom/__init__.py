@@ -67,6 +67,7 @@ _EXPORTS: dict[str, tuple[str, str | None]] = {
     "KVarNKVCache": (".kvarn_kv", "KVarNKVCache"),
     "log_sinkhorn_varn": (".kvarn_kv", "log_sinkhorn_varn"),
     # linear
+    "HRQLinear": (".linear", "HRQLinear"),
     "TrellisLinear": (".linear", "TrellisLinear"),
     "TrellisQLoRALinear": (".linear", "TrellisQLoRALinear"),
     # loftq
@@ -167,6 +168,7 @@ __all__ = [
     "FusedRMSNorm",
     "FusedTrellisProjection",
     "GGUFReader",
+    "HRQLinear",
     "HybridFastDecodeRunner",
     "HybridMoERouterRunner",
     "Int8Linear",

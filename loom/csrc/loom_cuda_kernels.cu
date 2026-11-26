@@ -2933,11 +2933,13 @@ torch::Tensor loom_cuda_bhsd_to_fwht(
 std::tuple<torch::Tensor, torch::Tensor> loom_cuda_bhsd_to_fwht_i8(
     torch::Tensor attn_bhsd, torch::Tensor signs_in,
     int64_t padded_in, int64_t subspace_dim);
+void register_gemv_v3_ops(pybind11::module_& m);
 }  // namespace loom_v3
 
 #include "loom_e8_v3.cuh"
 #include "loom_gdn.cuh"
 #include "loom_r4kv.cuh"
+#include "loom_moe_gemv.cuh"
 
 namespace loom_cuda {
 
@@ -3480,4 +3482,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("out_sc") = py::none(),
           py::arg("attn_gate") = py::none(),
           py::arg("skip_o_fwht") = false);
+
+    loom_v3::register_gemv_v3_ops(m);
+    loom_r4kv::register_r4kv_ops(m);
+    loom_gdn::register_gdn_ops(m);
+    loom_moe::register_moe_ops(m);
 }

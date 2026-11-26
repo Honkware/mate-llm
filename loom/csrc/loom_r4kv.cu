@@ -2953,4 +2953,8 @@ torch::Tensor loom_cuda_r4kv_decode_attn(
     return out;
 }
 
+void register_r4kv_ops(pybind11::module_& m) {
+    (void)m;
+}
+
 }  // namespace loom_r4kv
