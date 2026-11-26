@@ -131,6 +131,84 @@ void mate_cuda_spec_verify_and_advance(
     torch::Tensor out_n_accepted,
     double temperature);
 
+torch::Tensor mate_cuda_gdn_decode_step_h2fp8(
+    torch::Tensor qkv,
+    torch::Tensor z,
+    torch::Tensor a,
+    torch::Tensor b,
+    torch::Tensor A_log,
+    torch::Tensor dt_bias,
+    torch::Tensor norm_w,
+    torch::Tensor state_fp8,
+    torch::Tensor state_row_scale,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    double norm_eps = 1e-6,
+    double pace_clip_alpha = 0.0,
+    bool use_sr = false);
+
+torch::Tensor mate_cuda_gdn_treewy_verify(
+    torch::Tensor qkv_tree,
+    torch::Tensor z_tree,
+    torch::Tensor a_tree,
+    torch::Tensor b_tree,
+    torch::Tensor A_log,
+    torch::Tensor dt_bias,
+    torch::Tensor norm_w,
+    torch::Tensor state_ckpt,
+    c10::optional<torch::Tensor> state_row_scale_opt,
+    c10::optional<torch::Tensor> tape_qkv_opt,
+    c10::optional<torch::Tensor> tape_a_opt,
+    c10::optional<torch::Tensor> tape_b_opt,
+    c10::optional<torch::Tensor> tape_len_t_opt,
+    torch::Tensor parent_idx_t,
+    c10::optional<torch::Tensor> accept_path_opt,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    int64_t state_mode = -1,
+    double norm_eps = 1e-6,
+    double pace_clip_alpha = 0.0);
+
+void mate_cuda_gdn_treewy_commit(
+    torch::Tensor qkv_tree,
+    torch::Tensor a_tree,
+    torch::Tensor b_tree,
+    torch::Tensor A_log,
+    torch::Tensor dt_bias,
+    torch::Tensor state,
+    c10::optional<torch::Tensor> state_row_scale_opt,
+    torch::Tensor accept_path_t,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    int64_t state_mode = -1,
+    double pace_clip_alpha = 0.0);
+
+torch::Tensor mate_cuda_conv1d_ring_verify_rollback(
+    torch::Tensor x_spec,
+    torch::Tensor ring_state,
+    torch::Tensor ring_pos_t,
+    torch::Tensor weight,
+    c10::optional<torch::Tensor> bias = c10::nullopt,
+    c10::optional<torch::Tensor> parent_idx_opt = c10::nullopt,
+    c10::optional<torch::Tensor> accept_len_opt = c10::nullopt,
+    c10::optional<torch::Tensor> accept_path_opt = c10::nullopt,
+    int64_t dilation = 1,
+    bool apply_silu = true);
+
+void mate_cuda_conv1d_ring_commit(
+    torch::Tensor x_spec,
+    torch::Tensor ring_state,
+    torch::Tensor ring_pos_t,
+    torch::Tensor accept_len_t,
+    c10::optional<torch::Tensor> accept_path_opt = c10::nullopt);
+
 void register_gdn_ops(pybind11::module_& m);
 
 }  // namespace mate_gdn
+

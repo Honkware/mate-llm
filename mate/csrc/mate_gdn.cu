@@ -73,7 +73,8 @@ __device__ __forceinline__ __nv_bfloat16 gdn_bf16_sr_store(float val, uint32_t s
     return __ushort_as_bfloat16(gdn_bf16_sr_u16(val, seed));
 }
 
-__global__ void causal_conv1d_update_kernel(
+__global__ void __launch_bounds__(256, 2)
+causal_conv1d_update_kernel(
     const void* __restrict__ x_new,
     void* __restrict__ conv_state,
     const void* __restrict__ weight,
@@ -116,7 +117,8 @@ __global__ void causal_conv1d_update_kernel(
 
 // Single-token Gated DeltaNet recurrent step + RMSNormGated.
 // Grid: (num_v_heads, batch_sz), Block: head_v_dim threads (supported up to 256, multiple of 32).
-__global__ void gdn_decode_step_kernel(
+__global__ void __launch_bounds__(256, 1)
+gdn_decode_step_kernel(
     const void* __restrict__ qkv,
     const void* __restrict__ z,
     const void* __restrict__ a_in,
@@ -1106,7 +1108,8 @@ bf16_skinny_gemv_kernel(
 // t = 0..seq_m-1 keeping s_reg[32] entirely in registers, and writes back ONCE at exit
 // (with lowbias32 stochastic rounding when STATE_BF16 is true).
 template <bool STATE_BF16>
-__global__ void gdn_prefill_chunk_128_kernel(
+__global__ void __launch_bounds__(512, 1)
+gdn_prefill_chunk_128_kernel(
     const void* __restrict__ qkv,
     const void* __restrict__ z,
     const void* __restrict__ a_in,
@@ -1332,7 +1335,8 @@ __global__ void gdn_prefill_chunk_128_kernel(
 
 // General single-launch GDN prefill chunk kernel for head_k_dim <= 256, head_v_dim <= 256.
 // Grid: (num_v_heads, batch_sz), Block: power-of-2 threads >= head_v_dim (up to 256).
-__global__ void gdn_prefill_chunk_general_kernel(
+__global__ void __launch_bounds__(256, 1)
+gdn_prefill_chunk_general_kernel(
     const void* __restrict__ qkv,
     const void* __restrict__ z,
     const void* __restrict__ a_in,
@@ -2559,6 +2563,140 @@ __device__ __forceinline__ uint8_t gdn_f32_to_e4m3fn(float x) {
     return static_cast<uint8_t>(sign | (static_cast<uint32_t>(exp4) << 3) | mant);
 }
 
+static constexpr int GDN_STATE_FP32 = 0;
+static constexpr int GDN_STATE_BF16_SR = 1;
+static constexpr int GDN_STATE_H2_FP8 = 2;
+
+__device__ __forceinline__ uint32_t gdn_lowbias32(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+__device__ __forceinline__ uint8_t gdn_f32_to_e4m3fn_sr(float x, uint32_t seed) {
+    if (!(x == x)) {
+        return 0u;
+    }
+    const uint32_t sign = (x < 0.0f) ? 0x80u : 0x00u;
+    const float ax = fabsf(x);
+    if (ax >= 448.0f) {
+        return static_cast<uint8_t>(sign | 0x7Eu);
+    }
+    const uint32_t h = gdn_lowbias32(seed);
+    if (ax < (1.0f / 64.0f)) {
+        const float scaled = ax * 512.0f;
+        const int lo = static_cast<int>(floorf(scaled));
+        const float frac = scaled - static_cast<float>(lo);
+        const float u01 = (static_cast<float>(h >> 8) + 0.5f) * (1.0f / 16777216.0f);
+        const int q = lo + ((u01 < frac) ? 1 : 0);
+        if (q >= 8) {
+            return static_cast<uint8_t>(sign | 0x08u);
+        }
+        return static_cast<uint8_t>(sign | static_cast<uint32_t>(q));
+    }
+    const uint32_t bits = __float_as_uint(ax);
+    int exp_f32 = static_cast<int>((bits >> 23) & 0xFFu) - 127;
+    const uint32_t frac = bits & 0x7FFFFFu;
+    uint32_t mant = frac >> 20;
+    const uint32_t rem = frac & 0xFFFFFu;
+    const uint32_t rnd20 = h & 0xFFFFFu;
+    if (rnd20 < rem) {
+        mant += 1u;
+        if (mant == 8u) {
+            mant = 0u;
+            exp_f32 += 1;
+        }
+    }
+    const int exp4 = exp_f32 + 7;
+    if (exp4 > 15 || (exp4 == 15 && mant >= 7u)) {
+        return static_cast<uint8_t>(sign | 0x7Eu);
+    }
+    return static_cast<uint8_t>(sign | (static_cast<uint32_t>(exp4) << 3) | mant);
+}
+
+__device__ __forceinline__ float4 gdn_unpack_e4m3fn_u32(uint32_t packed, float scale) {
+    return make_float4(
+        gdn_e4m3fn_to_f32(static_cast<uint8_t>(packed & 0xFFu)) * scale,
+        gdn_e4m3fn_to_f32(static_cast<uint8_t>((packed >> 8) & 0xFFu)) * scale,
+        gdn_e4m3fn_to_f32(static_cast<uint8_t>((packed >> 16) & 0xFFu)) * scale,
+        gdn_e4m3fn_to_f32(static_cast<uint8_t>((packed >> 24) & 0xFFu)) * scale);
+}
+
+__device__ __forceinline__ uint32_t gdn_pack_e4m3fn_u32(float4 v, float inv_scale) {
+    const uint32_t b0 = gdn_f32_to_e4m3fn(v.x * inv_scale);
+    const uint32_t b1 = gdn_f32_to_e4m3fn(v.y * inv_scale);
+    const uint32_t b2 = gdn_f32_to_e4m3fn(v.z * inv_scale);
+    const uint32_t b3 = gdn_f32_to_e4m3fn(v.w * inv_scale);
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+__device__ __forceinline__ uint32_t gdn_pack_e4m3fn_sr_u32(
+    float4 v, float inv_scale, uint32_t seed) {
+    const uint32_t b0 = gdn_f32_to_e4m3fn_sr(v.x * inv_scale, seed ^ 0u);
+    const uint32_t b1 = gdn_f32_to_e4m3fn_sr(v.y * inv_scale, seed ^ 1u);
+    const uint32_t b2 = gdn_f32_to_e4m3fn_sr(v.z * inv_scale, seed ^ 2u);
+    const uint32_t b3 = gdn_f32_to_e4m3fn_sr(v.w * inv_scale, seed ^ 3u);
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+__device__ __forceinline__ void gdn_unpack_e4m3fn_u4(
+    uint4 raw, float scale, float4& v0, float4& v1, float4& v2, float4& v3) {
+    v0 = gdn_unpack_e4m3fn_u32(raw.x, scale);
+    v1 = gdn_unpack_e4m3fn_u32(raw.y, scale);
+    v2 = gdn_unpack_e4m3fn_u32(raw.z, scale);
+    v3 = gdn_unpack_e4m3fn_u32(raw.w, scale);
+}
+
+__device__ __forceinline__ uint4 gdn_pack_e4m3fn_u4(
+    float4 v0, float4 v1, float4 v2, float4 v3, float inv_scale) {
+    return make_uint4(
+        gdn_pack_e4m3fn_u32(v0, inv_scale),
+        gdn_pack_e4m3fn_u32(v1, inv_scale),
+        gdn_pack_e4m3fn_u32(v2, inv_scale),
+        gdn_pack_e4m3fn_u32(v3, inv_scale));
+}
+
+__device__ __forceinline__ uint4 gdn_pack_e4m3fn_sr_u4(
+    float4 v0, float4 v1, float4 v2, float4 v3, float inv_scale, uint32_t seed) {
+    return make_uint4(
+        gdn_pack_e4m3fn_sr_u32(v0, inv_scale, seed ^ 0u),
+        gdn_pack_e4m3fn_sr_u32(v1, inv_scale, seed ^ 4u),
+        gdn_pack_e4m3fn_sr_u32(v2, inv_scale, seed ^ 8u),
+        gdn_pack_e4m3fn_sr_u32(v3, inv_scale, seed ^ 12u));
+}
+
+__device__ __forceinline__ void gdn_fwht_32_warp0(float* sh_vec, int lane) {
+    float v = sh_vec[lane];
+    #pragma unroll
+    for (int d = 1; d <= 16; d <<= 1) {
+        const float p = __shfl_xor_sync(0xFFFFFFFFu, v, d);
+        v = (lane & d) ? (p - v) : (v + p);
+    }
+    sh_vec[lane] = v * 0.17677669529663688f;
+}
+
+__device__ __forceinline__ void gdn_fwht_64_warp0(float* sh_vec, int lane) {
+    const float2 r = reinterpret_cast<const float2*>(sh_vec)[lane];
+    float v0 = r.x;
+    float v1 = r.y;
+    const float a = v0 + v1;
+    const float b = v0 - v1;
+    v0 = a;
+    v1 = b;
+    #pragma unroll
+    for (int d = 1; d <= 16; d <<= 1) {
+        const float p0 = __shfl_xor_sync(0xFFFFFFFFu, v0, d);
+        const float p1 = __shfl_xor_sync(0xFFFFFFFFu, v1, d);
+        const bool hi = (lane & d) != 0;
+        v0 = hi ? (p0 - v0) : (v0 + p0);
+        v1 = hi ? (p1 - v1) : (v1 + p1);
+    }
+    reinterpret_cast<float2*>(sh_vec)[lane] = make_float2(v0 * 0.125f, v1 * 0.125f);
+}
+
 __device__ __forceinline__ void gdn_fwht_128_warp0(float* sh_vec, int lane) {
     const float4 r = reinterpret_cast<const float4*>(sh_vec)[lane];
     float v0 = r.x;
@@ -2591,7 +2729,7 @@ gdn_replay_fold_h2_fp8_kernel(
     const void* __restrict__ A_log,
     const void* __restrict__ dt_bias,
     uint8_t* __restrict__ state_fp8,
-    float* __restrict__ state_row_scale,
+    void* __restrict__ state_row_scale,
     const int32_t* __restrict__ tape_len_t,
     int tape_cap,
     int num_k_heads,
@@ -2601,6 +2739,7 @@ gdn_replay_fold_h2_fp8_kernel(
     int b_dtype,
     int alog_dtype,
     int dt_dtype,
+    int scale_dtype,
     float pace_clip_alpha) {
     const int hv = static_cast<int>(blockIdx.x);
     const int bs = static_cast<int>(blockIdx.y);
@@ -2639,14 +2778,14 @@ gdn_replay_fold_h2_fp8_kernel(
 
     const int64_t head_slot = static_cast<int64_t>(bs) * num_v_heads + hv;
     uint8_t* __restrict__ s_fp8_head = state_fp8 + head_slot * static_cast<int64_t>(128 * 128);
-    float* __restrict__ s_sc_head = state_row_scale + head_slot * 128;
+    const int64_t sc_head_base = head_slot * 128;
 
     float s_reg[32];
     const int row0 = rg * 32;
     #pragma unroll
     for (int r = 0; r < 32; ++r) {
         const int row_idx = row0 + r;
-        const float rsc = s_sc_head[row_idx];
+        const float rsc = gdn_load_typed(state_row_scale, sc_head_base + row_idx, scale_dtype);
         s_reg[r] = gdn_e4m3fn_to_f32(s_fp8_head[row_idx * 128 + col]) * rsc;
     }
 
@@ -2692,7 +2831,6 @@ gdn_replay_fold_h2_fp8_kernel(
             sh_k[col] *= sh_reduce[0];
         }
         __syncthreads();
-        // Transform k and v into H_128 basis in warp 0 so S_hat = H S H stays conjugated.
         if (tid < 32) {
             gdn_fwht_128_warp0(sh_k, lane);
             gdn_fwht_128_warp0(sh_v, lane);
@@ -2765,33 +2903,35 @@ gdn_replay_fold_h2_fp8_kernel(
         const float inv_scale = (row_amax > 1e-12f) ? (448.0f / row_amax) : 0.0f;
         s_fp8_head[row_idx * 128 + col] = gdn_f32_to_e4m3fn(val * inv_scale);
         if (col == 0) {
-            s_sc_head[row_idx] = row_scale;
+            gdn_store_typed(state_row_scale, sc_head_base + row_idx, row_scale, scale_dtype);
         }
         __syncthreads();
     }
     gdn_pdl_trigger();
 }
 
-// Helper to reload read-only checkpoint state into s_reg[32] (unrolled, zero spill).
-// STATE_MODE: 0 = FP32, 1 = H2-FP8 (E4M3FN), 2 = BF16.
+// Unified 128x128 state load helper (unrolled, zero spill).
+// STATE_MODE: 0 = FP32, 1 = BF16-SR, 2 = H2-FP8 (E4M3FN + per-row scale).
 template <int STATE_MODE>
 __device__ __forceinline__ void gdn_load_ckpt_128(
     const void* __restrict__ state_ckpt,
-    const float* __restrict__ state_row_scale,
+    const void* __restrict__ state_row_scale,
+    int scale_dtype,
     int64_t head_slot,
     int row0,
     int col,
     float (&s_reg)[32]) {
-    if constexpr (STATE_MODE == 1) {
+    if constexpr (STATE_MODE == GDN_STATE_H2_FP8) {
         const uint8_t* __restrict__ s_fp8 =
             reinterpret_cast<const uint8_t*>(state_ckpt) + head_slot * static_cast<int64_t>(128 * 128);
-        const float* __restrict__ s_sc = state_row_scale + head_slot * 128;
+        const int64_t sc_base = head_slot * 128;
         #pragma unroll
         for (int r = 0; r < 32; ++r) {
             const int row_idx = row0 + r;
-            s_reg[r] = gdn_e4m3fn_to_f32(s_fp8[row_idx * 128 + col]) * s_sc[row_idx];
+            const float rsc = gdn_load_typed(state_row_scale, sc_base + row_idx, scale_dtype);
+            s_reg[r] = gdn_e4m3fn_to_f32(s_fp8[row_idx * 128 + col]) * rsc;
         }
-    } else if constexpr (STATE_MODE == 2) {
+    } else if constexpr (STATE_MODE == GDN_STATE_BF16_SR) {
         const __nv_bfloat16* __restrict__ s_bf16 =
             reinterpret_cast<const __nv_bfloat16*>(state_ckpt) + head_slot * static_cast<int64_t>(128 * 128);
         #pragma unroll
@@ -2808,46 +2948,121 @@ __device__ __forceinline__ void gdn_load_ckpt_128(
     }
 }
 
-// ReplaySSM read-only tree-verify forward emitting [B, M, val_dim] FWHT-int8 outputs.
-// Grid: (num_v_heads, batch_sz), Block: 512 threads (4 row-groups x 128 cols).
-// NEVER writes to state_ckpt => O(1) tree rollback with zero state cloning.
+// Unified 128x128 state store helper (unrolled, zero spill).
+// STATE_MODE: 0 = FP32, 1 = BF16-SR, 2 = H2-FP8 (PACE + per-row E4M3FN).
 template <int STATE_MODE>
+__device__ __forceinline__ void gdn_store_ckpt_128(
+    void* __restrict__ state_ptr,
+    void* __restrict__ state_row_scale,
+    int scale_dtype,
+    int64_t head_slot,
+    int rg,
+    int row0,
+    int col,
+    int lane,
+    float* sh_buf,
+    float pace_clip_alpha,
+    float last_decay,
+    int use_sr,
+    uint32_t sr_seed_base,
+    const float (&s_reg)[32]) {
+    if constexpr (STATE_MODE == GDN_STATE_H2_FP8) {
+        uint8_t* __restrict__ s_fp8 =
+            reinterpret_cast<uint8_t*>(state_ptr) + head_slot * static_cast<int64_t>(128 * 128);
+        const int64_t sc_base = head_slot * 128;
+        const int warp_in_rg = col >> 5;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            const int row_idx = row0 + r;
+            float val = s_reg[r];
+            if (pace_clip_alpha > 0.0f) {
+                val = fmaxf(-pace_clip_alpha, fminf(pace_clip_alpha, val));
+            }
+            float sq = val * val;
+            float am = fabsf(val);
+            #pragma unroll
+            for (int d = 16; d > 0; d >>= 1) {
+                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, d);
+                am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, d));
+            }
+            if (lane == 0) {
+                sh_buf[rg * 8 + warp_in_rg] = sq;
+                sh_buf[rg * 8 + 4 + warp_in_rg] = am;
+            }
+            __syncthreads();
+            const float tot_sq =
+                sh_buf[rg * 8 + 0] + sh_buf[rg * 8 + 1] + sh_buf[rg * 8 + 2] + sh_buf[rg * 8 + 3];
+            float row_amax = fmaxf(
+                fmaxf(sh_buf[rg * 8 + 4], sh_buf[rg * 8 + 5]),
+                fmaxf(sh_buf[rg * 8 + 6], sh_buf[rg * 8 + 7]));
+            if (pace_clip_alpha <= 0.0f) {
+                const float row_rms = sqrtf(tot_sq * 0.0078125f);
+                const float clip_lim = fmaxf(row_rms * (5.0f + 3.0f * last_decay), 1e-6f);
+                if (row_amax > clip_lim) {
+                    val = fmaxf(-clip_lim, fminf(clip_lim, val));
+                    row_amax = clip_lim;
+                }
+            }
+            const float row_scale = (row_amax > 1e-12f) ? (row_amax * (1.0f / 448.0f)) : 1.0f;
+            const float inv_scale = (row_amax > 1e-12f) ? (448.0f / row_amax) : 0.0f;
+            const uint8_t qv = (use_sr != 0)
+                ? gdn_f32_to_e4m3fn_sr(
+                      val * inv_scale,
+                      sr_seed_base ^ (static_cast<uint32_t>(row_idx) << 7) ^ static_cast<uint32_t>(col))
+                : gdn_f32_to_e4m3fn(val * inv_scale);
+            s_fp8[row_idx * 128 + col] = qv;
+            if (col == 0) {
+                gdn_store_typed(state_row_scale, sc_base + row_idx, row_scale, scale_dtype);
+            }
+            __syncthreads();
+        }
+    } else if constexpr (STATE_MODE == GDN_STATE_BF16_SR) {
+        __nv_bfloat16* __restrict__ s_bf16 =
+            reinterpret_cast<__nv_bfloat16*>(state_ptr) + head_slot * static_cast<int64_t>(128 * 128);
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            const int row_idx = row0 + r;
+            s_bf16[row_idx * 128 + col] = gdn_bf16_sr_store(
+                s_reg[r],
+                sr_seed_base ^ (static_cast<uint32_t>(row_idx) << 7) ^ static_cast<uint32_t>(col));
+        }
+    } else {
+        float* __restrict__ s_f32 =
+            reinterpret_cast<float*>(state_ptr) + head_slot * static_cast<int64_t>(128 * 128);
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            s_f32[(row0 + r) * 128 + col] = s_reg[r];
+        }
+    }
+}
+
+// Single-token H2-FP8 + PACE GDN decode step kernel (128x128 fast path).
+// Grid: (num_v_heads, batch_sz), Block: 512 threads (4 row-groups x 128 cols).
 __global__ void __launch_bounds__(512, 1)
-gdn_tree_verify_fwht_i8_128_kernel(
-    const void* __restrict__ qkv_tree,
-    const void* __restrict__ z_tree,
-    const void* __restrict__ a_tree,
-    const void* __restrict__ b_tree,
+gdn_decode_step_h2fp8_128_kernel(
+    const void* __restrict__ qkv,
+    const void* __restrict__ z,
+    const void* __restrict__ a_in,
+    const void* __restrict__ b_in,
     const void* __restrict__ A_log,
     const void* __restrict__ dt_bias,
     const void* __restrict__ norm_w,
-    const void* __restrict__ state_ckpt,
-    const float* __restrict__ state_row_scale,
-    const void* __restrict__ tape_qkv,
-    const void* __restrict__ tape_a,
-    const void* __restrict__ tape_b,
-    const int32_t* __restrict__ tape_len_t,
-    const int32_t* __restrict__ parent_idx_t,
-    const int8_t* __restrict__ out_signs,
-    int8_t* __restrict__ out_i8,
-    float* __restrict__ out_sc,
-    int m_tok,
-    int tape_cap,
+    uint8_t* __restrict__ state_fp8,
+    void* __restrict__ state_row_scale,
+    void* __restrict__ out,
     int num_k_heads,
     int num_v_heads,
     int qkv_dtype,
     int z_dtype,
     int a_dtype,
     int b_dtype,
-    int tape_qkv_dtype,
-    int tape_a_dtype,
-    int tape_b_dtype,
     int alog_dtype,
     int dt_dtype,
     int nw_dtype,
+    int scale_dtype,
     float norm_eps,
-    int out_sub64) {
-    static constexpr bool IS_H2_FP8 = (STATE_MODE == 1);
+    float pace_clip_alpha,
+    int use_sr) {
     const int hv = static_cast<int>(blockIdx.x);
     const int bs = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
@@ -2862,13 +3077,8 @@ gdn_tree_verify_fwht_i8_128_kernel(
     const int64_t key_dim = static_cast<int64_t>(num_k_heads) * 128;
     const int64_t val_dim = static_cast<int64_t>(num_v_heads) * 128;
     const int64_t qkv_stride = key_dim * 2 + val_dim;
-    const int64_t q_head_off = static_cast<int64_t>(hk) * 128 + col;
-    const int64_t k_head_off = key_dim + q_head_off;
-    const int64_t v_head_off = key_dim * 2 + static_cast<int64_t>(hv) * 128 + col;
-    const int64_t z_head_off = static_cast<int64_t>(hv) * 128 + col;
+    const int64_t qkv_base = static_cast<int64_t>(bs) * qkv_stride;
     const int64_t head_slot = static_cast<int64_t>(bs) * num_v_heads + hv;
-    const int64_t bs_tape_base = static_cast<int64_t>(bs) * tape_cap;
-    const int64_t bs_tree_base = static_cast<int64_t>(bs) * m_tok;
 
     __shared__ float sh_q[128];
     __shared__ float sh_k[128];
@@ -2879,11 +3089,475 @@ gdn_tree_verify_fwht_i8_128_kernel(
     __shared__ float sh_decay;
     __shared__ float sh_beta;
     __shared__ float sh_inv_rms;
-    __shared__ int sh_parent[16];
-    __shared__ int sh_path[16];
-    __shared__ int sh_path_len;
 
-    if (tid < m_tok && tid < 16) {
+    if (rg == 0) {
+        const float qv = gdn_load_typed(qkv, qkv_base + static_cast<int64_t>(hk) * 128 + col, qkv_dtype);
+        const float kv = gdn_load_typed(qkv, qkv_base + key_dim + static_cast<int64_t>(hk) * 128 + col, qkv_dtype);
+        const float vv = gdn_load_typed(qkv, qkv_base + key_dim * 2 + static_cast<int64_t>(hv) * 128 + col, qkv_dtype);
+        sh_q[col] = qv;
+        sh_k[col] = kv;
+        sh_v[col] = vv;
+        float q_sq = qv * qv;
+        float k_sq = kv * kv;
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            q_sq += __shfl_xor_sync(0xFFFFFFFFu, q_sq, d);
+            k_sq += __shfl_xor_sync(0xFFFFFFFFu, k_sq, d);
+        }
+        if (lane == 0) {
+            sh_reduce[warp_id] = q_sq;
+            sh_reduce[4 + warp_id] = k_sq;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const float tot_q = sh_reduce[0] + sh_reduce[1] + sh_reduce[2] + sh_reduce[3];
+        const float tot_k = sh_reduce[4] + sh_reduce[5] + sh_reduce[6] + sh_reduce[7];
+        sh_reduce[0] = rsqrtf(tot_q + 1e-6f) * 0.08838834764831845f;
+        sh_reduce[1] = rsqrtf(tot_k + 1e-6f);
+        const float a_val = gdn_load_typed(a_in, head_slot, a_dtype);
+        const float b_val = gdn_load_typed(b_in, head_slot, b_dtype);
+        const float alog_val = gdn_load_typed(A_log, hv, alog_dtype);
+        const float dt_val = gdn_load_typed(dt_bias, hv, dt_dtype);
+        sh_decay = expf(-expf(alog_val) * gdn_softplus(a_val + dt_val));
+        sh_beta = 1.0f / (1.0f + expf(-b_val));
+    }
+    __syncthreads();
+    if (rg == 0) {
+        sh_q[col] *= sh_reduce[0];
+        sh_k[col] *= sh_reduce[1];
+    }
+    __syncthreads();
+    if (tid < 32) {
+        gdn_fwht_128_warp0(sh_q, lane);
+        gdn_fwht_128_warp0(sh_k, lane);
+        gdn_fwht_128_warp0(sh_v, lane);
+    }
+    __syncthreads();
+
+    const int row0 = rg * 32;
+    float s_reg[32];
+    gdn_load_ckpt_128<GDN_STATE_H2_FP8>(
+        state_fp8, state_row_scale, scale_dtype, head_slot, row0, col, s_reg);
+
+    const float decay = sh_decay;
+    const float beta = sh_beta;
+
+    float partial_kv = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < 32; ++r) {
+        const float sv = s_reg[r] * decay;
+        s_reg[r] = sv;
+        partial_kv = fmaf(sv, sh_k[row0 + r], partial_kv);
+    }
+    sh_buf[rg * 128 + col] = partial_kv;
+    __syncthreads();
+
+    if (rg == 0) {
+        const float kv_mem =
+            sh_buf[col] + sh_buf[128 + col] + sh_buf[256 + col] + sh_buf[384 + col];
+        sh_delta[col] = (sh_v[col] - kv_mem) * beta;
+    }
+    __syncthreads();
+
+    const float delta_j = sh_delta[col];
+    float partial_out = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < 32; ++r) {
+        const float s_new = fmaf(sh_k[row0 + r], delta_j, s_reg[r]);
+        s_reg[r] = s_new;
+        partial_out = fmaf(s_new, sh_q[row0 + r], partial_out);
+    }
+    sh_buf[rg * 128 + col] = partial_out;
+    __syncthreads();
+
+    if (rg == 0) {
+        sh_delta[col] =
+            sh_buf[col] + sh_buf[128 + col] + sh_buf[256 + col] + sh_buf[384 + col];
+    }
+    __syncthreads();
+    if (tid < 32) {
+        gdn_fwht_128_warp0(sh_delta, lane);
+    }
+    __syncthreads();
+
+    if (rg == 0) {
+        const float out_j = sh_delta[col];
+        float out_sq = out_j * out_j;
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            out_sq += __shfl_xor_sync(0xFFFFFFFFu, out_sq, d);
+        }
+        if (lane == 0) {
+            sh_reduce[warp_id] = out_sq;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const float tot = sh_reduce[0] + sh_reduce[1] + sh_reduce[2] + sh_reduce[3];
+        sh_inv_rms = rsqrtf(tot * 0.0078125f + norm_eps);
+    }
+    __syncthreads();
+
+    if (rg == 0) {
+        const int64_t z_off =
+            static_cast<int64_t>(bs) * val_dim + static_cast<int64_t>(hv) * 128 + col;
+        const float nw = gdn_load_typed(norm_w, col, nw_dtype);
+        const float zv = gdn_load_typed(z, z_off, z_dtype);
+        const float normed = sh_delta[col] * sh_inv_rms * nw * gdn_silu(zv);
+        gdn_store_typed(out, z_off, normed, qkv_dtype);
+    }
+    __syncthreads();
+
+    const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(state_fp8);
+    const uint32_t step_salt =
+        (__float_as_uint(decay) * 0x9e3779b1u) ^
+        (__float_as_uint(beta) * 0x85ebca6bu) ^
+        (__float_as_uint(sh_q[0]) * 0xc2b2ae35u);
+    const uint32_t sr_seed =
+        step_salt ^
+        (static_cast<uint32_t>((ptr_bits >> 6) ^ (ptr_bits >> 34)) * 0x9e3779b1u) ^
+        (static_cast<uint32_t>(bs) * 0x85ebca6bu) ^
+        (static_cast<uint32_t>(hv) << 14);
+    gdn_store_ckpt_128<GDN_STATE_H2_FP8>(
+        state_fp8, state_row_scale, scale_dtype, head_slot, rg, row0, col, lane,
+        sh_buf, pace_clip_alpha, decay, use_sr, sr_seed, s_reg);
+    gdn_pdl_trigger();
+}
+
+// General H2-FP8 + PACE GDN decode step kernel for head_k_dim <= 256, head_v_dim <= 256.
+// Grid: (num_v_heads, batch_sz), Block: 256 threads (8 warps). Zero stack arrays.
+__global__ void __launch_bounds__(256, 1)
+gdn_decode_step_h2fp8_general_kernel(
+    const void* __restrict__ qkv,
+    const void* __restrict__ z,
+    const void* __restrict__ a_in,
+    const void* __restrict__ b_in,
+    const void* __restrict__ A_log,
+    const void* __restrict__ dt_bias,
+    const void* __restrict__ norm_w,
+    uint8_t* __restrict__ state_fp8,
+    void* __restrict__ state_row_scale,
+    void* __restrict__ out,
+    int num_k_heads,
+    int num_v_heads,
+    int head_k_dim,
+    int head_v_dim,
+    int qkv_dtype,
+    int z_dtype,
+    int a_dtype,
+    int b_dtype,
+    int alog_dtype,
+    int dt_dtype,
+    int nw_dtype,
+    int scale_dtype,
+    float norm_eps,
+    float pace_clip_alpha,
+    int use_sr) {
+    const int hv = static_cast<int>(blockIdx.x);
+    const int bs = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    const int kv_repeat = num_v_heads / num_k_heads;
+    const int hk = hv / kv_repeat;
+
+    const int64_t key_dim = static_cast<int64_t>(num_k_heads) * head_k_dim;
+    const int64_t val_dim = static_cast<int64_t>(num_v_heads) * head_v_dim;
+    const int64_t qkv_stride = key_dim * 2 + val_dim;
+    const int64_t qkv_base = static_cast<int64_t>(bs) * qkv_stride;
+    const int64_t head_slot = static_cast<int64_t>(bs) * num_v_heads + hv;
+
+    const bool use_fwht = (head_k_dim == head_v_dim) &&
+                          (head_k_dim == 32 || head_k_dim == 64 || head_k_dim == 128);
+
+    __shared__ float sh_q[256];
+    __shared__ float sh_k[256];
+    __shared__ float sh_v[256];
+    __shared__ float sh_out[256];
+    __shared__ float sh_red_sq[8];
+    __shared__ float sh_red_am[8];
+    __shared__ float sh_decay;
+    __shared__ float sh_beta;
+    __shared__ float sh_inv_rms;
+
+    float q_sq = 0.0f;
+    float k_sq = 0.0f;
+    if (tid < head_k_dim) {
+        const float qv = gdn_load_typed(qkv, qkv_base + static_cast<int64_t>(hk) * head_k_dim + tid, qkv_dtype);
+        const float kv = gdn_load_typed(qkv, qkv_base + key_dim + static_cast<int64_t>(hk) * head_k_dim + tid, qkv_dtype);
+        sh_q[tid] = qv;
+        sh_k[tid] = kv;
+        q_sq = qv * qv;
+        k_sq = kv * kv;
+    }
+    if (tid < head_v_dim) {
+        sh_v[tid] = gdn_load_typed(qkv, qkv_base + key_dim * 2 + static_cast<int64_t>(hv) * head_v_dim + tid, qkv_dtype);
+    }
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        q_sq += __shfl_xor_sync(0xFFFFFFFFu, q_sq, d);
+        k_sq += __shfl_xor_sync(0xFFFFFFFFu, k_sq, d);
+    }
+    if (lane == 0) {
+        sh_red_sq[warp_id] = q_sq;
+        sh_red_am[warp_id] = k_sq;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float tq = 0.0f, tk = 0.0f;
+        for (int w = 0; w < 8; ++w) {
+            tq += sh_red_sq[w];
+            tk += sh_red_am[w];
+        }
+        sh_red_sq[0] = rsqrtf(tq + 1e-6f) * rsqrtf(static_cast<float>(head_k_dim));
+        sh_red_am[0] = rsqrtf(tk + 1e-6f);
+        const float a_val = gdn_load_typed(a_in, head_slot, a_dtype);
+        const float b_val = gdn_load_typed(b_in, head_slot, b_dtype);
+        const float alog_val = gdn_load_typed(A_log, hv, alog_dtype);
+        const float dt_val = gdn_load_typed(dt_bias, hv, dt_dtype);
+        sh_decay = expf(-expf(alog_val) * gdn_softplus(a_val + dt_val));
+        sh_beta = 1.0f / (1.0f + expf(-b_val));
+    }
+    __syncthreads();
+    if (tid < head_k_dim) {
+        sh_q[tid] *= sh_red_sq[0];
+        sh_k[tid] *= sh_red_am[0];
+    }
+    __syncthreads();
+
+    if (use_fwht && tid < 32) {
+        if (head_k_dim == 128) {
+            gdn_fwht_128_warp0(sh_q, lane);
+            gdn_fwht_128_warp0(sh_k, lane);
+            gdn_fwht_128_warp0(sh_v, lane);
+        } else if (head_k_dim == 64) {
+            gdn_fwht_64_warp0(sh_q, lane);
+            gdn_fwht_64_warp0(sh_k, lane);
+            gdn_fwht_64_warp0(sh_v, lane);
+        } else {
+            gdn_fwht_32_warp0(sh_q, lane);
+            gdn_fwht_32_warp0(sh_k, lane);
+            gdn_fwht_32_warp0(sh_v, lane);
+        }
+    }
+    __syncthreads();
+
+    const float decay = sh_decay;
+    const float beta = sh_beta;
+    uint8_t* __restrict__ s_fp8_head =
+        state_fp8 + head_slot * static_cast<int64_t>(head_k_dim) * head_v_dim;
+    const int64_t sc_head_base = head_slot * head_k_dim;
+
+    float kv_mem = 0.0f;
+    if (tid < head_v_dim) {
+        for (int i = 0; i < head_k_dim; ++i) {
+            const float rsc = gdn_load_typed(state_row_scale, sc_head_base + i, scale_dtype);
+            const float s_ij = gdn_e4m3fn_to_f32(s_fp8_head[i * head_v_dim + tid]) * rsc * decay;
+            kv_mem = fmaf(s_ij, sh_k[i], kv_mem);
+        }
+    }
+    const float delta_j = (tid < head_v_dim) ? ((sh_v[tid] - kv_mem) * beta) : 0.0f;
+
+    const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(state_fp8);
+    const uint32_t step_salt =
+        (__float_as_uint(decay) * 0x9e3779b1u) ^
+        (__float_as_uint(beta) * 0x85ebca6bu) ^
+        (__float_as_uint(sh_q[0]) * 0xc2b2ae35u);
+    const uint32_t sr_seed =
+        step_salt ^
+        (static_cast<uint32_t>((ptr_bits >> 6) ^ (ptr_bits >> 34)) * 0x9e3779b1u) ^
+        (static_cast<uint32_t>(bs) * 0x85ebca6bu) ^
+        (static_cast<uint32_t>(hv) << 14);
+    const float inv_dv = 1.0f / static_cast<float>(head_v_dim);
+
+    float out_j = 0.0f;
+    for (int i = 0; i < head_k_dim; ++i) {
+        const float rsc = gdn_load_typed(state_row_scale, sc_head_base + i, scale_dtype);
+        float val = 0.0f;
+        if (tid < head_v_dim) {
+            const float s_cur = gdn_e4m3fn_to_f32(s_fp8_head[i * head_v_dim + tid]) * rsc;
+            val = fmaf(s_cur, decay, sh_k[i] * delta_j);
+            out_j = fmaf(val, sh_q[i], out_j);
+            if (pace_clip_alpha > 0.0f) {
+                val = fmaxf(-pace_clip_alpha, fminf(pace_clip_alpha, val));
+            }
+        }
+        float sq = (tid < head_v_dim) ? (val * val) : 0.0f;
+        float am = (tid < head_v_dim) ? fabsf(val) : 0.0f;
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            sq += __shfl_xor_sync(0xFFFFFFFFu, sq, d);
+            am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, d));
+        }
+        if (lane == 0) {
+            sh_red_sq[warp_id] = sq;
+            sh_red_am[warp_id] = am;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float tsq = 0.0f, tam = 0.0f;
+            for (int w = 0; w < 8; ++w) {
+                tsq += sh_red_sq[w];
+                tam = fmaxf(tam, sh_red_am[w]);
+            }
+            sh_red_sq[0] = tsq;
+            sh_red_am[0] = tam;
+        }
+        __syncthreads();
+        float row_amax = sh_red_am[0];
+        if (pace_clip_alpha <= 0.0f) {
+            const float row_rms = sqrtf(sh_red_sq[0] * inv_dv);
+            const float clip_lim = fmaxf(row_rms * (5.0f + 3.0f * decay), 1e-6f);
+            if (row_amax > clip_lim) {
+                val = fmaxf(-clip_lim, fminf(clip_lim, val));
+                row_amax = clip_lim;
+            }
+        }
+        const float row_scale = (row_amax > 1e-12f) ? (row_amax * (1.0f / 448.0f)) : 1.0f;
+        const float inv_scale = (row_amax > 1e-12f) ? (448.0f / row_amax) : 0.0f;
+        if (tid < head_v_dim) {
+            s_fp8_head[i * head_v_dim + tid] = (use_sr != 0)
+                ? gdn_f32_to_e4m3fn_sr(
+                      val * inv_scale,
+                      sr_seed ^ (static_cast<uint32_t>(i) << 8) ^ static_cast<uint32_t>(tid))
+                : gdn_f32_to_e4m3fn(val * inv_scale);
+        }
+        if (tid == 0) {
+            gdn_store_typed(state_row_scale, sc_head_base + i, row_scale, scale_dtype);
+        }
+        __syncthreads();
+    }
+
+    if (tid < head_v_dim) {
+        sh_out[tid] = out_j;
+    }
+    __syncthreads();
+    if (use_fwht && tid < 32) {
+        if (head_v_dim == 128) {
+            gdn_fwht_128_warp0(sh_out, lane);
+        } else if (head_v_dim == 64) {
+            gdn_fwht_64_warp0(sh_out, lane);
+        } else {
+            gdn_fwht_32_warp0(sh_out, lane);
+        }
+    }
+    __syncthreads();
+
+    float osq = (tid < head_v_dim) ? (sh_out[tid] * sh_out[tid]) : 0.0f;
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        osq += __shfl_xor_sync(0xFFFFFFFFu, osq, d);
+    }
+    if (lane == 0) {
+        sh_red_sq[warp_id] = osq;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += sh_red_sq[w];
+        sh_inv_rms = rsqrtf(tot * inv_dv + norm_eps);
+    }
+    __syncthreads();
+    if (tid < head_v_dim) {
+        const int64_t z_off =
+            static_cast<int64_t>(bs) * val_dim + static_cast<int64_t>(hv) * head_v_dim + tid;
+        const float nw = gdn_load_typed(norm_w, tid, nw_dtype);
+        const float zv = gdn_load_typed(z, z_off, z_dtype);
+        const float normed = sh_out[tid] * sh_inv_rms * nw * gdn_silu(zv);
+        gdn_store_typed(out, z_off, normed, qkv_dtype);
+    }
+}
+
+// Single-Pass Closed-Form TreeWY + Bole DeltaNet Tree Verifier (128x128 fast path).
+// Grid: (num_v_heads, batch_sz), Block: 512 threads (4 row-groups x 128 cols).
+// Supports arbitrary causal trees up to N <= 32 nodes, loads S_0 ONCE from HBM,
+// solves unit lower-triangular (I + M) U = V - diag(G_{0->.})(S_0^T K) in topological order,
+// recovers exact outputs O_i, and optionally commits accept_path[0..L-1] in-place.
+// STATE_MODE: 0 = FP32, 1 = BF16-SR, 2 = H2-FP8. Static SMEM ~44.1 KB < 48 KB, STACK == 0.
+template <int STATE_MODE, bool EMIT_FWHT_I8>
+__global__ void __launch_bounds__(512, 1)
+gdn_treewy_verify_128_kernel(
+    const void* __restrict__ qkv_tree,
+    const void* __restrict__ z_tree,
+    const void* __restrict__ a_tree,
+    const void* __restrict__ b_tree,
+    const void* __restrict__ A_log,
+    const void* __restrict__ dt_bias,
+    const void* __restrict__ norm_w,
+    void* __restrict__ state_ckpt,
+    void* __restrict__ state_row_scale,
+    const void* __restrict__ tape_qkv,
+    const void* __restrict__ tape_a,
+    const void* __restrict__ tape_b,
+    const int32_t* __restrict__ tape_len_t,
+    const int32_t* __restrict__ parent_idx_t,
+    const int32_t* __restrict__ accept_path_t,
+    const int8_t* __restrict__ out_signs,
+    void* __restrict__ out_ptr,
+    int8_t* __restrict__ out_i8,
+    float* __restrict__ out_sc,
+    int m_tok,
+    int tape_cap,
+    int accept_stride,
+    int accept_is_batched,
+    int num_k_heads,
+    int num_v_heads,
+    int qkv_dtype,
+    int z_dtype,
+    int a_dtype,
+    int b_dtype,
+    int tape_qkv_dtype,
+    int tape_a_dtype,
+    int tape_b_dtype,
+    int alog_dtype,
+    int dt_dtype,
+    int nw_dtype,
+    int scale_dtype,
+    float norm_eps,
+    float pace_clip_alpha,
+    int out_sub64) {
+    static constexpr bool IS_H2_FP8 = (STATE_MODE == GDN_STATE_H2_FP8);
+    const int hv = static_cast<int>(blockIdx.x);
+    const int bs = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int rg = tid >> 7;      // 0..3
+    const int col = tid & 127;    // 0..127
+    const int warp_id = tid >> 5; // 0..15
+    const int lane = tid & 31;    // 0..31
+
+    const int kv_repeat = num_v_heads / num_k_heads;
+    const int hk = hv / kv_repeat;
+
+    const int64_t key_dim = static_cast<int64_t>(num_k_heads) * 128;
+    const int64_t val_dim = static_cast<int64_t>(num_v_heads) * 128;
+    const int64_t qkv_stride = key_dim * 2 + val_dim;
+    const int64_t k_head_off = key_dim + static_cast<int64_t>(hk) * 128 + col;
+    const int64_t v_head_off = key_dim * 2 + static_cast<int64_t>(hv) * 128 + col;
+    const int64_t head_slot = static_cast<int64_t>(bs) * num_v_heads + hv;
+    const int64_t bs_tape_base = static_cast<int64_t>(bs) * tape_cap;
+    const int64_t bs_tree_base = static_cast<int64_t>(bs) * m_tok;
+
+    __shared__ float sh_A[32 * 128];
+    __shared__ float sh_B[32 * 128];
+    __shared__ float sh_M[32 * 32];
+    __shared__ float sh_QK[32 * 32];
+    __shared__ float sh_buf[4 * 128];
+    __shared__ float sh_g[32];
+    __shared__ float sh_log_g[32];
+    __shared__ float sh_beta[32];
+    __shared__ float sh_reduce[8];
+    __shared__ int sh_parent[32];
+    __shared__ int sh_topo[32];
+    __shared__ uint32_t sh_anc_mask[32];
+    __shared__ uint32_t sh_sanc_mask[32];
+    __shared__ int sh_accept[32];
+    __shared__ int sh_accept_len;
+    __shared__ float sh_decay_t;
+    __shared__ float sh_beta_t;
+
+    if (tid < m_tok && tid < 32) {
         sh_parent[tid] = parent_idx_t[tid];
     }
     int w_valid = (tape_len_t != nullptr && tape_cap > 0) ? tape_len_t[bs] : 0;
@@ -2892,29 +3566,79 @@ gdn_tree_verify_fwht_i8_128_kernel(
 
     float neg_exp_alog = 0.0f;
     float dt_val = 0.0f;
+    __syncthreads();
+
+    // 0. Build topological order, ancestor bitmasks, per-node decays, and optional accept_path.
     if (tid == 0) {
         neg_exp_alog = -expf(gdn_load_typed(A_log, hv, alog_dtype));
         dt_val = gdn_load_typed(dt_bias, hv, dt_dtype);
-    }
-    float nw = 0.0f;
-    if (rg == 0) {
-        nw = gdn_load_typed(norm_w, col, nw_dtype);
+
+        uint32_t placed = 0u;
+        int out_pos = 0;
+        for (int pass = 0; pass < m_tok && out_pos < m_tok; ++pass) {
+            for (int i = 0; i < m_tok; ++i) {
+                if ((placed & (1u << i)) != 0u) continue;
+                const int p = sh_parent[i];
+                if (p < 0 || ((placed & (1u << p)) != 0u)) {
+                    sh_topo[out_pos++] = i;
+                    placed |= (1u << i);
+                }
+            }
+        }
+        for (int i = 0; i < m_tok && out_pos < m_tok; ++i) {
+            if ((placed & (1u << i)) == 0u) {
+                sh_topo[out_pos++] = i;
+                placed |= (1u << i);
+            }
+        }
+        for (int i = 0; i < m_tok; ++i) {
+            const int64_t h_idx = (bs_tree_base + i) * num_v_heads + hv;
+            const float a_val = gdn_load_typed(a_tree, h_idx, a_dtype);
+            const float b_val = gdn_load_typed(b_tree, h_idx, b_dtype);
+            sh_g[i] = neg_exp_alog * gdn_softplus(a_val + dt_val);
+            sh_beta[i] = 1.0f / (1.0f + expf(-b_val));
+        }
+        for (int t = 0; t < m_tok; ++t) {
+            const int i = sh_topo[t];
+            const int p = sh_parent[i];
+            const uint32_t p_anc = (p >= 0 && p < m_tok) ? sh_anc_mask[p] : 0u;
+            sh_sanc_mask[i] = p_anc;
+            sh_anc_mask[i] = p_anc | (1u << i);
+            sh_log_g[i] = ((p >= 0 && p < m_tok) ? sh_log_g[p] : 0.0f) + sh_g[i];
+        }
+        int alen = 0;
+        if (accept_path_t != nullptr && accept_stride > 0) {
+            const int64_t a_off =
+                (accept_is_batched != 0) ? (static_cast<int64_t>(bs) * accept_stride) : 0;
+            const int lim = (accept_stride < 32) ? accept_stride : 32;
+            for (int k = 0; k < lim; ++k) {
+                const int node = accept_path_t[a_off + k];
+                if (node < 0 || node >= m_tok) break;
+                sh_accept[alen++] = node;
+            }
+        }
+        sh_accept_len = alen;
     }
     __syncthreads();
 
+    // 1. Load recurrent state S_0 ONCE from HBM into s_reg[32] and fold pending ReplaySSM tape.
     const int row0 = rg * 32;
     float s_reg[32];
+    gdn_load_ckpt_128<STATE_MODE>(
+        state_ckpt, state_row_scale, scale_dtype, head_slot, row0, col, s_reg);
 
-    auto replay_pending_tape = [&]() {
-        gdn_load_ckpt_128<STATE_MODE>(state_ckpt, state_row_scale, head_slot, row0, col, s_reg);
+    if (w_valid > 0) {
+        float* sh_tk = sh_A;
+        float* sh_tv = sh_A + 128;
+        float* sh_td = sh_A + 256;
         for (int t = 0; t < w_valid; ++t) {
             const int64_t tok_idx = bs_tape_base + t;
             const int64_t qkv_base = tok_idx * qkv_stride;
             if (rg == 0) {
                 const float kv = gdn_load_typed(tape_qkv, qkv_base + k_head_off, tape_qkv_dtype);
                 const float vv = gdn_load_typed(tape_qkv, qkv_base + v_head_off, tape_qkv_dtype);
-                sh_k[col] = kv;
-                sh_v[col] = vv;
+                sh_tk[col] = kv;
+                sh_tv[col] = vv;
                 float k_sq = kv * kv;
                 #pragma unroll
                 for (int d = 16; d > 0; d >>= 1) {
@@ -2931,181 +3655,239 @@ gdn_tree_verify_fwht_i8_128_kernel(
                 const int64_t h_idx = tok_idx * num_v_heads + hv;
                 const float a_val = gdn_load_typed(tape_a, h_idx, tape_a_dtype);
                 const float b_val = gdn_load_typed(tape_b, h_idx, tape_b_dtype);
-                sh_decay = expf(neg_exp_alog * gdn_softplus(a_val + dt_val));
-                sh_beta = 1.0f / (1.0f + expf(-b_val));
+                sh_decay_t = expf(neg_exp_alog * gdn_softplus(a_val + dt_val));
+                sh_beta_t = 1.0f / (1.0f + expf(-b_val));
             }
             __syncthreads();
             if (rg == 0) {
-                sh_k[col] *= sh_reduce[0];
+                sh_tk[col] *= sh_reduce[0];
             }
             __syncthreads();
             if constexpr (IS_H2_FP8) {
                 if (tid < 32) {
-                    gdn_fwht_128_warp0(sh_k, lane);
-                    gdn_fwht_128_warp0(sh_v, lane);
+                    gdn_fwht_128_warp0(sh_tk, lane);
+                    gdn_fwht_128_warp0(sh_tv, lane);
                 }
                 __syncthreads();
             }
-            const float decay = sh_decay;
-            const float beta = sh_beta;
+            const float decay = sh_decay_t;
+            const float beta = sh_beta_t;
             float partial_kv = 0.0f;
             #pragma unroll
             for (int r = 0; r < 32; ++r) {
                 const float sv = s_reg[r] * decay;
                 s_reg[r] = sv;
-                partial_kv = fmaf(sv, sh_k[row0 + r], partial_kv);
+                partial_kv = fmaf(sv, sh_tk[row0 + r], partial_kv);
             }
             sh_buf[rg * 128 + col] = partial_kv;
             __syncthreads();
             if (rg == 0) {
                 const float kv_mem =
                     sh_buf[col] + sh_buf[128 + col] + sh_buf[256 + col] + sh_buf[384 + col];
-                sh_delta[col] = (sh_v[col] - kv_mem) * beta;
+                sh_td[col] = (sh_tv[col] - kv_mem) * beta;
             }
             __syncthreads();
-            const float delta_j = sh_delta[col];
+            const float delta_j = sh_td[col];
             #pragma unroll
             for (int r = 0; r < 32; ++r) {
-                s_reg[r] = fmaf(sh_k[row0 + r], delta_j, s_reg[r]);
+                s_reg[r] = fmaf(sh_tk[row0 + r], delta_j, s_reg[r]);
             }
             __syncthreads();
         }
-    };
+    }
 
-    auto step_tree_node = [&](int node_idx, bool emit_out) {
-        const int64_t tok_idx = bs_tree_base + node_idx;
-        const int64_t qkv_base = tok_idx * qkv_stride;
-        if (rg == 0) {
-            const float qv = emit_out ? gdn_load_typed(qkv_tree, qkv_base + q_head_off, qkv_dtype) : 0.0f;
-            const float kv = gdn_load_typed(qkv_tree, qkv_base + k_head_off, qkv_dtype);
-            const float vv = gdn_load_typed(qkv_tree, qkv_base + v_head_off, qkv_dtype);
-            sh_q[col] = qv;
-            sh_k[col] = kv;
-            sh_v[col] = vv;
-            float q_sq = qv * qv;
-            float k_sq = kv * kv;
+    // 2. Load & L2-normalize all Q_i into sh_B and K_i into sh_A across 16 warps in parallel.
+    for (int i = warp_id; i < m_tok; i += 16) {
+        const int64_t qkv_base = (bs_tree_base + i) * qkv_stride;
+        const int c0 = lane * 4;
+        const int64_t q_base = qkv_base + static_cast<int64_t>(hk) * 128 + c0;
+        const int64_t k_base = qkv_base + key_dim + static_cast<int64_t>(hk) * 128 + c0;
+
+        float q0 = gdn_load_typed(qkv_tree, q_base + 0, qkv_dtype);
+        float q1 = gdn_load_typed(qkv_tree, q_base + 1, qkv_dtype);
+        float q2 = gdn_load_typed(qkv_tree, q_base + 2, qkv_dtype);
+        float q3 = gdn_load_typed(qkv_tree, q_base + 3, qkv_dtype);
+
+        float k0 = gdn_load_typed(qkv_tree, k_base + 0, qkv_dtype);
+        float k1 = gdn_load_typed(qkv_tree, k_base + 1, qkv_dtype);
+        float k2 = gdn_load_typed(qkv_tree, k_base + 2, qkv_dtype);
+        float k3 = gdn_load_typed(qkv_tree, k_base + 3, qkv_dtype);
+
+        float q_sq = q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3;
+        float k_sq = k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3;
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            q_sq += __shfl_xor_sync(0xFFFFFFFFu, q_sq, d);
+            k_sq += __shfl_xor_sync(0xFFFFFFFFu, k_sq, d);
+        }
+        const float q_sc = rsqrtf(q_sq + 1e-6f) * 0.08838834764831845f;
+        const float k_sc = rsqrtf(k_sq + 1e-6f);
+        q0 *= q_sc; q1 *= q_sc; q2 *= q_sc; q3 *= q_sc;
+        k0 *= k_sc; k1 *= k_sc; k2 *= k_sc; k3 *= k_sc;
+
+        if constexpr (IS_H2_FP8) {
+            gdn_fwht_warp_4<16>(q0, q1, q2, q3, lane, 0.08838834764831845f);
+            gdn_fwht_warp_4<16>(k0, k1, k2, k3, lane, 0.08838834764831845f);
+        }
+        reinterpret_cast<float4*>(sh_B + i * 128)[lane] = make_float4(q0, q1, q2, q3);
+        reinterpret_cast<float4*>(sh_A + i * 128)[lane] = make_float4(k0, k1, k2, k3);
+    }
+    __syncthreads();
+
+    // 3. Build strict-ancestor Gram matrix sh_M[i, j] and ancestor QK matrix sh_QK[i, j].
+    const int total_pairs = m_tok * m_tok;
+    for (int idx = warp_id; idx < total_pairs; idx += 16) {
+        const int i = idx / m_tok;
+        const int j = idx - i * m_tok;
+        const uint32_t j_bit = 1u << j;
+        const bool is_anc = (sh_anc_mask[i] & j_bit) != 0u;
+        const bool is_sanc = (sh_sanc_mask[i] & j_bit) != 0u;
+        if (is_anc) {
+            const float4 qi = reinterpret_cast<const float4*>(sh_B + i * 128)[lane];
+            const float4 kj = reinterpret_cast<const float4*>(sh_A + j * 128)[lane];
+            float qk = qi.x * kj.x + qi.y * kj.y + qi.z * kj.z + qi.w * kj.w;
+            float kk = 0.0f;
+            if (is_sanc) {
+                const float4 ki = reinterpret_cast<const float4*>(sh_A + i * 128)[lane];
+                kk = ki.x * kj.x + ki.y * kj.y + ki.z * kj.z + ki.w * kj.w;
+            }
             #pragma unroll
             for (int d = 16; d > 0; d >>= 1) {
-                q_sq += __shfl_xor_sync(0xFFFFFFFFu, q_sq, d);
-                k_sq += __shfl_xor_sync(0xFFFFFFFFu, k_sq, d);
+                qk += __shfl_xor_sync(0xFFFFFFFFu, qk, d);
+                kk += __shfl_xor_sync(0xFFFFFFFFu, kk, d);
             }
             if (lane == 0) {
-                sh_reduce[warp_id] = q_sq;
-                sh_reduce[4 + warp_id] = k_sq;
+                const float coeff = sh_beta[j] * expf(sh_log_g[i] - sh_log_g[j]);
+                sh_QK[i * 32 + j] = coeff * qk;
+                sh_M[i * 32 + j] = is_sanc ? (coeff * kk) : 0.0f;
             }
+        } else if (lane == 0) {
+            sh_QK[i * 32 + j] = 0.0f;
+            sh_M[i * 32 + j] = 0.0f;
         }
-        __syncthreads();
-        if (tid == 0) {
-            const float tot_q = sh_reduce[0] + sh_reduce[1] + sh_reduce[2] + sh_reduce[3];
-            const float tot_k = sh_reduce[4] + sh_reduce[5] + sh_reduce[6] + sh_reduce[7];
-            sh_reduce[0] = rsqrtf(tot_q + 1e-6f) * 0.08838834764831845f;
-            sh_reduce[1] = rsqrtf(tot_k + 1e-6f);
-            const int64_t h_idx = tok_idx * num_v_heads + hv;
-            const float a_val = gdn_load_typed(a_tree, h_idx, a_dtype);
-            const float b_val = gdn_load_typed(b_tree, h_idx, b_dtype);
-            sh_decay = expf(neg_exp_alog * gdn_softplus(a_val + dt_val));
-            sh_beta = 1.0f / (1.0f + expf(-b_val));
-        }
-        __syncthreads();
-        if (rg == 0) {
-            sh_q[col] *= sh_reduce[0];
-            sh_k[col] *= sh_reduce[1];
-        }
-        __syncthreads();
-        if constexpr (IS_H2_FP8) {
-            if (tid < 32) {
-                gdn_fwht_128_warp0(sh_k, lane);
-                gdn_fwht_128_warp0(sh_v, lane);
-                if (emit_out) {
-                    gdn_fwht_128_warp0(sh_q, lane);
-                }
-            }
-            __syncthreads();
-        }
+    }
+    __syncthreads();
 
-        const float decay = sh_decay;
-        const float beta = sh_beta;
-        float partial_kv = 0.0f;
+    // 4a. Compute sh_B[i] <- G_{0->i} * (S_0^T q_i) directly from register-resident s_reg[32].
+    for (int i = 0; i < m_tok; ++i) {
+        const float* qi = sh_B + i * 128;
+        float acc = 0.0f;
         #pragma unroll
         for (int r = 0; r < 32; ++r) {
-            const float sv = s_reg[r] * decay;
-            s_reg[r] = sv;
-            partial_kv = fmaf(sv, sh_k[row0 + r], partial_kv);
+            acc = fmaf(s_reg[r], qi[row0 + r], acc);
         }
-        sh_buf[rg * 128 + col] = partial_kv;
+        sh_buf[rg * 128 + col] = acc;
         __syncthreads();
         if (rg == 0) {
-            const float kv_mem =
+            const float sq =
                 sh_buf[col] + sh_buf[128 + col] + sh_buf[256 + col] + sh_buf[384 + col];
-            sh_delta[col] = (sh_v[col] - kv_mem) * beta;
+            sh_B[i * 128 + col] = expf(sh_log_g[i]) * sq;
         }
         __syncthreads();
+    }
 
-        const float delta_j = sh_delta[col];
-        float partial_out = 0.0f;
+    // 4b. Compute sh_A[i] <- V_i - G_{0->i} * (S_0^T k_i) directly from register-resident s_reg[32].
+    for (int i = 0; i < m_tok; ++i) {
+        const float* ki = sh_A + i * 128;
+        float acc = 0.0f;
         #pragma unroll
         for (int r = 0; r < 32; ++r) {
-            const float s_new = fmaf(sh_k[row0 + r], delta_j, s_reg[r]);
-            s_reg[r] = s_new;
-            if (emit_out) {
-                partial_out = fmaf(s_new, sh_q[row0 + r], partial_out);
-            }
+            acc = fmaf(s_reg[r], ki[row0 + r], acc);
         }
-        if (!emit_out) {
-            __syncthreads();
-            return;
-        }
-        sh_buf[rg * 128 + col] = partial_out;
-        __syncthreads();
-
-        if (rg == 0) {
-            sh_delta[col] =
-                sh_buf[col] + sh_buf[128 + col] + sh_buf[256 + col] + sh_buf[384 + col];
-        }
+        sh_buf[rg * 128 + col] = acc;
         __syncthreads();
         if constexpr (IS_H2_FP8) {
+            if (rg == 0) {
+                const int64_t v_off = (bs_tree_base + i) * qkv_stride + v_head_off;
+                const float sk =
+                    sh_buf[col] + sh_buf[128 + col] + sh_buf[256 + col] + sh_buf[384 + col];
+                sh_A[i * 128 + col] = expf(sh_log_g[i]) * sk;
+                sh_buf[col] = gdn_load_typed(qkv_tree, v_off, qkv_dtype);
+            }
+            __syncthreads();
             if (tid < 32) {
-                // Un-conjugate output: o = H_128 o_hat.
-                gdn_fwht_128_warp0(sh_delta, lane);
+                gdn_fwht_128_warp0(sh_buf, lane);
+            }
+            __syncthreads();
+            if (rg == 0) {
+                sh_A[i * 128 + col] = sh_buf[col] - sh_A[i * 128 + col];
+            }
+            __syncthreads();
+        } else {
+            if (rg == 0) {
+                const int64_t v_off = (bs_tree_base + i) * qkv_stride + v_head_off;
+                const float sk =
+                    sh_buf[col] + sh_buf[128 + col] + sh_buf[256 + col] + sh_buf[384 + col];
+                const float vv = gdn_load_typed(qkv_tree, v_off, qkv_dtype);
+                sh_A[i * 128 + col] = vv - expf(sh_log_g[i]) * sk;
             }
             __syncthreads();
         }
+    }
 
-        // Fused RMSNormGated(out_j, z_j)
-        if (rg == 0) {
-            const float out_j = sh_delta[col];
-            float out_sq = out_j * out_j;
-            #pragma unroll
-            for (int d = 16; d > 0; d >>= 1) {
-                out_sq += __shfl_xor_sync(0xFFFFFFFFu, out_sq, d);
+    // 5. Solve unit lower-triangular (I + M) U = R in topological order in SMEM (0 bank conflicts).
+    if (rg == 0) {
+        for (int t = 0; t < m_tok; ++t) {
+            const int i = sh_topo[t];
+            float acc = sh_A[i * 128 + col];
+            uint32_t mask = sh_sanc_mask[i];
+            while (mask != 0u) {
+                const int j = __ffs(static_cast<int>(mask)) - 1;
+                mask &= (mask - 1u);
+                acc = fmaf(-sh_M[i * 32 + j], sh_A[j * 128 + col], acc);
             }
-            if (lane == 0) {
-                sh_reduce[warp_id] = out_sq;
-            }
+            sh_A[i * 128 + col] = acc;
         }
-        __syncthreads();
-        if (tid == 0) {
-            const float tot = sh_reduce[0] + sh_reduce[1] + sh_reduce[2] + sh_reduce[3];
-            sh_inv_rms = rsqrtf(tot * 0.0078125f + norm_eps);
-        }
-        __syncthreads();
-        if (rg == 0) {
-            const int64_t z_off = tok_idx * val_dim + z_head_off;
-            const float zv = gdn_load_typed(z_tree, z_off, z_dtype);
-            sh_delta[col] = sh_delta[col] * sh_inv_rms * nw * gdn_silu(zv);
-        }
-        __syncthreads();
+    }
+    __syncthreads();
 
-        // Fused out_signs + FWHT + INT8 quantization for o_proj (warp 0).
-        if (tid < 32) {
+    // 6. Recover exact raw outputs O_i = G_{0->i}(S_0^T q_i) + sum_{j in anc(i)} QK[i,j] * U_j.
+    for (int i = rg; i < m_tok; i += 4) {
+        float acc = sh_B[i * 128 + col];
+        uint32_t mask = sh_anc_mask[i];
+        while (mask != 0u) {
+            const int j = __ffs(static_cast<int>(mask)) - 1;
+            mask &= (mask - 1u);
+            acc = fmaf(sh_QK[i * 32 + j], sh_A[j * 128 + col], acc);
+        }
+        sh_B[i * 128 + col] = acc;
+    }
+    __syncthreads();
+
+    // 7. Parallel 16-warp H2 un-conjugation + RMSNormGated + output emit.
+    for (int i = warp_id; i < m_tok; i += 16) {
+        const int c0 = lane * 4;
+        const float4 r = reinterpret_cast<const float4*>(sh_B + i * 128)[lane];
+        float v0 = r.x;
+        float v1 = r.y;
+        float v2 = r.z;
+        float v3 = r.w;
+        if constexpr (IS_H2_FP8) {
+            gdn_fwht_warp_4<16>(v0, v1, v2, v3, lane, 0.08838834764831845f);
+        }
+        float out_sq = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            out_sq += __shfl_xor_sync(0xFFFFFFFFu, out_sq, d);
+        }
+        const float inv_rms = rsqrtf(out_sq * 0.0078125f + norm_eps);
+        const int64_t tok_idx = bs_tree_base + i;
+        const int64_t z_base = tok_idx * val_dim + static_cast<int64_t>(hv) * 128 + c0;
+        v0 = v0 * inv_rms * gdn_load_typed(norm_w, c0 + 0, nw_dtype) *
+             gdn_silu(gdn_load_typed(z_tree, z_base + 0, z_dtype));
+        v1 = v1 * inv_rms * gdn_load_typed(norm_w, c0 + 1, nw_dtype) *
+             gdn_silu(gdn_load_typed(z_tree, z_base + 1, z_dtype));
+        v2 = v2 * inv_rms * gdn_load_typed(norm_w, c0 + 2, nw_dtype) *
+             gdn_silu(gdn_load_typed(z_tree, z_base + 2, z_dtype));
+        v3 = v3 * inv_rms * gdn_load_typed(norm_w, c0 + 3, nw_dtype) *
+             gdn_silu(gdn_load_typed(z_tree, z_base + 3, z_dtype));
+
+        if constexpr (EMIT_FWHT_I8) {
             const int64_t head_base = static_cast<int64_t>(hv) * 128;
-            const int c0 = lane * 4;
-            const float4 r = reinterpret_cast<const float4*>(sh_delta)[lane];
-            float v0 = r.x * static_cast<float>(out_signs[head_base + c0 + 0]);
-            float v1 = r.y * static_cast<float>(out_signs[head_base + c0 + 1]);
-            float v2 = r.z * static_cast<float>(out_signs[head_base + c0 + 2]);
-            float v3 = r.w * static_cast<float>(out_signs[head_base + c0 + 3]);
-
+            v0 *= static_cast<float>(out_signs[head_base + c0 + 0]);
+            v1 *= static_cast<float>(out_signs[head_base + c0 + 1]);
+            v2 *= static_cast<float>(out_signs[head_base + c0 + 2]);
+            v3 *= static_cast<float>(out_signs[head_base + c0 + 3]);
             const int64_t tok_head_slot = tok_idx * num_v_heads + hv;
             int8_t* dst_i8 = out_i8 + tok_head_slot * 128;
             if (out_sub64 != 0) {
@@ -3148,44 +3930,1224 @@ gdn_tree_verify_fwht_i8_128_kernel(
                     (static_cast<uint32_t>(static_cast<uint8_t>(q2)) << 16) |
                     (static_cast<uint32_t>(static_cast<uint8_t>(q3)) << 24);
             }
+        } else {
+            gdn_store_typed(out_ptr, z_base + 0, v0, qkv_dtype);
+            gdn_store_typed(out_ptr, z_base + 1, v1, qkv_dtype);
+            gdn_store_typed(out_ptr, z_base + 2, v2, qkv_dtype);
+            gdn_store_typed(out_ptr, z_base + 3, v3, qkv_dtype);
         }
-        __syncthreads();
-    };
+    }
 
-    // Initialize registers to post-tape root state (cur_node == -1).
-    replay_pending_tape();
-    int cur_node = -1;
-
-    for (int m = 0; m < m_tok; ++m) {
-        const int p = sh_parent[m];
-        if (p != cur_node) {
-            if (tid == 0) {
-                int len = 0;
-                int cur = p;
-                while (cur >= 0 && len < 16) {
-                    sh_path[len++] = cur;
-                    cur = sh_parent[cur];
-                }
-                // Reverse into root -> p order.
-                for (int i = 0; i < (len >> 1); ++i) {
-                    const int tmp = sh_path[i];
-                    sh_path[i] = sh_path[len - 1 - i];
-                    sh_path[len - 1 - i] = tmp;
-                }
-                sh_path_len = len;
-            }
+    // 8. Optional single-pass in-place commit of accepted path using closed-form U and s_reg[32].
+    if constexpr (!EMIT_FWHT_I8) {
+        if (sh_accept_len > 0) {
             __syncthreads();
-            replay_pending_tape();
-            const int plen = sh_path_len;
-            for (int k = 0; k < plen; ++k) {
-                step_tree_node(sh_path[k], false);
+            const int alen = sh_accept_len;
+            const int last_node = sh_accept[alen - 1];
+            const float g_root_last = expf(sh_log_g[last_node]);
+            #pragma unroll
+            for (int r = 0; r < 32; ++r) {
+                s_reg[r] *= g_root_last;
             }
-            cur_node = p;
+            for (int p_idx = 0; p_idx < alen; ++p_idx) {
+                const int j = sh_accept[p_idx];
+                if (tid < 32) {
+                    const int64_t k_base =
+                        (bs_tree_base + j) * qkv_stride + key_dim +
+                        static_cast<int64_t>(hk) * 128 + lane * 4;
+                    float k0 = gdn_load_typed(qkv_tree, k_base + 0, qkv_dtype);
+                    float k1 = gdn_load_typed(qkv_tree, k_base + 1, qkv_dtype);
+                    float k2 = gdn_load_typed(qkv_tree, k_base + 2, qkv_dtype);
+                    float k3 = gdn_load_typed(qkv_tree, k_base + 3, qkv_dtype);
+                    float k_sq = k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3;
+                    #pragma unroll
+                    for (int d = 16; d > 0; d >>= 1) {
+                        k_sq += __shfl_xor_sync(0xFFFFFFFFu, k_sq, d);
+                    }
+                    const float k_sc = rsqrtf(k_sq + 1e-6f);
+                    k0 *= k_sc; k1 *= k_sc; k2 *= k_sc; k3 *= k_sc;
+                    if constexpr (IS_H2_FP8) {
+                        gdn_fwht_warp_4<16>(k0, k1, k2, k3, lane, 0.08838834764831845f);
+                    }
+                    reinterpret_cast<float4*>(sh_buf)[lane] = make_float4(k0, k1, k2, k3);
+                }
+                __syncthreads();
+                const float coeff = sh_beta[j] * expf(sh_log_g[last_node] - sh_log_g[j]);
+                const float dj = sh_A[j * 128 + col] * coeff;
+                #pragma unroll
+                for (int r = 0; r < 32; ++r) {
+                    s_reg[r] = fmaf(sh_buf[row0 + r], dj, s_reg[r]);
+                }
+                __syncthreads();
+            }
+            const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(state_ckpt);
+            const uint32_t sr_seed =
+                (static_cast<uint32_t>((ptr_bits >> 6) ^ (ptr_bits >> 34)) * 0x9e3779b1u) ^
+                (static_cast<uint32_t>(bs) * 0x85ebca6bu) ^
+                (static_cast<uint32_t>(hv) << 14);
+            gdn_store_ckpt_128<STATE_MODE>(
+                state_ckpt, state_row_scale, scale_dtype, head_slot, rg, row0, col, lane,
+                sh_buf, pace_clip_alpha, expf(sh_g[last_node]), 0, sr_seed, s_reg);
         }
-        step_tree_node(m, true);
-        cur_node = m;
     }
     gdn_pdl_trigger();
+}
+
+// General Single-Pass Closed-Form TreeWY + Bole Verifier for head_k_dim <= 128, head_v_dim <= 128.
+// Grid: (num_v_heads, batch_sz), Block: 512 threads (4 row-groups x 128 cols). Zero stack spills.
+__global__ void __launch_bounds__(512, 1)
+gdn_treewy_verify_general_kernel(
+    const void* __restrict__ qkv_tree,
+    const void* __restrict__ z_tree,
+    const void* __restrict__ a_tree,
+    const void* __restrict__ b_tree,
+    const void* __restrict__ A_log,
+    const void* __restrict__ dt_bias,
+    const void* __restrict__ norm_w,
+    void* __restrict__ state_ckpt,
+    void* __restrict__ state_row_scale,
+    const void* __restrict__ tape_qkv,
+    const void* __restrict__ tape_a,
+    const void* __restrict__ tape_b,
+    const int32_t* __restrict__ tape_len_t,
+    const int32_t* __restrict__ parent_idx_t,
+    const int32_t* __restrict__ accept_path_t,
+    void* __restrict__ out_ptr,
+    int m_tok,
+    int tape_cap,
+    int accept_stride,
+    int accept_is_batched,
+    int num_k_heads,
+    int num_v_heads,
+    int head_k_dim,
+    int head_v_dim,
+    int state_mode,
+    int qkv_dtype,
+    int z_dtype,
+    int a_dtype,
+    int b_dtype,
+    int tape_qkv_dtype,
+    int tape_a_dtype,
+    int tape_b_dtype,
+    int alog_dtype,
+    int dt_dtype,
+    int nw_dtype,
+    int scale_dtype,
+    float norm_eps,
+    float pace_clip_alpha) {
+    const int hv = static_cast<int>(blockIdx.x);
+    const int bs = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int rg = tid >> 7;
+    const int col = tid & 127;
+    const int warp_id = tid >> 5;
+    const int warp_in_rg = col >> 5;
+    const int lane = tid & 31;
+
+    const int kv_repeat = num_v_heads / num_k_heads;
+    const int hk = hv / kv_repeat;
+
+    const int64_t key_dim = static_cast<int64_t>(num_k_heads) * head_k_dim;
+    const int64_t val_dim = static_cast<int64_t>(num_v_heads) * head_v_dim;
+    const int64_t qkv_stride = key_dim * 2 + val_dim;
+    const int64_t head_slot = static_cast<int64_t>(bs) * num_v_heads + hv;
+    const int64_t bs_tape_base = static_cast<int64_t>(bs) * tape_cap;
+    const int64_t bs_tree_base = static_cast<int64_t>(bs) * m_tok;
+    const bool is_h2_fp8 = (state_mode == GDN_STATE_H2_FP8);
+    const bool use_fwht = is_h2_fp8 && (head_k_dim == head_v_dim) &&
+                          (head_k_dim == 32 || head_k_dim == 64 || head_k_dim == 128);
+
+    __shared__ float sh_A[32 * 128];
+    __shared__ float sh_B[32 * 128];
+    __shared__ float sh_M[32 * 32];
+    __shared__ float sh_QK[32 * 32];
+    __shared__ float sh_buf[4 * 128];
+    __shared__ float sh_g[32];
+    __shared__ float sh_log_g[32];
+    __shared__ float sh_beta[32];
+    __shared__ float sh_reduce[8];
+    __shared__ int sh_parent[32];
+    __shared__ int sh_topo[32];
+    __shared__ uint32_t sh_anc_mask[32];
+    __shared__ uint32_t sh_sanc_mask[32];
+    __shared__ int sh_accept[32];
+    __shared__ int sh_accept_len;
+    __shared__ float sh_decay_t;
+    __shared__ float sh_beta_t;
+
+    if (tid < m_tok && tid < 32) {
+        sh_parent[tid] = parent_idx_t[tid];
+    }
+    int w_valid = (tape_len_t != nullptr && tape_cap > 0) ? tape_len_t[bs] : 0;
+    if (w_valid < 0) w_valid = 0;
+    if (w_valid > tape_cap) w_valid = tape_cap;
+
+    float neg_exp_alog = 0.0f;
+    float dt_val = 0.0f;
+    __syncthreads();
+
+    if (tid == 0) {
+        neg_exp_alog = -expf(gdn_load_typed(A_log, hv, alog_dtype));
+        dt_val = gdn_load_typed(dt_bias, hv, dt_dtype);
+        uint32_t placed = 0u;
+        int out_pos = 0;
+        for (int pass = 0; pass < m_tok && out_pos < m_tok; ++pass) {
+            for (int i = 0; i < m_tok; ++i) {
+                if ((placed & (1u << i)) != 0u) continue;
+                const int p = sh_parent[i];
+                if (p < 0 || ((placed & (1u << p)) != 0u)) {
+                    sh_topo[out_pos++] = i;
+                    placed |= (1u << i);
+                }
+            }
+        }
+        for (int i = 0; i < m_tok && out_pos < m_tok; ++i) {
+            if ((placed & (1u << i)) == 0u) {
+                sh_topo[out_pos++] = i;
+                placed |= (1u << i);
+            }
+        }
+        for (int i = 0; i < m_tok; ++i) {
+            const int64_t h_idx = (bs_tree_base + i) * num_v_heads + hv;
+            const float a_val = gdn_load_typed(a_tree, h_idx, a_dtype);
+            const float b_val = gdn_load_typed(b_tree, h_idx, b_dtype);
+            sh_g[i] = neg_exp_alog * gdn_softplus(a_val + dt_val);
+            sh_beta[i] = 1.0f / (1.0f + expf(-b_val));
+        }
+        for (int t = 0; t < m_tok; ++t) {
+            const int i = sh_topo[t];
+            const int p = sh_parent[i];
+            const uint32_t p_anc = (p >= 0 && p < m_tok) ? sh_anc_mask[p] : 0u;
+            sh_sanc_mask[i] = p_anc;
+            sh_anc_mask[i] = p_anc | (1u << i);
+            sh_log_g[i] = ((p >= 0 && p < m_tok) ? sh_log_g[p] : 0.0f) + sh_g[i];
+        }
+        int alen = 0;
+        if (accept_path_t != nullptr && accept_stride > 0) {
+            const int64_t a_off =
+                (accept_is_batched != 0) ? (static_cast<int64_t>(bs) * accept_stride) : 0;
+            const int lim = (accept_stride < 32) ? accept_stride : 32;
+            for (int k = 0; k < lim; ++k) {
+                const int node = accept_path_t[a_off + k];
+                if (node < 0 || node >= m_tok) break;
+                sh_accept[alen++] = node;
+            }
+        }
+        sh_accept_len = alen;
+    }
+    __syncthreads();
+
+    // Load S_0 ONCE from HBM into s_reg[32].
+    const int row0 = rg * 32;
+    const int64_t s_head_off = head_slot * static_cast<int64_t>(head_k_dim) * head_v_dim;
+    const int64_t sc_head_base = head_slot * head_k_dim;
+    float s_reg[32];
+    #pragma unroll
+    for (int r = 0; r < 32; ++r) {
+        const int row_idx = row0 + r;
+        float sv = 0.0f;
+        if (row_idx < head_k_dim && col < head_v_dim) {
+            const int64_t pos = static_cast<int64_t>(row_idx) * head_v_dim + col;
+            if (state_mode == GDN_STATE_H2_FP8) {
+                const uint8_t* s_fp8 = reinterpret_cast<const uint8_t*>(state_ckpt) + s_head_off;
+                const float rsc = gdn_load_typed(state_row_scale, sc_head_base + row_idx, scale_dtype);
+                sv = gdn_e4m3fn_to_f32(s_fp8[pos]) * rsc;
+            } else if (state_mode == GDN_STATE_BF16_SR) {
+                const __nv_bfloat16* s_bf16 =
+                    reinterpret_cast<const __nv_bfloat16*>(state_ckpt) + s_head_off;
+                sv = __bfloat162float(s_bf16[pos]);
+            } else {
+                const float* s_f32 = reinterpret_cast<const float*>(state_ckpt) + s_head_off;
+                sv = s_f32[pos];
+            }
+        }
+        s_reg[r] = sv;
+    }
+
+    auto fwht_vec_warp0 = [&](float* vec) {
+        if (head_k_dim == 128) {
+            gdn_fwht_128_warp0(vec, lane);
+        } else if (head_k_dim == 64) {
+            gdn_fwht_64_warp0(vec, lane);
+        } else if (head_k_dim == 32) {
+            gdn_fwht_32_warp0(vec, lane);
+        }
+    };
+
+    if (w_valid > 0) {
+        float* sh_tk = sh_A;
+        float* sh_tv = sh_A + 128;
+        float* sh_td = sh_A + 256;
+        for (int t = 0; t < w_valid; ++t) {
+            const int64_t tok_idx = bs_tape_base + t;
+            const int64_t qkv_base = tok_idx * qkv_stride;
+            if (rg == 0) {
+                const float kv = (col < head_k_dim)
+                    ? gdn_load_typed(tape_qkv, qkv_base + key_dim + static_cast<int64_t>(hk) * head_k_dim + col, tape_qkv_dtype)
+                    : 0.0f;
+                const float vv = (col < head_v_dim)
+                    ? gdn_load_typed(tape_qkv, qkv_base + key_dim * 2 + static_cast<int64_t>(hv) * head_v_dim + col, tape_qkv_dtype)
+                    : 0.0f;
+                sh_tk[col] = kv;
+                sh_tv[col] = vv;
+                float k_sq = kv * kv;
+                #pragma unroll
+                for (int d = 16; d > 0; d >>= 1) {
+                    k_sq += __shfl_xor_sync(0xFFFFFFFFu, k_sq, d);
+                }
+                if (lane == 0) sh_reduce[warp_id] = k_sq;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                const float tot_k = sh_reduce[0] + sh_reduce[1] + sh_reduce[2] + sh_reduce[3];
+                sh_reduce[0] = rsqrtf(tot_k + 1e-6f);
+                const int64_t h_idx = tok_idx * num_v_heads + hv;
+                const float a_val = gdn_load_typed(tape_a, h_idx, tape_a_dtype);
+                const float b_val = gdn_load_typed(tape_b, h_idx, tape_b_dtype);
+                sh_decay_t = expf(neg_exp_alog * gdn_softplus(a_val + dt_val));
+                sh_beta_t = 1.0f / (1.0f + expf(-b_val));
+            }
+            __syncthreads();
+            if (rg == 0) sh_tk[col] *= sh_reduce[0];
+            __syncthreads();
+            if (use_fwht && tid < 32) {
+                fwht_vec_warp0(sh_tk);
+                fwht_vec_warp0(sh_tv);
+            }
+            __syncthreads();
+            const float decay = sh_decay_t;
+            const float beta = sh_beta_t;
+            float partial_kv = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 32; ++r) {
+                const float sv = s_reg[r] * decay;
+                s_reg[r] = sv;
+                partial_kv = fmaf(sv, sh_tk[row0 + r], partial_kv);
+            }
+            sh_buf[rg * 128 + col] = partial_kv;
+            __syncthreads();
+            if (rg == 0) {
+                const float kv_mem =
+                    sh_buf[col] + sh_buf[128 + col] + sh_buf[256 + col] + sh_buf[384 + col];
+                sh_td[col] = (col < head_v_dim) ? ((sh_tv[col] - kv_mem) * beta) : 0.0f;
+            }
+            __syncthreads();
+            const float delta_j = sh_td[col];
+            #pragma unroll
+            for (int r = 0; r < 32; ++r) {
+                if (row0 + r < head_k_dim && col < head_v_dim) {
+                    s_reg[r] = fmaf(sh_tk[row0 + r], delta_j, s_reg[r]);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // Load Q_i into sh_B and K_i into sh_A (zero-padded to 128).
+    const float inv_sqrt_dk = rsqrtf(static_cast<float>(head_k_dim));
+    for (int i = warp_id; i < m_tok; i += 16) {
+        const int64_t qkv_base = (bs_tree_base + i) * qkv_stride;
+        const int c0 = lane * 4;
+        float q0 = (c0 + 0 < head_k_dim) ? gdn_load_typed(qkv_tree, qkv_base + static_cast<int64_t>(hk) * head_k_dim + c0 + 0, qkv_dtype) : 0.0f;
+        float q1 = (c0 + 1 < head_k_dim) ? gdn_load_typed(qkv_tree, qkv_base + static_cast<int64_t>(hk) * head_k_dim + c0 + 1, qkv_dtype) : 0.0f;
+        float q2 = (c0 + 2 < head_k_dim) ? gdn_load_typed(qkv_tree, qkv_base + static_cast<int64_t>(hk) * head_k_dim + c0 + 2, qkv_dtype) : 0.0f;
+        float q3 = (c0 + 3 < head_k_dim) ? gdn_load_typed(qkv_tree, qkv_base + static_cast<int64_t>(hk) * head_k_dim + c0 + 3, qkv_dtype) : 0.0f;
+
+        float k0 = (c0 + 0 < head_k_dim) ? gdn_load_typed(qkv_tree, qkv_base + key_dim + static_cast<int64_t>(hk) * head_k_dim + c0 + 0, qkv_dtype) : 0.0f;
+        float k1 = (c0 + 1 < head_k_dim) ? gdn_load_typed(qkv_tree, qkv_base + key_dim + static_cast<int64_t>(hk) * head_k_dim + c0 + 1, qkv_dtype) : 0.0f;
+        float k2 = (c0 + 2 < head_k_dim) ? gdn_load_typed(qkv_tree, qkv_base + key_dim + static_cast<int64_t>(hk) * head_k_dim + c0 + 2, qkv_dtype) : 0.0f;
+        float k3 = (c0 + 3 < head_k_dim) ? gdn_load_typed(qkv_tree, qkv_base + key_dim + static_cast<int64_t>(hk) * head_k_dim + c0 + 3, qkv_dtype) : 0.0f;
+
+        float q_sq = q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3;
+        float k_sq = k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3;
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            q_sq += __shfl_xor_sync(0xFFFFFFFFu, q_sq, d);
+            k_sq += __shfl_xor_sync(0xFFFFFFFFu, k_sq, d);
+        }
+        const float q_sc = rsqrtf(q_sq + 1e-6f) * inv_sqrt_dk;
+        const float k_sc = rsqrtf(k_sq + 1e-6f);
+        reinterpret_cast<float4*>(sh_B + i * 128)[lane] = make_float4(q0 * q_sc, q1 * q_sc, q2 * q_sc, q3 * q_sc);
+        reinterpret_cast<float4*>(sh_A + i * 128)[lane] = make_float4(k0 * k_sc, k1 * k_sc, k2 * k_sc, k3 * k_sc);
+        if (use_fwht) {
+            __syncwarp();
+            fwht_vec_warp0(sh_B + i * 128);
+            fwht_vec_warp0(sh_A + i * 128);
+        }
+    }
+    __syncthreads();
+
+    // Form sh_M and sh_QK across 16 warps in parallel.
+    const int total_pairs = m_tok * m_tok;
+    for (int idx = warp_id; idx < total_pairs; idx += 16) {
+        const int i = idx / m_tok;
+        const int j = idx - i * m_tok;
+        const uint32_t j_bit = 1u << j;
+        const bool is_anc = (sh_anc_mask[i] & j_bit) != 0u;
+        const bool is_sanc = (sh_sanc_mask[i] & j_bit) != 0u;
+        if (is_anc) {
+            const float4 qi = reinterpret_cast<const float4*>(sh_B + i * 128)[lane];
+            const float4 kj = reinterpret_cast<const float4*>(sh_A + j * 128)[lane];
+            float qk = qi.x * kj.x + qi.y * kj.y + qi.z * kj.z + qi.w * kj.w;
+            float kk = 0.0f;
+            if (is_sanc) {
+                const float4 ki = reinterpret_cast<const float4*>(sh_A + i * 128)[lane];
+                kk = ki.x * kj.x + ki.y * kj.y + ki.z * kj.z + ki.w * kj.w;
+            }
+            #pragma unroll
+            for (int d = 16; d > 0; d >>= 1) {
+                qk += __shfl_xor_sync(0xFFFFFFFFu, qk, d);
+                kk += __shfl_xor_sync(0xFFFFFFFFu, kk, d);
+            }
+            if (lane == 0) {
+                const float coeff = sh_beta[j] * expf(sh_log_g[i] - sh_log_g[j]);
+                sh_QK[i * 32 + j] = coeff * qk;
+                sh_M[i * 32 + j] = is_sanc ? (coeff * kk) : 0.0f;
+            }
+        } else if (lane == 0) {
+            sh_QK[i * 32 + j] = 0.0f;
+            sh_M[i * 32 + j] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    // Compute G_{0->i} * (S_0^T q_i) into sh_B[i].
+    for (int i = 0; i < m_tok; ++i) {
+        const float* qi = sh_B + i * 128;
+        float acc = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            acc = fmaf(s_reg[r], qi[row0 + r], acc);
+        }
+        sh_buf[rg * 128 + col] = acc;
+        __syncthreads();
+        if (rg == 0) {
+            const float sq =
+                sh_buf[col] + sh_buf[128 + col] + sh_buf[256 + col] + sh_buf[384 + col];
+            sh_B[i * 128 + col] = (col < head_v_dim) ? (expf(sh_log_g[i]) * sq) : 0.0f;
+        }
+        __syncthreads();
+    }
+
+    // Compute V_i - G_{0->i} * (S_0^T k_i) into sh_A[i].
+    for (int i = 0; i < m_tok; ++i) {
+        const float* ki = sh_A + i * 128;
+        float acc = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            acc = fmaf(s_reg[r], ki[row0 + r], acc);
+        }
+        sh_buf[rg * 128 + col] = acc;
+        __syncthreads();
+        if (rg == 0) {
+            const float sk =
+                sh_buf[col] + sh_buf[128 + col] + sh_buf[256 + col] + sh_buf[384 + col];
+            sh_A[i * 128 + col] = (col < head_v_dim) ? (expf(sh_log_g[i]) * sk) : 0.0f;
+            sh_buf[col] = (col < head_v_dim)
+                ? gdn_load_typed(qkv_tree, (bs_tree_base + i) * qkv_stride + key_dim * 2 + static_cast<int64_t>(hv) * head_v_dim + col, qkv_dtype)
+                : 0.0f;
+        }
+        __syncthreads();
+        if (use_fwht && tid < 32) {
+            fwht_vec_warp0(sh_buf);
+        }
+        __syncthreads();
+        if (rg == 0) {
+            sh_A[i * 128 + col] = (col < head_v_dim) ? (sh_buf[col] - sh_A[i * 128 + col]) : 0.0f;
+        }
+        __syncthreads();
+    }
+
+    // Forward substitution (I + M) U = R in topological order.
+    if (rg == 0 && col < head_v_dim) {
+        for (int t = 0; t < m_tok; ++t) {
+            const int i = sh_topo[t];
+            float acc = sh_A[i * 128 + col];
+            uint32_t mask = sh_sanc_mask[i];
+            while (mask != 0u) {
+                const int j = __ffs(static_cast<int>(mask)) - 1;
+                mask &= (mask - 1u);
+                acc = fmaf(-sh_M[i * 32 + j], sh_A[j * 128 + col], acc);
+            }
+            sh_A[i * 128 + col] = acc;
+        }
+    }
+    __syncthreads();
+
+    // Recover outputs O_i into sh_B[i].
+    for (int i = rg; i < m_tok; i += 4) {
+        if (col < head_v_dim) {
+            float acc = sh_B[i * 128 + col];
+            uint32_t mask = sh_anc_mask[i];
+            while (mask != 0u) {
+                const int j = __ffs(static_cast<int>(mask)) - 1;
+                mask &= (mask - 1u);
+                acc = fmaf(sh_QK[i * 32 + j], sh_A[j * 128 + col], acc);
+            }
+            sh_B[i * 128 + col] = acc;
+        } else {
+            sh_B[i * 128 + col] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    const float inv_dv = 1.0f / static_cast<float>(head_v_dim);
+    for (int i = warp_id; i < m_tok; i += 16) {
+        if (use_fwht) {
+            fwht_vec_warp0(sh_B + i * 128);
+            __syncwarp();
+        }
+        const int c0 = lane * 4;
+        const float4 r = reinterpret_cast<const float4*>(sh_B + i * 128)[lane];
+        float v0 = (c0 + 0 < head_v_dim) ? r.x : 0.0f;
+        float v1 = (c0 + 1 < head_v_dim) ? r.y : 0.0f;
+        float v2 = (c0 + 2 < head_v_dim) ? r.z : 0.0f;
+        float v3 = (c0 + 3 < head_v_dim) ? r.w : 0.0f;
+        float out_sq = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            out_sq += __shfl_xor_sync(0xFFFFFFFFu, out_sq, d);
+        }
+        const float inv_rms = rsqrtf(out_sq * inv_dv + norm_eps);
+        const int64_t tok_idx = bs_tree_base + i;
+        const int64_t z_base = tok_idx * val_dim + static_cast<int64_t>(hv) * head_v_dim + c0;
+        if (c0 + 0 < head_v_dim) {
+            const float out0 = v0 * inv_rms * gdn_load_typed(norm_w, c0 + 0, nw_dtype) *
+                               gdn_silu(gdn_load_typed(z_tree, z_base + 0, z_dtype));
+            gdn_store_typed(out_ptr, z_base + 0, out0, qkv_dtype);
+        }
+        if (c0 + 1 < head_v_dim) {
+            const float out1 = v1 * inv_rms * gdn_load_typed(norm_w, c0 + 1, nw_dtype) *
+                               gdn_silu(gdn_load_typed(z_tree, z_base + 1, z_dtype));
+            gdn_store_typed(out_ptr, z_base + 1, out1, qkv_dtype);
+        }
+        if (c0 + 2 < head_v_dim) {
+            const float out2 = v2 * inv_rms * gdn_load_typed(norm_w, c0 + 2, nw_dtype) *
+                               gdn_silu(gdn_load_typed(z_tree, z_base + 2, z_dtype));
+            gdn_store_typed(out_ptr, z_base + 2, out2, qkv_dtype);
+        }
+        if (c0 + 3 < head_v_dim) {
+            const float out3 = v3 * inv_rms * gdn_load_typed(norm_w, c0 + 3, nw_dtype) *
+                               gdn_silu(gdn_load_typed(z_tree, z_base + 3, z_dtype));
+            gdn_store_typed(out_ptr, z_base + 3, out3, qkv_dtype);
+        }
+    }
+
+    // Optional in-place commit of accepted path.
+    if (sh_accept_len > 0) {
+        __syncthreads();
+        const int alen = sh_accept_len;
+        const int last_node = sh_accept[alen - 1];
+        const float g_root_last = expf(sh_log_g[last_node]);
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            s_reg[r] *= g_root_last;
+        }
+        for (int p_idx = 0; p_idx < alen; ++p_idx) {
+            const int j = sh_accept[p_idx];
+            if (tid < 32) {
+                const int64_t qkv_base = (bs_tree_base + j) * qkv_stride;
+                const int c0 = lane * 4;
+                float k0 = (c0 + 0 < head_k_dim) ? gdn_load_typed(qkv_tree, qkv_base + key_dim + static_cast<int64_t>(hk) * head_k_dim + c0 + 0, qkv_dtype) : 0.0f;
+                float k1 = (c0 + 1 < head_k_dim) ? gdn_load_typed(qkv_tree, qkv_base + key_dim + static_cast<int64_t>(hk) * head_k_dim + c0 + 1, qkv_dtype) : 0.0f;
+                float k2 = (c0 + 2 < head_k_dim) ? gdn_load_typed(qkv_tree, qkv_base + key_dim + static_cast<int64_t>(hk) * head_k_dim + c0 + 2, qkv_dtype) : 0.0f;
+                float k3 = (c0 + 3 < head_k_dim) ? gdn_load_typed(qkv_tree, qkv_base + key_dim + static_cast<int64_t>(hk) * head_k_dim + c0 + 3, qkv_dtype) : 0.0f;
+                float k_sq = k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3;
+                #pragma unroll
+                for (int d = 16; d > 0; d >>= 1) {
+                    k_sq += __shfl_xor_sync(0xFFFFFFFFu, k_sq, d);
+                }
+                const float k_sc = rsqrtf(k_sq + 1e-6f);
+                reinterpret_cast<float4*>(sh_buf)[lane] = make_float4(k0 * k_sc, k1 * k_sc, k2 * k_sc, k3 * k_sc);
+                if (use_fwht) {
+                    __syncwarp();
+                    fwht_vec_warp0(sh_buf);
+                }
+            }
+            __syncthreads();
+            const float coeff = sh_beta[j] * expf(sh_log_g[last_node] - sh_log_g[j]);
+            const float dj = (col < head_v_dim) ? (sh_A[j * 128 + col] * coeff) : 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 32; ++r) {
+                if (row0 + r < head_k_dim && col < head_v_dim) {
+                    s_reg[r] = fmaf(sh_buf[row0 + r], dj, s_reg[r]);
+                }
+            }
+            __syncthreads();
+        }
+        const float last_decay = expf(sh_g[last_node]);
+        if (state_mode == GDN_STATE_H2_FP8) {
+            uint8_t* s_fp8 = reinterpret_cast<uint8_t*>(state_ckpt) + s_head_off;
+            #pragma unroll
+            for (int r = 0; r < 32; ++r) {
+                const int row_idx = row0 + r;
+                float val = (row_idx < head_k_dim && col < head_v_dim) ? s_reg[r] : 0.0f;
+                if (pace_clip_alpha > 0.0f) {
+                    val = fmaxf(-pace_clip_alpha, fminf(pace_clip_alpha, val));
+                }
+                float sq = (col < head_v_dim) ? (val * val) : 0.0f;
+                float am = (col < head_v_dim) ? fabsf(val) : 0.0f;
+                #pragma unroll
+                for (int d = 16; d > 0; d >>= 1) {
+                    sq += __shfl_xor_sync(0xFFFFFFFFu, sq, d);
+                    am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, d));
+                }
+                if (lane == 0) {
+                    sh_buf[rg * 8 + warp_in_rg] = sq;
+                    sh_buf[rg * 8 + 4 + warp_in_rg] = am;
+                }
+                __syncthreads();
+                const float tot_sq =
+                    sh_buf[rg * 8 + 0] + sh_buf[rg * 8 + 1] + sh_buf[rg * 8 + 2] + sh_buf[rg * 8 + 3];
+                float row_amax = fmaxf(
+                    fmaxf(sh_buf[rg * 8 + 4], sh_buf[rg * 8 + 5]),
+                    fmaxf(sh_buf[rg * 8 + 6], sh_buf[rg * 8 + 7]));
+                if (pace_clip_alpha <= 0.0f) {
+                    const float row_rms = sqrtf(tot_sq * inv_dv);
+                    const float clip_lim = fmaxf(row_rms * (5.0f + 3.0f * last_decay), 1e-6f);
+                    if (row_amax > clip_lim) {
+                        val = fmaxf(-clip_lim, fminf(clip_lim, val));
+                        row_amax = clip_lim;
+                    }
+                }
+                const float row_scale = (row_amax > 1e-12f) ? (row_amax * (1.0f / 448.0f)) : 1.0f;
+                const float inv_scale = (row_amax > 1e-12f) ? (448.0f / row_amax) : 0.0f;
+                if (row_idx < head_k_dim && col < head_v_dim) {
+                    s_fp8[static_cast<int64_t>(row_idx) * head_v_dim + col] =
+                        gdn_f32_to_e4m3fn(val * inv_scale);
+                }
+                if (row_idx < head_k_dim && col == 0) {
+                    gdn_store_typed(state_row_scale, sc_head_base + row_idx, row_scale, scale_dtype);
+                }
+                __syncthreads();
+            }
+        } else if (state_mode == GDN_STATE_BF16_SR) {
+            __nv_bfloat16* s_bf16 = reinterpret_cast<__nv_bfloat16*>(state_ckpt) + s_head_off;
+            const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(state_ckpt);
+            const uint32_t sr_seed =
+                (static_cast<uint32_t>((ptr_bits >> 6) ^ (ptr_bits >> 34)) * 0x9e3779b1u) ^
+                (static_cast<uint32_t>(bs) * 0x85ebca6bu) ^
+                (static_cast<uint32_t>(hv) << 14);
+            #pragma unroll
+            for (int r = 0; r < 32; ++r) {
+                const int row_idx = row0 + r;
+                if (row_idx < head_k_dim && col < head_v_dim) {
+                    s_bf16[static_cast<int64_t>(row_idx) * head_v_dim + col] =
+                        gdn_bf16_sr_store(
+                            s_reg[r],
+                            sr_seed ^ (static_cast<uint32_t>(row_idx) << 7) ^ static_cast<uint32_t>(col));
+                }
+            }
+        } else {
+            float* s_f32 = reinterpret_cast<float*>(state_ckpt) + s_head_off;
+            #pragma unroll
+            for (int r = 0; r < 32; ++r) {
+                const int row_idx = row0 + r;
+                if (row_idx < head_k_dim && col < head_v_dim) {
+                    s_f32[static_cast<int64_t>(row_idx) * head_v_dim + col] = s_reg[r];
+                }
+            }
+        }
+    }
+    gdn_pdl_trigger();
+}
+
+// Lightweight companion commit kernel: commits accept_path[0..L-1] in-place to state (128x128).
+// Loads state ONCE into s_reg[32], steps ONLY accepted path nodes, writes back ONCE.
+template <int STATE_MODE>
+__global__ void __launch_bounds__(512, 1)
+gdn_treewy_commit_128_kernel(
+    const void* __restrict__ qkv_tree,
+    const void* __restrict__ a_tree,
+    const void* __restrict__ b_tree,
+    const void* __restrict__ A_log,
+    const void* __restrict__ dt_bias,
+    void* __restrict__ state_ptr,
+    void* __restrict__ state_row_scale,
+    const int32_t* __restrict__ accept_path_t,
+    int m_tok,
+    int accept_stride,
+    int accept_is_batched,
+    int num_k_heads,
+    int num_v_heads,
+    int qkv_dtype,
+    int a_dtype,
+    int b_dtype,
+    int alog_dtype,
+    int dt_dtype,
+    int scale_dtype,
+    float pace_clip_alpha) {
+    static constexpr bool IS_H2_FP8 = (STATE_MODE == GDN_STATE_H2_FP8);
+    const int hv = static_cast<int>(blockIdx.x);
+    const int bs = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int rg = tid >> 7;
+    const int col = tid & 127;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ int sh_accept[32];
+    __shared__ int sh_accept_len;
+    __shared__ float sh_k[128];
+    __shared__ float sh_v[128];
+    __shared__ float sh_buf[512];
+    __shared__ float sh_delta[128];
+    __shared__ float sh_reduce[8];
+    __shared__ float sh_decay;
+    __shared__ float sh_beta;
+
+    float neg_exp_alog = 0.0f;
+    float dt_val = 0.0f;
+    if (tid == 0) {
+        neg_exp_alog = -expf(gdn_load_typed(A_log, hv, alog_dtype));
+        dt_val = gdn_load_typed(dt_bias, hv, dt_dtype);
+        const int64_t a_off =
+            (accept_is_batched != 0) ? (static_cast<int64_t>(bs) * accept_stride) : 0;
+        const int lim = (accept_stride < 32) ? accept_stride : 32;
+        int alen = 0;
+        for (int k = 0; k < lim; ++k) {
+            const int node = accept_path_t[a_off + k];
+            if (node < 0 || node >= m_tok) break;
+            sh_accept[alen++] = node;
+        }
+        sh_accept_len = alen;
+    }
+    __syncthreads();
+    const int alen = sh_accept_len;
+    if (alen <= 0) {
+        return;
+    }
+
+    const int kv_repeat = num_v_heads / num_k_heads;
+    const int hk = hv / kv_repeat;
+    const int64_t key_dim = static_cast<int64_t>(num_k_heads) * 128;
+    const int64_t val_dim = static_cast<int64_t>(num_v_heads) * 128;
+    const int64_t qkv_stride = key_dim * 2 + val_dim;
+    const int64_t bs_tree_base = static_cast<int64_t>(bs) * m_tok;
+    const int64_t k_head_off = key_dim + static_cast<int64_t>(hk) * 128 + col;
+    const int64_t v_head_off = key_dim * 2 + static_cast<int64_t>(hv) * 128 + col;
+    const int64_t head_slot = static_cast<int64_t>(bs) * num_v_heads + hv;
+
+    const int row0 = rg * 32;
+    float s_reg[32];
+    gdn_load_ckpt_128<STATE_MODE>(
+        state_ptr, state_row_scale, scale_dtype, head_slot, row0, col, s_reg);
+
+    float last_decay = 1.0f;
+    for (int p = 0; p < alen; ++p) {
+        const int node = sh_accept[p];
+        const int64_t tok_idx = bs_tree_base + node;
+        const int64_t qkv_base = tok_idx * qkv_stride;
+        if (rg == 0) {
+            const float kv = gdn_load_typed(qkv_tree, qkv_base + k_head_off, qkv_dtype);
+            const float vv = gdn_load_typed(qkv_tree, qkv_base + v_head_off, qkv_dtype);
+            sh_k[col] = kv;
+            sh_v[col] = vv;
+            float k_sq = kv * kv;
+            #pragma unroll
+            for (int d = 16; d > 0; d >>= 1) {
+                k_sq += __shfl_xor_sync(0xFFFFFFFFu, k_sq, d);
+            }
+            if (lane == 0) sh_reduce[warp_id] = k_sq;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            const float tot_k = sh_reduce[0] + sh_reduce[1] + sh_reduce[2] + sh_reduce[3];
+            sh_reduce[0] = rsqrtf(tot_k + 1e-6f);
+            const int64_t h_idx = tok_idx * num_v_heads + hv;
+            const float a_val = gdn_load_typed(a_tree, h_idx, a_dtype);
+            const float b_val = gdn_load_typed(b_tree, h_idx, b_dtype);
+            sh_decay = expf(neg_exp_alog * gdn_softplus(a_val + dt_val));
+            sh_beta = 1.0f / (1.0f + expf(-b_val));
+        }
+        __syncthreads();
+        if (rg == 0) sh_k[col] *= sh_reduce[0];
+        __syncthreads();
+        if constexpr (IS_H2_FP8) {
+            if (tid < 32) {
+                gdn_fwht_128_warp0(sh_k, lane);
+                gdn_fwht_128_warp0(sh_v, lane);
+            }
+            __syncthreads();
+        }
+        const float decay = sh_decay;
+        const float beta = sh_beta;
+        last_decay = decay;
+
+        float partial_kv = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            const float sv = s_reg[r] * decay;
+            s_reg[r] = sv;
+            partial_kv = fmaf(sv, sh_k[row0 + r], partial_kv);
+        }
+        sh_buf[rg * 128 + col] = partial_kv;
+        __syncthreads();
+        if (rg == 0) {
+            const float kv_mem =
+                sh_buf[col] + sh_buf[128 + col] + sh_buf[256 + col] + sh_buf[384 + col];
+            sh_delta[col] = (sh_v[col] - kv_mem) * beta;
+        }
+        __syncthreads();
+        const float delta_j = sh_delta[col];
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            s_reg[r] = fmaf(sh_k[row0 + r], delta_j, s_reg[r]);
+        }
+        __syncthreads();
+    }
+
+    const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(state_ptr);
+    const uint32_t sr_seed =
+        (static_cast<uint32_t>((ptr_bits >> 6) ^ (ptr_bits >> 34)) * 0x9e3779b1u) ^
+        (static_cast<uint32_t>(bs) * 0x85ebca6bu) ^
+        (static_cast<uint32_t>(hv) << 14);
+    gdn_store_ckpt_128<STATE_MODE>(
+        state_ptr, state_row_scale, scale_dtype, head_slot, rg, row0, col, lane,
+        sh_buf, pace_clip_alpha, last_decay, 0, sr_seed, s_reg);
+    gdn_pdl_trigger();
+}
+
+// General in-place accepted-path commit kernel for head_k_dim <= 128, head_v_dim <= 128.
+// Loads state ONCE into s_reg[32], steps ONLY accept_path[0..L-1], writes back ONCE.
+__global__ void __launch_bounds__(512, 1)
+gdn_treewy_commit_general_kernel(
+    const void* __restrict__ qkv_tree,
+    const void* __restrict__ a_tree,
+    const void* __restrict__ b_tree,
+    const void* __restrict__ A_log,
+    const void* __restrict__ dt_bias,
+    void* __restrict__ state_ptr,
+    void* __restrict__ state_row_scale,
+    const int32_t* __restrict__ accept_path_t,
+    int m_tok,
+    int accept_stride,
+    int accept_is_batched,
+    int num_k_heads,
+    int num_v_heads,
+    int head_k_dim,
+    int head_v_dim,
+    int state_mode,
+    int qkv_dtype,
+    int a_dtype,
+    int b_dtype,
+    int alog_dtype,
+    int dt_dtype,
+    int scale_dtype,
+    float pace_clip_alpha) {
+    const int hv = static_cast<int>(blockIdx.x);
+    const int bs = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int rg = tid >> 7;
+    const int col = tid & 127;
+    const int warp_id = tid >> 5;
+    const int warp_in_rg = col >> 5;
+    const int lane = tid & 31;
+
+    __shared__ int sh_accept[32];
+    __shared__ int sh_accept_len;
+    __shared__ float sh_k[128];
+    __shared__ float sh_v[128];
+    __shared__ float sh_buf[512];
+    __shared__ float sh_delta[128];
+    __shared__ float sh_reduce[8];
+    __shared__ float sh_decay;
+    __shared__ float sh_beta;
+
+    float neg_exp_alog = 0.0f;
+    float dt_val = 0.0f;
+    if (tid == 0) {
+        neg_exp_alog = -expf(gdn_load_typed(A_log, hv, alog_dtype));
+        dt_val = gdn_load_typed(dt_bias, hv, dt_dtype);
+        const int64_t a_off =
+            (accept_is_batched != 0) ? (static_cast<int64_t>(bs) * accept_stride) : 0;
+        const int lim = (accept_stride < 32) ? accept_stride : 32;
+        int alen = 0;
+        for (int k = 0; k < lim; ++k) {
+            const int node = accept_path_t[a_off + k];
+            if (node < 0 || node >= m_tok) break;
+            sh_accept[alen++] = node;
+        }
+        sh_accept_len = alen;
+    }
+    __syncthreads();
+    const int alen = sh_accept_len;
+    if (alen <= 0) {
+        return;
+    }
+
+    const int kv_repeat = num_v_heads / num_k_heads;
+    const int hk = hv / kv_repeat;
+    const int64_t key_dim = static_cast<int64_t>(num_k_heads) * head_k_dim;
+    const int64_t val_dim = static_cast<int64_t>(num_v_heads) * head_v_dim;
+    const int64_t qkv_stride = key_dim * 2 + val_dim;
+    const int64_t bs_tree_base = static_cast<int64_t>(bs) * m_tok;
+    const int64_t head_slot = static_cast<int64_t>(bs) * num_v_heads + hv;
+    const int64_t s_head_off = head_slot * static_cast<int64_t>(head_k_dim) * head_v_dim;
+    const int64_t sc_head_base = head_slot * head_k_dim;
+    const bool use_fwht = (state_mode == GDN_STATE_H2_FP8) && (head_k_dim == head_v_dim) &&
+                          (head_k_dim == 32 || head_k_dim == 64 || head_k_dim == 128);
+
+    const int row0 = rg * 32;
+    float s_reg[32];
+    #pragma unroll
+    for (int r = 0; r < 32; ++r) {
+        const int row_idx = row0 + r;
+        float sv = 0.0f;
+        if (row_idx < head_k_dim && col < head_v_dim) {
+            const int64_t pos = static_cast<int64_t>(row_idx) * head_v_dim + col;
+            if (state_mode == GDN_STATE_H2_FP8) {
+                const uint8_t* s_fp8 = reinterpret_cast<const uint8_t*>(state_ptr) + s_head_off;
+                const float rsc = gdn_load_typed(state_row_scale, sc_head_base + row_idx, scale_dtype);
+                sv = gdn_e4m3fn_to_f32(s_fp8[pos]) * rsc;
+            } else if (state_mode == GDN_STATE_BF16_SR) {
+                const __nv_bfloat16* s_bf16 =
+                    reinterpret_cast<const __nv_bfloat16*>(state_ptr) + s_head_off;
+                sv = __bfloat162float(s_bf16[pos]);
+            } else {
+                const float* s_f32 = reinterpret_cast<const float*>(state_ptr) + s_head_off;
+                sv = s_f32[pos];
+            }
+        }
+        s_reg[r] = sv;
+    }
+
+    float last_decay = 1.0f;
+    for (int p = 0; p < alen; ++p) {
+        const int node = sh_accept[p];
+        const int64_t tok_idx = bs_tree_base + node;
+        const int64_t qkv_base = tok_idx * qkv_stride;
+        if (rg == 0) {
+            const float kv = (col < head_k_dim)
+                ? gdn_load_typed(qkv_tree, qkv_base + key_dim + static_cast<int64_t>(hk) * head_k_dim + col, qkv_dtype)
+                : 0.0f;
+            const float vv = (col < head_v_dim)
+                ? gdn_load_typed(qkv_tree, qkv_base + key_dim * 2 + static_cast<int64_t>(hv) * head_v_dim + col, qkv_dtype)
+                : 0.0f;
+            sh_k[col] = kv;
+            sh_v[col] = vv;
+            float k_sq = kv * kv;
+            #pragma unroll
+            for (int d = 16; d > 0; d >>= 1) {
+                k_sq += __shfl_xor_sync(0xFFFFFFFFu, k_sq, d);
+            }
+            if (lane == 0) sh_reduce[warp_id] = k_sq;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            const float tot_k = sh_reduce[0] + sh_reduce[1] + sh_reduce[2] + sh_reduce[3];
+            sh_reduce[0] = rsqrtf(tot_k + 1e-6f);
+            const int64_t h_idx = tok_idx * num_v_heads + hv;
+            const float a_val = gdn_load_typed(a_tree, h_idx, a_dtype);
+            const float b_val = gdn_load_typed(b_tree, h_idx, b_dtype);
+            sh_decay = expf(neg_exp_alog * gdn_softplus(a_val + dt_val));
+            sh_beta = 1.0f / (1.0f + expf(-b_val));
+        }
+        __syncthreads();
+        if (rg == 0) sh_k[col] *= sh_reduce[0];
+        __syncthreads();
+        if (use_fwht && tid < 32) {
+            if (head_k_dim == 128) {
+                gdn_fwht_128_warp0(sh_k, lane);
+                gdn_fwht_128_warp0(sh_v, lane);
+            } else if (head_k_dim == 64) {
+                gdn_fwht_64_warp0(sh_k, lane);
+                gdn_fwht_64_warp0(sh_v, lane);
+            } else {
+                gdn_fwht_32_warp0(sh_k, lane);
+                gdn_fwht_32_warp0(sh_v, lane);
+            }
+        }
+        __syncthreads();
+        const float decay = sh_decay;
+        const float beta = sh_beta;
+        last_decay = decay;
+
+        float partial_kv = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            const float sv = s_reg[r] * decay;
+            s_reg[r] = sv;
+            partial_kv = fmaf(sv, sh_k[row0 + r], partial_kv);
+        }
+        sh_buf[rg * 128 + col] = partial_kv;
+        __syncthreads();
+        if (rg == 0) {
+            const float kv_mem =
+                sh_buf[col] + sh_buf[128 + col] + sh_buf[256 + col] + sh_buf[384 + col];
+            sh_delta[col] = (col < head_v_dim) ? ((sh_v[col] - kv_mem) * beta) : 0.0f;
+        }
+        __syncthreads();
+        const float delta_j = sh_delta[col];
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            if (row0 + r < head_k_dim && col < head_v_dim) {
+                s_reg[r] = fmaf(sh_k[row0 + r], delta_j, s_reg[r]);
+            }
+        }
+        __syncthreads();
+    }
+
+    const float inv_dv = 1.0f / static_cast<float>(head_v_dim);
+    if (state_mode == GDN_STATE_H2_FP8) {
+        uint8_t* s_fp8 = reinterpret_cast<uint8_t*>(state_ptr) + s_head_off;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            const int row_idx = row0 + r;
+            float val = (row_idx < head_k_dim && col < head_v_dim) ? s_reg[r] : 0.0f;
+            if (pace_clip_alpha > 0.0f) {
+                val = fmaxf(-pace_clip_alpha, fminf(pace_clip_alpha, val));
+            }
+            float sq = (col < head_v_dim) ? (val * val) : 0.0f;
+            float am = (col < head_v_dim) ? fabsf(val) : 0.0f;
+            #pragma unroll
+            for (int d = 16; d > 0; d >>= 1) {
+                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, d);
+                am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, d));
+            }
+            if (lane == 0) {
+                sh_buf[rg * 8 + warp_in_rg] = sq;
+                sh_buf[rg * 8 + 4 + warp_in_rg] = am;
+            }
+            __syncthreads();
+            const float tot_sq =
+                sh_buf[rg * 8 + 0] + sh_buf[rg * 8 + 1] + sh_buf[rg * 8 + 2] + sh_buf[rg * 8 + 3];
+            float row_amax = fmaxf(
+                fmaxf(sh_buf[rg * 8 + 4], sh_buf[rg * 8 + 5]),
+                fmaxf(sh_buf[rg * 8 + 6], sh_buf[rg * 8 + 7]));
+            if (pace_clip_alpha <= 0.0f) {
+                const float row_rms = sqrtf(tot_sq * inv_dv);
+                const float clip_lim = fmaxf(row_rms * (5.0f + 3.0f * last_decay), 1e-6f);
+                if (row_amax > clip_lim) {
+                    val = fmaxf(-clip_lim, fminf(clip_lim, val));
+                    row_amax = clip_lim;
+                }
+            }
+            const float row_scale = (row_amax > 1e-12f) ? (row_amax * (1.0f / 448.0f)) : 1.0f;
+            const float inv_scale = (row_amax > 1e-12f) ? (448.0f / row_amax) : 0.0f;
+            if (row_idx < head_k_dim && col < head_v_dim) {
+                s_fp8[static_cast<int64_t>(row_idx) * head_v_dim + col] =
+                    gdn_f32_to_e4m3fn(val * inv_scale);
+            }
+            if (row_idx < head_k_dim && col == 0) {
+                gdn_store_typed(state_row_scale, sc_head_base + row_idx, row_scale, scale_dtype);
+            }
+            __syncthreads();
+        }
+    } else if (state_mode == GDN_STATE_BF16_SR) {
+        __nv_bfloat16* s_bf16 = reinterpret_cast<__nv_bfloat16*>(state_ptr) + s_head_off;
+        const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(state_ptr);
+        const uint32_t sr_seed =
+            (static_cast<uint32_t>((ptr_bits >> 6) ^ (ptr_bits >> 34)) * 0x9e3779b1u) ^
+            (static_cast<uint32_t>(bs) * 0x85ebca6bu) ^
+            (static_cast<uint32_t>(hv) << 14);
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            const int row_idx = row0 + r;
+            if (row_idx < head_k_dim && col < head_v_dim) {
+                s_bf16[static_cast<int64_t>(row_idx) * head_v_dim + col] =
+                    gdn_bf16_sr_store(
+                        s_reg[r],
+                        sr_seed ^ (static_cast<uint32_t>(row_idx) << 7) ^ static_cast<uint32_t>(col));
+            }
+        }
+    } else {
+        float* s_f32 = reinterpret_cast<float*>(state_ptr) + s_head_off;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            const int row_idx = row0 + r;
+            if (row_idx < head_k_dim && col < head_v_dim) {
+                s_f32[static_cast<int64_t>(row_idx) * head_v_dim + col] = s_reg[r];
+            }
+        }
+    }
+    gdn_pdl_trigger();
+}
+
+// O(1) PLE dilated conv1d read-only verify kernel over ring buffer.
+// Supports arbitrary dilation >= 1, arbitrary kernel_size >= 1, chains (any M) and trees (M <= 64).
+// NEVER writes to ring_state or ring_pos_t -> O(1) rollback on reject. Zero stack spills.
+__global__ void __launch_bounds__(256, 2)
+conv1d_ring_verify_kernel(
+    const void* __restrict__ x_spec,
+    const void* __restrict__ ring_state,
+    const void* __restrict__ ring_pos_t,
+    const void* __restrict__ weight,
+    const void* __restrict__ bias,
+    const int32_t* __restrict__ parent_idx_t,
+    void* __restrict__ y_out,
+    int batch_sz,
+    int m_tok,
+    int channels,
+    int ring_len,
+    int kernel_size,
+    int dilation,
+    int has_parent,
+    int pos_is_i64,
+    int x_dtype,
+    int state_dtype,
+    int w_dtype,
+    int bias_dtype,
+    int apply_silu) {
+    __shared__ int sh_parent[64];
+    if (has_parent != 0 && threadIdx.x < static_cast<unsigned int>(m_tok) && threadIdx.x < 64u) {
+        sh_parent[threadIdx.x] = parent_idx_t[threadIdx.x];
+    }
+    __syncthreads();
+
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = static_cast<int64_t>(batch_sz) * m_tok * channels;
+    if (idx >= total) {
+        return;
+    }
+
+    const int c = static_cast<int>(idx % channels);
+    const int64_t bm = idx / channels;
+    const int m = static_cast<int>(bm % m_tok);
+    const int bs = static_cast<int>(bm / m_tok);
+
+    const int64_t t0 = pos_is_i64
+        ? reinterpret_cast<const int64_t*>(ring_pos_t)[bs]
+        : static_cast<int64_t>(reinterpret_cast<const int32_t*>(ring_pos_t)[bs]);
+
+    const int64_t st_base = (static_cast<int64_t>(bs) * channels + c) * ring_len;
+    const int64_t w_base = static_cast<int64_t>(c) * kernel_size;
+    const int64_t x_bs_base = static_cast<int64_t>(bs) * m_tok * channels;
+
+    float acc = (bias != nullptr) ? gdn_load_typed(bias, c, bias_dtype) : 0.0f;
+
+    if (has_parent == 0) {
+        for (int k = 0; k < kernel_size; ++k) {
+            const int delta = (kernel_size - 1 - k) * dilation;
+            float xv = 0.0f;
+            if (delta <= m) {
+                const int src_m = m - delta;
+                xv = gdn_load_typed(
+                    x_spec, x_bs_base + static_cast<int64_t>(src_m) * channels + c, x_dtype);
+            } else {
+                const int64_t tau = t0 + static_cast<int64_t>(m - delta);
+                if (tau >= 0) {
+                    int64_t slot = tau % ring_len;
+                    if (slot < 0) slot += ring_len;
+                    xv = gdn_load_typed(ring_state, st_base + slot, state_dtype);
+                }
+            }
+            acc = fmaf(xv, gdn_load_typed(weight, w_base + k, w_dtype), acc);
+        }
+    } else {
+        int cur = m;
+        int steps_past_root = 0;
+        for (int k = kernel_size - 1; k >= 0; --k) {
+            float xv = 0.0f;
+            if (cur >= 0) {
+                xv = gdn_load_typed(
+                    x_spec, x_bs_base + static_cast<int64_t>(cur) * channels + c, x_dtype);
+            } else {
+                const int64_t tau = t0 - static_cast<int64_t>(steps_past_root);
+                if (tau >= 0) {
+                    int64_t slot = tau % ring_len;
+                    if (slot < 0) slot += ring_len;
+                    xv = gdn_load_typed(ring_state, st_base + slot, state_dtype);
+                }
+            }
+            acc = fmaf(xv, gdn_load_typed(weight, w_base + k, w_dtype), acc);
+            if (k > 0) {
+                for (int s = 0; s < dilation; ++s) {
+                    if (cur >= 0) {
+                        cur = sh_parent[cur];
+                        if (cur < 0) {
+                            steps_past_root = 1;
+                        }
+                    } else {
+                        steps_past_root += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if (apply_silu != 0) {
+        acc = gdn_silu(acc);
+    }
+    gdn_store_typed(y_out, idx, acc, x_dtype);
+}
+
+// Selective O(1)-rollback commit kernel: writes ONLY accepted tokens to ring_state.
+__global__ void __launch_bounds__(256, 2)
+conv1d_ring_commit_kernel(
+    const void* __restrict__ x_spec,
+    void* __restrict__ ring_state,
+    const void* __restrict__ ring_pos_t,
+    const int32_t* __restrict__ accept_len_t,
+    const int32_t* __restrict__ accept_path_t,
+    int batch_sz,
+    int m_tok,
+    int channels,
+    int ring_len,
+    int path_stride,
+    int path_is_batched,
+    int pos_is_i64,
+    int x_dtype,
+    int state_dtype) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = static_cast<int64_t>(batch_sz) * channels;
+    if (idx >= total) {
+        return;
+    }
+    const int c = static_cast<int>(idx % channels);
+    const int bs = static_cast<int>(idx / channels);
+    int n_acc = accept_len_t[bs];
+    if (n_acc <= 0) {
+        return;
+    }
+    if (n_acc > m_tok) {
+        n_acc = m_tok;
+    }
+    const int64_t t0 = pos_is_i64
+        ? reinterpret_cast<const int64_t*>(ring_pos_t)[bs]
+        : static_cast<int64_t>(reinterpret_cast<const int32_t*>(ring_pos_t)[bs]);
+    const int64_t st_base = (static_cast<int64_t>(bs) * channels + c) * ring_len;
+    const int64_t x_bs_base = static_cast<int64_t>(bs) * m_tok * channels;
+    const int64_t p_base = (path_is_batched != 0) ? (static_cast<int64_t>(bs) * path_stride) : 0;
+
+    for (int j = 0; j < n_acc; ++j) {
+        int node = j;
+        if (accept_path_t != nullptr && path_stride > 0) {
+            if (j >= path_stride) break;
+            node = accept_path_t[p_base + j];
+            if (node < 0 || node >= m_tok) break;
+        }
+        const float xv = gdn_load_typed(
+            x_spec, x_bs_base + static_cast<int64_t>(node) * channels + c, x_dtype);
+        int64_t slot = (t0 + j) % ring_len;
+        if (slot < 0) slot += ring_len;
+        gdn_store_typed(ring_state, st_base + slot, xv, state_dtype);
+    }
+}
+
+__global__ void __launch_bounds__(256, 2)
+conv1d_ring_advance_pos_kernel(
+    void* __restrict__ ring_pos_t,
+    const int32_t* __restrict__ accept_len_t,
+    int batch_sz,
+    int m_tok,
+    int pos_is_i64) {
+    const int bs = static_cast<int>(blockIdx.x) * blockDim.x + static_cast<int>(threadIdx.x);
+    if (bs >= batch_sz) {
+        return;
+    }
+    int n_acc = accept_len_t[bs];
+    if (n_acc <= 0) {
+        return;
+    }
+    if (n_acc > m_tok) {
+        n_acc = m_tok;
+    }
+    if (pos_is_i64 != 0) {
+        reinterpret_cast<int64_t*>(ring_pos_t)[bs] += static_cast<int64_t>(n_acc);
+    } else {
+        reinterpret_cast<int32_t*>(ring_pos_t)[bs] += n_acc;
+    }
 }
 
 // CUDA-Graph-safe device-side greedy + DICE synchronized-RNG verification & in-place advance.
@@ -3492,9 +5454,9 @@ void mate_cuda_gdn_replay_fold_h2_fp8(
     TORCH_CHECK(state_fp8.dim() == 4 && state_fp8.is_contiguous() &&
                 state_fp8.element_size() == 1,
                 "state_fp8 must be contiguous 1-byte FP8/uint8 [B, H_v, 128, 128]");
-    TORCH_CHECK(state_row_scale.dim() == 3 && state_row_scale.scalar_type() == torch::kFloat32 &&
-                state_row_scale.is_contiguous(),
-                "state_row_scale must be contiguous float32 [B, H_v, 128]");
+    TORCH_CHECK(state_row_scale.dim() == 3 && state_row_scale.is_contiguous(),
+                "state_row_scale must be contiguous [B, H_v, 128]");
+    const int scale_dtype = gdn_dtype_to_code(state_row_scale.scalar_type());
     TORCH_CHECK(tape_len_t.scalar_type() == torch::kInt32 && tape_len_t.is_contiguous(),
                 "tape_len_t must be contiguous int32 [B]");
     TORCH_CHECK(num_k_heads > 0 && num_v_heads > 0 && (num_v_heads % num_k_heads == 0),
@@ -3532,7 +5494,7 @@ void mate_cuda_gdn_replay_fold_h2_fp8(
         alog_c.data_ptr(),
         dt_c.data_ptr(),
         reinterpret_cast<uint8_t*>(state_fp8.data_ptr()),
-        state_row_scale.data_ptr<float>(),
+        state_row_scale.data_ptr(),
         tape_len_t.data_ptr<int32_t>(),
         static_cast<int>(tape_cap),
         static_cast<int>(num_k_heads),
@@ -3542,8 +5504,37 @@ void mate_cuda_gdn_replay_fold_h2_fp8(
         gdn_dtype_to_code(b_c.scalar_type()),
         gdn_dtype_to_code(alog_c.scalar_type()),
         gdn_dtype_to_code(dt_c.scalar_type()),
+        scale_dtype,
         static_cast<float>(pace_clip_alpha));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+static inline int gdn_resolve_state_mode(const torch::Tensor& state, int64_t state_mode) {
+    if (state_mode >= 0) {
+        TORCH_CHECK(state_mode == GDN_STATE_FP32 || state_mode == GDN_STATE_BF16_SR ||
+                    state_mode == GDN_STATE_H2_FP8,
+                    "state_mode must be 0 (FP32), 1 (BF16-SR), or 2 (H2-FP8)");
+        if (state_mode == GDN_STATE_H2_FP8) {
+            TORCH_CHECK(state.element_size() == 1,
+                        "state_mode=2 (H2-FP8) requires 1-byte uint8/float8_e4m3fn state");
+        } else if (state_mode == GDN_STATE_BF16_SR) {
+            TORCH_CHECK(state.scalar_type() == torch::kBFloat16,
+                        "state_mode=1 (BF16-SR) requires bfloat16 state");
+        } else {
+            TORCH_CHECK(state.scalar_type() == torch::kFloat32,
+                        "state_mode=0 (FP32) requires float32 state");
+        }
+        return static_cast<int>(state_mode);
+    }
+    if (state.element_size() == 1) {
+        return GDN_STATE_H2_FP8;
+    }
+    if (state.scalar_type() == torch::kBFloat16) {
+        return GDN_STATE_BF16_SR;
+    }
+    TORCH_CHECK(state.scalar_type() == torch::kFloat32,
+                "state must be float32, bfloat16, or 1-byte E4M3FN uint8/float8_e4m3fn");
+    return GDN_STATE_FP32;
 }
 
 std::vector<torch::Tensor> mate_cuda_gdn_tree_verify_fwht_i8(
@@ -3583,7 +5574,7 @@ std::vector<torch::Tensor> mate_cuda_gdn_tree_verify_fwht_i8(
 
     const int64_t batch_sz = state_ckpt.size(0);
     const int64_t m_tok = qkv_tree.size(1);
-    TORCH_CHECK(m_tok >= 0 && m_tok <= 16, "gdn_tree_verify_fwht_i8 supports 0 <= M <= 16");
+    TORCH_CHECK(m_tok >= 0 && m_tok <= 32, "gdn_tree_verify_fwht_i8 supports 0 <= M <= 32");
     const int64_t val_dim = num_v_heads * 128;
     const int64_t n_groups = val_dim / subspace_dim;
 
@@ -3594,21 +5585,19 @@ std::vector<torch::Tensor> mate_cuda_gdn_tree_verify_fwht_i8(
         return {out_i8, out_sc};
     }
 
-    const bool is_h2_fp8 = (state_ckpt.element_size() == 1);
-    const bool is_bf16 = (state_ckpt.scalar_type() == torch::kBFloat16);
-    TORCH_CHECK(is_h2_fp8 || is_bf16 || state_ckpt.scalar_type() == torch::kFloat32,
-                "state_ckpt must be float32, bfloat16, or 1-byte E4M3FN uint8");
+    const int smode = gdn_resolve_state_mode(state_ckpt, -1);
 
     torch::Tensor sc_c;
-    const float* sc_ptr = nullptr;
-    if (is_h2_fp8) {
+    void* sc_ptr = nullptr;
+    int scale_dtype = 0;
+    if (smode == GDN_STATE_H2_FP8) {
         TORCH_CHECK(state_row_scale_opt.has_value() && state_row_scale_opt.value().defined(),
                     "state_row_scale_opt is required when state_ckpt is FP8");
         sc_c = state_row_scale_opt.value().contiguous();
-        TORCH_CHECK(sc_c.is_cuda() && sc_c.scalar_type() == torch::kFloat32 &&
-                    sc_c.numel() == batch_sz * num_v_heads * 128,
-                    "state_row_scale shape must be [B, H_v, 128] float32");
-        sc_ptr = sc_c.data_ptr<float>();
+        TORCH_CHECK(sc_c.is_cuda() && sc_c.numel() == batch_sz * num_v_heads * 128,
+                    "state_row_scale shape must be [B, H_v, 128]");
+        scale_dtype = gdn_dtype_to_code(sc_c.scalar_type());
+        sc_ptr = sc_c.data_ptr();
     }
 
     auto qkv_c = qkv_tree.contiguous();
@@ -3648,57 +5637,654 @@ std::vector<torch::Tensor> mate_cuda_gdn_tree_verify_fwht_i8(
                     static_cast<unsigned int>(batch_sz));
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
-    if (is_h2_fp8) {
-        gdn_tree_verify_fwht_i8_128_kernel<1><<<grid, 512, 0, stream>>>(
+    if (smode == GDN_STATE_H2_FP8) {
+        gdn_treewy_verify_128_kernel<GDN_STATE_H2_FP8, true><<<grid, 512, 0, stream>>>(
             qkv_c.data_ptr(), z_c.data_ptr(), a_c.data_ptr(), b_c.data_ptr(),
             alog_c.data_ptr(), dt_c.data_ptr(), nw_c.data_ptr(),
             state_ckpt.data_ptr(), sc_ptr,
             tqkv_ptr, ta_ptr, tb_ptr, tlen_ptr,
-            parent_c.data_ptr<int32_t>(), signs_c.data_ptr<int8_t>(),
-            out_i8.data_ptr<int8_t>(), out_sc.data_ptr<float>(),
-            static_cast<int>(m_tok), static_cast<int>(tape_cap),
+            parent_c.data_ptr<int32_t>(), nullptr, signs_c.data_ptr<int8_t>(),
+            nullptr, out_i8.data_ptr<int8_t>(), out_sc.data_ptr<float>(),
+            static_cast<int>(m_tok), static_cast<int>(tape_cap), 0, 0,
             static_cast<int>(num_k_heads), static_cast<int>(num_v_heads),
             gdn_dtype_to_code(qkv_c.scalar_type()), gdn_dtype_to_code(z_c.scalar_type()),
             gdn_dtype_to_code(a_c.scalar_type()), gdn_dtype_to_code(b_c.scalar_type()),
             tqkv_dt, ta_dt, tb_dt,
             gdn_dtype_to_code(alog_c.scalar_type()), gdn_dtype_to_code(dt_c.scalar_type()),
-            gdn_dtype_to_code(nw_c.scalar_type()),
-            static_cast<float>(norm_eps), (subspace_dim == 64) ? 1 : 0);
-    } else if (is_bf16) {
-        gdn_tree_verify_fwht_i8_128_kernel<2><<<grid, 512, 0, stream>>>(
+            gdn_dtype_to_code(nw_c.scalar_type()), scale_dtype,
+            static_cast<float>(norm_eps), 0.0f, (subspace_dim == 64) ? 1 : 0);
+    } else if (smode == GDN_STATE_BF16_SR) {
+        gdn_treewy_verify_128_kernel<GDN_STATE_BF16_SR, true><<<grid, 512, 0, stream>>>(
             qkv_c.data_ptr(), z_c.data_ptr(), a_c.data_ptr(), b_c.data_ptr(),
             alog_c.data_ptr(), dt_c.data_ptr(), nw_c.data_ptr(),
             state_ckpt.data_ptr(), nullptr,
             tqkv_ptr, ta_ptr, tb_ptr, tlen_ptr,
-            parent_c.data_ptr<int32_t>(), signs_c.data_ptr<int8_t>(),
-            out_i8.data_ptr<int8_t>(), out_sc.data_ptr<float>(),
-            static_cast<int>(m_tok), static_cast<int>(tape_cap),
+            parent_c.data_ptr<int32_t>(), nullptr, signs_c.data_ptr<int8_t>(),
+            nullptr, out_i8.data_ptr<int8_t>(), out_sc.data_ptr<float>(),
+            static_cast<int>(m_tok), static_cast<int>(tape_cap), 0, 0,
             static_cast<int>(num_k_heads), static_cast<int>(num_v_heads),
             gdn_dtype_to_code(qkv_c.scalar_type()), gdn_dtype_to_code(z_c.scalar_type()),
             gdn_dtype_to_code(a_c.scalar_type()), gdn_dtype_to_code(b_c.scalar_type()),
             tqkv_dt, ta_dt, tb_dt,
             gdn_dtype_to_code(alog_c.scalar_type()), gdn_dtype_to_code(dt_c.scalar_type()),
-            gdn_dtype_to_code(nw_c.scalar_type()),
-            static_cast<float>(norm_eps), (subspace_dim == 64) ? 1 : 0);
+            gdn_dtype_to_code(nw_c.scalar_type()), 0,
+            static_cast<float>(norm_eps), 0.0f, (subspace_dim == 64) ? 1 : 0);
     } else {
-        gdn_tree_verify_fwht_i8_128_kernel<0><<<grid, 512, 0, stream>>>(
+        gdn_treewy_verify_128_kernel<GDN_STATE_FP32, true><<<grid, 512, 0, stream>>>(
             qkv_c.data_ptr(), z_c.data_ptr(), a_c.data_ptr(), b_c.data_ptr(),
             alog_c.data_ptr(), dt_c.data_ptr(), nw_c.data_ptr(),
             state_ckpt.data_ptr(), nullptr,
             tqkv_ptr, ta_ptr, tb_ptr, tlen_ptr,
-            parent_c.data_ptr<int32_t>(), signs_c.data_ptr<int8_t>(),
-            out_i8.data_ptr<int8_t>(), out_sc.data_ptr<float>(),
-            static_cast<int>(m_tok), static_cast<int>(tape_cap),
+            parent_c.data_ptr<int32_t>(), nullptr, signs_c.data_ptr<int8_t>(),
+            nullptr, out_i8.data_ptr<int8_t>(), out_sc.data_ptr<float>(),
+            static_cast<int>(m_tok), static_cast<int>(tape_cap), 0, 0,
             static_cast<int>(num_k_heads), static_cast<int>(num_v_heads),
             gdn_dtype_to_code(qkv_c.scalar_type()), gdn_dtype_to_code(z_c.scalar_type()),
             gdn_dtype_to_code(a_c.scalar_type()), gdn_dtype_to_code(b_c.scalar_type()),
             tqkv_dt, ta_dt, tb_dt,
             gdn_dtype_to_code(alog_c.scalar_type()), gdn_dtype_to_code(dt_c.scalar_type()),
-            gdn_dtype_to_code(nw_c.scalar_type()),
-            static_cast<float>(norm_eps), (subspace_dim == 64) ? 1 : 0);
+            gdn_dtype_to_code(nw_c.scalar_type()), 0,
+            static_cast<float>(norm_eps), 0.0f, (subspace_dim == 64) ? 1 : 0);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {out_i8, out_sc};
+}
+
+torch::Tensor mate_cuda_gdn_decode_step_h2fp8(
+    torch::Tensor qkv,
+    torch::Tensor z,
+    torch::Tensor a,
+    torch::Tensor b,
+    torch::Tensor A_log,
+    torch::Tensor dt_bias,
+    torch::Tensor norm_w,
+    torch::Tensor state_fp8,
+    torch::Tensor state_row_scale,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    double norm_eps,
+    double pace_clip_alpha,
+    bool use_sr) {
+    TORCH_CHECK(qkv.is_cuda() && z.is_cuda() && a.is_cuda() && b.is_cuda() &&
+                A_log.is_cuda() && dt_bias.is_cuda() && norm_w.is_cuda() &&
+                state_fp8.is_cuda() && state_row_scale.is_cuda(),
+                "gdn_decode_step_h2fp8 inputs must be CUDA tensors");
+    TORCH_CHECK(state_fp8.dim() == 4 && state_fp8.is_contiguous() &&
+                state_fp8.element_size() == 1,
+                "state_fp8 must be contiguous 1-byte uint8/float8_e4m3fn [B, H_v, D_k, D_v]");
+    TORCH_CHECK(state_row_scale.dim() == 3 && state_row_scale.is_contiguous(),
+                "state_row_scale must be contiguous [B, H_v, D_k]");
+    TORCH_CHECK(head_k_dim > 0 && head_v_dim > 0 && head_k_dim <= 256 && head_v_dim <= 256,
+                "head dims must be in [1, 256]");
+    TORCH_CHECK(num_k_heads > 0 && num_v_heads > 0 && (num_v_heads % num_k_heads == 0),
+                "num_v_heads must be divisible by num_k_heads");
+
+    const int64_t batch_sz = state_fp8.size(0);
+    const int64_t val_dim = num_v_heads * head_v_dim;
+    TORCH_CHECK(state_fp8.size(1) == num_v_heads && state_fp8.size(2) == head_k_dim &&
+                state_fp8.size(3) == head_v_dim,
+                "state_fp8 shape mismatch");
+    TORCH_CHECK(state_row_scale.size(0) == batch_sz && state_row_scale.size(1) == num_v_heads &&
+                state_row_scale.size(2) == head_k_dim,
+                "state_row_scale shape must be [B, H_v, D_k]");
+
+    c10::cuda::CUDAGuard device_guard(qkv.device());
+    auto qkv_c = qkv.contiguous();
+    auto z_c = z.contiguous();
+    auto a_c = a.contiguous();
+    auto b_c = b.contiguous();
+    auto alog_c = A_log.contiguous();
+    auto dt_c = dt_bias.contiguous();
+    auto nw_c = norm_w.contiguous();
+    auto out = torch::empty({batch_sz, val_dim}, qkv_c.options());
+    if (batch_sz == 0) {
+        return out;
+    }
+
+    const int scale_dtype = gdn_dtype_to_code(state_row_scale.scalar_type());
+    const dim3 grid(static_cast<unsigned int>(num_v_heads),
+                    static_cast<unsigned int>(batch_sz));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    if (head_k_dim == 128 && head_v_dim == 128) {
+        gdn_decode_step_h2fp8_128_kernel<<<grid, 512, 0, stream>>>(
+            qkv_c.data_ptr(), z_c.data_ptr(), a_c.data_ptr(), b_c.data_ptr(),
+            alog_c.data_ptr(), dt_c.data_ptr(), nw_c.data_ptr(),
+            reinterpret_cast<uint8_t*>(state_fp8.data_ptr()),
+            state_row_scale.data_ptr(), out.data_ptr(),
+            static_cast<int>(num_k_heads), static_cast<int>(num_v_heads),
+            gdn_dtype_to_code(qkv_c.scalar_type()), gdn_dtype_to_code(z_c.scalar_type()),
+            gdn_dtype_to_code(a_c.scalar_type()), gdn_dtype_to_code(b_c.scalar_type()),
+            gdn_dtype_to_code(alog_c.scalar_type()), gdn_dtype_to_code(dt_c.scalar_type()),
+            gdn_dtype_to_code(nw_c.scalar_type()), scale_dtype,
+            static_cast<float>(norm_eps), static_cast<float>(pace_clip_alpha),
+            use_sr ? 1 : 0);
+    } else {
+        gdn_decode_step_h2fp8_general_kernel<<<grid, 256, 0, stream>>>(
+            qkv_c.data_ptr(), z_c.data_ptr(), a_c.data_ptr(), b_c.data_ptr(),
+            alog_c.data_ptr(), dt_c.data_ptr(), nw_c.data_ptr(),
+            reinterpret_cast<uint8_t*>(state_fp8.data_ptr()),
+            state_row_scale.data_ptr(), out.data_ptr(),
+            static_cast<int>(num_k_heads), static_cast<int>(num_v_heads),
+            static_cast<int>(head_k_dim), static_cast<int>(head_v_dim),
+            gdn_dtype_to_code(qkv_c.scalar_type()), gdn_dtype_to_code(z_c.scalar_type()),
+            gdn_dtype_to_code(a_c.scalar_type()), gdn_dtype_to_code(b_c.scalar_type()),
+            gdn_dtype_to_code(alog_c.scalar_type()), gdn_dtype_to_code(dt_c.scalar_type()),
+            gdn_dtype_to_code(nw_c.scalar_type()), scale_dtype,
+            static_cast<float>(norm_eps), static_cast<float>(pace_clip_alpha),
+            use_sr ? 1 : 0);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
+torch::Tensor mate_cuda_gdn_treewy_verify(
+    torch::Tensor qkv_tree,
+    torch::Tensor z_tree,
+    torch::Tensor a_tree,
+    torch::Tensor b_tree,
+    torch::Tensor A_log,
+    torch::Tensor dt_bias,
+    torch::Tensor norm_w,
+    torch::Tensor state_ckpt,
+    c10::optional<torch::Tensor> state_row_scale_opt,
+    c10::optional<torch::Tensor> tape_qkv_opt,
+    c10::optional<torch::Tensor> tape_a_opt,
+    c10::optional<torch::Tensor> tape_b_opt,
+    c10::optional<torch::Tensor> tape_len_t_opt,
+    torch::Tensor parent_idx_t,
+    c10::optional<torch::Tensor> accept_path_opt,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    int64_t state_mode,
+    double norm_eps,
+    double pace_clip_alpha) {
+    TORCH_CHECK(qkv_tree.is_cuda() && z_tree.is_cuda() && a_tree.is_cuda() &&
+                b_tree.is_cuda() && A_log.is_cuda() && dt_bias.is_cuda() &&
+                norm_w.is_cuda() && state_ckpt.is_cuda() && parent_idx_t.is_cuda(),
+                "gdn_treewy_verify inputs must be CUDA tensors");
+    TORCH_CHECK(num_k_heads > 0 && num_v_heads > 0 && (num_v_heads % num_k_heads == 0),
+                "num_v_heads must be divisible by num_k_heads");
+    TORCH_CHECK(head_k_dim > 0 && head_v_dim > 0 && head_k_dim <= 128 && head_v_dim <= 128,
+                "gdn_treewy_verify supports head dims in [1, 128]");
+    TORCH_CHECK(state_ckpt.dim() == 4 && state_ckpt.is_contiguous() &&
+                state_ckpt.size(1) == num_v_heads && state_ckpt.size(2) == head_k_dim &&
+                state_ckpt.size(3) == head_v_dim,
+                "state_ckpt must be contiguous [B, H_v, D_k, D_v]");
+
+    const int64_t batch_sz = state_ckpt.size(0);
+    const int64_t m_tok = qkv_tree.size(1);
+    TORCH_CHECK(m_tok >= 0 && m_tok <= 32, "gdn_treewy_verify supports 0 <= N <= 32");
+    const int64_t val_dim = num_v_heads * head_v_dim;
+
+    c10::cuda::CUDAGuard device_guard(qkv_tree.device());
+    auto out = torch::empty({batch_sz, m_tok, val_dim}, qkv_tree.options());
+    if (batch_sz == 0 || m_tok == 0) {
+        return out;
+    }
+
+    const int smode = gdn_resolve_state_mode(state_ckpt, state_mode);
+
+    void* sc_ptr = nullptr;
+    int scale_dtype = 0;
+    if (smode == GDN_STATE_H2_FP8) {
+        TORCH_CHECK(state_row_scale_opt.has_value() && state_row_scale_opt.value().defined(),
+                    "state_row_scale_opt is required when state_mode=2 (H2-FP8)");
+        const auto& sc_t = state_row_scale_opt.value();
+        TORCH_CHECK(sc_t.is_cuda() && sc_t.is_contiguous() &&
+                    sc_t.numel() == batch_sz * num_v_heads * head_k_dim,
+                    "state_row_scale must be contiguous CUDA [B, H_v, D_k]");
+        scale_dtype = gdn_dtype_to_code(sc_t.scalar_type());
+        sc_ptr = sc_t.data_ptr();
+    }
+
+    auto qkv_c = qkv_tree.contiguous();
+    auto z_c = z_tree.contiguous();
+    auto a_c = a_tree.contiguous();
+    auto b_c = b_tree.contiguous();
+    auto alog_c = A_log.contiguous();
+    auto dt_c = dt_bias.contiguous();
+    auto nw_c = norm_w.contiguous();
+    auto parent_c = parent_idx_t.to(torch::kInt32).contiguous();
+
+    int64_t tape_cap = 0;
+    torch::Tensor tqkv_c, ta_c, tb_c, tlen_c;
+    const void* tqkv_ptr = nullptr;
+    const void* ta_ptr = nullptr;
+    const void* tb_ptr = nullptr;
+    const int32_t* tlen_ptr = nullptr;
+    int tqkv_dt = 0;
+    int ta_dt = 0;
+    int tb_dt = 0;
+    if (tape_qkv_opt.has_value() && tape_qkv_opt.value().defined() &&
+        tape_qkv_opt.value().dim() == 3 && tape_qkv_opt.value().size(1) > 0 &&
+        tape_len_t_opt.has_value() && tape_len_t_opt.value().defined() &&
+        tape_len_t_opt.value().numel() >= batch_sz) {
+        tape_cap = tape_qkv_opt.value().size(1);
+        tqkv_c = tape_qkv_opt.value().contiguous();
+        ta_c = tape_a_opt.value().contiguous();
+        tb_c = tape_b_opt.value().contiguous();
+        tlen_c = tape_len_t_opt.value().to(torch::kInt32).contiguous();
+        tqkv_ptr = tqkv_c.data_ptr();
+        ta_ptr = ta_c.data_ptr();
+        tb_ptr = tb_c.data_ptr();
+        tlen_ptr = tlen_c.data_ptr<int32_t>();
+        tqkv_dt = gdn_dtype_to_code(tqkv_c.scalar_type());
+        ta_dt = gdn_dtype_to_code(ta_c.scalar_type());
+        tb_dt = gdn_dtype_to_code(tb_c.scalar_type());
+    }
+
+    torch::Tensor accept_c;
+    const int32_t* accept_ptr = nullptr;
+    int accept_stride = 0;
+    int accept_is_batched = 0;
+    if (accept_path_opt.has_value() && accept_path_opt.value().defined() &&
+        accept_path_opt.value().numel() > 0) {
+        accept_c = accept_path_opt.value().to(torch::kInt32).contiguous();
+        TORCH_CHECK(accept_c.is_cuda(), "accept_path must be a CUDA tensor");
+        if (accept_c.dim() >= 2) {
+            TORCH_CHECK(accept_c.size(0) == batch_sz, "batched accept_path must have shape [B, L]");
+            accept_stride = static_cast<int>(accept_c.size(1));
+            accept_is_batched = 1;
+        } else {
+            accept_stride = static_cast<int>(accept_c.numel());
+            accept_is_batched = 0;
+        }
+        accept_ptr = accept_c.data_ptr<int32_t>();
+    }
+
+    const dim3 grid(static_cast<unsigned int>(num_v_heads),
+                    static_cast<unsigned int>(batch_sz));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    if (head_k_dim == 128 && head_v_dim == 128) {
+        if (smode == GDN_STATE_H2_FP8) {
+            gdn_treewy_verify_128_kernel<GDN_STATE_H2_FP8, false><<<grid, 512, 0, stream>>>(
+                qkv_c.data_ptr(), z_c.data_ptr(), a_c.data_ptr(), b_c.data_ptr(),
+                alog_c.data_ptr(), dt_c.data_ptr(), nw_c.data_ptr(),
+                state_ckpt.data_ptr(), sc_ptr,
+                tqkv_ptr, ta_ptr, tb_ptr, tlen_ptr,
+                parent_c.data_ptr<int32_t>(), accept_ptr, nullptr,
+                out.data_ptr(), nullptr, nullptr,
+                static_cast<int>(m_tok), static_cast<int>(tape_cap),
+                accept_stride, accept_is_batched,
+                static_cast<int>(num_k_heads), static_cast<int>(num_v_heads),
+                gdn_dtype_to_code(qkv_c.scalar_type()), gdn_dtype_to_code(z_c.scalar_type()),
+                gdn_dtype_to_code(a_c.scalar_type()), gdn_dtype_to_code(b_c.scalar_type()),
+                tqkv_dt, ta_dt, tb_dt,
+                gdn_dtype_to_code(alog_c.scalar_type()), gdn_dtype_to_code(dt_c.scalar_type()),
+                gdn_dtype_to_code(nw_c.scalar_type()), scale_dtype,
+                static_cast<float>(norm_eps), static_cast<float>(pace_clip_alpha), 0);
+        } else if (smode == GDN_STATE_BF16_SR) {
+            gdn_treewy_verify_128_kernel<GDN_STATE_BF16_SR, false><<<grid, 512, 0, stream>>>(
+                qkv_c.data_ptr(), z_c.data_ptr(), a_c.data_ptr(), b_c.data_ptr(),
+                alog_c.data_ptr(), dt_c.data_ptr(), nw_c.data_ptr(),
+                state_ckpt.data_ptr(), nullptr,
+                tqkv_ptr, ta_ptr, tb_ptr, tlen_ptr,
+                parent_c.data_ptr<int32_t>(), accept_ptr, nullptr,
+                out.data_ptr(), nullptr, nullptr,
+                static_cast<int>(m_tok), static_cast<int>(tape_cap),
+                accept_stride, accept_is_batched,
+                static_cast<int>(num_k_heads), static_cast<int>(num_v_heads),
+                gdn_dtype_to_code(qkv_c.scalar_type()), gdn_dtype_to_code(z_c.scalar_type()),
+                gdn_dtype_to_code(a_c.scalar_type()), gdn_dtype_to_code(b_c.scalar_type()),
+                tqkv_dt, ta_dt, tb_dt,
+                gdn_dtype_to_code(alog_c.scalar_type()), gdn_dtype_to_code(dt_c.scalar_type()),
+                gdn_dtype_to_code(nw_c.scalar_type()), 0,
+                static_cast<float>(norm_eps), static_cast<float>(pace_clip_alpha), 0);
+        } else {
+            gdn_treewy_verify_128_kernel<GDN_STATE_FP32, false><<<grid, 512, 0, stream>>>(
+                qkv_c.data_ptr(), z_c.data_ptr(), a_c.data_ptr(), b_c.data_ptr(),
+                alog_c.data_ptr(), dt_c.data_ptr(), nw_c.data_ptr(),
+                state_ckpt.data_ptr(), nullptr,
+                tqkv_ptr, ta_ptr, tb_ptr, tlen_ptr,
+                parent_c.data_ptr<int32_t>(), accept_ptr, nullptr,
+                out.data_ptr(), nullptr, nullptr,
+                static_cast<int>(m_tok), static_cast<int>(tape_cap),
+                accept_stride, accept_is_batched,
+                static_cast<int>(num_k_heads), static_cast<int>(num_v_heads),
+                gdn_dtype_to_code(qkv_c.scalar_type()), gdn_dtype_to_code(z_c.scalar_type()),
+                gdn_dtype_to_code(a_c.scalar_type()), gdn_dtype_to_code(b_c.scalar_type()),
+                tqkv_dt, ta_dt, tb_dt,
+                gdn_dtype_to_code(alog_c.scalar_type()), gdn_dtype_to_code(dt_c.scalar_type()),
+                gdn_dtype_to_code(nw_c.scalar_type()), 0,
+                static_cast<float>(norm_eps), static_cast<float>(pace_clip_alpha), 0);
+        }
+    } else {
+        gdn_treewy_verify_general_kernel<<<grid, 512, 0, stream>>>(
+            qkv_c.data_ptr(), z_c.data_ptr(), a_c.data_ptr(), b_c.data_ptr(),
+            alog_c.data_ptr(), dt_c.data_ptr(), nw_c.data_ptr(),
+            state_ckpt.data_ptr(), sc_ptr,
+            tqkv_ptr, ta_ptr, tb_ptr, tlen_ptr,
+            parent_c.data_ptr<int32_t>(), accept_ptr, out.data_ptr(),
+            static_cast<int>(m_tok), static_cast<int>(tape_cap),
+            accept_stride, accept_is_batched,
+            static_cast<int>(num_k_heads), static_cast<int>(num_v_heads),
+            static_cast<int>(head_k_dim), static_cast<int>(head_v_dim), smode,
+            gdn_dtype_to_code(qkv_c.scalar_type()), gdn_dtype_to_code(z_c.scalar_type()),
+            gdn_dtype_to_code(a_c.scalar_type()), gdn_dtype_to_code(b_c.scalar_type()),
+            tqkv_dt, ta_dt, tb_dt,
+            gdn_dtype_to_code(alog_c.scalar_type()), gdn_dtype_to_code(dt_c.scalar_type()),
+            gdn_dtype_to_code(nw_c.scalar_type()), scale_dtype,
+            static_cast<float>(norm_eps), static_cast<float>(pace_clip_alpha));
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
+void mate_cuda_gdn_treewy_commit(
+    torch::Tensor qkv_tree,
+    torch::Tensor a_tree,
+    torch::Tensor b_tree,
+    torch::Tensor A_log,
+    torch::Tensor dt_bias,
+    torch::Tensor state,
+    c10::optional<torch::Tensor> state_row_scale_opt,
+    torch::Tensor accept_path_t,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    int64_t state_mode,
+    double pace_clip_alpha) {
+    TORCH_CHECK(qkv_tree.is_cuda() && a_tree.is_cuda() && b_tree.is_cuda() &&
+                A_log.is_cuda() && dt_bias.is_cuda() && state.is_cuda() &&
+                accept_path_t.is_cuda(),
+                "gdn_treewy_commit inputs must be CUDA tensors");
+    TORCH_CHECK(num_k_heads > 0 && num_v_heads > 0 && (num_v_heads % num_k_heads == 0),
+                "num_v_heads must be divisible by num_k_heads");
+    TORCH_CHECK(state.dim() == 4 && state.is_contiguous() &&
+                state.size(1) == num_v_heads && state.size(2) == head_k_dim &&
+                state.size(3) == head_v_dim,
+                "state must be contiguous [B, H_v, D_k, D_v]");
+
+    const int64_t batch_sz = state.size(0);
+    const int64_t m_tok = qkv_tree.size(1);
+    if (batch_sz == 0 || m_tok == 0 || accept_path_t.numel() == 0) {
+        return;
+    }
+
+    const int smode = gdn_resolve_state_mode(state, state_mode);
+    void* sc_ptr = nullptr;
+    int scale_dtype = 0;
+    if (smode == GDN_STATE_H2_FP8) {
+        TORCH_CHECK(state_row_scale_opt.has_value() && state_row_scale_opt.value().defined(),
+                    "state_row_scale_opt is required when state_mode=2 (H2-FP8)");
+        const auto& sc_t = state_row_scale_opt.value();
+        TORCH_CHECK(sc_t.is_cuda() && sc_t.is_contiguous() &&
+                    sc_t.numel() == batch_sz * num_v_heads * head_k_dim,
+                    "state_row_scale must be contiguous CUDA [B, H_v, D_k]");
+        scale_dtype = gdn_dtype_to_code(sc_t.scalar_type());
+        sc_ptr = sc_t.data_ptr();
+    }
+
+    c10::cuda::CUDAGuard device_guard(qkv_tree.device());
+    auto qkv_c = qkv_tree.contiguous();
+    auto a_c = a_tree.contiguous();
+    auto b_c = b_tree.contiguous();
+    auto alog_c = A_log.contiguous();
+    auto dt_c = dt_bias.contiguous();
+    auto accept_c = accept_path_t.to(torch::kInt32).contiguous();
+    int accept_stride = 0;
+    int accept_is_batched = 0;
+    if (accept_c.dim() >= 2) {
+        TORCH_CHECK(accept_c.size(0) == batch_sz, "batched accept_path must have shape [B, L]");
+        accept_stride = static_cast<int>(accept_c.size(1));
+        accept_is_batched = 1;
+    } else {
+        accept_stride = static_cast<int>(accept_c.numel());
+        accept_is_batched = 0;
+    }
+
+    const dim3 grid(static_cast<unsigned int>(num_v_heads),
+                    static_cast<unsigned int>(batch_sz));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    if (head_k_dim == 128 && head_v_dim == 128) {
+        if (smode == GDN_STATE_H2_FP8) {
+            gdn_treewy_commit_128_kernel<GDN_STATE_H2_FP8><<<grid, 512, 0, stream>>>(
+                qkv_c.data_ptr(), a_c.data_ptr(), b_c.data_ptr(),
+                alog_c.data_ptr(), dt_c.data_ptr(),
+                state.data_ptr(), sc_ptr, accept_c.data_ptr<int32_t>(),
+                static_cast<int>(m_tok), accept_stride, accept_is_batched,
+                static_cast<int>(num_k_heads), static_cast<int>(num_v_heads),
+                gdn_dtype_to_code(qkv_c.scalar_type()), gdn_dtype_to_code(a_c.scalar_type()),
+                gdn_dtype_to_code(b_c.scalar_type()), gdn_dtype_to_code(alog_c.scalar_type()),
+                gdn_dtype_to_code(dt_c.scalar_type()), scale_dtype,
+                static_cast<float>(pace_clip_alpha));
+        } else if (smode == GDN_STATE_BF16_SR) {
+            gdn_treewy_commit_128_kernel<GDN_STATE_BF16_SR><<<grid, 512, 0, stream>>>(
+                qkv_c.data_ptr(), a_c.data_ptr(), b_c.data_ptr(),
+                alog_c.data_ptr(), dt_c.data_ptr(),
+                state.data_ptr(), nullptr, accept_c.data_ptr<int32_t>(),
+                static_cast<int>(m_tok), accept_stride, accept_is_batched,
+                static_cast<int>(num_k_heads), static_cast<int>(num_v_heads),
+                gdn_dtype_to_code(qkv_c.scalar_type()), gdn_dtype_to_code(a_c.scalar_type()),
+                gdn_dtype_to_code(b_c.scalar_type()), gdn_dtype_to_code(alog_c.scalar_type()),
+                gdn_dtype_to_code(dt_c.scalar_type()), 0,
+                static_cast<float>(pace_clip_alpha));
+        } else {
+            gdn_treewy_commit_128_kernel<GDN_STATE_FP32><<<grid, 512, 0, stream>>>(
+                qkv_c.data_ptr(), a_c.data_ptr(), b_c.data_ptr(),
+                alog_c.data_ptr(), dt_c.data_ptr(),
+                state.data_ptr(), nullptr, accept_c.data_ptr<int32_t>(),
+                static_cast<int>(m_tok), accept_stride, accept_is_batched,
+                static_cast<int>(num_k_heads), static_cast<int>(num_v_heads),
+                gdn_dtype_to_code(qkv_c.scalar_type()), gdn_dtype_to_code(a_c.scalar_type()),
+                gdn_dtype_to_code(b_c.scalar_type()), gdn_dtype_to_code(alog_c.scalar_type()),
+                gdn_dtype_to_code(dt_c.scalar_type()), 0,
+                static_cast<float>(pace_clip_alpha));
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return;
+    }
+
+    TORCH_CHECK(head_k_dim <= 128 && head_v_dim <= 128,
+                "gdn_treewy_commit supports head dims <= 128");
+    gdn_treewy_commit_general_kernel<<<grid, 512, 0, stream>>>(
+        qkv_c.data_ptr(), a_c.data_ptr(), b_c.data_ptr(),
+        alog_c.data_ptr(), dt_c.data_ptr(),
+        state.data_ptr(), sc_ptr, accept_c.data_ptr<int32_t>(),
+        static_cast<int>(m_tok), accept_stride, accept_is_batched,
+        static_cast<int>(num_k_heads), static_cast<int>(num_v_heads),
+        static_cast<int>(head_k_dim), static_cast<int>(head_v_dim), smode,
+        gdn_dtype_to_code(qkv_c.scalar_type()), gdn_dtype_to_code(a_c.scalar_type()),
+        gdn_dtype_to_code(b_c.scalar_type()), gdn_dtype_to_code(alog_c.scalar_type()),
+        gdn_dtype_to_code(dt_c.scalar_type()), scale_dtype,
+        static_cast<float>(pace_clip_alpha));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void mate_cuda_conv1d_ring_commit(
+    torch::Tensor x_spec,
+    torch::Tensor ring_state,
+    torch::Tensor ring_pos_t,
+    torch::Tensor accept_len_t,
+    c10::optional<torch::Tensor> accept_path_opt) {
+    TORCH_CHECK(x_spec.is_cuda() && ring_state.is_cuda() &&
+                ring_pos_t.is_cuda() && accept_len_t.is_cuda(),
+                "conv1d_ring_commit inputs must be CUDA tensors");
+    TORCH_CHECK(x_spec.dim() == 3, "x_spec must have shape [B, M, C]");
+    TORCH_CHECK(ring_state.dim() == 3 && ring_state.is_contiguous(),
+                "ring_state must be contiguous [B, C, R]");
+    TORCH_CHECK(ring_pos_t.is_contiguous() &&
+                (ring_pos_t.scalar_type() == torch::kInt64 ||
+                 ring_pos_t.scalar_type() == torch::kInt32),
+                "ring_pos_t must be contiguous int64 or int32 [B]");
+
+    const int64_t batch_sz = x_spec.size(0);
+    const int64_t m_tok = x_spec.size(1);
+    const int64_t channels = x_spec.size(2);
+    const int64_t ring_len = ring_state.size(2);
+    TORCH_CHECK(ring_state.size(0) == batch_sz && ring_state.size(1) == channels && ring_len >= 1,
+                "ring_state shape mismatch");
+    TORCH_CHECK(ring_pos_t.numel() >= batch_sz && accept_len_t.numel() >= batch_sz,
+                "ring_pos_t and accept_len_t must have at least B elements");
+    if (batch_sz == 0 || m_tok == 0 || channels == 0) {
+        return;
+    }
+
+    c10::cuda::CUDAGuard device_guard(x_spec.device());
+    auto x_c = x_spec.contiguous();
+    auto acc_c = accept_len_t.to(torch::kInt32).contiguous();
+    torch::Tensor path_c;
+    const int32_t* path_ptr = nullptr;
+    int path_stride = 0;
+    int path_is_batched = 0;
+    if (accept_path_opt.has_value() && accept_path_opt.value().defined() &&
+        accept_path_opt.value().numel() > 0) {
+        path_c = accept_path_opt.value().to(torch::kInt32).contiguous();
+        TORCH_CHECK(path_c.is_cuda(), "accept_path must be a CUDA tensor");
+        if (path_c.dim() >= 2) {
+            TORCH_CHECK(path_c.size(0) == batch_sz, "batched accept_path must have shape [B, L]");
+            path_stride = static_cast<int>(path_c.size(1));
+            path_is_batched = 1;
+        } else {
+            path_stride = static_cast<int>(path_c.numel());
+            path_is_batched = 0;
+        }
+        path_ptr = path_c.data_ptr<int32_t>();
+    }
+
+    const int pos_is_i64 = (ring_pos_t.scalar_type() == torch::kInt64) ? 1 : 0;
+    const int64_t total = batch_sz * channels;
+    const int threads = 256;
+    const int blocks = static_cast<int>((total + threads - 1) / threads);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    conv1d_ring_commit_kernel<<<blocks, threads, 0, stream>>>(
+        x_c.data_ptr(),
+        ring_state.data_ptr(),
+        ring_pos_t.data_ptr(),
+        acc_c.data_ptr<int32_t>(),
+        path_ptr,
+        static_cast<int>(batch_sz),
+        static_cast<int>(m_tok),
+        static_cast<int>(channels),
+        static_cast<int>(ring_len),
+        path_stride,
+        path_is_batched,
+        pos_is_i64,
+        gdn_dtype_to_code(x_c.scalar_type()),
+        gdn_dtype_to_code(ring_state.scalar_type()));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    const int pos_blocks = static_cast<int>((batch_sz + 255) / 256);
+    conv1d_ring_advance_pos_kernel<<<pos_blocks, 256, 0, stream>>>(
+        ring_pos_t.data_ptr(),
+        acc_c.data_ptr<int32_t>(),
+        static_cast<int>(batch_sz),
+        static_cast<int>(m_tok),
+        pos_is_i64);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+torch::Tensor mate_cuda_conv1d_ring_verify_rollback(
+    torch::Tensor x_spec,
+    torch::Tensor ring_state,
+    torch::Tensor ring_pos_t,
+    torch::Tensor weight,
+    c10::optional<torch::Tensor> bias,
+    c10::optional<torch::Tensor> parent_idx_opt,
+    c10::optional<torch::Tensor> accept_len_opt,
+    c10::optional<torch::Tensor> accept_path_opt,
+    int64_t dilation,
+    bool apply_silu) {
+    TORCH_CHECK(x_spec.is_cuda() && ring_state.is_cuda() &&
+                ring_pos_t.is_cuda() && weight.is_cuda(),
+                "conv1d_ring_verify_rollback inputs must be CUDA tensors");
+    TORCH_CHECK(x_spec.dim() == 3, "x_spec must have shape [B, M, C]");
+    TORCH_CHECK(ring_state.dim() == 3 && ring_state.is_contiguous(),
+                "ring_state must be contiguous [B, C, R]");
+    TORCH_CHECK(ring_pos_t.is_contiguous() &&
+                (ring_pos_t.scalar_type() == torch::kInt64 ||
+                 ring_pos_t.scalar_type() == torch::kInt32),
+                "ring_pos_t must be contiguous int64 or int32 [B]");
+    TORCH_CHECK(dilation >= 1, "dilation must be >= 1");
+
+    const int64_t batch_sz = x_spec.size(0);
+    const int64_t m_tok = x_spec.size(1);
+    const int64_t channels = x_spec.size(2);
+    const int64_t ring_len = ring_state.size(2);
+    const int64_t kernel_size = weight.size(weight.dim() - 1);
+    TORCH_CHECK(kernel_size >= 1 && weight.numel() == channels * kernel_size,
+                "weight must have C * K elements with last dim K >= 1");
+    const int64_t min_ring = (kernel_size > 1) ? ((kernel_size - 1) * dilation) : 1;
+    TORCH_CHECK(ring_state.size(0) == batch_sz && ring_state.size(1) == channels &&
+                ring_len >= min_ring,
+                "ring_state must have shape [B, C, R] with R >= max(1, (K - 1) * dilation)");
+    TORCH_CHECK(ring_pos_t.numel() >= batch_sz, "ring_pos_t must have at least B elements");
+
+    c10::cuda::CUDAGuard device_guard(x_spec.device());
+    auto x_c = x_spec.contiguous();
+    auto w_c = weight.contiguous();
+    auto y_out = torch::empty_like(x_c);
+    if (batch_sz == 0 || m_tok == 0 || channels == 0) {
+        return y_out;
+    }
+
+    torch::Tensor b_c;
+    const void* b_ptr = nullptr;
+    int b_dtype = 0;
+    if (bias.has_value() && bias.value().defined() && bias.value().numel() > 0) {
+        b_c = bias.value().contiguous();
+        TORCH_CHECK(b_c.is_cuda() && b_c.numel() == channels, "bias numel mismatch");
+        b_ptr = b_c.data_ptr();
+        b_dtype = gdn_dtype_to_code(b_c.scalar_type());
+    }
+
+    torch::Tensor parent_c;
+    const int32_t* parent_ptr = nullptr;
+    int has_parent = 0;
+    if (parent_idx_opt.has_value() && parent_idx_opt.value().defined() &&
+        parent_idx_opt.value().numel() > 0) {
+        TORCH_CHECK(m_tok <= 64, "tree conv1d_ring_verify_rollback supports M <= 64");
+        parent_c = parent_idx_opt.value().to(torch::kInt32).contiguous();
+        TORCH_CHECK(parent_c.is_cuda() && parent_c.numel() >= m_tok,
+                    "parent_idx must be CUDA int32 with at least M elements");
+        parent_ptr = parent_c.data_ptr<int32_t>();
+        has_parent = 1;
+    }
+
+    const int pos_is_i64 = (ring_pos_t.scalar_type() == torch::kInt64) ? 1 : 0;
+    const int64_t total = batch_sz * m_tok * channels;
+    const int threads = 256;
+    const int blocks = static_cast<int>((total + threads - 1) / threads);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    conv1d_ring_verify_kernel<<<blocks, threads, 0, stream>>>(
+        x_c.data_ptr(),
+        ring_state.data_ptr(),
+        ring_pos_t.data_ptr(),
+        w_c.data_ptr(),
+        b_ptr,
+        parent_ptr,
+        y_out.data_ptr(),
+        static_cast<int>(batch_sz),
+        static_cast<int>(m_tok),
+        static_cast<int>(channels),
+        static_cast<int>(ring_len),
+        static_cast<int>(kernel_size),
+        static_cast<int>(dilation),
+        has_parent,
+        pos_is_i64,
+        gdn_dtype_to_code(x_c.scalar_type()),
+        gdn_dtype_to_code(ring_state.scalar_type()),
+        gdn_dtype_to_code(w_c.scalar_type()),
+        b_dtype,
+        apply_silu ? 1 : 0);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    if (accept_len_opt.has_value() && accept_len_opt.value().defined() &&
+        accept_len_opt.value().numel() >= batch_sz) {
+        mate_cuda_conv1d_ring_commit(
+            x_c, ring_state, ring_pos_t, accept_len_opt.value(), accept_path_opt);
+    }
+    return y_out;
 }
 
 void mate_cuda_spec_verify_and_advance(
@@ -3815,12 +6401,90 @@ void register_gdn_ops(pybind11::module_& m) {
           pybind11::arg("num_v_heads"),
           pybind11::arg("pace_clip_alpha") = 0.0);
     m.def("mate_cuda_gdn_tree_verify_fwht_i8", &mate_cuda_gdn_tree_verify_fwht_i8,
-          "ReplaySSM read-only tree-verify forward emitting FWHT-int8 outputs");
+          "Single-pass TreeWY+Bole read-only tree-verify forward emitting FWHT-int8 outputs");
     m.def("mate_cuda_spec_verify_and_advance", &mate_cuda_spec_verify_and_advance,
           "CUDA-Graph-safe device-side greedy/DICE verify and in-place state advance");
     m.def("mate_cuda_conv1d_gdn_ab_decode_step_fwht_i8",
           &mate_cuda_conv1d_gdn_ab_decode_step_fwht_i8,
           "Fused ring-buffer conv1d + FWHT-rotated INT8 in_proj_ab + 128x128 GDN decode step + out_proj FWHT-INT8");
+    m.def("mate_cuda_gdn_decode_step_h2fp8", &mate_cuda_gdn_decode_step_h2fp8,
+          "Single-token H2-FP8 + PACE GDN decode step (state_mode=2)",
+          pybind11::arg("qkv"),
+          pybind11::arg("z"),
+          pybind11::arg("a"),
+          pybind11::arg("b"),
+          pybind11::arg("A_log"),
+          pybind11::arg("dt_bias"),
+          pybind11::arg("norm_w"),
+          pybind11::arg("state_fp8"),
+          pybind11::arg("state_row_scale"),
+          pybind11::arg("num_k_heads"),
+          pybind11::arg("num_v_heads"),
+          pybind11::arg("head_k_dim"),
+          pybind11::arg("head_v_dim"),
+          pybind11::arg("norm_eps") = 1e-6,
+          pybind11::arg("pace_clip_alpha") = 0.0,
+          pybind11::arg("use_sr") = false);
+    m.def("mate_cuda_gdn_treewy_verify", &mate_cuda_gdn_treewy_verify,
+          "Single-pass closed-form TreeWY+Bole GDN tree verifier (N <= 32, optional path commit)",
+          pybind11::arg("qkv_tree"),
+          pybind11::arg("z_tree"),
+          pybind11::arg("a_tree"),
+          pybind11::arg("b_tree"),
+          pybind11::arg("A_log"),
+          pybind11::arg("dt_bias"),
+          pybind11::arg("norm_w"),
+          pybind11::arg("state_ckpt"),
+          pybind11::arg("state_row_scale_opt") = c10::nullopt,
+          pybind11::arg("tape_qkv_opt") = c10::nullopt,
+          pybind11::arg("tape_a_opt") = c10::nullopt,
+          pybind11::arg("tape_b_opt") = c10::nullopt,
+          pybind11::arg("tape_len_t_opt") = c10::nullopt,
+          pybind11::arg("parent_idx_t"),
+          pybind11::arg("accept_path_opt") = c10::nullopt,
+          pybind11::arg("num_k_heads"),
+          pybind11::arg("num_v_heads"),
+          pybind11::arg("head_k_dim"),
+          pybind11::arg("head_v_dim"),
+          pybind11::arg("state_mode") = -1,
+          pybind11::arg("norm_eps") = 1e-6,
+          pybind11::arg("pace_clip_alpha") = 0.0);
+    m.def("mate_cuda_gdn_treewy_commit", &mate_cuda_gdn_treewy_commit,
+          "In-place commit of accepted TreeWY path to GDN state",
+          pybind11::arg("qkv_tree"),
+          pybind11::arg("a_tree"),
+          pybind11::arg("b_tree"),
+          pybind11::arg("A_log"),
+          pybind11::arg("dt_bias"),
+          pybind11::arg("state"),
+          pybind11::arg("state_row_scale_opt") = c10::nullopt,
+          pybind11::arg("accept_path_t"),
+          pybind11::arg("num_k_heads"),
+          pybind11::arg("num_v_heads"),
+          pybind11::arg("head_k_dim"),
+          pybind11::arg("head_v_dim"),
+          pybind11::arg("state_mode") = -1,
+          pybind11::arg("pace_clip_alpha") = 0.0);
+    m.def("mate_cuda_conv1d_ring_verify_rollback", &mate_cuda_conv1d_ring_verify_rollback,
+          "O(1) rollback dilated conv1d ring-buffer verify over chains or trees",
+          pybind11::arg("x_spec"),
+          pybind11::arg("ring_state"),
+          pybind11::arg("ring_pos_t"),
+          pybind11::arg("weight"),
+          pybind11::arg("bias") = c10::nullopt,
+          pybind11::arg("parent_idx_opt") = c10::nullopt,
+          pybind11::arg("accept_len_opt") = c10::nullopt,
+          pybind11::arg("accept_path_opt") = c10::nullopt,
+          pybind11::arg("dilation") = 1,
+          pybind11::arg("apply_silu") = true);
+    m.def("mate_cuda_conv1d_ring_commit", &mate_cuda_conv1d_ring_commit,
+          "Selective O(1)-rollback commit of accepted tokens to dilated conv1d ring buffer",
+          pybind11::arg("x_spec"),
+          pybind11::arg("ring_state"),
+          pybind11::arg("ring_pos_t"),
+          pybind11::arg("accept_len_t"),
+          pybind11::arg("accept_path_opt") = c10::nullopt);
 }
 
 }  // namespace mate_gdn
+

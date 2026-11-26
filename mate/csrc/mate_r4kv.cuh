@@ -191,6 +191,68 @@ torch::Tensor mate_cuda_r4kv_paged_decode_attn(
     int64_t seq_len_hint = -1,
     int64_t max_splits = 32);
 
+torch::Tensor mate_cuda_r4kv_multiq_tree_verify(
+    torch::Tensor q_in,
+    torch::Tensor k_packed,
+    torch::Tensor k_scales,
+    torch::Tensor v_packed,
+    torch::Tensor v_scales,
+    torch::Tensor prefix_len_tensor,
+    int64_t k_bits,
+    int64_t v_bits,
+    double attn_scale,
+    bool q_is_rotated = true,
+    c10::optional<torch::Tensor> tree_mask_opt = c10::nullopt,
+    c10::optional<torch::Tensor> k_tree_opt = c10::nullopt,
+    c10::optional<torch::Tensor> v_tree_opt = c10::nullopt,
+    c10::optional<torch::Tensor> block_table_opt = c10::nullopt,
+    int64_t page_size = 16,
+    c10::optional<torch::Tensor> partial_out_opt = c10::nullopt,
+    c10::optional<torch::Tensor> partial_m_opt = c10::nullopt,
+    c10::optional<torch::Tensor> partial_l_opt = c10::nullopt,
+    int64_t prefix_len_hint = -1,
+    int64_t max_splits = 32);
+
+torch::Tensor mate_cuda_r4kv_inkling_decode_attn(
+    torch::Tensor q_in,
+    torch::Tensor k_cache,
+    c10::optional<torch::Tensor> k_scales_opt,
+    torch::Tensor v_cache,
+    c10::optional<torch::Tensor> v_scales_opt,
+    torch::Tensor seq_len_tensor,
+    int64_t k_bits,
+    int64_t v_bits,
+    double attn_scale,
+    bool q_is_rotated = false,
+    c10::optional<torch::Tensor> q_rel_opt = c10::nullopt,
+    c10::optional<torch::Tensor> rel_table_opt = c10::nullopt,
+    int64_t rel_extent = 1024,
+    double rel_l2_clip = 8.0,
+    double qk_l2_clip = 22.627416997969522,
+    double rel_scale = -1.0,
+    double v_norm_eps = 0.0,
+    c10::optional<torch::Tensor> sink_logit_opt = c10::nullopt,
+    c10::optional<torch::Tensor> attn_gate_opt = c10::nullopt,
+    int64_t log_scale_n_floor = 8192,
+    double log_scale_alpha = 0.1,
+    int64_t sliding_window = 0,
+    c10::optional<torch::Tensor> q_pos_opt = c10::nullopt,
+    c10::optional<torch::Tensor> partial_out_opt = c10::nullopt,
+    c10::optional<torch::Tensor> partial_m_opt = c10::nullopt,
+    c10::optional<torch::Tensor> partial_l_opt = c10::nullopt,
+    int64_t seq_len_hint = -1,
+    int64_t max_splits = 32);
+
+torch::Tensor mate_cuda_inkling_dyn_conv4(
+    torch::Tensor x_in,
+    torch::Tensor ring_buf,
+    torch::Tensor taps,
+    torch::Tensor ring_pos,
+    c10::optional<torch::Tensor> residual_opt = c10::nullopt,
+    c10::optional<torch::Tensor> bias_opt = c10::nullopt,
+    bool update_ring = true,
+    bool advance_ring_pos = true);
+
 void register_r4kv_ops(pybind11::module_& m);
 
 }  // namespace mate_r4kv

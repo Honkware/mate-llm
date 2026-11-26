@@ -1862,7 +1862,6 @@ __global__ void e8_pack_token_kernel(
         }
 
         const int n_betas = (bpb == 16) ? 1 : 8;
-        const float q_f = static_cast<float>(q_mod);
         float best_mse = 1e30f;
         bool any_no_wrap = false;
         int b_max_idx = 0;
@@ -2951,6 +2950,8 @@ void register_gemv_v3_ops(pybind11::module_& m);
 #include "mate_gdn.cuh"
 #include "mate_r4kv.cuh"
 #include "mate_moe_gemv.cuh"
+#include "mate_screened_head.cuh"
+#include "mate_hyper_res.cuh"
 
 namespace mate_cuda {
 
@@ -3517,4 +3518,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     mate_r4kv::register_r4kv_ops(m);
     mate_gdn::register_gdn_ops(m);
     mate_moe::register_moe_ops(m);
+    mate_screened_head::register_screened_head_ops(m);
+    mate_hyper::register_hyper_res_ops(m);
 }

@@ -24,7 +24,8 @@ void register_gemv_v3_ops(pybind11::module_& m) {
           py::arg("a1"),
           py::arg("out_dtype_code"),
           py::arg("use_nvfp4_sm120a") = false,
-          py::arg("deterministic") = false);
+          py::arg("deterministic") = false,
+          py::arg("fp4_act_mode") = 0);
 
     m.def("mate_cuda_head_sample_trellis", &mate_v3::mate_cuda_head_sample_trellis,
           "Row-split fused CPTC-TQIR lm_head + top-k/top-p/DICE sampler (zero [M, V] HBM buffer)",

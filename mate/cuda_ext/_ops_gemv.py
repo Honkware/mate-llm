@@ -1234,6 +1234,7 @@ def _op_trellis_gemm_t2tc(
     out_dtype_code: int,
     use_nvfp4_sm120a: bool = False,
     deterministic: bool = False,
+    fp4_act_mode: int = 0,
 ) -> torch.Tensor:
     ext = get_cuda_ext()
     return ext.mate_cuda_trellis_gemm_t2tc(
@@ -1253,6 +1254,7 @@ def _op_trellis_gemm_t2tc(
         int(out_dtype_code),
         bool(use_nvfp4_sm120a),
         bool(deterministic),
+        int(fp4_act_mode),
     )
 
 
@@ -1274,6 +1276,7 @@ def _fake_trellis_gemm_t2tc(
     out_dtype_code: int,
     use_nvfp4_sm120a: bool = False,
     deterministic: bool = False,
+    fp4_act_mode: int = 0,
 ) -> torch.Tensor:
     del (
         x_scales,
@@ -1289,6 +1292,7 @@ def _fake_trellis_gemm_t2tc(
         a1,
         use_nvfp4_sm120a,
         deterministic,
+        fp4_act_mode,
     )
     out_shape = (*x_rot_i8.shape[:-1], int(out_features))
     return torch.empty(out_shape, dtype=code_to_dtype(int(out_dtype_code)), device=x_rot_i8.device)
@@ -1396,6 +1400,7 @@ def trellis_gemm_t2tc(
     residual: torch.Tensor | None = None,
     use_nvfp4_sm120a: bool = False,
     deterministic: bool = False,
+    fp4_act_mode: int = 0,
 ) -> torch.Tensor:
     """Direct-to-register Trellis-to-TensorCore GEMM (IMMA.16832 / sm_120a NVFP4) for M >= 1."""
     orig_shape = x_rot_i8.shape
@@ -1424,6 +1429,7 @@ def trellis_gemm_t2tc(
             int(code),
             bool(use_nvfp4_sm120a),
             bool(deterministic),
+            int(fp4_act_mode),
         )
     else:
         y_2d = torch.ops.mate.trellis_gemm_t2tc(
@@ -1443,6 +1449,7 @@ def trellis_gemm_t2tc(
             int(code),
             bool(use_nvfp4_sm120a),
             bool(deterministic),
+            int(fp4_act_mode),
         )
     if len(orig_shape) == 2:
         return y_2d
@@ -1548,6 +1555,657 @@ def cptc_decode_tiles(
     )
 
 
+# ---------------------------------------------------------------------------
+# Two-Term Residual FP4 activation quantization reference (matches sm_120a T2TC)
+# ---------------------------------------------------------------------------
+
+_E2M1_MAGS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def _f32_to_e2m1_nibbles(x: torch.Tensor) -> torch.Tensor:
+    sign = (x < 0.0).to(torch.uint8) << 3
+    a = x.abs()
+    mag = (
+        (a >= 0.25).to(torch.uint8)
+        + (a >= 0.75).to(torch.uint8)
+        + (a >= 1.25).to(torch.uint8)
+        + (a >= 1.75).to(torch.uint8)
+        + (a >= 2.50).to(torch.uint8)
+        + (a >= 3.50).to(torch.uint8)
+        + (a >= 5.00).to(torch.uint8)
+    )
+    return sign | mag
+
+
+def _e2m1_nibbles_to_f32(nib: torch.Tensor) -> torch.Tensor:
+    lut = torch.tensor(_E2M1_MAGS, dtype=torch.float32, device=nib.device)
+    vals = lut[(nib & 7).to(torch.int64)]
+    return torch.where((nib & 8) != 0, -vals, vals)
+
+
+def _f32_to_ue4m3(v: torch.Tensor) -> torch.Tensor:
+    vf = v.to(torch.float32)
+    u = vf.contiguous().view(torch.int32)
+    exp = ((u >> 23) & 0xFF) - 120
+    sub_m = torch.round(vf * 512.0).clamp(0.0, 7.0).to(torch.int32)
+    mant = ((u >> 20) & 7) + ((u >> 19) & 1)
+    carry = mant >= 8
+    mant = torch.where(carry, torch.zeros_like(mant), mant)
+    exp_adj = torch.where(carry, exp + 1, exp)
+    norm_code = ((exp_adj << 3) | mant).clamp(0, 0x7E)
+    code = torch.where(exp <= 0, sub_m, norm_code)
+    code = torch.where(vf <= 0.0, torch.zeros_like(code), code)
+    code = torch.where(vf >= 448.0, torch.full_like(code, 0x7E), code)
+    return code.to(torch.uint8)
+
+
+def _ue4m3_to_f32(s: torch.Tensor) -> torch.Tensor:
+    si = s.to(torch.int32)
+    e = (si >> 3) & 0xF
+    m = si & 7
+    sub = m.to(torch.float32) * (1.0 / 512.0)
+    fbits = ((e + 120) << 23) | (m << 20)
+    norm = fbits.contiguous().view(torch.float32)
+    return torch.where(e == 0, sub, norm)
+
+
+def quantize_two_term_fp4_act(
+    x: torch.Tensor,
+    group_size: int = 128,
+) -> dict[str, torch.Tensor | int]:
+    """Quantize activations to Two-Term Residual FP4 (x ~= x_hi_fp4 + x_lo_fp4) with UE4M3 scales."""
+    if x.shape[-1] % 16 != 0:
+        raise ValueError(f"last dim must be divisible by 16, got {x.shape[-1]}")
+    orig_shape = tuple(x.shape)
+    k_dim = int(orig_shape[-1])
+    g_sz = int(group_size) if (k_dim % int(group_size) == 0) else k_dim
+    x_2d = x.to(torch.float32).reshape(-1, k_dim)
+    batch_m = int(x_2d.shape[0])
+    n_groups = k_dim // g_sz
+
+    xg = x_2d.reshape(batch_m, n_groups, g_sz)
+    g_amax = xg.abs().amax(dim=-1, keepdim=True)
+    g_scale = torch.where(g_amax > 1e-8, g_amax * (1.0 / 127.0), torch.ones_like(g_amax))
+    inv_g = torch.where(g_amax > 1e-8, 127.0 / g_amax.clamp(min=1e-8), torch.zeros_like(g_amax))
+    x_norm = (xg * inv_g).reshape(batch_m, k_dim // 16, 16)
+
+    amax_hi = x_norm.abs().amax(dim=-1)
+    s_hi_u8 = _f32_to_ue4m3((amax_hi * (1.0 / 6.0)).clamp(min=1.0 / 512.0))
+    s_hi_f = _ue4m3_to_f32(s_hi_u8)
+    q_hi = _f32_to_e2m1_nibbles(x_norm / s_hi_f.unsqueeze(-1).clamp(min=1e-6))
+    x_hi = _e2m1_nibbles_to_f32(q_hi) * s_hi_f.unsqueeze(-1)
+
+    res = x_norm - x_hi
+    amax_lo = res.abs().amax(dim=-1)
+    s_lo_u8 = _f32_to_ue4m3((amax_lo * (1.0 / 6.0)).clamp(min=1.0 / 512.0))
+    s_lo_f = _ue4m3_to_f32(s_lo_u8)
+    q_lo = _f32_to_e2m1_nibbles(res / s_lo_f.unsqueeze(-1).clamp(min=1e-6))
+
+    q_hi_packed = (q_hi[..., 0::2] | (q_hi[..., 1::2] << 4)).reshape(*orig_shape[:-1], k_dim // 2)
+    q_lo_packed = (q_lo[..., 0::2] | (q_lo[..., 1::2] << 4)).reshape(*orig_shape[:-1], k_dim // 2)
+    return {
+        "q_hi": q_hi_packed.contiguous(),
+        "s_hi": s_hi_u8.reshape(*orig_shape[:-1], k_dim // 16).contiguous(),
+        "q_lo": q_lo_packed.contiguous(),
+        "s_lo": s_lo_u8.reshape(*orig_shape[:-1], k_dim // 16).contiguous(),
+        "group_scales": g_scale.squeeze(-1).reshape(*orig_shape[:-1], n_groups).contiguous(),
+        "group_size": g_sz,
+    }
+
+
+def dequantize_two_term_fp4_act(
+    q_hi: torch.Tensor,
+    s_hi: torch.Tensor,
+    q_lo: torch.Tensor,
+    s_lo: torch.Tensor,
+    group_scales: torch.Tensor,
+    group_size: int = 128,
+    include_residual: bool = True,
+) -> torch.Tensor:
+    """Reconstruct FP32 activations from Two-Term Residual FP4 representation."""
+    orig_prefix = tuple(q_hi.shape[:-1])
+    k_dim = int(q_hi.shape[-1]) * 2
+    qh = q_hi.reshape(-1, k_dim // 16, 8)
+    nib_hi = torch.stack([qh & 0xF, (qh >> 4) & 0xF], dim=-1).reshape(-1, k_dim // 16, 16)
+    x_rec = _e2m1_nibbles_to_f32(nib_hi) * _ue4m3_to_f32(s_hi.reshape(-1, k_dim // 16)).unsqueeze(-1)
+    if include_residual:
+        ql = q_lo.reshape(-1, k_dim // 16, 8)
+        nib_lo = torch.stack([ql & 0xF, (ql >> 4) & 0xF], dim=-1).reshape(-1, k_dim // 16, 16)
+        x_lo = _e2m1_nibbles_to_f32(nib_lo) * _ue4m3_to_f32(s_lo.reshape(-1, k_dim // 16)).unsqueeze(-1)
+        x_rec = x_rec + x_lo
+    n_groups = k_dim // int(group_size)
+    x_rec = x_rec.reshape(-1, n_groups, int(group_size)) * group_scales.reshape(-1, n_groups, 1)
+    return x_rec.reshape(*orig_prefix, k_dim)
+
+
+# ---------------------------------------------------------------------------
+# Bit-Exact Two-Stage Cauchy-Schwarz Interval-Screened Trellis LM-Head
+# ---------------------------------------------------------------------------
+
+
+def has_screened_head_ops() -> bool:
+    """Return True if the compiled CUDA extension exports screened LM-head ops."""
+    try:
+        ext = get_cuda_ext()
+        return (
+            hasattr(ext, "mate_cuda_build_screened_head_index")
+            and hasattr(ext, "mate_cuda_screened_head_argmax_i8")
+            and hasattr(ext, "mate_cuda_screened_head_topk_i8")
+        )
+    except Exception:
+        return False
+
+
+def _f32_to_fp16_round_up_nonneg(x: torch.Tensor) -> torch.Tensor:
+    x_pos = x.to(torch.float32).clamp(min=0.0)
+    h = x_pos.to(torch.float16)
+    need_up = (h.to(torch.float32) < x_pos) & torch.isfinite(h)
+    if bool(need_up.any().item()):
+        bits_i32 = h.view(torch.int16).to(torch.int32) & 0xFFFF
+        inc = torch.where(need_up & (bits_i32 < 0x7BFF), bits_i32 + 1, bits_i32)
+        h = inc.to(torch.int16).view(torch.float16)
+    return h
+
+
+def _decode_trellis_rows_dp4a_ref(
+    packed: torch.Tensor,
+    tile_scales: torch.Tensor,
+    lut_f32: torch.Tensor,
+    row_indices: torch.Tensor,
+    padded_in: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    subspace_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Decode only the requested row_indices into exact DP4A (w_i8, w_scale)."""
+    device = packed.device
+    tile_rows = 256 // int(subspace_dim)
+    n_groups = int(padded_in) // int(subspace_dim)
+    bpt = (256 * int(bits)) // 8
+    m_bits = int(trellis_depth) - int(bits)
+    total_bits = 256 * int(bits)
+    mask = (1 << int(trellis_depth)) - 1
+
+    rows_i64 = row_indices.to(device=device, dtype=torch.int64)
+    p_ids = rows_i64 // tile_rows
+    rr_ids = rows_i64 % tile_rows
+    uniq_p, inv_p = torch.unique(p_ids, sorted=True, return_inverse=True)
+    n_uniq_p = int(uniq_p.numel())
+
+    packed_u8 = packed.contiguous().view(torch.uint8)
+    ts_flat = tile_scales.contiguous().reshape(-1).to(torch.float32)
+    lut_c = lut_f32.contiguous().to(device=device, dtype=torch.float32)
+
+    g_offs = torch.arange(n_groups, device=device, dtype=torch.int64)
+    tile_ids = (uniq_p.unsqueeze(1) * n_groups + g_offs.unsqueeze(0)).reshape(-1)
+    byte_offs = torch.arange(bpt, device=device, dtype=torch.int64)
+    tile_bytes = packed_u8[tile_ids.unsqueeze(1) * bpt + byte_offs.unsqueeze(0)].to(torch.int64)
+    ext = torch.cat([tile_bytes, tile_bytes[:, :3]], dim=1)
+
+    bit_starts = (torch.arange(256, device=device, dtype=torch.int64) * int(bits) - m_bits) % total_bits
+    byte_idx = bit_starts >> 3
+    bit_off = bit_starts & 7
+    w0 = ext[:, byte_idx]
+    w1 = ext[:, byte_idx + 1]
+    w2 = ext[:, byte_idx + 2]
+    q = ((w0 | (w1 << 8) | (w2 << 16)) >> bit_off) & mask
+
+    lut0 = float(lut_c[0].item())
+    is_ih4 = lut0 > 0.0
+    max_abs = 510.0 if is_ih4 else max(abs(lut0), 1e-6)
+    inv_w = 127.0 / max_abs
+    w_code_scale = ((510.0 / 127.0) * lut0) if is_ih4 else (max_abs / 127.0)
+
+    if is_ih4:
+        mult = ((int(a1) & 0xFFFF) << 16) | (int(a0) & 0xFFFF)
+        h = (q * mult) & 0xFFFFFFFF
+        s = (h & 0xFF) + ((h >> 8) & 0xFF) + ((h >> 16) & 0xFF) + ((h >> 24) & 0xFF)
+        vals = s.to(torch.float32) - 510.0
+    else:
+        x0 = ((q * (int(a0) & 0xFFFF)) & 0xFFFF) >> 10
+        x1 = ((q * (int(a1) & 0xFFFF)) & 0xFFFF) >> 10
+        idx = x0 + x1
+        neg = idx >= 64
+        fold = torch.where(neg, 126 - idx, idx)
+        vals = lut_c[fold]
+        vals = torch.where(neg, -vals, vals)
+
+    w_i8_tiles = torch.round(vals * inv_w).clamp(-127.0, 127.0).to(torch.int8)
+    w_i8_tiles = w_i8_tiles.reshape(n_uniq_p, n_groups, tile_rows, int(subspace_dim))
+    w_sc_tiles = (ts_flat[tile_ids] * w_code_scale).reshape(n_uniq_p, n_groups)
+
+    w_i8_rows = w_i8_tiles[inv_p, :, rr_ids, :]
+    w_sc_rows = w_sc_tiles[inv_p, :]
+    return w_i8_rows, w_sc_rows
+
+
+def _pack_coarse_plane_from_weights_ref(
+    w_eff: torch.Tensor,
+    subspace_dim: int,
+    coarse_bits: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    vocab_size, padded_in = int(w_eff.shape[0]), int(w_eff.shape[1])
+    n_groups = padded_in // int(subspace_dim)
+    wg = w_eff.to(torch.float32).reshape(vocab_size, n_groups, int(subspace_dim))
+
+    if int(coarse_bits) == 2:
+        rms = torch.sqrt((wg * wg).mean(dim=-1, keepdim=True))
+        s = rms * 0.4979
+        q = torch.empty_like(wg)
+        for _ in range(2):
+            t2 = 2.0 * s
+            q = torch.where(
+                wg < -t2,
+                torch.full_like(wg, -3.0),
+                torch.where(
+                    wg < 0.0,
+                    torch.full_like(wg, -1.0),
+                    torch.where(wg < t2, torch.full_like(wg, 1.0), torch.full_like(wg, 3.0)),
+                ),
+            )
+            num = (wg * q).sum(dim=-1, keepdim=True)
+            den = (q * q).sum(dim=-1, keepdim=True).clamp(min=1.0)
+            s = (num / den).clamp(min=0.0)
+        s_fp16 = s.squeeze(-1).to(torch.float16)
+        s_eff = s_fp16.to(torch.float32).unsqueeze(-1)
+        diff = wg - q * s_eff
+        err_l2 = torch.sqrt((diff * diff).sum(dim=-1).clamp(min=0.0))
+        err_fp16 = _f32_to_fp16_round_up_nonneg(err_l2)
+
+        codes = ((q.to(torch.int32) + 3) >> 1).to(torch.uint8).reshape(vocab_size, padded_in // 4, 4)
+        packed_coarse = (
+            codes[:, :, 0]
+            | (codes[:, :, 1] << 2)
+            | (codes[:, :, 2] << 4)
+            | (codes[:, :, 3] << 6)
+        ).contiguous()
+        return packed_coarse, s_fp16.contiguous(), err_fp16.contiguous()
+
+    if int(coarse_bits) == 1:
+        pos = wg >= 0.0
+        q = torch.where(pos, torch.ones_like(wg), -torch.ones_like(wg))
+        s = wg.abs().mean(dim=-1)
+        s_fp16 = s.to(torch.float16)
+        s_eff = s_fp16.to(torch.float32).unsqueeze(-1)
+        diff = wg - q * s_eff
+        err_l2 = torch.sqrt((diff * diff).sum(dim=-1).clamp(min=0.0))
+        err_fp16 = _f32_to_fp16_round_up_nonneg(err_l2)
+
+        bits_u8 = pos.to(torch.uint8).reshape(vocab_size, padded_in // 8, 8)
+        packed_coarse = (
+            bits_u8[:, :, 0]
+            | (bits_u8[:, :, 1] << 1)
+            | (bits_u8[:, :, 2] << 2)
+            | (bits_u8[:, :, 3] << 3)
+            | (bits_u8[:, :, 4] << 4)
+            | (bits_u8[:, :, 5] << 5)
+            | (bits_u8[:, :, 6] << 6)
+            | (bits_u8[:, :, 7] << 7)
+        ).contiguous()
+        return packed_coarse, s_fp16.contiguous(), err_fp16.contiguous()
+
+    raise ValueError(f"coarse_bits must be 1 or 2, got {coarse_bits}")
+
+
+def _unpack_coarse_plane_i8_ref(
+    coarse_packed: torch.Tensor,
+    padded_in: int,
+    coarse_bits: int,
+) -> torch.Tensor:
+    vocab_size = int(coarse_packed.shape[0])
+    cp = coarse_packed.contiguous()
+    if int(coarse_bits) == 2:
+        c0 = (cp & 3).to(torch.int8) * 2 - 3
+        c1 = ((cp >> 2) & 3).to(torch.int8) * 2 - 3
+        c2 = ((cp >> 4) & 3).to(torch.int8) * 2 - 3
+        c3 = ((cp >> 6) & 3).to(torch.int8) * 2 - 3
+        return torch.stack([c0, c1, c2, c3], dim=-1).reshape(vocab_size, int(padded_in))
+    if int(coarse_bits) == 1:
+        shifts = torch.arange(8, device=cp.device, dtype=torch.uint8)
+        bits_t = ((cp.unsqueeze(-1) >> shifts) & 1).to(torch.int8) * 2 - 1
+        return bits_t.reshape(vocab_size, int(padded_in))
+    raise ValueError(f"coarse_bits must be 1 or 2, got {coarse_bits}")
+
+
+def _apply_softcap_ref(z: torch.Tensor, softcap: float) -> torch.Tensor:
+    if softcap > 0.0:
+        return torch.tanh(z / float(softcap)) * float(softcap)
+    return z
+
+
+def compute_screened_head_intervals_ref(
+    x_i8: torch.Tensor,
+    x_scales: torch.Tensor,
+    coarse_packed: torch.Tensor,
+    coarse_scales: torch.Tensor,
+    err_norms: torch.Tensor,
+    padded_in: int,
+    subspace_dim: int = 128,
+    coarse_bits: int = 2,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute Stage-1 (s_coarse, lb, ub) Cauchy-Schwarz intervals in PyTorch."""
+    x_2d = x_i8 if x_i8.ndim == 2 else x_i8.reshape(-1, int(padded_in))
+    batch_m = int(x_2d.shape[0])
+    n_groups = int(padded_in) // int(subspace_dim)
+    xs_2d = (x_scales if x_scales.ndim == 2 else x_scales.reshape(batch_m, n_groups)).to(torch.float32)
+
+    xg_i32 = x_2d.reshape(batch_m, n_groups, int(subspace_dim)).to(torch.int32)
+    x_norms = torch.sqrt((xg_i32 * xg_i32).sum(dim=-1).to(torch.float32)) * xs_2d.abs()
+
+    vocab_size = int(coarse_packed.shape[0])
+    qc_i32 = _unpack_coarse_plane_i8_ref(coarse_packed, int(padded_in), int(coarse_bits)).reshape(
+        vocab_size, n_groups, int(subspace_dim)
+    ).to(torch.int32)
+    cs_f32 = coarse_scales.reshape(vocab_size, n_groups).to(torch.float32)
+    en_f32 = err_norms.reshape(vocab_size, n_groups).to(torch.float32)
+
+    s_coarse_list: list[torch.Tensor] = []
+    rad_list: list[torch.Tensor] = []
+    for m in range(batch_m):
+        idot = (qc_i32 * xg_i32[m].unsqueeze(0)).sum(dim=-1).to(torch.float32)
+        sc = (idot * (cs_f32 * xs_2d[m].unsqueeze(0))).sum(dim=-1)
+        rad = (en_f32 * x_norms[m].unsqueeze(0)).sum(dim=-1)
+        s_coarse_list.append(sc)
+        rad_list.append(rad)
+
+    s_coarse = torch.stack(s_coarse_list, dim=0)
+    rad = torch.stack(rad_list, dim=0)
+    rad_safe = rad * (1.0 + 1e-5) + 1e-5 * (s_coarse.abs() + 1.0)
+    lb = s_coarse - rad_safe
+    ub = s_coarse + rad_safe
+    return s_coarse, lb, ub
+
+
+def _exact_dp4a_scores_for_rows_ref(
+    x_i8_row: torch.Tensor,
+    x_scales_row: torch.Tensor,
+    packed: torch.Tensor,
+    tile_scales: torch.Tensor,
+    lut_f32: torch.Tensor,
+    row_indices: torch.Tensor,
+    padded_in: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    subspace_dim: int,
+) -> torch.Tensor:
+    n_groups = int(padded_in) // int(subspace_dim)
+    w_i8, w_sc = _decode_trellis_rows_dp4a_ref(
+        packed, tile_scales, lut_f32, row_indices,
+        int(padded_in), int(bits), int(trellis_depth), int(a0), int(a1), int(subspace_dim),
+    )
+    xg = x_i8_row.reshape(n_groups, int(subspace_dim)).to(torch.int32)
+    idot = (w_i8.to(torch.int32) * xg.unsqueeze(0)).sum(dim=-1).to(torch.float32)
+    return (idot * (w_sc * x_scales_row.to(torch.float32).unsqueeze(0))).sum(dim=-1)
+
+
+def _sort_candidates_tiebreak(
+    vals: torch.Tensor,
+    idxs: torch.Tensor,
+    k: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select exact top-k descending by value, breaking ties by smaller row index."""
+    order = sorted(
+        range(int(vals.numel())),
+        key=lambda i: (-float(vals[i].item()), int(idxs[i].item())),
+    )[: int(k)]
+    sel_v = torch.tensor([float(vals[i].item()) for i in order], dtype=torch.float32, device=vals.device)
+    sel_i = torch.tensor([int(idxs[i].item()) for i in order], dtype=torch.int64, device=vals.device)
+    return sel_v, sel_i
+
+
+def build_screened_head_index(
+    packed: torch.Tensor,
+    tile_scales: torch.Tensor,
+    lut_f32: torch.Tensor,
+    vocab_size: int,
+    padded_in: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    subspace_dim: int = 128,
+    coarse_bits: int = 2,
+) -> dict[str, torch.Tensor | int]:
+    """Build coarse 2-bit/1-bit plane + FP16 scales + rounded-up FP16 Cauchy-Schwarz err_norms."""
+    if packed.is_cuda and has_screened_head_ops():
+        ext = get_cuda_ext()
+        cp, cs, en = ext.mate_cuda_build_screened_head_index(
+            packed,
+            tile_scales,
+            lut_f32,
+            int(vocab_size),
+            int(padded_in),
+            int(bits),
+            int(trellis_depth),
+            int(a0),
+            int(a1),
+            int(subspace_dim),
+            int(coarse_bits),
+        )
+        return {
+            "coarse_packed": cp,
+            "coarse_scales": cs,
+            "err_norms": en,
+            "coarse_bits": int(coarse_bits),
+            "subspace_dim": int(subspace_dim),
+            "vocab_size": int(vocab_size),
+            "padded_in": int(padded_in),
+        }
+
+    all_rows = torch.arange(int(vocab_size), device=packed.device, dtype=torch.int64)
+    w_i8, w_sc = _decode_trellis_rows_dp4a_ref(
+        packed, tile_scales, lut_f32, all_rows,
+        int(padded_in), int(bits), int(trellis_depth), int(a0), int(a1), int(subspace_dim),
+    )
+    w_eff = (w_i8.to(torch.float32) * w_sc.unsqueeze(-1)).reshape(int(vocab_size), int(padded_in))
+    cp, cs, en = _pack_coarse_plane_from_weights_ref(w_eff, int(subspace_dim), int(coarse_bits))
+    return {
+        "coarse_packed": cp,
+        "coarse_scales": cs,
+        "err_norms": en,
+        "coarse_bits": int(coarse_bits),
+        "subspace_dim": int(subspace_dim),
+        "vocab_size": int(vocab_size),
+        "padded_in": int(padded_in),
+    }
+
+
+def screened_head_topk_i8(
+    x_i8: torch.Tensor,
+    x_scales: torch.Tensor,
+    packed: torch.Tensor,
+    tile_scales: torch.Tensor,
+    lut_f32: torch.Tensor,
+    coarse_packed: torch.Tensor,
+    coarse_scales: torch.Tensor,
+    err_norms: torch.Tensor,
+    vocab_size: int,
+    padded_in: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    k: int = 1,
+    subspace_dim: int = 128,
+    coarse_bits: int = 2,
+    final_logit_softcapping: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Bit-exact Two-Stage Cauchy-Schwarz Interval-Screened Trellis LM-Head top-K."""
+    x_2d = x_i8 if x_i8.ndim == 2 else x_i8.reshape(-1, int(padded_in))
+    n_groups = int(padded_in) // int(subspace_dim)
+    xs_2d = x_scales if x_scales.ndim == 2 else x_scales.reshape(-1, n_groups)
+
+    if x_2d.is_cuda and has_screened_head_ops():
+        ext = get_cuda_ext()
+        res = ext.mate_cuda_screened_head_topk_i8(
+            x_2d,
+            xs_2d,
+            packed,
+            tile_scales,
+            lut_f32,
+            coarse_packed,
+            coarse_scales,
+            err_norms,
+            int(vocab_size),
+            int(padded_in),
+            int(bits),
+            int(trellis_depth),
+            int(a0),
+            int(a1),
+            int(k),
+            int(subspace_dim),
+            int(coarse_bits),
+            float(final_logit_softcapping),
+        )
+        return res[0], res[1], res[2]
+
+    batch_m = int(x_2d.shape[0])
+    k_eff = min(int(k), int(vocab_size))
+    softcap = float(final_logit_softcapping)
+
+    s_coarse, lb, ub = compute_screened_head_intervals_ref(
+        x_2d, xs_2d, coarse_packed, coarse_scales, err_norms,
+        int(padded_in), int(subspace_dim), int(coarse_bits),
+    )
+
+    out_vals = torch.empty((batch_m, k_eff), dtype=torch.float32, device=x_2d.device)
+    out_idxs = torch.empty((batch_m, k_eff), dtype=torch.int64, device=x_2d.device)
+    cand_counts = torch.empty((batch_m,), dtype=torch.int32, device=x_2d.device)
+
+    for m in range(batch_m):
+        kth_lb = float(torch.topk(lb[m], k_eff, largest=True).values[-1].item())
+        seed_idxs = torch.topk(s_coarse[m], k_eff, largest=True).indices
+        seed_exact = _exact_dp4a_scores_for_rows_ref(
+            x_2d[m], xs_2d[m], packed, tile_scales, lut_f32, seed_idxs,
+            int(padded_in), int(bits), int(trellis_depth), int(a0), int(a1), int(subspace_dim),
+        )
+        thresh = max(kth_lb, float(seed_exact.min().item()))
+        if softcap > 0.0:
+            th_eff = float(_apply_softcap_ref(torch.tensor(thresh, dtype=torch.float32), softcap).item())
+            survive_mask = _apply_softcap_ref(ub[m], softcap) >= th_eff
+        else:
+            survive_mask = ub[m] >= thresh
+
+        cand_rows = torch.nonzero(survive_mask, as_tuple=False).reshape(-1)
+        if cand_rows.numel() == 0:
+            cand_rows = seed_idxs
+        cand_counts[m] = int(cand_rows.numel())
+
+        cand_scores = _exact_dp4a_scores_for_rows_ref(
+            x_2d[m], xs_2d[m], packed, tile_scales, lut_f32, cand_rows,
+            int(padded_in), int(bits), int(trellis_depth), int(a0), int(a1), int(subspace_dim),
+        )
+        cand_scores = _apply_softcap_ref(cand_scores, softcap)
+        tv, ti = _sort_candidates_tiebreak(cand_scores, cand_rows, k_eff)
+        out_vals[m] = tv
+        out_idxs[m] = ti
+
+    return out_vals, out_idxs, cand_counts
+
+
+def screened_head_argmax_i8(
+    x_i8: torch.Tensor,
+    x_scales: torch.Tensor,
+    packed: torch.Tensor,
+    tile_scales: torch.Tensor,
+    lut_f32: torch.Tensor,
+    coarse_packed: torch.Tensor,
+    coarse_scales: torch.Tensor,
+    err_norms: torch.Tensor,
+    vocab_size: int,
+    padded_in: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    subspace_dim: int = 128,
+    coarse_bits: int = 2,
+    final_logit_softcapping: float = 0.0,
+    next_token_out: torch.Tensor | None = None,
+    token_id_opt: torch.Tensor | None = None,
+    pos_opt: torch.Tensor | None = None,
+    seq_len_opt: torch.Tensor | None = None,
+    max_seq_len: int = 0,
+    cand_counts_out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Bit-exact Two-Stage Cauchy-Schwarz Interval-Screened Trellis LM-Head argmax."""
+    x_2d = x_i8 if x_i8.ndim == 2 else x_i8.reshape(-1, int(padded_in))
+    n_groups = int(padded_in) // int(subspace_dim)
+    xs_2d = x_scales if x_scales.ndim == 2 else x_scales.reshape(-1, n_groups)
+
+    if x_2d.is_cuda and has_screened_head_ops():
+        ext = get_cuda_ext()
+        return ext.mate_cuda_screened_head_argmax_i8(
+            x_2d,
+            xs_2d,
+            packed,
+            tile_scales,
+            lut_f32,
+            coarse_packed,
+            coarse_scales,
+            err_norms,
+            int(vocab_size),
+            int(padded_in),
+            int(bits),
+            int(trellis_depth),
+            int(a0),
+            int(a1),
+            int(subspace_dim),
+            int(coarse_bits),
+            float(final_logit_softcapping),
+            next_token_out,
+            token_id_opt,
+            pos_opt,
+            seq_len_opt,
+            int(max_seq_len),
+            cand_counts_out,
+        )
+
+    _vals, idxs, counts = screened_head_topk_i8(
+        x_2d,
+        xs_2d,
+        packed,
+        tile_scales,
+        lut_f32,
+        coarse_packed,
+        coarse_scales,
+        err_norms,
+        int(vocab_size),
+        int(padded_in),
+        int(bits),
+        int(trellis_depth),
+        int(a0),
+        int(a1),
+        k=1,
+        subspace_dim=int(subspace_dim),
+        coarse_bits=int(coarse_bits),
+        final_logit_softcapping=float(final_logit_softcapping),
+    )
+    toks = idxs[:, 0].contiguous()
+    if cand_counts_out is not None and cand_counts_out.numel() >= counts.numel():
+        cand_counts_out[: counts.numel()].copy_(counts)
+    if next_token_out is not None and next_token_out.numel() >= toks.numel():
+        next_token_out[: toks.numel()].copy_(toks)
+        out_tok = next_token_out
+    else:
+        out_tok = toks
+    if toks.numel() > 0:
+        tok0 = int(toks[0].item())
+        if token_id_opt is not None and token_id_opt.numel() > 0:
+            token_id_opt[0] = tok0
+        if pos_opt is not None and pos_opt.numel() > 0:
+            p = int(pos_opt[0].item()) + 1
+            pos_opt[0] = (int(max_seq_len) - 1) if (int(max_seq_len) > 0 and p >= int(max_seq_len)) else p
+        if seq_len_opt is not None and seq_len_opt.numel() > 0:
+            s = int(seq_len_opt[0].item()) + 1
+            seq_len_opt[0] = int(max_seq_len) if (int(max_seq_len) > 0 and s > int(max_seq_len)) else s
+    return out_tok
+
+
 # Direct C++-name aliases for callers matching kernel names verbatim
 mate_cuda_signed_fwht = signed_fwht
 mate_cuda_trellis_gemv = trellis_gemv
@@ -1572,3 +2230,6 @@ mate_cuda_trellis_gemv_v3_i8_argmax_preq = trellis_gemv_v3_i8_argmax_preq
 mate_cuda_rmsnorm_fwht = rmsnorm_fwht
 mate_cuda_cptc_encode_tiles = cptc_encode_tiles
 mate_cuda_cptc_decode_tiles = cptc_decode_tiles
+mate_cuda_build_screened_head_index = build_screened_head_index
+mate_cuda_screened_head_argmax_i8 = screened_head_argmax_i8
+mate_cuda_screened_head_topk_i8 = screened_head_topk_i8
