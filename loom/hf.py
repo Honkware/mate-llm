@@ -10,8 +10,8 @@ import torch.nn as nn
 
 from ._int8 import Int8Linear
 from ._policy import DEFAULT_SKIP_NAMES, RoleQuantPolicy, _set_submodule, classify_module_role
-from .linear import TrellisLinear, TrellisQLoRALinear
-from .quantize import QuantizedMatrix, save_checkpoint
+from .linear import HRQLinear, TrellisLinear, TrellisQLoRALinear
+from .quantize import QuantizedMatrix, resolve_hrq_format, save_checkpoint
 
 
 @dataclass(slots=True)
@@ -288,20 +288,35 @@ def quantize_model(
     quantize_towers: bool = False,
     tower_bits: int = 4,
     lm_head_mode: str = "skip",
+    codec: str = "cptc",
+    bits: int | float | None = None,
+    lm_head_bits: int | float | None = None,
+    hrq_fmt: int | None = None,
 ) -> QuantReport:
-    """Replace eligible nn.Linear layers in-place using role-based or dynamic CPTC-TQIR / INT8.
+    """Replace eligible nn.Linear layers in-place using CPTC-TQIR, HRQ, or INT8.
 
     Vision/audio/MTP/drafter towers are preserved in BF16/FP16 by default. Set
     quantize_towers=True to quantize tower linear layers at tower_bits (default 4).
     When target_bpw is specified, per-layer bitwidths are allocated dynamically via
     sensitivity-weighted marginal distortion per byte (loom.sensitivity).
     When double_hadamard=True, layers use DoubleHadamardTrellisLinear (U W V^T).
+    Set codec="hrq" (or "hrq25", "hrq_bp2b", "hrq_pair2b") with bits=2|2.5|3|4
+    and optional lm_head_bits=4 to quantize layers into HRQLinear.
     Set lm_head_mode to "nf12", "trellis4", or "banded" to also compress lm_head
     (default "skip" leaves lm_head untouched).
     """
     if lm_head_mode not in ("skip", "nf12", "trellis4", "banded"):
         raise ValueError(
             f"lm_head_mode must be 'skip', 'nf12', 'trellis4', or 'banded', got {lm_head_mode!r}"
+        )
+    codec_norm = codec.strip().lower()
+    use_hrq = codec_norm.startswith("hrq") or hrq_fmt is not None
+    if use_hrq:
+        # Validate HRQ format specification up front.
+        resolve_hrq_format(
+            codec=codec,
+            bits=bits if bits is not None else (policy.dense_bits if policy else 3),
+            hrq_fmt=hrq_fmt,
         )
     pol = policy or RoleQuantPolicy()
     eff_skip = (
@@ -461,15 +476,28 @@ def quantize_model(
             quant_bytes += repl.weight_bytes()
         else:
             if name in tower_layers:
-                bits = tower_bits
+                layer_bits: int | float = tower_bits
             elif bits_by_layer is not None and name in bits_by_layer:
-                bits = bits_by_layer[name]
+                layer_bits = bits_by_layer[name]
+            elif bits is not None:
+                layer_bits = bits
             else:
-                bits = pol.routed_expert_bits if role == "routed_expert" else pol.dense_bits
-            if double_cls is not None:
+                layer_bits = pol.routed_expert_bits if role == "routed_expert" else pol.dense_bits
+            if use_hrq:
+                repl = HRQLinear.from_linear(
+                    lin,
+                    bits=layer_bits,
+                    codec=codec,
+                    hrq_fmt=hrq_fmt,
+                    mode=mode,
+                    hessian=hess,
+                    seed=layer_seed,
+                    role=role,
+                )
+            elif double_cls is not None:
                 repl = double_cls.from_linear(
                     lin,
-                    bits=bits,
+                    bits=int(layer_bits),
                     trellis_depth=pol.trellis_depth,
                     mode=mode,
                     hessian=hess,
@@ -481,7 +509,7 @@ def quantize_model(
             else:
                 repl = TrellisLinear.from_linear(
                     lin,
-                    bits=bits,
+                    bits=int(layer_bits),
                     trellis_depth=pol.trellis_depth,
                     mode=mode,
                     hessian=hess,
@@ -517,7 +545,27 @@ def quantize_model(
         model.to(first_dev)
         torch.cuda.empty_cache()
 
-    if lm_head_mode != "skip":
+    if use_hrq and lm_head_bits is not None:
+        lm_head = getattr(model, "lm_head", None)
+        if isinstance(lm_head, nn.Linear):
+            lm_dev = lm_head.weight.device
+            lm_orig_bytes = lm_head.weight.numel() * 2
+            lm_repl = HRQLinear.from_linear(
+                lm_head,
+                bits=lm_head_bits,
+                codec="hrq",
+                mode="mse",
+                seed=seed + n_total,
+                role="head",
+            )
+            if lm_dev.type != "cpu":
+                lm_repl = lm_repl.to(lm_dev)
+            model.lm_head = lm_repl
+            n_total += 1
+            orig_bytes += lm_orig_bytes
+            quant_bytes += lm_repl.weight_bytes()
+            by_role["head"] = by_role.get("head", 0) + 1
+    elif lm_head_mode != "skip":
         from .fused_proj import quantize_lm_head
 
         lm_orig_bytes, lm_quant_bytes, lm_repl = quantize_lm_head(

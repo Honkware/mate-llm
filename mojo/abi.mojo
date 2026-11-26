@@ -50,10 +50,18 @@ from cptc_ih4_cpu import (
 )
 from cpu_decode import (
     cpu_argmax_f32_simd,
+    cpu_forward_layers_hrq_m_impl,
     cpu_r4kv_decode_attn_m,
     cpu_r4kv_decode_attn_m_pool,
     cpu_rmsnorm_f32_fast,
     cpu_suffix_speculate_step,
+)
+from hrq_cpu import (
+    hrq_dequant_f32,
+    hrq_gemv_pool_impl,
+    hrq_repack,
+    hrq_repacked_nbytes,
+    hrq_scales_nbytes,
 )
 
 
@@ -2079,3 +2087,172 @@ def loom_ih4_cpu_gemv_u7(
     )
 
 
+@export("loom_hrq_repacked_nbytes")
+def loom_hrq_repacked_nbytes(fmt: Int32, N: Int32, K: Int32) abi("C") -> Int64:
+    return hrq_repacked_nbytes(fmt, N, K)
+
+
+@export("loom_hrq_scales_nbytes")
+def loom_hrq_scales_nbytes(fmt: Int32, N: Int32, K: Int32) abi("C") -> Int64:
+    return hrq_scales_nbytes(fmt, N, K)
+
+
+@export("loom_hrq_repack")
+def loom_hrq_repack(
+    fmt: Int32,
+    codes_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    scales_f16_ptr: Pointer[UInt16, ImmutAnyOrigin],
+    N: Int32,
+    K: Int32,
+    out_packed_ptr: Pointer[UInt8, MutAnyOrigin],
+    out_scales_f16_ptr: Pointer[UInt16, MutAnyOrigin],
+) abi("C") -> Int32:
+    return hrq_repack(fmt, codes_ptr, scales_f16_ptr, N, K, out_packed_ptr, out_scales_f16_ptr)
+
+
+@export("loom_hrq_gemv_pool")
+def loom_hrq_gemv_pool(
+    fmt: Int32,
+    packed_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    scales_f16_ptr: Pointer[UInt16, ImmutAnyOrigin],
+    signs_in_ptr: Int,
+    x_f32_ptr: Pointer[Float32, ImmutAnyOrigin],
+    y_f32_ptr: Pointer[Float32, MutAnyOrigin],
+    N: Int32,
+    K: Int32,
+    M: Int32,
+    apply_fwht: Int32,
+    n_threads: Int32,
+) abi("C") -> Int32:
+    return hrq_gemv_pool_impl(
+        fmt,
+        packed_ptr,
+        scales_f16_ptr,
+        signs_in_ptr,
+        x_f32_ptr,
+        y_f32_ptr,
+        N,
+        K,
+        M,
+        apply_fwht,
+        n_threads,
+    )
+
+
+@export("loom_hrq_dequant_f32")
+def loom_hrq_dequant_f32(
+    fmt: Int32,
+    codes_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    scales_f16_ptr: Pointer[UInt16, ImmutAnyOrigin],
+    signs_in_ptr: Int,
+    out_f32_ptr: Pointer[Float32, MutAnyOrigin],
+    N: Int32,
+    K: Int32,
+    apply_inv_fwht: Int32,
+) abi("C") -> Int32:
+    return hrq_dequant_f32(
+        fmt, codes_ptr, scales_f16_ptr, signs_in_ptr, out_f32_ptr, N, K, apply_inv_fwht
+    )
+
+
+@export("loom_cpu_forward_layers_hrq_m")
+def loom_cpu_forward_layers_hrq_m(
+    x_in_out: Pointer[Float32, MutAnyOrigin],
+    M: Int32,
+    n_layers: Int32,
+    H: Int32,
+    H_q: Int32,
+    H_kv: Int32,
+    D: Int32,
+    I: Int32,
+    pos_start: Int32,
+    max_seq: Int32,
+    rms_eps: Float32,
+    has_qk_norm: Int32,
+    kv_bits: Int32,
+    qkv_fmt: Int32,
+    o_fmt: Int32,
+    gu_fmt: Int32,
+    down_fmt: Int32,
+    in_norm_w_ptrs: Int,
+    post_norm_w_ptrs: Int,
+    q_norm_w_ptrs: Int,
+    k_norm_w_ptrs: Int,
+    qkv_packed_ptrs: Int,
+    qkv_scales_ptrs: Int,
+    qkv_signs_ptrs: Int,
+    o_packed_ptrs: Int,
+    o_scales_ptrs: Int,
+    o_signs_ptrs: Int,
+    gu_packed_ptrs: Int,
+    gu_scales_ptrs: Int,
+    gu_signs_ptrs: Int,
+    down_packed_ptrs: Int,
+    down_scales_ptrs: Int,
+    down_signs_ptrs: Int,
+    k_packed_ptrs: Int,
+    k_scales_ptrs: Int,
+    v_packed_ptrs: Int,
+    v_scales_ptrs: Int,
+    cos_ptr: Int,
+    sin_ptr: Int,
+    final_norm_w_ptr: Int,
+    lm_fmt: Int32,
+    lm_vocab: Int32,
+    lm_packed_ptr: Int,
+    lm_scales_ptr: Int,
+    lm_signs_ptr: Int,
+    logits_out_ptr: Int,
+    last_only: Int32,
+    n_threads: Int32,
+) abi("C") -> Int32:
+    return cpu_forward_layers_hrq_m_impl(
+        x_in_out,
+        M,
+        n_layers,
+        H,
+        H_q,
+        H_kv,
+        D,
+        I,
+        pos_start,
+        max_seq,
+        rms_eps,
+        has_qk_norm,
+        kv_bits,
+        qkv_fmt,
+        o_fmt,
+        gu_fmt,
+        down_fmt,
+        in_norm_w_ptrs,
+        post_norm_w_ptrs,
+        q_norm_w_ptrs,
+        k_norm_w_ptrs,
+        qkv_packed_ptrs,
+        qkv_scales_ptrs,
+        qkv_signs_ptrs,
+        o_packed_ptrs,
+        o_scales_ptrs,
+        o_signs_ptrs,
+        gu_packed_ptrs,
+        gu_scales_ptrs,
+        gu_signs_ptrs,
+        down_packed_ptrs,
+        down_scales_ptrs,
+        down_signs_ptrs,
+        k_packed_ptrs,
+        k_scales_ptrs,
+        v_packed_ptrs,
+        v_scales_ptrs,
+        cos_ptr,
+        sin_ptr,
+        final_norm_w_ptr,
+        lm_fmt,
+        lm_vocab,
+        lm_packed_ptr,
+        lm_scales_ptr,
+        lm_signs_ptr,
+        logits_out_ptr,
+        last_only,
+        n_threads,
+    )

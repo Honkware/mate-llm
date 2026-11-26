@@ -14,12 +14,15 @@ from ._bridge import (
     build_ih4_u7_luts,
     cpu_arena_create,
     cpu_arena_destroy,
+    cpu_forward_layers_hrq_m,
     cpu_fwht_quant_i16_xsum,
     cpu_pool_create,
     cpu_pool_destroy,
     cpu_prefer_u7_lut,
     cpu_suffix_speculate,
     get_lib,
+    hrq_forward_layers_available,
+    hrq_repack,
     ih4_cpu_gemv_r8,
     ih4_cpu_gemv_u7,
     np_ptr,
@@ -30,7 +33,8 @@ from ._hf_utils import _extract_rmsnorm_params, _precompute_rope_tables, _unwrap
 from ._sampling import _is_eos, _sample_next_token
 from .cptc import IH4_DP4A_INV_SCALE, is_ih4_dp4a_lut
 from .fused_proj import FusedTrellisProjection
-from .linear import TrellisLinear
+from .linear import HRQLinear, TrellisLinear
+from .quantize import hrq_format_bits, hrq_format_name
 
 
 def _next_pow2_min64(dim: int) -> int:
@@ -160,12 +164,98 @@ def _infer_rope_theta(config: Any) -> float:
     return 10000.0
 
 
-class CpuFastDecodeRunner:
-    """Zero-Python-overhead CPU decode runner for IH4-quantized Llama/Qwen2/Qwen3 models.
+def _synthesize_rope_tables(
+    max_seq_len: int,
+    head_dim: int,
+    rope_theta: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build compact RoPE [max_seq_len, head_dim // 2] FP32 cos/sin tables for HRQ."""
+    half = head_dim // 2
+    inv_freq = 1.0 / (float(rope_theta) ** (np.arange(0, half, dtype=np.float64) * 2.0 / float(head_dim)))
+    pos = np.arange(max_seq_len, dtype=np.float64)[:, None]
+    freqs = pos * inv_freq[None, :]
+    return (
+        np.ascontiguousarray(np.cos(freqs), dtype=np.float32),
+        np.ascontiguousarray(np.sin(freqs), dtype=np.float32),
+    )
 
-    Repacks all Transformer layers (and optional IH4 lm_head) once into 64-byte-aligned
-    R8 buffers, pre-allocates 4-bit R4KV caches, a persistent CpuThreadPool, and a
-    CpuDecodeArena, then executes all Transformer layers in a single Mojo C-ABI call.
+
+def _repack_hrq_single(
+    lin: nn.Module,
+    label: str,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, int]:
+    if not isinstance(lin, HRQLinear):
+        raise TypeError(f"{label} must be HRQLinear, got {type(lin).__name__}")
+    if lin.padded_in != lin.in_features:
+        raise ValueError(
+            f"{label} has padded_in={lin.padded_in} != in_features={lin.in_features}; "
+            "CPU HRQ runner requires in_features divisible by 128"
+        )
+    codes_np = np.ascontiguousarray(lin.codes.detach().cpu().numpy(), dtype=np.uint8)
+    scales_np = np.ascontiguousarray(lin.scales_f16.detach().cpu().numpy(), dtype=np.float16)
+    signs_np = _as_i8_np(lin.signs_in)
+    bias_np = _as_f32_np(lin.bias) if lin.bias is not None else None
+    packed, repacked_scales = hrq_repack(
+        lin.hrq_fmt, codes_np, scales_np, lin.out_features, lin.in_features
+    )
+    return packed, repacked_scales, signs_np, bias_np, int(lin.hrq_fmt)
+
+
+def _repack_hrq_fused_siblings(
+    siblings: Sequence[nn.Module],
+    label: str,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, int]:
+    linears: list[HRQLinear] = []
+    for idx, mod in enumerate(siblings):
+        if not isinstance(mod, HRQLinear):
+            raise TypeError(f"{label}[{idx}] must be HRQLinear, got {type(mod).__name__}")
+        if mod.padded_in != mod.in_features:
+            raise ValueError(
+                f"{label}[{idx}] has padded_in={mod.padded_in} != in_features={mod.in_features}; "
+                "CPU HRQ runner requires in_features divisible by 128"
+            )
+        linears.append(mod)
+
+    ref = linears[0]
+    fmt = int(ref.hrq_fmt)
+    for idx, m in enumerate(linears[1:], start=1):
+        if int(m.hrq_fmt) != fmt:
+            raise ValueError(f"{label} sibling {idx} hrq_fmt={m.hrq_fmt} != {fmt}")
+        if m.in_features != ref.in_features or not bool(torch.equal(m.signs_in, ref.signs_in)):
+            raise ValueError(f"{label} sibling {idx} does not share input dim and signs_in")
+
+    codes_cat = np.ascontiguousarray(
+        torch.cat([m.codes.detach().cpu() for m in linears], dim=0).contiguous().numpy(),
+        dtype=np.uint8,
+    )
+    scales_cat = np.ascontiguousarray(
+        torch.cat([m.scales_f16.detach().cpu() for m in linears], dim=0).contiguous().numpy(),
+        dtype=np.float16,
+    )
+    signs_np = _as_i8_np(ref.signs_in)
+    total_out = sum(int(m.out_features) for m in linears)
+    packed, repacked_scales = hrq_repack(fmt, codes_cat, scales_cat, total_out, ref.in_features)
+
+    has_bias = any(m.bias is not None for m in linears)
+    bias_np: np.ndarray | None = None
+    if has_bias:
+        bias_np = np.zeros((total_out,), dtype=np.float32)
+        off = 0
+        for m in linears:
+            n = int(m.out_features)
+            if m.bias is not None:
+                bias_np[off : off + n] = _as_f32_np(m.bias)
+            off += n
+
+    return packed, repacked_scales, signs_np, bias_np, fmt
+
+
+class CpuFastDecodeRunner:
+    """Zero-Python-overhead CPU decode runner for HRQ and IH4 Llama/Qwen2/Qwen3 models.
+
+    Auto-detects HRQLinear vs CPTC-IH4 TrellisLinear layers, repacks weights once into
+    64-byte-aligned AVX2 buffers, pre-allocates 4-bit R4KV caches, and executes all
+    Transformer layers (plus fused final RMSNorm + lm_head for HRQ) in a single C-ABI call.
     """
 
     def __init__(
@@ -222,19 +312,43 @@ class CpuFastDecodeRunner:
         if self.hidden_dim <= 0:
             self.hidden_dim = int(self._final_norm_w.shape[0])
 
-        # Inspect layer 0 geometry and select u7-LUT fast path on non-VNNI AVX2 when L=10.
+        # Inspect layer 0 geometry and auto-detect HRQ vs CPTC-IH4 backend.
         attn0 = layers[0].self_attn
         mlp0 = layers[0].mlp
         q0 = attn0.q_proj
         k0 = attn0.k_proj
         o0 = attn0.o_proj
         g0 = mlp0.gate_proj
-        q0_lin = q0.fused_linear if isinstance(q0, FusedTrellisProjection) else q0
-        q0_depth = int(getattr(q0_lin, "trellis_depth", 0))
-        want_u7 = cpu_prefer_u7_lut() if use_u7_lut is None else bool(use_u7_lut)
-        self.use_u7_lut: bool = bool(
-            want_u7 and q0_depth == 10 and hasattr(self._lib, "loom_cpu_forward_layers_u7_m")
-        )
+        self.num_threads: int = int(num_threads)
+        self.kv_bits: int = 4
+        self._is_hrq: bool = isinstance(q0, HRQLinear)
+        self.codec: str = "hrq" if self._is_hrq else "ih4"
+        self.hrq_fmt: int = 0
+        self._hrq_qkv_fmt: int = 0
+        self._hrq_o_fmt: int = 0
+        self._hrq_gu_fmt: int = 0
+        self._hrq_down_fmt: int = 0
+        self._has_qk_norm: bool = False
+        self._lm_head_hrq_fmt: int = 0
+
+        if self._is_hrq:
+            if not hrq_forward_layers_available():
+                raise RuntimeError(
+                    "libloom.so does not export HRQ CPU forward kernels "
+                    "(loom_hrq_repack / loom_cpu_forward_layers_hrq_m)"
+                )
+            if self.weight_offset != 0.0:
+                raise ValueError(
+                    f"CPU HRQ runner requires standard RMSNorm weight_offset=0.0, got {self.weight_offset}"
+                )
+            self.use_u7_lut: bool = False
+        else:
+            q0_lin = q0.fused_linear if isinstance(q0, FusedTrellisProjection) else q0
+            q0_depth = int(getattr(q0_lin, "trellis_depth", 0))
+            want_u7 = cpu_prefer_u7_lut() if use_u7_lut is None else bool(use_u7_lut)
+            self.use_u7_lut = bool(
+                want_u7 and q0_depth == 10 and hasattr(self._lib, "loom_cpu_forward_layers_u7_m")
+            )
         self._u7_luts: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
 
         head_dim = getattr(attn0, "head_dim", None)
@@ -256,7 +370,7 @@ class CpuFastDecodeRunner:
         self.rope_theta = _infer_rope_theta(config)
         self.rope_interleaved = False
 
-        # Precompute RoPE tables from backbone.rotary_emb when available.
+        # Precompute RoPE tables from backbone.rotary_emb when available (or synthesize for HRQ).
         rotary_emb = getattr(backbone, "rotary_emb", None)
         if rotary_emb is not None:
             cos_t, sin_t = _precompute_rope_tables(
@@ -266,9 +380,20 @@ class CpuFastDecodeRunner:
                 dtype=torch.float32,
                 device=torch.device("cpu"),
             )
-            self._cos_cache: np.ndarray | None = _as_f32_np(cos_t)
-            self._sin_cache: np.ndarray | None = _as_f32_np(sin_t)
-            self.rope_dim = int(self._cos_cache.shape[-1])
+            self.rope_dim = int(cos_t.shape[-1])
+            if self._is_hrq:
+                half = self.head_dim // 2
+                self._cos_cache = _as_f32_np(cos_t[:, :half])
+                self._sin_cache = _as_f32_np(sin_t[:, :half])
+            else:
+                self._cos_cache = _as_f32_np(cos_t)
+                self._sin_cache = _as_f32_np(sin_t)
+            self._buffers.extend([self._cos_cache, self._sin_cache])
+        elif self._is_hrq:
+            self._cos_cache, self._sin_cache = _synthesize_rope_tables(
+                self.max_seq_len, self.head_dim, self.rope_theta
+            )
+            self.rope_dim = self.head_dim
             self._buffers.extend([self._cos_cache, self._sin_cache])
         else:
             self._cos_cache = None
@@ -355,45 +480,6 @@ class CpuFastDecodeRunner:
                 self._buffers.append(kn_w)
                 self._k_norm_w_ptrs[l_idx] = np_ptr(kn_w)
 
-            qkv_res = _repack_fused_siblings(
-                [attn.q_proj, attn.k_proj, attn.v_proj], f"layer{l_idx}.qkv", use_u7=self.use_u7_lut
-            )
-            o_res = _repack_single_trellis(attn.o_proj, f"layer{l_idx}.o_proj", use_u7=self.use_u7_lut)
-            gu_res = _repack_fused_siblings(
-                [mlp.gate_proj, mlp.up_proj], f"layer{l_idx}.gate_up", use_u7=self.use_u7_lut
-            )
-            down_res = _repack_single_trellis(mlp.down_proj, f"layer{l_idx}.down_proj", use_u7=self.use_u7_lut)
-
-            for res, name in (
-                (qkv_res, "qkv"),
-                (o_res, "o"),
-                (gu_res, "gu"),
-                (down_res, "down"),
-            ):
-                _, _, _, _, _, depth, a0, a1, inv_sc, _ = res
-                if ref_depth is None:
-                    ref_depth, ref_a0, ref_a1, ref_inv_scale = depth, a0, a1, inv_sc
-                elif (depth, a0, a1) != (ref_depth, ref_a0, ref_a1):
-                    raise ValueError(
-                        f"layer {l_idx}.{name} trellis params ({depth},{a0},{a1}) "
-                        f"differ from model ({ref_depth},{ref_a0},{ref_a1})"
-                    )
-
-            if ref_sub is None:
-                ref_sub = qkv_res[9]
-                ref_o_sub = o_res[9]
-                ref_down_sub = down_res[9]
-            else:
-                if qkv_res[9] != ref_sub or gu_res[9] != ref_sub:
-                    raise ValueError(f"layer {l_idx} qkv/gu subspace_dim mismatch")
-                if o_res[9] != ref_o_sub or down_res[9] != ref_down_sub:
-                    raise ValueError(f"layer {l_idx} o/down subspace_dim mismatch")
-
-            self._layer_bits[l_idx, 0] = qkv_res[4]
-            self._layer_bits[l_idx, 1] = o_res[4]
-            self._layer_bits[l_idx, 2] = gu_res[4]
-            self._layer_bits[l_idx, 3] = down_res[4]
-
             def _bind(res, r8_arr, ts_arr, sg_arr, b_arr):
                 r8, ts, sg, bias = res[0], res[1], res[2], res[3]
                 self._buffers.extend([r8, ts, sg])
@@ -404,10 +490,85 @@ class CpuFastDecodeRunner:
                     self._buffers.append(bias)
                     b_arr[l_idx] = np_ptr(bias)
 
-            _bind(qkv_res, self._qkv_r8_ptrs, self._qkv_ts_ptrs, self._qkv_signs_ptrs, self._qkv_bias_ptrs)
-            _bind(o_res, self._o_r8_ptrs, self._o_ts_ptrs, self._o_signs_ptrs, self._o_bias_ptrs)
-            _bind(gu_res, self._gu_r8_ptrs, self._gu_ts_ptrs, self._gu_signs_ptrs, self._gu_bias_ptrs)
-            _bind(down_res, self._down_r8_ptrs, self._down_ts_ptrs, self._down_signs_ptrs, self._down_bias_ptrs)
+            if self._is_hrq:
+                qkv_res = _repack_hrq_fused_siblings(
+                    [attn.q_proj, attn.k_proj, attn.v_proj], f"layer{l_idx}.qkv"
+                )
+                o_res = _repack_hrq_single(attn.o_proj, f"layer{l_idx}.o_proj")
+                gu_res = _repack_hrq_fused_siblings(
+                    [mlp.gate_proj, mlp.up_proj], f"layer{l_idx}.gate_up"
+                )
+                down_res = _repack_hrq_single(mlp.down_proj, f"layer{l_idx}.down_proj")
+
+                if any(r[3] is not None for r in (qkv_res, o_res, gu_res, down_res)):
+                    raise ValueError(f"layer {l_idx} HRQ linear bias is not supported in fused HRQ runner")
+
+                if l_idx == 0:
+                    self._hrq_qkv_fmt = qkv_res[4]
+                    self._hrq_o_fmt = o_res[4]
+                    self._hrq_gu_fmt = gu_res[4]
+                    self._hrq_down_fmt = down_res[4]
+                else:
+                    if (
+                        qkv_res[4] != self._hrq_qkv_fmt
+                        or o_res[4] != self._hrq_o_fmt
+                        or gu_res[4] != self._hrq_gu_fmt
+                        or down_res[4] != self._hrq_down_fmt
+                    ):
+                        raise ValueError(
+                            f"layer {l_idx} HRQ formats ({qkv_res[4]},{o_res[4]},{gu_res[4]},{down_res[4]}) "
+                            f"differ from layer 0 ({self._hrq_qkv_fmt},{self._hrq_o_fmt},"
+                            f"{self._hrq_gu_fmt},{self._hrq_down_fmt})"
+                        )
+
+                _bind(qkv_res, self._qkv_r8_ptrs, self._qkv_ts_ptrs, self._qkv_signs_ptrs, self._qkv_bias_ptrs)
+                _bind(o_res, self._o_r8_ptrs, self._o_ts_ptrs, self._o_signs_ptrs, self._o_bias_ptrs)
+                _bind(gu_res, self._gu_r8_ptrs, self._gu_ts_ptrs, self._gu_signs_ptrs, self._gu_bias_ptrs)
+                _bind(down_res, self._down_r8_ptrs, self._down_ts_ptrs, self._down_signs_ptrs, self._down_bias_ptrs)
+            else:
+                qkv_res = _repack_fused_siblings(
+                    [attn.q_proj, attn.k_proj, attn.v_proj], f"layer{l_idx}.qkv", use_u7=self.use_u7_lut
+                )
+                o_res = _repack_single_trellis(attn.o_proj, f"layer{l_idx}.o_proj", use_u7=self.use_u7_lut)
+                gu_res = _repack_fused_siblings(
+                    [mlp.gate_proj, mlp.up_proj], f"layer{l_idx}.gate_up", use_u7=self.use_u7_lut
+                )
+                down_res = _repack_single_trellis(mlp.down_proj, f"layer{l_idx}.down_proj", use_u7=self.use_u7_lut)
+
+                for res, name in (
+                    (qkv_res, "qkv"),
+                    (o_res, "o"),
+                    (gu_res, "gu"),
+                    (down_res, "down"),
+                ):
+                    _, _, _, _, _, depth, a0, a1, inv_sc, _ = res
+                    if ref_depth is None:
+                        ref_depth, ref_a0, ref_a1, ref_inv_scale = depth, a0, a1, inv_sc
+                    elif (depth, a0, a1) != (ref_depth, ref_a0, ref_a1):
+                        raise ValueError(
+                            f"layer {l_idx}.{name} trellis params ({depth},{a0},{a1}) "
+                            f"differ from model ({ref_depth},{ref_a0},{ref_a1})"
+                        )
+
+                if ref_sub is None:
+                    ref_sub = qkv_res[9]
+                    ref_o_sub = o_res[9]
+                    ref_down_sub = down_res[9]
+                else:
+                    if qkv_res[9] != ref_sub or gu_res[9] != ref_sub:
+                        raise ValueError(f"layer {l_idx} qkv/gu subspace_dim mismatch")
+                    if o_res[9] != ref_o_sub or down_res[9] != ref_down_sub:
+                        raise ValueError(f"layer {l_idx} o/down subspace_dim mismatch")
+
+                self._layer_bits[l_idx, 0] = qkv_res[4]
+                self._layer_bits[l_idx, 1] = o_res[4]
+                self._layer_bits[l_idx, 2] = gu_res[4]
+                self._layer_bits[l_idx, 3] = down_res[4]
+
+                _bind(qkv_res, self._qkv_r8_ptrs, self._qkv_ts_ptrs, self._qkv_signs_ptrs, self._qkv_bias_ptrs)
+                _bind(o_res, self._o_r8_ptrs, self._o_ts_ptrs, self._o_signs_ptrs, self._o_bias_ptrs)
+                _bind(gu_res, self._gu_r8_ptrs, self._gu_ts_ptrs, self._gu_signs_ptrs, self._gu_bias_ptrs)
+                _bind(down_res, self._down_r8_ptrs, self._down_ts_ptrs, self._down_signs_ptrs, self._down_bias_ptrs)
 
             # Allocate 64-byte-aligned 4-bit R4KV buffers per layer.
             kp = alloc_aligned_u8(self.n_kv_heads * self.max_seq_len * kv_bpt, alignment=64).reshape(
@@ -429,23 +590,36 @@ class CpuFastDecodeRunner:
             self._kv_v_packed_ptrs[l_idx] = np_ptr(vp)
             self._kv_v_scales_ptrs[l_idx] = np_ptr(vs)
 
-        assert ref_depth is not None and ref_a0 is not None and ref_a1 is not None
-        assert ref_inv_scale is not None and ref_sub is not None
-        assert ref_o_sub is not None and ref_down_sub is not None
+        if self._is_hrq:
+            self._has_qk_norm = bool(np.all(self._q_norm_w_ptrs != 0) and np.all(self._k_norm_w_ptrs != 0))
+            self.hrq_fmt = self._hrq_qkv_fmt
+            self.bits: int | float = hrq_format_bits(self._hrq_qkv_fmt)
+            self.codec = hrq_format_name(self._hrq_qkv_fmt)
+            self.trellis_depth = 0
+            self.a0 = 0
+            self.a1 = 0
+            self.inv_scale = 0.0
+            self.subspace_dim = 128
+            self.o_subspace_dim = 128
+            self.down_subspace_dim = 128
+        else:
+            assert ref_depth is not None and ref_a0 is not None and ref_a1 is not None
+            assert ref_inv_scale is not None and ref_sub is not None
+            assert ref_o_sub is not None and ref_down_sub is not None
 
-        self.bits = int(self._layer_bits[0, 0])
-        self.trellis_depth = ref_depth
-        self.a0 = ref_a0
-        self.a1 = ref_a1
-        self.inv_scale = ref_inv_scale
-        self.subspace_dim = ref_sub
-        self.o_subspace_dim = ref_o_sub
-        self.down_subspace_dim = ref_down_sub
+            self.bits = int(self._layer_bits[0, 0])
+            self.trellis_depth = ref_depth
+            self.a0 = ref_a0
+            self.a1 = ref_a1
+            self.inv_scale = ref_inv_scale
+            self.subspace_dim = ref_sub
+            self.o_subspace_dim = ref_o_sub
+            self.down_subspace_dim = ref_down_sub
 
-        if self.use_u7_lut:
-            self._u7_luts = build_ih4_u7_luts(self.a0, self.a1)
+            if self.use_u7_lut:
+                self._u7_luts = build_ih4_u7_luts(self.a0, self.a1)
 
-        # Configure lm_head (IH4 TrellisLinear u7/R8 fast path, dense FP32 Linear, or generic fallback).
+        # Configure lm_head (HRQ fused path, IH4 TrellisLinear u7/R8 fast path, dense FP32, or fallback).
         self._lm_head_kind: str = "fallback"
         self._lm_head_mod: nn.Module | None = None
         self._lm_head_r8: np.ndarray | None = None
@@ -456,7 +630,21 @@ class CpuFastDecodeRunner:
         self._lm_head_meta: tuple[int, int, int, int, float, int] | None = None
         self._lm_head_u7_luts: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
 
-        if isinstance(lm_head, TrellisLinear) and is_ih4_dp4a_lut(
+        if (
+            self._is_hrq
+            and isinstance(lm_head, HRQLinear)
+            and lm_head.padded_in == lm_head.in_features
+            and lm_head.bias is None
+        ):
+            lm_res = _repack_hrq_single(lm_head, "lm_head")
+            self._lm_head_kind = "hrq"
+            self._lm_head_r8, self._lm_head_ts, self._lm_head_signs, self._lm_head_bias = (
+                lm_res[0], lm_res[1], lm_res[2], lm_res[3],
+            )
+            self._lm_head_hrq_fmt = lm_res[4]
+            self.vocab_size = int(lm_head.out_features)
+            self._buffers.extend([self._lm_head_r8, self._lm_head_ts, self._lm_head_signs])
+        elif isinstance(lm_head, TrellisLinear) and is_ih4_dp4a_lut(
             lm_head.lut_f32.detach().cpu().numpy()
         ) and lm_head.bits in (2, 3, 4) and lm_head.padded_in == lm_head.in_features:
             lm_use_u7 = bool(self.use_u7_lut and int(lm_head.trellis_depth) == 10)
@@ -486,16 +674,17 @@ class CpuFastDecodeRunner:
             self._lm_head_mod = lm_head
             self.vocab_size = int(getattr(lm_head, "out_features", getattr(config, "vocab_size", 0)))
 
-        # Create persistent thread pool and static decode arena.
-        self.pool_ptr = cpu_pool_create(num_threads)
-        self.arena_ptr = cpu_arena_create(
-            self.m_max,
-            self.hidden_dim,
-            self.qkv_dim,
-            self.inter_dim,
-            max(self.vocab_size, 64),
-            min(self.subspace_dim, self.o_subspace_dim, self.down_subspace_dim),
-        )
+        # Create persistent thread pool and static decode arena for the IH4 backend.
+        if not self._is_hrq:
+            self.pool_ptr = cpu_pool_create(num_threads)
+            self.arena_ptr = cpu_arena_create(
+                self.m_max,
+                self.hidden_dim,
+                self.qkv_dim,
+                self.inter_dim,
+                max(self.vocab_size, 64),
+                min(self.subspace_dim, self.o_subspace_dim, self.down_subspace_dim),
+            )
 
     def reset(self) -> None:
         """Reset KV sequence length to 0."""
@@ -632,74 +821,159 @@ class CpuFastDecodeRunner:
             raise ValueError(f"token range [{pos}, {pos + m}) exceeds max_seq_len={self.max_seq_len}")
 
         hidden = self._embed_lookup(ids)
-        layer_args = (
-            np_ptr(hidden),
-            np_ptr(self._in_norm_w_ptrs),
-            np_ptr(self._post_norm_w_ptrs),
-            np_ptr(self._q_norm_w_ptrs),
-            np_ptr(self._k_norm_w_ptrs),
-            np_ptr(self._qkv_r8_ptrs),
-            np_ptr(self._qkv_ts_ptrs),
-            np_ptr(self._qkv_signs_ptrs),
-            np_ptr(self._qkv_bias_ptrs),
-            np_ptr(self._o_r8_ptrs),
-            np_ptr(self._o_ts_ptrs),
-            np_ptr(self._o_signs_ptrs),
-            np_ptr(self._o_bias_ptrs),
-            np_ptr(self._gu_r8_ptrs),
-            np_ptr(self._gu_ts_ptrs),
-            np_ptr(self._gu_signs_ptrs),
-            np_ptr(self._gu_bias_ptrs),
-            np_ptr(self._down_r8_ptrs),
-            np_ptr(self._down_ts_ptrs),
-            np_ptr(self._down_signs_ptrs),
-            np_ptr(self._down_bias_ptrs),
-            np_ptr(self._kv_k_packed_ptrs),
-            np_ptr(self._kv_k_scales_ptrs),
-            np_ptr(self._kv_v_packed_ptrs),
-            np_ptr(self._kv_v_scales_ptrs),
-            np_ptr(self._layer_bits),
-            np_ptr(self._cos_cache) if self._cos_cache is not None else 0,
-            np_ptr(self._sin_cache) if self._sin_cache is not None else 0,
-            self.num_layers,
-            m,
-            int(pos),
-            self.max_seq_len,
-            self.hidden_dim,
-            self.q_dim,
-            self.kv_dim,
-            self.inter_dim,
-            self.n_heads,
-            self.n_kv_heads,
-            self.head_dim,
-            self.rope_dim,
-            self.bits,
-            self.trellis_depth,
-            self.a0,
-            self.a1,
-            float(self.inv_scale),
-            self.subspace_dim,
-            self.o_subspace_dim,
-            self.down_subspace_dim,
-            float(self.rms_eps),
-            float(self.rope_theta),
-            1 if self.rope_interleaved else 0,
-            float(self.weight_offset),
-            self.pool_ptr,
-            self.arena_ptr,
-        )
-        if self.use_u7_lut:
-            assert self._u7_luts is not None
-            q2_lut, p3_lut, p4_lut = self._u7_luts
-            self._lib.loom_cpu_forward_layers_u7_m(
-                *layer_args,
-                np_ptr(q2_lut),
-                np_ptr(p3_lut),
-                np_ptr(p4_lut),
+        if self._is_hrq:
+            assert self._cos_cache is not None and self._sin_cache is not None
+            fused_lm = self._lm_head_kind == "hrq"
+            eff_last_only = bool(last_only and m > 1)
+            logits_out: np.ndarray | None = None
+            if fused_lm:
+                assert (
+                    self._lm_head_r8 is not None
+                    and self._lm_head_ts is not None
+                    and self._lm_head_signs is not None
+                )
+                out_rows = 1 if eff_last_only else m
+                logits_out = np.empty((out_rows, self.vocab_size), dtype=np.float32)
+                lm_fmt = self._lm_head_hrq_fmt
+                lm_vocab = self.vocab_size
+                lm_packed_ptr = np_ptr(self._lm_head_r8)
+                lm_scales_ptr = np_ptr(self._lm_head_ts)
+                lm_signs_ptr = np_ptr(self._lm_head_signs)
+                logits_ptr = np_ptr(logits_out)
+            else:
+                lm_fmt = 0
+                lm_vocab = 0
+                lm_packed_ptr = 0
+                lm_scales_ptr = 0
+                lm_signs_ptr = 0
+                logits_ptr = 0
+
+            cpu_forward_layers_hrq_m(
+                np_ptr(hidden),
+                m,
+                self.num_layers,
+                self.hidden_dim,
+                self.n_heads,
+                self.n_kv_heads,
+                self.head_dim,
+                self.inter_dim,
+                int(pos),
+                self.max_seq_len,
+                float(self.rms_eps),
+                self._has_qk_norm,
+                self.kv_bits,
+                self._hrq_qkv_fmt,
+                self._hrq_o_fmt,
+                self._hrq_gu_fmt,
+                self._hrq_down_fmt,
+                np_ptr(self._in_norm_w_ptrs),
+                np_ptr(self._post_norm_w_ptrs),
+                np_ptr(self._q_norm_w_ptrs),
+                np_ptr(self._k_norm_w_ptrs),
+                np_ptr(self._qkv_r8_ptrs),
+                np_ptr(self._qkv_ts_ptrs),
+                np_ptr(self._qkv_signs_ptrs),
+                np_ptr(self._o_r8_ptrs),
+                np_ptr(self._o_ts_ptrs),
+                np_ptr(self._o_signs_ptrs),
+                np_ptr(self._gu_r8_ptrs),
+                np_ptr(self._gu_ts_ptrs),
+                np_ptr(self._gu_signs_ptrs),
+                np_ptr(self._down_r8_ptrs),
+                np_ptr(self._down_ts_ptrs),
+                np_ptr(self._down_signs_ptrs),
+                np_ptr(self._kv_k_packed_ptrs),
+                np_ptr(self._kv_k_scales_ptrs),
+                np_ptr(self._kv_v_packed_ptrs),
+                np_ptr(self._kv_v_scales_ptrs),
+                np_ptr(self._cos_cache),
+                np_ptr(self._sin_cache),
+                np_ptr(self._final_norm_w),
+                lm_fmt,
+                lm_vocab,
+                lm_packed_ptr,
+                lm_scales_ptr,
+                lm_signs_ptr,
+                logits_ptr,
+                eff_last_only,
+                self.num_threads,
             )
+            self.seq_len = pos + m
+            if logits_out is not None:
+                return logits_out
+            # Mojo already applied final RMSNorm in-place onto hidden.
+            if eff_last_only:
+                return self._compute_logits(np.ascontiguousarray(hidden[-1:], dtype=np.float32))
+            return self._compute_logits(hidden)
         else:
-            self._lib.loom_cpu_forward_layers_m(*layer_args)
-        self.seq_len = pos + m
+            layer_args = (
+                np_ptr(hidden),
+                np_ptr(self._in_norm_w_ptrs),
+                np_ptr(self._post_norm_w_ptrs),
+                np_ptr(self._q_norm_w_ptrs),
+                np_ptr(self._k_norm_w_ptrs),
+                np_ptr(self._qkv_r8_ptrs),
+                np_ptr(self._qkv_ts_ptrs),
+                np_ptr(self._qkv_signs_ptrs),
+                np_ptr(self._qkv_bias_ptrs),
+                np_ptr(self._o_r8_ptrs),
+                np_ptr(self._o_ts_ptrs),
+                np_ptr(self._o_signs_ptrs),
+                np_ptr(self._o_bias_ptrs),
+                np_ptr(self._gu_r8_ptrs),
+                np_ptr(self._gu_ts_ptrs),
+                np_ptr(self._gu_signs_ptrs),
+                np_ptr(self._gu_bias_ptrs),
+                np_ptr(self._down_r8_ptrs),
+                np_ptr(self._down_ts_ptrs),
+                np_ptr(self._down_signs_ptrs),
+                np_ptr(self._down_bias_ptrs),
+                np_ptr(self._kv_k_packed_ptrs),
+                np_ptr(self._kv_k_scales_ptrs),
+                np_ptr(self._kv_v_packed_ptrs),
+                np_ptr(self._kv_v_scales_ptrs),
+                np_ptr(self._layer_bits),
+                np_ptr(self._cos_cache) if self._cos_cache is not None else 0,
+                np_ptr(self._sin_cache) if self._sin_cache is not None else 0,
+                self.num_layers,
+                m,
+                int(pos),
+                self.max_seq_len,
+                self.hidden_dim,
+                self.q_dim,
+                self.kv_dim,
+                self.inter_dim,
+                self.n_heads,
+                self.n_kv_heads,
+                self.head_dim,
+                self.rope_dim,
+                int(self.bits),
+                self.trellis_depth,
+                self.a0,
+                self.a1,
+                float(self.inv_scale),
+                self.subspace_dim,
+                self.o_subspace_dim,
+                self.down_subspace_dim,
+                float(self.rms_eps),
+                float(self.rope_theta),
+                1 if self.rope_interleaved else 0,
+                float(self.weight_offset),
+                self.pool_ptr,
+                self.arena_ptr,
+            )
+            if self.use_u7_lut:
+                assert self._u7_luts is not None
+                q2_lut, p3_lut, p4_lut = self._u7_luts
+                self._lib.loom_cpu_forward_layers_u7_m(
+                    *layer_args,
+                    np_ptr(q2_lut),
+                    np_ptr(p3_lut),
+                    np_ptr(p4_lut),
+                )
+            else:
+                self._lib.loom_cpu_forward_layers_m(*layer_args)
+            self.seq_len = pos + m
 
         if last_only and m > 1:
             last_h = np.ascontiguousarray(hidden[-1:], dtype=np.float32)
@@ -726,6 +1000,47 @@ class CpuFastDecodeRunner:
             float(self.weight_offset),
         )
         return self._compute_logits(normed)
+
+    def prefill(
+        self,
+        prompt_ids: np.ndarray | Sequence[int] | torch.Tensor,
+        last_only: bool = True,
+    ) -> np.ndarray:
+        """Reset KV cache and run prefill from pos=0."""
+        self.reset()
+        return self.forward_tokens(prompt_ids, pos=0, last_only=last_only)
+
+    def decode_step(
+        self,
+        token_id: int,
+        pos: int | None = None,
+    ) -> np.ndarray:
+        """Run a single M=1 autoregressive decode step at pos (default: current seq_len)."""
+        p = self.seq_len if pos is None else int(pos)
+        return self.forward_tokens(np.array([int(token_id)], dtype=np.int64), pos=p, last_only=False)
+
+    def step(
+        self,
+        token_ids: int | np.ndarray | Sequence[int] | torch.Tensor,
+        pos: int | None = None,
+        last_only: bool = False,
+    ) -> np.ndarray:
+        """Run 1 or M tokens at pos (default: current seq_len)."""
+        p = self.seq_len if pos is None else int(pos)
+        if isinstance(token_ids, (int, np.integer)):
+            ids: np.ndarray | Sequence[int] | torch.Tensor = np.array([int(token_ids)], dtype=np.int64)
+        else:
+            ids = token_ids
+        return self.forward_tokens(ids, pos=p, last_only=last_only)
+
+    def verify_tokens(
+        self,
+        token_ids: np.ndarray | Sequence[int] | torch.Tensor,
+        pos: int | None = None,
+    ) -> np.ndarray:
+        """Run a multi-token speculative verification batch returning all M logit rows."""
+        p = self.seq_len if pos is None else int(pos)
+        return self.forward_tokens(token_ids, pos=p, last_only=False)
 
     def _argmax_row(self, row: np.ndarray) -> int:
         row_c = np.ascontiguousarray(row, dtype=np.float32)

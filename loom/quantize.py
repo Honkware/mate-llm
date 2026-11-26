@@ -996,3 +996,649 @@ def load_checkpoint(
             extra[k[len(prefix) :]] = t
 
     return quantized, extra, model_meta
+
+
+# ============================================================================
+# HRQ (Hadamard-Rotated Quantization) format constants, RTN & LDLQ quantizers
+# ============================================================================
+
+HRQ_PAIR2D_2B = 1
+HRQ_BITPLANE_2B = 2
+HRQ_PAIR2D_25B = 3
+HRQ_BITPLANE_3B = 4
+HRQ_VSHUF_4B = 5
+HRQ_GROUP_SIZE = 128
+
+# Exact 16 2D Gaussian centroids from k-means (n_samples=50000, symmetric=False, seed=123).
+HRQ_PAIR2D_2B_C0 = np.array(
+    [
+        0.23555830121040344,
+        -1.155443787574768,
+        -1.4898029565811157,
+        -0.7578904628753662,
+        -0.9228405356407166,
+        -0.4150431752204895,
+        0.8159381151199341,
+        -1.9142135381698608,
+        0.012365826405584812,
+        0.9549494385719299,
+        -0.16372568905353546,
+        0.028150362893939018,
+        0.3987886309623718,
+        1.3126885890960693,
+        1.4994021654129028,
+        1.9775798320770264,
+    ],
+    dtype=np.float32,
+)
+HRQ_PAIR2D_2B_C1 = np.array(
+    [
+        -1.9410507678985596,
+        -1.578587532043457,
+        1.2024167776107788,
+        -0.5876882672309875,
+        0.22656066715717316,
+        0.8853790760040283,
+        -0.5711455941200256,
+        -0.2688520550727844,
+        -0.006439675111323595,
+        0.27974075078964233,
+        1.9704747200012207,
+        -0.9616219997406006,
+        0.915831983089447,
+        1.4757342338562012,
+        -1.330273985862732,
+        0.07125231623649597,
+    ],
+    dtype=np.float32,
+)
+HRQ_PAIR2D_2B_CENTROIDS = np.stack([HRQ_PAIR2D_2B_C0, HRQ_PAIR2D_2B_C1], axis=-1).astype(np.float32)
+
+# Exact 2-bit additive bitplane alphas: w(b0, b1) = 0.5288*(2*b0 - 1) + 0.9816*(2*b1 - 1).
+HRQ_BITPLANE_2B_ALPHAS = np.array([0.5288, 0.9816], dtype=np.float32)
+HRQ_BITPLANE_2B_LEVELS = np.array(
+    [
+        HRQ_BITPLANE_2B_ALPHAS[0] * (2 * ((i >> 0) & 1) - 1)
+        + HRQ_BITPLANE_2B_ALPHAS[1] * (2 * ((i >> 1) & 1) - 1)
+        for i in range(4)
+    ],
+    dtype=np.float32,
+)
+
+# Exact 32 centrally-symmetric 2D Gaussian centroids (positive half; bit 4 = sign negates).
+HRQ_PAIR2D_25B_C0 = np.array(
+    [
+        0.14913088083267212,
+        -1.873191237449646,
+        -2.11496901512146,
+        -0.73795086145401,
+        -1.24590265750885,
+        -0.6089996695518494,
+        0.5650196671485901,
+        -1.3689862489700317,
+        0.0022505358792841434,
+        1.3076967000961304,
+        -0.7754808068275452,
+        -0.09651941061019897,
+        0.6290683746337891,
+        0.7035301923751831,
+        1.0872890949249268,
+        2.197786808013916,
+    ],
+    dtype=np.float32,
+)
+HRQ_PAIR2D_25B_C1 = np.array(
+    [
+        -1.581858515739441,
+        -1.5550779104232788,
+        1.1164008378982544,
+        -1.2752106189727783,
+        -0.10529032349586487,
+        0.16706013679504395,
+        -0.8259301781654358,
+        -0.7907001972198486,
+        -0.2911442816257477,
+        -0.5827404260635376,
+        2.360422372817993,
+        -0.9140729308128357,
+        0.48386669158935547,
+        2.2081375122070312,
+        -1.4137805700302124,
+        0.16065911948680878,
+    ],
+    dtype=np.float32,
+)
+_HRQ_PAIR2D_25B_POS = np.stack([HRQ_PAIR2D_25B_C0, HRQ_PAIR2D_25B_C1], axis=-1).astype(np.float32)
+HRQ_PAIR2D_25B_CENTROIDS = np.concatenate([_HRQ_PAIR2D_25B_POS, -_HRQ_PAIR2D_25B_POS], axis=0).astype(
+    np.float32
+)
+
+# Exact 3-bit additive bitplane alphas: w(b0,b1,b2) = 0.3007*(2*b0-1) + 0.6068*(2*b1-1) + 1.1558*(2*b2-1).
+HRQ_BITPLANE_3B_ALPHAS = np.array([0.3007, 0.6068, 1.1558], dtype=np.float32)
+HRQ_BITPLANE_3B_LEVELS = np.array(
+    [
+        HRQ_BITPLANE_3B_ALPHAS[0] * (2 * ((i >> 0) & 1) - 1)
+        + HRQ_BITPLANE_3B_ALPHAS[1] * (2 * ((i >> 1) & 1) - 1)
+        + HRQ_BITPLANE_3B_ALPHAS[2] * (2 * ((i >> 2) & 1) - 1)
+        for i in range(8)
+    ],
+    dtype=np.float32,
+)
+
+# Exact 4-bit unsigned u63 Lloyd-Max codebook on [-2.732595, +2.732595].
+HRQ_VSHUF_4B_U63 = np.array(
+    [0, 8, 13, 17, 21, 24, 27, 30, 33, 36, 39, 42, 46, 50, 55, 63],
+    dtype=np.uint8,
+)
+HRQ_VSHUF_4B_LO = -2.732595
+HRQ_VSHUF_4B_HI = 2.732595
+HRQ_VSHUF_4B_STEP = (HRQ_VSHUF_4B_HI - HRQ_VSHUF_4B_LO) / 63.0
+HRQ_VSHUF_4B_LEVELS = (
+    HRQ_VSHUF_4B_LO + HRQ_VSHUF_4B_U63.astype(np.float64) * HRQ_VSHUF_4B_STEP
+).astype(np.float32)
+
+_HRQ_FMT_META: dict[int, tuple[str, float, float]] = {
+    HRQ_PAIR2D_2B: ("hrq_pair2b", 2.0, 2.125),
+    HRQ_BITPLANE_2B: ("hrq_bp2b", 2.0, 2.125),
+    HRQ_PAIR2D_25B: ("hrq25", 2.5, 2.625),
+    HRQ_BITPLANE_3B: ("hrq_bp3b", 3.0, 3.125),
+    HRQ_VSHUF_4B: ("hrq_vshuf4b", 4.0, 4.125),
+}
+
+
+def resolve_hrq_format(
+    codec: str = "hrq",
+    bits: int | float | None = None,
+    hrq_fmt: int | None = None,
+) -> int:
+    """Map (codec, bits, hrq_fmt) to canonical HRQ format enum in 1..5."""
+    if hrq_fmt is not None:
+        fmt = int(hrq_fmt)
+        if fmt not in _HRQ_FMT_META:
+            raise ValueError(f"unsupported hrq_fmt={fmt} (expected 1..5)")
+        return fmt
+
+    c = codec.strip().lower()
+    if c in ("hrq_pair2b", "hrq_pair2d_2b"):
+        return HRQ_PAIR2D_2B
+    if c in ("hrq_bp2b", "hrq_bitplane_2b"):
+        return HRQ_BITPLANE_2B
+    if c in ("hrq25", "hrq_pair25b", "hrq_pair2d_25b"):
+        return HRQ_PAIR2D_25B
+    if c in ("hrq_bp3b", "hrq_bitplane_3b"):
+        return HRQ_BITPLANE_3B
+    if c in ("hrq_vshuf4b", "hrq_4b"):
+        return HRQ_VSHUF_4B
+    if c == "hrq":
+        b = 3.0 if bits is None else float(bits)
+        if abs(b - 2.0) < 1e-6:
+            return HRQ_PAIR2D_2B
+        if abs(b - 2.5) < 1e-6:
+            return HRQ_PAIR2D_25B
+        if abs(b - 3.0) < 1e-6:
+            return HRQ_BITPLANE_3B
+        if abs(b - 4.0) < 1e-6:
+            return HRQ_VSHUF_4B
+        raise ValueError(f"unsupported bits={bits} for codec='hrq' (expected 2, 2.5, 3, or 4)")
+    raise ValueError(f"unsupported HRQ codec {codec!r}")
+
+
+def hrq_format_bits(hrq_fmt: int) -> float:
+    return _HRQ_FMT_META[int(hrq_fmt)][1]
+
+
+def hrq_format_bpw(hrq_fmt: int) -> float:
+    return _HRQ_FMT_META[int(hrq_fmt)][2]
+
+
+def hrq_format_name(hrq_fmt: int) -> str:
+    return _HRQ_FMT_META[int(hrq_fmt)][0]
+
+
+def hrq_codes_shape(hrq_fmt: int, out_features: int, padded_in: int) -> tuple[int, ...]:
+    if padded_in % HRQ_GROUP_SIZE != 0:
+        raise ValueError(f"padded_in={padded_in} must be divisible by {HRQ_GROUP_SIZE}")
+    fmt = int(hrq_fmt)
+    if fmt in (HRQ_PAIR2D_2B, HRQ_BITPLANE_2B):
+        return (out_features, padded_in // 4)
+    if fmt in (HRQ_PAIR2D_25B, HRQ_VSHUF_4B):
+        return (out_features, padded_in // 2)
+    if fmt == HRQ_BITPLANE_3B:
+        return (out_features, padded_in // HRQ_GROUP_SIZE, 3, 16)
+    raise ValueError(f"unsupported hrq_fmt={fmt}")
+
+
+@dataclass(slots=True)
+class HRQMatrix:
+    """Canonical Hadamard-Rotated Quantized (HRQ) weight tensor."""
+
+    out_features: int
+    in_features: int
+    padded_in: int
+    hrq_fmt: int
+    codes: torch.Tensor       # uint8, canonical layout per hrq_fmt
+    scales_f16: torch.Tensor  # float16, shape [out_features, padded_in // 128]
+    signs_in: torch.Tensor    # int8, shape [padded_in]
+    role: str = "dense"
+    codec: str = "hrq"
+
+    @property
+    def bits(self) -> float:
+        return hrq_format_bits(self.hrq_fmt)
+
+    @property
+    def compressed_bytes(self) -> int:
+        return (
+            self.codes.numel()
+            + self.scales_f16.numel() * 2
+            + self.signs_in.numel()
+        )
+
+    @property
+    def effective_bpw(self) -> float:
+        return (self.compressed_bytes * 8.0) / float(self.out_features * self.in_features)
+
+
+def _pack_hrq_codes(idx: np.ndarray, hrq_fmt: int) -> np.ndarray:
+    fmt = int(hrq_fmt)
+    if fmt == HRQ_PAIR2D_2B:
+        # idx: [N, K // 2] in 0..15 -> [N, K // 4] (lo nibble = pair0, hi nibble = pair1)
+        p = idx.astype(np.uint8, copy=False)
+        return np.ascontiguousarray((p[:, 0::2] & 0x0F) | ((p[:, 1::2] & 0x0F) << 4), dtype=np.uint8)
+    if fmt == HRQ_BITPLANE_2B:
+        # idx: [N, K] in 0..3 -> [N, K // 4], 2 bits/weight LSB-first
+        q = idx.astype(np.uint8, copy=False)
+        return np.ascontiguousarray(
+            (q[:, 0::4] & 0x03)
+            | ((q[:, 1::4] & 0x03) << 2)
+            | ((q[:, 2::4] & 0x03) << 4)
+            | ((q[:, 3::4] & 0x03) << 6),
+            dtype=np.uint8,
+        )
+    if fmt == HRQ_PAIR2D_25B:
+        # idx: [N, K // 2] in 0..31 (bits 0..3 = centroid, bit 4 = sign)
+        return np.ascontiguousarray(idx.astype(np.uint8, copy=False) & 0x1F, dtype=np.uint8)
+    if fmt == HRQ_BITPLANE_3B:
+        # idx: [N, K] in 0..7 -> [N, K // 128, 3, 16] bit-packed LSB-first per plane
+        n_out, k_in = idx.shape
+        n_groups = k_in // HRQ_GROUP_SIZE
+        q = idx.reshape(n_out, n_groups, HRQ_GROUP_SIZE).astype(np.uint8, copy=False)
+        out = np.empty((n_out, n_groups, 3, 16), dtype=np.uint8)
+        for p in range(3):
+            out[:, :, p, :] = np.packbits((q >> p) & 1, axis=-1, bitorder="little")
+        return np.ascontiguousarray(out, dtype=np.uint8)
+    if fmt == HRQ_VSHUF_4B:
+        # idx: [N, K] in 0..15 -> [N, K // 2] (lo nibble = w0, hi nibble = w1)
+        q = idx.astype(np.uint8, copy=False)
+        return np.ascontiguousarray((q[:, 0::2] & 0x0F) | ((q[:, 1::2] & 0x0F) << 4), dtype=np.uint8)
+    raise ValueError(f"unsupported hrq_fmt={fmt}")
+
+
+def _unpack_hrq_rotated(
+    codes: np.ndarray,
+    scales_f16: np.ndarray,
+    hrq_fmt: int,
+) -> np.ndarray:
+    """Reconstruct rotated FP32 weights [N, K] from canonical HRQ codes and FP16 scales."""
+    fmt = int(hrq_fmt)
+    sc = np.ascontiguousarray(scales_f16, dtype=np.float16).astype(np.float32)
+    n_out, n_groups = sc.shape
+    k_in = n_groups * HRQ_GROUP_SIZE
+    c = np.ascontiguousarray(codes, dtype=np.uint8)
+
+    if fmt == HRQ_PAIR2D_2B:
+        c2 = c.reshape(n_out, k_in // 4)
+        p0 = c2 & 0x0F
+        p1 = (c2 >> 4) & 0x0F
+        w = np.empty((n_out, k_in), dtype=np.float32)
+        w[:, 0::4] = HRQ_PAIR2D_2B_C0[p0]
+        w[:, 1::4] = HRQ_PAIR2D_2B_C1[p0]
+        w[:, 2::4] = HRQ_PAIR2D_2B_C0[p1]
+        w[:, 3::4] = HRQ_PAIR2D_2B_C1[p1]
+    elif fmt == HRQ_BITPLANE_2B:
+        c2 = c.reshape(n_out, k_in // 4)
+        w = np.empty((n_out, k_in), dtype=np.float32)
+        w[:, 0::4] = HRQ_BITPLANE_2B_LEVELS[c2 & 0x03]
+        w[:, 1::4] = HRQ_BITPLANE_2B_LEVELS[(c2 >> 2) & 0x03]
+        w[:, 2::4] = HRQ_BITPLANE_2B_LEVELS[(c2 >> 4) & 0x03]
+        w[:, 3::4] = HRQ_BITPLANE_2B_LEVELS[(c2 >> 6) & 0x03]
+    elif fmt == HRQ_PAIR2D_25B:
+        c2 = c.reshape(n_out, k_in // 2)
+        idx = c2 & 0x0F
+        sgn = np.where((c2 >> 4) & 1, np.float32(-1.0), np.float32(1.0))
+        w = np.empty((n_out, k_in), dtype=np.float32)
+        w[:, 0::2] = HRQ_PAIR2D_25B_C0[idx] * sgn
+        w[:, 1::2] = HRQ_PAIR2D_25B_C1[idx] * sgn
+    elif fmt == HRQ_BITPLANE_3B:
+        c4 = c.reshape(n_out, n_groups, 3, 16)
+        b0 = np.unpackbits(c4[:, :, 0, :], axis=-1, bitorder="little")
+        b1 = np.unpackbits(c4[:, :, 1, :], axis=-1, bitorder="little")
+        b2 = np.unpackbits(c4[:, :, 2, :], axis=-1, bitorder="little")
+        idx = b0 | (b1 << 1) | (b2 << 2)
+        w = HRQ_BITPLANE_3B_LEVELS[idx].reshape(n_out, k_in)
+    elif fmt == HRQ_VSHUF_4B:
+        c2 = c.reshape(n_out, k_in // 2)
+        w = np.empty((n_out, k_in), dtype=np.float32)
+        w[:, 0::2] = HRQ_VSHUF_4B_LEVELS[c2 & 0x0F]
+        w[:, 1::2] = HRQ_VSHUF_4B_LEVELS[(c2 >> 4) & 0x0F]
+    else:
+        raise ValueError(f"unsupported hrq_fmt={fmt}")
+
+    return np.ascontiguousarray(
+        (w.reshape(n_out, n_groups, HRQ_GROUP_SIZE) * sc[:, :, None]).reshape(n_out, k_in),
+        dtype=np.float32,
+    )
+
+
+def _calibrate_hrq_1d_rtn(
+    w_rot: np.ndarray,
+    levels: np.ndarray,
+    ls_iters: int = 2,
+    row_chunk: int = 4096,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized chunked RTN quantization for sorted 1D HRQ codebooks."""
+    n_out, k_in = w_rot.shape
+    n_groups = k_in // HRQ_GROUP_SIZE
+    midpoints = (0.5 * (levels[:-1] + levels[1:])).astype(np.float32)
+
+    idx_out = np.empty((n_out, k_in), dtype=np.uint8)
+    scales_out = np.empty((n_out, n_groups), dtype=np.float16)
+
+    for r0 in range(0, n_out, row_chunk):
+        r1 = min(n_out, r0 + row_chunk)
+        flat = w_rot[r0:r1].reshape(r1 - r0, n_groups, HRQ_GROUP_SIZE)
+        scale = np.sqrt(np.mean(flat * flat, axis=-1, keepdims=True)).astype(np.float32)
+        nz = scale > np.float32(1e-12)
+        for _ in range(max(1, ls_iters)):
+            safe_s = np.where(nz, scale, np.float32(1.0))
+            xn = flat / safe_s
+            idx = np.searchsorted(midpoints, xn).astype(np.uint8)
+            q = levels[idx]
+            num = np.sum(flat * q, axis=-1, keepdims=True)
+            den = np.sum(q * q, axis=-1, keepdims=True)
+            scale = np.where(den > np.float32(1e-12), num / np.maximum(den, np.float32(1e-12)), np.float32(0.0))
+            nz = np.abs(scale) > np.float32(1e-12)
+        sc_f16 = scale.astype(np.float16)
+        sc_f32 = sc_f16.astype(np.float32)
+        nz_f16 = np.abs(sc_f32) > np.float32(1e-12)
+        safe_f32 = np.where(nz_f16, sc_f32, np.float32(1.0))
+        idx = np.searchsorted(midpoints, flat / safe_f32).astype(np.uint8)
+        idx = np.where(nz_f16, idx, np.uint8(0))
+        idx_out[r0:r1] = idx.reshape(r1 - r0, k_in)
+        scales_out[r0:r1] = sc_f16.squeeze(-1)
+
+    return idx_out, scales_out
+
+
+def _calibrate_hrq_2d_rtn(
+    w_rot: np.ndarray,
+    centroids: np.ndarray,
+    ls_iters: int = 2,
+    row_chunk: int = 2048,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized chunked RTN quantization for 2D pair HRQ codebooks."""
+    n_out, k_in = w_rot.shape
+    n_groups = k_in // HRQ_GROUP_SIZE
+    n_pairs = k_in // 2
+    c_t = np.ascontiguousarray(centroids.T, dtype=np.float32)  # [2, K_c]
+    c_norm2 = np.sum(centroids * centroids, axis=-1).astype(np.float32)  # [K_c]
+
+    idx_out = np.empty((n_out, n_pairs), dtype=np.uint8)
+    scales_out = np.empty((n_out, n_groups), dtype=np.float16)
+
+    for r0 in range(0, n_out, row_chunk):
+        r1 = min(n_out, r0 + row_chunk)
+        rows = r1 - r0
+        flat = w_rot[r0:r1].reshape(rows, n_groups, HRQ_GROUP_SIZE)
+        pairs = flat.reshape(rows, n_groups, HRQ_GROUP_SIZE // 2, 2)
+        scale = np.sqrt(np.mean(flat * flat, axis=-1, keepdims=True)).astype(np.float32)
+        nz = scale > np.float32(1e-12)
+        for _ in range(max(1, ls_iters)):
+            safe_s = np.where(nz, scale, np.float32(1.0))
+            pn = (pairs / safe_s[:, :, None, :]).reshape(-1, 2)
+            # Minimize ||p - c||^2 <=> minimize ||c||^2 - 2*(p . c) via SGEMM.
+            score = c_norm2[None, :] - np.float32(2.0) * (pn @ c_t)
+            idx = np.argmin(score, axis=-1).astype(np.uint8).reshape(rows, n_groups, HRQ_GROUP_SIZE // 2)
+            q = centroids[idx].reshape(rows, n_groups, HRQ_GROUP_SIZE)
+            num = np.sum(flat * q, axis=-1, keepdims=True)
+            den = np.sum(q * q, axis=-1, keepdims=True)
+            scale = np.where(den > np.float32(1e-12), num / np.maximum(den, np.float32(1e-12)), np.float32(0.0))
+            nz = np.abs(scale) > np.float32(1e-12)
+        sc_f16 = scale.astype(np.float16)
+        sc_f32 = sc_f16.astype(np.float32)
+        nz_f16 = np.abs(sc_f32) > np.float32(1e-12)
+        safe_f32 = np.where(nz_f16, sc_f32, np.float32(1.0))
+        pn = (pairs / safe_f32[:, :, None, :]).reshape(-1, 2)
+        score = c_norm2[None, :] - np.float32(2.0) * (pn @ c_t)
+        idx = np.argmin(score, axis=-1).astype(np.uint8).reshape(rows, n_groups, HRQ_GROUP_SIZE // 2)
+        idx = np.where(nz_f16, idx, np.uint8(0))
+        idx_out[r0:r1] = idx.reshape(rows, n_pairs)
+        scales_out[r0:r1] = sc_f16.squeeze(-1)
+
+    return idx_out, scales_out
+
+
+def _cholesky_hessian_rot(
+    hessian: torch.Tensor,
+    signs_in: np.ndarray,
+    in_features: int,
+    padded_in: int,
+    damp: float = 0.01,
+) -> np.ndarray:
+    """Rotate Hessian H -> R H R^T and compute lower Cholesky L with L L^T = H_rot + damp*I."""
+    h_np = hessian.detach().cpu().to(torch.float32).numpy()
+    if padded_in > in_features:
+        h_pad = np.eye(padded_in, dtype=np.float32)
+        h_pad[:in_features, :in_features] = h_np
+        h_np = h_pad
+    h_rot = _signed_fwht_np(h_np, signs_in, HRQ_GROUP_SIZE, inverse=False)
+    h_rot = _signed_fwht_np(h_rot.T, signs_in, HRQ_GROUP_SIZE, inverse=False).T
+    h_f64 = h_rot.astype(np.float64)
+    diag_mean = float(np.mean(np.diag(h_f64)))
+    if diag_mean <= 0.0:
+        diag_mean = 1.0
+    idx = np.arange(padded_in)
+    h_f64[idx, idx] += damp * diag_mean
+    try:
+        l_mat = np.linalg.cholesky(h_f64)
+    except np.linalg.LinAlgError:
+        h_f64[idx, idx] += 0.1 * diag_mean
+        l_mat = np.linalg.cholesky(h_f64)
+    return np.ascontiguousarray(l_mat, dtype=np.float32)
+
+
+def _ldlq_hrq_1d(
+    w_rot: np.ndarray,
+    l_chol: np.ndarray,
+    scales_f16: np.ndarray,
+    levels: np.ndarray,
+) -> np.ndarray:
+    """Exact column-wise 1D LDLQ error feedback for HRQ formats 2, 4, and 5."""
+    n_out, k_in = w_rot.shape
+    sc = scales_f16.astype(np.float32)
+    midpoints = (0.5 * (levels[:-1] + levels[1:])).astype(np.float32)
+    idx_out = np.empty((n_out, k_in), dtype=np.uint8)
+    err_acc = np.zeros((n_out, k_in), dtype=np.float32)
+
+    for k in range(k_in - 1, -1, -1):
+        s = sc[:, k // HRQ_GROUP_SIZE]
+        nz = np.abs(s) > np.float32(1e-12)
+        safe_s = np.where(nz, s, np.float32(1.0))
+        target = w_rot[:, k] + err_acc[:, k] / l_chol[k, k]
+        idx_k = np.searchsorted(midpoints, target / safe_s).astype(np.uint8)
+        idx_k = np.where(nz, idx_k, np.uint8(0))
+        idx_out[:, k] = idx_k
+        qk = levels[idx_k] * s
+        ek = w_rot[:, k] - qk
+        if k > 0:
+            err_acc[:, :k] += ek[:, None] * l_chol[k, :k][None, :]
+
+    return idx_out
+
+
+def _ldlq_hrq_2d(
+    w_rot: np.ndarray,
+    l_chol: np.ndarray,
+    scales_f16: np.ndarray,
+    centroids: np.ndarray,
+) -> np.ndarray:
+    """Exact 2x2-block LDLQ error feedback for 2D pair HRQ formats 1 and 3."""
+    n_out, k_in = w_rot.shape
+    sc = scales_f16.astype(np.float32)
+    n_pairs = k_in // 2
+    idx_out = np.empty((n_out, n_pairs), dtype=np.uint8)
+    err_acc = np.zeros((n_out, k_in), dtype=np.float32)
+    c0 = centroids[:, 0]
+    c1 = centroids[:, 1]
+
+    for p in range(n_pairs - 1, -1, -1):
+        k0 = 2 * p
+        k1 = k0 + 1
+        s = sc[:, k0 // HRQ_GROUP_SIZE]
+        l00 = l_chol[k0, k0]
+        l10 = l_chol[k1, k0]
+        l11 = l_chol[k1, k1]
+        q0_cand = s[:, None] * c0[None, :]
+        q1_cand = s[:, None] * c1[None, :]
+        e0 = w_rot[:, k0 : k0 + 1] - q0_cand
+        e1 = w_rot[:, k1 : k1 + 1] - q1_cand
+        res0 = e0 * l00 + e1 * l10 + err_acc[:, k0 : k0 + 1]
+        res1 = e1 * l11 + err_acc[:, k1 : k1 + 1]
+        idx_p = np.argmin(res0 * res0 + res1 * res1, axis=-1).astype(np.uint8)
+        idx_out[:, p] = idx_p
+        ek0 = w_rot[:, k0] - s * c0[idx_p]
+        ek1 = w_rot[:, k1] - s * c1[idx_p]
+        if k0 > 0:
+            err_acc[:, :k0] += (
+                ek0[:, None] * l_chol[k0, :k0][None, :]
+                + ek1[:, None] * l_chol[k1, :k0][None, :]
+            )
+
+    return idx_out
+
+
+def quantize_hrq_weight(
+    weight: torch.Tensor,
+    bits: int | float | None = 3,
+    codec: str = "hrq",
+    hrq_fmt: int | None = None,
+    mode: str = "auto",
+    hessian: torch.Tensor | None = None,
+    seed: int = 0,
+    role: str = "dense",
+    ls_iters: int = 2,
+    damp: float = 0.01,
+    signs_in: torch.Tensor | np.ndarray | None = None,
+) -> HRQMatrix:
+    """Quantize a 2D [out_features, in_features] weight tensor into canonical HRQ format."""
+    if weight.ndim != 2:
+        raise ValueError(f"expected 2D weight tensor, got shape {tuple(weight.shape)}")
+    if mode not in ("auto", "mse", "rtn", "ldlq"):
+        raise ValueError(f"mode must be 'auto', 'mse', 'rtn', or 'ldlq', got {mode!r}")
+
+    fmt = resolve_hrq_format(codec=codec, bits=bits, hrq_fmt=hrq_fmt)
+    out_features, in_features = int(weight.shape[0]), int(weight.shape[1])
+    padded_in = pad_in_features(in_features, subspace_dim=HRQ_GROUP_SIZE)
+
+    if signs_in is not None:
+        if isinstance(signs_in, torch.Tensor):
+            sg_np = np.ascontiguousarray(signs_in.detach().cpu().numpy(), dtype=np.int8)
+        else:
+            sg_np = np.ascontiguousarray(signs_in, dtype=np.int8)
+        if sg_np.shape != (padded_in,):
+            raise ValueError(f"signs_in must have shape ({padded_in},), got {sg_np.shape}")
+    else:
+        rng = np.random.default_rng(seed)
+        sg_np = rng.choice(np.array([-1, 1], dtype=np.int8), size=padded_in)
+
+    w_np = np.ascontiguousarray(weight.detach().cpu().to(torch.float32).numpy(), dtype=np.float32)
+    if padded_in > in_features:
+        w_np = np.pad(w_np, ((0, 0), (0, padded_in - in_features)), mode="constant")
+    w_rot = _signed_fwht_np(w_np, sg_np, HRQ_GROUP_SIZE, inverse=False)
+
+    use_ldlq = hessian is not None and mode in ("auto", "ldlq")
+    if fmt == HRQ_PAIR2D_2B:
+        idx, scales_f16 = _calibrate_hrq_2d_rtn(w_rot, HRQ_PAIR2D_2B_CENTROIDS, ls_iters=ls_iters)
+        if use_ldlq:
+            l_chol = _cholesky_hessian_rot(hessian, sg_np, in_features, padded_in, damp=damp)
+            idx = _ldlq_hrq_2d(w_rot, l_chol, scales_f16, HRQ_PAIR2D_2B_CENTROIDS)
+    elif fmt == HRQ_BITPLANE_2B:
+        idx, scales_f16 = _calibrate_hrq_1d_rtn(w_rot, HRQ_BITPLANE_2B_LEVELS, ls_iters=ls_iters)
+        if use_ldlq:
+            l_chol = _cholesky_hessian_rot(hessian, sg_np, in_features, padded_in, damp=damp)
+            idx = _ldlq_hrq_1d(w_rot, l_chol, scales_f16, HRQ_BITPLANE_2B_LEVELS)
+    elif fmt == HRQ_PAIR2D_25B:
+        idx, scales_f16 = _calibrate_hrq_2d_rtn(w_rot, HRQ_PAIR2D_25B_CENTROIDS, ls_iters=ls_iters)
+        if use_ldlq:
+            l_chol = _cholesky_hessian_rot(hessian, sg_np, in_features, padded_in, damp=damp)
+            idx = _ldlq_hrq_2d(w_rot, l_chol, scales_f16, HRQ_PAIR2D_25B_CENTROIDS)
+    elif fmt == HRQ_BITPLANE_3B:
+        idx, scales_f16 = _calibrate_hrq_1d_rtn(w_rot, HRQ_BITPLANE_3B_LEVELS, ls_iters=ls_iters)
+        if use_ldlq:
+            l_chol = _cholesky_hessian_rot(hessian, sg_np, in_features, padded_in, damp=damp)
+            idx = _ldlq_hrq_1d(w_rot, l_chol, scales_f16, HRQ_BITPLANE_3B_LEVELS)
+    elif fmt == HRQ_VSHUF_4B:
+        idx, scales_f16 = _calibrate_hrq_1d_rtn(w_rot, HRQ_VSHUF_4B_LEVELS, ls_iters=ls_iters)
+        if use_ldlq:
+            l_chol = _cholesky_hessian_rot(hessian, sg_np, in_features, padded_in, damp=damp)
+            idx = _ldlq_hrq_1d(w_rot, l_chol, scales_f16, HRQ_VSHUF_4B_LEVELS)
+    else:
+        raise ValueError(f"unsupported hrq_fmt={fmt}")
+
+    codes = _pack_hrq_codes(idx, fmt)
+    return HRQMatrix(
+        out_features=out_features,
+        in_features=in_features,
+        padded_in=padded_in,
+        hrq_fmt=fmt,
+        codes=torch.from_numpy(codes),
+        scales_f16=torch.from_numpy(np.ascontiguousarray(scales_f16, dtype=np.float16)),
+        signs_in=torch.from_numpy(sg_np.copy()),
+        role=role,
+        codec=hrq_format_name(fmt),
+    )
+
+
+def dequantize_hrq_codes(
+    codes: np.ndarray | torch.Tensor,
+    scales_f16: np.ndarray | torch.Tensor,
+    signs_in: np.ndarray | torch.Tensor | None,
+    hrq_fmt: int,
+    in_features: int | None = None,
+    apply_inv_fwht: bool = True,
+) -> np.ndarray:
+    """Dequantize canonical HRQ codes and FP16 scales to dense FP32 numpy array."""
+    codes_np = codes.detach().cpu().numpy() if isinstance(codes, torch.Tensor) else np.asarray(codes)
+    scales_np = (
+        scales_f16.detach().cpu().numpy()
+        if isinstance(scales_f16, torch.Tensor)
+        else np.asarray(scales_f16)
+    )
+    w_rot = _unpack_hrq_rotated(codes_np, scales_np, hrq_fmt)
+    if apply_inv_fwht:
+        if signs_in is None:
+            sg_np = np.ones((w_rot.shape[1],), dtype=np.int8)
+        elif isinstance(signs_in, torch.Tensor):
+            sg_np = signs_in.detach().cpu().numpy().astype(np.int8, copy=False)
+        else:
+            sg_np = np.asarray(signs_in, dtype=np.int8)
+        w = _signed_fwht_np(w_rot, sg_np, HRQ_GROUP_SIZE, inverse=True)
+    else:
+        w = w_rot
+    if in_features is not None and in_features < w.shape[1]:
+        return np.ascontiguousarray(w[:, :in_features], dtype=np.float32)
+    return np.ascontiguousarray(w, dtype=np.float32)
+
+
+def dequantize_hrq_weight(qm: HRQMatrix) -> torch.Tensor:
+    """Reconstruct dense FP32 weight matrix [out_features, in_features] from HRQMatrix."""
+    w = dequantize_hrq_codes(
+        qm.codes,
+        qm.scales_f16,
+        qm.signs_in,
+        qm.hrq_fmt,
+        in_features=qm.in_features,
+        apply_inv_fwht=True,
+    )
+    return torch.from_numpy(w.copy())
+

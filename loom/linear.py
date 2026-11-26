@@ -4,12 +4,20 @@ from __future__ import annotations
 import math
 import os
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from . import cuda_ext
-from ._bridge import as_f32_contiguous, get_lib, get_max_gpu_ops
+from ._bridge import (
+    as_f32_contiguous,
+    get_lib,
+    get_max_gpu_ops,
+    hrq_available,
+    hrq_gemv_pool,
+    hrq_repack,
+)
 from ._hadamard import _HADAMARD_CACHE, _fwht_torch_subspace, _get_hadamard_mat
 from ._int8 import Int8Linear
 from ._trellis_dispatch import (
@@ -32,7 +40,18 @@ from ._trellis_dispatch import (
     trellis_linear_rotated_fwd,
 )
 from .cptc import is_poly_alu_lut
-from .quantize import QuantizedMatrix, SUBSPACE_DIM, dequantize_matrix, quantize_matrix
+from .quantize import (
+    HRQMatrix,
+    HRQ_GROUP_SIZE,
+    QuantizedMatrix,
+    SUBSPACE_DIM,
+    dequantize_hrq_weight,
+    dequantize_matrix,
+    hrq_format_bits,
+    hrq_format_name,
+    quantize_hrq_weight,
+    quantize_matrix,
+)
 
 
 class _TrellisLinearFn(torch.autograd.Function):
@@ -556,4 +575,175 @@ def maybe_pack_fp16_tile_scales(module: nn.Module) -> int:
         m.tile_scales = sc.to(torch.float16).contiguous()
         converted += 1
     return converted
+
+
+class HRQLinear(nn.Module):
+    """Frozen Hadamard-Rotated Quantized (HRQ) linear layer with lazy CPU repacking."""
+
+    def __init__(
+        self,
+        qm: HRQMatrix,
+        bias: torch.Tensor | None = None,
+    ) -> None:
+        super().__init__()
+        self.out_features = int(qm.out_features)
+        self.in_features = int(qm.in_features)
+        self.padded_in = int(qm.padded_in)
+        self.hrq_fmt = int(qm.hrq_fmt)
+        self.bits = hrq_format_bits(self.hrq_fmt)
+        self.role = qm.role
+        self.codec = hrq_format_name(self.hrq_fmt)
+        self.subspace_dim = HRQ_GROUP_SIZE
+
+        self.register_buffer("codes", qm.codes.to(dtype=torch.uint8).contiguous())
+        self.register_buffer("scales_f16", qm.scales_f16.to(dtype=torch.float16).contiguous())
+        self.register_buffer("signs_in", qm.signs_in.to(dtype=torch.int8).contiguous())
+
+        if bias is not None:
+            self.bias = nn.Parameter(
+                bias.detach().to(device=qm.codes.device).clone(), requires_grad=False
+            )
+        else:
+            self.register_parameter("bias", None)
+
+        self._hrq_repacked: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+
+    def _apply(self, fn, recurse: bool = True):
+        orig_scales = self.scales_f16
+        super()._apply(fn, recurse=recurse)
+        if self.scales_f16.dtype != torch.float16:
+            self.scales_f16 = orig_scales.to(
+                device=self.scales_f16.device, dtype=torch.float16
+            ).contiguous()
+        self._hrq_repacked = None
+        return self
+
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+        self._hrq_repacked = None
+
+    @classmethod
+    def from_linear(
+        cls,
+        linear: nn.Linear,
+        bits: int | float | None = 3,
+        codec: str = "hrq",
+        hrq_fmt: int | None = None,
+        mode: str = "auto",
+        hessian: torch.Tensor | None = None,
+        seed: int = 0,
+        role: str = "dense",
+        ls_iters: int = 2,
+        damp: float = 0.01,
+        signs_in: torch.Tensor | np.ndarray | None = None,
+    ) -> HRQLinear:
+        qm = quantize_hrq_weight(
+            linear.weight.data,
+            bits=bits,
+            codec=codec,
+            hrq_fmt=hrq_fmt,
+            mode=mode,
+            hessian=hessian,
+            seed=seed,
+            role=role,
+            ls_iters=ls_iters,
+            damp=damp,
+            signs_in=signs_in,
+        )
+        return cls(qm, bias=linear.bias)
+
+    def to_hrq_matrix(self) -> HRQMatrix:
+        return HRQMatrix(
+            out_features=self.out_features,
+            in_features=self.in_features,
+            padded_in=self.padded_in,
+            hrq_fmt=self.hrq_fmt,
+            codes=self.codes.detach().cpu(),
+            scales_f16=self.scales_f16.detach().cpu(),
+            signs_in=self.signs_in.detach().cpu(),
+            role=self.role,
+            codec=self.codec,
+        )
+
+    def dequantize(self) -> torch.Tensor:
+        return dequantize_hrq_weight(self.to_hrq_matrix())
+
+    def weight_bytes(self) -> int:
+        return (
+            self.codes.numel()
+            + self.scales_f16.numel() * self.scales_f16.element_size()
+            + self.signs_in.numel()
+        )
+
+    def ensure_cpu_repacked(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Lazily repack canonical HRQ buffers into 64-byte-aligned AVX2 layout."""
+        if self._hrq_repacked is None:
+            codes_np = np.ascontiguousarray(self.codes.detach().cpu().numpy(), dtype=np.uint8)
+            scales_np = np.ascontiguousarray(self.scales_f16.detach().cpu().numpy(), dtype=np.float16)
+            signs_np = np.ascontiguousarray(self.signs_in.detach().cpu().numpy(), dtype=np.int8)
+            packed, repacked_scales = hrq_repack(
+                self.hrq_fmt, codes_np, scales_np, self.out_features, self.padded_in
+            )
+            self._hrq_repacked = (packed, repacked_scales, signs_np)
+        return self._hrq_repacked
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_shape = x.shape
+        orig_dtype = x.dtype
+
+        if (
+            x.device.type == "cpu"
+            and not (torch.is_grad_enabled() and x.requires_grad)
+            and hrq_available()
+        ):
+            x2d = as_f32_contiguous(x.reshape(-1, self.in_features))
+            if self.padded_in > self.in_features:
+                x_in = F.pad(x2d, (0, self.padded_in - self.in_features)).contiguous()
+            else:
+                x_in = x2d
+            packed, repacked_scales, signs_np = self.ensure_cpu_repacked()
+            y_np = hrq_gemv_pool(
+                self.hrq_fmt,
+                packed,
+                repacked_scales,
+                signs_np,
+                x_in.numpy(),
+                self.out_features,
+                self.padded_in,
+                apply_fwht=True,
+                n_threads=0,
+            )
+            out = torch.from_numpy(y_np).reshape(*orig_shape[:-1], self.out_features)
+            if self.bias is not None:
+                out = out + self.bias.to(torch.float32)
+            return out.to(orig_dtype)
+
+        w = self.dequantize().to(device=x.device, dtype=torch.float32)
+        b = self.bias.to(device=x.device, dtype=torch.float32) if self.bias is not None else None
+        out = F.linear(x.to(torch.float32), w, b)
+        return out.to(orig_dtype)
+
+    def extra_repr(self) -> str:
+        return (
+            f"in_features={self.in_features}, out_features={self.out_features}, "
+            f"fmt={self.hrq_fmt} ({self.codec}), bias={self.bias is not None}"
+        )
+
 

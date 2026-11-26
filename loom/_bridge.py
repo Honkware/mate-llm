@@ -237,6 +237,46 @@ def get_lib() -> ctypes.CDLL:
         ]
         lib.loom_cpu_forward_layers_u7_m.restype = None
 
+    i32 = ctypes.c_int32
+    if hasattr(lib, "loom_hrq_repacked_nbytes"):
+        lib.loom_hrq_repacked_nbytes.argtypes = [i32, i32, i32]
+        lib.loom_hrq_repacked_nbytes.restype = i64
+    if hasattr(lib, "loom_hrq_scales_nbytes"):
+        lib.loom_hrq_scales_nbytes.argtypes = [i32, i32, i32]
+        lib.loom_hrq_scales_nbytes.restype = i64
+    if hasattr(lib, "loom_hrq_repack"):
+        lib.loom_hrq_repack.argtypes = [i32, vp, vp, i32, i32, vp, vp]
+        lib.loom_hrq_repack.restype = i32
+    if hasattr(lib, "loom_hrq_gemv_pool"):
+        lib.loom_hrq_gemv_pool.argtypes = [
+            i32, vp, vp, vp, vp, vp, i32, i32, i32, i32, i32,
+        ]
+        lib.loom_hrq_gemv_pool.restype = i32
+    if hasattr(lib, "loom_hrq_dequant_f32"):
+        lib.loom_hrq_dequant_f32.argtypes = [
+            i32, vp, vp, vp, vp, i32, i32, i32,
+        ]
+        lib.loom_hrq_dequant_f32.restype = i32
+    if hasattr(lib, "loom_cpu_forward_layers_hrq_m"):
+        lib.loom_cpu_forward_layers_hrq_m.argtypes = [
+            vp,                                         # x_in_out
+            i32, i32, i32, i32, i32, i32, i32, i32, i32,  # M, n_layers, H, H_q, H_kv, D, I, pos_start, max_seq
+            f32,                                        # rms_eps
+            i32, i32, i32, i32, i32, i32,               # has_qk_norm, kv_bits, qkv_fmt, o_fmt, gu_fmt, down_fmt
+            vp, vp, vp, vp,                             # in_norm_w, post_norm_w, q_norm_w, k_norm_w ptrs
+            vp, vp, vp,                                 # qkv packed, scales, signs ptrs
+            vp, vp, vp,                                 # o packed, scales, signs ptrs
+            vp, vp, vp,                                 # gu packed, scales, signs ptrs
+            vp, vp, vp,                                 # down packed, scales, signs ptrs
+            vp, vp, vp, vp,                             # k_packed, k_scales, v_packed, v_scales ptrs
+            vp, vp,                                     # cos_ptr, sin_ptr
+            vp,                                         # final_norm_w_ptr
+            i32, i32,                                   # lm_fmt, lm_vocab
+            vp, vp, vp, vp,                             # lm_packed, lm_scales, lm_signs, logits_out ptrs
+            i32, i32,                                   # last_only, n_threads
+        ]
+        lib.loom_cpu_forward_layers_hrq_m.restype = i32
+
     _LIB = lib
     return lib
 
@@ -687,5 +727,291 @@ def ih4_cpu_gemv_u7(
         int(num_threads),
     )
     return y
+
+
+def _get_hrq_fn(name: str):
+    try:
+        lib = get_lib()
+    except (FileNotFoundError, OSError, RuntimeError):
+        return None
+    return getattr(lib, name, None)
+
+
+def hrq_available() -> bool:
+    """Return True if libloom.so exports the HRQ repack and GEMV C-ABI symbols."""
+    return (
+        _get_hrq_fn("loom_hrq_repacked_nbytes") is not None
+        and _get_hrq_fn("loom_hrq_scales_nbytes") is not None
+        and _get_hrq_fn("loom_hrq_repack") is not None
+        and _get_hrq_fn("loom_hrq_gemv_pool") is not None
+    )
+
+
+def hrq_forward_layers_available() -> bool:
+    """Return True if libloom.so exports loom_cpu_forward_layers_hrq_m."""
+    return hrq_available() and _get_hrq_fn("loom_cpu_forward_layers_hrq_m") is not None
+
+
+def hrq_repacked_nbytes(fmt: int, n_out: int, k_in: int) -> int:
+    fn = _get_hrq_fn("loom_hrq_repacked_nbytes")
+    if fn is None:
+        raise RuntimeError("libloom.so does not export loom_hrq_repacked_nbytes")
+    return int(fn(int(fmt), int(n_out), int(k_in)))
+
+
+def hrq_scales_nbytes(fmt: int, n_out: int, k_in: int) -> int:
+    fn = _get_hrq_fn("loom_hrq_scales_nbytes")
+    if fn is None:
+        raise RuntimeError("libloom.so does not export loom_hrq_scales_nbytes")
+    return int(fn(int(fmt), int(n_out), int(k_in)))
+
+
+def hrq_repack(
+    fmt: int,
+    codes: np.ndarray,
+    scales_f16: np.ndarray,
+    n_out: int,
+    k_in: int,
+    out_packed: np.ndarray | None = None,
+    out_scales: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Repack canonical HRQ codes and FP16 scales into 64-byte-aligned AVX2 layout."""
+    fn = _get_hrq_fn("loom_hrq_repack")
+    if fn is None:
+        raise RuntimeError("libloom.so does not export loom_hrq_repack")
+    codes_c = np.ascontiguousarray(codes, dtype=np.uint8)
+    scales_c = np.ascontiguousarray(scales_f16, dtype=np.float16)
+    req_w = hrq_repacked_nbytes(fmt, n_out, k_in)
+    req_s = hrq_scales_nbytes(fmt, n_out, k_in)
+    if req_w <= 0 or req_s <= 0:
+        raise ValueError(
+            f"invalid HRQ repack size for fmt={fmt}, N={n_out}, K={k_in}: "
+            f"weights={req_w}, scales={req_s}"
+        )
+    if out_packed is None:
+        packed = alloc_aligned_u8(req_w, alignment=64)
+    else:
+        packed = np.ascontiguousarray(out_packed, dtype=np.uint8)
+        if packed.nbytes < req_w:
+            raise ValueError(f"HRQ packed buffer too small: {packed.nbytes} < {req_w}")
+    if out_scales is None:
+        scales_buf = alloc_aligned_u8(req_s, alignment=64)
+        repacked_scales = scales_buf.view(np.float16)
+    else:
+        repacked_scales = np.ascontiguousarray(out_scales, dtype=np.float16)
+        if repacked_scales.nbytes < req_s:
+            raise ValueError(f"HRQ scales buffer too small: {repacked_scales.nbytes} < {req_s}")
+    rc = int(
+        fn(
+            int(fmt),
+            np_ptr(codes_c),
+            np_ptr(scales_c),
+            int(n_out),
+            int(k_in),
+            np_ptr(packed),
+            np_ptr(repacked_scales),
+        )
+    )
+    if rc != 0:
+        raise RuntimeError(f"loom_hrq_repack failed with status {rc} (fmt={fmt}, N={n_out}, K={k_in})")
+    return packed, repacked_scales
+
+
+def hrq_gemv_pool(
+    fmt: int,
+    packed: np.ndarray,
+    scales_f16: np.ndarray,
+    signs_in: np.ndarray | None,
+    x_f32: np.ndarray,
+    n_out: int,
+    k_in: int,
+    apply_fwht: bool = True,
+    n_threads: int = 0,
+    y_out: np.ndarray | None = None,
+) -> np.ndarray:
+    """Run HRQ CPU GEMV/GEMM for M >= 1 rows via Mojo loom_hrq_gemv_pool."""
+    fn = _get_hrq_fn("loom_hrq_gemv_pool")
+    if fn is None:
+        raise RuntimeError("libloom.so does not export loom_hrq_gemv_pool")
+    p_c = np.ascontiguousarray(packed, dtype=np.uint8)
+    s_c = np.ascontiguousarray(scales_f16, dtype=np.float16)
+    x_c = np.ascontiguousarray(x_f32, dtype=np.float32)
+    is_1d = x_c.ndim == 1
+    batch_m = 1 if is_1d else int(x_c.shape[0])
+    if signs_in is not None:
+        sg_c = np.ascontiguousarray(signs_in, dtype=np.int8)
+        sg_ptr = np_ptr(sg_c)
+    else:
+        sg_ptr = 0
+    if y_out is None:
+        y = np.empty((batch_m, int(n_out)), dtype=np.float32)
+    else:
+        y = y_out
+    rc = int(
+        fn(
+            int(fmt),
+            np_ptr(p_c),
+            np_ptr(s_c),
+            sg_ptr,
+            np_ptr(x_c),
+            np_ptr(y),
+            int(n_out),
+            int(k_in),
+            batch_m,
+            1 if apply_fwht else 0,
+            int(n_threads),
+        )
+    )
+    if rc != 0:
+        raise RuntimeError(
+            f"loom_hrq_gemv_pool failed with status {rc} (fmt={fmt}, N={n_out}, K={k_in}, M={batch_m})"
+        )
+    return y[0] if (is_1d and y_out is None) else y
+
+
+def hrq_dequant_f32(
+    fmt: int,
+    codes: np.ndarray,
+    scales_f16: np.ndarray,
+    signs_in: np.ndarray | None,
+    n_out: int,
+    k_in: int,
+    apply_inv_fwht: bool = True,
+) -> np.ndarray:
+    """Dequantize canonical HRQ codes to FP32 via Mojo loom_hrq_dequant_f32."""
+    fn = _get_hrq_fn("loom_hrq_dequant_f32")
+    if fn is None:
+        raise RuntimeError("libloom.so does not export loom_hrq_dequant_f32")
+    codes_c = np.ascontiguousarray(codes, dtype=np.uint8)
+    scales_c = np.ascontiguousarray(scales_f16, dtype=np.float16)
+    sg_ptr = np_ptr(np.ascontiguousarray(signs_in, dtype=np.int8)) if signs_in is not None else 0
+    out = np.empty((int(n_out), int(k_in)), dtype=np.float32)
+    rc = int(
+        fn(
+            int(fmt),
+            np_ptr(codes_c),
+            np_ptr(scales_c),
+            sg_ptr,
+            np_ptr(out),
+            int(n_out),
+            int(k_in),
+            1 if apply_inv_fwht else 0,
+        )
+    )
+    if rc != 0:
+        raise RuntimeError(f"loom_hrq_dequant_f32 failed with status {rc} (fmt={fmt}, N={n_out}, K={k_in})")
+    return out
+
+
+def cpu_forward_layers_hrq_m(
+    x_in_out_ptr: int,
+    m_tokens: int,
+    n_layers: int,
+    hidden_dim: int,
+    n_q_heads: int,
+    n_kv_heads: int,
+    head_dim: int,
+    inter_dim: int,
+    pos_start: int,
+    max_seq: int,
+    rms_eps: float,
+    has_qk_norm: bool,
+    kv_bits: int,
+    qkv_fmt: int,
+    o_fmt: int,
+    gu_fmt: int,
+    down_fmt: int,
+    in_norm_w_ptrs: int,
+    post_norm_w_ptrs: int,
+    q_norm_w_ptrs: int,
+    k_norm_w_ptrs: int,
+    qkv_packed_ptrs: int,
+    qkv_scales_ptrs: int,
+    qkv_signs_ptrs: int,
+    o_packed_ptrs: int,
+    o_scales_ptrs: int,
+    o_signs_ptrs: int,
+    gu_packed_ptrs: int,
+    gu_scales_ptrs: int,
+    gu_signs_ptrs: int,
+    down_packed_ptrs: int,
+    down_scales_ptrs: int,
+    down_signs_ptrs: int,
+    k_packed_ptrs: int,
+    k_scales_ptrs: int,
+    v_packed_ptrs: int,
+    v_scales_ptrs: int,
+    cos_ptr: int,
+    sin_ptr: int,
+    final_norm_w_ptr: int,
+    lm_fmt: int,
+    lm_vocab: int,
+    lm_packed_ptr: int,
+    lm_scales_ptr: int,
+    lm_signs_ptr: int,
+    logits_out_ptr: int,
+    last_only: bool,
+    n_threads: int,
+) -> int:
+    """Execute all HRQ Transformer layers plus optional fused RMSNorm + lm_head in one C-ABI call."""
+    fn = _get_hrq_fn("loom_cpu_forward_layers_hrq_m")
+    if fn is None:
+        raise RuntimeError("libloom.so does not export loom_cpu_forward_layers_hrq_m")
+    rc = int(
+        fn(
+            x_in_out_ptr,
+            int(m_tokens),
+            int(n_layers),
+            int(hidden_dim),
+            int(n_q_heads),
+            int(n_kv_heads),
+            int(head_dim),
+            int(inter_dim),
+            int(pos_start),
+            int(max_seq),
+            float(rms_eps),
+            1 if has_qk_norm else 0,
+            int(kv_bits),
+            int(qkv_fmt),
+            int(o_fmt),
+            int(gu_fmt),
+            int(down_fmt),
+            in_norm_w_ptrs,
+            post_norm_w_ptrs,
+            q_norm_w_ptrs,
+            k_norm_w_ptrs,
+            qkv_packed_ptrs,
+            qkv_scales_ptrs,
+            qkv_signs_ptrs,
+            o_packed_ptrs,
+            o_scales_ptrs,
+            o_signs_ptrs,
+            gu_packed_ptrs,
+            gu_scales_ptrs,
+            gu_signs_ptrs,
+            down_packed_ptrs,
+            down_scales_ptrs,
+            down_signs_ptrs,
+            k_packed_ptrs,
+            k_scales_ptrs,
+            v_packed_ptrs,
+            v_scales_ptrs,
+            cos_ptr,
+            sin_ptr,
+            final_norm_w_ptr,
+            int(lm_fmt),
+            int(lm_vocab),
+            lm_packed_ptr,
+            lm_scales_ptr,
+            lm_signs_ptr,
+            logits_out_ptr,
+            1 if last_only else 0,
+            int(n_threads),
+        )
+    )
+    if rc != 0:
+        raise RuntimeError(f"loom_cpu_forward_layers_hrq_m failed with status {rc}")
+    return rc
+
 
 
