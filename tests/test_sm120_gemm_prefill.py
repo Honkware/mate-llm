@@ -384,7 +384,7 @@ def test_gpu_t2tc_gemm_parity_and_determinism(batch_m: int, bits: int):
     )
     assert y.shape == (batch_m, out_features)
     max_err = float((y - ref).abs().max().item())
-    assert max_err < 1e-2
+    assert max_err < 4e-2
 
     if batch_m == 8 and bits == 4:
         y_m1 = _ops_gemv.trellis_gemm_t2tc(

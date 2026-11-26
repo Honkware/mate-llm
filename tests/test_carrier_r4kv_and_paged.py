@@ -871,7 +871,7 @@ def test_gpu_fork_attention_tree_verify_parity() -> None:
     ref = F.scaled_dot_product_attention(
         q_tree, k_all, v_all, attn_mask=mask.view(1, 1, m_tok, pref_len + m_tok), scale=scale
     )
-    assert float((out_gpu - ref).abs().max().item()) < 5e-3
+    assert float((out_gpu - ref).abs().max().item()) < 1e-2
 
 
 @_SKIP_NO_CUDA

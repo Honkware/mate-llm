@@ -116,6 +116,10 @@ def grouped_moe_trellis_ffn(
     x_sc_2d = x_scales if x_scales.ndim == 2 else x_scales.reshape(x_2d.shape[0], -1)
     ids_2d = topk_ids if topk_ids.ndim == 2 else topk_ids.reshape(x_2d.shape[0], -1)
     w_2d = topk_weights if topk_weights.ndim == 2 else topk_weights.reshape(x_2d.shape[0], -1)
+    if gate_up_packed.dtype == torch.uint8:
+        gate_up_packed = gate_up_packed.contiguous().view(torch.int32)
+    if down_packed.dtype == torch.uint8:
+        down_packed = down_packed.contiguous().view(torch.int32)
     code = dtype_to_code(torch.bfloat16 if out_dtype is None else out_dtype)
 
     if _use_direct_ext():

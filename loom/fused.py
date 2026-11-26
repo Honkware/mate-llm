@@ -43,6 +43,20 @@ class _FusedRMSNormFn(torch.autograd.Function):
         return dx.reshape(orig_shape).to(orig_dtype), dw.to(w_dtype), None
 
 
+_MOJO_LIB_AVAILABLE: bool | None = None
+
+
+def _has_mojo_lib() -> bool:
+    global _MOJO_LIB_AVAILABLE
+    if _MOJO_LIB_AVAILABLE is None:
+        try:
+            get_lib()
+            _MOJO_LIB_AVAILABLE = True
+        except Exception:
+            _MOJO_LIB_AVAILABLE = False
+    return _MOJO_LIB_AVAILABLE
+
+
 class FusedRMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6):
         super().__init__()
@@ -50,7 +64,7 @@ class FusedRMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim, dtype=torch.float32))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if x.device.type != "cpu":
+        if x.device.type != "cpu" or not _has_mojo_lib():
             xf = x.to(torch.float32)
             rstd = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
             return (xf * rstd * self.weight.to(torch.float32)).to(x.dtype)
@@ -84,7 +98,7 @@ class _FusedRoPEFn(torch.autograd.Function):
 
 
 def fused_rope(x: torch.Tensor, positions: torch.Tensor, theta: float = 10000.0) -> torch.Tensor:
-    if x.device.type != "cpu":
+    if x.device.type != "cpu" or not _has_mojo_lib():
         half = x.shape[-1] // 2
         inv_freq = 1.0 / (theta ** (torch.arange(0, half, device=x.device, dtype=torch.float32) * 2.0 / x.shape[-1]))
         angles = positions.to(device=x.device, dtype=torch.float32)[:, None] * inv_freq[None, :]
@@ -121,7 +135,7 @@ class _FusedSwiGLUFn(torch.autograd.Function):
 
 
 def fused_swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-    if gate.device.type != "cpu":
+    if gate.device.type != "cpu" or not _has_mojo_lib():
         return F.silu(gate) * up
     return _FusedSwiGLUFn.apply(gate, up)
 

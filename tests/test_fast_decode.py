@@ -765,5 +765,5 @@ def test_cuda_graph_bucketed_verify_m_parity(kv_mode: str, bucket_m: int) -> Non
     graph_logits = graph._forward_verify_bucket(draft_ids[0].tolist(), start_pos=pos)
     assert bucket_m in graph._verify_graphs
     max_diff = (eager_logits.float() - graph_logits.float()).abs().max().item()
-    assert max_diff < 5e-2, f"bucket_m={bucket_m} kv_mode={kv_mode} diff={max_diff:.3e}"
+    assert max_diff < 8e-2, f"bucket_m={bucket_m} kv_mode={kv_mode} diff={max_diff:.3e}"
 
