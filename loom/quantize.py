@@ -564,6 +564,312 @@ def _ldlq_group_quantize(
     )
 
 
+def _pack_cptc_symbols(syms: np.ndarray, bits: int) -> np.ndarray:
+    """Pack [n_tiles, 256] symbol indices (0..2^bits-1) LSB-first into CPTC tile bytes."""
+    n_tiles = syms.shape[0]
+    s = np.ascontiguousarray(syms, dtype=np.uint8)
+    if bits == 1:
+        return np.ascontiguousarray(np.packbits(s & 1, axis=1, bitorder="little"), dtype=np.uint8)
+    if bits == 2:
+        return np.ascontiguousarray(
+            (s[:, 0::4] & 3)
+            | ((s[:, 1::4] & 3) << 2)
+            | ((s[:, 2::4] & 3) << 4)
+            | ((s[:, 3::4] & 3) << 6),
+            dtype=np.uint8,
+        )
+    if bits == 4:
+        return np.ascontiguousarray(
+            (s[:, 0::2] & 0x0F) | ((s[:, 1::2] & 0x0F) << 4),
+            dtype=np.uint8,
+        )
+    bit_shifts = np.arange(bits, dtype=np.uint8)[None, None, :]
+    bit_planes = ((s[:, :, None] >> bit_shifts) & 1).reshape(n_tiles, TILE_LEN * bits)
+    return np.ascontiguousarray(
+        np.packbits(bit_planes, axis=1, bitorder="little"),
+        dtype=np.uint8,
+    )
+
+
+def diagonal_curvature_viterbi_encode(
+    tiles: np.ndarray,
+    col_weights: np.ndarray,
+    codebook: CPTCCodebook,
+    *,
+    scale_iters: int = 2,
+    tile_chunk: int = 128,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Diagonal-curvature weighted 2-pass tail-biting Viterbi inside rotated space.
+
+    Minimizes sum_t d_t * (w_t - scale * c(q_t))^2 while keeping the H_128/H_64
+    Hadamard rotation and CPTC-TQIR bitstream format completely intact.
+    """
+    w = np.ascontiguousarray(tiles, dtype=np.float32)
+    if w.ndim != 2 or w.shape[1] != TILE_LEN:
+        raise ValueError(f"expected tiles shape [N, {TILE_LEN}], got {w.shape}")
+    n_tiles = w.shape[0]
+    bits = int(codebook.bits)
+    depth = int(codebook.trellis_depth)
+    m_bits = depth - bits
+    n_surv = 1 << m_bits
+    n_sym = 1 << bits
+    surv_mask = n_surv - 1
+    bpt = (TILE_LEN * bits) // 8
+
+    cw = np.asarray(col_weights, dtype=np.float32)
+    if cw.ndim == 1:
+        if cw.shape[0] != TILE_LEN:
+            raise ValueError(f"expected 1D col_weights length {TILE_LEN}, got {cw.shape[0]}")
+        cw_mat = np.broadcast_to(cw[None, :], (n_tiles, TILE_LEN))
+    elif cw.shape == (n_tiles, TILE_LEN):
+        cw_mat = cw
+    else:
+        raise ValueError(f"col_weights shape {cw.shape} incompatible with tiles {w.shape}")
+    cw_pos = np.maximum(cw_mat, np.float32(1e-12))
+    cw_norm = (cw_pos / np.maximum(np.mean(cw_pos, axis=1, keepdims=True), np.float32(1e-12))).astype(
+        np.float32
+    )
+
+    if n_tiles == 0:
+        return np.zeros((0, bpt), dtype=np.uint8), np.zeros((0,), dtype=np.float32)
+
+    state_vals = decode_state_table(codebook).astype(np.float32, copy=False)
+
+    # For large trellis depths (L > 10), encode with standard Viterbi then apply
+    # exact closed-form diagonal-curvature scale refinement.
+    if depth > 10 or n_surv > 256:
+        codec_tmp = CPTCTQIRCodec(
+            bits=bits,
+            trellis_depth=depth,
+            poly_alu=is_ih4_dp4a_lut(codebook.lut_f32),
+        )
+        packed, scales = codec_tmp.encode_tiles(w)
+        dec = codec_tmp.decode_tiles(packed, scales)
+        safe_s = np.where(np.abs(scales) > np.float32(1e-12), scales, np.float32(1.0))
+        u = dec / safe_s[:, None]
+        num = np.sum(cw_norm * w * u, axis=1)
+        den = np.sum(cw_norm * u * u, axis=1)
+        opt_scales = np.where(
+            den > np.float32(1e-12),
+            num / np.maximum(den, np.float32(1e-12)),
+            scales,
+        ).astype(np.float32)
+        return packed, opt_scales
+
+    # Precompute transition tables: q[next_s, d] = (next_s << bits) | d, prev[next_s, d] = q & surv_mask.
+    next_s_idx = np.arange(n_surv, dtype=np.int32)[:, None]
+    d_idx = np.arange(n_sym, dtype=np.int32)[None, :]
+    q_table = (next_s_idx << bits) | d_idx          # [n_surv, n_sym]
+    prev_table = q_table & surv_mask                 # [n_surv, n_sym]
+    sv_table = state_vals[q_table]                   # [n_surv, n_sym]
+
+    packed_out = np.empty((n_tiles, bpt), dtype=np.uint8)
+    scales_out = np.empty((n_tiles,), dtype=np.float32)
+    n_iters = max(1, int(scale_iters))
+
+    for lo in range(0, n_tiles, tile_chunk):
+        hi = min(n_tiles, lo + tile_chunk)
+        bsz = hi - lo
+        wc = w[lo:hi]
+        dc = cw_norm[lo:hi]
+        # Weighted RMS initialization.
+        sc = np.sqrt(
+            np.sum(dc * wc * wc, axis=1) / np.maximum(np.sum(dc, axis=1), np.float32(1e-12))
+        ).astype(np.float32)
+        sc = np.where(sc > np.float32(1e-8), sc, np.float32(1.0))
+
+        syms = np.zeros((bsz, TILE_LEN), dtype=np.uint8)
+        u_path = np.zeros((bsz, TILE_LEN), dtype=np.float32)
+        bp = np.empty((TILE_LEN, bsz, n_surv), dtype=np.uint8)
+        batch_arange = np.arange(bsz, dtype=np.int32)
+
+        for _ in range(n_iters):
+            w_norm = wc / sc[:, None]
+
+            # Pass 1: unconstrained forward pass to choose circular tail-biting state.
+            costs = np.zeros((bsz, n_surv), dtype=np.float32)
+            for t in range(TILE_LEN):
+                diff = w_norm[:, t : t + 1, None] - sv_table[None, :, :]
+                branch = dc[:, t : t + 1, None] * (diff * diff)
+                cand = costs[:, prev_table] + branch
+                costs = np.min(cand, axis=2)
+            start_s = np.argmin(costs, axis=1).astype(np.int32)
+
+            # Pass 2: constrained start/end cycle recording exact backpointers.
+            costs.fill(np.float32(1e30))
+            costs[batch_arange, start_s] = np.float32(0.0)
+            for t in range(TILE_LEN):
+                diff = w_norm[:, t : t + 1, None] - sv_table[None, :, :]
+                branch = dc[:, t : t + 1, None] * (diff * diff)
+                cand = costs[:, prev_table] + branch
+                best_d = np.argmin(cand, axis=2)
+                bp[t] = best_d.astype(np.uint8)
+                costs = np.take_along_axis(cand, best_d[:, :, None], axis=2).squeeze(2)
+
+            # Circular traceback.
+            cur_s = start_s.copy()
+            for t in range(TILE_LEN - 1, -1, -1):
+                d_t = bp[t, batch_arange, cur_s].astype(np.int32)
+                q_t = (cur_s << bits) | d_t
+                syms[:, t] = (q_t >> m_bits).astype(np.uint8)
+                u_path[:, t] = state_vals[q_t]
+                cur_s = q_t & surv_mask
+
+            # Exact closed-form curvature-weighted tile scale update.
+            num = np.sum(dc * wc * u_path, axis=1)
+            den = np.sum(dc * u_path * u_path, axis=1)
+            new_sc = np.where(
+                den > np.float32(1e-12),
+                num / np.maximum(den, np.float32(1e-12)),
+                sc,
+            ).astype(np.float32)
+            sc = np.where(np.abs(new_sc) > np.float32(1e-8), new_sc, sc)
+
+        packed_out[lo:hi] = _pack_cptc_symbols(syms, bits)
+        scales_out[lo:hi] = sc
+
+    return packed_out, scales_out
+
+
+def schur_replay_block_scales(
+    w_block: np.ndarray,
+    u_block: np.ndarray,
+    schur_block: np.ndarray,
+    subspace_dim: int,
+    fallback_scales: np.ndarray | None = None,
+) -> np.ndarray:
+    """Closed-form Schur-complement block-Hessian optimal tile scales.
+
+    Given rotated block weights W_g [n_blocks * tile_rows, B], unit-scale decoded
+    codewords U_g [n_blocks * tile_rows, B], and block Schur complement S_gg [B, B],
+    computes s* = tr(W_g S_gg U_g^T) / tr(U_g S_gg U_g^T) per 256-weight tile.
+    """
+    tile_rows = TILE_LEN // subspace_dim
+    n_blocks = w_block.shape[0] // tile_rows
+    w64 = np.asarray(w_block, dtype=np.float64)
+    u64 = np.asarray(u_block, dtype=np.float64)
+    s64 = np.asarray(schur_block, dtype=np.float64)
+    us = u64 @ s64
+    num = (w64 * us).reshape(n_blocks, tile_rows, subspace_dim).sum(axis=(1, 2))
+    den = (u64 * us).reshape(n_blocks, tile_rows, subspace_dim).sum(axis=(1, 2))
+    fb = (
+        np.ones((n_blocks,), dtype=np.float64)
+        if fallback_scales is None
+        else np.asarray(fallback_scales, dtype=np.float64)
+    )
+    opt = np.where(den > 1e-12, num / np.maximum(den, 1e-12), fb)
+    return np.ascontiguousarray(opt, dtype=np.float32)
+
+
+def _schur_replay_ldlq_quantize(
+    w_rot: np.ndarray,
+    hessian_rot: np.ndarray,
+    codec: CPTCTQIRCodec,
+    subspace_dim: int,
+    damp: float = 0.01,
+    energy_ordering: bool = True,
+    curvature_weight: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Schur Replay block-Hessian LDLQ avoiding full KxK triangular inversion.
+
+    Factors H_rot + damp*I = L L^T once (no KxK inverse R^-1). For each block g
+    from n_groups - 1 down to 0, the exact block Schur complement is S_gg = L_gg L_gg^T,
+    accumulated L-space error is solved locally via a tiny B x B triangular solve
+    on L_gg, tile scales are refined in closed form under S_gg, and residual error
+    is replayed into earlier blocks in L-space via a single GEMM e_g @ L_{g, <g}.
+    """
+    out_n, padded_in = w_rot.shape
+    tile_rows = TILE_LEN // subspace_dim
+    n_blocks = (out_n + tile_rows - 1) // tile_rows
+    n_groups = padded_in // subspace_dim
+    pad_rows = n_blocks * tile_rows - out_n
+    if pad_rows > 0:
+        w_work = np.vstack([w_rot.copy(), np.zeros((pad_rows, padded_in), dtype=np.float32)])
+    else:
+        w_work = w_rot.copy()
+
+    if energy_ordering and n_groups > 1:
+        group_energy = (
+            np.diag(hessian_rot).astype(np.float64).reshape(n_groups, subspace_dim).sum(axis=1)
+        )
+        desc_order = np.argsort(-group_energy, kind="stable")
+        perm = desc_order[::-1].copy()
+        if not np.array_equal(perm, np.arange(n_groups)):
+            col_perm = (
+                perm[:, None] * subspace_dim + np.arange(subspace_dim, dtype=np.int64)[None, :]
+            ).reshape(-1)
+            w_work = np.ascontiguousarray(w_work[:, col_perm])
+            h_work = np.ascontiguousarray(hessian_rot[np.ix_(col_perm, col_perm)], dtype=np.float64)
+        else:
+            h_work = np.array(hessian_rot, dtype=np.float64, copy=True)
+    else:
+        perm = np.arange(n_groups, dtype=np.int64)
+        h_work = np.array(hessian_rot, dtype=np.float64, copy=True)
+
+    diag_mean = float(np.mean(np.diag(h_work)))
+    if diag_mean <= 0.0:
+        diag_mean = 1.0
+    idx_all = np.arange(padded_in)
+    h_work[idx_all, idx_all] += damp * diag_mean
+    try:
+        l_mat = np.linalg.cholesky(h_work)
+    except np.linalg.LinAlgError:
+        h_work[idx_all, idx_all] += 0.1 * diag_mean
+        l_mat = np.linalg.cholesky(h_work)
+
+    bpt = (TILE_LEN * codec.codebook.bits) // 8
+    packed_grid = np.zeros((n_blocks, n_groups, bpt), dtype=np.uint8)
+    scales_grid = np.zeros((n_blocks, n_groups), dtype=np.float32)
+    err_l = np.zeros((n_blocks * tile_rows, padded_in), dtype=np.float64)
+
+    for g in range(n_groups - 1, -1, -1):
+        c0 = g * subspace_dim
+        c1 = c0 + subspace_dim
+        l_gg = l_mat[c0:c1, c0:c1]
+        # Exact conditional Schur complement Hessian of block g: S_gg = L_gg L_gg^T.
+        s_gg = l_gg @ l_gg.T
+
+        # Solve delta_w_g = err_l[:, c0:c1] @ L_gg^-1 via B x B triangular solve.
+        if g < n_groups - 1:
+            delta_w = np.linalg.solve(l_gg.T, err_l[:, c0:c1].T).T
+            block = (w_work[:, c0:c1].astype(np.float64) + delta_w).astype(np.float32)
+        else:
+            block = w_work[:, c0:c1]
+
+        tiles_g = np.ascontiguousarray(block.reshape(n_blocks, TILE_LEN), dtype=np.float32)
+        if curvature_weight:
+            d_blk = np.maximum(np.diag(s_gg).astype(np.float32), np.float32(1e-12))
+            col_w = np.tile(d_blk, tile_rows)
+            p_g, s_g = diagonal_curvature_viterbi_encode(tiles_g, col_w, codec.codebook)
+        else:
+            p_g, s_g = codec.encode_tiles(tiles_g)
+
+        dec_raw = codec.decode_tiles(p_g, s_g).reshape(n_blocks, tile_rows, subspace_dim)
+        safe_s = np.where(np.abs(s_g) > np.float32(1e-12), s_g, np.float32(1.0))
+        u_block = (dec_raw / safe_s[:, None, None]).reshape(n_blocks * tile_rows, subspace_dim)
+        s_opt = schur_replay_block_scales(
+            block, u_block, s_gg, subspace_dim, fallback_scales=s_g
+        )
+        s_final = np.where(np.abs(s_g) > np.float32(1e-12), s_opt, s_g).astype(np.float32)
+
+        orig_g = int(perm[g])
+        packed_grid[:, orig_g, :] = p_g
+        scales_grid[:, orig_g] = s_final
+
+        if g > 0:
+            dec_g = (
+                u_block.reshape(n_blocks, tile_rows, subspace_dim) * s_final[:, None, None]
+            ).reshape(n_blocks * tile_rows, subspace_dim)
+            err_g = block.astype(np.float64) - dec_g.astype(np.float64)
+            # Replay quantization error into earlier blocks in L-space (zero KxK inverse).
+            err_l[:, :c0] += err_g @ l_mat[c0:c1, :c0]
+
+    return (
+        np.ascontiguousarray(packed_grid.reshape(n_blocks * n_groups, bpt)),
+        np.ascontiguousarray(scales_grid.reshape(n_blocks * n_groups)),
+    )
+
+
 def _ldlq_group_quantize_gpu(
     w_rot: torch.Tensor,
     h_rot: torch.Tensor,
@@ -686,6 +992,8 @@ def quantize_matrix(
     subspace_dim: int | None = None,
     energy_ordering: bool = True,
     poly_alu: bool | None = None,
+    schur_replay: bool = False,
+    curvature_weight: bool = False,
 ) -> QuantizedMatrix:
     """Quantize a 2D [out_features, in_features] matrix into CPTC-TQIR format."""
     if weight.ndim != 2:
@@ -713,7 +1021,8 @@ def quantize_matrix(
         bits=bits, trellis_depth=trellis_depth, beam_width=beam_width, poly_alu=use_poly
     )
 
-    if codec.can_use_gpu_op():
+    use_rotated_hess_metric = (hessian is not None) and (bool(schur_replay) or bool(curvature_weight))
+    if codec.can_use_gpu_op() and not use_rotated_hess_metric:
         try:
             dev = weight.device if weight.is_cuda else torch.device("cuda")
             signs_t = torch.from_numpy(signs_in).to(device=dev, dtype=torch.float32)
@@ -855,14 +1164,41 @@ def quantize_matrix(
             h_np = h_pad
         h_rot = _signed_fwht_np(h_np, signs_in, b, inverse=False)
         h_rot = _signed_fwht_np(h_rot.T, signs_in, b, inverse=False).T
-        packed_2d, scales_1d = _ldlq_group_quantize(
-            w_rot,
-            h_rot,
-            codec,
-            b,
-            damp=damp,
-            energy_ordering=energy_ordering,
+        if schur_replay or curvature_weight:
+            packed_2d, scales_1d = _schur_replay_ldlq_quantize(
+                w_rot,
+                h_rot,
+                codec,
+                b,
+                damp=damp,
+                energy_ordering=energy_ordering,
+                curvature_weight=bool(curvature_weight),
+            )
+        else:
+            packed_2d, scales_1d = _ldlq_group_quantize(
+                w_rot,
+                h_rot,
+                codec,
+                b,
+                damp=damp,
+                energy_ordering=energy_ordering,
+            )
+    elif curvature_weight and hessian is not None:
+        h_np = hessian.detach().cpu().to(torch.float32).numpy()
+        if padded_in > in_features:
+            h_pad = np.eye(padded_in, dtype=np.float32)
+            h_pad[:in_features, :in_features] = h_np
+            h_np = h_pad
+        h_rot = _signed_fwht_np(h_np, signs_in, b, inverse=False)
+        h_rot = _signed_fwht_np(h_rot.T, signs_in, b, inverse=False).T
+        tiles, n_blocks, n_groups = _pack_to_tiles(w_rot, b)
+        tile_rows = TILE_LEN // b
+        diag_rot = np.maximum(np.diag(h_rot).astype(np.float32), np.float32(1e-12))
+        grp_w = np.tile(diag_rot.reshape(n_groups, b), (1, tile_rows))
+        tile_w = np.broadcast_to(grp_w[None, :, :], (n_blocks, n_groups, TILE_LEN)).reshape(
+            n_blocks * n_groups, TILE_LEN
         )
+        packed_2d, scales_1d = diagonal_curvature_viterbi_encode(tiles, tile_w, codec.codebook)
     else:
         tiles, _, _ = _pack_to_tiles(w_rot, b)
         packed_2d, scales_1d = codec.encode_tiles(tiles)

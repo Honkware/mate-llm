@@ -7,6 +7,8 @@ plus fast M=1..8 batched verification for speculative decoding.
 """
 from __future__ import annotations
 
+from array import array
+from collections import deque
 from dataclasses import dataclass
 import inspect
 import math
@@ -15,6 +17,7 @@ from typing import Any, Sequence
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from . import cuda_ext
 from ._hf_utils import (
@@ -26,6 +29,7 @@ from ._hf_utils import (
     _precompute_rope_tables,
     _rotary_accepts_layer_type,
 )
+from ._protocols import EngineStepBackend, SpeculatorProtocol
 from ._sampling import _is_eos, _logits_to_probs, _sample_next_token
 from .fused_proj import FusedTrellisProjection
 from .linear import TrellisLinear, maybe_pack_fp16_tile_scales
@@ -37,6 +41,141 @@ from .static_kv import (
     _fwht_last_dim_torch,
     _sdpa_attend_range,
 )
+
+
+def _verify_greedy_prefix(
+    target_logits: torch.Tensor,
+    draft_ids: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Branchless greedy prefix verification for [k + 1, V] logits and [k] drafts."""
+    target_toks = torch.argmax(target_logits, dim=-1)
+    k = int(draft_ids.shape[0])
+    if k == 0:
+        return torch.zeros((), dtype=torch.long, device=target_toks.device), target_toks[0]
+    drafts_dev = draft_ids.to(device=target_toks.device, dtype=target_toks.dtype)
+    matches = target_toks[:k] == drafts_dev
+    prefix_ok = torch.cumsum((~matches).to(torch.int64), dim=-1) == 0
+    n_accepted = prefix_ok.to(torch.int64).sum()
+    bonus_tok = target_toks[n_accepted]
+    return n_accepted, bonus_tok
+
+
+class _BuiltinSuffixSpeculator:
+    """Minimal DP7-local suffix drafter implementing SpeculatorProtocol without importing speculative.py."""
+
+    def __init__(
+        self,
+        min_match_len: int = 2,
+        max_ngram: int = 32,
+        max_verify_len: int = 8,
+        max_positions_per_key: int = 64,
+    ) -> None:
+        self.min_match_len = max(1, int(min_match_len))
+        self.max_ngram = max(self.min_match_len, int(max_ngram))
+        self.max_verify_len = max(2, int(max_verify_len))
+        self.max_positions_per_key = max(1, int(max_positions_per_key))
+        self._key_len = min(self.min_match_len, 2)
+        self._buf: array[int] = array("q")
+        self._index: dict[tuple[int, ...], deque[int]] = {}
+
+    def reset(self) -> None:
+        self._buf = array("q")
+        self._index.clear()
+
+    def observe_tokens(
+        self,
+        token_ids: Sequence[int],
+        hidden: torch.Tensor | None = None,
+    ) -> None:
+        del hidden
+        for raw_tid in token_ids:
+            tid = int(raw_tid)
+            pos = len(self._buf)
+            self._buf.append(tid)
+            if self._key_len == 1:
+                key: tuple[int, ...] = (tid,)
+            else:
+                if pos == 0:
+                    continue
+                key = (self._buf[pos - 1], tid)
+            bucket = self._index.get(key)
+            if bucket is None:
+                bucket = deque(maxlen=self.max_positions_per_key)
+                self._index[key] = bucket
+            bucket.append(pos)
+
+    def propose(
+        self,
+        last_token: int,
+        max_k: int,
+        hidden: torch.Tensor | None = None,
+        dice_seed: int | None = None,
+    ) -> tuple[list[int], Any]:
+        del last_token, hidden, dice_seed
+        buf = self._buf
+        buf_len = len(buf)
+        if max_k <= 0 or buf_len < self.min_match_len:
+            return [], None
+        draft_cap = min(int(max_k), self.max_verify_len - 1)
+        n_tail = min(buf_len, self.max_ngram)
+        tail = [int(buf[buf_len - n_tail + i]) for i in range(n_tail)]
+        key: tuple[int, ...] = (tail[-1],) if self._key_len == 1 else (tail[-2], tail[-1])
+        bucket = self._index.get(key)
+        if not bucket:
+            return [], None
+
+        best_len = 0
+        best_avail = 0
+        best_pos = -1
+        for pos in reversed(bucket):
+            if pos + 1 >= buf_len:
+                continue
+            matched = self._key_len
+            while matched < n_tail:
+                idx = pos - matched
+                if idx < 0 or buf[idx] != tail[n_tail - 1 - matched]:
+                    break
+                matched += 1
+            avail = min(draft_cap, buf_len - 1 - pos)
+            if matched > best_len or (matched == best_len and avail > best_avail):
+                best_len = matched
+                best_avail = avail
+                best_pos = pos
+                if best_len == n_tail and best_avail >= draft_cap:
+                    break
+
+        if best_pos < 0 or best_len < self.min_match_len:
+            return [], None
+        k = min(draft_cap, max(1, int(1.5 * best_len)))
+        start = best_pos + 1
+        end = min(buf_len, start + k)
+        return [int(buf[i]) for i in range(start, end)], {"source": "suffix"}
+
+    def on_verify(self, accepted_count: int, new_seq_len: int) -> None:
+        del accepted_count, new_seq_len
+
+
+def _ancestor_mask_to_bool_2d(
+    ancestor_mask: torch.Tensor,
+    m: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Normalize [M, M] bool or [M] int bitmask ancestor_mask into [M, M] bool tensor."""
+    if ancestor_mask.ndim == 2:
+        if ancestor_mask.shape != (m, m):
+            raise ValueError(
+                f"2D ancestor_mask must have shape ({m}, {m}), got {tuple(ancestor_mask.shape)}"
+            )
+        return ancestor_mask.to(device=device, dtype=torch.bool)
+    if ancestor_mask.ndim == 1:
+        if ancestor_mask.shape[0] != m:
+            raise ValueError(
+                f"1D ancestor_mask must have length {m}, got {ancestor_mask.shape[0]}"
+            )
+        bits = ancestor_mask.to(device=device, dtype=torch.int64).unsqueeze(1)
+        shifts = torch.arange(m, device=device, dtype=torch.int64).unsqueeze(0)
+        return ((bits >> shifts) & 1).ne(0)
+    raise ValueError(f"ancestor_mask must be 1D or 2D, got ndim={ancestor_mask.ndim}")
 
 
 @dataclass(slots=True)
@@ -202,6 +341,7 @@ class FastDecodeRunner:
         use_cuda_graph: bool = True,
         fuse_projections: bool = True,
         seed: int = 0,
+        pin_embed_tokens: bool = False,
     ) -> None:
         if max_seq_len < 1:
             raise ValueError(f"max_seq_len must be positive, got {max_seq_len}")
@@ -224,6 +364,7 @@ class FastDecodeRunner:
         self.kvarn_preset = kvarn_preset
         self.r4_rate = r4_rate
         self.seed = int(seed)
+        self.pin_embed_tokens = bool(pin_embed_tokens)
 
         backbone = model.model
         self._embed_tokens: nn.Module = backbone.embed_tokens
@@ -237,6 +378,28 @@ class FastDecodeRunner:
         else:
             self.device = _infer_model_device(model)
             self.dtype = torch.float32
+
+        self._pinned_embed_weight: torch.Tensor | None = None
+        self._pinned_embed_padding_idx: int | None = getattr(self._embed_tokens, "padding_idx", None)
+        self._embed_vram_saved_bytes: int = 0
+        self._static_embed_buf: torch.Tensor | None = None
+        if self.pin_embed_tokens and isinstance(embed_w, torch.Tensor):
+            w_cpu = embed_w.detach().to(device="cpu", dtype=self.dtype).contiguous()
+            if self.device.type == "cuda" and torch.cuda.is_available():
+                w_cpu = w_cpu.pin_memory()
+                lm_w = getattr(self._lm_head, "weight", None)
+                is_tied = (
+                    isinstance(lm_w, torch.Tensor)
+                    and lm_w.device == embed_w.device
+                    and lm_w.data_ptr() == embed_w.data_ptr()
+                )
+                if not is_tied:
+                    self._embed_tokens.weight.data = w_cpu
+            self._pinned_embed_weight = w_cpu
+            self._embed_vram_saved_bytes = int(w_cpu.numel() * w_cpu.element_size())
+            self._static_embed_buf = torch.empty(
+                (1, 1, int(w_cpu.shape[1])), dtype=self.dtype, device=self.device
+            )
 
         if self.device.type == "cuda":
             maybe_pack_fp16_tile_scales(model)
@@ -476,6 +639,41 @@ class FastDecodeRunner:
         """Reset KV cache sequence position without reallocating static buffers."""
         self.kv_cache.reset()
 
+    def reset(self) -> None:
+        """EngineStepBackend.reset: clear KV cache state."""
+        self.reset_cache()
+
+    def crop(self, seq_len: int) -> None:
+        """EngineStepBackend.crop: roll back KV cache to seq_len."""
+        self.kv_cache.crop(int(seq_len))
+
+    def memory_stats(self) -> dict[str, Any]:
+        """EngineStepBackend.memory_stats: KV cache stats plus host-pinned embed savings."""
+        stats = dict(self.kv_cache.memory_stats())
+        stats["embed_pinned"] = bool(self._pinned_embed_weight is not None)
+        stats["embed_vram_saved_bytes"] = int(self._embed_vram_saved_bytes)
+        return stats
+
+    def _lookup_embed(self, token_ids_2d: torch.Tensor) -> torch.Tensor:
+        if self._pinned_embed_weight is None:
+            return self._embed_tokens(token_ids_2d)
+        ids_cpu = token_ids_2d.detach().to(device="cpu", dtype=torch.long)
+        emb_cpu = F.embedding(
+            ids_cpu,
+            self._pinned_embed_weight,
+            padding_idx=self._pinned_embed_padding_idx,
+        )
+        if self.device.type == "cuda":
+            return emb_cpu.to(device=self.device, dtype=self.dtype, non_blocking=True)
+        return emb_cpu.to(device=self.device, dtype=self.dtype)
+
+    def _stage_pinned_embed_m1(self, token_id: torch.Tensor | int) -> None:
+        if self._pinned_embed_weight is None or self._static_embed_buf is None:
+            return
+        tid = int(token_id) if isinstance(token_id, int) else int(token_id.item())
+        row_cpu = self._pinned_embed_weight[tid].view(1, 1, -1)
+        self._static_embed_buf.copy_(row_cpu, non_blocking=(self.device.type == "cuda"))
+
     def _forward_m_step_body(
         self,
         token_ids_2d: torch.Tensor,
@@ -483,6 +681,7 @@ class FastDecodeRunner:
         pos_vec: torch.Tensor,
         seq_len_t: torch.Tensor,
         m_tok: int,
+        hidden_override: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         use_fusions = self._use_cuda_v2_fusions and m_tok <= 8
         use_fused_e8 = (
@@ -498,7 +697,7 @@ class FastDecodeRunner:
             and m_tok == 1
         )
 
-        hidden = self._embed_tokens(token_ids_2d)
+        hidden = hidden_override if hidden_override is not None else self._lookup_embed(token_ids_2d)
         pending_mlp_out: torch.Tensor | None = None
         has_bhsd_fwht = use_fusions and hasattr(cuda_ext, "bhsd_to_fwht")
 
@@ -1084,12 +1283,20 @@ class FastDecodeRunner:
         token_id_2d: torch.Tensor,
         pos_t: torch.Tensor,
         seq_len_t: torch.Tensor,
+        hidden_override: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self._forward_m_step_body(token_id_2d, pos_t, pos_t, seq_len_t, m_tok=1)
+        return self._forward_m_step_body(
+            token_id_2d, pos_t, pos_t, seq_len_t, m_tok=1, hidden_override=hidden_override
+        )
 
     def _capture_m1_graph(self, pos: int) -> None:
         saved_tok = self._static_token_id.clone()
-        use_step_advance = bool(self.device.type == "cuda" and cuda_ext.is_available())
+        use_pinned = self._pinned_embed_weight is not None and self._static_embed_buf is not None
+        use_step_advance = bool(
+            self.device.type == "cuda" and cuda_ext.is_available() and not use_pinned
+        )
+        if use_pinned:
+            self._stage_pinned_embed_m1(saved_tok)
         self._static_pos.fill_(pos)
         self._static_seq_len.fill_(pos + 1)
 
@@ -1105,6 +1312,7 @@ class FastDecodeRunner:
                         self._static_token_id,
                         self._static_pos,
                         self._static_seq_len,
+                        hidden_override=self._static_embed_buf if use_pinned else None,
                     )
                     if use_step_advance:
                         cuda_ext.step_advance(
@@ -1128,6 +1336,7 @@ class FastDecodeRunner:
                     self._static_token_id,
                     self._static_pos,
                     self._static_seq_len,
+                    hidden_override=self._static_embed_buf if use_pinned else None,
                 )
                 if use_step_advance:
                     cuda_ext.step_advance(
@@ -1187,7 +1396,12 @@ class FastDecodeRunner:
     ) -> torch.Tensor:
         """Run M=2..8 speculative verify via bucketed CUDA Graph (M in {2, 4, 8}) when active."""
         m_eff = len(verify_ids)
-        if not self.use_cuda_graph or m_eff > 8 or (start_pos + 8) > self.max_seq_len:
+        if (
+            not self.use_cuda_graph
+            or self._pinned_embed_weight is not None
+            or m_eff > 8
+            or (start_pos + 8) > self.max_seq_len
+        ):
             verify_t = torch.tensor([verify_ids], dtype=torch.long, device=self.device)
             return self.forward_tokens(verify_t, start_pos=start_pos)
 
@@ -1235,6 +1449,8 @@ class FastDecodeRunner:
             )
 
         self._load_static_token_id(token_id)
+        if self._pinned_embed_weight is not None:
+            self._stage_pinned_embed_m1(token_id)
         if self.use_cuda_graph:
             if not self._graph_captured:
                 self._capture_m1_graph(pos_i)
@@ -1253,9 +1469,15 @@ class FastDecodeRunner:
                 self._static_token_id,
                 self._static_pos,
                 self._static_seq_len,
+                hidden_override=self._static_embed_buf if self._pinned_embed_weight is not None else None,
             )
         self.kv_cache.seq_len = pos_i + 1
         return logits, next_tok
+
+    def decode_one(self, token_ids: torch.Tensor, pos: int) -> torch.Tensor:
+        """EngineStepBackend.decode_one: run a single M=1 decode step and return [1, V] logits."""
+        logits, _ = self.decode_step_m1(token_ids, int(pos))
+        return logits
 
     def _normalize_ids_2d(self, token_ids: torch.Tensor | Sequence[int]) -> torch.Tensor:
         if isinstance(token_ids, torch.Tensor):
@@ -1269,12 +1491,70 @@ class FastDecodeRunner:
             return t.to(device=self.device, dtype=torch.long)
         return torch.tensor([list(token_ids)], dtype=torch.long, device=self.device)
 
+    def _attend_tree_range(
+        self,
+        layer_idx: int,
+        layer: _ExtractedLayer,
+        q: torch.Tensor,
+        k_tree: torch.Tensor,
+        v_tree: torch.Tensor,
+        start_pos: int,
+        tree_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Exact tree-masked attention over prefix [0:start_pos] plus tree slots [start_pos:start_pos+M]."""
+        m = int(q.shape[2])
+        end_pos = start_pos + m
+        if isinstance(self.kv_cache, StaticFP16KVCache):
+            k_all = self.kv_cache.k_bufs[layer_idx][:, :, :end_pos, :].to(q.dtype)
+            v_all = self.kv_cache.v_bufs[layer_idx][:, :, :end_pos, :].to(q.dtype)
+        elif isinstance(self.kv_cache, StaticR4KVCache):
+            k_pre = self.kv_cache._unpack_prefix(
+                self.kv_cache.k_packed[layer_idx], self.kv_cache.k_scales[layer_idx], start_pos, self.kv_cache.k_bits
+            )
+            v_pre = self.kv_cache._unpack_prefix(
+                self.kv_cache.v_packed[layer_idx], self.kv_cache.v_scales[layer_idx], start_pos, self.kv_cache.v_bits
+            )
+            k_all = torch.cat([k_pre.to(q.dtype), k_tree.to(q.dtype)], dim=2) if start_pos > 0 else k_tree.to(q.dtype)
+            v_all = torch.cat([v_pre.to(q.dtype), v_tree.to(q.dtype)], dim=2) if start_pos > 0 else v_tree.to(q.dtype)
+        else:
+            # Generic fallback for E8/KVarN: unpack prefix via temporary attend or layer state.
+            if isinstance(self.kv_cache, StaticE8KVCache) and start_pos > 0:
+                k_pre, v_pre = self.kv_cache._layers[layer_idx].get_kv()
+                k_pre = k_pre[:, :, :start_pos, : layer.head_dim].to(q.dtype)
+                v_pre = v_pre[:, :, :start_pos, : layer.head_dim].to(q.dtype)
+                k_all = torch.cat([k_pre, k_tree.to(q.dtype)], dim=2)
+                v_all = torch.cat([v_pre, v_tree.to(q.dtype)], dim=2)
+            else:
+                k_all = k_tree.to(q.dtype)
+                v_all = v_tree.to(q.dtype)
+
+        prefix_mask = torch.ones((m, start_pos), dtype=torch.bool, device=q.device)
+        full_mask = torch.cat([prefix_mask, tree_mask], dim=1) if start_pos > 0 else tree_mask
+        gqa = layer.num_heads // layer.num_kv_heads
+        if layer.attn_softcap is not None:
+            k_exp = k_all.repeat_interleave(gqa, dim=1) if gqa > 1 else k_all
+            v_exp = v_all.repeat_interleave(gqa, dim=1) if gqa > 1 else v_all
+            scores = torch.matmul(q.float(), k_exp.float().transpose(-2, -1)) * float(layer.scaling)
+            scores = torch.tanh(scores / float(layer.attn_softcap)) * float(layer.attn_softcap)
+            scores = scores.masked_fill(~full_mask.view(1, 1, m, end_pos), float("-inf"))
+            weights = torch.softmax(scores, dim=-1).to(v_exp.dtype)
+            return torch.matmul(weights, v_exp)
+        return F.scaled_dot_product_attention(
+            q,
+            k_all,
+            v_all,
+            attn_mask=full_mask.view(1, 1, m, end_pos),
+            scale=float(layer.scaling),
+            enable_gqa=(gqa > 1),
+        )
+
     def _forward_range(
         self,
         token_ids: torch.Tensor,
         start_pos: int,
         last_only: bool = False,
         skip_lm_head: bool = False,
+        ancestor_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         ids_2d = self._normalize_ids_2d(token_ids)
         m = int(ids_2d.shape[1])
@@ -1286,8 +1566,15 @@ class FastDecodeRunner:
                 f"token range [{start_pos}:{end_pos}] exceeds max_seq_len={self.max_seq_len}"
             )
 
+        tree_mask: torch.Tensor | None = None
+        rope_pos: torch.Tensor | None = None
+        if ancestor_mask is not None:
+            tree_mask = _ancestor_mask_to_bool_2d(ancestor_mask, m, self.device)
+            depths = (tree_mask.to(torch.long).sum(dim=-1) - 1).clamp_min(0)
+            rope_pos = (int(start_pos) + depths).clamp(max=self.max_seq_len - 1)
+
         with torch.no_grad():
-            hidden = self._embed_tokens(ids_2d)
+            hidden = self._lookup_embed(ids_2d)
             for idx, layer in enumerate(self._layers):
                 residual = hidden
                 h = layer.input_layernorm(hidden)
@@ -1309,19 +1596,28 @@ class FastDecodeRunner:
                 k = k.transpose(1, 2)
                 v = v.transpose(1, 2)
 
-                cos = layer.cos_cache[start_pos:end_pos].view(1, 1, m, layer.head_dim)
-                sin = layer.sin_cache[start_pos:end_pos].view(1, 1, m, layer.head_dim)
+                if rope_pos is not None:
+                    cos = layer.cos_cache.index_select(0, rope_pos).view(1, 1, m, layer.head_dim)
+                    sin = layer.sin_cache.index_select(0, rope_pos).view(1, 1, m, layer.head_dim)
+                else:
+                    cos = layer.cos_cache[start_pos:end_pos].view(1, 1, m, layer.head_dim)
+                    sin = layer.sin_cache[start_pos:end_pos].view(1, 1, m, layer.head_dim)
                 q, k = _apply_rope(q, k, cos, sin)
 
                 self.kv_cache.write_range(idx, k, v, start_pos)
-                attn_out = self.kv_cache.attend_range(
-                    idx,
-                    q,
-                    start_pos=start_pos,
-                    scaling=layer.scaling,
-                    sliding_window=layer.sliding_window,
-                    softcap=layer.attn_softcap,
-                )
+                if tree_mask is not None:
+                    attn_out = self._attend_tree_range(
+                        idx, layer, q, k, v, start_pos=start_pos, tree_mask=tree_mask
+                    )
+                else:
+                    attn_out = self.kv_cache.attend_range(
+                        idx,
+                        q,
+                        start_pos=start_pos,
+                        scaling=layer.scaling,
+                        sliding_window=layer.sliding_window,
+                        softcap=layer.attn_softcap,
+                    )
                 attn_out = attn_out.transpose(1, 2).reshape(1, m, layer.attn_out_dim)
                 attn_out = layer.o_proj(attn_out)
 
@@ -1396,6 +1692,27 @@ class FastDecodeRunner:
         """Run batched forward for M >= 1 tokens at slots start_pos..start_pos+M-1, returning [1, M, V]."""
         return self._forward_range(token_ids, start_pos=int(start_pos), last_only=False)
 
+    def verify_tokens(
+        self,
+        token_ids: torch.Tensor,
+        start_pos: int,
+        ancestor_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """EngineStepBackend.verify_tokens: verify M=1..16 chain or tree tokens, returning [1, M, V]."""
+        ids_2d = self._normalize_ids_2d(token_ids)
+        m_eff = int(ids_2d.shape[1])
+        if ancestor_mask is None and self.use_cuda_graph and 2 <= m_eff <= 8:
+            return self._forward_verify_bucket(
+                [int(t) for t in ids_2d[0].detach().cpu().tolist()],
+                start_pos=int(start_pos),
+            )
+        return self._forward_range(
+            ids_2d,
+            start_pos=int(start_pos),
+            last_only=False,
+            ancestor_mask=ancestor_mask,
+        )
+
     def _prepare_prompt_ids(
         self, prompt_or_ids: str | torch.Tensor | Sequence[int]
     ) -> torch.Tensor:
@@ -1417,14 +1734,25 @@ class FastDecodeRunner:
         temperature: float = 0.0,
         top_p: float = 1.0,
         stop: list[str] | str | None = None,
-        speculative: str | None = None,
+        speculative: str | SpeculatorProtocol | None = None,
         max_draft_tokens: int = 6,
+        speculator: SpeculatorProtocol | None = None,
     ) -> dict[str, Any]:
-        """Generate up to max_new_tokens using CUDA-Graph M=1 decode and optional suffix speculation."""
-        if speculative not in (None, "suffix"):
+        """Generate up to max_new_tokens using CUDA-Graph M=1 decode and optional speculation."""
+        injected_spec: SpeculatorProtocol | None = speculator
+        spec_mode_label: str | None = None
+        if isinstance(speculative, SpeculatorProtocol):
+            injected_spec = speculative
+            spec_mode_label = type(speculative).__name__
+        elif speculative not in (None, "suffix"):
             raise ValueError(
-                f"unsupported speculative mode {speculative!r}; expected None or 'suffix'"
+                f"unsupported speculative mode {speculative!r}; expected None, 'suffix', or SpeculatorProtocol"
             )
+        elif speculative == "suffix":
+            spec_mode_label = "suffix"
+        elif injected_spec is not None:
+            spec_mode_label = type(injected_spec).__name__
+
         if max_draft_tokens < 1:
             raise ValueError(f"max_draft_tokens must be >= 1, got {max_draft_tokens}")
 
@@ -1475,8 +1803,7 @@ class FastDecodeRunner:
         context_ids: list[int] = [int(t) for t in input_ids[0].detach().cpu().tolist()]
         clipped_text: str | None = None
 
-        speculator: Any = None
-        verify_greedy_fn: Any = None
+        active_spec: SpeculatorProtocol | None = None
         spec_drafted = 0
         spec_accepted = 0
         spec_verify_steps = 0
@@ -1514,15 +1841,15 @@ class FastDecodeRunner:
             if _check_stop_seqs() or len(generated_ids) >= max_new_tokens:
                 stopped = True
 
-        if speculative == "suffix":
-            from .speculative import SuffixSpeculator, verify_greedy_vectorized
-
-            verify_greedy_fn = verify_greedy_vectorized
-            speculator = SuffixSpeculator(
+        if injected_spec is not None:
+            active_spec = injected_spec
+            active_spec.reset()
+            active_spec.observe_tokens(context_ids)
+        elif speculative == "suffix":
+            active_spec = _BuiltinSuffixSpeculator(
                 max_verify_len=min(8, max(2, int(max_draft_tokens) + 1)),
-                enable_session_memory=True,
             )
-            speculator.update(context_ids)
+            active_spec.observe_tokens(context_ids)
 
         pending_tok: int = first_tok
         pending_tok_t: torch.Tensor | None = first_tok_t
@@ -1532,7 +1859,8 @@ class FastDecodeRunner:
             not stopped
             and greedy
             and self.use_cuda_graph
-            and speculator is None
+            and self._pinned_embed_weight is None
+            and active_spec is None
             and not stop_seqs
             and len(generated_ids) < max_new_tokens
         ):
@@ -1598,11 +1926,11 @@ class FastDecodeRunner:
 
             remaining = max_new_tokens - len(generated_ids)
             draft: list[int] = []
-            if speculator is not None:
+            if active_spec is not None:
                 max_space = self.max_seq_len - cur_pos - 1
                 draft_budget = min(int(max_draft_tokens), remaining - 1, max_space, 7)
                 if draft_budget >= 1:
-                    draft = speculator.propose(context_ids, max_draft=draft_budget)
+                    draft, _ = active_spec.propose(pending_tok, draft_budget)
 
             if not draft:
                 tok_arg: torch.Tensor | int = (
@@ -1613,7 +1941,7 @@ class FastDecodeRunner:
                     next_tok = int(next_tok_t.item())
                 else:
                     next_tok = _sample_next_token(step_logits[0], temperature, top_p)
-                if speculator is not None:
+                if active_spec is not None:
                     spec_m1_steps += 1
                     spec_emitted_decode += 1
 
@@ -1622,8 +1950,8 @@ class FastDecodeRunner:
                     break
                 generated_ids.append(next_tok)
                 context_ids.append(next_tok)
-                if speculator is not None:
-                    speculator.update([next_tok])
+                if active_spec is not None:
+                    active_spec.observe_tokens([next_tok])
                 pending_tok = next_tok
                 pending_tok_t = next_tok_t if greedy else None
                 if _check_stop_seqs():
@@ -1639,9 +1967,8 @@ class FastDecodeRunner:
             n_accepted = 0
             bonus_tok: int | None = None
             if greedy:
-                assert verify_greedy_fn is not None
                 draft_t = torch.tensor(draft, dtype=torch.long, device=verify_logits.device)
-                n_acc_t, bonus_t, _ = verify_greedy_fn(verify_logits[0], draft_t)
+                n_acc_t, bonus_t = _verify_greedy_prefix(verify_logits[0], draft_t)
                 n_accepted = int(n_acc_t.item())
                 bonus_tok = int(bonus_t.item())
             else:
@@ -1664,7 +1991,8 @@ class FastDecodeRunner:
                     bonus_tok = _sample_next_token(verify_logits[0, k_draft], temperature, top_p)
 
             # Roll back KV cache to keep pending_tok + accepted draft tokens only.
-            self.kv_cache.crop(cur_pos + 1 + n_accepted)
+            new_seq_len = cur_pos + 1 + n_accepted
+            self.kv_cache.crop(new_seq_len)
 
             spec_verify_steps += 1
             spec_drafted += k_draft
@@ -1672,17 +2000,22 @@ class FastDecodeRunner:
             spec_emitted_decode += n_accepted + 1
 
             emitted_batch = draft[:n_accepted] + [bonus_tok]
+            committed_toks: list[int] = []
             for tok in emitted_batch:
                 if _is_eos(tok, eos_id):
                     stopped = True
                     break
                 generated_ids.append(tok)
                 context_ids.append(tok)
-                if speculator is not None:
-                    speculator.update([tok])
+                committed_toks.append(tok)
                 if _check_stop_seqs() or len(generated_ids) >= max_new_tokens:
                     stopped = True
                     break
+
+            if active_spec is not None:
+                active_spec.on_verify(n_accepted, new_seq_len)
+                if committed_toks:
+                    active_spec.observe_tokens(committed_toks)
 
             pending_tok = bonus_tok
             pending_tok_t = None
@@ -1708,10 +2041,10 @@ class FastDecodeRunner:
             text = ""
 
         spec_stats: dict[str, Any] | None = None
-        if speculative is not None:
+        if spec_mode_label is not None:
             total_steps = spec_verify_steps + spec_m1_steps
             spec_stats = {
-                "mode": speculative,
+                "mode": spec_mode_label,
                 "drafted_tokens": spec_drafted,
                 "accepted_tokens": spec_accepted,
                 "verify_steps": spec_verify_steps,

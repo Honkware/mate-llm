@@ -63,6 +63,8 @@ struct _PoolJob(Copyable, Movable):
     var ctx_addr: Int
     var n_items: Int
     var active_threads: Int
+    var chunk_size: Int
+    var use_steal: Int
 
 
 @fieldwise_init
@@ -97,6 +99,7 @@ def _pool_worker_main(arg_addr: Int) abi("C") -> Int:
     var done_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=state_addr + 64)
     var shut_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=state_addr + 128)
     var job_ptr = Pointer[_PoolJob, ImmutAnyOrigin](unsafe_from_address=state_addr + 192)
+    var cursor_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=state_addr + 256)
 
     var local_epoch = Int32(0)
     while True:
@@ -120,20 +123,32 @@ def _pool_worker_main(arg_addr: Int) abi("C") -> Int:
         var active = job_ptr[].active_threads
         if tid < active:
             var n_items = job_ptr[].n_items
-            var base = n_items // active
-            var rem = n_items % active
-            var start = tid * base + (tid if tid < rem else rem)
-            var end = start + base + (1 if tid < rem else 0)
-            if start < end:
-                var f = job_ptr[].fn_ptr
-                f(job_ptr[].ctx_addr, start, end)
+            var f = job_ptr[].fn_ptr
+            var ctx = job_ptr[].ctx_addr
+            if job_ptr[].use_steal != 0:
+                var chunk = job_ptr[].chunk_size
+                while True:
+                    var start = Int(cursor_ptr[].fetch_add[ordering=Ordering.RELAXED](Int32(chunk)))
+                    if start >= n_items:
+                        break
+                    var end = start + chunk
+                    if end > n_items:
+                        end = n_items
+                    f(ctx, start, end)
+            else:
+                var base = n_items // active
+                var rem = n_items % active
+                var start = tid * base + (tid if tid < rem else rem)
+                var end = start + base + (1 if tid < rem else 0)
+                if start < end:
+                    f(ctx, start, end)
         _ = done_ptr[].fetch_add[ordering=Ordering.RELEASE](Int32(1))
 
     return 0
 
 
 struct CpuThreadPool(Movable):
-    """Persistent POSIX spin-barrier thread pool with static contiguous partitioning."""
+    """Persistent POSIX spin-barrier thread pool with static and atomic work-stealing dispatch."""
 
     var num_threads: Int
     var _n_workers: Int
@@ -153,7 +168,8 @@ struct CpuThreadPool(Movable):
         self._epoch = Int32(0)
         self._closed = False
 
-        var state_bytes = _align64(256 + (self._n_workers if self._n_workers > 0 else 1) * 16)
+        # Cache-line isolated slots: epoch(0), done(64), shut(128), job(192), steal_cursor(256), worker_args(320+).
+        var state_bytes = _align64(320 + (self._n_workers if self._n_workers > 0 else 1) * 16)
         self._state_alloc = alloc(Layout[UInt8, alignment=ALIGN_64](count=state_bytes))
         var tid_count = self._n_workers if self._n_workers > 0 else 1
         self._tids_alloc = alloc(Layout[UInt64, alignment=ALIGN_64](count=tid_count))
@@ -167,15 +183,17 @@ struct CpuThreadPool(Movable):
         var done_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=state_addr + 64)
         var shut_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=state_addr + 128)
         var job_ptr = Pointer[_PoolJob, MutAnyOrigin](unsafe_from_address=state_addr + 192)
+        var cursor_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=state_addr + 256)
         epoch_ptr[].store[ordering=Ordering.RELAXED](Int32(0))
         done_ptr[].store[ordering=Ordering.RELAXED](Int32(0))
         shut_ptr[].store[ordering=Ordering.RELAXED](Int32(0))
-        job_ptr[] = _PoolJob(_nop_range_fn, 0, 0, 1)
+        job_ptr[] = _PoolJob(_nop_range_fn, 0, 0, 1, 1, 0)
+        cursor_ptr[].store[ordering=Ordering.RELAXED](Int32(0))
 
         var start_fn: _PthreadStartFn = _pool_worker_main
         var tids_ptr = self._tids_alloc.unsafe_ptr()
         for w in range(self._n_workers):
-            var arg_addr = state_addr + 256 + w * 16
+            var arg_addr = state_addr + 320 + w * 16
             var arg_ptr = Pointer[_WorkerArg, MutAnyOrigin](unsafe_from_address=arg_addr)
             arg_ptr[] = _WorkerArg(state_addr, w + 1)
             _ = external_call["pthread_create", Int32](
@@ -233,7 +251,7 @@ struct CpuThreadPool(Movable):
         var job_ptr = Pointer[_PoolJob, MutAnyOrigin](unsafe_from_address=state_addr + 192)
 
         var tramp: _RangeFn = _range_trampoline[T]
-        job_ptr[] = _PoolJob(tramp, Int(Pointer(to=task)), n_items, eff)
+        job_ptr[] = _PoolJob(tramp, Int(Pointer(to=task)), n_items, eff, 0, 0)
         done_ptr[].store[ordering=Ordering.RELAXED](Int32(0))
         self._epoch += Int32(1)
         epoch_ptr[].store[ordering=Ordering.RELEASE](self._epoch)
@@ -273,7 +291,7 @@ struct CpuThreadPool(Movable):
         var job_ptr = Pointer[_PoolJob, MutAnyOrigin](unsafe_from_address=state_addr + 192)
 
         var tramp: _RangeFn = _item_trampoline[T]
-        job_ptr[] = _PoolJob(tramp, Int(Pointer(to=task)), n_items, eff)
+        job_ptr[] = _PoolJob(tramp, Int(Pointer(to=task)), n_items, eff, 0, 0)
         done_ptr[].store[ordering=Ordering.RELAXED](Int32(0))
         self._epoch += Int32(1)
         epoch_ptr[].store[ordering=Ordering.RELEASE](self._epoch)
@@ -283,6 +301,54 @@ struct CpuThreadPool(Movable):
         var end0 = base + (1 if rem > 0 else 0)
         for i in range(end0):
             task.run(i)
+
+        var expected = Int32(self._n_workers)
+        while done_ptr[].load[ordering=Ordering.ACQUIRE]() < expected:
+            _cpu_pause()
+
+    def parallel_for_steal[T: ParallelRangeTask](
+        mut self,
+        total_tiles: Int,
+        chunk_size: Int,
+        ref task: T,
+        max_threads: Int = 0,
+        min_items: Int = 2,
+    ):
+        """Dispatch [0, total_tiles) in lock-free atomic fetch_add chunks of chunk_size."""
+        if total_tiles <= 0:
+            return
+        var eff_chunk = chunk_size if chunk_size >= 1 else 1
+        var eff = self.num_threads
+        if max_threads > 0 and max_threads < eff:
+            eff = max_threads
+        var n_chunks = (total_tiles + eff_chunk - 1) // eff_chunk
+        if n_chunks < eff:
+            eff = n_chunks
+        if eff <= 1 or total_tiles < min_items or n_chunks <= 1 or self._closed:
+            task.run(0, total_tiles)
+            return
+
+        var state_addr = Int(self._state_alloc.unsafe_ptr())
+        var epoch_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=state_addr)
+        var done_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=state_addr + 64)
+        var job_ptr = Pointer[_PoolJob, MutAnyOrigin](unsafe_from_address=state_addr + 192)
+        var cursor_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=state_addr + 256)
+
+        var tramp: _RangeFn = _range_trampoline[T]
+        job_ptr[] = _PoolJob(tramp, Int(Pointer(to=task)), total_tiles, eff, eff_chunk, 1)
+        cursor_ptr[].store[ordering=Ordering.RELAXED](Int32(0))
+        done_ptr[].store[ordering=Ordering.RELAXED](Int32(0))
+        self._epoch += Int32(1)
+        epoch_ptr[].store[ordering=Ordering.RELEASE](self._epoch)
+
+        while True:
+            var start = Int(cursor_ptr[].fetch_add[ordering=Ordering.RELAXED](Int32(eff_chunk)))
+            if start >= total_tiles:
+                break
+            var end = start + eff_chunk
+            if end > total_tiles:
+                end = total_tiles
+            task.run(start, end)
 
         var expected = Int32(self._n_workers)
         while done_ptr[].load[ordering=Ordering.ACQUIRE]() < expected:
@@ -337,6 +403,18 @@ def parallel_for_ranges[T: ParallelRangeTask](
 ):
     """Execute task.run(start, end) across contiguous slices on pool."""
     pool.dispatch_ranges(n_items, task, max_threads=num_threads, min_items=min_items)
+
+
+def parallel_for_steal[T: ParallelRangeTask](
+    total_tiles: Int,
+    chunk_size: Int,
+    num_threads: Int,
+    ref task: T,
+    mut pool: CpuThreadPool,
+    min_items: Int = 2,
+):
+    """Execute task.run(start, end) across tiles using atomic work-stealing on pool."""
+    pool.parallel_for_steal(total_tiles, chunk_size, task, max_threads=num_threads, min_items=min_items)
 
 
 struct CpuDecodeArena(Movable):

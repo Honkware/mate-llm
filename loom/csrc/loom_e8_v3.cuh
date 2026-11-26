@@ -5,6 +5,7 @@
 
 namespace loom_e8_v3 {
 
+// Warp-coalesced pure-ALU E8 v3 decode attention with SM120 N64/N64 register recycling.
 torch::Tensor loom_cuda_e8_decode_attn_v3(
     torch::Tensor q_in,
     torch::Tensor k_packed,

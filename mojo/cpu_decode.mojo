@@ -812,7 +812,7 @@ def cpu_r4kv_decode_attn_m_pool[
             has_o_signs,
             o_subspace_dim,
         )
-        pool.dispatch_ranges(n_q_heads, qtask, max_threads=num_threads, min_items=2)
+        pool.parallel_for_steal(n_q_heads, 1, qtask, max_threads=num_threads, min_items=2)
         return
     var task = _R4KVAttnTask[scale_dtype](
         q_in,
@@ -839,7 +839,7 @@ def cpu_r4kv_decode_attn_m_pool[
         has_o_signs,
         o_subspace_dim,
     )
-    pool.dispatch_ranges(n_kv_heads, task, max_threads=num_threads, min_items=2)
+    pool.parallel_for_steal(n_kv_heads, 1, task, max_threads=num_threads, min_items=2)
 
 
 def cpu_r4kv_decode_attn_m[
@@ -2594,7 +2594,7 @@ def cpu_forward_layers_hrq_m_impl(
                     )
                     if pool_ptr != 0 and eff_t > 1 and h_q >= 2:
                         var pool = Pointer[CpuThreadPool, MutAnyOrigin](unsafe_from_address=pool_ptr)
-                        pool[].dispatch_ranges(h_q, atask, max_threads=eff_t, min_items=2)
+                        pool[].parallel_for_steal(h_q, 1, atask, max_threads=eff_t, min_items=2)
                     else:
                         atask.run(0, h_q)
 

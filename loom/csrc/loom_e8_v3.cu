@@ -386,26 +386,30 @@ __device__ __forceinline__ void e8v3_decode_e8_block(
         d7 = static_cast<int>(p3 / 12u); d6 = static_cast<int>(p3 - d7 * 12u);
     }
 
-    const int w0 = 4 * d0 - 2 * d1 + d7;
-    const int w1 = 2 * (d1 - d2) + d7;
-    const int w2 = 2 * (d2 - d3) + d7;
-    const int w3 = 2 * (d3 - d4) + d7;
-    const int w4 = 2 * (d4 - d5) + d7;
-    const int w5 = 2 * (d5 - d6) + d7;
-    const int w6 = 2 * d6 + d7;
-    const int w7 = d7;
+    uint32_t w_lo = 0u;
+    uint32_t w_hi = 0u;
+    {
+        const int w0 = 4 * d0 - 2 * d1 + d7;
+        const int w1 = 2 * (d1 - d2) + d7;
+        const int w2 = 2 * (d2 - d3) + d7;
+        const int w3 = 2 * (d3 - d4) + d7;
+        const int w4 = 2 * (d4 - d5) + d7;
+        const int w5 = 2 * (d5 - d6) + d7;
+        const int w6 = 2 * d6 + d7;
+        const int w7 = d7;
 
-    uint32_t r0_lo, r0_hi, r1_lo, r1_hi;
-    const int d_norm0 = e8v3_d8_packed<Q_MOD>(
-        w0, w1, w2, w3, w4, w5, w6, w7, r0_lo, r0_hi);
-    const int d_norm1 = e8v3_d8_packed<Q_MOD>(
-        w0 - Q_MOD, w1 - Q_MOD, w2 - Q_MOD, w3 - Q_MOD,
-        w4 - Q_MOD, w5 - Q_MOD, w6 - Q_MOD, w7 - Q_MOD,
-        r1_lo, r1_hi);
+        uint32_t r0_lo, r0_hi, r1_lo, r1_hi;
+        const int d_norm0 = e8v3_d8_packed<Q_MOD>(
+            w0, w1, w2, w3, w4, w5, w6, w7, r0_lo, r0_hi);
+        const int d_norm1 = e8v3_d8_packed<Q_MOD>(
+            w0 - Q_MOD, w1 - Q_MOD, w2 - Q_MOD, w3 - Q_MOD,
+            w4 - Q_MOD, w5 - Q_MOD, w6 - Q_MOD, w7 - Q_MOD,
+            r1_lo, r1_hi);
 
-    const bool use0 = (d_norm0 <= d_norm1);
-    const uint32_t w_lo = use0 ? r0_lo : r1_lo;
-    const uint32_t w_hi = use0 ? r0_hi : r1_hi;
+        const bool use0 = (d_norm0 <= d_norm1);
+        w_lo = use0 ? r0_lo : r1_lo;
+        w_hi = use0 ? r0_hi : r1_hi;
+    }
 
     const float half_scale = 0.5f * scale;
     out[0] = static_cast<float>(static_cast<int8_t>(w_lo & 0xFFu)) * half_scale;
@@ -689,27 +693,6 @@ e8_decode_attn_v3_kernel(
         __syncthreads();
     }
 
-    // Hold Q in registers when G_TILE <= 2 (zero LDS in inner t loop!).
-    float q_reg[(G_TILE <= 2) ? G_TILE : 1][8];
-    if constexpr (G_TILE <= 2) {
-        #pragma unroll
-        for (int g_loc = 0; g_loc < G_TILE; ++g_loc) {
-            if (g_loc < g_cnt) {
-                const float4* qf4 =
-                    reinterpret_cast<const float4*>(sh_q + g_loc * dim + blk * 8);
-                const float4 q0 = qf4[0];
-                const float4 q1 = qf4[1];
-                q_reg[g_loc][0] = q0.x; q_reg[g_loc][1] = q0.y;
-                q_reg[g_loc][2] = q0.z; q_reg[g_loc][3] = q0.w;
-                q_reg[g_loc][4] = q1.x; q_reg[g_loc][5] = q1.y;
-                q_reg[g_loc][6] = q1.z; q_reg[g_loc][7] = q1.w;
-            } else {
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) q_reg[g_loc][i] = 0.0f;
-            }
-        }
-    }
-
     float acc[G_TILE][8];
     float m_p[G_TILE];
     float l_p[G_TILE];
@@ -723,109 +706,137 @@ e8_decode_attn_v3_kernel(
         }
     }
 
-    // Main token streaming loop: ZERO __syncthreads(), coalesced 1-LDG.U32 warp loads,
-    // bit-packed pure-ALU E8 decode, single-instruction exp2f softmax.
-    for (int t_base = t_start; t_base < t_end; t_base += n_toks) {
-        const int t_warp = t_base + warp_id * toks_per_warp;
-        const int t = t_base + grp;
-        const bool active_t = (t < t_end);
-
-        uint32_t code_k = 0u;
-        int bi_k = 0;
-        e8v3_unpack_warp<BPB_K>(
-            kp_head, t_warp, t, t_end, toks_per_warp, tok_in_warp,
-            blk, n_blocks, bpv_k, lane, code_k, bi_k);
-
-        float kv8[8];
-        if (active_t) {
-            e8v3_decode_e8_block<Q_K>(code_k, sh_betas_k[bi_k], kv8);
-        }
-
-        const float k_mult = active_t
-            ? (e8v3_load_rms(k_rms, rms_head_off + t, k_rms_dtype) * attn_scale_log2)
-            : 0.0f;
-
-        float score[G_TILE];
-        bool need_v = false;
-
-        #pragma unroll
-        for (int p = 0; p < G_TILE; ++p) {
-            float dot = 0.0f;
-            if (active_t && p < g_cnt) {
-                if constexpr (G_TILE <= 2) {
-                    dot = q_reg[p][0] * kv8[0];
-                    dot = fmaf(q_reg[p][1], kv8[1], dot);
-                    dot = fmaf(q_reg[p][2], kv8[2], dot);
-                    dot = fmaf(q_reg[p][3], kv8[3], dot);
-                    dot = fmaf(q_reg[p][4], kv8[4], dot);
-                    dot = fmaf(q_reg[p][5], kv8[5], dot);
-                    dot = fmaf(q_reg[p][6], kv8[6], dot);
-                    dot = fmaf(q_reg[p][7], kv8[7], dot);
-                } else {
+    // SM120 N64/N64 Register Recycling scope: q_reg expires before intra-CTA merge,
+    // and K-stage registers expire before V-stage E8 decode.
+    {
+        float q_reg[(G_TILE <= 2) ? G_TILE : 1][8];
+        if constexpr (G_TILE <= 2) {
+            #pragma unroll
+            for (int g_loc = 0; g_loc < G_TILE; ++g_loc) {
+                if (g_loc < g_cnt) {
                     const float4* qf4 =
-                        reinterpret_cast<const float4*>(sh_q + p * dim + blk * 8);
+                        reinterpret_cast<const float4*>(sh_q + g_loc * dim + blk * 8);
                     const float4 q0 = qf4[0];
                     const float4 q1 = qf4[1];
-                    dot = q0.x * kv8[0];
-                    dot = fmaf(q0.y, kv8[1], dot);
-                    dot = fmaf(q0.z, kv8[2], dot);
-                    dot = fmaf(q0.w, kv8[3], dot);
-                    dot = fmaf(q1.x, kv8[4], dot);
-                    dot = fmaf(q1.y, kv8[5], dot);
-                    dot = fmaf(q1.z, kv8[6], dot);
-                    dot = fmaf(q1.w, kv8[7], dot);
-                }
-            }
-            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
-            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
-            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
-            if (lanes_per_tok >= 16) {
-                dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 8);
-            }
-            if (lanes_per_tok >= 32) {
-                dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 16);
-            }
-            const float sc = dot * k_mult;
-            score[p] = sc;
-            if (active_t && p < g_cnt) {
-                if (l_p[p] == 0.0f || (sc - m_p[p]) >= E8_V3_VSKIP_THRESH_LOG2) {
-                    need_v = true;
+                    q_reg[g_loc][0] = q0.x; q_reg[g_loc][1] = q0.y;
+                    q_reg[g_loc][2] = q0.z; q_reg[g_loc][3] = q0.w;
+                    q_reg[g_loc][4] = q1.x; q_reg[g_loc][5] = q1.y;
+                    q_reg[g_loc][6] = q1.z; q_reg[g_loc][7] = q1.w;
+                } else {
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) q_reg[g_loc][i] = 0.0f;
                 }
             }
         }
 
-        // Warp-uniform V-skip: skip V HBM read + E8 decode when all tokens in warp are negligible.
-        if (__any_sync(0xFFFFFFFFu, need_v)) {
-            uint32_t code_v = 0u;
-            int bi_v = 0;
-            e8v3_unpack_warp<BPB_V>(
-                vp_head, t_warp, t, t_end, toks_per_warp, tok_in_warp,
-                blk, n_blocks, bpv_v, lane, code_v, bi_v);
+        // Main token streaming loop: ZERO __syncthreads(), coalesced 1-LDG.U32 warp loads,
+        // bit-packed pure-ALU E8 decode, single-instruction exp2f softmax.
+        for (int t_base = t_start; t_base < t_end; t_base += n_toks) {
+            const int t_warp = t_base + warp_id * toks_per_warp;
+            const int t = t_base + grp;
+            const bool active_t = (t < t_end);
 
-            if (need_v) {
-                const float v_r = e8v3_load_rms(v_rms, rms_head_off + t, v_rms_dtype);
-                e8v3_decode_e8_block<Q_V>(code_v, sh_betas_v[bi_v] * v_r, kv8);
+            float score[G_TILE];
+            bool need_v = false;
+
+            // Scoped K-phase: code_k, bi_k, k_mult, kv8 expire before V decode.
+            {
+                uint32_t code_k = 0u;
+                int bi_k = 0;
+                e8v3_unpack_warp<BPB_K>(
+                    kp_head, t_warp, t, t_end, toks_per_warp, tok_in_warp,
+                    blk, n_blocks, bpv_k, lane, code_k, bi_k);
+
+                float kv8[8];
+                if (active_t) {
+                    e8v3_decode_e8_block<Q_K>(code_k, sh_betas_k[bi_k], kv8);
+                }
+
+                const float k_mult = active_t
+                    ? (e8v3_load_rms(k_rms, rms_head_off + t, k_rms_dtype) * attn_scale_log2)
+                    : 0.0f;
 
                 #pragma unroll
                 for (int p = 0; p < G_TILE; ++p) {
-                    if (p < g_cnt) {
-                        float alpha = 1.0f;
-                        float w_exp = 1.0f;
-                        if (l_p[p] == 0.0f) {
-                            m_p[p] = score[p];
-                            l_p[p] = 1.0f;
-                            alpha = 0.0f;
-                        } else if (score[p] > m_p[p]) {
-                            alpha = exp2f(m_p[p] - score[p]);
-                            m_p[p] = score[p];
-                            l_p[p] = l_p[p] * alpha + 1.0f;
+                    float dot = 0.0f;
+                    if (active_t && p < g_cnt) {
+                        if constexpr (G_TILE <= 2) {
+                            dot = q_reg[p][0] * kv8[0];
+                            dot = fmaf(q_reg[p][1], kv8[1], dot);
+                            dot = fmaf(q_reg[p][2], kv8[2], dot);
+                            dot = fmaf(q_reg[p][3], kv8[3], dot);
+                            dot = fmaf(q_reg[p][4], kv8[4], dot);
+                            dot = fmaf(q_reg[p][5], kv8[5], dot);
+                            dot = fmaf(q_reg[p][6], kv8[6], dot);
+                            dot = fmaf(q_reg[p][7], kv8[7], dot);
                         } else {
-                            w_exp = exp2f(score[p] - m_p[p]);
-                            l_p[p] += w_exp;
+                            const float4* qf4 =
+                                reinterpret_cast<const float4*>(sh_q + p * dim + blk * 8);
+                            const float4 q0 = qf4[0];
+                            const float4 q1 = qf4[1];
+                            dot = q0.x * kv8[0];
+                            dot = fmaf(q0.y, kv8[1], dot);
+                            dot = fmaf(q0.z, kv8[2], dot);
+                            dot = fmaf(q0.w, kv8[3], dot);
+                            dot = fmaf(q1.x, kv8[4], dot);
+                            dot = fmaf(q1.y, kv8[5], dot);
+                            dot = fmaf(q1.z, kv8[6], dot);
+                            dot = fmaf(q1.w, kv8[7], dot);
                         }
-                        #pragma unroll
-                        for (int i = 0; i < 8; ++i) {
-                            acc[p][i] = fmaf(acc[p][i], alpha, w_exp * kv8[i]);
+                    }
+                    dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
+                    dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
+                    dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
+                    if (lanes_per_tok >= 16) {
+                        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 8);
+                    }
+                    if (lanes_per_tok >= 32) {
+                        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 16);
+                    }
+                    const float sc = dot * k_mult;
+                    score[p] = sc;
+                    if (active_t && p < g_cnt) {
+                        if (l_p[p] == 0.0f || (sc - m_p[p]) >= E8_V3_VSKIP_THRESH_LOG2) {
+                            need_v = true;
+                        }
+                    }
+                }
+            }
+
+            // Scoped V-phase: recycles K-stage registers on SM120.
+            if (__any_sync(0xFFFFFFFFu, need_v)) {
+                uint32_t code_v = 0u;
+                int bi_v = 0;
+                e8v3_unpack_warp<BPB_V>(
+                    vp_head, t_warp, t, t_end, toks_per_warp, tok_in_warp,
+                    blk, n_blocks, bpv_v, lane, code_v, bi_v);
+
+                if (need_v) {
+                    float kv8[8];
+                    const float v_r = e8v3_load_rms(v_rms, rms_head_off + t, v_rms_dtype);
+                    e8v3_decode_e8_block<Q_V>(code_v, sh_betas_v[bi_v] * v_r, kv8);
+
+                    #pragma unroll
+                    for (int p = 0; p < G_TILE; ++p) {
+                        if (p < g_cnt) {
+                            float alpha = 1.0f;
+                            float w_exp = 1.0f;
+                            if (l_p[p] == 0.0f) {
+                                m_p[p] = score[p];
+                                l_p[p] = 1.0f;
+                                alpha = 0.0f;
+                            } else if (score[p] > m_p[p]) {
+                                alpha = exp2f(fmaxf(m_p[p] - score[p], -80.0f));
+                                m_p[p] = score[p];
+                                l_p[p] = l_p[p] * alpha + 1.0f;
+                            } else {
+                                w_exp = exp2f(fmaxf(score[p] - m_p[p], -80.0f));
+                                l_p[p] += w_exp;
+                            }
+                            #pragma unroll
+                            for (int i = 0; i < 8; ++i) {
+                                acc[p][i] = fmaf(acc[p][i], alpha, w_exp * kv8[i]);
+                            }
                         }
                     }
                 }
@@ -834,7 +845,10 @@ e8_decode_attn_v3_kernel(
     }
 
     // Intra-CTA reduction across n_toks (8, 16, or 32) token groups via Warp-0 shuffle.
-    for (int g_loc = 0; g_loc < g_cnt; ++g_loc) {
+    // Unrolled over compile-time G_TILE to keep acc/m_p/l_p strictly in registers (STACK == 0).
+    #pragma unroll
+    for (int g_loc = 0; g_loc < G_TILE; ++g_loc) {
+        if (g_loc >= g_cnt) break;
         const int64_t q_slot =
             static_cast<int64_t>(b) * n_q_heads + kvh * gqa_ratio + g_base + g_loc;
 

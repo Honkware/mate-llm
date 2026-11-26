@@ -59,6 +59,7 @@ from cpu_decode import (
 from hrq_cpu import (
     hrq_dequant_f32,
     hrq_gemv_pool_impl,
+    hrq_moe_cold_experts_pool_impl,
     hrq_repack,
     hrq_repacked_nbytes,
     hrq_scales_nbytes,
@@ -2255,4 +2256,45 @@ def loom_cpu_forward_layers_hrq_m(
         logits_out_ptr,
         last_only,
         n_threads,
+    )
+
+
+@export("loom_hrq_moe_cold_experts_pool")
+def loom_hrq_moe_cold_experts_pool(
+    pool_ptr: Int,
+    x_f32: Pointer[Float32, ImmutAnyOrigin],
+    cold_tok_ids: Pointer[Int32, ImmutAnyOrigin],
+    cold_expert_ids: Pointer[Int32, ImmutAnyOrigin],
+    cold_weights: Pointer[Float32, ImmutAnyOrigin],
+    n_cold_jobs: Int32,
+    gate_up_ptrs: Pointer[Int, ImmutAnyOrigin],
+    gate_up_sc: Pointer[Int, ImmutAnyOrigin],
+    down_ptrs: Pointer[Int, ImmutAnyOrigin],
+    down_sc: Pointer[Int, ImmutAnyOrigin],
+    signs_in: Int,
+    down_signs: Int,
+    hrq_fmt: Int32,
+    hidden_size: Int32,
+    inter_size: Int32,
+    act_kind: Int32,
+    out_f32: Pointer[Float32, MutAnyOrigin],
+) abi("C") -> Int32:
+    return hrq_moe_cold_experts_pool_impl(
+        pool_ptr,
+        x_f32,
+        cold_tok_ids,
+        cold_expert_ids,
+        cold_weights,
+        n_cold_jobs,
+        gate_up_ptrs,
+        gate_up_sc,
+        down_ptrs,
+        down_sc,
+        signs_in,
+        down_signs,
+        hrq_fmt,
+        hidden_size,
+        inter_size,
+        act_kind,
+        out_f32,
     )

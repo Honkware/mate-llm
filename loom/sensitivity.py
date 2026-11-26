@@ -533,6 +533,250 @@ def allocate_mixed_precision(
 # Alias exposed for callers expecting NariQ's allocate_layer_bits entrypoint.
 allocate_layer_bits = allocate_mixed_precision
 
+_GDN_MODULE_MARKERS: tuple[str, ...] = (
+    "linear_attn",
+    "gdn",
+    "deltanet",
+    "gated_delta",
+)
+
+_GDN_INPUT_PROJECTIONS: tuple[str, ...] = (
+    "in_proj_qkv",
+    "in_proj_qkvz",
+    "in_proj_z",
+    "in_proj_ba",
+    "in_proj_a",
+    "in_proj_b",
+    "a_proj",
+    "b_proj",
+    "dt_proj",
+)
+
+
+def is_gdn_gate_projection(name: str) -> bool:
+    """Return True if layer name is a Gated DeltaNet decay/write gate projection."""
+    leaf = name.lower().rsplit(".", 1)[-1]
+    return leaf in _GDN_GATE_PROJECTIONS or any(
+        leaf.endswith(f"_{g}") for g in _GDN_GATE_PROJECTIONS
+    )
+
+
+def is_gdn_projection(name: str) -> bool:
+    """Return True if layer name belongs to a Gated DeltaNet / linear-attention block."""
+    low = name.lower()
+    leaf = low.rsplit(".", 1)[-1]
+    if leaf in _GDN_INPUT_PROJECTIONS or any(
+        leaf.endswith(f"_{p}") for p in _GDN_INPUT_PROJECTIONS
+    ):
+        return True
+    return any(marker in low for marker in _GDN_MODULE_MARKERS)
+
+
+@dataclass(slots=True)
+class MinimaGDNPolicy:
+    """Minima (arXiv:2609.04098) all-GDN 4-bit quantization policy.
+
+    Gated DeltaNet projections (in_proj_qkv, in_proj_z, in_proj_a, in_proj_b,
+    out_proj) tolerate 4-bit quantization cleanly when global scales are aligned
+    across sibling projections, allowing full 4-bit GDN compression without
+    starving softmax attention or boundary MLP projections.
+    """
+
+    gdn_bits: int = 4
+    gdn_gate_bits: int = 4
+    gdn_out_bits: int = 4
+    max_gdn_bits: int = 4
+    gdn_sensitivity_scale: float = 0.65
+    align_global_scales: bool = True
+    pin_gdn_4b: bool = True
+
+    def target_bits_for(self, name: str) -> int:
+        low = name.lower()
+        leaf = low.rsplit(".", 1)[-1]
+        if is_gdn_gate_projection(name):
+            return min(self.max_gdn_bits, self.gdn_gate_bits)
+        if leaf == "out_proj" or leaf.endswith("_out_proj"):
+            return min(self.max_gdn_bits, self.gdn_out_bits)
+        return min(self.max_gdn_bits, self.gdn_bits)
+
+
+def minima_gdn_policy(
+    *,
+    gdn_bits: int = 4,
+    gdn_gate_bits: int = 4,
+    gdn_out_bits: int = 4,
+    max_gdn_bits: int = 4,
+    gdn_sensitivity_scale: float = 0.65,
+    align_global_scales: bool = True,
+    pin_gdn_4b: bool = True,
+) -> MinimaGDNPolicy:
+    """Construct a Minima GDN-safe all-4b quantization policy."""
+    if gdn_bits < 2 or gdn_gate_bits < 2 or gdn_out_bits < 2 or max_gdn_bits < 2:
+        raise ValueError("Minima GDN bitwidths must be >= 2")
+    if gdn_sensitivity_scale <= 0.0:
+        raise ValueError(f"gdn_sensitivity_scale must be positive, got {gdn_sensitivity_scale}")
+    return MinimaGDNPolicy(
+        gdn_bits=int(gdn_bits),
+        gdn_gate_bits=int(gdn_gate_bits),
+        gdn_out_bits=int(gdn_out_bits),
+        max_gdn_bits=int(max_gdn_bits),
+        gdn_sensitivity_scale=float(gdn_sensitivity_scale),
+        align_global_scales=bool(align_global_scales),
+        pin_gdn_4b=bool(pin_gdn_4b),
+    )
+
+
+def apply_minima_gdn_policy(
+    specs: list[LayerSpec],
+    target_bpw: float = 4.0,
+    policy: MinimaGDNPolicy | None = None,
+    candidate_bits: tuple[int, ...] = (2, 3, 4),
+    min_bits: int = 2,
+    max_bits: int = 4,
+    method: str = "knapsack",
+) -> SensitivityPlan:
+    """Allocate per-layer bitwidths using Minima's GDN-safe 4-bit policy.
+
+    When policy.pin_gdn_4b is True and target_bpw >= 3.85 (all-4b GDN regime),
+    every GDN projection is pinned to its 4-bit Minima target while remaining
+    bytes are allocated across non-GDN attention and MLP layers. At lower mixed-
+    precision budgets, GDN sensitivities are scaled by policy.gdn_sensitivity_scale
+    and capped at policy.max_gdn_bits so softmax attention and MLP layers receive
+    adequate precision.
+    """
+    if not specs:
+        return SensitivityPlan(bits_by_layer={}, expected_bpw=0.0, bit_histogram={})
+
+    pol = minima_gdn_policy() if policy is None else policy
+    gdn_specs: list[LayerSpec] = []
+    other_specs: list[LayerSpec] = []
+    for s in specs:
+        if is_gdn_projection(s.name):
+            gdn_specs.append(s)
+        else:
+            other_specs.append(s)
+
+    total_params = sum(s.out_features * s.in_features for s in specs)
+    if total_params <= 0:
+        raise ValueError("total parameter count across specs must be positive")
+
+    if pol.pin_gdn_4b and gdn_specs and target_bpw >= 3.85:
+        bits_by_layer: dict[str, int] = {}
+        gdn_bytes = 0
+        for s in gdn_specs:
+            b = max(max(2, int(min_bits)), min(int(max_bits), pol.target_bits_for(s.name)))
+            bits_by_layer[s.name] = b
+            gdn_bytes += estimate_layer_bytes(s.out_features, s.in_features, b)
+
+        other_bytes = 0
+        if other_specs:
+            other_params = sum(s.out_features * s.in_features for s in other_specs)
+            total_target_bytes = (float(target_bpw) * float(total_params)) / 8.0
+            rem_bytes = max(0.0, total_target_bytes - float(gdn_bytes))
+            other_target_bpw = (rem_bytes * 8.0) / float(other_params)
+            other_plan = allocate_mixed_precision(
+                other_specs,
+                target_bpw=other_target_bpw,
+                candidate_bits=candidate_bits,
+                min_bits=min_bits,
+                max_bits=max_bits,
+                method=method,
+            )
+            bits_by_layer.update(other_plan.bits_by_layer)
+            other_bytes = sum(
+                estimate_layer_bytes(s.out_features, s.in_features, bits_by_layer[s.name])
+                for s in other_specs
+            )
+
+        hist: dict[int, int] = {}
+        for b in bits_by_layer.values():
+            hist[b] = hist.get(b, 0) + 1
+        expected_bpw = ((gdn_bytes + other_bytes) * 8.0) / float(total_params)
+        return SensitivityPlan(
+            bits_by_layer=bits_by_layer,
+            expected_bpw=expected_bpw,
+            bit_histogram=dict(sorted(hist.items())),
+        )
+
+    adjusted_specs: list[LayerSpec] = []
+    for s in specs:
+        if is_gdn_projection(s.name):
+            adj_dist = None
+            if s.distortion_by_bit is not None:
+                adj_dist = {
+                    b: (v * pol.gdn_sensitivity_scale if b <= pol.max_gdn_bits else v)
+                    for b, v in s.distortion_by_bit.items()
+                }
+            adjusted_specs.append(
+                LayerSpec(
+                    name=s.name,
+                    out_features=s.out_features,
+                    in_features=s.in_features,
+                    role=s.role,
+                    sensitivity=s.sensitivity * pol.gdn_sensitivity_scale,
+                    bits=s.bits,
+                    distortion_by_bit=adj_dist,
+                )
+            )
+        else:
+            adjusted_specs.append(s)
+
+    plan = allocate_mixed_precision(
+        adjusted_specs,
+        target_bpw=target_bpw,
+        candidate_bits=candidate_bits,
+        min_bits=min_bits,
+        max_bits=max_bits,
+        method=method,
+    )
+    capped = False
+    for s in gdn_specs:
+        if plan.bits_by_layer[s.name] > pol.max_gdn_bits:
+            plan.bits_by_layer[s.name] = pol.max_gdn_bits
+            capped = True
+    if capped:
+        total_bytes = sum(
+            estimate_layer_bytes(s.out_features, s.in_features, plan.bits_by_layer[s.name])
+            for s in specs
+        )
+        hist = {}
+        for b in plan.bits_by_layer.values():
+            hist[b] = hist.get(b, 0) + 1
+        return SensitivityPlan(
+            bits_by_layer=plan.bits_by_layer,
+            expected_bpw=(total_bytes * 8.0) / float(total_params),
+            bit_histogram=dict(sorted(hist.items())),
+        )
+    return plan
+
+
+def compute_minima_aligned_gdn_scales(
+    weights: dict[str, torch.Tensor],
+    eps: float = 1e-8,
+) -> dict[str, float]:
+    """Compute per-projection global alignment scales across sibling GDN projections.
+
+    Groups GDN projections by their parent block prefix (e.g. layers.3.linear_attn)
+    and returns scale multipliers aligning sibling RMS magnitudes to their block
+    geometric mean so 4-bit GDN quantization preserves recurrent gain balance.
+    """
+    groups: dict[str, list[tuple[str, float]]] = {}
+    for name, w in weights.items():
+        if not is_gdn_projection(name):
+            continue
+        prefix = name.rsplit(".", 1)[0] if "." in name else ""
+        wf = w.detach().to(dtype=torch.float32)
+        rms = math.sqrt(max(float((wf * wf).mean().item()), eps * eps))
+        groups.setdefault(prefix, []).append((name, rms))
+
+    scales: dict[str, float] = {}
+    for entries in groups.values():
+        log_mean = sum(math.log(r) for _, r in entries) / float(len(entries))
+        geo_rms = math.exp(log_mean)
+        for name, rms in entries:
+            scales[name] = float(geo_rms / max(rms, eps))
+    return scales
+
 
 def _infer_device(model: nn.Module) -> torch.device:
     for p in model.parameters():

@@ -1,21 +1,26 @@
-"""Role-based MoE mixed precision, LRC caching, hybrid CPU-GPU cold experts, and GEMQ bit allocation."""
+"""Role-based MoE mixed precision, Rimuru elastic pool, FreeToken co-execution, PSR cache, and GEMQ."""
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 import heapq
 import math
 from pathlib import Path
 import tempfile
+import threading
 from typing import Any
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
+from . import _bridge, cuda_ext
+from ._hadamard import _fwht_torch_subspace
 from ._int8 import Int8Linear
 from ._policy import RoleQuantPolicy, classify_module_role
+from ._protocols import GroupedMoEProtocol, PagePoolProtocol
 from .fused import fused_swiglu
 from .linear import TrellisLinear, TrellisQLoRALinear
 from .quantize import QuantizedMatrix, load_checkpoint, save_checkpoint
@@ -140,8 +145,764 @@ class LRUExpertPager:
             self._tmp_dir = None
 
 
+def _page_owner_kind(owner: str) -> str:
+    low = str(owner).strip().lower()
+    if low == "kv" or low.startswith("kv:") or low.startswith("kv_"):
+        return "kv"
+    if low == "moe" or low.startswith("moe:") or low.startswith("moe_"):
+        return "moe"
+    return "other"
+
+
+@dataclass(slots=True)
+class _RimuruPageMeta:
+    owner: str | None = None
+    kind: str = "free"
+    priority: float = 0.0
+    donatable: bool = True
+    last_touch: int = 0
+
+
+class RimuruPagePool:
+    """Unified elastic 2 MB VRAM page slab shared between KV caches and hot MoE experts.
+
+    Conforms to ``PagePoolProtocol`` (``loom._protocols``). At short context, idle
+    KV pages can be dynamically lent to hot MoE expert slabs; under long-context KV
+    pressure, cold or lower-priority MoE expert pages are transparently reclaimed
+    without static partitioning waste.
+    """
+
+    def __init__(
+        self,
+        total_pages: int,
+        page_bytes: int = 2 * 1024 * 1024,
+        *,
+        min_kv_pages: int = 0,
+        min_moe_pages: int = 0,
+    ) -> None:
+        if int(total_pages) <= 0:
+            raise ValueError(f"total_pages must be positive, got {total_pages}")
+        if int(page_bytes) <= 0:
+            raise ValueError(f"page_bytes must be positive, got {page_bytes}")
+        if int(min_kv_pages) < 0 or int(min_moe_pages) < 0:
+            raise ValueError("min_kv_pages and min_moe_pages must be non-negative")
+        if int(min_kv_pages) + int(min_moe_pages) > int(total_pages):
+            raise ValueError(
+                f"min_kv_pages ({min_kv_pages}) + min_moe_pages ({min_moe_pages}) "
+                f"exceeds total_pages ({total_pages})"
+            )
+
+        self.total_pages = int(total_pages)
+        self.page_bytes = int(page_bytes)
+        self.min_kv_pages = int(min_kv_pages)
+        self.min_moe_pages = int(min_moe_pages)
+
+        self._lock = threading.RLock()
+        self._pages: list[_RimuruPageMeta] = [_RimuruPageMeta() for _ in range(self.total_pages)]
+        self._free: list[int] = list(range(self.total_pages - 1, -1, -1))
+        self._owner_pages: dict[str, set[int]] = {}
+        self._callbacks: list[tuple[str, Callable[[list[int]], None]]] = []
+        self._clock = 0
+
+        self._kv_pages = 0
+        self._moe_pages = 0
+        self._other_pages = 0
+        self._evictions = 0
+        self._donations_kv_to_moe = 0
+        self._donations_moe_to_kv = 0
+        self._alloc_count = 0
+        self._free_count = 0
+
+    def register_eviction_callback(
+        self,
+        owner_prefix: str,
+        callback: Callable[[list[int]], None],
+    ) -> None:
+        """Register a callback notified whenever pages matching owner_prefix are evicted."""
+        with self._lock:
+            self._callbacks.append((str(owner_prefix), callback))
+
+    def set_donatable(self, page_ids: Sequence[int], donatable: bool) -> None:
+        """Mark specific allocated pages as donatable (evictable) or pinned."""
+        with self._lock:
+            flag = bool(donatable)
+            for pid in page_ids:
+                idx = int(pid)
+                if not (0 <= idx < self.total_pages):
+                    raise IndexError(f"page_id {idx} out of range [0, {self.total_pages})")
+                if self._pages[idx].owner is not None:
+                    self._pages[idx].donatable = flag
+
+    def set_owner_priority(
+        self,
+        owner: str,
+        priority: float,
+        *,
+        donatable: bool | None = None,
+    ) -> None:
+        """Update priority (and optionally donatable status) for all pages of owner."""
+        with self._lock:
+            pids = self._owner_pages.get(str(owner))
+            if not pids:
+                return
+            prio = float(priority)
+            for pid in pids:
+                meta = self._pages[pid]
+                meta.priority = prio
+                if donatable is not None:
+                    meta.donatable = bool(donatable)
+
+    def touch_pages(self, page_ids: Sequence[int]) -> None:
+        """Refresh recency timestamps on active pages."""
+        with self._lock:
+            for pid in page_ids:
+                idx = int(pid)
+                if 0 <= idx < self.total_pages and self._pages[idx].owner is not None:
+                    self._clock += 1
+                    self._pages[idx].last_touch = self._clock
+
+    def pages_for_owner(self, owner: str) -> list[int]:
+        with self._lock:
+            return sorted(self._owner_pages.get(str(owner), set()))
+
+    def _dec_kind(self, kind: str) -> None:
+        if kind == "kv":
+            self._kv_pages -= 1
+        elif kind == "moe":
+            self._moe_pages -= 1
+        elif kind == "other":
+            self._other_pages -= 1
+
+    def _inc_kind(self, kind: str) -> None:
+        if kind == "kv":
+            self._kv_pages += 1
+        elif kind == "moe":
+            self._moe_pages += 1
+        elif kind == "other":
+            self._other_pages += 1
+
+    def evict_donatable_pages(self, n: int, requester: str) -> list[int]:
+        """Evict up to n lowest-priority donatable pages to satisfy requester demand."""
+        need = int(n)
+        if need <= 0:
+            return []
+
+        req_owner = str(requester)
+        req_kind = _page_owner_kind(req_owner)
+        evicted: list[int] = []
+        evicted_by_owner: dict[str, list[int]] = {}
+        callbacks_snapshot: list[tuple[str, Callable[[list[int]], None]]] = []
+
+        with self._lock:
+            candidates: list[tuple[int, float, int, int]] = []
+            for pid, meta in enumerate(self._pages):
+                if meta.owner is None or not meta.donatable:
+                    continue
+                same_owner = 1 if meta.owner == req_owner else 0
+                candidates.append((same_owner, meta.priority, meta.last_touch, pid))
+            candidates.sort()
+
+            for same_owner, _prio, _touch, pid in candidates:
+                if len(evicted) >= need:
+                    break
+                if same_owner == 1:
+                    # Prefer cross-owner donation; never evict requester's own pages here.
+                    continue
+                meta = self._pages[pid]
+                if meta.owner is None:
+                    continue
+                if meta.kind == "kv" and self._kv_pages <= self.min_kv_pages:
+                    continue
+                if meta.kind == "moe" and self._moe_pages <= self.min_moe_pages:
+                    continue
+
+                old_owner = meta.owner
+                old_kind = meta.kind
+                owner_set = self._owner_pages.get(old_owner)
+                if owner_set is not None:
+                    owner_set.discard(pid)
+                    if not owner_set:
+                        del self._owner_pages[old_owner]
+
+                self._dec_kind(old_kind)
+                if old_kind == "kv" and req_kind == "moe":
+                    self._donations_kv_to_moe += 1
+                elif old_kind == "moe" and req_kind == "kv":
+                    self._donations_moe_to_kv += 1
+
+                meta.owner = None
+                meta.kind = "free"
+                meta.priority = 0.0
+                meta.donatable = True
+                meta.last_touch = 0
+                self._free.append(pid)
+                self._evictions += 1
+
+                evicted.append(pid)
+                evicted_by_owner.setdefault(old_owner, []).append(pid)
+
+            callbacks_snapshot = list(self._callbacks)
+
+        for owner_key, pids in evicted_by_owner.items():
+            for prefix, cb in callbacks_snapshot:
+                if not prefix or owner_key == prefix or owner_key.startswith(prefix):
+                    cb(list(pids))
+
+        return evicted
+
+    def alloc_pages(self, n: int, owner: str, priority: float = 0.0) -> list[int]:
+        """Allocate n pages for owner, elastically reclaiming donatable pages if needed."""
+        need = int(n)
+        if need < 0:
+            raise ValueError(f"n must be non-negative, got {n}")
+        if need == 0:
+            return []
+
+        owner_str = str(owner)
+        kind = _page_owner_kind(owner_str)
+        prio = float(priority)
+
+        with self._lock:
+            deficit = need - len(self._free)
+            if deficit > 0:
+                self.evict_donatable_pages(deficit, requester=owner_str)
+            if len(self._free) < need:
+                raise MemoryError(
+                    f"RimuruPagePool exhausted: requested {need} pages for {owner_str!r}, "
+                    f"only {len(self._free)} available after eviction"
+                )
+
+            allocated: list[int] = []
+            owner_set = self._owner_pages.setdefault(owner_str, set())
+            for _ in range(need):
+                pid = self._free.pop()
+                self._clock += 1
+                meta = self._pages[pid]
+                meta.owner = owner_str
+                meta.kind = kind
+                meta.priority = prio
+                meta.donatable = True
+                meta.last_touch = self._clock
+                owner_set.add(pid)
+                self._inc_kind(kind)
+                allocated.append(pid)
+            self._alloc_count += need
+            return allocated
+
+    def free_pages(self, page_ids: Sequence[int]) -> None:
+        """Return previously allocated pages back to the unified free list."""
+        with self._lock:
+            for pid in page_ids:
+                idx = int(pid)
+                if not (0 <= idx < self.total_pages):
+                    raise IndexError(f"page_id {idx} out of range [0, {self.total_pages})")
+                meta = self._pages[idx]
+                if meta.owner is None:
+                    continue
+                owner_set = self._owner_pages.get(meta.owner)
+                if owner_set is not None:
+                    owner_set.discard(idx)
+                    if not owner_set:
+                        del self._owner_pages[meta.owner]
+                self._dec_kind(meta.kind)
+                meta.owner = None
+                meta.kind = "free"
+                meta.priority = 0.0
+                meta.donatable = True
+                meta.last_touch = 0
+                self._free.append(idx)
+                self._free_count += 1
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            free_n = len(self._free)
+            used_n = self.total_pages - free_n
+            return {
+                "total_pages": self.total_pages,
+                "free_pages": free_n,
+                "used_pages": used_n,
+                "kv_pages": self._kv_pages,
+                "moe_pages": self._moe_pages,
+                "other_pages": self._other_pages,
+                "page_bytes": self.page_bytes,
+                "total_bytes": self.total_pages * self.page_bytes,
+                "evictions": self._evictions,
+                "donations_kv_to_moe": self._donations_kv_to_moe,
+                "donations_moe_to_kv": self._donations_moe_to_kv,
+                "alloc_count": self._alloc_count,
+                "free_count": self._free_count,
+            }
+
+
+def compute_freetoken_q_star(
+    pcie_gbps: float,
+    cpu_hrq_gbps: float,
+    gpu_gbps: float,
+) -> float:
+    """Analytical FreeToken optimal PCIe-vs-CPU cold-expert split ratio q* in [0, 1].
+
+    Balances the pipelined PCIe+GPU transfer-and-compute path against concurrent
+    in-place CPU HRQ execution:
+        R_pcie_gpu = (pcie * gpu) / (pcie + gpu)
+        q* = R_pcie_gpu / (R_pcie_gpu + cpu_hrq)
+    """
+    pcie = float(pcie_gbps)
+    cpu = float(cpu_hrq_gbps)
+    gpu = float(gpu_gbps)
+    if pcie < 0.0 or cpu < 0.0 or gpu < 0.0:
+        raise ValueError(
+            f"bandwidths must be non-negative, got pcie={pcie}, cpu={cpu}, gpu={gpu}"
+        )
+    if pcie == 0.0 or gpu == 0.0:
+        return 0.0
+    if cpu == 0.0:
+        return 1.0
+    r_pcie_gpu = (pcie * gpu) / (pcie + gpu)
+    return float(r_pcie_gpu / (r_pcie_gpu + cpu))
+
+
+class FreeTokenCoExecutor:
+    """FreeToken CPU-GPU cold-expert router with Mojo HRQ C-ABI hook and pre-attn prefetch.
+
+    Splits cold-expert misses analytically via q* between PCIe H2D + GPU execution
+    and overlapped Mojo CPU HRQ execution (``loom._bridge.hrq_moe_cold_experts_pool``
+    when available, with deterministic PyTorch FP32 fallback).
+    """
+
+    def __init__(
+        self,
+        pcie_gbps: float = 25.0,
+        cpu_hrq_gbps: float = 90.0,
+        gpu_gbps: float = 1792.0,
+        *,
+        pool_ptr: int = 0,
+        hrq_fmt: int = 0,
+        act_kind: int = 0,
+    ) -> None:
+        self.pcie_gbps = float(pcie_gbps)
+        self.cpu_hrq_gbps = float(cpu_hrq_gbps)
+        self.gpu_gbps = float(gpu_gbps)
+        self.pool_ptr = int(pool_ptr)
+        self.hrq_fmt = int(hrq_fmt)
+        self.act_kind = int(act_kind)
+        self.native_dispatches = 0
+        self.torch_fallback_dispatches = 0
+        self.prefetch_calls = 0
+
+    @staticmethod
+    def compute_freetoken_q_star(
+        pcie_gbps: float,
+        cpu_hrq_gbps: float,
+        gpu_gbps: float,
+    ) -> float:
+        return compute_freetoken_q_star(pcie_gbps, cpu_hrq_gbps, gpu_gbps)
+
+    @property
+    def q_star(self) -> float:
+        return compute_freetoken_q_star(self.pcie_gbps, self.cpu_hrq_gbps, self.gpu_gbps)
+
+    def split_cold_experts(
+        self,
+        cold_expert_ids: Sequence[int],
+        q_star: float | None = None,
+    ) -> tuple[list[int], list[int]]:
+        """Deterministically partition unique cold expert IDs into (pcie_gpu_ids, cpu_hrq_ids)."""
+        unique_sorted = sorted({int(e) for e in cold_expert_ids if int(e) >= 0})
+        if not unique_sorted:
+            return [], []
+        q = self.q_star if q_star is None else max(0.0, min(1.0, float(q_star)))
+        n_pcie = int(round(q * len(unique_sorted)))
+        n_pcie = max(0, min(len(unique_sorted), n_pcie))
+        return unique_sorted[:n_pcie], unique_sorted[n_pcie:]
+
+    def execute_cold_experts(
+        self,
+        x_f32: torch.Tensor,
+        cold_tok_ids: Sequence[int] | torch.Tensor,
+        cold_expert_ids: Sequence[int] | torch.Tensor,
+        cold_weights: Sequence[float] | torch.Tensor,
+        experts: Sequence[nn.Module] | Callable[[int], nn.Module],
+        *,
+        hrq_buffers: Mapping[str, Any] | None = None,
+        deterministic_psr: bool = True,
+    ) -> torch.Tensor:
+        """Execute cold (token, expert) jobs on CPU using Mojo HRQ pool or PyTorch fallback.
+
+        Always accumulates in deterministic ascending logical expert_id order when
+        ``deterministic_psr=True``.
+        """
+        x_cpu = x_f32.detach().to(device="cpu", dtype=torch.float32).contiguous()
+        if x_cpu.ndim != 2:
+            x_cpu = x_cpu.reshape(-1, x_cpu.shape[-1])
+        batch_m, hidden_size = int(x_cpu.shape[0]), int(x_cpu.shape[1])
+
+        tok_list = (
+            [int(v) for v in cold_tok_ids.detach().cpu().reshape(-1).tolist()]
+            if isinstance(cold_tok_ids, torch.Tensor)
+            else [int(v) for v in cold_tok_ids]
+        )
+        exp_list = (
+            [int(v) for v in cold_expert_ids.detach().cpu().reshape(-1).tolist()]
+            if isinstance(cold_expert_ids, torch.Tensor)
+            else [int(v) for v in cold_expert_ids]
+        )
+        w_list = (
+            [float(v) for v in cold_weights.detach().cpu().reshape(-1).tolist()]
+            if isinstance(cold_weights, torch.Tensor)
+            else [float(v) for v in cold_weights]
+        )
+
+        n_jobs = len(tok_list)
+        if n_jobs != len(exp_list) or n_jobs != len(w_list):
+            raise ValueError("cold_tok_ids, cold_expert_ids, and cold_weights must have equal length")
+
+        out_f32 = torch.zeros((batch_m, hidden_size), dtype=torch.float32, device="cpu")
+        if n_jobs == 0 or batch_m == 0:
+            return out_f32
+
+        order = list(range(n_jobs))
+        if deterministic_psr:
+            order.sort(key=lambda idx: (exp_list[idx], tok_list[idx], idx))
+
+        # Fast path: native Mojo C-ABI batched cold-expert pool (W1-5) when attached.
+        native_fn = getattr(_bridge, "hrq_moe_cold_experts_pool", None)
+        if callable(native_fn) and hrq_buffers is not None:
+            ordered_toks = torch.tensor([tok_list[i] for i in order], dtype=torch.int32)
+            ordered_exps = torch.tensor([exp_list[i] for i in order], dtype=torch.int32)
+            ordered_ws = torch.tensor([w_list[i] for i in order], dtype=torch.float32)
+            rc = native_fn(
+                hrq_buffers.get("pool_ptr", self.pool_ptr),
+                x_cpu,
+                ordered_toks,
+                ordered_exps,
+                ordered_ws,
+                hrq_buffers["gate_up_ptrs"],
+                hrq_buffers["gate_up_sc"],
+                hrq_buffers["down_ptrs"],
+                hrq_buffers["down_sc"],
+                hrq_buffers["signs_in"],
+                hrq_buffers["down_signs"],
+                int(hrq_buffers.get("hrq_fmt", self.hrq_fmt)),
+                hidden_size,
+                int(hrq_buffers["inter_size"]),
+                int(hrq_buffers.get("act_kind", self.act_kind)),
+                out_f32,
+            )
+            if rc == 0:
+                self.native_dispatches += 1
+                return out_f32
+
+        # Graceful deterministic PyTorch CPU reference fallback.
+        self.torch_fallback_dispatches += 1
+        get_exp: Callable[[int], nn.Module] = (
+            experts if callable(experts) else (lambda eid: experts[eid])
+        )
+        with torch.no_grad():
+            for idx in order:
+                tok_i = tok_list[idx]
+                exp_i = exp_list[idx]
+                w_i = w_list[idx]
+                exp_mod = get_exp(exp_i)
+                exp_dev = _module_device(exp_mod)
+                x_row = x_cpu[tok_i : tok_i + 1].to(device=exp_dev)
+                y_row = exp_mod(x_row).to(device="cpu", dtype=torch.float32)
+                out_f32[tok_i] = out_f32[tok_i] + (y_row[0] * w_i)
+        return out_f32
+
+    def predict_and_prefetch_experts(
+        self,
+        x_pre_attn: torch.Tensor,
+        router_weight: torch.Tensor,
+        top_k: int = 2,
+        *,
+        prefetch_fn: Callable[[list[int]], None] | None = None,
+    ) -> torch.Tensor:
+        """Training-free pre-attention router prefetch using the pre-attention residual stream.
+
+        Projects ``x_pre_attn`` against the next MoE layer's router weight to predict
+        likely top-k expert IDs ahead of attention completion and optionally triggers
+        a non-blocking prefetch callback.
+        """
+        if top_k <= 0:
+            raise ValueError(f"top_k must be positive, got {top_k}")
+        self.prefetch_calls += 1
+        with torch.no_grad():
+            w = router_weight.to(device=x_pre_attn.device, dtype=x_pre_attn.dtype)
+            logits = F.linear(x_pre_attn, w)
+            k_eff = min(int(top_k), int(logits.shape[-1]))
+            _, predicted_ids = torch.topk(logits, k=k_eff, dim=-1)
+
+        if prefetch_fn is not None:
+            is_capturing = (
+                x_pre_attn.is_cuda
+                and hasattr(torch.cuda, "is_current_stream_capturing")
+                and torch.cuda.is_current_stream_capturing()
+            )
+            if not is_capturing:
+                unique_ids = sorted({int(v) for v in predicted_ids.detach().cpu().reshape(-1).tolist()})
+                prefetch_fn(unique_ids)
+
+        return predicted_ids
+
+
+def _pack_expert_pair_slabs(
+    experts: Sequence[QuantizedExpertFFN],
+    hot_slot_to_expert: Sequence[int],
+    device: torch.device,
+) -> dict[str, Any]:
+    """Pack hot experts' gate/up/down CPTC-TQIR buffers into contiguous slab tensors."""
+    if not hot_slot_to_expert:
+        raise ValueError("hot_slot_to_expert must be non-empty")
+
+    first = experts[hot_slot_to_expert[0]]
+    g0, u0, d0 = first.gate_proj, first.up_proj, first.down_proj
+    if not (isinstance(g0, TrellisLinear) and isinstance(u0, TrellisLinear) and isinstance(d0, TrellisLinear)):
+        raise TypeError("PSRExpertCache requires TrellisLinear gate/up/down projections")
+
+    subspace_dim = int(g0.subspace_dim)
+    bits = int(g0.bits)
+    trellis_depth = int(g0.trellis_depth)
+    a0 = int(g0.a0)
+    a1 = int(g0.a1)
+    hidden_size = int(g0.in_features)
+    inter_size = int(g0.out_features)
+    padded_in = int(g0.padded_in)
+    padded_ff = int(d0.padded_in)
+    tile_rows = 256 // subspace_dim
+    if inter_size % tile_rows != 0:
+        raise ValueError(f"inter_size ({inter_size}) must be divisible by tile_rows ({tile_rows})")
+
+    gu_packed_list: list[torch.Tensor] = []
+    gu_scales_list: list[torch.Tensor] = []
+    dn_packed_list: list[torch.Tensor] = []
+    dn_scales_list: list[torch.Tensor] = []
+    dn_signs_list: list[torch.Tensor] = []
+
+    for eid in hot_slot_to_expert:
+        exp = experts[eid]
+        g, u, d = exp.gate_proj, exp.up_proj, exp.down_proj
+        if not (isinstance(g, TrellisLinear) and isinstance(u, TrellisLinear) and isinstance(d, TrellisLinear)):
+            raise TypeError(f"expert {eid} projections must be TrellisLinear")
+        gu_p = torch.cat([g.packed.detach().reshape(-1), u.packed.detach().reshape(-1)], dim=0)
+        gu_s = torch.cat([g.tile_scales.detach().reshape(-1), u.tile_scales.detach().reshape(-1)], dim=0)
+        dn_p = d.packed.detach().reshape(-1)
+        dn_s = d.tile_scales.detach().reshape(-1)
+        dn_sg = d.signs_in.detach().to(dtype=torch.int8).reshape(padded_ff)
+        gu_packed_list.append(gu_p)
+        gu_scales_list.append(gu_s)
+        dn_packed_list.append(dn_p)
+        dn_scales_list.append(dn_s)
+        dn_signs_list.append(dn_sg)
+
+    return {
+        "gate_up_packed": torch.stack(gu_packed_list, dim=0).to(device=device).contiguous(),
+        "gate_up_scales": torch.stack(gu_scales_list, dim=0).to(device=device, dtype=torch.float32).contiguous(),
+        "down_packed": torch.stack(dn_packed_list, dim=0).to(device=device).contiguous(),
+        "down_scales": torch.stack(dn_scales_list, dim=0).to(device=device, dtype=torch.float32).contiguous(),
+        "down_signs_in": torch.stack(dn_signs_list, dim=0).to(device=device, dtype=torch.int8).contiguous(),
+        "input_signs_in": g0.signs_in.detach().to(device=device, dtype=torch.int8).contiguous(),
+        "lut_f32": g0.lut_f32.detach().to(device=device, dtype=torch.float32).contiguous(),
+        "hidden_size": hidden_size,
+        "inter_size": inter_size,
+        "padded_in": padded_in,
+        "padded_ff": padded_ff,
+        "subspace_dim": subspace_dim,
+        "bits": bits,
+        "trellis_depth": trellis_depth,
+        "a0": a0,
+        "a1": a1,
+    }
+
+
+class PSRExpertCache:
+    """PSR deterministic logical expert cache backed by a device-side slot_table and Rimuru pages.
+
+    Maintains a stable device ``slot_table[num_experts]`` mapping each logical
+    ``expert_id`` to its physical slab slot (or ``-1`` when cold/offloaded) so
+    grouped CUDA-Graph MoE kernels never sync to host and always reduce outputs
+    in deterministic ascending logical ``expert_id`` order.
+    """
+
+    def __init__(
+        self,
+        experts: Sequence[QuantizedExpertFFN],
+        hot_experts: Sequence[int] | None = None,
+        *,
+        device: str | torch.device | None = None,
+        layer_tag: str = "moe",
+    ) -> None:
+        self.experts = list(experts)
+        self.num_experts = len(self.experts)
+        self.layer_tag = str(layer_tag)
+        self.device = torch.device(device) if device is not None else _module_device(self.experts[0])
+
+        self.slot_table = torch.full(
+            (self.num_experts,), -1, dtype=torch.int32, device=self.device
+        )
+        self.slot_to_expert: list[int] = []
+        self.slabs: dict[str, Any] | None = None
+
+        self._pool: PagePoolProtocol | None = None
+        self._pages_per_expert = 1
+        self._expert_pages: dict[int, list[int]] = {}
+        self._page_to_expert: dict[int, int] = {}
+
+        initial = list(range(self.num_experts)) if hot_experts is None else [int(e) for e in hot_experts]
+        self.set_hot_experts(initial)
+
+    def _owner_key(self, expert_id: int) -> str:
+        return f"moe:{self.layer_tag}:e{expert_id}"
+
+    def _on_pool_evict(self, evicted_pages: list[int]) -> None:
+        evicted_experts: set[int] = set()
+        for pid in evicted_pages:
+            eid = self._page_to_expert.pop(int(pid), None)
+            if eid is not None:
+                evicted_experts.add(eid)
+                pages = self._expert_pages.get(eid)
+                if pages is not None and int(pid) in pages:
+                    pages.remove(int(pid))
+                    if not pages:
+                        del self._expert_pages[eid]
+        for eid in sorted(evicted_experts):
+            self.slot_table[eid] = -1
+
+    def attach_page_pool(
+        self,
+        pool: PagePoolProtocol,
+        *,
+        pages_per_expert: int = 1,
+        priority: float = 1.0,
+    ) -> None:
+        """Bind this expert cache to a RimuruPagePool and reserve pages for resident hot slots."""
+        if int(pages_per_expert) <= 0:
+            raise ValueError(f"pages_per_expert must be positive, got {pages_per_expert}")
+        self._pool = pool
+        self._pages_per_expert = int(pages_per_expert)
+        if hasattr(pool, "register_eviction_callback"):
+            pool.register_eviction_callback(f"moe:{self.layer_tag}:", self._on_pool_evict)
+
+        # Allocate pages for currently resident hot experts (evicting or marking cold if tight).
+        for eid in list(self.slot_to_expert):
+            if eid in self._expert_pages:
+                continue
+            try:
+                pids = pool.alloc_pages(
+                    self._pages_per_expert,
+                    owner=self._owner_key(eid),
+                    priority=float(priority),
+                )
+            except MemoryError:
+                self.slot_table[eid] = -1
+                continue
+            self._expert_pages[eid] = list(pids)
+            for pid in pids:
+                self._page_to_expert[int(pid)] = eid
+
+    def set_slot_mapping(self, logical_to_slot: Mapping[int, int]) -> None:
+        """Configure an explicit logical expert_id -> physical slab slot mapping (in-place)."""
+        cleaned: dict[int, int] = {}
+        for eid_raw, slot_raw in logical_to_slot.items():
+            eid = int(eid_raw)
+            slot = int(slot_raw)
+            if not (0 <= eid < self.num_experts):
+                raise ValueError(f"expert_id {eid} out of range [0, {self.num_experts})")
+            if slot >= 0:
+                cleaned[eid] = slot
+
+        if not cleaned:
+            self.slot_table.fill_(-1)
+            self.slot_to_expert = []
+            self.slabs = None
+            return
+
+        max_slot = max(cleaned.values())
+        slot_to_exp = [-1] * (max_slot + 1)
+        for eid, slot in cleaned.items():
+            if slot_to_exp[slot] != -1:
+                raise ValueError(f"duplicate physical slot {slot} in slot mapping")
+            slot_to_exp[slot] = eid
+        if any(e < 0 for e in slot_to_exp):
+            raise ValueError("physical slots must be contiguous [0..n_hot_slots-1]")
+
+        self.slot_to_expert = slot_to_exp
+        self.slabs = _pack_expert_pair_slabs(self.experts, self.slot_to_expert, self.device)
+        new_table = torch.full((self.num_experts,), -1, dtype=torch.int32, device=self.device)
+        for slot, eid in enumerate(self.slot_to_expert):
+            new_table[eid] = slot
+        self.slot_table.copy_(new_table)
+
+    def set_hot_experts(self, hot_ids: Sequence[int]) -> None:
+        """Pack the given logical expert IDs into physical slots [0..len-1] in order."""
+        unique_ordered: list[int] = []
+        seen: set[int] = set()
+        for raw_id in hot_ids:
+            eid = int(raw_id)
+            if not (0 <= eid < self.num_experts):
+                raise ValueError(f"expert_id {eid} out of range [0, {self.num_experts})")
+            if eid not in seen:
+                seen.add(eid)
+                unique_ordered.append(eid)
+        self.set_slot_mapping({eid: slot for slot, eid in enumerate(unique_ordered)})
+
+    def is_hot(self, expert_id: int) -> bool:
+        eid = int(expert_id)
+        return 0 <= eid < self.num_experts and int(self.slot_table[eid].item()) >= 0
+
+    def to(self, device: str | torch.device) -> PSRExpertCache:
+        dev = torch.device(device)
+        if dev != self.device:
+            self.device = dev
+            self.slot_table = self.slot_table.to(device=dev)
+            if self.slabs is not None:
+                for k, v in list(self.slabs.items()):
+                    if isinstance(v, torch.Tensor):
+                        self.slabs[k] = v.to(device=dev)
+        return self
+
+    @staticmethod
+    def psr_reduce_contributions(
+        contributions_by_expert: Mapping[int, torch.Tensor],
+        out_shape: tuple[int, ...],
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Accumulate per-expert FP32 tensors strictly in ascending logical expert_id order."""
+        acc = torch.zeros(out_shape, dtype=torch.float32, device=device)
+        for eid in sorted(contributions_by_expert.keys()):
+            acc = acc + contributions_by_expert[eid].to(device=device, dtype=torch.float32)
+        return acc.to(dtype=dtype)
+
+
+def _quantize_rot_i8(
+    x2d: torch.Tensor,
+    signs_in: torch.Tensor,
+    subspace_dim: int,
+    padded_in: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rotate x2d via signed FWHT and quantize per subspace_dim group to (int8, float32 scales)."""
+    x_f32 = x2d.to(dtype=torch.float32)
+    if padded_in > x_f32.shape[1]:
+        x_f32 = F.pad(x_f32, (0, padded_in - x_f32.shape[1]))
+    x_rot = _fwht_torch_subspace(
+        x_f32, signs_in.to(device=x_f32.device, dtype=torch.float32), subspace_dim, inverse=False
+    )
+    n_groups = padded_in // subspace_dim
+    x_g = x_rot.reshape(x_rot.shape[0], n_groups, subspace_dim)
+    amax = x_g.abs().amax(dim=-1)
+    scales = torch.where(amax > 1e-8, amax * (1.0 / 127.0), torch.ones_like(amax))
+    inv = torch.where(amax > 1e-8, 127.0 / amax, torch.zeros_like(amax))
+    q = torch.round(x_g * inv.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8)
+    return q.reshape(x_rot.shape[0], padded_in).contiguous(), scales.to(torch.float32).contiguous()
+
+
 class TrellisMoEBlock(nn.Module):
-    """Sparse MoE FFN with 2-bit CPTC-TQIR routed experts, 8-bit shared expert, and LRU paging."""
+    """Sparse MoE FFN conforming to GroupedMoEProtocol with PSR cache, Rimuru pool, and FreeToken.
+
+    Routes CUDA inference through the CUDA-Graph-safe ``loom_cuda_grouped_moe_trellis_ffn``
+    kernel (zero ``.unique().tolist()`` host syncs) while preserving deterministic PSR
+    ascending logical expert-ID accumulation across both resident and hybrid CPU-GPU paths.
+    """
 
     def __init__(
         self,
@@ -153,6 +914,8 @@ class TrellisMoEBlock(nn.Module):
         policy: RoleQuantPolicy | None = None,
         resident_budget: int | None = None,
         seed: int = 0,
+        act_kind: int = 0,
+        deterministic_psr: bool = True,
     ):
         super().__init__()
         self.hidden_dim = hidden_dim
@@ -160,10 +923,15 @@ class TrellisMoEBlock(nn.Module):
         self.num_experts = num_experts
         self.top_k = top_k
         self.policy = policy or RoleQuantPolicy()
+        self.act_kind = int(act_kind)
+        self.deterministic_psr = bool(deterministic_psr)
         self.router = nn.Linear(hidden_dim, num_experts, bias=False)
 
         gen = torch.Generator().manual_seed(seed)
         routed_list: list[QuantizedExpertFFN] = []
+        # Share input FWHT sign vector across all experts' gate_proj and up_proj so a
+        # single rotated x_rot_i8 serves every active expert in grouped_moe_trellis_ffn.
+        shared_in_seed = int(seed)
         for idx in range(num_experts):
             g_lin = nn.Linear(hidden_dim, expert_dim, bias=False)
             u_lin = nn.Linear(hidden_dim, expert_dim, bias=False)
@@ -179,7 +947,7 @@ class TrellisMoEBlock(nn.Module):
                         bits=self.policy.routed_expert_bits,
                         trellis_depth=self.policy.trellis_depth,
                         beam_width=self.policy.beam_width,
-                        seed=seed + idx * 3 + 1,
+                        seed=shared_in_seed,
                         role="routed_expert",
                         compute_mode=self.policy.compute_mode,
                     ),
@@ -188,7 +956,7 @@ class TrellisMoEBlock(nn.Module):
                         bits=self.policy.routed_expert_bits,
                         trellis_depth=self.policy.trellis_depth,
                         beam_width=self.policy.beam_width,
-                        seed=seed + idx * 3 + 2,
+                        seed=shared_in_seed,
                         role="routed_expert",
                         compute_mode=self.policy.compute_mode,
                     ),
@@ -197,7 +965,7 @@ class TrellisMoEBlock(nn.Module):
                         bits=self.policy.routed_expert_bits,
                         trellis_depth=self.policy.trellis_depth,
                         beam_width=self.policy.beam_width,
-                        seed=seed + idx * 3 + 3,
+                        seed=seed + idx + 1,
                         role="routed_expert",
                         compute_mode=self.policy.compute_mode,
                     ),
@@ -207,6 +975,16 @@ class TrellisMoEBlock(nn.Module):
         self.pager = LRUExpertPager(routed_list, resident_budget=resident_budget)
         # Register resident experts as submodules when not paging so LoRA / state_dict work cleanly.
         self.routed_experts = nn.ModuleList(routed_list) if self.pager.bypassed else None
+        self._has_lora = False
+        self._page_pool: PagePoolProtocol | None = None
+        self.psr_cache: PSRExpertCache | None = None
+        self.co_executor = FreeTokenCoExecutor()
+
+        if self.routed_experts is not None:
+            try:
+                self.psr_cache = PSRExpertCache(list(self.routed_experts))
+            except (TypeError, ValueError):
+                self.psr_cache = None
 
         self.shared_expert: QuantizedExpertFFN | None = None
         if shared_dim is not None and shared_dim > 0:
@@ -223,6 +1001,33 @@ class TrellisMoEBlock(nn.Module):
                 Int8Linear.from_linear(sd),
             )
 
+    def _ensure_psr_cache(self, device: torch.device) -> PSRExpertCache | None:
+        if self.routed_experts is None or self._has_lora:
+            return None
+        if self.psr_cache is None:
+            try:
+                self.psr_cache = PSRExpertCache(list(self.routed_experts), device=device)
+            except (TypeError, ValueError):
+                return None
+        else:
+            self.psr_cache.to(device)
+        return self.psr_cache
+
+    def set_page_pool(self, pool: PagePoolProtocol) -> None:
+        """Attach an elastic RimuruPagePool (GroupedMoEProtocol)."""
+        self._page_pool = pool
+        if self.psr_cache is not None:
+            self.psr_cache.attach_page_pool(pool)
+
+    def compute_freetoken_q_star(
+        self,
+        pcie_gbps: float,
+        cpu_hrq_gbps: float,
+        gpu_gbps: float,
+    ) -> float:
+        """Compute optimal FreeToken cold-expert split ratio q* (GroupedMoEProtocol)."""
+        return compute_freetoken_q_star(pcie_gbps, cpu_hrq_gbps, gpu_gbps)
+
     def attach_lora(self, r: int = 4, alpha: float = 8.0) -> None:
         if self.routed_experts is None:
             raise RuntimeError("LoRA attachment requires resident experts (disable disk paging)")
@@ -231,26 +1036,258 @@ class TrellisMoEBlock(nn.Module):
                 sub = getattr(exp, attr)
                 if isinstance(sub, TrellisLinear):
                     setattr(exp, attr, TrellisQLoRALinear(sub, r=r, alpha=alpha))
+        self._has_lora = True
+        self.psr_cache = None
+
+    def forward_graph(
+        self,
+        x_rot_i8: torch.Tensor,
+        x_scales: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        *,
+        out_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        """CUDA-Graph-safe grouped MoE FFN (GroupedMoEProtocol, zero host sync on CUDA)."""
+        device = x_rot_i8.device
+        cache = self._ensure_psr_cache(device)
+        if cache is None or cache.slabs is None:
+            target_dtype = torch.float32 if out_dtype is None else out_dtype
+            return torch.zeros((x_rot_i8.shape[0], self.hidden_dim), dtype=target_dtype, device=device)
+
+        slabs = cache.slabs
+        target_dtype = (
+            (torch.bfloat16 if device.type == "cuda" else torch.float32)
+            if out_dtype is None
+            else out_dtype
+        )
+
+        if device.type == "cuda" and cuda_ext.is_available():
+            return cuda_ext.grouped_moe_trellis_ffn(
+                x_rot_i8,
+                x_scales,
+                topk_ids,
+                topk_weights,
+                cache.slot_table,
+                slabs["gate_up_packed"],
+                slabs["gate_up_scales"],
+                slabs["down_packed"],
+                slabs["down_scales"],
+                slabs["down_signs_in"],
+                slabs["lut_f32"],
+                slabs["hidden_size"],
+                slabs["inter_size"],
+                slabs["subspace_dim"],
+                slabs["bits"],
+                slabs["trellis_depth"],
+                slabs["a0"],
+                slabs["a1"],
+                act_kind=self.act_kind,
+                out_dtype=target_dtype,
+                deterministic_psr=self.deterministic_psr,
+            )
+
+        # Deterministic CPU/fallback equivalent matching grouped_moe_trellis_ffn semantics:
+        # skips cold experts (slot_table[eid] < 0) and reduces hot experts in ascending logical ID.
+        sub_dim = slabs["subspace_dim"]
+        padded_in = slabs["padded_in"]
+        n_groups = padded_in // sub_dim
+        x_rot_f32 = (
+            x_rot_i8.to(torch.float32).reshape(x_rot_i8.shape[0], n_groups, sub_dim)
+            * x_scales.to(torch.float32).reshape(x_rot_i8.shape[0], n_groups, 1)
+        ).reshape(x_rot_i8.shape[0], padded_in)
+        x_reconstructed = _fwht_torch_subspace(
+            x_rot_f32,
+            slabs["input_signs_in"].to(device=device, dtype=torch.float32),
+            sub_dim,
+            inverse=True,
+        )[:, : self.hidden_dim]
+
+        batch_m = int(x_rot_i8.shape[0])
+        top_k = int(topk_ids.shape[1])
+        slot_cpu = cache.slot_table.detach().cpu().tolist()
+        ids_cpu = topk_ids.detach().cpu().tolist()
+        w_cpu = topk_weights.detach().cpu().to(torch.float32)
+        out = torch.zeros((batch_m, self.hidden_dim), dtype=torch.float32, device=device)
+
+        for m in range(batch_m):
+            pairs: list[tuple[int, int]] = []
+            for k_idx in range(top_k):
+                eid = int(ids_cpu[m][k_idx])
+                if 0 <= eid < self.num_experts and slot_cpu[eid] >= 0:
+                    pairs.append((eid, k_idx))
+            if self.deterministic_psr:
+                pairs.sort(key=lambda item: (item[0], item[1]))
+            x_tok = x_reconstructed[m : m + 1]
+            acc = torch.zeros((self.hidden_dim,), dtype=torch.float32, device=device)
+            for eid, k_idx in pairs:
+                assert self.routed_experts is not None
+                y_tok = self.routed_experts[eid](x_tok).to(torch.float32)[0]
+                acc = acc + (y_tok * float(w_cpu[m, k_idx].item()))
+            out[m] = acc
+        return out.to(dtype=target_dtype)
+
+    def forward_hybrid_psr(
+        self,
+        x: torch.Tensor,
+        *,
+        co_executor: FreeTokenCoExecutor | None = None,
+        topk_ids: torch.Tensor | None = None,
+        topk_weights: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Hybrid hot-GPU + cold-CPU MoE forward with bit-exact PSR logical-ID reduction.
+
+        Produces bit-for-bit identical output across any hot/cold residency split
+        in ``self.psr_cache.slot_table`` because per-expert FP32 contributions are
+        always accumulated in strictly ascending logical ``expert_id`` order.
+        """
+        orig_shape = x.shape
+        x2d = x.reshape(-1, self.hidden_dim)
+        batch_m = int(x2d.shape[0])
+
+        if topk_ids is None or topk_weights is None:
+            logits = self.router(x2d)
+            top_vals, topk_ids = torch.topk(logits, k=self.top_k, dim=-1)
+            topk_weights = torch.softmax(top_vals, dim=-1, dtype=torch.float32)
+        else:
+            topk_weights = topk_weights.to(device=x2d.device, dtype=torch.float32)
+
+        cache = self._ensure_psr_cache(x2d.device)
+        exec_helper = co_executor or self.co_executor
+        slot_list = (
+            cache.slot_table.detach().cpu().tolist()
+            if cache is not None
+            else [-1] * self.num_experts
+        )
+        ids_list = topk_ids.detach().cpu().tolist()
+        w_list = topk_weights.detach().cpu().tolist()
+        get_exp: Callable[[int], nn.Module] = (
+            (lambda eid: self.routed_experts[eid])
+            if self.routed_experts is not None
+            else self.pager.get
+        )
+
+        # Evaluate hot and cold experts independently, storing per-(m, eid, k) FP32 vectors
+        # so the final reduction order is strictly ascending logical expert_id regardless of
+        # which experts were hot vs cold.
+        contrib_by_tok: list[list[tuple[int, int, torch.Tensor]]] = [[] for _ in range(batch_m)]
+        cold_jobs: list[tuple[int, int, int, float]] = []
+
+        for m in range(batch_m):
+            for k_idx in range(len(ids_list[m])):
+                eid = int(ids_list[m][k_idx])
+                if not (0 <= eid < self.num_experts):
+                    continue
+                w_val = float(w_list[m][k_idx])
+                if slot_list[eid] >= 0:
+                    exp = get_exp(eid)
+                    y_hot = exp(x2d[m : m + 1].to(dtype=torch.float32)).to(
+                        device=x2d.device, dtype=torch.float32
+                    )[0] * w_val
+                    contrib_by_tok[m].append((eid, k_idx, y_hot))
+                else:
+                    cold_jobs.append((m, eid, k_idx, w_val))
+
+        if cold_jobs:
+            # Execute each cold job through FreeTokenCoExecutor (CPU HRQ or PyTorch fallback).
+            x_f32_cpu = x2d.detach().to(device="cpu", dtype=torch.float32)
+            for m, eid, k_idx, w_val in cold_jobs:
+                y_cold_mat = exec_helper.execute_cold_experts(
+                    x_f32_cpu[m : m + 1],
+                    [0],
+                    [eid],
+                    [w_val],
+                    get_exp,
+                    deterministic_psr=True,
+                )
+                contrib_by_tok[m].append(
+                    (eid, k_idx, y_cold_mat[0].to(device=x2d.device, dtype=torch.float32))
+                )
+
+        out = torch.zeros((batch_m, self.hidden_dim), dtype=torch.float32, device=x2d.device)
+        for m in range(batch_m):
+            items = contrib_by_tok[m]
+            items.sort(key=lambda item: (item[0], item[1]))
+            acc = torch.zeros((self.hidden_dim,), dtype=torch.float32, device=x2d.device)
+            for _eid, _k_idx, vec in items:
+                acc = acc + vec
+            out[m] = acc
+
+        if self.shared_expert is not None:
+            out = out + self.shared_expert(x2d).to(torch.float32)
+        return out.to(dtype=x.dtype).reshape(orig_shape)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_shape = x.shape
         x2d = x.reshape(-1, self.hidden_dim)
         logits = self.router(x2d)
         top_vals, top_idx = torch.topk(logits, k=self.top_k, dim=-1)
-        probs = torch.softmax(top_vals, dim=-1, dtype=torch.float32).to(x.dtype)
+        probs = torch.softmax(top_vals, dim=-1, dtype=torch.float32)
 
-        out = torch.zeros_like(x2d)
-        for k_slot in range(self.top_k):
-            idxs = top_idx[:, k_slot]
-            weights = probs[:, k_slot].unsqueeze(-1)
-            for exp_id in idxs.unique().tolist():
-                mask = idxs == exp_id
-                exp = self.routed_experts[exp_id] if self.routed_experts is not None else self.pager.get(exp_id)
-                out[mask] = out[mask] + exp(x2d[mask]) * weights[mask]
+        # CUDA-Graph-safe native grouped path: zero .unique().tolist() host syncs.
+        if (
+            x2d.is_cuda
+            and self.routed_experts is not None
+            and not self._has_lora
+            and not (torch.is_grad_enabled() and x.requires_grad)
+            and cuda_ext.is_available()
+        ):
+            cache = self._ensure_psr_cache(x2d.device)
+            if cache is not None and cache.slabs is not None:
+                slabs = cache.slabs
+                x_rot_i8, x_scales = _quantize_rot_i8(
+                    x2d, slabs["input_signs_in"], slabs["subspace_dim"], slabs["padded_in"]
+                )
+                out = self.forward_graph(
+                    x_rot_i8,
+                    x_scales,
+                    top_idx.to(torch.int32),
+                    probs,
+                    out_dtype=x.dtype,
+                )
+                if self.shared_expert is not None:
+                    out = out + self.shared_expert(x2d).to(x.dtype)
+                return out.reshape(orig_shape)
+
+        # Deterministic PSR ascending logical expert_id accumulation (CPU / paged / LoRA).
+        probs_cast = probs.to(x.dtype)
+        batch_m = int(x2d.shape[0])
+        out = torch.zeros((batch_m, self.hidden_dim), dtype=torch.float32, device=x2d.device)
+        if self.deterministic_psr and not (torch.is_grad_enabled() and x.requires_grad):
+            ids_cpu = top_idx.detach().cpu()
+            unique_eids = sorted({int(v) for v in ids_cpu.reshape(-1).tolist()})
+            for exp_id in unique_eids:
+                tok_rows, k_slots = torch.where(ids_cpu == exp_id)
+                if tok_rows.numel() == 0:
+                    continue
+                tok_dev = tok_rows.to(device=x2d.device)
+                k_dev = k_slots.to(device=x2d.device)
+                exp = (
+                    self.routed_experts[exp_id]
+                    if self.routed_experts is not None
+                    else self.pager.get(exp_id)
+                )
+                y_slice = exp(x2d.index_select(0, tok_dev)).to(torch.float32)
+                w_slice = probs_cast[tok_dev, k_dev].to(torch.float32).unsqueeze(-1)
+                out.index_add_(0, tok_dev, y_slice * w_slice)
+            out_cast = out.to(x.dtype)
+        else:
+            out_cast = torch.zeros_like(x2d)
+            for k_slot in range(self.top_k):
+                idxs = top_idx[:, k_slot]
+                weights = probs_cast[:, k_slot].unsqueeze(-1)
+                for exp_id in sorted(idxs.unique().tolist()):
+                    mask = idxs == exp_id
+                    exp = (
+                        self.routed_experts[exp_id]
+                        if self.routed_experts is not None
+                        else self.pager.get(exp_id)
+                    )
+                    out_cast[mask] = out_cast[mask] + exp(x2d[mask]) * weights[mask]
 
         if self.shared_expert is not None:
-            out = out + self.shared_expert(x2d)
-        return out.reshape(orig_shape)
+            out_cast = out_cast + self.shared_expert(x2d)
+        return out_cast.reshape(orig_shape)
 
 
 class LRCExpertCachePolicy:

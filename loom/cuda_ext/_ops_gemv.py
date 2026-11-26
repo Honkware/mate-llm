@@ -1176,6 +1176,311 @@ def trellis_gemv_v3_i8_preq(
     return y_2d.reshape(*orig_shape[:-1], out_features)
 
 
+@torch.library.custom_op("loom::trellis_gemm_t2tc", mutates_args=())
+def _op_trellis_gemm_t2tc(
+    x_rot_i8: torch.Tensor,
+    x_scales: torch.Tensor,
+    packed_u32: torch.Tensor,
+    tile_scales: torch.Tensor,
+    lut_f32: torch.Tensor,
+    residual: torch.Tensor | None,
+    out_features: int,
+    padded_in: int,
+    subspace_dim: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    out_dtype_code: int,
+    use_nvfp4_sm120a: bool = False,
+    deterministic: bool = False,
+) -> torch.Tensor:
+    ext = get_cuda_ext()
+    return ext.loom_cuda_trellis_gemm_t2tc(
+        x_rot_i8,
+        x_scales,
+        packed_u32,
+        tile_scales,
+        lut_f32,
+        residual,
+        int(out_features),
+        int(padded_in),
+        int(subspace_dim),
+        int(bits),
+        int(trellis_depth),
+        int(a0),
+        int(a1),
+        int(out_dtype_code),
+        bool(use_nvfp4_sm120a),
+        bool(deterministic),
+    )
+
+
+@_op_trellis_gemm_t2tc.register_fake
+def _fake_trellis_gemm_t2tc(
+    x_rot_i8: torch.Tensor,
+    x_scales: torch.Tensor,
+    packed_u32: torch.Tensor,
+    tile_scales: torch.Tensor,
+    lut_f32: torch.Tensor,
+    residual: torch.Tensor | None,
+    out_features: int,
+    padded_in: int,
+    subspace_dim: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    out_dtype_code: int,
+    use_nvfp4_sm120a: bool = False,
+    deterministic: bool = False,
+) -> torch.Tensor:
+    del (
+        x_scales,
+        packed_u32,
+        tile_scales,
+        lut_f32,
+        residual,
+        padded_in,
+        subspace_dim,
+        bits,
+        trellis_depth,
+        a0,
+        a1,
+        use_nvfp4_sm120a,
+        deterministic,
+    )
+    out_shape = (*x_rot_i8.shape[:-1], int(out_features))
+    return torch.empty(out_shape, dtype=code_to_dtype(int(out_dtype_code)), device=x_rot_i8.device)
+
+
+@torch.library.custom_op("loom::head_sample_trellis", mutates_args=())
+def _op_head_sample_trellis(
+    x_rot_i8: torch.Tensor,
+    x_scales: torch.Tensor,
+    packed_u32: torch.Tensor,
+    tile_scales: torch.Tensor,
+    lut_f32: torch.Tensor,
+    vocab_size: int,
+    padded_in: int,
+    subspace_dim: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    temperature: float,
+    top_k: int,
+    top_p: float,
+    rng_seeds_i64: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    ext = get_cuda_ext()
+    res = ext.loom_cuda_head_sample_trellis(
+        x_rot_i8,
+        x_scales,
+        packed_u32,
+        tile_scales,
+        lut_f32,
+        int(vocab_size),
+        int(padded_in),
+        int(subspace_dim),
+        int(bits),
+        int(trellis_depth),
+        int(a0),
+        int(a1),
+        float(temperature),
+        int(top_k),
+        float(top_p),
+        rng_seeds_i64,
+        None,
+        None,
+    )
+    return res[0], res[1]
+
+
+@_op_head_sample_trellis.register_fake
+def _fake_head_sample_trellis(
+    x_rot_i8: torch.Tensor,
+    x_scales: torch.Tensor,
+    packed_u32: torch.Tensor,
+    tile_scales: torch.Tensor,
+    lut_f32: torch.Tensor,
+    vocab_size: int,
+    padded_in: int,
+    subspace_dim: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    temperature: float,
+    top_k: int,
+    top_p: float,
+    rng_seeds_i64: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del (
+        x_scales,
+        packed_u32,
+        tile_scales,
+        lut_f32,
+        vocab_size,
+        subspace_dim,
+        bits,
+        trellis_depth,
+        a0,
+        a1,
+        temperature,
+        top_k,
+        top_p,
+        rng_seeds_i64,
+    )
+    batch_m = x_rot_i8.numel() // int(padded_in)
+    return (
+        torch.empty((batch_m,), dtype=torch.int64, device=x_rot_i8.device),
+        torch.empty((batch_m,), dtype=torch.float32, device=x_rot_i8.device),
+    )
+
+
+def trellis_gemm_t2tc(
+    x_rot_i8: torch.Tensor,
+    x_scales: torch.Tensor,
+    packed_u32: torch.Tensor,
+    tile_scales: torch.Tensor,
+    lut_f32: torch.Tensor,
+    out_features: int,
+    padded_in: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    subspace_dim: int = 128,
+    out_dtype: torch.dtype | None = None,
+    residual: torch.Tensor | None = None,
+    use_nvfp4_sm120a: bool = False,
+    deterministic: bool = False,
+) -> torch.Tensor:
+    """Direct-to-register Trellis-to-TensorCore GEMM (IMMA.16832 / sm_120a NVFP4) for M >= 1."""
+    orig_shape = x_rot_i8.shape
+    x_2d = x_rot_i8 if x_rot_i8.ndim == 2 else x_rot_i8.reshape(-1, int(padded_in))
+    n_groups = int(padded_in) // int(subspace_dim)
+    xs_2d = x_scales if x_scales.ndim == 2 else x_scales.reshape(-1, n_groups)
+    res_2d = None
+    if residual is not None:
+        res_2d = residual if residual.ndim == 2 else residual.reshape(-1, int(out_features))
+    code = dtype_to_code(torch.float32 if out_dtype is None else out_dtype)
+    if _use_direct_ext():
+        y_2d = get_cuda_ext().loom_cuda_trellis_gemm_t2tc(
+            x_2d,
+            xs_2d,
+            packed_u32,
+            tile_scales,
+            lut_f32,
+            res_2d,
+            int(out_features),
+            int(padded_in),
+            int(subspace_dim),
+            int(bits),
+            int(trellis_depth),
+            int(a0),
+            int(a1),
+            int(code),
+            bool(use_nvfp4_sm120a),
+            bool(deterministic),
+        )
+    else:
+        y_2d = torch.ops.loom.trellis_gemm_t2tc(
+            x_2d,
+            xs_2d,
+            packed_u32,
+            tile_scales,
+            lut_f32,
+            res_2d,
+            int(out_features),
+            int(padded_in),
+            int(subspace_dim),
+            int(bits),
+            int(trellis_depth),
+            int(a0),
+            int(a1),
+            int(code),
+            bool(use_nvfp4_sm120a),
+            bool(deterministic),
+        )
+    if len(orig_shape) == 2:
+        return y_2d
+    return y_2d.reshape(*orig_shape[:-1], int(out_features))
+
+
+def head_sample_trellis(
+    x_rot_i8: torch.Tensor,
+    x_scales: torch.Tensor,
+    packed_u32: torch.Tensor,
+    tile_scales: torch.Tensor,
+    lut_f32: torch.Tensor,
+    vocab_size: int,
+    padded_in: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    subspace_dim: int = 128,
+    temperature: float = 0.0,
+    top_k: int = 0,
+    top_p: float = 1.0,
+    rng_seeds_i64: torch.Tensor | None = None,
+    out_tokens: torch.Tensor | None = None,
+    out_probs: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Row-split fused CPTC-TQIR lm_head + top-k/top-p/DICE sampler without [M, V] HBM buffer."""
+    x_2d = x_rot_i8 if x_rot_i8.ndim == 2 else x_rot_i8.reshape(-1, int(padded_in))
+    n_groups = int(padded_in) // int(subspace_dim)
+    xs_2d = x_scales if x_scales.ndim == 2 else x_scales.reshape(-1, n_groups)
+    batch_m = int(x_2d.shape[0])
+    seeds = (
+        rng_seeds_i64
+        if rng_seeds_i64 is not None
+        else torch.zeros((batch_m,), dtype=torch.int64, device=x_2d.device)
+    )
+    if _use_direct_ext() or out_tokens is not None or out_probs is not None:
+        res = get_cuda_ext().loom_cuda_head_sample_trellis(
+            x_2d,
+            xs_2d,
+            packed_u32,
+            tile_scales,
+            lut_f32,
+            int(vocab_size),
+            int(padded_in),
+            int(subspace_dim),
+            int(bits),
+            int(trellis_depth),
+            int(a0),
+            int(a1),
+            float(temperature),
+            int(top_k),
+            float(top_p),
+            seeds,
+            out_tokens,
+            out_probs,
+        )
+        return res[0], res[1]
+    return torch.ops.loom.head_sample_trellis(
+        x_2d,
+        xs_2d,
+        packed_u32,
+        tile_scales,
+        lut_f32,
+        int(vocab_size),
+        int(padded_in),
+        int(subspace_dim),
+        int(bits),
+        int(trellis_depth),
+        int(a0),
+        int(a1),
+        float(temperature),
+        int(top_k),
+        float(top_p),
+        seeds,
+    )
+
+
 def cptc_encode_tiles(
     tiles: torch.Tensor,
     state_vals: torch.Tensor,
@@ -1210,6 +1515,8 @@ loom_cuda_trellis_gemv_v2 = trellis_gemv_v2
 loom_cuda_trellis_gemv_tc = trellis_gemv_tc
 loom_cuda_trellis_gemv_v3 = trellis_gemv_v3
 loom_cuda_trellis_gemv_tc_v3 = trellis_gemv_tc_v3
+loom_cuda_trellis_gemm_t2tc = trellis_gemm_t2tc
+loom_cuda_head_sample_trellis = head_sample_trellis
 loom_cuda_nf12_gemv = nf12_gemv
 loom_cuda_bhsd_to_fwht = bhsd_to_fwht
 loom_cuda_bhsd_to_fwht_i8 = bhsd_to_fwht_i8

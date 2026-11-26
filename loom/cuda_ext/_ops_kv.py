@@ -409,6 +409,168 @@ def _fake_r4kv_decode_attn(
     return torch.empty(q_in.shape, dtype=torch.float32, device=q_in.device)
 
 
+@torch.library.custom_op("loom::r4kv_tree_verify_attn", mutates_args=())
+def _op_r4kv_tree_verify_attn(
+    q_in: torch.Tensor,
+    k_packed: torch.Tensor,
+    k_scales: torch.Tensor,
+    v_packed: torch.Tensor,
+    v_scales: torch.Tensor,
+    prefix_len: torch.Tensor,
+    k_bits: int,
+    v_bits: int,
+    attn_scale: float,
+    q_is_rotated: bool,
+    ancestor_mask: Optional[torch.Tensor],
+    k_tree: Optional[torch.Tensor],
+    v_tree: Optional[torch.Tensor],
+    carrier_bk: Optional[torch.Tensor],
+    rope_inv_freq: Optional[torch.Tensor],
+    tree_pos: Optional[torch.Tensor],
+    dual_res_q: bool,
+) -> torch.Tensor:
+    ext = get_cuda_ext()
+    return ext.loom_cuda_r4kv_tree_verify_attn(
+        q_in, k_packed, k_scales, v_packed, v_scales, prefix_len,
+        int(k_bits), int(v_bits), float(attn_scale), bool(q_is_rotated),
+        ancestor_mask, k_tree, v_tree, carrier_bk, rope_inv_freq, tree_pos,
+        bool(dual_res_q),
+    )
+
+
+@_op_r4kv_tree_verify_attn.register_fake
+def _fake_r4kv_tree_verify_attn(
+    q_in: torch.Tensor,
+    k_packed: torch.Tensor,
+    k_scales: torch.Tensor,
+    v_packed: torch.Tensor,
+    v_scales: torch.Tensor,
+    prefix_len: torch.Tensor,
+    k_bits: int,
+    v_bits: int,
+    attn_scale: float,
+    q_is_rotated: bool,
+    ancestor_mask: Optional[torch.Tensor],
+    k_tree: Optional[torch.Tensor],
+    v_tree: Optional[torch.Tensor],
+    carrier_bk: Optional[torch.Tensor],
+    rope_inv_freq: Optional[torch.Tensor],
+    tree_pos: Optional[torch.Tensor],
+    dual_res_q: bool,
+) -> torch.Tensor:
+    return torch.empty(q_in.shape, dtype=torch.float32, device=q_in.device)
+
+
+@torch.library.custom_op(
+    "loom::r4kv_paged_write",
+    mutates_args=("k_pool_packed", "k_pool_scales", "v_pool_packed", "v_pool_scales"),
+)
+def _op_r4kv_paged_write(
+    k_in: torch.Tensor,
+    v_in: torch.Tensor,
+    k_pool_packed: torch.Tensor,
+    k_pool_scales: torch.Tensor,
+    v_pool_packed: torch.Tensor,
+    v_pool_scales: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    k_bits: int,
+    v_bits: int,
+    page_size: int,
+    carrier_bk: Optional[torch.Tensor],
+    cos_cache: Optional[torch.Tensor],
+    sin_cache: Optional[torch.Tensor],
+    pos_t: Optional[torch.Tensor],
+    rope_inv_freq: Optional[torch.Tensor],
+    k_is_pre_rope: bool,
+) -> None:
+    ext = get_cuda_ext()
+    ext.loom_cuda_r4kv_paged_write(
+        k_in, v_in, k_pool_packed, k_pool_scales, v_pool_packed, v_pool_scales,
+        slot_mapping, int(k_bits), int(v_bits), int(page_size),
+        carrier_bk, cos_cache, sin_cache, pos_t, rope_inv_freq, bool(k_is_pre_rope),
+    )
+
+
+@_op_r4kv_paged_write.register_fake
+def _fake_r4kv_paged_write(
+    k_in: torch.Tensor,
+    v_in: torch.Tensor,
+    k_pool_packed: torch.Tensor,
+    k_pool_scales: torch.Tensor,
+    v_pool_packed: torch.Tensor,
+    v_pool_scales: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    k_bits: int,
+    v_bits: int,
+    page_size: int,
+    carrier_bk: Optional[torch.Tensor],
+    cos_cache: Optional[torch.Tensor],
+    sin_cache: Optional[torch.Tensor],
+    pos_t: Optional[torch.Tensor],
+    rope_inv_freq: Optional[torch.Tensor],
+    k_is_pre_rope: bool,
+) -> None:
+    return None
+
+
+@torch.library.custom_op("loom::r4kv_paged_decode_attn", mutates_args=())
+def _op_r4kv_paged_decode_attn(
+    q_in: torch.Tensor,
+    k_pool_packed: torch.Tensor,
+    k_pool_scales: torch.Tensor,
+    v_pool_packed: torch.Tensor,
+    v_pool_scales: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    k_bits: int,
+    v_bits: int,
+    attn_scale: float,
+    page_size: int,
+    q_is_rotated: bool,
+    carrier_bk: Optional[torch.Tensor],
+    rope_inv_freq: Optional[torch.Tensor],
+    dual_res_q: bool,
+    partial_out: Optional[torch.Tensor],
+    partial_m: Optional[torch.Tensor],
+    partial_l: Optional[torch.Tensor],
+    seq_len_hint: int,
+    max_splits: int,
+) -> torch.Tensor:
+    ext = get_cuda_ext()
+    return ext.loom_cuda_r4kv_paged_decode_attn(
+        q_in, k_pool_packed, k_pool_scales, v_pool_packed, v_pool_scales,
+        block_table, seq_lens, int(k_bits), int(v_bits), float(attn_scale),
+        int(page_size), bool(q_is_rotated), carrier_bk, rope_inv_freq, bool(dual_res_q),
+        partial_out, partial_m, partial_l, int(seq_len_hint), int(max_splits),
+    )
+
+
+@_op_r4kv_paged_decode_attn.register_fake
+def _fake_r4kv_paged_decode_attn(
+    q_in: torch.Tensor,
+    k_pool_packed: torch.Tensor,
+    k_pool_scales: torch.Tensor,
+    v_pool_packed: torch.Tensor,
+    v_pool_scales: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    k_bits: int,
+    v_bits: int,
+    attn_scale: float,
+    page_size: int,
+    q_is_rotated: bool,
+    carrier_bk: Optional[torch.Tensor],
+    rope_inv_freq: Optional[torch.Tensor],
+    dual_res_q: bool,
+    partial_out: Optional[torch.Tensor],
+    partial_m: Optional[torch.Tensor],
+    partial_l: Optional[torch.Tensor],
+    seq_len_hint: int,
+    max_splits: int,
+) -> torch.Tensor:
+    return torch.empty(q_in.shape, dtype=torch.float32, device=q_in.device)
+
+
 @torch.library.custom_op(
     "loom::qk_norm_rope_e8_pack",
     mutates_args=("k_packed", "k_rms", "v_packed", "v_rms"),
@@ -887,8 +1049,16 @@ def qk_norm_rope_r4_pack(
     weight_offset: float = 0.0,
     rotate_q: bool = True,
     v_norm_eps: float = 0.0,
+    carrier_bk: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Single-launch fused QK-RMSNorm + RoPE + optional V-RMSNorm + FWHT + R4KV K/V pack."""
+    """Single-launch fused QK-RMSNorm + optional Carrier-R4KV b_K strip + RoPE + FWHT + R4KV pack."""
+    if carrier_bk is not None:
+        return get_cuda_ext().loom_cuda_qk_norm_rope_r4_pack_ext(
+            q_in, k_in, v_in, q_norm_w, k_norm_w, cos_cache, sin_cache, pos_t,
+            k_packed, k_scales, v_packed, v_scales,
+            int(k_bits), int(v_bits), float(norm_eps), float(weight_offset), bool(rotate_q),
+            float(v_norm_eps), carrier_bk,
+        )
     if _use_direct_ext():
         return get_cuda_ext().loom_cuda_qk_norm_rope_r4_pack(
             q_in, k_in, v_in, q_norm_w, k_norm_w, cos_cache, sin_cache, pos_t,
@@ -914,9 +1084,27 @@ def r4_pack_range(
     start_pos: int,
     k_bits: int = 4,
     v_bits: int = 4,
+    carrier_bk: torch.Tensor | None = None,
+    cos_cache: torch.Tensor | None = None,
+    sin_cache: torch.Tensor | None = None,
+    rope_inv_freq: torch.Tensor | None = None,
+    k_is_pre_rope: bool = False,
 ) -> None:
-    """Batch prefill FWHT + R4KV (4b/2b) K/V packer."""
+    """Batch prefill FWHT + R4KV (4b/2b) K/V packer with optional Carrier-R4KV stripping."""
     ext = get_cuda_ext()
+    if (
+        carrier_bk is not None
+        or cos_cache is not None
+        or sin_cache is not None
+        or rope_inv_freq is not None
+        or k_is_pre_rope
+    ):
+        ext.loom_cuda_r4_pack_range_ext(
+            k_in, v_in, k_packed, k_scales, v_packed, v_scales,
+            int(start_pos), int(k_bits), int(v_bits),
+            carrier_bk, cos_cache, sin_cache, rope_inv_freq, bool(k_is_pre_rope),
+        )
+        return
     ext.loom_cuda_r4_pack_range(
         k_in, v_in, k_packed, k_scales, v_packed, v_scales,
         int(start_pos), int(k_bits), int(v_bits),
@@ -972,12 +1160,24 @@ def r4kv_decode_attn(
     out_sc: torch.Tensor | None = None,
     attn_gate: torch.Tensor | None = None,
     skip_o_fwht: bool = False,
+    carrier_bk: torch.Tensor | None = None,
+    rope_inv_freq: torch.Tensor | None = None,
+    dual_res_q: bool = False,
 ) -> torch.Tensor:
-    """High-bandwidth FWHT-rotated R4KV (4b/2b) split-KV decode attention."""
+    """High-bandwidth FWHT-rotated R4KV (4b/2b) split-KV decode attention with optional CarrierKV and Dual-Res Q."""
     if isinstance(seq_len, torch.Tensor):
         seq_t = seq_len
     else:
         seq_t = torch.tensor([int(seq_len)], dtype=torch.int64, device=q_in.device)
+    if carrier_bk is not None or rope_inv_freq is not None or dual_res_q:
+        ext = get_cuda_ext()
+        return ext.loom_cuda_r4kv_decode_attn_ext(
+            q_in, k_packed, k_scales, v_packed, v_scales, seq_t,
+            int(k_bits), int(v_bits), float(attn_scale), bool(q_is_rotated),
+            partial_out, partial_m, partial_l, int(seq_len_hint), int(max_splits),
+            o_signs, out_i8, out_sc, attn_gate, bool(skip_o_fwht),
+            carrier_bk, rope_inv_freq, bool(dual_res_q),
+        )
     if _use_direct_ext() or o_signs is not None or attn_gate is not None or skip_o_fwht:
         ext = get_cuda_ext()
         return ext.loom_cuda_r4kv_decode_attn(
@@ -989,6 +1189,119 @@ def r4kv_decode_attn(
     return torch.ops.loom.r4kv_decode_attn(
         q_in, k_packed, k_scales, v_packed, v_scales, seq_t,
         int(k_bits), int(v_bits), float(attn_scale), bool(q_is_rotated),
+        partial_out, partial_m, partial_l, int(seq_len_hint), int(max_splits),
+    )
+
+
+def r4kv_tree_verify_attn(
+    q_in: torch.Tensor,
+    k_packed: torch.Tensor,
+    k_scales: torch.Tensor,
+    v_packed: torch.Tensor,
+    v_scales: torch.Tensor,
+    prefix_len: torch.Tensor | int,
+    k_bits: int,
+    v_bits: int,
+    attn_scale: float,
+    q_is_rotated: bool = True,
+    ancestor_mask: torch.Tensor | None = None,
+    k_tree: torch.Tensor | None = None,
+    v_tree: torch.Tensor | None = None,
+    carrier_bk: torch.Tensor | None = None,
+    rope_inv_freq: torch.Tensor | None = None,
+    tree_pos: torch.Tensor | None = None,
+    dual_res_q: bool = False,
+) -> torch.Tensor:
+    """Flide ForkAttention multi-token tree verify over R4KV prefix + ancestor mask (M <= 16)."""
+    if isinstance(prefix_len, torch.Tensor):
+        pref_t = prefix_len
+    else:
+        pref_t = torch.tensor([int(prefix_len)], dtype=torch.int64, device=q_in.device)
+    if _use_direct_ext():
+        ext = get_cuda_ext()
+        return ext.loom_cuda_r4kv_tree_verify_attn(
+            q_in, k_packed, k_scales, v_packed, v_scales, pref_t,
+            int(k_bits), int(v_bits), float(attn_scale), bool(q_is_rotated),
+            ancestor_mask, k_tree, v_tree, carrier_bk, rope_inv_freq, tree_pos,
+            bool(dual_res_q),
+        )
+    return torch.ops.loom.r4kv_tree_verify_attn(
+        q_in, k_packed, k_scales, v_packed, v_scales, pref_t,
+        int(k_bits), int(v_bits), float(attn_scale), bool(q_is_rotated),
+        ancestor_mask, k_tree, v_tree, carrier_bk, rope_inv_freq, tree_pos,
+        bool(dual_res_q),
+    )
+
+
+def r4kv_paged_write(
+    k_in: torch.Tensor,
+    v_in: torch.Tensor,
+    k_pool_packed: torch.Tensor,
+    k_pool_scales: torch.Tensor,
+    v_pool_packed: torch.Tensor,
+    v_pool_scales: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    k_bits: int = 4,
+    v_bits: int = 4,
+    page_size: int = 16,
+    carrier_bk: torch.Tensor | None = None,
+    cos_cache: torch.Tensor | None = None,
+    sin_cache: torch.Tensor | None = None,
+    pos_t: torch.Tensor | None = None,
+    rope_inv_freq: torch.Tensor | None = None,
+    k_is_pre_rope: bool = False,
+) -> None:
+    """PagedR4KV slot-mapped block pool write with optional Carrier-R4KV stripping."""
+    if _use_direct_ext():
+        ext = get_cuda_ext()
+        ext.loom_cuda_r4kv_paged_write(
+            k_in, v_in, k_pool_packed, k_pool_scales, v_pool_packed, v_pool_scales,
+            slot_mapping, int(k_bits), int(v_bits), int(page_size),
+            carrier_bk, cos_cache, sin_cache, pos_t, rope_inv_freq, bool(k_is_pre_rope),
+        )
+        return
+    torch.ops.loom.r4kv_paged_write(
+        k_in, v_in, k_pool_packed, k_pool_scales, v_pool_packed, v_pool_scales,
+        slot_mapping, int(k_bits), int(v_bits), int(page_size),
+        carrier_bk, cos_cache, sin_cache, pos_t, rope_inv_freq, bool(k_is_pre_rope),
+    )
+
+
+def r4kv_paged_decode_attn(
+    q_in: torch.Tensor,
+    k_pool_packed: torch.Tensor,
+    k_pool_scales: torch.Tensor,
+    v_pool_packed: torch.Tensor,
+    v_pool_scales: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    k_bits: int,
+    v_bits: int,
+    attn_scale: float,
+    page_size: int = 16,
+    q_is_rotated: bool = True,
+    carrier_bk: torch.Tensor | None = None,
+    rope_inv_freq: torch.Tensor | None = None,
+    dual_res_q: bool = False,
+    partial_out: torch.Tensor | None = None,
+    partial_m: torch.Tensor | None = None,
+    partial_l: torch.Tensor | None = None,
+    seq_len_hint: int = -1,
+    max_splits: int = 32,
+) -> torch.Tensor:
+    """PagedR4KV batched block-table decode attention with optional CarrierKV and Dual-Res Q."""
+    if _use_direct_ext():
+        ext = get_cuda_ext()
+        return ext.loom_cuda_r4kv_paged_decode_attn(
+            q_in, k_pool_packed, k_pool_scales, v_pool_packed, v_pool_scales,
+            block_table, seq_lens, int(k_bits), int(v_bits), float(attn_scale),
+            int(page_size), bool(q_is_rotated), carrier_bk, rope_inv_freq, bool(dual_res_q),
+            partial_out, partial_m, partial_l, int(seq_len_hint), int(max_splits),
+        )
+    return torch.ops.loom.r4kv_paged_decode_attn(
+        q_in, k_pool_packed, k_pool_scales, v_pool_packed, v_pool_scales,
+        block_table, seq_lens, int(k_bits), int(v_bits), float(attn_scale),
+        int(page_size), bool(q_is_rotated), carrier_bk, rope_inv_freq, bool(dual_res_q),
         partial_out, partial_m, partial_l, int(seq_len_hint), int(max_splits),
     )
 
@@ -1119,4 +1432,10 @@ loom_cuda_e8_pack_token = e8_pack_token
 loom_cuda_e8_rotate = e8_rotate
 loom_cuda_qk_norm_rope_e8_pack = qk_norm_rope_e8_pack
 loom_cuda_kvarn_decode_attn = kvarn_decode_attn
+loom_cuda_qk_norm_rope_r4_pack = qk_norm_rope_r4_pack
+loom_cuda_r4_pack_range = r4_pack_range
 loom_cuda_r4_unpack_range = r4_unpack_range
+loom_cuda_r4kv_decode_attn = r4kv_decode_attn
+loom_cuda_r4kv_tree_verify_attn = r4kv_tree_verify_attn
+loom_cuda_r4kv_paged_write = r4kv_paged_write
+loom_cuda_r4kv_paged_decode_attn = r4kv_paged_decode_attn

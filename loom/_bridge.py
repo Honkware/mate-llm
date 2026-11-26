@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -276,6 +277,19 @@ def get_lib() -> ctypes.CDLL:
             i32, i32,                                   # last_only, n_threads
         ]
         lib.loom_cpu_forward_layers_hrq_m.restype = i32
+    if hasattr(lib, "loom_hrq_moe_cold_experts_pool"):
+        lib.loom_hrq_moe_cold_experts_pool.argtypes = [
+            vp,                                         # pool_ptr (nullable)
+            vp,                                         # x_f32
+            vp, vp, vp,                                 # cold_tok_ids, cold_expert_ids, cold_weights
+            i32,                                        # n_cold_jobs
+            vp, vp,                                     # gate_up_ptrs, gate_up_sc
+            vp, vp,                                     # down_ptrs, down_sc
+            vp, vp,                                     # signs_in, down_signs
+            i32, i32, i32, i32,                         # hrq_fmt, hidden_size, inter_size, act_kind
+            vp,                                         # out_f32
+        ]
+        lib.loom_hrq_moe_cold_experts_pool.restype = i32
 
     _LIB = lib
     return lib
@@ -1012,6 +1026,124 @@ def cpu_forward_layers_hrq_m(
     if rc != 0:
         raise RuntimeError(f"loom_cpu_forward_layers_hrq_m failed with status {rc}")
     return rc
+
+
+def hrq_moe_cold_experts_available() -> bool:
+    """Return True if libloom.so exports loom_hrq_moe_cold_experts_pool."""
+    return hrq_available() and _get_hrq_fn("loom_hrq_moe_cold_experts_pool") is not None
+
+
+def _to_ptr_table(
+    ptrs_or_arrays: np.ndarray | list[Any] | tuple[Any, ...],
+) -> tuple[np.ndarray, list[np.ndarray]]:
+    if isinstance(ptrs_or_arrays, np.ndarray) and ptrs_or_arrays.dtype in (
+        np.int64,
+        np.uint64,
+        np.intp,
+        np.uintp,
+    ):
+        return np.ascontiguousarray(ptrs_or_arrays, dtype=np.int64), []
+    keep: list[np.ndarray] = []
+    table = np.empty((len(ptrs_or_arrays),), dtype=np.int64)
+    for i, item in enumerate(ptrs_or_arrays):
+        if item is None:
+            table[i] = 0
+        elif isinstance(item, (int, np.integer)):
+            table[i] = int(item)
+        else:
+            c = np.ascontiguousarray(item)
+            keep.append(c)
+            table[i] = np_ptr(c)
+    return table, keep
+
+
+def hrq_moe_cold_experts_pool(
+    x_f32: np.ndarray,
+    cold_tok_ids: np.ndarray,
+    cold_expert_ids: np.ndarray,
+    cold_weights: np.ndarray,
+    gate_up_ptrs: np.ndarray | list[Any] | tuple[Any, ...],
+    gate_up_sc: np.ndarray | list[Any] | tuple[Any, ...],
+    down_ptrs: np.ndarray | list[Any] | tuple[Any, ...],
+    down_sc: np.ndarray | list[Any] | tuple[Any, ...],
+    signs_in: np.ndarray | None,
+    down_signs: np.ndarray | None,
+    hrq_fmt: int,
+    hidden_size: int,
+    inter_size: int,
+    act_kind: int = 0,
+    out_f32: np.ndarray | None = None,
+    pool_ptr: int = 0,
+) -> np.ndarray:
+    """Execute batched cold-expert HRQ MoE jobs on CpuThreadPool in deterministic PSR order."""
+    fn = _get_hrq_fn("loom_hrq_moe_cold_experts_pool")
+    if fn is None:
+        raise RuntimeError("libloom.so does not export loom_hrq_moe_cold_experts_pool")
+
+    x_c = np.ascontiguousarray(x_f32, dtype=np.float32)
+    is_1d = x_c.ndim == 1
+    batch_m = 1 if is_1d else int(x_c.shape[0])
+    tok_c = np.ascontiguousarray(cold_tok_ids, dtype=np.int32).reshape(-1)
+    exp_c = np.ascontiguousarray(cold_expert_ids, dtype=np.int32).reshape(-1)
+    wt_c = np.ascontiguousarray(cold_weights, dtype=np.float32).reshape(-1)
+    n_jobs = int(tok_c.shape[0])
+    if exp_c.shape[0] != n_jobs or wt_c.shape[0] != n_jobs:
+        raise ValueError(
+            f"cold job array length mismatch: tok={n_jobs}, expert={exp_c.shape[0]}, weight={wt_c.shape[0]}"
+        )
+
+    gu_p_tab, _keep_gup = _to_ptr_table(gate_up_ptrs)
+    gu_s_tab, _keep_gus = _to_ptr_table(gate_up_sc)
+    dn_p_tab, _keep_dnp = _to_ptr_table(down_ptrs)
+    dn_s_tab, _keep_dns = _to_ptr_table(down_sc)
+
+    if signs_in is not None:
+        sg_in_c = np.ascontiguousarray(signs_in, dtype=np.int8)
+        sg_in_ptr = np_ptr(sg_in_c)
+    else:
+        sg_in_c = None
+        sg_in_ptr = 0
+    if down_signs is not None:
+        sg_dn_c = np.ascontiguousarray(down_signs, dtype=np.int8)
+        sg_dn_ptr = np_ptr(sg_dn_c)
+    else:
+        sg_dn_c = None
+        sg_dn_ptr = 0
+
+    if out_f32 is None:
+        out = np.zeros((batch_m, int(hidden_size)), dtype=np.float32)
+    else:
+        out = out_f32
+
+    if n_jobs > 0:
+        rc = int(
+            fn(
+                int(pool_ptr),
+                np_ptr(x_c),
+                np_ptr(tok_c),
+                np_ptr(exp_c),
+                np_ptr(wt_c),
+                n_jobs,
+                np_ptr(gu_p_tab),
+                np_ptr(gu_s_tab),
+                np_ptr(dn_p_tab),
+                np_ptr(dn_s_tab),
+                sg_in_ptr,
+                sg_dn_ptr,
+                int(hrq_fmt),
+                int(hidden_size),
+                int(inter_size),
+                int(act_kind),
+                np_ptr(out),
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"loom_hrq_moe_cold_experts_pool failed with status {rc} "
+                f"(fmt={hrq_fmt}, jobs={n_jobs}, H={hidden_size}, I={inter_size}, act={act_kind})"
+            )
+    _ = (_keep_gup, _keep_gus, _keep_dnp, _keep_dns, sg_in_c, sg_dn_c)
+    return out[0] if (is_1d and out_f32 is None) else out
 
 
 

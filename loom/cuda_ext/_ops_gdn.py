@@ -410,8 +410,726 @@ def step_advance(
     )
 
 
+# ---------------------------------------------------------------------------
+# ReplaySSM + PACE + H2-GDN FP8 & Device-Side Spec Verify Ops (W1-3)
+# ---------------------------------------------------------------------------
+
+
+def _fwht_last_dim_gdn(x: torch.Tensor) -> torch.Tensor:
+    """Orthonormal Walsh-Hadamard transform along the last dimension (power-of-2)."""
+    n = int(x.shape[-1])
+    if n <= 1:
+        return x
+    y = x.to(torch.float32)
+    h = 1
+    while h < n:
+        y = y.reshape(*y.shape[:-1], -1, 2, h)
+        a = y[..., 0, :]
+        b = y[..., 1, :]
+        y = torch.stack([a + b, a - b], dim=-2).reshape(*x.shape)
+        h <<= 1
+    return y * (n ** -0.5)
+
+
+def _e4m3fn_quantize_f32(x: torch.Tensor) -> torch.Tensor:
+    """Exact software OCP E4M3FN float32 -> uint8 encoder (matches gdn_f32_to_e4m3fn)."""
+    xf = x.to(torch.float32)
+    nan_mask = torch.isnan(xf)
+    xf = torch.where(nan_mask, torch.zeros_like(xf), xf)
+    sign = torch.where(xf < 0.0, torch.full_like(xf, 0x80, dtype=torch.int32), torch.zeros_like(xf, dtype=torch.int32))
+    ax = xf.abs()
+
+    # Subnormal branch: ax < 2^-6
+    q_sub = torch.round(ax * 512.0).to(torch.int32)
+    sub_u8 = torch.where(q_sub >= 8, torch.full_like(q_sub, 0x08), q_sub.clamp(0, 7))
+
+    # Normal branch via IEEE-754 float32 bit extraction
+    ax_safe = ax.clamp(min=1.0 / 64.0, max=448.0)
+    bits = ax_safe.contiguous().view(torch.int32)
+    exp_f32 = ((bits >> 23) & 0xFF) - 127
+    frac = bits & 0x7FFFFF
+    mant = frac >> 20
+    rem = frac & 0xFFFFF
+    round_up = (rem > 0x80000) | ((rem == 0x80000) & ((mant & 1) != 0))
+    mant = mant + round_up.to(torch.int32)
+    carry = mant == 8
+    mant = torch.where(carry, torch.zeros_like(mant), mant)
+    exp_f32 = exp_f32 + carry.to(torch.int32)
+    exp4 = exp_f32 + 7
+    overflow = (exp4 > 15) | ((exp4 == 15) & (mant >= 7))
+    norm_u8 = torch.where(overflow, torch.full_like(exp4, 0x7E), (exp4 << 3) | mant)
+
+    mag_u8 = torch.where(ax >= 448.0, torch.full_like(norm_u8, 0x7E), torch.where(ax < (1.0 / 64.0), sub_u8, norm_u8))
+    out = (sign | mag_u8).to(torch.uint8)
+    return torch.where(nan_mask, torch.zeros_like(out), out)
+
+
+def _e4m3fn_dequantize_u8(u: torch.Tensor) -> torch.Tensor:
+    """Exact software OCP E4M3FN uint8 -> float32 decoder (matches gdn_e4m3fn_to_f32)."""
+    ui = u.to(torch.int32)
+    sign_neg = (ui & 0x80) != 0
+    exp4 = (ui >> 3) & 0x0F
+    mant = ui & 0x07
+
+    sub_val = mant.to(torch.float32) * (1.0 / 512.0)
+    is_nan = (exp4 == 15) & (mant == 7)
+    exp_safe = torch.where((exp4 == 0) | is_nan, torch.ones_like(exp4), exp4)
+    f32_bits = ((exp_safe + 120) << 23) | (mant << 20)
+    norm_val = f32_bits.contiguous().view(torch.float32)
+    mag = torch.where(is_nan, torch.zeros_like(sub_val), torch.where(exp4 == 0, sub_val, norm_val))
+    return torch.where(sign_neg, -mag, mag)
+
+
+def e4m3fn_quantize_rows(
+    x: torch.Tensor,
+    pace_clip_alpha: float = 0.0,
+    last_decay: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-row PACE-clipped E4M3FN quantization on last dim. Returns (q_u8, row_scale)."""
+    xf = x.to(torch.float32)
+    if pace_clip_alpha > 0.0:
+        xf = xf.clamp(-float(pace_clip_alpha), float(pace_clip_alpha))
+        row_amax = xf.abs().amax(dim=-1)
+    else:
+        row_rms = (xf * xf).mean(dim=-1).sqrt()
+        clip_lim = (row_rms * (5.0 + 3.0 * float(last_decay))).clamp_min(1e-6)
+        xf = xf.clamp(-clip_lim.unsqueeze(-1), clip_lim.unsqueeze(-1))
+        row_amax = xf.abs().amax(dim=-1)
+    row_scale = torch.where(row_amax > 1e-12, row_amax * (1.0 / 448.0), torch.ones_like(row_amax))
+    inv_scale = torch.where(row_amax > 1e-12, 448.0 / row_amax.clamp_min(1e-12), torch.zeros_like(row_amax))
+    q_u8 = _e4m3fn_quantize_f32(xf * inv_scale.unsqueeze(-1))
+    return q_u8, row_scale
+
+
+def e4m3fn_dequantize_rows(q_u8: torch.Tensor, row_scale: torch.Tensor) -> torch.Tensor:
+    """Dequantize per-row E4M3FN uint8 tensor back to float32."""
+    return _e4m3fn_dequantize_u8(q_u8) * row_scale.to(torch.float32).unsqueeze(-1)
+
+
+def gdn_state_to_h2_fp8(
+    state_f32: torch.Tensor,
+    pace_clip_alpha: float = 0.0,
+    last_decay: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Conjugate FP32 GDN state S [B, H_v, D, D] to H_D S H_D and quantize to per-row E4M3FN."""
+    # H S H: FWHT along last dim (right multiply by H), transpose, FWHT along last dim, transpose back.
+    s_hat = _fwht_last_dim_gdn(_fwht_last_dim_gdn(state_f32.to(torch.float32)).transpose(-1, -2)).transpose(-1, -2)
+    return e4m3fn_quantize_rows(s_hat, pace_clip_alpha=pace_clip_alpha, last_decay=last_decay)
+
+
+def gdn_state_from_h2_fp8(
+    state_fp8: torch.Tensor,
+    state_row_scale: torch.Tensor,
+) -> torch.Tensor:
+    """Dequantize and un-conjugate H_D-basis E4M3FN state back to standard FP32 GDN state."""
+    s_hat = e4m3fn_dequantize_rows(state_fp8, state_row_scale)
+    return _fwht_last_dim_gdn(_fwht_last_dim_gdn(s_hat).transpose(-1, -2)).transpose(-1, -2)
+
+
+def _dice_splitmix64_u01(seed: int, idx: torch.Tensor) -> torch.Tensor:
+    """Bit-identical Python/PyTorch counterpart to gdn_dice_u01 in loom_gdn.cu."""
+    z = (idx.to(torch.int64) + int(seed)) ^ 0x517CC1B727220A95
+    z = (z ^ ((z >> 30) & 0x3FFFFFFFF)) * 0x1CE4E5B958476D1D
+    z = (z ^ ((z >> 27) & 0x1FFFFFFFFF)) * 0x2545F4914F6CDD1D
+    z = z ^ ((z >> 31) & 0x1FFFFFFFF)
+    mant = (z & 0xFFFFFF).to(torch.float32)
+    return (mant + 0.5) * (1.0 / 16777216.0)
+
+
+def gdn_replay_fold_h2_fp8_ref(
+    tape_qkv: torch.Tensor,
+    tape_a: torch.Tensor,
+    tape_b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    state_fp8: torch.Tensor,
+    state_row_scale: torch.Tensor,
+    tape_len_t: torch.Tensor,
+    num_k_heads: int,
+    num_v_heads: int,
+    pace_clip_alpha: float = 0.0,
+) -> None:
+    """Pure-PyTorch reference matching loom_cuda_gdn_replay_fold_h2_fp8."""
+    bs_sz = int(state_fp8.shape[0])
+    head_dim = int(state_fp8.shape[2])
+    key_dim = int(num_k_heads) * head_dim
+    val_dim = int(num_v_heads) * head_dim
+    rep = int(num_v_heads) // int(num_k_heads)
+    tape_cap = int(tape_qkv.shape[1])
+    neg_exp_alog = -A_log.to(torch.float32).exp()
+    dt_f32 = dt_bias.to(torch.float32)
+
+    for b in range(bs_sz):
+        w_valid = int(tape_len_t[b].item())
+        if w_valid <= 0:
+            continue
+        w_valid = min(w_valid, tape_cap)
+        s_hat = e4m3fn_dequantize_rows(state_fp8[b], state_row_scale[b])  # [H_v, D, D]
+        last_decay = torch.ones((num_v_heads,), dtype=torch.float32, device=s_hat.device)
+        for t in range(w_valid):
+            tok_qkv = tape_qkv[b, t].to(torch.float32)
+            _, k_raw, v_raw = torch.split(tok_qkv, [key_dim, key_dim, val_dim], dim=-1)
+            k = k_raw.view(num_k_heads, head_dim).repeat_interleave(rep, dim=0)
+            v = v_raw.view(num_v_heads, head_dim)
+            k = k * torch.rsqrt((k * k).sum(dim=-1, keepdim=True) + 1e-6)
+            k_hat = _fwht_last_dim_gdn(k)
+            v_hat = _fwht_last_dim_gdn(v)
+            a_v = tape_a[b, t].to(torch.float32)
+            b_v = tape_b[b, t].to(torch.float32)
+            decay = (neg_exp_alog * torch.nn.functional.softplus(a_v + dt_f32)).exp()
+            beta = torch.sigmoid(b_v)
+            last_decay = decay
+            s_hat = s_hat * decay[:, None, None]
+            kv_mem = (s_hat * k_hat.unsqueeze(-1)).sum(dim=-2)
+            delta = (v_hat - kv_mem) * beta.unsqueeze(-1)
+            s_hat = s_hat + k_hat.unsqueeze(-1) * delta.unsqueeze(-2)
+        for hv in range(num_v_heads):
+            q_u8, rsc = e4m3fn_quantize_rows(
+                s_hat[hv],
+                pace_clip_alpha=pace_clip_alpha,
+                last_decay=float(last_decay[hv].item()),
+            )
+            state_fp8[b, hv].copy_(q_u8)
+            state_row_scale[b, hv].copy_(rsc)
+
+
+def gdn_tree_verify_ref(
+    qkv_tree: torch.Tensor,
+    z_tree: torch.Tensor,
+    a_tree: torch.Tensor,
+    b_tree: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    norm_w: torch.Tensor,
+    state_ckpt: torch.Tensor,
+    state_row_scale_opt: Optional[torch.Tensor],
+    tape_qkv: torch.Tensor,
+    tape_a: torch.Tensor,
+    tape_b: torch.Tensor,
+    tape_len_t: torch.Tensor,
+    parent_idx_t: torch.Tensor,
+    out_signs: Optional[torch.Tensor],
+    num_k_heads: int,
+    num_v_heads: int,
+    subspace_dim: int,
+    norm_eps: float,
+    return_float: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
+    """Pure-PyTorch read-only ReplaySSM tree-verify reference (FP32 or H2-FP8 checkpoint)."""
+    bs_sz = int(state_ckpt.shape[0])
+    m_tok = int(qkv_tree.shape[1])
+    head_k_dim = int(state_ckpt.shape[2])
+    head_v_dim = int(state_ckpt.shape[3])
+    key_dim = int(num_k_heads) * head_k_dim
+    val_dim = int(num_v_heads) * head_v_dim
+    rep = int(num_v_heads) // int(num_k_heads)
+    is_h2_fp8 = state_ckpt.element_size() == 1
+    neg_exp_alog = -A_log.to(torch.float32).exp()
+    dt_f32 = dt_bias.to(torch.float32)
+    nw_f32 = norm_w.to(torch.float32)
+    parents = [int(p) for p in parent_idx_t.detach().cpu().tolist()]
+
+    def _step(
+        s_in: torch.Tensor,
+        qkv_row: torch.Tensor,
+        a_row: torch.Tensor,
+        b_row: torch.Tensor,
+        z_row: Optional[torch.Tensor],
+        emit: bool,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        q_raw, k_raw, v_raw = torch.split(qkv_row.to(torch.float32), [key_dim, key_dim, val_dim], dim=-1)
+        q = q_raw.view(num_k_heads, head_k_dim).repeat_interleave(rep, dim=0)
+        k = k_raw.view(num_k_heads, head_k_dim).repeat_interleave(rep, dim=0)
+        v = v_raw.view(num_v_heads, head_v_dim)
+        q = q * torch.rsqrt((q * q).sum(dim=-1, keepdim=True) + 1e-6) * (head_k_dim ** -0.5)
+        k = k * torch.rsqrt((k * k).sum(dim=-1, keepdim=True) + 1e-6)
+        if is_h2_fp8:
+            k = _fwht_last_dim_gdn(k)
+            v = _fwht_last_dim_gdn(v)
+            if emit:
+                q = _fwht_last_dim_gdn(q)
+        decay = (neg_exp_alog * torch.nn.functional.softplus(a_row.to(torch.float32) + dt_f32)).exp()
+        beta = torch.sigmoid(b_row.to(torch.float32))
+        s_new = s_in * decay[:, None, None]
+        kv_mem = (s_new * k.unsqueeze(-1)).sum(dim=-2)
+        delta = (v - kv_mem) * beta.unsqueeze(-1)
+        s_new = s_new + k.unsqueeze(-1) * delta.unsqueeze(-2)
+        if not emit:
+            return s_new, None
+        out = (s_new * q.unsqueeze(-1)).sum(dim=-2)
+        if is_h2_fp8:
+            out = _fwht_last_dim_gdn(out)
+        out = out * torch.rsqrt((out * out).mean(dim=-1, keepdim=True) + float(norm_eps))
+        assert z_row is not None
+        z_v = z_row.to(torch.float32).view(num_v_heads, head_v_dim)
+        out = out * nw_f32 * torch.nn.functional.silu(z_v)
+        return s_new, out.reshape(val_dim)
+
+    out_f32 = torch.empty((bs_sz, m_tok, val_dim), dtype=torch.float32, device=qkv_tree.device)
+    tape_cap = int(tape_qkv.shape[1]) if (tape_qkv is not None and tape_qkv.ndim == 3) else 0
+
+    for b in range(bs_sz):
+        if is_h2_fp8:
+            assert state_row_scale_opt is not None
+            s_root = e4m3fn_dequantize_rows(state_ckpt[b], state_row_scale_opt[b])
+        else:
+            s_root = state_ckpt[b].to(torch.float32).clone()
+        w_valid = int(tape_len_t[b].item()) if (tape_len_t is not None and tape_cap > 0) else 0
+        w_valid = max(0, min(w_valid, tape_cap))
+        for t in range(w_valid):
+            s_root, _ = _step(s_root, tape_qkv[b, t], tape_a[b, t], tape_b[b, t], None, False)
+
+        # Keep tree node states locally in Python (zero writes to state_ckpt!).
+        node_states: list[torch.Tensor] = []
+        for m in range(m_tok):
+            p = parents[m]
+            s_parent = s_root if p < 0 else node_states[p]
+            s_m, o_m = _step(s_parent, qkv_tree[b, m], a_tree[b, m], b_tree[b, m], z_tree[b, m], True)
+            assert o_m is not None
+            node_states.append(s_m)
+            out_f32[b, m].copy_(o_m)
+
+    if return_float or out_signs is None:
+        return out_f32.to(qkv_tree.dtype)
+
+    n_groups = val_dim // int(subspace_dim)
+    signed = out_f32 * out_signs[:val_dim].to(torch.float32).view(1, 1, val_dim)
+    rot = _fwht_last_dim_gdn(signed.view(bs_sz, m_tok, n_groups, int(subspace_dim)))
+    amax = rot.abs().amax(dim=-1)
+    out_sc = torch.where(amax > 1e-8, amax * (1.0 / 127.0), torch.ones_like(amax))
+    inv_sc = torch.where(amax > 1e-8, 127.0 / amax.clamp_min(1e-8), torch.zeros_like(amax))
+    out_i8 = torch.round(rot * inv_sc.unsqueeze(-1)).clamp(-127, 127).to(torch.int8).view(bs_sz, m_tok, val_dim)
+    return out_i8, out_sc
+
+
+def spec_verify_and_advance_ref(
+    draft_tokens: torch.Tensor,
+    target_logits_or_toks: torch.Tensor,
+    draft_probs_opt: Optional[torch.Tensor],
+    dice_seeds_i64: Optional[torch.Tensor],
+    pos_t: torch.Tensor,
+    seq_len_t: torch.Tensor,
+    tape_len_t: Optional[torch.Tensor],
+    out_accepted_toks: torch.Tensor,
+    out_n_accepted: torch.Tensor,
+    temperature: float,
+) -> None:
+    """Pure-PyTorch reference matching loom_cuda_spec_verify_and_advance."""
+    bs_sz, k_draft = int(draft_tokens.shape[0]), int(draft_tokens.shape[1])
+    out_stride = int(out_accepted_toks.shape[1])
+    has_logits = target_logits_or_toks.ndim == 3
+    n_target = int(target_logits_or_toks.shape[1])
+    has_dprobs = draft_probs_opt is not None and draft_probs_opt.numel() >= bs_sz * k_draft
+    has_seeds = dice_seeds_i64 is not None and dice_seeds_i64.numel() > 0
+    seeds_stride = int(dice_seeds_i64.shape[1]) if (has_seeds and dice_seeds_i64.ndim >= 2) else 1
+
+    for b in range(bs_sz):
+        d_row = draft_tokens[b]
+        n_acc = 0
+        bonus_tok = -1
+        if not has_logits:
+            t_row = target_logits_or_toks[b]
+            while n_acc < k_draft and n_acc < n_target and int(d_row[n_acc].item()) == int(t_row[n_acc].item()):
+                n_acc += 1
+            bonus_tok = int(t_row[n_acc].item()) if n_acc < n_target else -1
+        elif temperature <= 0.0 or not has_dprobs:
+            vocab = int(target_logits_or_toks.shape[2])
+            idx_v = torch.arange(vocab, dtype=torch.int64, device=target_logits_or_toks.device)
+            tgt_toks: list[int] = []
+            for pos_i in range(n_target):
+                row_l = target_logits_or_toks[b, pos_i].to(torch.float32)
+                if temperature > 0.0:
+                    seed_i = (
+                        int(dice_seeds_i64[b, min(pos_i, seeds_stride - 1)].item())
+                        if has_seeds
+                        else (pos_i + 1)
+                    )
+                    u = _dice_splitmix64_u01(seed_i, idx_v)
+                    g = -torch.log(-torch.log(u))
+                    row_l = row_l / float(temperature) + g
+                tgt_toks.append(int(torch.argmax(row_l).item()))
+            while n_acc < k_draft and n_acc < n_target and int(d_row[n_acc].item()) == tgt_toks[n_acc]:
+                n_acc += 1
+            bonus_tok = tgt_toks[n_acc] if n_acc < n_target else -1
+        else:
+            vocab = int(target_logits_or_toks.shape[2])
+            idx_v = torch.arange(vocab, dtype=torch.int64, device=target_logits_or_toks.device)
+            q_row = draft_probs_opt[b].to(torch.float32)
+            for pos_i in range(min(k_draft, n_target)):
+                probs = torch.softmax(target_logits_or_toks[b, pos_i].to(torch.float32) / float(temperature), dim=-1)
+                d_tok = int(d_row[pos_i].item())
+                p_d = float(probs[d_tok].item()) if 0 <= d_tok < vocab else 0.0
+                q_d = float(q_row[pos_i].item())
+                seed_i = (
+                    int(dice_seeds_i64[b, min(pos_i, seeds_stride - 1)].item())
+                    if has_seeds
+                    else (pos_i + 1)
+                )
+                u = float(_dice_splitmix64_u01(seed_i, torch.tensor([-1], dtype=torch.int64, device=probs.device)).item())
+                if q_d > 0.0 and (u * q_d < p_d):
+                    n_acc += 1
+                else:
+                    break
+            if n_acc < n_target:
+                probs = torch.softmax(target_logits_or_toks[b, n_acc].to(torch.float32) / float(temperature), dim=-1)
+                if n_acc < k_draft:
+                    rej_tok = int(d_row[n_acc].item())
+                    if 0 <= rej_tok < vocab:
+                        probs = probs.clone()
+                        probs[rej_tok] = max(0.0, float(probs[rej_tok].item()) - float(q_row[n_acc].item()))
+                base_seed = (
+                    int(dice_seeds_i64[b, min(n_acc, seeds_stride - 1)].item())
+                    if has_seeds
+                    else (n_acc + 1)
+                )
+                sample_seed = base_seed ^ 0x4B1D3F5A7C9E2013
+                u = _dice_splitmix64_u01(sample_seed, idx_v)
+                g = -torch.log(-torch.log(u))
+                scores = torch.where(probs > 1e-30, torch.log(probs.clamp_min(1e-30)) + g, -1e30 + g)
+                bonus_tok = int(torch.argmax(scores).item())
+
+        n_emitted = (n_acc + 1) if n_acc < n_target else n_target
+        out_accepted_toks[b].fill_(-1)
+        if n_acc > 0:
+            out_accepted_toks[b, : min(n_acc, out_stride)].copy_(d_row[: min(n_acc, out_stride)])
+        if n_acc < n_target and n_acc < out_stride:
+            out_accepted_toks[b, n_acc] = bonus_tok
+        out_n_accepted[b] = n_acc
+        pos_t[b] = pos_t[b] + n_emitted
+        seq_len_t[b] = seq_len_t[b] + n_emitted
+        if tape_len_t is not None and tape_len_t.numel() > b:
+            tape_len_t[b] = tape_len_t[b] + n_emitted
+
+
+@torch.library.custom_op(
+    "loom::gdn_replay_fold_h2_fp8",
+    mutates_args=("state_fp8", "state_row_scale"),
+)
+def _op_gdn_replay_fold_h2_fp8(
+    tape_qkv: torch.Tensor,
+    tape_a: torch.Tensor,
+    tape_b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    state_fp8: torch.Tensor,
+    state_row_scale: torch.Tensor,
+    tape_len_t: torch.Tensor,
+    num_k_heads: int,
+    num_v_heads: int,
+    pace_clip_alpha: float,
+) -> None:
+    ext = get_cuda_ext()
+    ext.loom_cuda_gdn_replay_fold_h2_fp8(
+        tape_qkv,
+        tape_a,
+        tape_b,
+        A_log,
+        dt_bias,
+        state_fp8,
+        state_row_scale,
+        tape_len_t,
+        int(num_k_heads),
+        int(num_v_heads),
+        float(pace_clip_alpha),
+    )
+
+
+@_op_gdn_replay_fold_h2_fp8.register_fake
+def _fake_gdn_replay_fold_h2_fp8(
+    tape_qkv: torch.Tensor,
+    tape_a: torch.Tensor,
+    tape_b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    state_fp8: torch.Tensor,
+    state_row_scale: torch.Tensor,
+    tape_len_t: torch.Tensor,
+    num_k_heads: int,
+    num_v_heads: int,
+    pace_clip_alpha: float,
+) -> None:
+    return None
+
+
+@torch.library.custom_op("loom::gdn_tree_verify_fwht_i8", mutates_args=())
+def _op_gdn_tree_verify_fwht_i8(
+    qkv_tree: torch.Tensor,
+    z_tree: torch.Tensor,
+    a_tree: torch.Tensor,
+    b_tree: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    norm_w: torch.Tensor,
+    state_ckpt: torch.Tensor,
+    state_row_scale_opt: Optional[torch.Tensor],
+    tape_qkv: torch.Tensor,
+    tape_a: torch.Tensor,
+    tape_b: torch.Tensor,
+    tape_len_t: torch.Tensor,
+    parent_idx_t: torch.Tensor,
+    out_signs: torch.Tensor,
+    num_k_heads: int,
+    num_v_heads: int,
+    subspace_dim: int,
+    norm_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    ext = get_cuda_ext()
+    out_i8, out_sc = ext.loom_cuda_gdn_tree_verify_fwht_i8(
+        qkv_tree,
+        z_tree,
+        a_tree,
+        b_tree,
+        A_log,
+        dt_bias,
+        norm_w,
+        state_ckpt,
+        state_row_scale_opt,
+        tape_qkv,
+        tape_a,
+        tape_b,
+        tape_len_t,
+        parent_idx_t,
+        out_signs,
+        int(num_k_heads),
+        int(num_v_heads),
+        int(subspace_dim),
+        float(norm_eps),
+    )
+    return out_i8, out_sc
+
+
+@_op_gdn_tree_verify_fwht_i8.register_fake
+def _fake_gdn_tree_verify_fwht_i8(
+    qkv_tree: torch.Tensor,
+    z_tree: torch.Tensor,
+    a_tree: torch.Tensor,
+    b_tree: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    norm_w: torch.Tensor,
+    state_ckpt: torch.Tensor,
+    state_row_scale_opt: Optional[torch.Tensor],
+    tape_qkv: torch.Tensor,
+    tape_a: torch.Tensor,
+    tape_b: torch.Tensor,
+    tape_len_t: torch.Tensor,
+    parent_idx_t: torch.Tensor,
+    out_signs: torch.Tensor,
+    num_k_heads: int,
+    num_v_heads: int,
+    subspace_dim: int,
+    norm_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    val_dim = int(num_v_heads) * 128
+    n_groups = val_dim // int(subspace_dim)
+    return (
+        torch.empty((state_ckpt.shape[0], qkv_tree.shape[1], val_dim), dtype=torch.int8, device=qkv_tree.device),
+        torch.empty((state_ckpt.shape[0], qkv_tree.shape[1], n_groups), dtype=torch.float32, device=qkv_tree.device),
+    )
+
+
+def gdn_replay_fold_h2_fp8(
+    tape_qkv: torch.Tensor,
+    tape_a: torch.Tensor,
+    tape_b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    state_fp8: torch.Tensor,
+    state_row_scale: torch.Tensor,
+    tape_len_t: torch.Tensor,
+    num_k_heads: int,
+    num_v_heads: int,
+    pace_clip_alpha: float = 0.0,
+) -> None:
+    """ReplaySSM + PACE + H2-GDN FP8 checkpoint fold (CUDA kernel or CPU reference)."""
+    if not state_fp8.is_cuda:
+        gdn_replay_fold_h2_fp8_ref(
+            tape_qkv,
+            tape_a,
+            tape_b,
+            A_log,
+            dt_bias,
+            state_fp8,
+            state_row_scale,
+            tape_len_t,
+            int(num_k_heads),
+            int(num_v_heads),
+            float(pace_clip_alpha),
+        )
+        return
+    if _use_direct_ext():
+        get_cuda_ext().loom_cuda_gdn_replay_fold_h2_fp8(
+            tape_qkv,
+            tape_a,
+            tape_b,
+            A_log,
+            dt_bias,
+            state_fp8,
+            state_row_scale,
+            tape_len_t,
+            int(num_k_heads),
+            int(num_v_heads),
+            float(pace_clip_alpha),
+        )
+        return
+    torch.ops.loom.gdn_replay_fold_h2_fp8(
+        tape_qkv,
+        tape_a,
+        tape_b,
+        A_log,
+        dt_bias,
+        state_fp8,
+        state_row_scale,
+        tape_len_t,
+        int(num_k_heads),
+        int(num_v_heads),
+        float(pace_clip_alpha),
+    )
+
+
+def gdn_tree_verify_fwht_i8(
+    qkv_tree: torch.Tensor,
+    z_tree: torch.Tensor,
+    a_tree: torch.Tensor,
+    b_tree: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    norm_w: torch.Tensor,
+    state_ckpt: torch.Tensor,
+    state_row_scale_opt: Optional[torch.Tensor],
+    tape_qkv: torch.Tensor,
+    tape_a: torch.Tensor,
+    tape_b: torch.Tensor,
+    tape_len_t: torch.Tensor,
+    parent_idx_t: torch.Tensor,
+    out_signs: torch.Tensor,
+    num_k_heads: int,
+    num_v_heads: int,
+    subspace_dim: int,
+    norm_eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Read-only ReplaySSM tree-verify forward emitting [B, M, val_dim] FWHT-int8 outputs."""
+    if not state_ckpt.is_cuda:
+        res = gdn_tree_verify_ref(
+            qkv_tree,
+            z_tree,
+            a_tree,
+            b_tree,
+            A_log,
+            dt_bias,
+            norm_w,
+            state_ckpt,
+            state_row_scale_opt,
+            tape_qkv,
+            tape_a,
+            tape_b,
+            tape_len_t,
+            parent_idx_t,
+            out_signs,
+            int(num_k_heads),
+            int(num_v_heads),
+            int(subspace_dim),
+            float(norm_eps),
+            return_float=False,
+        )
+        assert isinstance(res, tuple)
+        return res
+    if _use_direct_ext():
+        out_i8, out_sc = get_cuda_ext().loom_cuda_gdn_tree_verify_fwht_i8(
+            qkv_tree,
+            z_tree,
+            a_tree,
+            b_tree,
+            A_log,
+            dt_bias,
+            norm_w,
+            state_ckpt,
+            state_row_scale_opt,
+            tape_qkv,
+            tape_a,
+            tape_b,
+            tape_len_t,
+            parent_idx_t,
+            out_signs,
+            int(num_k_heads),
+            int(num_v_heads),
+            int(subspace_dim),
+            float(norm_eps),
+        )
+        return out_i8, out_sc
+    return torch.ops.loom.gdn_tree_verify_fwht_i8(
+        qkv_tree,
+        z_tree,
+        a_tree,
+        b_tree,
+        A_log,
+        dt_bias,
+        norm_w,
+        state_ckpt,
+        state_row_scale_opt,
+        tape_qkv,
+        tape_a,
+        tape_b,
+        tape_len_t,
+        parent_idx_t,
+        out_signs,
+        int(num_k_heads),
+        int(num_v_heads),
+        int(subspace_dim),
+        float(norm_eps),
+    )
+
+
+def spec_verify_and_advance(
+    draft_tokens: torch.Tensor,
+    target_logits_or_toks: torch.Tensor,
+    draft_probs_opt: Optional[torch.Tensor],
+    dice_seeds_i64: Optional[torch.Tensor],
+    pos_t: torch.Tensor,
+    seq_len_t: torch.Tensor,
+    tape_len_t: Optional[torch.Tensor],
+    out_accepted_toks: torch.Tensor,
+    out_n_accepted: torch.Tensor,
+    temperature: float = 0.0,
+) -> None:
+    """CUDA-Graph-safe device-side greedy/DICE verify and in-place pos/seq/tape advance."""
+    if not draft_tokens.is_cuda:
+        spec_verify_and_advance_ref(
+            draft_tokens,
+            target_logits_or_toks,
+            draft_probs_opt,
+            dice_seeds_i64,
+            pos_t,
+            seq_len_t,
+            tape_len_t,
+            out_accepted_toks,
+            out_n_accepted,
+            float(temperature),
+        )
+        return
+    ext = get_cuda_ext()
+    empty_f32 = torch.empty((0,), dtype=torch.float32, device=draft_tokens.device)
+    empty_i64 = torch.empty((0,), dtype=torch.int64, device=draft_tokens.device)
+    empty_i32 = torch.empty((0,), dtype=torch.int32, device=draft_tokens.device)
+    ext.loom_cuda_spec_verify_and_advance(
+        draft_tokens,
+        target_logits_or_toks,
+        draft_probs_opt if draft_probs_opt is not None else empty_f32,
+        dice_seeds_i64 if dice_seeds_i64 is not None else empty_i64,
+        pos_t,
+        seq_len_t,
+        tape_len_t if tape_len_t is not None else empty_i32,
+        out_accepted_toks,
+        out_n_accepted,
+        float(temperature),
+    )
+
+
 # Direct C++-name aliases for callers matching kernel names verbatim
 loom_cuda_conv1d_gdn_decode_step_fwht_i8 = conv1d_gdn_decode_step_fwht_i8
 loom_cuda_bf16_skinny_gemv = bf16_skinny_gemv
 loom_cuda_step_advance = step_advance
 loom_cuda_gdn_prefill_chunk = gdn_prefill_chunk
+loom_cuda_gdn_replay_fold_h2_fp8 = gdn_replay_fold_h2_fp8
+loom_cuda_gdn_tree_verify_fwht_i8 = gdn_tree_verify_fwht_i8
+loom_cuda_spec_verify_and_advance = spec_verify_and_advance

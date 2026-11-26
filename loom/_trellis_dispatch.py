@@ -27,12 +27,30 @@ def _parse_dp4a_bits(raw: str) -> frozenset[int]:
 
 _USE_GEMV_V1: bool = os.environ.get("LOOM_USE_GEMV_V1", "").strip() == "1"
 _USE_GEMV_V2: bool = os.environ.get("LOOM_USE_GEMV_V2", "").strip() == "1"
+_USE_TC_V3: bool = os.environ.get("LOOM_USE_TC_V3", "").strip() == "1"
+_USE_NVFP4_SM120A: bool = os.environ.get("LOOM_USE_NVFP4_SM120A", "").strip() == "1"
+_DETERMINISTIC_GEMM: bool = os.environ.get("LOOM_DETERMINISTIC", "").strip() == "1"
 _DP4A_BITS: frozenset[int] = _parse_dp4a_bits(os.environ.get("LOOM_GEMV_DP4A", "1"))
 
 _GEMV_CFG_CACHE: dict[tuple[int, int, int, int, int, int, int, str], torch.Tensor] = {}
 _DECODE_SCRATCH: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 _PREFILL_CHUNK_TILES = 32768
 _STATE_VALS_CACHE: dict[tuple[int, int, int, int, int, str], torch.Tensor] = {}
+
+
+def quantize_rotated_group_i8(
+    x_rot2d: torch.Tensor,
+    subspace_dim: int = _DEFAULT_SUBSPACE_DIM,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-group symmetric INT8 quantization of [M, padded_in] FWHT-rotated activations."""
+    batch_m, padded_in = int(x_rot2d.shape[0]), int(x_rot2d.shape[1])
+    n_groups = padded_in // subspace_dim
+    xg = x_rot2d.reshape(batch_m, n_groups, subspace_dim)
+    amax = xg.abs().amax(dim=-1, keepdim=True)
+    scales = torch.where(amax > 1e-8, amax * (1.0 / 127.0), torch.ones_like(amax))
+    inv_scales = torch.where(amax > 1e-8, 127.0 / amax.clamp(min=1e-8), torch.zeros_like(amax))
+    xq = torch.round(xg * inv_scales).clamp(-127.0, 127.0).to(torch.int8)
+    return xq.reshape(batch_m, padded_in).contiguous(), scales.squeeze(-1).contiguous()
 
 
 def _get_gemv_cfg(
@@ -513,11 +531,14 @@ def trellis_linear_rotated_fwd(
     allow_fast_cuda_gemv: bool = True,
     force_v1_cuda_gemv: bool = False,
     row_chunk: int = 64,
+    use_nvfp4_sm120a: bool | None = None,
+    deterministic: bool | None = None,
 ) -> torch.Tensor:
     """Unified 4-way rotated-space CPTC-TQIR forward dispatch.
 
     Routes across:
-      1. CUDA C++ extension (v1/v2/v3/TC/DP4A) for M <= 16 inference or v1 FP32 grad path.
+      1. CUDA C++ extension (v3/DP4A for M=1, T2TC IMMA/NVFP4 GEMM for all M >= 2,
+         or v1 FP32 grad path).
       2. MAX CustomOpLibrary GPU kernels (prefill tile decode, GEMV M1, generic linear).
       3. Mojo C-ABI libloom.so chunked tile decode on CPU.
       4. PyTorch on-device chunked fallback for arbitrary devices or IH4 poly-ALU weights.
@@ -561,12 +582,8 @@ def trellis_linear_rotated_fwd(
                     out = out + bias.to(out.dtype)
                 return out
 
-            if (
-                allow_fast_cuda_gemv
-                and (not torch.is_grad_enabled() or not x_rot.requires_grad)
-                and batch_m <= 16
-            ):
-                if _USE_GEMV_V1:
+            if allow_fast_cuda_gemv and (not torch.is_grad_enabled() or not x_rot.requires_grad):
+                if _USE_GEMV_V1 and batch_m <= 16:
                     y = cuda_ext.trellis_gemv(
                         x_rot2d,
                         packed,
@@ -581,7 +598,7 @@ def trellis_linear_rotated_fwd(
                         subspace_dim,
                         out_dtype=target_dtype,
                     )
-                elif _USE_GEMV_V2:
+                elif _USE_GEMV_V2 and batch_m <= 16:
                     gemv_fn = (
                         cuda_ext.trellis_gemv_v2 if batch_m == 1 else cuda_ext.trellis_gemv_tc
                     )
@@ -642,7 +659,7 @@ def trellis_linear_rotated_fwd(
                             out_dtype=target_dtype,
                             poly_alu=is_poly_cuda,
                         )
-                else:
+                elif _USE_TC_V3 and batch_m <= 16:
                     y = cuda_ext.trellis_gemv_tc_v3(
                         x_rot2d,
                         packed,
@@ -656,6 +673,34 @@ def trellis_linear_rotated_fwd(
                         a1,
                         subspace_dim,
                         out_dtype=target_dtype,
+                    )
+                else:
+                    x_i8, x_sc = quantize_rotated_group_i8(x_rot2d, subspace_dim=subspace_dim)
+                    t2tc_fn = getattr(
+                        cuda_ext, "trellis_gemm_t2tc", cuda_ext._ops_gemv.trellis_gemm_t2tc
+                    )
+                    eff_nvfp4 = (
+                        _USE_NVFP4_SM120A if use_nvfp4_sm120a is None else bool(use_nvfp4_sm120a)
+                    )
+                    eff_det = (
+                        _DETERMINISTIC_GEMM if deterministic is None else bool(deterministic)
+                    )
+                    y = t2tc_fn(
+                        x_i8,
+                        x_sc,
+                        packed,
+                        tile_scales,
+                        lut_f32,
+                        out_features,
+                        padded_in,
+                        bits,
+                        trellis_depth,
+                        a0,
+                        a1,
+                        subspace_dim=subspace_dim,
+                        out_dtype=target_dtype,
+                        use_nvfp4_sm120a=eff_nvfp4,
+                        deterministic=eff_det,
                     )
                 out = y.reshape(*orig_shape[:-1], out_features)
                 if bias is not None:

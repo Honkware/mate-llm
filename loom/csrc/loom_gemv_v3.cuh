@@ -131,7 +131,11 @@ __device__ __forceinline__ uint32_t v3_ldg_nc_u32(const uint32_t* __restrict__ p
 }
 
 __device__ __forceinline__ uint32_t v3_ldg_weight_na_u32(const uint32_t* __restrict__ ptr) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    uint32_t out;
+    asm("ld.global.nc.L1::no_allocate.L2::256B.u32 %0, [%1];\n" : "=r"(out) : "l"(ptr));
+    return out;
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint32_t out;
     asm("ld.global.nc.L1::no_allocate.u32 %0, [%1];\n" : "=r"(out) : "l"(ptr));
     return out;
@@ -145,7 +149,13 @@ __device__ __forceinline__ uint32_t v3_ldg_weight_na_u32(const uint32_t* __restr
 }
 
 __device__ __forceinline__ uint2 v3_ldg_weight_na_u2(const uint2* __restrict__ ptr) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    uint2 out;
+    asm("ld.global.nc.L1::no_allocate.L2::256B.v2.u32 {%0, %1}, [%2];\n"
+        : "=r"(out.x), "=r"(out.y)
+        : "l"(ptr));
+    return out;
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint2 out;
     asm("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];\n"
         : "=r"(out.x), "=r"(out.y)
@@ -163,7 +173,13 @@ __device__ __forceinline__ uint2 v3_ldg_weight_na_u2(const uint2* __restrict__ p
 }
 
 __device__ __forceinline__ uint4 v3_ldg_weight_na_u4(const uint4* __restrict__ ptr) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    uint4 out;
+    asm("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+        : "l"(ptr));
+    return out;
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint4 out;
     asm("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];\n"
         : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
@@ -5877,6 +5893,2267 @@ std::tuple<torch::Tensor, torch::Tensor> loom_cuda_bhsd_to_fwht_i8(
     }
 
     return {x_i8, x_sc};
+}
+
+// ===========================================================================
+// Kernel 5: loom_cuda_trellis_gemm_t2tc
+//   - Direct-to-register Trellis-to-TensorCore GEMM for all M >= 1 (M >= 2
+//     primary path, removing the batch_m <= 16 prefill and B=64 cliff).
+//   - sm_80+ / sm_89 / sm_120: Swap-AB IMMA.16832 (s8 x s8 -> s32) tiling
+//     arbitrary M across gridDim.y in M_TILE in {8, 16, 32} blocks, reading
+//     each compressed CPTC weight tile directly into registers once across
+//     all M_TILE rows (zero weight SMEM, zero stack spills).
+//   - sm_120a (when use_nvfp4_sm120a == true): snaps decoded 16-element tiles
+//     to E2M1 + UE4M3 block scales and invokes native
+//     mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.
+//   - deterministic == true: fixes split_k = 1 and M_TILE = 16 independent of
+//     M for bitwise-identical outputs across M = 1, 2, 8, 64, 512.
+//   - < sm_80: bit-exact dp4a.s32.s32 fallback.
+// ===========================================================================
+
+static constexpr int T2TC_WARPS_PER_BLOCK = 4;
+static constexpr int T2TC_BLOCK_THREADS = 128;
+
+__device__ __forceinline__ float v3_ldg_scale_opt(
+    const void* __restrict__ ptr, int64_t idx, bool is_fp16) {
+    return is_fp16 ? v3_ldg_tile_scale<true>(ptr, idx)
+                   : v3_ldg_tile_scale<false>(ptr, idx);
+}
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+__device__ __forceinline__ void v3_mma_m16n8k32_s8(
+    int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    int32_t c0, int32_t c1, int32_t c2, int32_t c3) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, "
+        "{%8, %9}, "
+        "{%10, %11, %12, %13};\n"
+        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "r"(c0), "r"(c1), "r"(c2), "r"(c3));
+}
+#endif
+
+__device__ __forceinline__ uint32_t v3_f32_to_e2m1_nibble(float v) {
+    const uint32_t sign = (v < 0.0f) ? 8u : 0u;
+    const float a = fabsf(v);
+    uint32_t mag = 0u;
+    mag += static_cast<uint32_t>(a >= 0.25f);
+    mag += static_cast<uint32_t>(a >= 0.75f);
+    mag += static_cast<uint32_t>(a >= 1.25f);
+    mag += static_cast<uint32_t>(a >= 1.75f);
+    mag += static_cast<uint32_t>(a >= 2.50f);
+    mag += static_cast<uint32_t>(a >= 3.50f);
+    mag += static_cast<uint32_t>(a >= 5.00f);
+    return sign | mag;
+}
+
+__device__ __forceinline__ uint32_t v3_f32x2_to_e2m1x2(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && defined(LOOM_ARCH_SM120A)
+    uint32_t out;
+    asm volatile(
+        "{\n"
+        ".reg .b8 tmp;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 tmp, %1, %2;\n"
+        "cvt.u32.u8 %0, tmp;\n"
+        "}\n"
+        : "=r"(out)
+        : "f"(hi), "f"(lo));
+    return out & 0xFFu;
+#else
+    return v3_f32_to_e2m1_nibble(lo) | (v3_f32_to_e2m1_nibble(hi) << 4);
+#endif
+}
+
+__device__ __forceinline__ uint8_t v3_f32_to_ue4m3(float v) {
+    if (v <= 0.0f) {
+        return 0u;
+    }
+    if (v >= 448.0f) {
+        return 0x7Eu;
+    }
+    const uint32_t u = __float_as_uint(v);
+    int exp = static_cast<int>((u >> 23) & 0xFFu) - 120;  // 127 - 7
+    if (exp <= 0) {
+        int m = static_cast<int>(rintf(v * 512.0f));
+        if (m < 0) m = 0;
+        if (m > 7) m = 7;
+        return static_cast<uint8_t>(m);
+    }
+    uint32_t mant = ((u >> 20) & 7u) + ((u >> 19) & 1u);
+    if (mant >= 8u) {
+        mant = 0u;
+        ++exp;
+    }
+    if (exp > 15) {
+        return 0x7Eu;
+    }
+    uint32_t code = (static_cast<uint32_t>(exp) << 3) | mant;
+    if (code > 0x7Eu) {
+        code = 0x7Eu;
+    }
+    return static_cast<uint8_t>(code);
+}
+
+__device__ __forceinline__ float v3_ue4m3_to_f32(uint8_t s) {
+    const int e = static_cast<int>((s >> 3) & 0xFu);
+    const int m = static_cast<int>(s & 7u);
+    if (e == 0) {
+        return static_cast<float>(m) * (1.0f / 512.0f);
+    }
+    const uint32_t fbits =
+        (static_cast<uint32_t>(e + 120) << 23) | (static_cast<uint32_t>(m) << 20);
+    return __uint_as_float(fbits);
+}
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && defined(LOOM_ARCH_SM120A)
+__device__ __forceinline__ void v3_mma_m16n8k64_nvf4_sm120a(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    float c0, float c1, float c2, float c3,
+    uint32_t sfa, uint32_t sfb) {
+    const uint16_t bid_a = 0u;
+    const uint16_t tid_a = 0u;
+    const uint16_t bid_b = 0u;
+    const uint16_t tid_b = 0u;
+    asm volatile(
+        "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, "
+        "{%8, %9}, "
+        "{%10, %11, %12, %13}, "
+        "{%14}, {%15, %16}, "
+        "{%17}, {%18, %19};\n"
+        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "f"(c0), "f"(c1), "f"(c2), "f"(c3),
+          "r"(sfa), "h"(bid_a), "h"(tid_a),
+          "r"(sfb), "h"(bid_b), "h"(tid_b));
+}
+#endif
+
+template <int LUT_MODE>
+struct V3T2tcLutStorage;
+
+template <>
+struct V3T2tcLutStorage<0> {
+    uint8_t state_i8[1024];  // 1 KB SMEM for L <= 10
+};
+
+template <>
+struct V3T2tcLutStorage<1> {
+    uint8_t pad[4];  // Dynamic SMEM uint8_t[2048/4096] for L = 11..12
+};
+
+template <>
+struct V3T2tcLutStorage<2> {
+    float lut64[64];  // 256 B SMEM for L = 13..16
+};
+
+template <int LUT_MODE>
+__device__ __forceinline__ uint32_t v3_t2tc_state_to_u8(
+    uint32_t q,
+    uint32_t a0,
+    uint32_t a1,
+    uint32_t ih4_mult,
+    bool is_ih4,
+    float inv_w,
+    const V3T2tcLutStorage<LUT_MODE>& lut_smem,
+    const uint8_t* __restrict__ dyn_lut_u8) {
+    if constexpr (LUT_MODE == 0) {
+        return static_cast<uint32_t>(lut_smem.state_i8[q]);
+    } else if constexpr (LUT_MODE == 1) {
+        return static_cast<uint32_t>(dyn_lut_u8[q]);
+    } else {
+        const float val = is_ih4
+            ? v3_decode_ih4_dp4a(q, ih4_mult)
+            : v3_decode_cptc_lut64(q, a0, a1, lut_smem.lut64);
+        int qi = static_cast<int>(rintf(val * inv_w));
+        if (qi < -127) qi = -127;
+        if (qi > 127) qi = 127;
+        return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi)));
+    }
+}
+
+template <int SUBSPACE_DIM, int BITS, int LUT_MODE>
+__device__ __forceinline__ uint32_t v3_t2tc_extract_quad_i8(
+    const uint32_t* __restrict__ tile_ptr,
+    int rr,
+    int k,
+    int m_bits,
+    uint32_t u_mask,
+    uint32_t a0,
+    uint32_t a1,
+    uint32_t ih4_mult,
+    bool is_ih4,
+    float inv_w,
+    const V3T2tcLutStorage<LUT_MODE>& lut_smem,
+    const uint8_t* __restrict__ dyn_lut_u8) {
+    constexpr int TOTAL_BITS = 256 * BITS;
+    constexpr int WORDS_PER_TILE = 8 * BITS;
+
+    int bit_pos = (rr * SUBSPACE_DIM + k) * BITS - m_bits;
+    if (bit_pos < 0) bit_pos += TOTAL_BITS;
+    const int w0_idx = bit_pos >> 5;
+    const int w1_idx = (w0_idx + 1 < WORDS_PER_TILE) ? (w0_idx + 1) : 0;
+    const uint32_t b_off = static_cast<uint32_t>(bit_pos & 31);
+
+    const uint32_t w0 = v3_ldg_weight_na_u32(tile_ptr + w0_idx);
+    const uint32_t w1 = v3_ldg_weight_na_u32(tile_ptr + w1_idx);
+    const uint32_t win_lo = v3_funnelshift_r(w0, w1, b_off);
+
+    uint32_t q0, q1, q2, q3;
+    if constexpr (BITS <= 5 || LUT_MODE < 2) {
+        // 3*BITS + trellis_depth <= 32 for all BITS <= 5 (L <= 16) and BITS == 6 (L <= 12).
+        q0 = win_lo & u_mask;
+        q1 = (win_lo >> BITS) & u_mask;
+        q2 = (win_lo >> (2 * BITS)) & u_mask;
+        q3 = (win_lo >> (3 * BITS)) & u_mask;
+    } else {
+        const int w2_idx = (w1_idx + 1 < WORDS_PER_TILE) ? (w1_idx + 1) : 0;
+        const uint32_t w2 = v3_ldg_weight_na_u32(tile_ptr + w2_idx);
+        const uint32_t win_hi = v3_funnelshift_r(w1, w2, b_off);
+        q0 = win_lo & u_mask;
+        q1 = (win_lo >> 6) & u_mask;
+        q2 = (win_lo >> 12) & u_mask;
+        q3 = v3_funnelshift_r(win_lo, win_hi, 18u) & u_mask;
+    }
+
+    const uint32_t b0 = v3_t2tc_state_to_u8<LUT_MODE>(
+        q0, a0, a1, ih4_mult, is_ih4, inv_w, lut_smem, dyn_lut_u8);
+    const uint32_t b1 = v3_t2tc_state_to_u8<LUT_MODE>(
+        q1, a0, a1, ih4_mult, is_ih4, inv_w, lut_smem, dyn_lut_u8);
+    const uint32_t b2 = v3_t2tc_state_to_u8<LUT_MODE>(
+        q2, a0, a1, ih4_mult, is_ih4, inv_w, lut_smem, dyn_lut_u8);
+    const uint32_t b3 = v3_t2tc_state_to_u8<LUT_MODE>(
+        q3, a0, a1, ih4_mult, is_ih4, inv_w, lut_smem, dyn_lut_u8);
+    return v3_pack_u8x4_imad(b0, b1, b2, b3);
+}
+
+template <int SUBSPACE_DIM, int BITS, int LUT_MODE>
+__device__ __forceinline__ uint32_t v3_t2tc_extract_oct_e2m1(
+    const uint32_t* __restrict__ tile_ptr,
+    int rr,
+    int k,
+    int m_bits,
+    uint32_t u_mask,
+    uint32_t a0,
+    uint32_t a1,
+    uint32_t ih4_mult,
+    bool is_ih4,
+    float inv_w,
+    float i8_to_e2m1,
+    const V3T2tcLutStorage<LUT_MODE>& lut_smem,
+    const uint8_t* __restrict__ dyn_lut_u8) {
+    const uint32_t q_lo = v3_t2tc_extract_quad_i8<SUBSPACE_DIM, BITS, LUT_MODE>(
+        tile_ptr, rr, k, m_bits, u_mask, a0, a1, ih4_mult, is_ih4, inv_w, lut_smem, dyn_lut_u8);
+    const uint32_t q_hi = v3_t2tc_extract_quad_i8<SUBSPACE_DIM, BITS, LUT_MODE>(
+        tile_ptr, rr, k + 4, m_bits, u_mask, a0, a1, ih4_mult, is_ih4, inv_w, lut_smem, dyn_lut_u8);
+    const float w0 = static_cast<float>(static_cast<int8_t>(q_lo & 0xFFu)) * i8_to_e2m1;
+    const float w1 = static_cast<float>(static_cast<int8_t>((q_lo >> 8) & 0xFFu)) * i8_to_e2m1;
+    const float w2 = static_cast<float>(static_cast<int8_t>((q_lo >> 16) & 0xFFu)) * i8_to_e2m1;
+    const float w3 = static_cast<float>(static_cast<int8_t>((q_lo >> 24) & 0xFFu)) * i8_to_e2m1;
+    const float w4 = static_cast<float>(static_cast<int8_t>(q_hi & 0xFFu)) * i8_to_e2m1;
+    const float w5 = static_cast<float>(static_cast<int8_t>((q_hi >> 8) & 0xFFu)) * i8_to_e2m1;
+    const float w6 = static_cast<float>(static_cast<int8_t>((q_hi >> 16) & 0xFFu)) * i8_to_e2m1;
+    const float w7 = static_cast<float>(static_cast<int8_t>((q_hi >> 24) & 0xFFu)) * i8_to_e2m1;
+    const uint32_t p0 = v3_f32x2_to_e2m1x2(w0, w1);
+    const uint32_t p1 = v3_f32x2_to_e2m1x2(w2, w3);
+    const uint32_t p2 = v3_f32x2_to_e2m1x2(w4, w5);
+    const uint32_t p3 = v3_f32x2_to_e2m1x2(w6, w7);
+    return v3_pack_u8x4_imad(p0, p1, p2, p3);
+}
+
+template <int SUBSPACE_DIM, int M_TILE>
+__device__ __forceinline__ void v3_t2tc_stage_x_i8(
+    const int8_t* __restrict__ x_rot_i8,
+    const void* __restrict__ x_scales,
+    bool x_scales_fp16,
+    uint32_t* __restrict__ sh_x,
+    float* __restrict__ sh_xsc,
+    int m_base,
+    int m_cnt,
+    int g,
+    int n_groups,
+    int padded_in,
+    int tid) {
+    constexpr int SUBSPACE_U32 = SUBSPACE_DIM >> 2;
+    constexpr int SH_X_STRIDE_U32 = SUBSPACE_U32 + 2;
+    constexpr int TOTAL_U32 = M_TILE * SUBSPACE_U32;
+    const int g_col = g * SUBSPACE_DIM;
+
+    for (int idx = tid; idx < TOTAL_U32; idx += T2TC_BLOCK_THREADS) {
+        const int n = idx / SUBSPACE_U32;
+        const int c = idx - n * SUBSPACE_U32;
+        uint32_t val = 0u;
+        if (n < m_cnt) {
+            const int8_t* row_ptr =
+                x_rot_i8 + static_cast<int64_t>(m_base + n) * padded_in + g_col + c * 4;
+            val = *reinterpret_cast<const uint32_t*>(row_ptr);
+        }
+        sh_x[n * SH_X_STRIDE_U32 + c] = val;
+    }
+
+    if (tid < M_TILE) {
+        sh_xsc[tid] = (tid < m_cnt)
+            ? v3_ldg_scale_opt(
+                  x_scales,
+                  static_cast<int64_t>(m_base + tid) * n_groups + g,
+                  x_scales_fp16)
+            : 0.0f;
+    }
+}
+
+template <int SUBSPACE_DIM, int BITS, int LUT_MODE, int M_TILE>
+__global__ void __launch_bounds__(T2TC_BLOCK_THREADS, 4)
+trellis_gemm_t2tc_imma_kernel(
+    const int8_t* __restrict__ x_rot_i8,
+    const void* __restrict__ x_scales,
+    const uint32_t* __restrict__ packed_u32,
+    const void* __restrict__ tile_scales,
+    const float* __restrict__ lut_f32,
+    const void* __restrict__ residual_ptr,
+    void* __restrict__ y_out,
+    float* __restrict__ partials,
+    int batch_m,
+    int out_features,
+    int padded_in,
+    int trellis_depth,
+    uint32_t a0,
+    uint32_t a1,
+    bool x_scales_fp16,
+    bool w_scales_fp16,
+    int res_dtype_code,
+    int out_dtype_code,
+    int split_k) {
+    constexpr int TILE_ROWS = 256 / SUBSPACE_DIM;
+    constexpr int WORDS_PER_TILE = 8 * BITS;
+    constexpr int SUBSPACE_U32 = SUBSPACE_DIM >> 2;
+    constexpr int SH_X_STRIDE_U32 = SUBSPACE_U32 + 2;
+    constexpr int N_TILES = M_TILE / 8;
+
+    __shared__ uint32_t sh_x[M_TILE * SH_X_STRIDE_U32];
+    __shared__ float sh_xsc[M_TILE];
+    __shared__ V3T2tcLutStorage<LUT_MODE> lut_smem;
+    extern __shared__ uint8_t t2tc_dyn_lut_u8[];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const uint32_t ih4_mult = (a1 << 16) | a0;
+    const float lut0_val = lut_f32[0];
+    const bool is_ih4 = (lut0_val > 0.0f);
+    const float max_abs = is_ih4 ? 510.0f : fmaxf(fabsf(lut0_val), 1e-6f);
+    const float inv_w = 127.0f / max_abs;
+    const float w_code_scale = is_ih4
+        ? ((510.0f / 127.0f) * lut0_val)
+        : (max_abs / 127.0f);
+
+    if constexpr (LUT_MODE == 0) {
+        const int n_states = 1 << trellis_depth;
+        for (int q = tid; q < n_states; q += T2TC_BLOCK_THREADS) {
+            const float val = is_ih4
+                ? v3_decode_ih4_dp4a(static_cast<uint32_t>(q), ih4_mult)
+                : v3_decode_cptc_lut64(static_cast<uint32_t>(q), a0, a1, lut_f32);
+            int qi = static_cast<int>(rintf(val * inv_w));
+            if (qi < -127) qi = -127;
+            if (qi > 127) qi = 127;
+            lut_smem.state_i8[q] = static_cast<uint8_t>(static_cast<int8_t>(qi));
+        }
+    } else if constexpr (LUT_MODE == 1) {
+        const int n_states = 1 << trellis_depth;
+        for (int q = tid; q < n_states; q += T2TC_BLOCK_THREADS) {
+            const float val = is_ih4
+                ? v3_decode_ih4_dp4a(static_cast<uint32_t>(q), ih4_mult)
+                : v3_decode_cptc_lut64(static_cast<uint32_t>(q), a0, a1, lut_f32);
+            int qi = static_cast<int>(rintf(val * inv_w));
+            if (qi < -127) qi = -127;
+            if (qi > 127) qi = 127;
+            t2tc_dyn_lut_u8[q] = static_cast<uint8_t>(static_cast<int8_t>(qi));
+        }
+    } else {
+        if (tid < 64) {
+            lut_smem.lut64[tid] = lut_f32[tid];
+        }
+    }
+    __syncthreads();
+
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+    const int group_id = lane >> 2;
+    const int tid_in_grp = lane & 3;
+
+    const int total_blocks = (out_features + TILE_ROWS - 1) / TILE_ROWS;
+    const int warp_global = static_cast<int>(blockIdx.x) * T2TC_WARPS_PER_BLOCK + w;
+    const int row_base = warp_global * 16;
+    const int p_base = row_base / TILE_ROWS;
+    const bool warp_active = (row_base < out_features);
+
+    const int m_base = static_cast<int>(blockIdx.y) * M_TILE;
+    if (m_base >= batch_m) {
+        return;
+    }
+    int m_cnt = batch_m - m_base;
+    if (m_cnt > M_TILE) m_cnt = M_TILE;
+
+    const int n_groups = padded_in / SUBSPACE_DIM;
+    const int m_bits = trellis_depth - BITS;
+    const uint32_t u_mask = (1u << trellis_depth) - 1u;
+
+    int g_start = 0;
+    int g_end = n_groups;
+    int sk = 0;
+    if (split_k > 1) {
+        sk = static_cast<int>(blockIdx.z);
+        const int g_per = (n_groups + split_k - 1) / split_k;
+        g_start = sk * g_per;
+        g_end = g_start + g_per;
+        if (g_end > n_groups) g_end = n_groups;
+    }
+
+    const int r_lo = row_base + group_id;
+    const int r_hi = row_base + group_id + 8;
+    const int t_lo = group_id / TILE_ROWS;
+    const int t_hi = (group_id + 8) / TILE_ROWS;
+    const int rr_lo = group_id - t_lo * TILE_ROWS;
+    const int rr_hi = (group_id + 8) - t_hi * TILE_ROWS;
+    const int p_lo = (p_base + t_lo < total_blocks) ? (p_base + t_lo) : (total_blocks - 1);
+    const int p_hi = (p_base + t_hi < total_blocks) ? (p_base + t_hi) : (total_blocks - 1);
+
+    float acc[N_TILES][4];
+    #pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) {
+        acc[nt][0] = 0.0f;
+        acc[nt][1] = 0.0f;
+        acc[nt][2] = 0.0f;
+        acc[nt][3] = 0.0f;
+    }
+
+    v3_pdl_wait_dependents();
+
+    for (int g = g_start; g < g_end; ++g) {
+        v3_t2tc_stage_x_i8<SUBSPACE_DIM, M_TILE>(
+            x_rot_i8, x_scales, x_scales_fp16, sh_x, sh_xsc,
+            m_base, m_cnt, g, n_groups, padded_in, tid);
+        __syncthreads();
+
+        if (warp_active) {
+            const int64_t tile_idx_lo = static_cast<int64_t>(p_lo) * n_groups + g;
+            const int64_t tile_idx_hi = static_cast<int64_t>(p_hi) * n_groups + g;
+            const uint32_t* tile_ptr_lo = packed_u32 + tile_idx_lo * WORDS_PER_TILE;
+            const uint32_t* tile_ptr_hi = packed_u32 + tile_idx_hi * WORDS_PER_TILE;
+
+            int32_t tmp[N_TILES][4];
+            #pragma unroll
+            for (int nt = 0; nt < N_TILES; ++nt) {
+                tmp[nt][0] = 0;
+                tmp[nt][1] = 0;
+                tmp[nt][2] = 0;
+                tmp[nt][3] = 0;
+            }
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+            #pragma unroll
+            for (int k_step = 0; k_step < SUBSPACE_DIM; k_step += 32) {
+                const int k0 = k_step + 4 * tid_in_grp;
+                const int k16 = k0 + 16;
+
+                const uint32_t a0_r = v3_t2tc_extract_quad_i8<SUBSPACE_DIM, BITS, LUT_MODE>(
+                    tile_ptr_lo, rr_lo, k0, m_bits, u_mask, a0, a1, ih4_mult,
+                    is_ih4, inv_w, lut_smem, t2tc_dyn_lut_u8);
+                const uint32_t a1_r = v3_t2tc_extract_quad_i8<SUBSPACE_DIM, BITS, LUT_MODE>(
+                    tile_ptr_hi, rr_hi, k0, m_bits, u_mask, a0, a1, ih4_mult,
+                    is_ih4, inv_w, lut_smem, t2tc_dyn_lut_u8);
+                const uint32_t a2_r = v3_t2tc_extract_quad_i8<SUBSPACE_DIM, BITS, LUT_MODE>(
+                    tile_ptr_lo, rr_lo, k16, m_bits, u_mask, a0, a1, ih4_mult,
+                    is_ih4, inv_w, lut_smem, t2tc_dyn_lut_u8);
+                const uint32_t a3_r = v3_t2tc_extract_quad_i8<SUBSPACE_DIM, BITS, LUT_MODE>(
+                    tile_ptr_hi, rr_hi, k16, m_bits, u_mask, a0, a1, ih4_mult,
+                    is_ih4, inv_w, lut_smem, t2tc_dyn_lut_u8);
+
+                #pragma unroll
+                for (int nt = 0; nt < N_TILES; ++nt) {
+                    const uint32_t* sh_x_row =
+                        sh_x + (nt * 8 + group_id) * SH_X_STRIDE_U32;
+                    const uint32_t b0_r = sh_x_row[k0 >> 2];
+                    const uint32_t b1_r = sh_x_row[k16 >> 2];
+                    v3_mma_m16n8k32_s8(
+                        tmp[nt][0], tmp[nt][1], tmp[nt][2], tmp[nt][3],
+                        a0_r, a1_r, a2_r, a3_r,
+                        b0_r, b1_r,
+                        tmp[nt][0], tmp[nt][1], tmp[nt][2], tmp[nt][3]);
+                }
+            }
+#else
+            #pragma unroll
+            for (int k = 0; k < SUBSPACE_DIM; k += 4) {
+                const uint32_t w_lo = v3_t2tc_extract_quad_i8<SUBSPACE_DIM, BITS, LUT_MODE>(
+                    tile_ptr_lo, rr_lo, k, m_bits, u_mask, a0, a1, ih4_mult,
+                    is_ih4, inv_w, lut_smem, t2tc_dyn_lut_u8);
+                const uint32_t w_hi = v3_t2tc_extract_quad_i8<SUBSPACE_DIM, BITS, LUT_MODE>(
+                    tile_ptr_hi, rr_hi, k, m_bits, u_mask, a0, a1, ih4_mult,
+                    is_ih4, inv_w, lut_smem, t2tc_dyn_lut_u8);
+                #pragma unroll
+                for (int nt = 0; nt < N_TILES; ++nt) {
+                    const int n0 = nt * 8 + 2 * tid_in_grp;
+                    const uint32_t x0 = sh_x[n0 * SH_X_STRIDE_U32 + (k >> 2)];
+                    const uint32_t x1 = sh_x[(n0 + 1) * SH_X_STRIDE_U32 + (k >> 2)];
+                    tmp[nt][0] = v3_dp4a_s8(w_lo, x0, tmp[nt][0]);
+                    tmp[nt][1] = v3_dp4a_s8(w_lo, x1, tmp[nt][1]);
+                    tmp[nt][2] = v3_dp4a_s8(w_hi, x0, tmp[nt][2]);
+                    tmp[nt][3] = v3_dp4a_s8(w_hi, x1, tmp[nt][3]);
+                }
+            }
+#endif
+
+            const float s_lo = (r_lo < out_features)
+                ? (v3_ldg_scale_opt(tile_scales, tile_idx_lo, w_scales_fp16) * w_code_scale)
+                : 0.0f;
+            const float s_hi = (r_hi < out_features)
+                ? (v3_ldg_scale_opt(tile_scales, tile_idx_hi, w_scales_fp16) * w_code_scale)
+                : 0.0f;
+
+            #pragma unroll
+            for (int nt = 0; nt < N_TILES; ++nt) {
+                const int n0 = nt * 8 + 2 * tid_in_grp;
+                const float xs0 = sh_xsc[n0];
+                const float xs1 = sh_xsc[n0 + 1];
+                acc[nt][0] = fmaf(static_cast<float>(tmp[nt][0]), s_lo * xs0, acc[nt][0]);
+                acc[nt][1] = fmaf(static_cast<float>(tmp[nt][1]), s_lo * xs1, acc[nt][1]);
+                acc[nt][2] = fmaf(static_cast<float>(tmp[nt][2]), s_hi * xs0, acc[nt][2]);
+                acc[nt][3] = fmaf(static_cast<float>(tmp[nt][3]), s_hi * xs1, acc[nt][3]);
+            }
+        }
+        __syncthreads();
+    }
+
+    const int64_t out_stride_m = static_cast<int64_t>(out_features);
+    const int64_t part_sk_off =
+        (split_k > 1) ? (static_cast<int64_t>(sk) * batch_m * out_stride_m) : 0;
+
+    if (warp_active) {
+        #pragma unroll
+        for (int nt = 0; nt < N_TILES; ++nt) {
+            const int n0 = nt * 8 + 2 * tid_in_grp;
+            const int n1 = n0 + 1;
+            if (r_lo < out_features) {
+                if (n0 < m_cnt) {
+                    const int64_t idx =
+                        static_cast<int64_t>(m_base + n0) * out_stride_m + r_lo;
+                    if (split_k > 1) {
+                        partials[part_sk_off + idx] = acc[nt][0];
+                    } else {
+                        float v = acc[nt][0];
+                        if (residual_ptr != nullptr) {
+                            v += v3_load_typed(residual_ptr, idx, res_dtype_code);
+                        }
+                        v3_store_typed(y_out, idx, v, out_dtype_code);
+                    }
+                }
+                if (n1 < m_cnt) {
+                    const int64_t idx =
+                        static_cast<int64_t>(m_base + n1) * out_stride_m + r_lo;
+                    if (split_k > 1) {
+                        partials[part_sk_off + idx] = acc[nt][1];
+                    } else {
+                        float v = acc[nt][1];
+                        if (residual_ptr != nullptr) {
+                            v += v3_load_typed(residual_ptr, idx, res_dtype_code);
+                        }
+                        v3_store_typed(y_out, idx, v, out_dtype_code);
+                    }
+                }
+            }
+            if (r_hi < out_features) {
+                if (n0 < m_cnt) {
+                    const int64_t idx =
+                        static_cast<int64_t>(m_base + n0) * out_stride_m + r_hi;
+                    if (split_k > 1) {
+                        partials[part_sk_off + idx] = acc[nt][2];
+                    } else {
+                        float v = acc[nt][2];
+                        if (residual_ptr != nullptr) {
+                            v += v3_load_typed(residual_ptr, idx, res_dtype_code);
+                        }
+                        v3_store_typed(y_out, idx, v, out_dtype_code);
+                    }
+                }
+                if (n1 < m_cnt) {
+                    const int64_t idx =
+                        static_cast<int64_t>(m_base + n1) * out_stride_m + r_hi;
+                    if (split_k > 1) {
+                        partials[part_sk_off + idx] = acc[nt][3];
+                    } else {
+                        float v = acc[nt][3];
+                        if (residual_ptr != nullptr) {
+                            v += v3_load_typed(residual_ptr, idx, res_dtype_code);
+                        }
+                        v3_store_typed(y_out, idx, v, out_dtype_code);
+                    }
+                }
+            }
+        }
+    }
+    v3_pdl_trigger_launch_completion();
+}
+
+#if defined(LOOM_ARCH_SM120A)
+template <int SUBSPACE_DIM, int BITS, int LUT_MODE, int M_TILE>
+__global__ void __launch_bounds__(T2TC_BLOCK_THREADS, 4)
+trellis_gemm_t2tc_nvfp4_sm120a_kernel(
+    const int8_t* __restrict__ x_rot_i8,
+    const void* __restrict__ x_scales,
+    const uint32_t* __restrict__ packed_u32,
+    const void* __restrict__ tile_scales,
+    const float* __restrict__ lut_f32,
+    const void* __restrict__ residual_ptr,
+    void* __restrict__ y_out,
+    float* __restrict__ partials,
+    int batch_m,
+    int out_features,
+    int padded_in,
+    int trellis_depth,
+    uint32_t a0,
+    uint32_t a1,
+    bool x_scales_fp16,
+    bool w_scales_fp16,
+    int res_dtype_code,
+    int out_dtype_code,
+    int split_k) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && defined(LOOM_ARCH_SM120A)
+    constexpr int TILE_ROWS = 256 / SUBSPACE_DIM;
+    constexpr int WORDS_PER_TILE = 8 * BITS;
+    constexpr int SUBSPACE_U32 = SUBSPACE_DIM >> 2;
+    constexpr int SH_X_STRIDE_U32 = SUBSPACE_U32 + 2;
+    constexpr int N_TILES = M_TILE / 8;
+
+    __shared__ uint32_t sh_x[M_TILE * SH_X_STRIDE_U32];
+    __shared__ float sh_xsc[M_TILE];
+    __shared__ V3T2tcLutStorage<LUT_MODE> lut_smem;
+    extern __shared__ uint8_t t2tc_nvf4_dyn_lut_u8[];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const uint32_t ih4_mult = (a1 << 16) | a0;
+    const float lut0_val = lut_f32[0];
+    const bool is_ih4 = (lut0_val > 0.0f);
+    const float max_abs = is_ih4 ? 510.0f : fmaxf(fabsf(lut0_val), 1e-6f);
+    const float inv_w = 127.0f / max_abs;
+    const float w_code_scale = is_ih4
+        ? ((510.0f / 127.0f) * lut0_val)
+        : (max_abs / 127.0f);
+    // Map int8 weight [-127, 127] onto E2M1 full dynamic range [-6.0, 6.0].
+    constexpr float I8_TO_E2M1 = 6.0f / 127.0f;
+    const float w_fp4_scale = w_code_scale * (127.0f / 6.0f);
+
+    if constexpr (LUT_MODE == 0) {
+        const int n_states = 1 << trellis_depth;
+        for (int q = tid; q < n_states; q += T2TC_BLOCK_THREADS) {
+            const float val = is_ih4
+                ? v3_decode_ih4_dp4a(static_cast<uint32_t>(q), ih4_mult)
+                : v3_decode_cptc_lut64(static_cast<uint32_t>(q), a0, a1, lut_f32);
+            int qi = static_cast<int>(rintf(val * inv_w));
+            if (qi < -127) qi = -127;
+            if (qi > 127) qi = 127;
+            lut_smem.state_i8[q] = static_cast<uint8_t>(static_cast<int8_t>(qi));
+        }
+    } else if constexpr (LUT_MODE == 1) {
+        const int n_states = 1 << trellis_depth;
+        for (int q = tid; q < n_states; q += T2TC_BLOCK_THREADS) {
+            const float val = is_ih4
+                ? v3_decode_ih4_dp4a(static_cast<uint32_t>(q), ih4_mult)
+                : v3_decode_cptc_lut64(static_cast<uint32_t>(q), a0, a1, lut_f32);
+            int qi = static_cast<int>(rintf(val * inv_w));
+            if (qi < -127) qi = -127;
+            if (qi > 127) qi = 127;
+            t2tc_nvf4_dyn_lut_u8[q] = static_cast<uint8_t>(static_cast<int8_t>(qi));
+        }
+    } else {
+        if (tid < 64) {
+            lut_smem.lut64[tid] = lut_f32[tid];
+        }
+    }
+    __syncthreads();
+
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+    const int group_id = lane >> 2;
+    const int tid_in_grp = lane & 3;
+
+    const int total_blocks = (out_features + TILE_ROWS - 1) / TILE_ROWS;
+    const int warp_global = static_cast<int>(blockIdx.x) * T2TC_WARPS_PER_BLOCK + w;
+    const int row_base = warp_global * 16;
+    const int p_base = row_base / TILE_ROWS;
+    const bool warp_active = (row_base < out_features);
+
+    const int m_base = static_cast<int>(blockIdx.y) * M_TILE;
+    if (m_base >= batch_m) {
+        return;
+    }
+    int m_cnt = batch_m - m_base;
+    if (m_cnt > M_TILE) m_cnt = M_TILE;
+
+    const int n_groups = padded_in / SUBSPACE_DIM;
+    const int m_bits = trellis_depth - BITS;
+    const uint32_t u_mask = (1u << trellis_depth) - 1u;
+
+    int g_start = 0;
+    int g_end = n_groups;
+    int sk = 0;
+    if (split_k > 1) {
+        sk = static_cast<int>(blockIdx.z);
+        const int g_per = (n_groups + split_k - 1) / split_k;
+        g_start = sk * g_per;
+        g_end = g_start + g_per;
+        if (g_end > n_groups) g_end = n_groups;
+    }
+
+    const int r_lo = row_base + group_id;
+    const int r_hi = row_base + group_id + 8;
+    const int t_lo = group_id / TILE_ROWS;
+    const int t_hi = (group_id + 8) / TILE_ROWS;
+    const int rr_lo = group_id - t_lo * TILE_ROWS;
+    const int rr_hi = (group_id + 8) - t_hi * TILE_ROWS;
+    const int p_lo = (p_base + t_lo < total_blocks) ? (p_base + t_lo) : (total_blocks - 1);
+    const int p_hi = (p_base + t_hi < total_blocks) ? (p_base + t_hi) : (total_blocks - 1);
+
+    float acc[N_TILES][4];
+    #pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) {
+        acc[nt][0] = 0.0f;
+        acc[nt][1] = 0.0f;
+        acc[nt][2] = 0.0f;
+        acc[nt][3] = 0.0f;
+    }
+
+    // Uniform 1.0 UE4M3 (0x38) on A; exact per-tile FP32 scale applied per group.
+    constexpr uint32_t SFA_UNIT = 0x38383838u;
+    const int grp_base_lane = group_id << 2;
+
+    v3_pdl_wait_dependents();
+
+    for (int g = g_start; g < g_end; ++g) {
+        v3_t2tc_stage_x_i8<SUBSPACE_DIM, M_TILE>(
+            x_rot_i8, x_scales, x_scales_fp16, sh_x, sh_xsc,
+            m_base, m_cnt, g, n_groups, padded_in, tid);
+        __syncthreads();
+
+        if (warp_active) {
+            const int64_t tile_idx_lo = static_cast<int64_t>(p_lo) * n_groups + g;
+            const int64_t tile_idx_hi = static_cast<int64_t>(p_hi) * n_groups + g;
+            const uint32_t* tile_ptr_lo = packed_u32 + tile_idx_lo * WORDS_PER_TILE;
+            const uint32_t* tile_ptr_hi = packed_u32 + tile_idx_hi * WORDS_PER_TILE;
+
+            float tmp_f[N_TILES][4];
+            #pragma unroll
+            for (int nt = 0; nt < N_TILES; ++nt) {
+                tmp_f[nt][0] = 0.0f;
+                tmp_f[nt][1] = 0.0f;
+                tmp_f[nt][2] = 0.0f;
+                tmp_f[nt][3] = 0.0f;
+            }
+
+            #pragma unroll
+            for (int k_step = 0; k_step < SUBSPACE_DIM; k_step += 64) {
+                const int k0 = k_step + 8 * tid_in_grp;
+                const int k32 = k0 + 32;
+
+                const uint32_t a0_r = v3_t2tc_extract_oct_e2m1<SUBSPACE_DIM, BITS, LUT_MODE>(
+                    tile_ptr_lo, rr_lo, k0, m_bits, u_mask, a0, a1, ih4_mult,
+                    is_ih4, inv_w, I8_TO_E2M1, lut_smem, t2tc_nvf4_dyn_lut_u8);
+                const uint32_t a1_r = v3_t2tc_extract_oct_e2m1<SUBSPACE_DIM, BITS, LUT_MODE>(
+                    tile_ptr_hi, rr_hi, k0, m_bits, u_mask, a0, a1, ih4_mult,
+                    is_ih4, inv_w, I8_TO_E2M1, lut_smem, t2tc_nvf4_dyn_lut_u8);
+                const uint32_t a2_r = v3_t2tc_extract_oct_e2m1<SUBSPACE_DIM, BITS, LUT_MODE>(
+                    tile_ptr_lo, rr_lo, k32, m_bits, u_mask, a0, a1, ih4_mult,
+                    is_ih4, inv_w, I8_TO_E2M1, lut_smem, t2tc_nvf4_dyn_lut_u8);
+                const uint32_t a3_r = v3_t2tc_extract_oct_e2m1<SUBSPACE_DIM, BITS, LUT_MODE>(
+                    tile_ptr_hi, rr_hi, k32, m_bits, u_mask, a0, a1, ih4_mult,
+                    is_ih4, inv_w, I8_TO_E2M1, lut_smem, t2tc_nvf4_dyn_lut_u8);
+
+                #pragma unroll
+                for (int nt = 0; nt < N_TILES; ++nt) {
+                    const uint32_t* sh_x_row =
+                        sh_x + (nt * 8 + group_id) * SH_X_STRIDE_U32;
+                    const uint32_t x0 = sh_x_row[(k0 >> 2) + 0];
+                    const uint32_t x1 = sh_x_row[(k0 >> 2) + 1];
+                    const uint32_t x2 = sh_x_row[(k32 >> 2) + 0];
+                    const uint32_t x3 = sh_x_row[(k32 >> 2) + 1];
+
+                    float xf0[8];
+                    xf0[0] = static_cast<float>(static_cast<int8_t>(x0 & 0xFFu));
+                    xf0[1] = static_cast<float>(static_cast<int8_t>((x0 >> 8) & 0xFFu));
+                    xf0[2] = static_cast<float>(static_cast<int8_t>((x0 >> 16) & 0xFFu));
+                    xf0[3] = static_cast<float>(static_cast<int8_t>((x0 >> 24) & 0xFFu));
+                    xf0[4] = static_cast<float>(static_cast<int8_t>(x1 & 0xFFu));
+                    xf0[5] = static_cast<float>(static_cast<int8_t>((x1 >> 8) & 0xFFu));
+                    xf0[6] = static_cast<float>(static_cast<int8_t>((x1 >> 16) & 0xFFu));
+                    xf0[7] = static_cast<float>(static_cast<int8_t>((x1 >> 24) & 0xFFu));
+
+                    float xf1[8];
+                    xf1[0] = static_cast<float>(static_cast<int8_t>(x2 & 0xFFu));
+                    xf1[1] = static_cast<float>(static_cast<int8_t>((x2 >> 8) & 0xFFu));
+                    xf1[2] = static_cast<float>(static_cast<int8_t>((x2 >> 16) & 0xFFu));
+                    xf1[3] = static_cast<float>(static_cast<int8_t>((x2 >> 24) & 0xFFu));
+                    xf1[4] = static_cast<float>(static_cast<int8_t>(x3 & 0xFFu));
+                    xf1[5] = static_cast<float>(static_cast<int8_t>((x3 >> 8) & 0xFFu));
+                    xf1[6] = static_cast<float>(static_cast<int8_t>((x3 >> 16) & 0xFFu));
+                    xf1[7] = static_cast<float>(static_cast<int8_t>((x3 >> 24) & 0xFFu));
+
+                    // Per-16-element UE4M3 micro-block scale across paired tid_in_grp lanes.
+                    float amax0 = 0.0f;
+                    float amax1 = 0.0f;
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        amax0 = fmaxf(amax0, fabsf(xf0[j]));
+                        amax1 = fmaxf(amax1, fabsf(xf1[j]));
+                    }
+                    amax0 = fmaxf(amax0, __shfl_xor_sync(0xFFFFFFFFu, amax0, 1));
+                    amax1 = fmaxf(amax1, __shfl_xor_sync(0xFFFFFFFFu, amax1, 1));
+
+                    const uint8_t sb_lo = v3_f32_to_ue4m3(fmaxf(amax0 * (1.0f / 6.0f), 1.0f / 512.0f));
+                    const uint8_t sb_hi = v3_f32_to_ue4m3(fmaxf(amax1 * (1.0f / 6.0f), 1.0f / 512.0f));
+                    const float inv_sb_lo = 1.0f / fmaxf(v3_ue4m3_to_f32(sb_lo), 1e-6f);
+                    const float inv_sb_hi = 1.0f / fmaxf(v3_ue4m3_to_f32(sb_hi), 1e-6f);
+
+                    const uint32_t b0_r = v3_pack_u8x4_imad(
+                        v3_f32x2_to_e2m1x2(xf0[0] * inv_sb_lo, xf0[1] * inv_sb_lo),
+                        v3_f32x2_to_e2m1x2(xf0[2] * inv_sb_lo, xf0[3] * inv_sb_lo),
+                        v3_f32x2_to_e2m1x2(xf0[4] * inv_sb_lo, xf0[5] * inv_sb_lo),
+                        v3_f32x2_to_e2m1x2(xf0[6] * inv_sb_lo, xf0[7] * inv_sb_lo));
+                    const uint32_t b1_r = v3_pack_u8x4_imad(
+                        v3_f32x2_to_e2m1x2(xf1[0] * inv_sb_hi, xf1[1] * inv_sb_hi),
+                        v3_f32x2_to_e2m1x2(xf1[2] * inv_sb_hi, xf1[3] * inv_sb_hi),
+                        v3_f32x2_to_e2m1x2(xf1[4] * inv_sb_hi, xf1[5] * inv_sb_hi),
+                        v3_f32x2_to_e2m1x2(xf1[6] * inv_sb_hi, xf1[7] * inv_sb_hi));
+
+                    const uint32_t kb0 = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(sb_lo), grp_base_lane + 0);
+                    const uint32_t kb1 = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(sb_lo), grp_base_lane + 2);
+                    const uint32_t kb2 = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(sb_hi), grp_base_lane + 0);
+                    const uint32_t kb3 = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(sb_hi), grp_base_lane + 2);
+                    const uint32_t sfb = v3_pack_u8x4_imad(kb0, kb1, kb2, kb3);
+
+                    v3_mma_m16n8k64_nvf4_sm120a(
+                        tmp_f[nt][0], tmp_f[nt][1], tmp_f[nt][2], tmp_f[nt][3],
+                        a0_r, a1_r, a2_r, a3_r,
+                        b0_r, b1_r,
+                        tmp_f[nt][0], tmp_f[nt][1], tmp_f[nt][2], tmp_f[nt][3],
+                        SFA_UNIT, sfb);
+                }
+            }
+
+            const float s_lo = (r_lo < out_features)
+                ? (v3_ldg_scale_opt(tile_scales, tile_idx_lo, w_scales_fp16) * w_fp4_scale)
+                : 0.0f;
+            const float s_hi = (r_hi < out_features)
+                ? (v3_ldg_scale_opt(tile_scales, tile_idx_hi, w_scales_fp16) * w_fp4_scale)
+                : 0.0f;
+
+            #pragma unroll
+            for (int nt = 0; nt < N_TILES; ++nt) {
+                const int n0 = nt * 8 + 2 * tid_in_grp;
+                const float xs0 = sh_xsc[n0];
+                const float xs1 = sh_xsc[n0 + 1];
+                acc[nt][0] = fmaf(tmp_f[nt][0], s_lo * xs0, acc[nt][0]);
+                acc[nt][1] = fmaf(tmp_f[nt][1], s_lo * xs1, acc[nt][1]);
+                acc[nt][2] = fmaf(tmp_f[nt][2], s_hi * xs0, acc[nt][2]);
+                acc[nt][3] = fmaf(tmp_f[nt][3], s_hi * xs1, acc[nt][3]);
+            }
+        }
+        __syncthreads();
+    }
+
+    const int64_t out_stride_m = static_cast<int64_t>(out_features);
+    const int64_t part_sk_off =
+        (split_k > 1) ? (static_cast<int64_t>(sk) * batch_m * out_stride_m) : 0;
+
+    if (warp_active) {
+        #pragma unroll
+        for (int nt = 0; nt < N_TILES; ++nt) {
+            const int n0 = nt * 8 + 2 * tid_in_grp;
+            const int n1 = n0 + 1;
+            if (r_lo < out_features) {
+                if (n0 < m_cnt) {
+                    const int64_t idx =
+                        static_cast<int64_t>(m_base + n0) * out_stride_m + r_lo;
+                    if (split_k > 1) {
+                        partials[part_sk_off + idx] = acc[nt][0];
+                    } else {
+                        float v = acc[nt][0];
+                        if (residual_ptr != nullptr) {
+                            v += v3_load_typed(residual_ptr, idx, res_dtype_code);
+                        }
+                        v3_store_typed(y_out, idx, v, out_dtype_code);
+                    }
+                }
+                if (n1 < m_cnt) {
+                    const int64_t idx =
+                        static_cast<int64_t>(m_base + n1) * out_stride_m + r_lo;
+                    if (split_k > 1) {
+                        partials[part_sk_off + idx] = acc[nt][1];
+                    } else {
+                        float v = acc[nt][1];
+                        if (residual_ptr != nullptr) {
+                            v += v3_load_typed(residual_ptr, idx, res_dtype_code);
+                        }
+                        v3_store_typed(y_out, idx, v, out_dtype_code);
+                    }
+                }
+            }
+            if (r_hi < out_features) {
+                if (n0 < m_cnt) {
+                    const int64_t idx =
+                        static_cast<int64_t>(m_base + n0) * out_stride_m + r_hi;
+                    if (split_k > 1) {
+                        partials[part_sk_off + idx] = acc[nt][2];
+                    } else {
+                        float v = acc[nt][2];
+                        if (residual_ptr != nullptr) {
+                            v += v3_load_typed(residual_ptr, idx, res_dtype_code);
+                        }
+                        v3_store_typed(y_out, idx, v, out_dtype_code);
+                    }
+                }
+                if (n1 < m_cnt) {
+                    const int64_t idx =
+                        static_cast<int64_t>(m_base + n1) * out_stride_m + r_hi;
+                    if (split_k > 1) {
+                        partials[part_sk_off + idx] = acc[nt][3];
+                    } else {
+                        float v = acc[nt][3];
+                        if (residual_ptr != nullptr) {
+                            v += v3_load_typed(residual_ptr, idx, res_dtype_code);
+                        }
+                        v3_store_typed(y_out, idx, v, out_dtype_code);
+                    }
+                }
+            }
+        }
+    }
+    v3_pdl_trigger_launch_completion();
+#else
+    (void)x_rot_i8; (void)x_scales; (void)packed_u32; (void)tile_scales;
+    (void)lut_f32; (void)residual_ptr; (void)y_out; (void)partials;
+    (void)batch_m; (void)out_features; (void)padded_in; (void)trellis_depth;
+    (void)a0; (void)a1; (void)x_scales_fp16; (void)w_scales_fp16;
+    (void)res_dtype_code; (void)out_dtype_code; (void)split_k;
+#endif
+}
+#endif
+
+template <int SUBSPACE_DIM, int BITS, int LUT_MODE>
+static void dispatch_t2tc_mtile(
+    dim3 grid,
+    size_t smem_bytes,
+    bool use_pdl,
+    bool launch_nvfp4,
+    int m_tile,
+    const int8_t* x_rot_i8,
+    const void* x_scales,
+    const uint32_t* packed_u32,
+    const void* tile_scales,
+    const float* lut_f32,
+    const void* residual_ptr,
+    void* y_out,
+    float* partials,
+    int batch_m,
+    int out_features,
+    int padded_in,
+    int trellis_depth,
+    uint32_t a0,
+    uint32_t a1,
+    bool x_scales_fp16,
+    bool w_scales_fp16,
+    int res_dtype_code,
+    int out_dtype_code,
+    int split_k,
+    cudaStream_t stream) {
+#if defined(LOOM_ARCH_SM120A)
+    if (launch_nvfp4) {
+        if (m_tile == 8) {
+            v3_launch_pdl(
+                trellis_gemm_t2tc_nvfp4_sm120a_kernel<SUBSPACE_DIM, BITS, LUT_MODE, 8>,
+                grid, dim3(T2TC_BLOCK_THREADS), smem_bytes, stream, use_pdl,
+                x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+                residual_ptr, y_out, partials, batch_m, out_features, padded_in,
+                trellis_depth, a0, a1, x_scales_fp16, w_scales_fp16,
+                res_dtype_code, out_dtype_code, split_k);
+        } else if (m_tile == 16) {
+            v3_launch_pdl(
+                trellis_gemm_t2tc_nvfp4_sm120a_kernel<SUBSPACE_DIM, BITS, LUT_MODE, 16>,
+                grid, dim3(T2TC_BLOCK_THREADS), smem_bytes, stream, use_pdl,
+                x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+                residual_ptr, y_out, partials, batch_m, out_features, padded_in,
+                trellis_depth, a0, a1, x_scales_fp16, w_scales_fp16,
+                res_dtype_code, out_dtype_code, split_k);
+        } else {
+            v3_launch_pdl(
+                trellis_gemm_t2tc_nvfp4_sm120a_kernel<SUBSPACE_DIM, BITS, LUT_MODE, 32>,
+                grid, dim3(T2TC_BLOCK_THREADS), smem_bytes, stream, use_pdl,
+                x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+                residual_ptr, y_out, partials, batch_m, out_features, padded_in,
+                trellis_depth, a0, a1, x_scales_fp16, w_scales_fp16,
+                res_dtype_code, out_dtype_code, split_k);
+        }
+        return;
+    }
+#else
+    (void)launch_nvfp4;
+#endif
+    if (m_tile == 8) {
+        v3_launch_pdl(
+            trellis_gemm_t2tc_imma_kernel<SUBSPACE_DIM, BITS, LUT_MODE, 8>,
+            grid, dim3(T2TC_BLOCK_THREADS), smem_bytes, stream, use_pdl,
+            x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+            residual_ptr, y_out, partials, batch_m, out_features, padded_in,
+            trellis_depth, a0, a1, x_scales_fp16, w_scales_fp16,
+            res_dtype_code, out_dtype_code, split_k);
+    } else if (m_tile == 16) {
+        v3_launch_pdl(
+            trellis_gemm_t2tc_imma_kernel<SUBSPACE_DIM, BITS, LUT_MODE, 16>,
+            grid, dim3(T2TC_BLOCK_THREADS), smem_bytes, stream, use_pdl,
+            x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+            residual_ptr, y_out, partials, batch_m, out_features, padded_in,
+            trellis_depth, a0, a1, x_scales_fp16, w_scales_fp16,
+            res_dtype_code, out_dtype_code, split_k);
+    } else {
+        v3_launch_pdl(
+            trellis_gemm_t2tc_imma_kernel<SUBSPACE_DIM, BITS, LUT_MODE, 32>,
+            grid, dim3(T2TC_BLOCK_THREADS), smem_bytes, stream, use_pdl,
+            x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+            residual_ptr, y_out, partials, batch_m, out_features, padded_in,
+            trellis_depth, a0, a1, x_scales_fp16, w_scales_fp16,
+            res_dtype_code, out_dtype_code, split_k);
+    }
+}
+
+template <int SUBSPACE_DIM, int BITS>
+static void dispatch_t2tc_lut(
+    dim3 grid,
+    bool use_pdl,
+    bool launch_nvfp4,
+    int m_tile,
+    const int8_t* x_rot_i8,
+    const void* x_scales,
+    const uint32_t* packed_u32,
+    const void* tile_scales,
+    const float* lut_f32,
+    const void* residual_ptr,
+    void* y_out,
+    float* partials,
+    int batch_m,
+    int out_features,
+    int padded_in,
+    int trellis_depth,
+    uint32_t a0,
+    uint32_t a1,
+    bool x_scales_fp16,
+    bool w_scales_fp16,
+    int res_dtype_code,
+    int out_dtype_code,
+    int split_k,
+    cudaStream_t stream) {
+    if (trellis_depth <= 10) {
+        dispatch_t2tc_mtile<SUBSPACE_DIM, BITS, 0>(
+            grid, 0, use_pdl, launch_nvfp4, m_tile,
+            x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+            residual_ptr, y_out, partials, batch_m, out_features, padded_in,
+            trellis_depth, a0, a1, x_scales_fp16, w_scales_fp16,
+            res_dtype_code, out_dtype_code, split_k, stream);
+    } else if (trellis_depth <= 12) {
+        const size_t smem_bytes = static_cast<size_t>(1 << trellis_depth) * sizeof(uint8_t);
+        dispatch_t2tc_mtile<SUBSPACE_DIM, BITS, 1>(
+            grid, smem_bytes, use_pdl, launch_nvfp4, m_tile,
+            x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+            residual_ptr, y_out, partials, batch_m, out_features, padded_in,
+            trellis_depth, a0, a1, x_scales_fp16, w_scales_fp16,
+            res_dtype_code, out_dtype_code, split_k, stream);
+    } else {
+        dispatch_t2tc_mtile<SUBSPACE_DIM, BITS, 2>(
+            grid, 0, use_pdl, launch_nvfp4, m_tile,
+            x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+            residual_ptr, y_out, partials, batch_m, out_features, padded_in,
+            trellis_depth, a0, a1, x_scales_fp16, w_scales_fp16,
+            res_dtype_code, out_dtype_code, split_k, stream);
+    }
+}
+
+template <int SUBSPACE_DIM>
+static void dispatch_t2tc_bits(
+    dim3 grid,
+    bool use_pdl,
+    bool launch_nvfp4,
+    int m_tile,
+    const int8_t* x_rot_i8,
+    const void* x_scales,
+    const uint32_t* packed_u32,
+    const void* tile_scales,
+    const float* lut_f32,
+    const void* residual_ptr,
+    void* y_out,
+    float* partials,
+    int batch_m,
+    int out_features,
+    int padded_in,
+    int bits,
+    int trellis_depth,
+    uint32_t a0,
+    uint32_t a1,
+    bool x_scales_fp16,
+    bool w_scales_fp16,
+    int res_dtype_code,
+    int out_dtype_code,
+    int split_k,
+    cudaStream_t stream) {
+    switch (bits) {
+        case 1:
+            dispatch_t2tc_lut<SUBSPACE_DIM, 1>(
+                grid, use_pdl, launch_nvfp4, m_tile,
+                x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+                residual_ptr, y_out, partials, batch_m, out_features, padded_in,
+                trellis_depth, a0, a1, x_scales_fp16, w_scales_fp16,
+                res_dtype_code, out_dtype_code, split_k, stream);
+            break;
+        case 2:
+            dispatch_t2tc_lut<SUBSPACE_DIM, 2>(
+                grid, use_pdl, launch_nvfp4, m_tile,
+                x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+                residual_ptr, y_out, partials, batch_m, out_features, padded_in,
+                trellis_depth, a0, a1, x_scales_fp16, w_scales_fp16,
+                res_dtype_code, out_dtype_code, split_k, stream);
+            break;
+        case 3:
+            dispatch_t2tc_lut<SUBSPACE_DIM, 3>(
+                grid, use_pdl, launch_nvfp4, m_tile,
+                x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+                residual_ptr, y_out, partials, batch_m, out_features, padded_in,
+                trellis_depth, a0, a1, x_scales_fp16, w_scales_fp16,
+                res_dtype_code, out_dtype_code, split_k, stream);
+            break;
+        case 4:
+            dispatch_t2tc_lut<SUBSPACE_DIM, 4>(
+                grid, use_pdl, launch_nvfp4, m_tile,
+                x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+                residual_ptr, y_out, partials, batch_m, out_features, padded_in,
+                trellis_depth, a0, a1, x_scales_fp16, w_scales_fp16,
+                res_dtype_code, out_dtype_code, split_k, stream);
+            break;
+        case 5:
+            dispatch_t2tc_lut<SUBSPACE_DIM, 5>(
+                grid, use_pdl, launch_nvfp4, m_tile,
+                x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+                residual_ptr, y_out, partials, batch_m, out_features, padded_in,
+                trellis_depth, a0, a1, x_scales_fp16, w_scales_fp16,
+                res_dtype_code, out_dtype_code, split_k, stream);
+            break;
+        case 6:
+            dispatch_t2tc_lut<SUBSPACE_DIM, 6>(
+                grid, use_pdl, launch_nvfp4, m_tile,
+                x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+                residual_ptr, y_out, partials, batch_m, out_features, padded_in,
+                trellis_depth, a0, a1, x_scales_fp16, w_scales_fp16,
+                res_dtype_code, out_dtype_code, split_k, stream);
+            break;
+        default:
+            TORCH_CHECK(false, "bits must be in [1, 6]");
+    }
+}
+
+torch::Tensor loom_cuda_trellis_gemm_t2tc(
+    torch::Tensor x_rot_i8,
+    torch::Tensor x_scales,
+    torch::Tensor packed_u32,
+    torch::Tensor tile_scales,
+    torch::Tensor lut_f32,
+    c10::optional<torch::Tensor> residual_opt,
+    int64_t out_features,
+    int64_t padded_in,
+    int64_t subspace_dim,
+    int64_t bits,
+    int64_t trellis_depth,
+    int64_t a0,
+    int64_t a1,
+    int64_t out_dtype_code,
+    bool use_nvfp4_sm120a = false,
+    bool deterministic = false) {
+    TORCH_CHECK(x_rot_i8.is_cuda() && x_scales.is_cuda() && packed_u32.is_cuda() &&
+                tile_scales.is_cuda() && lut_f32.is_cuda(),
+                "inputs must be CUDA tensors");
+    TORCH_CHECK(x_rot_i8.scalar_type() == torch::kChar, "x_rot_i8 must be int8");
+    const bool x_scales_fp16 = (x_scales.scalar_type() == torch::kFloat16);
+    TORCH_CHECK(x_scales_fp16 || x_scales.scalar_type() == torch::kFloat32,
+                "x_scales must be float32 or float16");
+    const bool w_scales_fp16 = (tile_scales.scalar_type() == torch::kFloat16);
+    TORCH_CHECK(w_scales_fp16 || tile_scales.scalar_type() == torch::kFloat32,
+                "tile_scales must be float32 or float16");
+    TORCH_CHECK(lut_f32.scalar_type() == torch::kFloat32, "lut_f32 must be float32");
+    TORCH_CHECK(subspace_dim == 64 || subspace_dim == 128,
+                "subspace_dim must be 64 or 128");
+    TORCH_CHECK(padded_in > 0 && (padded_in % subspace_dim == 0),
+                "padded_in must be positive and divisible by subspace_dim");
+    TORCH_CHECK(bits >= 1 && bits <= 6, "bits must be in [1, 6]");
+    TORCH_CHECK(trellis_depth >= 8 && trellis_depth <= 16,
+                "trellis_depth must be in [8, 16]");
+    TORCH_CHECK(x_rot_i8.dim() >= 2 && x_rot_i8.size(-1) == padded_in,
+                "x_rot_i8 must have last dim equal to padded_in");
+
+    c10::cuda::CUDAGuard device_guard(x_rot_i8.device());
+    auto xi_c = x_rot_i8.contiguous();
+    auto xs_c = x_scales.contiguous();
+    auto pk_c = packed_u32.contiguous();
+    auto ts_c = tile_scales.contiguous();
+    auto lut_c = lut_f32.contiguous();
+
+    std::vector<int64_t> out_sizes(xi_c.sizes().begin(), xi_c.sizes().end());
+    out_sizes.back() = out_features;
+    const c10::ScalarType out_st = v3_code_to_scalar_type(out_dtype_code);
+    auto y_out = torch::empty(out_sizes, xi_c.options().dtype(out_st));
+
+    const int64_t batch_m = xi_c.numel() / padded_in;
+    if (batch_m == 0 || out_features == 0) {
+        return y_out;
+    }
+
+    const int64_t n_groups = padded_in / subspace_dim;
+    const int64_t tile_rows = 256 / subspace_dim;
+    const int64_t total_blocks = (out_features + tile_rows - 1) / tile_rows;
+    const int64_t expected_bytes = total_blocks * n_groups * ((256 * bits) / 8);
+    TORCH_CHECK(static_cast<int64_t>(pk_c.nbytes()) >= expected_bytes,
+                "packed_u32 buffer too small for matrix dimensions");
+    TORCH_CHECK(xs_c.numel() >= batch_m * n_groups,
+                "x_scales buffer too small");
+    TORCH_CHECK(ts_c.numel() >= total_blocks * n_groups,
+                "tile_scales buffer too small");
+
+    torch::Tensor res_c;
+    const void* res_ptr = nullptr;
+    int res_dtype_code = 0;
+    if (residual_opt.has_value() && residual_opt.value().defined() &&
+        residual_opt.value().numel() > 0) {
+        res_c = residual_opt.value().contiguous();
+        TORCH_CHECK(res_c.is_cuda(), "residual must be a CUDA tensor");
+        TORCH_CHECK(res_c.numel() == batch_m * out_features,
+                    "residual numel must equal batch_m * out_features");
+        res_ptr = res_c.data_ptr();
+        res_dtype_code = v3_scalar_type_to_code(res_c.scalar_type());
+    }
+
+    const cudaDeviceProp* dev_prop = at::cuda::getCurrentDeviceProperties();
+    const int sm_count = (dev_prop->multiProcessorCount > 0) ? dev_prop->multiProcessorCount : 58;
+    const bool use_pdl = v3_device_supports_pdl(dev_prop->major);
+
+    // Deterministic mode pins M_TILE=16 and split_k=1 independent of M so row m
+    // produces bit-identical output across M=1, 2, 8, 64, 512.
+    int m_tile = 16;
+    if (!deterministic) {
+        if (batch_m <= 8) {
+            m_tile = 8;
+        } else if (batch_m <= 16) {
+            m_tile = 16;
+        } else {
+            m_tile = 32;
+        }
+    }
+
+    const int64_t grid_n = (out_features + 63) / 64;
+    const int64_t grid_m = (batch_m + m_tile - 1) / m_tile;
+    int split_k = 1;
+    if (!deterministic && n_groups >= 16 && (grid_n * grid_m) < static_cast<int64_t>(sm_count * 2)) {
+        int cand = static_cast<int>((static_cast<int64_t>(sm_count * 2) + (grid_n * grid_m) - 1) /
+                                    (grid_n * grid_m));
+        if (cand > 8) cand = 8;
+        if (cand > static_cast<int>(n_groups / 4)) cand = static_cast<int>(n_groups / 4);
+        if (cand < 1) cand = 1;
+        split_k = cand;
+    }
+
+    torch::Tensor partials_buf;
+    float* partials_ptr = nullptr;
+    if (split_k > 1) {
+        partials_buf = torch::empty(
+            {split_k, batch_m, out_features},
+            xi_c.options().dtype(torch::kFloat32));
+        partials_ptr = partials_buf.data_ptr<float>();
+    }
+
+    bool launch_nvfp4 = false;
+#if defined(LOOM_ARCH_SM120A)
+    if (use_nvfp4_sm120a && dev_prop->major >= 12) {
+        launch_nvfp4 = true;
+    }
+#else
+    (void)use_nvfp4_sm120a;
+#endif
+
+    const dim3 grid(
+        static_cast<unsigned int>(grid_n),
+        static_cast<unsigned int>(grid_m),
+        static_cast<unsigned int>(split_k));
+    const uint32_t a0_u32 = static_cast<uint32_t>(a0 & 0xFFFF);
+    const uint32_t a1_u32 = static_cast<uint32_t>(a1 & 0xFFFF);
+    const uint32_t* pk_ptr = reinterpret_cast<const uint32_t*>(pk_c.data_ptr());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    if (subspace_dim == 128) {
+        dispatch_t2tc_bits<128>(
+            grid, use_pdl, launch_nvfp4, m_tile,
+            xi_c.data_ptr<int8_t>(), xs_c.data_ptr(), pk_ptr, ts_c.data_ptr(),
+            lut_c.data_ptr<float>(), res_ptr, y_out.data_ptr(), partials_ptr,
+            static_cast<int>(batch_m), static_cast<int>(out_features),
+            static_cast<int>(padded_in), static_cast<int>(bits),
+            static_cast<int>(trellis_depth), a0_u32, a1_u32,
+            x_scales_fp16, w_scales_fp16, res_dtype_code,
+            static_cast<int>(out_dtype_code), split_k, stream);
+    } else {
+        dispatch_t2tc_bits<64>(
+            grid, use_pdl, launch_nvfp4, m_tile,
+            xi_c.data_ptr<int8_t>(), xs_c.data_ptr(), pk_ptr, ts_c.data_ptr(),
+            lut_c.data_ptr<float>(), res_ptr, y_out.data_ptr(), partials_ptr,
+            static_cast<int>(batch_m), static_cast<int>(out_features),
+            static_cast<int>(padded_in), static_cast<int>(bits),
+            static_cast<int>(trellis_depth), a0_u32, a1_u32,
+            x_scales_fp16, w_scales_fp16, res_dtype_code,
+            static_cast<int>(out_dtype_code), split_k, stream);
+    }
+
+    if (split_k > 1) {
+        const int64_t total_elems = batch_m * out_features;
+        const int red_threads = 256;
+        const int red_blocks = static_cast<int>((total_elems + red_threads - 1) / red_threads);
+        v3_splitk_reduce_cast_kernel<<<red_blocks, red_threads, 0, stream>>>(
+            partials_ptr, res_ptr, y_out.data_ptr(), split_k, total_elems,
+            res_dtype_code, static_cast<int>(out_dtype_code));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+
+    return y_out;
+}
+
+// ===========================================================================
+// Kernel 6: loom_cuda_head_sample_trellis
+//   - Row-split fused CPTC-TQIR lm_head projection + per-CTA local top-k
+//     (k <= 64) + single-CTA final merge & DICE/greedy/top-p sampling using
+//     deterministic per-pos SplitMix64 PRNG from rng_seeds_i64.
+//   - Never materializes the [M, V] FP32 logit tensor in HBM.
+// ===========================================================================
+
+static constexpr int HEAD_SAMPLE_WARPS = 4;
+static constexpr int HEAD_SAMPLE_THREADS = 128;
+static constexpr int HEAD_SAMPLE_MAX_K = 64;
+static constexpr int HEAD_SAMPLE_MAX_SPLITS = 128;
+
+__device__ __forceinline__ float v3_splitmix64_uniform(int64_t seed) {
+    uint64_t z = static_cast<uint64_t>(seed) + 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z = z ^ (z >> 31);
+    return static_cast<float>(z >> 40) * (1.0f / 16777216.0f);
+}
+
+__device__ __forceinline__ bool v3_cand_better(
+    float val_a, int32_t idx_a, float val_b, int32_t idx_b) {
+    if (idx_a < 0) return false;
+    if (idx_b < 0) return true;
+    if (val_a > val_b) return true;
+    if (val_a < val_b) return false;
+    return idx_a < idx_b;
+}
+
+template <int SUBSPACE_DIM, int BITS, int LUT_MODE, bool GREEDY_ONLY>
+__global__ void __launch_bounds__(HEAD_SAMPLE_THREADS, 4)
+head_sample_rowsplit_kernel(
+    const int8_t* __restrict__ x_rot_i8,
+    const void* __restrict__ x_scales,
+    const uint32_t* __restrict__ packed_u32,
+    const void* __restrict__ tile_scales,
+    const float* __restrict__ lut_f32,
+    float* __restrict__ split_top_vals,
+    int32_t* __restrict__ split_top_idxs,
+    float* __restrict__ split_max_out,
+    float* __restrict__ split_sum_out,
+    int batch_m,
+    int vocab_size,
+    int padded_in,
+    int trellis_depth,
+    uint32_t a0,
+    uint32_t a1,
+    bool x_scales_fp16,
+    bool w_scales_fp16,
+    int num_v_splits,
+    int k_local,
+    float inv_temp) {
+    constexpr int TILE_ROWS = 256 / SUBSPACE_DIM;          // 2 for B=128, 4 for B=64
+    constexpr int LANES_PER_ROW = SUBSPACE_DIM / 8;        // 16 for B=128, 8 for B=64
+    constexpr int WORDS_PER_TILE = 8 * BITS;
+
+    __shared__ V3T2tcLutStorage<LUT_MODE> lut_smem;
+    __shared__ float sh_top_val[HEAD_SAMPLE_MAX_K];
+    __shared__ int32_t sh_top_idx[HEAD_SAMPLE_MAX_K];
+    __shared__ float sh_cand_val[HEAD_SAMPLE_WARPS * 4];
+    __shared__ int32_t sh_cand_idx[HEAD_SAMPLE_WARPS * 4];
+    __shared__ float sh_wmax[HEAD_SAMPLE_WARPS];
+    __shared__ int32_t sh_widx[HEAD_SAMPLE_WARPS];
+    __shared__ float sh_wsum[HEAD_SAMPLE_WARPS];
+    __shared__ float sh_min_val;
+    __shared__ int32_t sh_min_idx;
+    __shared__ int sh_min_pos;
+    extern __shared__ uint8_t head_dyn_lut_u8[];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+    const int split_id = static_cast<int>(blockIdx.x);
+    const int m_idx = static_cast<int>(blockIdx.y);
+    if (m_idx >= batch_m || split_id >= num_v_splits) {
+        return;
+    }
+
+    const uint32_t ih4_mult = (a1 << 16) | a0;
+    const float lut0_val = lut_f32[0];
+    const bool is_ih4 = (lut0_val > 0.0f);
+    const float max_abs = is_ih4 ? 510.0f : fmaxf(fabsf(lut0_val), 1e-6f);
+    const float inv_w = 127.0f / max_abs;
+    const float w_code_scale = is_ih4
+        ? ((510.0f / 127.0f) * lut0_val)
+        : (max_abs / 127.0f);
+
+    if constexpr (LUT_MODE == 0) {
+        const int n_states = 1 << trellis_depth;
+        for (int q = tid; q < n_states; q += HEAD_SAMPLE_THREADS) {
+            const float val = is_ih4
+                ? v3_decode_ih4_dp4a(static_cast<uint32_t>(q), ih4_mult)
+                : v3_decode_cptc_lut64(static_cast<uint32_t>(q), a0, a1, lut_f32);
+            int qi = static_cast<int>(rintf(val * inv_w));
+            if (qi < -127) qi = -127;
+            if (qi > 127) qi = 127;
+            lut_smem.state_i8[q] = static_cast<uint8_t>(static_cast<int8_t>(qi));
+        }
+    } else if constexpr (LUT_MODE == 1) {
+        const int n_states = 1 << trellis_depth;
+        for (int q = tid; q < n_states; q += HEAD_SAMPLE_THREADS) {
+            const float val = is_ih4
+                ? v3_decode_ih4_dp4a(static_cast<uint32_t>(q), ih4_mult)
+                : v3_decode_cptc_lut64(static_cast<uint32_t>(q), a0, a1, lut_f32);
+            int qi = static_cast<int>(rintf(val * inv_w));
+            if (qi < -127) qi = -127;
+            if (qi > 127) qi = 127;
+            head_dyn_lut_u8[q] = static_cast<uint8_t>(static_cast<int8_t>(qi));
+        }
+    } else {
+        if (tid < 64) {
+            lut_smem.lut64[tid] = lut_f32[tid];
+        }
+    }
+
+    if constexpr (!GREEDY_ONLY) {
+        if (tid < HEAD_SAMPLE_MAX_K) {
+            sh_top_val[tid] = -1e30f;
+            sh_top_idx[tid] = -1;
+        }
+        if (tid == 0) {
+            sh_min_val = -1e30f;
+            sh_min_idx = -1;
+            sh_min_pos = 0;
+        }
+    }
+    __syncthreads();
+
+    const int n_groups = padded_in / SUBSPACE_DIM;
+    const int total_blocks = (vocab_size + TILE_ROWS - 1) / TILE_ROWS;
+    const int p_per_split = (total_blocks + num_v_splits - 1) / num_v_splits;
+    const int p_start = split_id * p_per_split;
+    int p_end = p_start + p_per_split;
+    if (p_end > total_blocks) p_end = total_blocks;
+
+    const int m_bits = trellis_depth - BITS;
+    const uint32_t u_mask = (1u << trellis_depth) - 1u;
+
+    const int rr_lane = lane / LANES_PER_ROW;
+    const int k_lane = (lane & (LANES_PER_ROW - 1)) * 8;
+    const bool is_row_leader = ((lane & (LANES_PER_ROW - 1)) == 0);
+
+    const int8_t* x_row_i8 = x_rot_i8 + static_cast<int64_t>(m_idx) * padded_in;
+    const int64_t xsc_row_off = static_cast<int64_t>(m_idx) * n_groups;
+
+    float best_val = -1e30f;
+    int32_t best_idx = -1;
+    float online_m = -1e30f;
+    float online_l = 0.0f;
+
+    v3_pdl_wait_dependents();
+
+    for (int p_base = p_start; p_base < p_end; p_base += HEAD_SAMPLE_WARPS) {
+        const int p = p_base + w;
+        const bool p_valid = (p < p_end);
+        float acc = 0.0f;
+
+        if (p_valid) {
+            const int64_t tile_base = static_cast<int64_t>(p) * n_groups;
+            for (int g = 0; g < n_groups; ++g) {
+                const uint32_t* tile_ptr =
+                    packed_u32 + (tile_base + g) * WORDS_PER_TILE;
+                const uint32_t wq0 = v3_t2tc_extract_quad_i8<SUBSPACE_DIM, BITS, LUT_MODE>(
+                    tile_ptr, rr_lane, k_lane, m_bits, u_mask, a0, a1, ih4_mult,
+                    is_ih4, inv_w, lut_smem, head_dyn_lut_u8);
+                const uint32_t wq1 = v3_t2tc_extract_quad_i8<SUBSPACE_DIM, BITS, LUT_MODE>(
+                    tile_ptr, rr_lane, k_lane + 4, m_bits, u_mask, a0, a1, ih4_mult,
+                    is_ih4, inv_w, lut_smem, head_dyn_lut_u8);
+
+                const int col_off = g * SUBSPACE_DIM + k_lane;
+                const uint2 xq = v3_ldg_act_u2(
+                    reinterpret_cast<const uint2*>(x_row_i8 + col_off));
+                int32_t idot = v3_dp4a_s8(wq0, xq.x, 0);
+                idot = v3_dp4a_s8(wq1, xq.y, idot);
+
+                const float xs = v3_ldg_scale_opt(x_scales, xsc_row_off + g, x_scales_fp16);
+                const float ws = v3_ldg_scale_opt(tile_scales, tile_base + g, w_scales_fp16);
+                acc = fmaf(static_cast<float>(idot), ws * xs * w_code_scale, acc);
+            }
+        }
+
+        // Reduce within each row's LANES_PER_ROW lanes (16 for B=128, 8 for B=64).
+        #pragma unroll
+        for (int off = LANES_PER_ROW >> 1; off >= 1; off >>= 1) {
+            acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+        }
+
+        const int row_id = p * TILE_ROWS + rr_lane;
+        const bool row_valid = p_valid && is_row_leader && (row_id < vocab_size);
+
+        if (row_valid) {
+            if (v3_cand_better(acc, row_id, best_val, best_idx)) {
+                best_val = acc;
+                best_idx = row_id;
+            }
+            if (inv_temp > 0.0f) {
+                const float sv = acc * inv_temp;
+                if (sv > online_m) {
+                    online_l = online_l * expf(online_m - sv) + 1.0f;
+                    online_m = sv;
+                } else {
+                    online_l += expf(sv - online_m);
+                }
+            }
+        }
+
+        if constexpr (!GREEDY_ONLY) {
+            int beat = 0;
+            if (is_row_leader) {
+                const int slot = w * TILE_ROWS + rr_lane;
+                sh_cand_val[slot] = row_valid ? acc : -1e30f;
+                sh_cand_idx[slot] = row_valid ? row_id : -1;
+                if (row_valid && v3_cand_better(acc, row_id, sh_min_val, sh_min_idx)) {
+                    beat = 1;
+                }
+            }
+            if (__syncthreads_or(beat)) {
+                if (tid == 0) {
+                    const int n_cands = HEAD_SAMPLE_WARPS * TILE_ROWS;
+                    for (int c = 0; c < n_cands; ++c) {
+                        const float cv = sh_cand_val[c];
+                        const int32_t ci = sh_cand_idx[c];
+                        if (ci >= 0 && v3_cand_better(cv, ci, sh_min_val, sh_min_idx)) {
+                            sh_top_val[sh_min_pos] = cv;
+                            sh_top_idx[sh_min_pos] = ci;
+                            int worst = 0;
+                            float wv = sh_top_val[0];
+                            int32_t wi = sh_top_idx[0];
+                            for (int j = 1; j < k_local; ++j) {
+                                if (v3_cand_better(wv, wi, sh_top_val[j], sh_top_idx[j])) {
+                                    worst = j;
+                                    wv = sh_top_val[j];
+                                    wi = sh_top_idx[j];
+                                }
+                            }
+                            sh_min_pos = worst;
+                            sh_min_val = wv;
+                            sh_min_idx = wi;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    // Reduce online softmax (m, l) across warp then CTA.
+    #pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) {
+        const float om = __shfl_down_sync(0xFFFFFFFFu, online_m, off);
+        const float ol = __shfl_down_sync(0xFFFFFFFFu, online_l, off);
+        if (ol > 0.0f) {
+            if (online_l == 0.0f) {
+                online_m = om;
+                online_l = ol;
+            } else if (om > online_m) {
+                online_l = online_l * expf(online_m - om) + ol;
+                online_m = om;
+            } else {
+                online_l += ol * expf(om - online_m);
+            }
+        }
+    }
+
+    if constexpr (GREEDY_ONLY) {
+        #pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            const float ov = __shfl_down_sync(0xFFFFFFFFu, best_val, off);
+            const int32_t oi = __shfl_down_sync(0xFFFFFFFFu, best_idx, off);
+            if (v3_cand_better(ov, oi, best_val, best_idx)) {
+                best_val = ov;
+                best_idx = oi;
+            }
+        }
+        if (lane == 0) {
+            sh_wmax[w] = best_val;
+            sh_widx[w] = best_idx;
+            sh_cand_val[w] = online_m;
+            sh_wsum[w] = online_l;
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            float bv = sh_wmax[0];
+            int32_t bi = sh_widx[0];
+            float sm = sh_cand_val[0];
+            float sl = sh_wsum[0];
+            for (int i = 1; i < HEAD_SAMPLE_WARPS; ++i) {
+                if (v3_cand_better(sh_wmax[i], sh_widx[i], bv, bi)) {
+                    bv = sh_wmax[i];
+                    bi = sh_widx[i];
+                }
+                const float om = sh_cand_val[i];
+                const float ol = sh_wsum[i];
+                if (ol > 0.0f) {
+                    if (sl == 0.0f) {
+                        sm = om;
+                        sl = ol;
+                    } else if (om > sm) {
+                        sl = sl * expf(sm - om) + ol;
+                        sm = om;
+                    } else {
+                        sl += ol * expf(om - sm);
+                    }
+                }
+            }
+            const int64_t out_off = static_cast<int64_t>(m_idx) * num_v_splits + split_id;
+            split_top_vals[out_off] = bv;
+            split_top_idxs[out_off] = bi;
+            split_max_out[out_off] = sm;
+            split_sum_out[out_off] = sl;
+        }
+    } else {
+        if (lane == 0) {
+            sh_wmax[w] = online_m;
+            sh_wsum[w] = online_l;
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            // Sort local top-k descending (k_local <= 64).
+            for (int i = 1; i < k_local; ++i) {
+                const float kv = sh_top_val[i];
+                const int32_t ki = sh_top_idx[i];
+                int j = i - 1;
+                while (j >= 0 && v3_cand_better(kv, ki, sh_top_val[j], sh_top_idx[j])) {
+                    sh_top_val[j + 1] = sh_top_val[j];
+                    sh_top_idx[j + 1] = sh_top_idx[j];
+                    --j;
+                }
+                sh_top_val[j + 1] = kv;
+                sh_top_idx[j + 1] = ki;
+            }
+            const int64_t base_off =
+                (static_cast<int64_t>(m_idx) * num_v_splits + split_id) * k_local;
+            for (int i = 0; i < k_local; ++i) {
+                split_top_vals[base_off + i] = sh_top_val[i];
+                split_top_idxs[base_off + i] = sh_top_idx[i];
+            }
+            float sm = sh_wmax[0];
+            float sl = sh_wsum[0];
+            for (int i = 1; i < HEAD_SAMPLE_WARPS; ++i) {
+                const float om = sh_wmax[i];
+                const float ol = sh_wsum[i];
+                if (ol > 0.0f) {
+                    if (sl == 0.0f) {
+                        sm = om;
+                        sl = ol;
+                    } else if (om > sm) {
+                        sl = sl * expf(sm - om) + ol;
+                        sm = om;
+                    } else {
+                        sl += ol * expf(om - sm);
+                    }
+                }
+            }
+            const int64_t s_off = static_cast<int64_t>(m_idx) * num_v_splits + split_id;
+            split_max_out[s_off] = sm;
+            split_sum_out[s_off] = sl;
+        }
+    }
+    v3_pdl_trigger_launch_completion();
+}
+
+__global__ void __launch_bounds__(HEAD_SAMPLE_THREADS, 4)
+head_sample_merge_kernel(
+    const float* __restrict__ split_top_vals,
+    const int32_t* __restrict__ split_top_idxs,
+    const float* __restrict__ split_max_in,
+    const float* __restrict__ split_sum_in,
+    const int64_t* __restrict__ rng_seeds_i64,
+    int64_t* __restrict__ out_tokens,
+    float* __restrict__ out_probs,
+    int batch_m,
+    int num_v_splits,
+    int k_local,
+    float temperature,
+    int top_k,
+    float top_p) {
+    const int m_idx = static_cast<int>(blockIdx.x);
+    if (m_idx >= batch_m) {
+        return;
+    }
+
+    __shared__ float sh_wval[HEAD_SAMPLE_WARPS];
+    __shared__ int32_t sh_widx[HEAD_SAMPLE_WARPS];
+    __shared__ int32_t sh_wsrc[HEAD_SAMPLE_WARPS];
+    __shared__ float sh_top_val[HEAD_SAMPLE_MAX_K];
+    __shared__ int32_t sh_top_idx[HEAD_SAMPLE_MAX_K];
+    __shared__ int32_t sh_win_split;
+    __shared__ float sh_wm[HEAD_SAMPLE_WARPS];
+    __shared__ float sh_wl[HEAD_SAMPLE_WARPS];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+
+    int ptr = 0;
+    float cur_val = -1e30f;
+    int32_t cur_idx = -1;
+    const int64_t split_base =
+        (static_cast<int64_t>(m_idx) * num_v_splits + tid) * k_local;
+    if (tid < num_v_splits && k_local > 0) {
+        cur_val = split_top_vals[split_base];
+        cur_idx = split_top_idxs[split_base];
+    }
+
+    // Parallel K-way exact merge across <= 128 sorted split lists.
+    for (int k = 0; k < k_local; ++k) {
+        float bv = cur_val;
+        int32_t bi = cur_idx;
+        int32_t bs = tid;
+
+        #pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
+            const int32_t oi = __shfl_down_sync(0xFFFFFFFFu, bi, off);
+            const int32_t os = __shfl_down_sync(0xFFFFFFFFu, bs, off);
+            if (v3_cand_better(ov, oi, bv, bi)) {
+                bv = ov;
+                bi = oi;
+                bs = os;
+            }
+        }
+        if (lane == 0) {
+            sh_wval[w] = bv;
+            sh_widx[w] = bi;
+            sh_wsrc[w] = bs;
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            float gv = sh_wval[0];
+            int32_t gi = sh_widx[0];
+            int32_t gs = sh_wsrc[0];
+            for (int i = 1; i < HEAD_SAMPLE_WARPS; ++i) {
+                if (v3_cand_better(sh_wval[i], sh_widx[i], gv, gi)) {
+                    gv = sh_wval[i];
+                    gi = sh_widx[i];
+                    gs = sh_wsrc[i];
+                }
+            }
+            sh_top_val[k] = gv;
+            sh_top_idx[k] = gi;
+            sh_win_split = (gi >= 0) ? gs : -1;
+        }
+        __syncthreads();
+
+        if (tid == sh_win_split) {
+            ++ptr;
+            if (ptr < k_local) {
+                cur_val = split_top_vals[split_base + ptr];
+                cur_idx = split_top_idxs[split_base + ptr];
+            } else {
+                cur_val = -1e30f;
+                cur_idx = -1;
+            }
+        }
+    }
+
+    // Combine global softmax normalizer across all splits.
+    float gm = -1e30f;
+    float gl = 0.0f;
+    if (tid < num_v_splits) {
+        const int64_t s_off = static_cast<int64_t>(m_idx) * num_v_splits + tid;
+        gm = split_max_in[s_off];
+        gl = split_sum_in[s_off];
+    }
+    #pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) {
+        const float om = __shfl_down_sync(0xFFFFFFFFu, gm, off);
+        const float ol = __shfl_down_sync(0xFFFFFFFFu, gl, off);
+        if (ol > 0.0f) {
+            if (gl == 0.0f) {
+                gm = om;
+                gl = ol;
+            } else if (om > gm) {
+                gl = gl * expf(gm - om) + ol;
+                gm = om;
+            } else {
+                gl += ol * expf(om - gm);
+            }
+        }
+    }
+    if (lane == 0) {
+        sh_wm[w] = gm;
+        sh_wl[w] = gl;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float full_m = sh_wm[0];
+        float full_l = sh_wl[0];
+        for (int i = 1; i < HEAD_SAMPLE_WARPS; ++i) {
+            const float om = sh_wm[i];
+            const float ol = sh_wl[i];
+            if (ol > 0.0f) {
+                if (full_l == 0.0f) {
+                    full_m = om;
+                    full_l = ol;
+                } else if (om > full_m) {
+                    full_l = full_l * expf(full_m - om) + ol;
+                    full_m = om;
+                } else {
+                    full_l += ol * expf(om - full_m);
+                }
+            }
+        }
+
+        if (temperature <= 0.0f || top_k == 1 || k_local <= 1) {
+            out_tokens[m_idx] = static_cast<int64_t>(sh_top_idx[0] >= 0 ? sh_top_idx[0] : 0);
+            out_probs[m_idx] = 1.0f;
+            return;
+        }
+
+        int n_valid = 0;
+        for (int i = 0; i < k_local; ++i) {
+            if (sh_top_idx[i] >= 0) {
+                ++n_valid;
+            }
+        }
+        if (n_valid <= 0) {
+            out_tokens[m_idx] = 0;
+            out_probs[m_idx] = 1.0f;
+            return;
+        }
+
+        const float inv_t = 1.0f / temperature;
+        const float max_v = sh_top_val[0];
+        float weights[HEAD_SAMPLE_MAX_K];
+        float sum_w = 0.0f;
+        for (int i = 0; i < n_valid; ++i) {
+            const float wi = expf((sh_top_val[i] - max_v) * inv_t);
+            weights[i] = wi;
+            sum_w += wi;
+        }
+        const float denom = (top_k <= 0 && top_p >= 1.0f && full_l > 0.0f)
+            ? (full_l * expf(full_m - max_v * inv_t))
+            : sum_w;
+
+        int n_keep = n_valid;
+        if (top_p > 0.0f && top_p < 1.0f && sum_w > 0.0f) {
+            const float inv_norm = 1.0f / fmaxf(denom, sum_w);
+            float cdf = 0.0f;
+            for (int i = 0; i < n_valid; ++i) {
+                cdf += weights[i] * inv_norm;
+                if (cdf >= top_p) {
+                    n_keep = i + 1;
+                    break;
+                }
+            }
+        }
+
+        float keep_sum = 0.0f;
+        for (int i = 0; i < n_keep; ++i) {
+            keep_sum += weights[i];
+        }
+        const float u = v3_splitmix64_uniform(rng_seeds_i64[m_idx]);
+        const float target = u * keep_sum;
+        float acc_w = 0.0f;
+        int sel = n_keep - 1;
+        for (int i = 0; i < n_keep; ++i) {
+            acc_w += weights[i];
+            if (acc_w > target) {
+                sel = i;
+                break;
+            }
+        }
+        out_tokens[m_idx] = static_cast<int64_t>(sh_top_idx[sel]);
+        out_probs[m_idx] = (keep_sum > 0.0f) ? (weights[sel] / keep_sum) : 1.0f;
+    }
+}
+
+template <int SUBSPACE_DIM, int BITS, int LUT_MODE>
+static void dispatch_head_sample_greedy(
+    dim3 grid,
+    size_t smem_bytes,
+    bool use_pdl,
+    bool greedy_only,
+    const int8_t* x_rot_i8,
+    const void* x_scales,
+    const uint32_t* packed_u32,
+    const void* tile_scales,
+    const float* lut_f32,
+    float* split_top_vals,
+    int32_t* split_top_idxs,
+    float* split_max_out,
+    float* split_sum_out,
+    int batch_m,
+    int vocab_size,
+    int padded_in,
+    int trellis_depth,
+    uint32_t a0,
+    uint32_t a1,
+    bool x_scales_fp16,
+    bool w_scales_fp16,
+    int num_v_splits,
+    int k_local,
+    float inv_temp,
+    cudaStream_t stream) {
+    if (greedy_only) {
+        v3_launch_pdl(
+            head_sample_rowsplit_kernel<SUBSPACE_DIM, BITS, LUT_MODE, true>,
+            grid, dim3(HEAD_SAMPLE_THREADS), smem_bytes, stream, use_pdl,
+            x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+            split_top_vals, split_top_idxs, split_max_out, split_sum_out,
+            batch_m, vocab_size, padded_in, trellis_depth, a0, a1,
+            x_scales_fp16, w_scales_fp16, num_v_splits, k_local, inv_temp);
+    } else {
+        v3_launch_pdl(
+            head_sample_rowsplit_kernel<SUBSPACE_DIM, BITS, LUT_MODE, false>,
+            grid, dim3(HEAD_SAMPLE_THREADS), smem_bytes, stream, use_pdl,
+            x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+            split_top_vals, split_top_idxs, split_max_out, split_sum_out,
+            batch_m, vocab_size, padded_in, trellis_depth, a0, a1,
+            x_scales_fp16, w_scales_fp16, num_v_splits, k_local, inv_temp);
+    }
+}
+
+template <int SUBSPACE_DIM, int BITS>
+static void dispatch_head_sample_lut(
+    dim3 grid,
+    bool use_pdl,
+    bool greedy_only,
+    const int8_t* x_rot_i8,
+    const void* x_scales,
+    const uint32_t* packed_u32,
+    const void* tile_scales,
+    const float* lut_f32,
+    float* split_top_vals,
+    int32_t* split_top_idxs,
+    float* split_max_out,
+    float* split_sum_out,
+    int batch_m,
+    int vocab_size,
+    int padded_in,
+    int trellis_depth,
+    uint32_t a0,
+    uint32_t a1,
+    bool x_scales_fp16,
+    bool w_scales_fp16,
+    int num_v_splits,
+    int k_local,
+    float inv_temp,
+    cudaStream_t stream) {
+    if (trellis_depth <= 10) {
+        dispatch_head_sample_greedy<SUBSPACE_DIM, BITS, 0>(
+            grid, 0, use_pdl, greedy_only,
+            x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+            split_top_vals, split_top_idxs, split_max_out, split_sum_out,
+            batch_m, vocab_size, padded_in, trellis_depth, a0, a1,
+            x_scales_fp16, w_scales_fp16, num_v_splits, k_local, inv_temp, stream);
+    } else if (trellis_depth <= 12) {
+        const size_t smem_bytes = static_cast<size_t>(1 << trellis_depth) * sizeof(uint8_t);
+        dispatch_head_sample_greedy<SUBSPACE_DIM, BITS, 1>(
+            grid, smem_bytes, use_pdl, greedy_only,
+            x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+            split_top_vals, split_top_idxs, split_max_out, split_sum_out,
+            batch_m, vocab_size, padded_in, trellis_depth, a0, a1,
+            x_scales_fp16, w_scales_fp16, num_v_splits, k_local, inv_temp, stream);
+    } else {
+        dispatch_head_sample_greedy<SUBSPACE_DIM, BITS, 2>(
+            grid, 0, use_pdl, greedy_only,
+            x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+            split_top_vals, split_top_idxs, split_max_out, split_sum_out,
+            batch_m, vocab_size, padded_in, trellis_depth, a0, a1,
+            x_scales_fp16, w_scales_fp16, num_v_splits, k_local, inv_temp, stream);
+    }
+}
+
+template <int SUBSPACE_DIM>
+static void dispatch_head_sample_bits(
+    dim3 grid,
+    bool use_pdl,
+    bool greedy_only,
+    const int8_t* x_rot_i8,
+    const void* x_scales,
+    const uint32_t* packed_u32,
+    const void* tile_scales,
+    const float* lut_f32,
+    float* split_top_vals,
+    int32_t* split_top_idxs,
+    float* split_max_out,
+    float* split_sum_out,
+    int batch_m,
+    int vocab_size,
+    int padded_in,
+    int bits,
+    int trellis_depth,
+    uint32_t a0,
+    uint32_t a1,
+    bool x_scales_fp16,
+    bool w_scales_fp16,
+    int num_v_splits,
+    int k_local,
+    float inv_temp,
+    cudaStream_t stream) {
+    switch (bits) {
+        case 1:
+            dispatch_head_sample_lut<SUBSPACE_DIM, 1>(
+                grid, use_pdl, greedy_only,
+                x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+                split_top_vals, split_top_idxs, split_max_out, split_sum_out,
+                batch_m, vocab_size, padded_in, trellis_depth, a0, a1,
+                x_scales_fp16, w_scales_fp16, num_v_splits, k_local, inv_temp, stream);
+            break;
+        case 2:
+            dispatch_head_sample_lut<SUBSPACE_DIM, 2>(
+                grid, use_pdl, greedy_only,
+                x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+                split_top_vals, split_top_idxs, split_max_out, split_sum_out,
+                batch_m, vocab_size, padded_in, trellis_depth, a0, a1,
+                x_scales_fp16, w_scales_fp16, num_v_splits, k_local, inv_temp, stream);
+            break;
+        case 3:
+            dispatch_head_sample_lut<SUBSPACE_DIM, 3>(
+                grid, use_pdl, greedy_only,
+                x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+                split_top_vals, split_top_idxs, split_max_out, split_sum_out,
+                batch_m, vocab_size, padded_in, trellis_depth, a0, a1,
+                x_scales_fp16, w_scales_fp16, num_v_splits, k_local, inv_temp, stream);
+            break;
+        case 4:
+            dispatch_head_sample_lut<SUBSPACE_DIM, 4>(
+                grid, use_pdl, greedy_only,
+                x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+                split_top_vals, split_top_idxs, split_max_out, split_sum_out,
+                batch_m, vocab_size, padded_in, trellis_depth, a0, a1,
+                x_scales_fp16, w_scales_fp16, num_v_splits, k_local, inv_temp, stream);
+            break;
+        case 5:
+            dispatch_head_sample_lut<SUBSPACE_DIM, 5>(
+                grid, use_pdl, greedy_only,
+                x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+                split_top_vals, split_top_idxs, split_max_out, split_sum_out,
+                batch_m, vocab_size, padded_in, trellis_depth, a0, a1,
+                x_scales_fp16, w_scales_fp16, num_v_splits, k_local, inv_temp, stream);
+            break;
+        case 6:
+            dispatch_head_sample_lut<SUBSPACE_DIM, 6>(
+                grid, use_pdl, greedy_only,
+                x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+                split_top_vals, split_top_idxs, split_max_out, split_sum_out,
+                batch_m, vocab_size, padded_in, trellis_depth, a0, a1,
+                x_scales_fp16, w_scales_fp16, num_v_splits, k_local, inv_temp, stream);
+            break;
+        default:
+            TORCH_CHECK(false, "bits must be in [1, 6]");
+    }
+}
+
+std::vector<torch::Tensor> loom_cuda_head_sample_trellis(
+    torch::Tensor x_rot_i8,
+    torch::Tensor x_scales,
+    torch::Tensor packed_u32,
+    torch::Tensor tile_scales,
+    torch::Tensor lut_f32,
+    int64_t vocab_size,
+    int64_t padded_in,
+    int64_t subspace_dim,
+    int64_t bits,
+    int64_t trellis_depth,
+    int64_t a0,
+    int64_t a1,
+    double temperature,
+    int64_t top_k,
+    double top_p,
+    torch::Tensor rng_seeds_i64,
+    c10::optional<torch::Tensor> out_tokens_opt = c10::nullopt,
+    c10::optional<torch::Tensor> out_probs_opt = c10::nullopt) {
+    TORCH_CHECK(x_rot_i8.is_cuda() && x_scales.is_cuda() && packed_u32.is_cuda() &&
+                tile_scales.is_cuda() && lut_f32.is_cuda() && rng_seeds_i64.is_cuda(),
+                "inputs must be CUDA tensors");
+    TORCH_CHECK(x_rot_i8.scalar_type() == torch::kChar, "x_rot_i8 must be int8");
+    const bool x_scales_fp16 = (x_scales.scalar_type() == torch::kFloat16);
+    TORCH_CHECK(x_scales_fp16 || x_scales.scalar_type() == torch::kFloat32,
+                "x_scales must be float32 or float16");
+    const bool w_scales_fp16 = (tile_scales.scalar_type() == torch::kFloat16);
+    TORCH_CHECK(w_scales_fp16 || tile_scales.scalar_type() == torch::kFloat32,
+                "tile_scales must be float32 or float16");
+    TORCH_CHECK(lut_f32.scalar_type() == torch::kFloat32, "lut_f32 must be float32");
+    TORCH_CHECK(rng_seeds_i64.scalar_type() == torch::kLong, "rng_seeds_i64 must be int64");
+    TORCH_CHECK(subspace_dim == 64 || subspace_dim == 128,
+                "subspace_dim must be 64 or 128");
+    TORCH_CHECK(padded_in > 0 && (padded_in % subspace_dim == 0),
+                "padded_in must be positive and divisible by subspace_dim");
+    TORCH_CHECK(vocab_size > 0, "vocab_size must be positive");
+    TORCH_CHECK(bits >= 1 && bits <= 6, "bits must be in [1, 6]");
+    TORCH_CHECK(trellis_depth >= 8 && trellis_depth <= 16,
+                "trellis_depth must be in [8, 16]");
+    TORCH_CHECK(x_rot_i8.dim() >= 2 && x_rot_i8.size(-1) == padded_in,
+                "x_rot_i8 must have last dim equal to padded_in");
+
+    c10::cuda::CUDAGuard device_guard(x_rot_i8.device());
+    auto xi_c = x_rot_i8.contiguous();
+    auto xs_c = x_scales.contiguous();
+    auto pk_c = packed_u32.contiguous();
+    auto ts_c = tile_scales.contiguous();
+    auto lut_c = lut_f32.contiguous();
+    auto seeds_c = rng_seeds_i64.contiguous();
+
+    const int64_t batch_m = xi_c.numel() / padded_in;
+    TORCH_CHECK(seeds_c.numel() >= batch_m, "rng_seeds_i64 must have at least M elements");
+
+    torch::Tensor out_tokens;
+    if (out_tokens_opt.has_value() && out_tokens_opt.value().defined() &&
+        out_tokens_opt.value().numel() > 0) {
+        out_tokens = out_tokens_opt.value();
+        TORCH_CHECK(out_tokens.is_cuda() && out_tokens.is_contiguous() &&
+                    out_tokens.scalar_type() == torch::kLong &&
+                    out_tokens.numel() >= batch_m,
+                    "out_tokens_opt must be contiguous CUDA int64 with >= M elements");
+    } else {
+        out_tokens = torch::empty({batch_m}, xi_c.options().dtype(torch::kLong));
+    }
+
+    torch::Tensor out_probs;
+    if (out_probs_opt.has_value() && out_probs_opt.value().defined() &&
+        out_probs_opt.value().numel() > 0) {
+        out_probs = out_probs_opt.value();
+        TORCH_CHECK(out_probs.is_cuda() && out_probs.is_contiguous() &&
+                    out_probs.scalar_type() == torch::kFloat32 &&
+                    out_probs.numel() >= batch_m,
+                    "out_probs_opt must be contiguous CUDA float32 with >= M elements");
+    } else {
+        out_probs = torch::empty({batch_m}, xi_c.options().dtype(torch::kFloat32));
+    }
+
+    if (batch_m == 0) {
+        return {out_tokens, out_probs};
+    }
+
+    const int64_t n_groups = padded_in / subspace_dim;
+    const int64_t tile_rows = 256 / subspace_dim;
+    const int64_t total_blocks = (vocab_size + tile_rows - 1) / tile_rows;
+    const int64_t expected_bytes = total_blocks * n_groups * ((256 * bits) / 8);
+    TORCH_CHECK(static_cast<int64_t>(pk_c.nbytes()) >= expected_bytes,
+                "packed_u32 buffer too small for lm_head");
+    TORCH_CHECK(xs_c.numel() >= batch_m * n_groups, "x_scales buffer too small");
+    TORCH_CHECK(ts_c.numel() >= total_blocks * n_groups, "tile_scales buffer too small");
+
+    const cudaDeviceProp* dev_prop = at::cuda::getCurrentDeviceProperties();
+    const int sm_count = (dev_prop->multiProcessorCount > 0) ? dev_prop->multiProcessorCount : 58;
+    const bool use_pdl = v3_device_supports_pdl(dev_prop->major);
+
+    const bool greedy_only = (temperature <= 0.0) || (top_k == 1);
+    int k_local = 1;
+    if (!greedy_only) {
+        k_local = (top_k > 0) ? static_cast<int>(top_k) : HEAD_SAMPLE_MAX_K;
+        if (k_local > HEAD_SAMPLE_MAX_K) k_local = HEAD_SAMPLE_MAX_K;
+        if (k_local > static_cast<int>(vocab_size)) k_local = static_cast<int>(vocab_size);
+        if (k_local < 1) k_local = 1;
+    }
+
+    int num_v_splits = sm_count;
+    const int max_useful = static_cast<int>((total_blocks + HEAD_SAMPLE_WARPS - 1) / HEAD_SAMPLE_WARPS);
+    if (num_v_splits > max_useful) num_v_splits = max_useful;
+    if (num_v_splits > HEAD_SAMPLE_MAX_SPLITS) num_v_splits = HEAD_SAMPLE_MAX_SPLITS;
+    if (num_v_splits < 1) num_v_splits = 1;
+
+    auto split_vals = torch::empty(
+        {batch_m, num_v_splits, k_local}, xi_c.options().dtype(torch::kFloat32));
+    auto split_idxs = torch::empty(
+        {batch_m, num_v_splits, k_local}, xi_c.options().dtype(torch::kInt32));
+    auto split_max = torch::empty(
+        {batch_m, num_v_splits}, xi_c.options().dtype(torch::kFloat32));
+    auto split_sum = torch::empty(
+        {batch_m, num_v_splits}, xi_c.options().dtype(torch::kFloat32));
+
+    const dim3 grid(
+        static_cast<unsigned int>(num_v_splits),
+        static_cast<unsigned int>(batch_m),
+        1u);
+    const uint32_t a0_u32 = static_cast<uint32_t>(a0 & 0xFFFF);
+    const uint32_t a1_u32 = static_cast<uint32_t>(a1 & 0xFFFF);
+    const float inv_temp = (temperature > 0.0) ? static_cast<float>(1.0 / temperature) : 0.0f;
+    const uint32_t* pk_ptr = reinterpret_cast<const uint32_t*>(pk_c.data_ptr());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    if (subspace_dim == 128) {
+        dispatch_head_sample_bits<128>(
+            grid, use_pdl, greedy_only,
+            xi_c.data_ptr<int8_t>(), xs_c.data_ptr(), pk_ptr, ts_c.data_ptr(),
+            lut_c.data_ptr<float>(), split_vals.data_ptr<float>(),
+            split_idxs.data_ptr<int32_t>(), split_max.data_ptr<float>(),
+            split_sum.data_ptr<float>(), static_cast<int>(batch_m),
+            static_cast<int>(vocab_size), static_cast<int>(padded_in),
+            static_cast<int>(bits), static_cast<int>(trellis_depth),
+            a0_u32, a1_u32, x_scales_fp16, w_scales_fp16,
+            num_v_splits, k_local, inv_temp, stream);
+    } else {
+        dispatch_head_sample_bits<64>(
+            grid, use_pdl, greedy_only,
+            xi_c.data_ptr<int8_t>(), xs_c.data_ptr(), pk_ptr, ts_c.data_ptr(),
+            lut_c.data_ptr<float>(), split_vals.data_ptr<float>(),
+            split_idxs.data_ptr<int32_t>(), split_max.data_ptr<float>(),
+            split_sum.data_ptr<float>(), static_cast<int>(batch_m),
+            static_cast<int>(vocab_size), static_cast<int>(padded_in),
+            static_cast<int>(bits), static_cast<int>(trellis_depth),
+            a0_u32, a1_u32, x_scales_fp16, w_scales_fp16,
+            num_v_splits, k_local, inv_temp, stream);
+    }
+
+    head_sample_merge_kernel<<<static_cast<unsigned int>(batch_m), HEAD_SAMPLE_THREADS, 0, stream>>>(
+        split_vals.data_ptr<float>(),
+        split_idxs.data_ptr<int32_t>(),
+        split_max.data_ptr<float>(),
+        split_sum.data_ptr<float>(),
+        seeds_c.data_ptr<int64_t>(),
+        out_tokens.data_ptr<int64_t>(),
+        out_probs.data_ptr<float>(),
+        static_cast<int>(batch_m),
+        num_v_splits,
+        k_local,
+        static_cast<float>(temperature),
+        static_cast<int>(top_k),
+        static_cast<float>(top_p));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    return {out_tokens, out_probs};
 }
 
 void register_gemv_v3_ops(pybind11::module_& m);

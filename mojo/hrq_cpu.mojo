@@ -1,10 +1,17 @@
-"""CPU AVX2 HRQ (Hadamard-Rotated Quantization) repack, dequant, and multi-token GEMV kernels."""
+"""CPU AVX2 / AVX-512 HRQ (Hadamard-Rotated Quantization) repack, dequant, GEMV, and MoE kernels."""
 from std.ffi import _Global, external_call
 from std.math import exp, round, sqrt
 from std.memory import Allocation, Layout, Pointer, alloc, bitcast, dealloc, stack_allocation
 from std.sys import llvm_intrinsic
 from std.sys.info import CompilationTarget, size_of
 from runtime import ALIGN_64, CpuThreadPool, ParallelRangeTask, default_num_threads
+
+
+comptime _HAS_AVX512_BW = CompilationTarget.has_avx512f() and CompilationTarget._has_feature["avx512bw"]()
+comptime _HAS_AVX512_VBMI = _HAS_AVX512_BW and CompilationTarget._has_feature["avx512vbmi"]()
+comptime _HAS_AVX512_VNNI = _HAS_AVX512_BW and (
+    CompilationTarget.has_vnni() or CompilationTarget._has_feature["avx512vnni"]()
+)
 
 
 comptime HRQ_PAIR2D_2B: Int32 = 1
@@ -152,6 +159,12 @@ def _vshuf4_u63_lut() -> SIMD[DType.int8, 32]:
 
 
 @always_inline
+def _vshuf4_u63_lut64() -> SIMD[DType.int8, 64]:
+    var v32 = _vshuf4_u63_lut()
+    return v32.join(v32)
+
+
+@always_inline
 def _bp2_alphas() -> SIMD[DType.float32, 4]:
     return SIMD[DType.float32, 4](BP2_ALPHA0, BP2_ALPHA1, Float32(0.0), Float32(0.0))
 
@@ -162,7 +175,7 @@ def _bp3_alphas() -> SIMD[DType.float32, 4]:
 
 
 # ============================================================================
-# AVX2 SIMD Intrinsics with Portable Fallback
+# AVX2 & AVX-512 SIMD Intrinsics with Portable Fallback
 # ============================================================================
 
 @always_inline
@@ -228,9 +241,85 @@ def _vpavgb(a: SIMD[DType.uint8, 32], b: SIMD[DType.uint8, 32]) -> SIMD[DType.ui
 
 
 @always_inline
+def _vpshufb_512(tbl: SIMD[DType.int8, 64], idx: SIMD[DType.int8, 64]) -> SIMD[DType.int8, 64]:
+    comptime if _HAS_AVX512_BW:
+        return llvm_intrinsic["llvm.x86.avx512.pshuf.b.512", SIMD[DType.int8, 64]](tbl, idx)
+    else:
+        var lo = _vpshufb(tbl.slice[32, offset=0](), idx.slice[32, offset=0]())
+        var hi = _vpshufb(tbl.slice[32, offset=32](), idx.slice[32, offset=32]())
+        return lo.join(hi)
+
+
+@always_inline
+def _vpermb_512(tbl: SIMD[DType.int8, 64], idx: SIMD[DType.int8, 64]) -> SIMD[DType.int8, 64]:
+    comptime if _HAS_AVX512_VBMI:
+        return llvm_intrinsic["llvm.x86.avx512.permvar.qi.512", SIMD[DType.int8, 64]](tbl, idx)
+    else:
+        var out = SIMD[DType.int8, 64](0)
+        comptime for i in range(64):
+            out[i] = tbl[Int(idx[i]) & 63]
+        return out
+
+
+@always_inline
+def _vpavgb_512(a: SIMD[DType.uint8, 64], b: SIMD[DType.uint8, 64]) -> SIMD[DType.uint8, 64]:
+    comptime if _HAS_AVX512_BW:
+        return llvm_intrinsic["llvm.x86.avx512.pavg.b.512", SIMD[DType.uint8, 64]](a, b)
+    else:
+        var lo = _vpavgb(a.slice[32, offset=0](), b.slice[32, offset=0]())
+        var hi = _vpavgb(a.slice[32, offset=32](), b.slice[32, offset=32]())
+        return lo.join(hi)
+
+
+@always_inline
+def _vpdpbusd_512(
+    acc: SIMD[DType.int32, 16],
+    u: SIMD[DType.int8, 64],
+    s: SIMD[DType.int8, 64],
+) -> SIMD[DType.int32, 16]:
+    comptime if _HAS_AVX512_VNNI:
+        return llvm_intrinsic["llvm.x86.avx512.vpdpbusd.512", SIMD[DType.int32, 16]](acc, u, s)
+    else:
+        comptime ONES_I16 = SIMD[DType.int16, 16](1)
+        var d0 = _vpmaddwd(_vpmaddubsw(u.slice[32, offset=0](), s.slice[32, offset=0]()), ONES_I16)
+        var d1 = _vpmaddwd(_vpmaddubsw(u.slice[32, offset=32](), s.slice[32, offset=32]()), ONES_I16)
+        return acc + d0.join(d1)
+
+
+@always_inline
 def _load_bcast128(p: Pointer[Int8, ImmutAnyOrigin], off: Int) -> SIMD[DType.int8, 32]:
     var lo = p.unsafe_load[width=16](off)
     return lo.join(lo)
+
+
+@always_inline
+def _load_bcast128_512(p: Pointer[Int8, ImmutAnyOrigin], off: Int) -> SIMD[DType.int8, 64]:
+    var lo = p.unsafe_load[width=16](off)
+    var v32 = lo.join(lo)
+    return v32.join(v32)
+
+
+@always_inline
+def _load_pair25_u8_tbl64(p: Pointer[Int8, ImmutAnyOrigin], off: Int) -> SIMD[DType.int8, 64]:
+    """Build 32-entry signed+biased lookup table [+(lut)^0x80, -(lut)^0x80] for single-op vpermb."""
+    comptime SIGN_XOR_16 = SIMD[DType.uint8, 16](0x80)
+    var v = p.unsafe_load[width=16](off)
+    var pos_u = bitcast[DType.int8, 16](bitcast[DType.uint8, 16](v) ^ SIGN_XOR_16)
+    var neg_u = bitcast[DType.int8, 16](bitcast[DType.uint8, 16](-v) ^ SIGN_XOR_16)
+    var t32 = pos_u.join(neg_u)
+    return t32.join(t32)
+
+
+@always_inline
+def _shift_bit_to_4[BIT: Int](s: SIMD[DType.uint8, 64]) -> SIMD[DType.int8, 64]:
+    """Isolate bit BIT of each byte and align it into bit 4 (0x10) for 5-bit vpermb indexing."""
+    comptime M4 = SIMD[DType.uint8, 64](0x10)
+    comptime if BIT < 4:
+        return bitcast[DType.int8, 64]((s << UInt8(4 - BIT)) & M4)
+    elif BIT == 4:
+        return bitcast[DType.int8, 64](s & M4)
+    else:
+        return bitcast[DType.int8, 64]((s >> UInt8(BIT - 4)) & M4)
 
 
 @always_inline
@@ -239,6 +328,15 @@ def _i16x16_to_f32_pair(
 ) -> Tuple[SIMD[DType.float32, 8], SIMD[DType.float32, 8]]:
     var lo = v.slice[8, offset=0]().cast[DType.int32]().cast[DType.float32]()
     var hi = v.slice[8, offset=8]().cast[DType.int32]().cast[DType.float32]()
+    return (lo, hi)
+
+
+@always_inline
+def _i16x32_to_f32_pair16(
+    v: SIMD[DType.int16, 32]
+) -> Tuple[SIMD[DType.float32, 16], SIMD[DType.float32, 16]]:
+    var lo = v.slice[16, offset=0]().cast[DType.int32]().cast[DType.float32]()
+    var hi = v.slice[16, offset=16]().cast[DType.int32]().cast[DType.float32]()
     return (lo, hi)
 
 
@@ -1931,6 +2029,872 @@ def _gemm_vshuf_r16_4b[M_UNROLL: Int](
 
 
 # ============================================================================
+# AVX-512 BW / VBMI / VNNI Kernels (Formats 1..5, 64-Row ZMM / 16-Lane VNNI)
+# ============================================================================
+
+@no_inline
+def _gemv_pair2d_2b_m1_avx512(
+    w_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    sc_ptr: Pointer[Float16, ImmutAnyOrigin],
+    lut_ptr: Pointer[Int8, ImmutAnyOrigin],
+    inv_s_ptr: Pointer[Float32, ImmutAnyOrigin],
+    bias_ptr: Pointer[Float32, ImmutAnyOrigin],
+    y_out: Pointer[Float32, MutAnyOrigin],
+    out_n: Int,
+    n_groups: Int,
+    tile_start: Int,
+    tile_end: Int,
+):
+    comptime MASK_0F = SIMD[DType.int8, 64](0x0F)
+    comptime MASK_FF = SIMD[DType.uint16, 32](0x00FF)
+    comptime GROUP_BYTES = 32 * 32
+
+    var y_tile = stack_allocation[HRQ_SB_TILE * 32, Float32]()
+    var tile_w_stride = HRQ_SB_TILE * n_groups * GROUP_BYTES
+    var tile_s_stride = HRQ_SB_TILE * n_groups * 32
+
+    for t in range(tile_start, tile_end):
+        for i in range(HRQ_SB_TILE * 32):
+            y_tile.unsafe_store(i, Float32(0.0))
+
+        var wp_chunk = w_ptr.unsafe_offset(t * tile_w_stride)
+        var sp_chunk = sc_ptr.unsafe_offset(t * tile_s_stride)
+        var g0 = 0
+        while g0 < n_groups:
+            var g1 = min(g0 + HRQ_G_TILE, n_groups)
+            var g_len = g1 - g0
+            for pair in range(2):
+                var sbi0 = pair * 2
+                var sbi1 = sbi0 + 1
+                var yt0 = y_tile.unsafe_offset(sbi0 * 32)
+                var yt1 = y_tile.unsafe_offset(sbi1 * 32)
+                var ye_s0 = yt0.unsafe_load[width=16](0)
+                var yo_s0 = yt0.unsafe_load[width=16](16)
+                var ye_s1 = yt1.unsafe_load[width=16](0)
+                var yo_s1 = yt1.unsafe_load[width=16](16)
+
+                var wp0 = wp_chunk.unsafe_offset(sbi0 * g_len * GROUP_BYTES)
+                var wp1 = wp_chunk.unsafe_offset(sbi1 * g_len * GROUP_BYTES)
+                var sp0 = sp_chunk.unsafe_offset(sbi0 * g_len * 32)
+                var sp1 = sp_chunk.unsafe_offset(sbi1 * g_len * 32)
+
+                for g in range(g0, g1):
+                    var lut_g = lut_ptr.unsafe_offset(g * 64 * 16)
+                    var ae0 = SIMD[DType.int16, 32](0)
+                    var ao0 = SIMD[DType.int16, 32](0)
+                    for c in range(16):
+                        var t0 = _load_bcast128_512(lut_g, (2 * c) * 16)
+                        var t1 = _load_bcast128_512(lut_g, (2 * c + 1) * 16)
+                        var b = bitcast[DType.int8, 32](wp0.unsafe_load[width=32](c * 32)).join(
+                            bitcast[DType.int8, 32](wp1.unsafe_load[width=32](c * 32))
+                        )
+                        var s = _vpavgb_512(
+                            bitcast[DType.uint8, 64](_vpshufb_512(t0, b & MASK_0F)),
+                            bitcast[DType.uint8, 64](
+                                _vpshufb_512(
+                                    t1,
+                                    bitcast[DType.int8, 64](bitcast[DType.uint16, 32](b) >> UInt16(4)) & MASK_0F,
+                                )
+                            ),
+                        )
+                        var s_u16 = bitcast[DType.uint16, 32](s)
+                        ae0 += bitcast[DType.int16, 32](s_u16 & MASK_FF)
+                        ao0 += bitcast[DType.int16, 32](s_u16 >> UInt16(8))
+
+                    var ae1 = SIMD[DType.int16, 32](0)
+                    var ao1 = SIMD[DType.int16, 32](0)
+                    for c in range(16, 32):
+                        var t0 = _load_bcast128_512(lut_g, (2 * c) * 16)
+                        var t1 = _load_bcast128_512(lut_g, (2 * c + 1) * 16)
+                        var b = bitcast[DType.int8, 32](wp0.unsafe_load[width=32](c * 32)).join(
+                            bitcast[DType.int8, 32](wp1.unsafe_load[width=32](c * 32))
+                        )
+                        var s = _vpavgb_512(
+                            bitcast[DType.uint8, 64](_vpshufb_512(t0, b & MASK_0F)),
+                            bitcast[DType.uint8, 64](
+                                _vpshufb_512(
+                                    t1,
+                                    bitcast[DType.int8, 64](bitcast[DType.uint16, 32](b) >> UInt16(4)) & MASK_0F,
+                                )
+                            ),
+                        )
+                        var s_u16 = bitcast[DType.uint16, 32](s)
+                        ae1 += bitcast[DType.int16, 32](s_u16 & MASK_FF)
+                        ao1 += bitcast[DType.int16, 32](s_u16 >> UInt16(8))
+
+                    wp0 = wp0.unsafe_offset(GROUP_BYTES)
+                    wp1 = wp1.unsafe_offset(GROUP_BYTES)
+                    var inv0 = SIMD[DType.float32, 16](inv_s_ptr.unsafe_load(g * 2))
+                    var inv1 = SIMD[DType.float32, 16](inv_s_ptr.unsafe_load(g * 2 + 1))
+                    var base_b = SIMD[DType.float32, 16](
+                        bias_ptr.unsafe_load(g * 2) + bias_ptr.unsafe_load(g * 2 + 1)
+                    )
+                    var pe0 = _i16x32_to_f32_pair16(ae0)
+                    var po0 = _i16x32_to_f32_pair16(ao0)
+                    var pe1 = _i16x32_to_f32_pair16(ae1)
+                    var po1 = _i16x32_to_f32_pair16(ao1)
+                    ye_s0 += (base_b + pe0[0] * inv0 + pe1[0] * inv1) * sp0.unsafe_load[width=16](0).cast[DType.float32]()
+                    yo_s0 += (base_b + po0[0] * inv0 + po1[0] * inv1) * sp0.unsafe_load[width=16](16).cast[DType.float32]()
+                    ye_s1 += (base_b + pe0[1] * inv0 + pe1[1] * inv1) * sp1.unsafe_load[width=16](0).cast[DType.float32]()
+                    yo_s1 += (base_b + po0[1] * inv0 + po1[1] * inv1) * sp1.unsafe_load[width=16](16).cast[DType.float32]()
+                    sp0 = sp0.unsafe_offset(32)
+                    sp1 = sp1.unsafe_offset(32)
+
+                yt0.unsafe_store[width=16](0, ye_s0)
+                yt0.unsafe_store[width=16](16, yo_s0)
+                yt1.unsafe_store[width=16](0, ye_s1)
+                yt1.unsafe_store[width=16](16, yo_s1)
+
+            wp_chunk = wp_chunk.unsafe_offset(HRQ_SB_TILE * g_len * GROUP_BYTES)
+            sp_chunk = sp_chunk.unsafe_offset(HRQ_SB_TILE * g_len * 32)
+            g0 = g1
+
+        for sbi in range(HRQ_SB_TILE):
+            var yt = y_tile.unsafe_offset(sbi * 32)
+            _store_r32_row_tile(
+                y_out,
+                (t * HRQ_SB_TILE + sbi) * 32,
+                out_n,
+                yt.unsafe_load[width=8](0),
+                yt.unsafe_load[width=8](8),
+                yt.unsafe_load[width=8](16),
+                yt.unsafe_load[width=8](24),
+            )
+
+
+@no_inline
+def _gemm_pair2d_2b_multi_avx512[M_UNROLL: Int](
+    w_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    sc_ptr: Pointer[Float16, ImmutAnyOrigin],
+    lut_ptr: Pointer[Int8, ImmutAnyOrigin],
+    inv_s_ptr: Pointer[Float32, ImmutAnyOrigin],
+    bias_ptr: Pointer[Float32, ImmutAnyOrigin],
+    y_out: Pointer[Float32, MutAnyOrigin],
+    out_n: Int,
+    n_groups: Int,
+    tile_start: Int,
+    tile_end: Int,
+):
+    comptime MASK_0F = SIMD[DType.int8, 64](0x0F)
+    comptime MASK_FF = SIMD[DType.uint16, 32](0x00FF)
+    comptime GROUP_BYTES = 32 * 32
+
+    var y_tile = stack_allocation[HRQ_SB_TILE * M_UNROLL * 32, Float32]()
+    var ae_buf = stack_allocation[2 * M_UNROLL * 32, Int16]()
+    var ao_buf = stack_allocation[2 * M_UNROLL * 32, Int16]()
+    var tile_w_stride = HRQ_SB_TILE * n_groups * GROUP_BYTES
+    var tile_s_stride = HRQ_SB_TILE * n_groups * 32
+
+    for t in range(tile_start, tile_end):
+        for i in range(HRQ_SB_TILE * M_UNROLL * 32):
+            y_tile.unsafe_store(i, Float32(0.0))
+
+        var wp_chunk = w_ptr.unsafe_offset(t * tile_w_stride)
+        var sp_chunk = sc_ptr.unsafe_offset(t * tile_s_stride)
+        var g0 = 0
+        while g0 < n_groups:
+            var g1 = min(g0 + HRQ_G_TILE, n_groups)
+            var g_len = g1 - g0
+            for pair in range(2):
+                var sbi0 = pair * 2
+                var sbi1 = sbi0 + 1
+                var wp0 = wp_chunk.unsafe_offset(sbi0 * g_len * GROUP_BYTES)
+                var wp1 = wp_chunk.unsafe_offset(sbi1 * g_len * GROUP_BYTES)
+                var sp0 = sp_chunk.unsafe_offset(sbi0 * g_len * 32)
+                var sp1 = sp_chunk.unsafe_offset(sbi1 * g_len * 32)
+
+                for g in range(g0, g1):
+                    var lut_g = lut_ptr.unsafe_offset(g * 64 * M_UNROLL * 16)
+                    comptime for idx in range(2 * M_UNROLL):
+                        ae_buf.unsafe_store[width=32](idx * 32, SIMD[DType.int16, 32](0))
+                        ao_buf.unsafe_store[width=32](idx * 32, SIMD[DType.int16, 32](0))
+
+                    comptime for sg_idx in range(2):
+                        var c_base = sg_idx * 16
+                        for ci in range(16):
+                            var c = c_base + ci
+                            var b = bitcast[DType.int8, 32](wp0.unsafe_load[width=32](c * 32)).join(
+                                bitcast[DType.int8, 32](wp1.unsafe_load[width=32](c * 32))
+                            )
+                            var lo = b & MASK_0F
+                            var hi = bitcast[DType.int8, 64](bitcast[DType.uint16, 32](b) >> UInt16(4)) & MASK_0F
+                            var l0 = lut_g.unsafe_offset((2 * c) * M_UNROLL * 16)
+                            var l1 = lut_g.unsafe_offset((2 * c + 1) * M_UNROLL * 16)
+                            comptime for m in range(M_UNROLL):
+                                var s = _vpavgb_512(
+                                    bitcast[DType.uint8, 64](_vpshufb_512(_load_bcast128_512(l0, m * 16), lo)),
+                                    bitcast[DType.uint8, 64](_vpshufb_512(_load_bcast128_512(l1, m * 16), hi)),
+                                )
+                                var s_u16 = bitcast[DType.uint16, 32](s)
+                                var slot = (sg_idx * M_UNROLL + m) * 32
+                                ae_buf.unsafe_store[width=32](
+                                    slot,
+                                    ae_buf.unsafe_load[width=32](slot) + bitcast[DType.int16, 32](s_u16 & MASK_FF),
+                                )
+                                ao_buf.unsafe_store[width=32](
+                                    slot,
+                                    ao_buf.unsafe_load[width=32](slot) + bitcast[DType.int16, 32](s_u16 >> UInt16(8)),
+                                )
+
+                    wp0 = wp0.unsafe_offset(GROUP_BYTES)
+                    wp1 = wp1.unsafe_offset(GROUP_BYTES)
+                    var sc0_e = sp0.unsafe_load[width=16](0).cast[DType.float32]()
+                    var sc0_o = sp0.unsafe_load[width=16](16).cast[DType.float32]()
+                    var sc1_e = sp1.unsafe_load[width=16](0).cast[DType.float32]()
+                    var sc1_o = sp1.unsafe_load[width=16](16).cast[DType.float32]()
+                    sp0 = sp0.unsafe_offset(32)
+                    sp1 = sp1.unsafe_offset(32)
+
+                    comptime for m in range(M_UNROLL):
+                        var yt0 = y_tile.unsafe_offset((sbi0 * M_UNROLL + m) * 32)
+                        var yt1 = y_tile.unsafe_offset((sbi1 * M_UNROLL + m) * 32)
+                        var pe0 = _i16x32_to_f32_pair16(ae_buf.unsafe_load[width=32](m * 32))
+                        var po0 = _i16x32_to_f32_pair16(ao_buf.unsafe_load[width=32](m * 32))
+                        var pe1 = _i16x32_to_f32_pair16(ae_buf.unsafe_load[width=32]((M_UNROLL + m) * 32))
+                        var po1 = _i16x32_to_f32_pair16(ao_buf.unsafe_load[width=32]((M_UNROLL + m) * 32))
+                        var s0_idx = (g * 2) * M_UNROLL + m
+                        var s1_idx = (g * 2 + 1) * M_UNROLL + m
+                        var inv0 = SIMD[DType.float32, 16](inv_s_ptr.unsafe_load(s0_idx))
+                        var inv1 = SIMD[DType.float32, 16](inv_s_ptr.unsafe_load(s1_idx))
+                        var base_b = SIMD[DType.float32, 16](
+                            bias_ptr.unsafe_load(s0_idx) + bias_ptr.unsafe_load(s1_idx)
+                        )
+                        yt0.unsafe_store[width=16](
+                            0, yt0.unsafe_load[width=16](0) + (base_b + pe0[0] * inv0 + pe1[0] * inv1) * sc0_e
+                        )
+                        yt0.unsafe_store[width=16](
+                            16, yt0.unsafe_load[width=16](16) + (base_b + po0[0] * inv0 + po1[0] * inv1) * sc0_o
+                        )
+                        yt1.unsafe_store[width=16](
+                            0, yt1.unsafe_load[width=16](0) + (base_b + pe0[1] * inv0 + pe1[1] * inv1) * sc1_e
+                        )
+                        yt1.unsafe_store[width=16](
+                            16, yt1.unsafe_load[width=16](16) + (base_b + po0[1] * inv0 + po1[1] * inv1) * sc1_o
+                        )
+
+            wp_chunk = wp_chunk.unsafe_offset(HRQ_SB_TILE * g_len * GROUP_BYTES)
+            sp_chunk = sp_chunk.unsafe_offset(HRQ_SB_TILE * g_len * 32)
+            g0 = g1
+
+        for sbi in range(HRQ_SB_TILE):
+            var r_base = (t * HRQ_SB_TILE + sbi) * 32
+            comptime for m in range(M_UNROLL):
+                var yt = y_tile.unsafe_offset((sbi * M_UNROLL + m) * 32)
+                _store_r32_row_tile(
+                    y_out.unsafe_offset(m * out_n),
+                    r_base,
+                    out_n,
+                    yt.unsafe_load[width=8](0),
+                    yt.unsafe_load[width=8](8),
+                    yt.unsafe_load[width=8](16),
+                    yt.unsafe_load[width=8](24),
+                )
+
+
+@no_inline
+def _gemv_pair2d_25b_m1_avx512(
+    w_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    sc_ptr: Pointer[Float16, ImmutAnyOrigin],
+    lut_ptr: Pointer[Int8, ImmutAnyOrigin],
+    inv_s_ptr: Pointer[Float32, ImmutAnyOrigin],
+    y_out: Pointer[Float32, MutAnyOrigin],
+    out_n: Int,
+    n_groups: Int,
+    tile_start: Int,
+    tile_end: Int,
+):
+    comptime MASK_0F = SIMD[DType.int8, 64](0x0F)
+    comptime MASK_FF = SIMD[DType.uint16, 32](0x00FF)
+    comptime GROUP_BYTES = 8 * 160
+
+    var y_tile = stack_allocation[HRQ_SB_TILE * 32, Float32]()
+    var tile_w_stride = HRQ_SB_TILE * n_groups * GROUP_BYTES
+    var tile_s_stride = HRQ_SB_TILE * n_groups * 32
+
+    for t in range(tile_start, tile_end):
+        for i in range(HRQ_SB_TILE * 32):
+            y_tile.unsafe_store(i, Float32(0.0))
+
+        var wp_chunk = w_ptr.unsafe_offset(t * tile_w_stride)
+        var sp_chunk = sc_ptr.unsafe_offset(t * tile_s_stride)
+        var g0 = 0
+        while g0 < n_groups:
+            var g1 = min(g0 + HRQ_G_TILE, n_groups)
+            var g_len = g1 - g0
+            for pair in range(2):
+                var sbi0 = pair * 2
+                var sbi1 = sbi0 + 1
+                var yt0 = y_tile.unsafe_offset(sbi0 * 32)
+                var yt1 = y_tile.unsafe_offset(sbi1 * 32)
+                var ye_s0 = yt0.unsafe_load[width=16](0)
+                var yo_s0 = yt0.unsafe_load[width=16](16)
+                var ye_s1 = yt1.unsafe_load[width=16](0)
+                var yo_s1 = yt1.unsafe_load[width=16](16)
+
+                var wp0 = wp_chunk.unsafe_offset(sbi0 * g_len * GROUP_BYTES)
+                var wp1 = wp_chunk.unsafe_offset(sbi1 * g_len * GROUP_BYTES)
+                var sp0 = sp_chunk.unsafe_offset(sbi0 * g_len * 32)
+                var sp1 = sp_chunk.unsafe_offset(sbi1 * g_len * 32)
+
+                for g in range(g0, g1):
+                    var lut_g = lut_ptr.unsafe_offset(g * 64 * 16)
+                    var ae = SIMD[DType.int16, 32](0)
+                    var ao = SIMD[DType.int16, 32](0)
+
+                    for blk in range(8):
+                        var wb0 = wp0.unsafe_offset(blk * 160)
+                        var wb1 = wp1.unsafe_offset(blk * 160)
+                        var sgn_bits = wb0.unsafe_load[width=32](128).join(wb1.unsafe_load[width=32](128))
+                        comptime for k in range(4):
+                            var p_base = blk * 8 + k * 2
+                            var t0 = _load_pair25_u8_tbl64(lut_g, p_base * 16)
+                            var t1 = _load_pair25_u8_tbl64(lut_g, (p_base + 1) * 16)
+                            var b = bitcast[DType.int8, 32](wb0.unsafe_load[width=32](k * 32)).join(
+                                bitcast[DType.int8, 32](wb1.unsafe_load[width=32](k * 32))
+                            )
+                            var idx0 = (b & MASK_0F) | _shift_bit_to_4[2 * k](sgn_bits)
+                            var idx1 = (
+                                bitcast[DType.int8, 64](bitcast[DType.uint16, 32](b) >> UInt16(4)) & MASK_0F
+                            ) | _shift_bit_to_4[2 * k + 1](sgn_bits)
+                            var u0 = bitcast[DType.uint16, 32](_vpermb_512(t0, idx0))
+                            var u1 = bitcast[DType.uint16, 32](_vpermb_512(t1, idx1))
+                            ae += bitcast[DType.int16, 32]((u0 & MASK_FF) + (u1 & MASK_FF))
+                            ao += bitcast[DType.int16, 32]((u0 >> UInt16(8)) + (u1 >> UInt16(8)))
+
+                    wp0 = wp0.unsafe_offset(GROUP_BYTES)
+                    wp1 = wp1.unsafe_offset(GROUP_BYTES)
+                    var inv_s = SIMD[DType.float32, 16](inv_s_ptr.unsafe_load(g))
+                    var bias_off = SIMD[DType.float32, 16](Float32(-8192.0))
+                    var pe = _i16x32_to_f32_pair16(ae)
+                    var po = _i16x32_to_f32_pair16(ao)
+                    ye_s0 += ((pe[0] + bias_off) * inv_s) * sp0.unsafe_load[width=16](0).cast[DType.float32]()
+                    yo_s0 += ((po[0] + bias_off) * inv_s) * sp0.unsafe_load[width=16](16).cast[DType.float32]()
+                    ye_s1 += ((pe[1] + bias_off) * inv_s) * sp1.unsafe_load[width=16](0).cast[DType.float32]()
+                    yo_s1 += ((po[1] + bias_off) * inv_s) * sp1.unsafe_load[width=16](16).cast[DType.float32]()
+                    sp0 = sp0.unsafe_offset(32)
+                    sp1 = sp1.unsafe_offset(32)
+
+                yt0.unsafe_store[width=16](0, ye_s0)
+                yt0.unsafe_store[width=16](16, yo_s0)
+                yt1.unsafe_store[width=16](0, ye_s1)
+                yt1.unsafe_store[width=16](16, yo_s1)
+
+            wp_chunk = wp_chunk.unsafe_offset(HRQ_SB_TILE * g_len * GROUP_BYTES)
+            sp_chunk = sp_chunk.unsafe_offset(HRQ_SB_TILE * g_len * 32)
+            g0 = g1
+
+        for sbi in range(HRQ_SB_TILE):
+            var yt = y_tile.unsafe_offset(sbi * 32)
+            _store_r32_row_tile(
+                y_out,
+                (t * HRQ_SB_TILE + sbi) * 32,
+                out_n,
+                yt.unsafe_load[width=8](0),
+                yt.unsafe_load[width=8](8),
+                yt.unsafe_load[width=8](16),
+                yt.unsafe_load[width=8](24),
+            )
+
+
+@no_inline
+def _gemm_pair2d_25b_multi_avx512[M_UNROLL: Int](
+    w_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    sc_ptr: Pointer[Float16, ImmutAnyOrigin],
+    lut_ptr: Pointer[Int8, ImmutAnyOrigin],
+    inv_s_ptr: Pointer[Float32, ImmutAnyOrigin],
+    y_out: Pointer[Float32, MutAnyOrigin],
+    out_n: Int,
+    n_groups: Int,
+    tile_start: Int,
+    tile_end: Int,
+):
+    comptime MASK_0F = SIMD[DType.int8, 64](0x0F)
+    comptime MASK_FF = SIMD[DType.uint16, 32](0x00FF)
+    comptime GROUP_BYTES = 8 * 160
+
+    var y_tile = stack_allocation[HRQ_SB_TILE * M_UNROLL * 32, Float32]()
+    var ae_buf = stack_allocation[M_UNROLL * 32, Int16]()
+    var ao_buf = stack_allocation[M_UNROLL * 32, Int16]()
+    var tile_w_stride = HRQ_SB_TILE * n_groups * GROUP_BYTES
+    var tile_s_stride = HRQ_SB_TILE * n_groups * 32
+
+    for t in range(tile_start, tile_end):
+        for i in range(HRQ_SB_TILE * M_UNROLL * 32):
+            y_tile.unsafe_store(i, Float32(0.0))
+
+        var wp_chunk = w_ptr.unsafe_offset(t * tile_w_stride)
+        var sp_chunk = sc_ptr.unsafe_offset(t * tile_s_stride)
+        var g0 = 0
+        while g0 < n_groups:
+            var g1 = min(g0 + HRQ_G_TILE, n_groups)
+            var g_len = g1 - g0
+            for pair in range(2):
+                var sbi0 = pair * 2
+                var sbi1 = sbi0 + 1
+                var wp0 = wp_chunk.unsafe_offset(sbi0 * g_len * GROUP_BYTES)
+                var wp1 = wp_chunk.unsafe_offset(sbi1 * g_len * GROUP_BYTES)
+                var sp0 = sp_chunk.unsafe_offset(sbi0 * g_len * 32)
+                var sp1 = sp_chunk.unsafe_offset(sbi1 * g_len * 32)
+
+                for g in range(g0, g1):
+                    var lut_g = lut_ptr.unsafe_offset(g * 64 * M_UNROLL * 16)
+                    comptime for m in range(M_UNROLL):
+                        ae_buf.unsafe_store[width=32](m * 32, SIMD[DType.int16, 32](0))
+                        ao_buf.unsafe_store[width=32](m * 32, SIMD[DType.int16, 32](0))
+
+                    for blk in range(8):
+                        var wb0 = wp0.unsafe_offset(blk * 160)
+                        var wb1 = wp1.unsafe_offset(blk * 160)
+                        var sgn_bits = wb0.unsafe_load[width=32](128).join(wb1.unsafe_load[width=32](128))
+                        comptime for k in range(4):
+                            var p_base = blk * 8 + k * 2
+                            var b = bitcast[DType.int8, 32](wb0.unsafe_load[width=32](k * 32)).join(
+                                bitcast[DType.int8, 32](wb1.unsafe_load[width=32](k * 32))
+                            )
+                            var idx0 = (b & MASK_0F) | _shift_bit_to_4[2 * k](sgn_bits)
+                            var idx1 = (
+                                bitcast[DType.int8, 64](bitcast[DType.uint16, 32](b) >> UInt16(4)) & MASK_0F
+                            ) | _shift_bit_to_4[2 * k + 1](sgn_bits)
+                            var l0 = lut_g.unsafe_offset(p_base * M_UNROLL * 16)
+                            var l1 = lut_g.unsafe_offset((p_base + 1) * M_UNROLL * 16)
+                            comptime for m in range(M_UNROLL):
+                                var u0 = bitcast[DType.uint16, 32](
+                                    _vpermb_512(_load_pair25_u8_tbl64(l0, m * 16), idx0)
+                                )
+                                var u1 = bitcast[DType.uint16, 32](
+                                    _vpermb_512(_load_pair25_u8_tbl64(l1, m * 16), idx1)
+                                )
+                                ae_buf.unsafe_store[width=32](
+                                    m * 32,
+                                    ae_buf.unsafe_load[width=32](m * 32)
+                                    + bitcast[DType.int16, 32]((u0 & MASK_FF) + (u1 & MASK_FF)),
+                                )
+                                ao_buf.unsafe_store[width=32](
+                                    m * 32,
+                                    ao_buf.unsafe_load[width=32](m * 32)
+                                    + bitcast[DType.int16, 32]((u0 >> UInt16(8)) + (u1 >> UInt16(8))),
+                                )
+
+                    wp0 = wp0.unsafe_offset(GROUP_BYTES)
+                    wp1 = wp1.unsafe_offset(GROUP_BYTES)
+                    var sc0_e = sp0.unsafe_load[width=16](0).cast[DType.float32]()
+                    var sc0_o = sp0.unsafe_load[width=16](16).cast[DType.float32]()
+                    var sc1_e = sp1.unsafe_load[width=16](0).cast[DType.float32]()
+                    var sc1_o = sp1.unsafe_load[width=16](16).cast[DType.float32]()
+                    sp0 = sp0.unsafe_offset(32)
+                    sp1 = sp1.unsafe_offset(32)
+                    var bias_off = SIMD[DType.float32, 16](Float32(-8192.0))
+
+                    comptime for m in range(M_UNROLL):
+                        var yt0 = y_tile.unsafe_offset((sbi0 * M_UNROLL + m) * 32)
+                        var yt1 = y_tile.unsafe_offset((sbi1 * M_UNROLL + m) * 32)
+                        var pe = _i16x32_to_f32_pair16(ae_buf.unsafe_load[width=32](m * 32))
+                        var po = _i16x32_to_f32_pair16(ao_buf.unsafe_load[width=32](m * 32))
+                        var inv_s = SIMD[DType.float32, 16](inv_s_ptr.unsafe_load(g * M_UNROLL + m))
+                        yt0.unsafe_store[width=16](0, yt0.unsafe_load[width=16](0) + ((pe[0] + bias_off) * inv_s) * sc0_e)
+                        yt0.unsafe_store[width=16](16, yt0.unsafe_load[width=16](16) + ((po[0] + bias_off) * inv_s) * sc0_o)
+                        yt1.unsafe_store[width=16](0, yt1.unsafe_load[width=16](0) + ((pe[1] + bias_off) * inv_s) * sc1_e)
+                        yt1.unsafe_store[width=16](16, yt1.unsafe_load[width=16](16) + ((po[1] + bias_off) * inv_s) * sc1_o)
+
+            wp_chunk = wp_chunk.unsafe_offset(HRQ_SB_TILE * g_len * GROUP_BYTES)
+            sp_chunk = sp_chunk.unsafe_offset(HRQ_SB_TILE * g_len * 32)
+            g0 = g1
+
+        for sbi in range(HRQ_SB_TILE):
+            var r_base = (t * HRQ_SB_TILE + sbi) * 32
+            comptime for m in range(M_UNROLL):
+                var yt = y_tile.unsafe_offset((sbi * M_UNROLL + m) * 32)
+                _store_r32_row_tile(
+                    y_out.unsafe_offset(m * out_n),
+                    r_base,
+                    out_n,
+                    yt.unsafe_load[width=8](0),
+                    yt.unsafe_load[width=8](8),
+                    yt.unsafe_load[width=8](16),
+                    yt.unsafe_load[width=8](24),
+                )
+
+
+@no_inline
+def _gemv_bitplane_m1_avx512[BITS: Int](
+    w_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    sc_ptr: Pointer[Float16, ImmutAnyOrigin],
+    lut_ptr: Pointer[Int8, ImmutAnyOrigin],
+    inv_s_ptr: Pointer[Float32, ImmutAnyOrigin],
+    bias_ptr: Pointer[Float32, ImmutAnyOrigin],
+    alphas: SIMD[DType.float32, 4],
+    y_out: Pointer[Float32, MutAnyOrigin],
+    out_n: Int,
+    n_groups: Int,
+    tile_start: Int,
+    tile_end: Int,
+):
+    comptime MASK_0F = SIMD[DType.int8, 64](0x0F)
+    comptime MASK_FF = SIMD[DType.uint16, 32](0x00FF)
+    comptime GROUP_BYTES = 16 * BITS * 32
+
+    var alpha_sum = Float32(0.0)
+    comptime for bp in range(BITS):
+        alpha_sum += alphas[bp]
+
+    var y_tile = stack_allocation[HRQ_SB_TILE * 32, Float32]()
+    var tile_w_stride = HRQ_SB_TILE * n_groups * GROUP_BYTES
+    var tile_s_stride = HRQ_SB_TILE * n_groups * 32
+
+    for t in range(tile_start, tile_end):
+        for i in range(HRQ_SB_TILE * 32):
+            y_tile.unsafe_store(i, Float32(0.0))
+
+        var wp_chunk = w_ptr.unsafe_offset(t * tile_w_stride)
+        var sp_chunk = sc_ptr.unsafe_offset(t * tile_s_stride)
+        var g0 = 0
+        while g0 < n_groups:
+            var g1 = min(g0 + HRQ_G_TILE, n_groups)
+            var g_len = g1 - g0
+            for pair in range(2):
+                var sbi0 = pair * 2
+                var sbi1 = sbi0 + 1
+                var yt0 = y_tile.unsafe_offset(sbi0 * 32)
+                var yt1 = y_tile.unsafe_offset(sbi1 * 32)
+                var ye_s0 = yt0.unsafe_load[width=16](0)
+                var yo_s0 = yt0.unsafe_load[width=16](16)
+                var ye_s1 = yt1.unsafe_load[width=16](0)
+                var yo_s1 = yt1.unsafe_load[width=16](16)
+
+                var wp0 = wp_chunk.unsafe_offset(sbi0 * g_len * GROUP_BYTES)
+                var wp1 = wp_chunk.unsafe_offset(sbi1 * g_len * GROUP_BYTES)
+                var sp0 = sp_chunk.unsafe_offset(sbi0 * g_len * 32)
+                var sp1 = sp_chunk.unsafe_offset(sbi1 * g_len * 32)
+
+                for g in range(g0, g1):
+                    var lut_g = lut_ptr.unsafe_offset(g * 32 * 16)
+                    var ae0 = SIMD[DType.int16, 32](0)
+                    var ao0 = SIMD[DType.int16, 32](0)
+                    var ae1 = SIMD[DType.int16, 32](0)
+                    var ao1 = SIMD[DType.int16, 32](0)
+                    var ae2 = SIMD[DType.int16, 32](0)
+                    var ao2 = SIMD[DType.int16, 32](0)
+
+                    for c in range(16):
+                        var t0 = _load_bcast128_512(lut_g, (2 * c) * 16)
+                        var t1 = _load_bcast128_512(lut_g, (2 * c + 1) * 16)
+                        var wc0 = wp0.unsafe_offset(c * BITS * 32)
+                        var wc1 = wp1.unsafe_offset(c * BITS * 32)
+
+                        var b0 = bitcast[DType.int8, 32](wc0.unsafe_load[width=32](0)).join(
+                            bitcast[DType.int8, 32](wc1.unsafe_load[width=32](0))
+                        )
+                        var s0 = _vpavgb_512(
+                            bitcast[DType.uint8, 64](_vpshufb_512(t0, b0 & MASK_0F)),
+                            bitcast[DType.uint8, 64](
+                                _vpshufb_512(
+                                    t1,
+                                    bitcast[DType.int8, 64](bitcast[DType.uint16, 32](b0) >> UInt16(4)) & MASK_0F,
+                                )
+                            ),
+                        )
+                        var s0_u16 = bitcast[DType.uint16, 32](s0)
+                        ae0 += bitcast[DType.int16, 32](s0_u16 & MASK_FF)
+                        ao0 += bitcast[DType.int16, 32](s0_u16 >> UInt16(8))
+
+                        comptime if BITS >= 2:
+                            var b1 = bitcast[DType.int8, 32](wc0.unsafe_load[width=32](32)).join(
+                                bitcast[DType.int8, 32](wc1.unsafe_load[width=32](32))
+                            )
+                            var s1 = _vpavgb_512(
+                                bitcast[DType.uint8, 64](_vpshufb_512(t0, b1 & MASK_0F)),
+                                bitcast[DType.uint8, 64](
+                                    _vpshufb_512(
+                                        t1,
+                                        bitcast[DType.int8, 64](bitcast[DType.uint16, 32](b1) >> UInt16(4)) & MASK_0F,
+                                    )
+                                ),
+                            )
+                            var s1_u16 = bitcast[DType.uint16, 32](s1)
+                            ae1 += bitcast[DType.int16, 32](s1_u16 & MASK_FF)
+                            ao1 += bitcast[DType.int16, 32](s1_u16 >> UInt16(8))
+
+                        comptime if BITS >= 3:
+                            var b2 = bitcast[DType.int8, 32](wc0.unsafe_load[width=32](64)).join(
+                                bitcast[DType.int8, 32](wc1.unsafe_load[width=32](64))
+                            )
+                            var s2 = _vpavgb_512(
+                                bitcast[DType.uint8, 64](_vpshufb_512(t0, b2 & MASK_0F)),
+                                bitcast[DType.uint8, 64](
+                                    _vpshufb_512(
+                                        t1,
+                                        bitcast[DType.int8, 64](bitcast[DType.uint16, 32](b2) >> UInt16(4)) & MASK_0F,
+                                    )
+                                ),
+                            )
+                            var s2_u16 = bitcast[DType.uint16, 32](s2)
+                            ae2 += bitcast[DType.int16, 32](s2_u16 & MASK_FF)
+                            ao2 += bitcast[DType.int16, 32](s2_u16 >> UInt16(8))
+
+                    wp0 = wp0.unsafe_offset(GROUP_BYTES)
+                    wp1 = wp1.unsafe_offset(GROUP_BYTES)
+                    var inv_s = inv_s_ptr.unsafe_load(g)
+                    var base_b = SIMD[DType.float32, 16](bias_ptr.unsafe_load(g) * alpha_sum)
+                    var a0_s = SIMD[DType.float32, 16](alphas[0] * inv_s)
+                    var p_e0 = _i16x32_to_f32_pair16(ae0)
+                    var p_o0 = _i16x32_to_f32_pair16(ao0)
+                    var ge_s0 = base_b + p_e0[0] * a0_s
+                    var go_s0 = base_b + p_o0[0] * a0_s
+                    var ge_s1 = base_b + p_e0[1] * a0_s
+                    var go_s1 = base_b + p_o0[1] * a0_s
+
+                    comptime if BITS >= 2:
+                        var a1_s = SIMD[DType.float32, 16](alphas[1] * inv_s)
+                        var p_e1 = _i16x32_to_f32_pair16(ae1)
+                        var p_o1 = _i16x32_to_f32_pair16(ao1)
+                        ge_s0 += p_e1[0] * a1_s
+                        go_s0 += p_o1[0] * a1_s
+                        ge_s1 += p_e1[1] * a1_s
+                        go_s1 += p_o1[1] * a1_s
+
+                    comptime if BITS >= 3:
+                        var a2_s = SIMD[DType.float32, 16](alphas[2] * inv_s)
+                        var p_e2 = _i16x32_to_f32_pair16(ae2)
+                        var p_o2 = _i16x32_to_f32_pair16(ao2)
+                        ge_s0 += p_e2[0] * a2_s
+                        go_s0 += p_o2[0] * a2_s
+                        ge_s1 += p_e2[1] * a2_s
+                        go_s1 += p_o2[1] * a2_s
+
+                    ye_s0 += ge_s0 * sp0.unsafe_load[width=16](0).cast[DType.float32]()
+                    yo_s0 += go_s0 * sp0.unsafe_load[width=16](16).cast[DType.float32]()
+                    ye_s1 += ge_s1 * sp1.unsafe_load[width=16](0).cast[DType.float32]()
+                    yo_s1 += go_s1 * sp1.unsafe_load[width=16](16).cast[DType.float32]()
+                    sp0 = sp0.unsafe_offset(32)
+                    sp1 = sp1.unsafe_offset(32)
+
+                yt0.unsafe_store[width=16](0, ye_s0)
+                yt0.unsafe_store[width=16](16, yo_s0)
+                yt1.unsafe_store[width=16](0, ye_s1)
+                yt1.unsafe_store[width=16](16, yo_s1)
+
+            wp_chunk = wp_chunk.unsafe_offset(HRQ_SB_TILE * g_len * GROUP_BYTES)
+            sp_chunk = sp_chunk.unsafe_offset(HRQ_SB_TILE * g_len * 32)
+            g0 = g1
+
+        for sbi in range(HRQ_SB_TILE):
+            var yt = y_tile.unsafe_offset(sbi * 32)
+            _store_r32_row_tile(
+                y_out,
+                (t * HRQ_SB_TILE + sbi) * 32,
+                out_n,
+                yt.unsafe_load[width=8](0),
+                yt.unsafe_load[width=8](8),
+                yt.unsafe_load[width=8](16),
+                yt.unsafe_load[width=8](24),
+            )
+
+
+@no_inline
+def _gemm_bitplane_multi_avx512[BITS: Int, M_UNROLL: Int](
+    w_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    sc_ptr: Pointer[Float16, ImmutAnyOrigin],
+    lut_ptr: Pointer[Int8, ImmutAnyOrigin],
+    inv_s_ptr: Pointer[Float32, ImmutAnyOrigin],
+    bias_ptr: Pointer[Float32, ImmutAnyOrigin],
+    alphas: SIMD[DType.float32, 4],
+    y_out: Pointer[Float32, MutAnyOrigin],
+    out_n: Int,
+    n_groups: Int,
+    tile_start: Int,
+    tile_end: Int,
+):
+    comptime MASK_0F = SIMD[DType.int8, 64](0x0F)
+    comptime MASK_FF = SIMD[DType.uint16, 32](0x00FF)
+    comptime GROUP_BYTES = 16 * BITS * 32
+
+    var alpha_sum = Float32(0.0)
+    comptime for bp in range(BITS):
+        alpha_sum += alphas[bp]
+
+    var y_tile = stack_allocation[HRQ_SB_TILE * M_UNROLL * 32, Float32]()
+    var ae_buf = stack_allocation[BITS * M_UNROLL * 32, Int16]()
+    var ao_buf = stack_allocation[BITS * M_UNROLL * 32, Int16]()
+    var tile_w_stride = HRQ_SB_TILE * n_groups * GROUP_BYTES
+    var tile_s_stride = HRQ_SB_TILE * n_groups * 32
+
+    for t in range(tile_start, tile_end):
+        for i in range(HRQ_SB_TILE * M_UNROLL * 32):
+            y_tile.unsafe_store(i, Float32(0.0))
+
+        var wp_chunk = w_ptr.unsafe_offset(t * tile_w_stride)
+        var sp_chunk = sc_ptr.unsafe_offset(t * tile_s_stride)
+        var g0 = 0
+        while g0 < n_groups:
+            var g1 = min(g0 + HRQ_G_TILE, n_groups)
+            var g_len = g1 - g0
+            for pair in range(2):
+                var sbi0 = pair * 2
+                var sbi1 = sbi0 + 1
+                var wp0 = wp_chunk.unsafe_offset(sbi0 * g_len * GROUP_BYTES)
+                var wp1 = wp_chunk.unsafe_offset(sbi1 * g_len * GROUP_BYTES)
+                var sp0 = sp_chunk.unsafe_offset(sbi0 * g_len * 32)
+                var sp1 = sp_chunk.unsafe_offset(sbi1 * g_len * 32)
+
+                for g in range(g0, g1):
+                    var lut_g = lut_ptr.unsafe_offset(g * 32 * M_UNROLL * 16)
+                    comptime for idx in range(BITS * M_UNROLL):
+                        ae_buf.unsafe_store[width=32](idx * 32, SIMD[DType.int16, 32](0))
+                        ao_buf.unsafe_store[width=32](idx * 32, SIMD[DType.int16, 32](0))
+
+                    for c in range(16):
+                        var wc0 = wp0.unsafe_offset(c * BITS * 32)
+                        var wc1 = wp1.unsafe_offset(c * BITS * 32)
+                        var l0 = lut_g.unsafe_offset((2 * c) * M_UNROLL * 16)
+                        var l1 = lut_g.unsafe_offset((2 * c + 1) * M_UNROLL * 16)
+                        comptime for bp in range(BITS):
+                            var b = bitcast[DType.int8, 32](wc0.unsafe_load[width=32](bp * 32)).join(
+                                bitcast[DType.int8, 32](wc1.unsafe_load[width=32](bp * 32))
+                            )
+                            var lo = b & MASK_0F
+                            var hi = bitcast[DType.int8, 64](bitcast[DType.uint16, 32](b) >> UInt16(4)) & MASK_0F
+                            comptime for m in range(M_UNROLL):
+                                var s = _vpavgb_512(
+                                    bitcast[DType.uint8, 64](_vpshufb_512(_load_bcast128_512(l0, m * 16), lo)),
+                                    bitcast[DType.uint8, 64](_vpshufb_512(_load_bcast128_512(l1, m * 16), hi)),
+                                )
+                                var s_u16 = bitcast[DType.uint16, 32](s)
+                                var slot = (bp * M_UNROLL + m) * 32
+                                ae_buf.unsafe_store[width=32](
+                                    slot,
+                                    ae_buf.unsafe_load[width=32](slot) + bitcast[DType.int16, 32](s_u16 & MASK_FF),
+                                )
+                                ao_buf.unsafe_store[width=32](
+                                    slot,
+                                    ao_buf.unsafe_load[width=32](slot) + bitcast[DType.int16, 32](s_u16 >> UInt16(8)),
+                                )
+
+                    wp0 = wp0.unsafe_offset(GROUP_BYTES)
+                    wp1 = wp1.unsafe_offset(GROUP_BYTES)
+                    var sc0_e = sp0.unsafe_load[width=16](0).cast[DType.float32]()
+                    var sc0_o = sp0.unsafe_load[width=16](16).cast[DType.float32]()
+                    var sc1_e = sp1.unsafe_load[width=16](0).cast[DType.float32]()
+                    var sc1_o = sp1.unsafe_load[width=16](16).cast[DType.float32]()
+                    sp0 = sp0.unsafe_offset(32)
+                    sp1 = sp1.unsafe_offset(32)
+
+                    comptime for m in range(M_UNROLL):
+                        var inv_s = inv_s_ptr.unsafe_load(g * M_UNROLL + m)
+                        var base_b = SIMD[DType.float32, 16](bias_ptr.unsafe_load(g * M_UNROLL + m) * alpha_sum)
+                        var ge_s0 = base_b
+                        var go_s0 = base_b
+                        var ge_s1 = base_b
+                        var go_s1 = base_b
+                        comptime for bp in range(BITS):
+                            var a_s = SIMD[DType.float32, 16](alphas[bp] * inv_s)
+                            var slot = (bp * M_UNROLL + m) * 32
+                            var pe = _i16x32_to_f32_pair16(ae_buf.unsafe_load[width=32](slot))
+                            var po = _i16x32_to_f32_pair16(ao_buf.unsafe_load[width=32](slot))
+                            ge_s0 += pe[0] * a_s
+                            go_s0 += po[0] * a_s
+                            ge_s1 += pe[1] * a_s
+                            go_s1 += po[1] * a_s
+                        var yt0 = y_tile.unsafe_offset((sbi0 * M_UNROLL + m) * 32)
+                        var yt1 = y_tile.unsafe_offset((sbi1 * M_UNROLL + m) * 32)
+                        yt0.unsafe_store[width=16](0, yt0.unsafe_load[width=16](0) + ge_s0 * sc0_e)
+                        yt0.unsafe_store[width=16](16, yt0.unsafe_load[width=16](16) + go_s0 * sc0_o)
+                        yt1.unsafe_store[width=16](0, yt1.unsafe_load[width=16](0) + ge_s1 * sc1_e)
+                        yt1.unsafe_store[width=16](16, yt1.unsafe_load[width=16](16) + go_s1 * sc1_o)
+
+            wp_chunk = wp_chunk.unsafe_offset(HRQ_SB_TILE * g_len * GROUP_BYTES)
+            sp_chunk = sp_chunk.unsafe_offset(HRQ_SB_TILE * g_len * 32)
+            g0 = g1
+
+        for sbi in range(HRQ_SB_TILE):
+            var r_base = (t * HRQ_SB_TILE + sbi) * 32
+            comptime for m in range(M_UNROLL):
+                var yt = y_tile.unsafe_offset((sbi * M_UNROLL + m) * 32)
+                _store_r32_row_tile(
+                    y_out.unsafe_offset(m * out_n),
+                    r_base,
+                    out_n,
+                    yt.unsafe_load[width=8](0),
+                    yt.unsafe_load[width=8](8),
+                    yt.unsafe_load[width=8](16),
+                    yt.unsafe_load[width=8](24),
+                )
+
+
+@no_inline
+def _gemm_vshuf_r16_4b_avx512[M_UNROLL: Int](
+    w_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    sc_ptr: Pointer[Float16, ImmutAnyOrigin],
+    x_i32_ptr: Pointer[Int32, ImmutAnyOrigin],
+    x_sc_ptr: Pointer[Float32, ImmutAnyOrigin],
+    x_bias_ptr: Pointer[Float32, ImmutAnyOrigin],
+    y_out: Pointer[Float32, MutAnyOrigin],
+    out_n: Int,
+    n_groups: Int,
+    sb16_start: Int,
+    sb16_end: Int,
+):
+    comptime MASK_0F = SIMD[DType.int8, 64](0x0F)
+    comptime GROUP_BYTES = 16 * 64
+    var lut64_u63 = _vshuf4_u63_lut64()
+
+    var y_acc = stack_allocation[M_UNROLL * 16, Float32]()
+    var acc_buf = stack_allocation[M_UNROLL * 16, Int32]()
+
+    for sb in range(sb16_start, sb16_end):
+        comptime for m in range(M_UNROLL):
+            y_acc.unsafe_store[width=16](m * 16, SIMD[DType.float32, 16](0.0))
+
+        var w_sb = w_ptr.unsafe_offset(sb * n_groups * GROUP_BYTES)
+        var sc_sb = sc_ptr.unsafe_offset(sb * n_groups * 16)
+
+        for g in range(n_groups):
+            var w_g = w_sb.unsafe_offset(g * GROUP_BYTES)
+            var x_g = x_i32_ptr.unsafe_offset(g * 32 * M_UNROLL)
+            comptime for m in range(M_UNROLL):
+                acc_buf.unsafe_store[width=16](m * 16, SIMD[DType.int32, 16](0))
+
+            for c in range(16):
+                var xc0 = x_g.unsafe_offset((2 * c) * M_UNROLL)
+                var xc1 = x_g.unsafe_offset((2 * c + 1) * M_UNROLL)
+
+                var b = bitcast[DType.int8, 64](w_g.unsafe_load[width=64](c * 64))
+                var wa = _vpshufb_512(lut64_u63, b & MASK_0F)
+                var wb = _vpshufb_512(
+                    lut64_u63,
+                    bitcast[DType.int8, 64](bitcast[DType.uint16, 32](b) >> UInt16(4)) & MASK_0F,
+                )
+
+                comptime for m in range(M_UNROLL):
+                    var y0 = bitcast[DType.int8, 64](SIMD[DType.int32, 16](xc0.unsafe_load(m)))
+                    var y1 = bitcast[DType.int8, 64](SIMD[DType.int32, 16](xc1.unsafe_load(m)))
+                    var cur = acc_buf.unsafe_load[width=16](m * 16)
+                    cur = _vpdpbusd_512(cur, wa, y0)
+                    cur = _vpdpbusd_512(cur, wb, y1)
+                    acc_buf.unsafe_store[width=16](m * 16, cur)
+
+            var sc16 = sc_sb.unsafe_load[width=16](g * 16).cast[DType.float32]()
+            comptime for m in range(M_UNROLL):
+                var xs = SIMD[DType.float32, 16](x_sc_ptr.unsafe_load(g * M_UNROLL + m) * VSHUF4_STEP)
+                var xb = SIMD[DType.float32, 16](x_bias_ptr.unsafe_load(g * M_UNROLL + m))
+                y_acc.unsafe_store[width=16](
+                    m * 16,
+                    y_acc.unsafe_load[width=16](m * 16)
+                    + sc16 * (acc_buf.unsafe_load[width=16](m * 16).cast[DType.float32]() * xs + xb),
+                )
+
+        var r_base = sb * 16
+        comptime for m in range(M_UNROLL):
+            var dst = y_out.unsafe_offset(m * out_n + r_base)
+            var v16 = y_acc.unsafe_load[width=16](m * 16)
+            if r_base + 16 <= out_n:
+                dst.unsafe_store[width=16](0, v16)
+            else:
+                for i in range(16):
+                    if r_base + i < out_n:
+                        dst.unsafe_store(i, v16[i])
+
+
+# ============================================================================
 # Parallel Task Dispatchers & Persistent Scratch / ThreadPool Cache
 # ============================================================================
 
@@ -1955,33 +2919,78 @@ struct _HrqGemvTask[M_UNROLL: Int](ParallelRangeTask):
         var yp = Pointer[Float32, MutAnyOrigin](unsafe_from_address=self.y)
 
         if self.fmt == HRQ_PAIR2D_2B:
-            comptime if Self.M_UNROLL == 1:
-                _gemv_pair2d_2b_m1(wp, sp, lp, isp, bp, yp, self.out_n, self.ng, start, end)
+            comptime if _HAS_AVX512_BW:
+                comptime if Self.M_UNROLL == 1:
+                    _gemv_pair2d_2b_m1_avx512(wp, sp, lp, isp, bp, yp, self.out_n, self.ng, start, end)
+                else:
+                    _gemm_pair2d_2b_multi_avx512[Self.M_UNROLL](
+                        wp, sp, lp, isp, bp, yp, self.out_n, self.ng, start, end
+                    )
             else:
-                _gemm_pair2d_2b_multi[Self.M_UNROLL](wp, sp, lp, isp, bp, yp, self.out_n, self.ng, start, end)
+                comptime if Self.M_UNROLL == 1:
+                    _gemv_pair2d_2b_m1(wp, sp, lp, isp, bp, yp, self.out_n, self.ng, start, end)
+                else:
+                    _gemm_pair2d_2b_multi[Self.M_UNROLL](
+                        wp, sp, lp, isp, bp, yp, self.out_n, self.ng, start, end
+                    )
         elif self.fmt == HRQ_PAIR2D_25B:
-            comptime if Self.M_UNROLL == 1:
-                _gemv_pair2d_25b_m1(wp, sp, lp, isp, yp, self.out_n, self.ng, start, end)
+            comptime if _HAS_AVX512_VBMI:
+                comptime if Self.M_UNROLL == 1:
+                    _gemv_pair2d_25b_m1_avx512(wp, sp, lp, isp, yp, self.out_n, self.ng, start, end)
+                else:
+                    _gemm_pair2d_25b_multi_avx512[Self.M_UNROLL](
+                        wp, sp, lp, isp, yp, self.out_n, self.ng, start, end
+                    )
             else:
-                _gemm_pair2d_25b_multi[Self.M_UNROLL](wp, sp, lp, isp, yp, self.out_n, self.ng, start, end)
+                comptime if Self.M_UNROLL == 1:
+                    _gemv_pair2d_25b_m1(wp, sp, lp, isp, yp, self.out_n, self.ng, start, end)
+                else:
+                    _gemm_pair2d_25b_multi[Self.M_UNROLL](
+                        wp, sp, lp, isp, yp, self.out_n, self.ng, start, end
+                    )
         elif self.fmt == HRQ_BITPLANE_2B:
-            comptime if Self.M_UNROLL == 1:
-                _gemv_bitplane_m1[2](wp, sp, lp, isp, bp, _bp2_alphas(), yp, self.out_n, self.ng, start, end)
+            comptime if _HAS_AVX512_BW:
+                comptime if Self.M_UNROLL == 1:
+                    _gemv_bitplane_m1_avx512[2](
+                        wp, sp, lp, isp, bp, _bp2_alphas(), yp, self.out_n, self.ng, start, end
+                    )
+                else:
+                    _gemm_bitplane_multi_avx512[2, Self.M_UNROLL](
+                        wp, sp, lp, isp, bp, _bp2_alphas(), yp, self.out_n, self.ng, start, end
+                    )
             else:
-                _gemm_bitplane_multi[2, Self.M_UNROLL](
-                    wp, sp, lp, isp, bp, _bp2_alphas(), yp, self.out_n, self.ng, start, end
-                )
+                comptime if Self.M_UNROLL == 1:
+                    _gemv_bitplane_m1[2](wp, sp, lp, isp, bp, _bp2_alphas(), yp, self.out_n, self.ng, start, end)
+                else:
+                    _gemm_bitplane_multi[2, Self.M_UNROLL](
+                        wp, sp, lp, isp, bp, _bp2_alphas(), yp, self.out_n, self.ng, start, end
+                    )
         elif self.fmt == HRQ_BITPLANE_3B:
-            comptime if Self.M_UNROLL == 1:
-                _gemv_bitplane_m1[3](wp, sp, lp, isp, bp, _bp3_alphas(), yp, self.out_n, self.ng, start, end)
+            comptime if _HAS_AVX512_BW:
+                comptime if Self.M_UNROLL == 1:
+                    _gemv_bitplane_m1_avx512[3](
+                        wp, sp, lp, isp, bp, _bp3_alphas(), yp, self.out_n, self.ng, start, end
+                    )
+                else:
+                    _gemm_bitplane_multi_avx512[3, Self.M_UNROLL](
+                        wp, sp, lp, isp, bp, _bp3_alphas(), yp, self.out_n, self.ng, start, end
+                    )
             else:
-                _gemm_bitplane_multi[3, Self.M_UNROLL](
-                    wp, sp, lp, isp, bp, _bp3_alphas(), yp, self.out_n, self.ng, start, end
-                )
+                comptime if Self.M_UNROLL == 1:
+                    _gemv_bitplane_m1[3](wp, sp, lp, isp, bp, _bp3_alphas(), yp, self.out_n, self.ng, start, end)
+                else:
+                    _gemm_bitplane_multi[3, Self.M_UNROLL](
+                        wp, sp, lp, isp, bp, _bp3_alphas(), yp, self.out_n, self.ng, start, end
+                    )
         else:
-            _gemm_vshuf_r16_4b[Self.M_UNROLL](
-                wp, sp, lp.unsafe_bitcast[Int32](), isp, bp, yp, self.out_n, self.ng, start, end
-            )
+            comptime if _HAS_AVX512_VNNI:
+                _gemm_vshuf_r16_4b_avx512[Self.M_UNROLL](
+                    wp, sp, lp.unsafe_bitcast[Int32](), isp, bp, yp, self.out_n, self.ng, start, end
+                )
+            else:
+                _gemm_vshuf_r16_4b[Self.M_UNROLL](
+                    wp, sp, lp.unsafe_bitcast[Int32](), isp, bp, yp, self.out_n, self.ng, start, end
+                )
 
 
 struct HrqScratch(Movable):
@@ -2043,6 +3052,7 @@ def _init_zero_addr() -> Int:
 
 comptime _HRQ_POOL_SLOT = _Global["loom_hrq_pool_slot", _init_zero_addr]()
 comptime _HRQ_SCRATCH_SLOT = _Global["loom_hrq_scratch_slot", _init_zero_addr]()
+comptime _HRQ_MOE_WS_SLOT = _Global["loom_hrq_moe_ws_slot", _init_zero_addr]()
 
 
 def hrq_get_pool_ptr(n_threads: Int) -> Int:
@@ -2120,8 +3130,17 @@ def hrq_dispatch_prepped[M_UNROLL: Int](
         ng,
     )
     if pool_ptr != 0 and eff_threads > 1 and n_items >= 2:
+        var chunk = 1
+        if fmt == HRQ_VSHUF_4B:
+            if n_items >= eff_threads * 16:
+                chunk = 4
+            elif n_items >= eff_threads * 4:
+                chunk = 2
+        else:
+            if n_items >= eff_threads * 8:
+                chunk = 2
         var pool = Pointer[CpuThreadPool, MutAnyOrigin](unsafe_from_address=pool_ptr)
-        pool[].dispatch_ranges(n_items, task, max_threads=eff_threads, min_items=2)
+        pool[].parallel_for_steal(n_items, chunk, task, max_threads=eff_threads, min_items=2)
     else:
         task.run(0, n_items)
 
@@ -2191,7 +3210,7 @@ def hrq_prep_activations_pool[M_UNROLL: Int](
             fmt, Int(x_f32), signs_addr, Int(lut_out), Int(inv_s_out), Int(bias_out), in_k, apply_fwht
         )
         var pool = Pointer[CpuThreadPool, MutAnyOrigin](unsafe_from_address=pool_ptr)
-        pool[].dispatch_ranges(ng, task, max_threads=eff_threads, min_items=8)
+        pool[].parallel_for_steal(ng, 2, task, max_threads=eff_threads, min_items=8)
     else:
         hrq_prep_activations[M_UNROLL](fmt, x_f32, signs_addr, lut_out, inv_s_out, bias_out, in_k, apply_fwht)
 
@@ -2262,7 +3281,7 @@ def hrq_fused_swiglu_prep_pool[M_UNROLL: Int](
             fmt, Int(gate_up), signs_addr, Int(lut_out), Int(inv_s_out), Int(bias_out), inter_dim
         )
         var pool = Pointer[CpuThreadPool, MutAnyOrigin](unsafe_from_address=pool_ptr)
-        pool[].dispatch_ranges(ng, task, max_threads=eff_threads, min_items=8)
+        pool[].parallel_for_steal(ng, 2, task, max_threads=eff_threads, min_items=8)
     else:
         hrq_fused_swiglu_prep[M_UNROLL](fmt, gate_up, signs_addr, lut_out, inv_s_out, bias_out, inter_dim)
 
@@ -2333,5 +3352,568 @@ def hrq_gemv_pool_impl(
             fmt, packed_ptr, scales_f16_ptr, lut_i, inv_i, bias_i,
             y_f32_ptr.unsafe_offset(tok * ni), ni, ki, pool_ptr, eff_t,
         )
+
+    return Int32(0)
+
+
+# ============================================================================
+# Batched Cold-Expert HRQ MoE Execution (Tile-Stealing + Deterministic PSR)
+# ============================================================================
+
+struct _HrqMoeWorkspace(Movable):
+    """Persistent 64B-aligned scratch workspace for batched cold-expert HRQ MoE jobs."""
+
+    var cap_jobs: Int
+    var cap_hidden: Int
+    var cap_inter: Int
+    var in_lut_alloc: Allocation[Int8, alignment=ALIGN_64]
+    var in_inv_alloc: Allocation[Float32, alignment=ALIGN_64]
+    var in_bias_alloc: Allocation[Float32, alignment=ALIGN_64]
+    var gu_buf_alloc: Allocation[Float32, alignment=ALIGN_64]
+    var dn_lut_alloc: Allocation[Int8, alignment=ALIGN_64]
+    var dn_inv_alloc: Allocation[Float32, alignment=ALIGN_64]
+    var dn_bias_alloc: Allocation[Float32, alignment=ALIGN_64]
+    var job_out_alloc: Allocation[Float32, alignment=ALIGN_64]
+    var meta_i32_alloc: Allocation[Int32, alignment=ALIGN_64]
+
+    def __init__(out self, n_jobs: Int, hidden: Int, inter: Int):
+        var cj = n_jobs if n_jobs >= 8 else 8
+        var ch = hidden if hidden >= 128 else 128
+        var ci = inter if inter >= 128 else 128
+        var ng_h = ch >> 7
+        var ng_i = ci >> 7
+        self.cap_jobs = cj
+        self.cap_hidden = ch
+        self.cap_inter = ci
+        self.in_lut_alloc = alloc(Layout[Int8, alignment=ALIGN_64](count=cj * ng_h * 64 * 16))
+        self.in_inv_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=cj * ng_h * 2))
+        self.in_bias_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=cj * ng_h * 2))
+        self.gu_buf_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=cj * 2 * ci))
+        self.dn_lut_alloc = alloc(Layout[Int8, alignment=ALIGN_64](count=cj * ng_i * 64 * 16))
+        self.dn_inv_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=cj * ng_i * 2))
+        self.dn_bias_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=cj * ng_i * 2))
+        self.job_out_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=cj * ch))
+        self.meta_i32_alloc = alloc(Layout[Int32, alignment=ALIGN_64](count=cj * 3))
+
+    def ensure(mut self, n_jobs: Int, hidden: Int, inter: Int):
+        if n_jobs <= self.cap_jobs and hidden <= self.cap_hidden and inter <= self.cap_inter:
+            return
+        var cj = n_jobs if n_jobs > self.cap_jobs else self.cap_jobs
+        var ch = hidden if hidden > self.cap_hidden else self.cap_hidden
+        var ci = inter if inter > self.cap_inter else self.cap_inter
+        var ng_h = ch >> 7
+        var ng_i = ci >> 7
+
+        var n_in_lut = alloc(Layout[Int8, alignment=ALIGN_64](count=cj * ng_h * 64 * 16))
+        var n_in_inv = alloc(Layout[Float32, alignment=ALIGN_64](count=cj * ng_h * 2))
+        var n_in_bias = alloc(Layout[Float32, alignment=ALIGN_64](count=cj * ng_h * 2))
+        var n_gu = alloc(Layout[Float32, alignment=ALIGN_64](count=cj * 2 * ci))
+        var n_dn_lut = alloc(Layout[Int8, alignment=ALIGN_64](count=cj * ng_i * 64 * 16))
+        var n_dn_inv = alloc(Layout[Float32, alignment=ALIGN_64](count=cj * ng_i * 2))
+        var n_dn_bias = alloc(Layout[Float32, alignment=ALIGN_64](count=cj * ng_i * 2))
+        var n_out = alloc(Layout[Float32, alignment=ALIGN_64](count=cj * ch))
+        var n_meta = alloc(Layout[Int32, alignment=ALIGN_64](count=cj * 3))
+
+        dealloc(self.meta_i32_alloc^)
+        dealloc(self.job_out_alloc^)
+        dealloc(self.dn_bias_alloc^)
+        dealloc(self.dn_inv_alloc^)
+        dealloc(self.dn_lut_alloc^)
+        dealloc(self.gu_buf_alloc^)
+        dealloc(self.in_bias_alloc^)
+        dealloc(self.in_inv_alloc^)
+        dealloc(self.in_lut_alloc^)
+
+        self.in_lut_alloc = n_in_lut^
+        self.in_inv_alloc = n_in_inv^
+        self.in_bias_alloc = n_in_bias^
+        self.gu_buf_alloc = n_gu^
+        self.dn_lut_alloc = n_dn_lut^
+        self.dn_inv_alloc = n_dn_inv^
+        self.dn_bias_alloc = n_dn_bias^
+        self.job_out_alloc = n_out^
+        self.meta_i32_alloc = n_meta^
+        self.cap_jobs = cj
+        self.cap_hidden = ch
+        self.cap_inter = ci
+
+    def __deinit__(deinit self):
+        dealloc(self.meta_i32_alloc^)
+        dealloc(self.job_out_alloc^)
+        dealloc(self.dn_bias_alloc^)
+        dealloc(self.dn_inv_alloc^)
+        dealloc(self.dn_lut_alloc^)
+        dealloc(self.gu_buf_alloc^)
+        dealloc(self.in_bias_alloc^)
+        dealloc(self.in_inv_alloc^)
+        dealloc(self.in_lut_alloc^)
+
+
+def _get_hrq_moe_workspace(n_jobs: Int, hidden: Int, inter: Int) -> Int:
+    try:
+        var slot = _HRQ_MOE_WS_SLOT.get_or_create_ptr()
+        var addr = slot[]
+        if addr == 0:
+            addr = external_call["malloc", Int](size_of[_HrqMoeWorkspace]())
+            if addr == 0:
+                return 0
+            var ptr = Pointer[_HrqMoeWorkspace, MutAnyOrigin](unsafe_from_address=addr)
+            ptr.unsafe_write(_HrqMoeWorkspace(n_jobs, hidden, inter))
+            slot[] = addr
+            return addr
+        var ws = Pointer[_HrqMoeWorkspace, MutAnyOrigin](unsafe_from_address=addr)
+        ws[].ensure(n_jobs, hidden, inter)
+        return addr
+    except:
+        return 0
+
+
+@fieldwise_init
+struct _HrqMoeInputPrepTask(ParallelRangeTask):
+    var fmt: Int32
+    var x_addr: Int
+    var signs_addr: Int
+    var unique_toks_addr: Int
+    var in_lut_addr: Int
+    var in_inv_addr: Int
+    var in_bias_addr: Int
+    var hidden_size: Int
+    var ng_h: Int
+
+    def run(self, start: Int, end: Int):
+        var x_f32 = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=self.x_addr)
+        var uniq_toks = Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=self.unique_toks_addr)
+        var has_signs = self.signs_addr != 0
+        var lut_stride = self.ng_h * 64 * 16
+        var sc_stride = self.ng_h * 2
+        var blk = stack_allocation[128, Float32]()
+        var blk_immut = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(blk))
+
+        for flat_g in range(start, end):
+            var u_idx = flat_g // self.ng_h
+            var g = flat_g - u_idx * self.ng_h
+            var tok = Int(uniq_toks.unsafe_load(u_idx))
+            var xm = x_f32.unsafe_offset(tok * self.hidden_size)
+            var off = g * 128
+            var j = 0
+            if has_signs:
+                var signs_in = Pointer[Int8, ImmutAnyOrigin](unsafe_from_address=self.signs_addr)
+                while j < 128:
+                    var xv = xm.unsafe_load[width=8](off + j)
+                    var sg = signs_in.unsafe_load[width=8](off + j).cast[DType.float32]()
+                    blk.unsafe_store[width=8](j, xv * sg)
+                    j += 8
+            else:
+                while j < 128:
+                    blk.unsafe_store[width=8](j, xm.unsafe_load[width=8](off + j))
+                    j += 8
+            _fwht128_inplace(blk)
+            _prep_group_dispatch[1](
+                self.fmt,
+                blk_immut,
+                Pointer[Int8, MutAnyOrigin](unsafe_from_address=self.in_lut_addr + u_idx * lut_stride),
+                Pointer[Float32, MutAnyOrigin](unsafe_from_address=self.in_inv_addr + u_idx * sc_stride * 4),
+                Pointer[Float32, MutAnyOrigin](unsafe_from_address=self.in_bias_addr + u_idx * sc_stride * 4),
+                g,
+                0,
+            )
+
+
+@fieldwise_init
+struct _HrqMoeGateUpTask(ParallelRangeTask):
+    var fmt: Int32
+    var cold_expert_ids_addr: Int
+    var job_tok_slot_addr: Int
+    var gate_up_ptrs_addr: Int
+    var gate_up_sc_addr: Int
+    var in_lut_addr: Int
+    var in_inv_addr: Int
+    var in_bias_addr: Int
+    var gu_buf_addr: Int
+    var out_n: Int
+    var ng_h: Int
+    var n_tiles: Int
+
+    def run(self, start: Int, end: Int):
+        var exp_ids = Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=self.cold_expert_ids_addr)
+        var tok_slots = Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=self.job_tok_slot_addr)
+        var w_ptrs = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=self.gate_up_ptrs_addr)
+        var s_ptrs = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=self.gate_up_sc_addr)
+        var lut_stride = self.ng_h * 64 * 16
+        var sc_stride = self.ng_h * 2 * 4
+        var out_stride = self.out_n * 4
+
+        var cur = start
+        while cur < end:
+            var job_idx = cur // self.n_tiles
+            var t0 = cur - job_idx * self.n_tiles
+            var job_end = (job_idx + 1) * self.n_tiles
+            var seg_end = end if end < job_end else job_end
+            var t1 = t0 + (seg_end - cur)
+
+            var eid = Int(exp_ids.unsafe_load(job_idx))
+            var u_idx = Int(tok_slots.unsafe_load(job_idx))
+            var task = _HrqGemvTask[1](
+                self.fmt,
+                w_ptrs.unsafe_load(eid),
+                s_ptrs.unsafe_load(eid),
+                self.in_lut_addr + u_idx * lut_stride,
+                self.in_inv_addr + u_idx * sc_stride,
+                self.in_bias_addr + u_idx * sc_stride,
+                self.gu_buf_addr + job_idx * out_stride,
+                self.out_n,
+                self.ng_h,
+            )
+            task.run(t0, t1)
+            cur = seg_end
+
+
+@always_inline
+def _gelu_tanh_8(x: SIMD[DType.float32, 8]) -> SIMD[DType.float32, 8]:
+    comptime SQRT_2_OVER_PI = SIMD[DType.float32, 8](0.7978845608028654)
+    comptime COEFF = SIMD[DType.float32, 8](0.044715)
+    comptime HALF = SIMD[DType.float32, 8](0.5)
+    comptime ONE = SIMD[DType.float32, 8](1.0)
+    comptime ZERO = SIMD[DType.float32, 8](0.0)
+    comptime NEG2 = SIMD[DType.float32, 8](-2.0)
+    var z = SQRT_2_OVER_PI * (x + COEFF * x * x * x)
+    var az = abs(z)
+    var e = exp(NEG2 * az)
+    var th_abs = (ONE - e) / (ONE + e)
+    var th = z.lt(ZERO).select(-th_abs, th_abs)
+    return HALF * x * (ONE + th)
+
+
+@fieldwise_init
+struct _HrqMoeActPrepTask(ParallelRangeTask):
+    var fmt: Int32
+    var gu_buf_addr: Int
+    var down_signs_addr: Int
+    var dn_lut_addr: Int
+    var dn_inv_addr: Int
+    var dn_bias_addr: Int
+    var inter_size: Int
+    var ng_i: Int
+    var act_kind: Int32
+
+    def run(self, start: Int, end: Int):
+        var gu_base = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=self.gu_buf_addr)
+        var has_signs = self.down_signs_addr != 0
+        var lut_stride = self.ng_i * 64 * 16
+        var sc_stride = self.ng_i * 2 * 4
+        var gu_stride = 2 * self.inter_size
+        var v_one = SIMD[DType.float32, 8](1.0)
+        var blk = stack_allocation[128, Float32]()
+        var blk_immut = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(blk))
+
+        for flat_g in range(start, end):
+            var job_idx = flat_g // self.ng_i
+            var g = flat_g - job_idx * self.ng_i
+            var g_row = gu_base.unsafe_offset(job_idx * gu_stride)
+            var u_row = gu_base.unsafe_offset(job_idx * gu_stride + self.inter_size)
+            var off = g * 128
+            var j = 0
+            if self.act_kind == Int32(0):
+                if has_signs:
+                    var signs_in = Pointer[Int8, ImmutAnyOrigin](unsafe_from_address=self.down_signs_addr)
+                    while j < 128:
+                        var gv = g_row.unsafe_load[width=8](off + j)
+                        var uv = u_row.unsafe_load[width=8](off + j)
+                        var sg = signs_in.unsafe_load[width=8](off + j).cast[DType.float32]()
+                        var sig = v_one / (v_one + exp(-gv))
+                        blk.unsafe_store[width=8](j, gv * sig * uv * sg)
+                        j += 8
+                else:
+                    while j < 128:
+                        var gv = g_row.unsafe_load[width=8](off + j)
+                        var uv = u_row.unsafe_load[width=8](off + j)
+                        var sig = v_one / (v_one + exp(-gv))
+                        blk.unsafe_store[width=8](j, gv * sig * uv)
+                        j += 8
+            else:
+                if has_signs:
+                    var signs_in = Pointer[Int8, ImmutAnyOrigin](unsafe_from_address=self.down_signs_addr)
+                    while j < 128:
+                        var gv = g_row.unsafe_load[width=8](off + j)
+                        var uv = u_row.unsafe_load[width=8](off + j)
+                        var sg = signs_in.unsafe_load[width=8](off + j).cast[DType.float32]()
+                        blk.unsafe_store[width=8](j, _gelu_tanh_8(gv) * uv * sg)
+                        j += 8
+                else:
+                    while j < 128:
+                        var gv = g_row.unsafe_load[width=8](off + j)
+                        var uv = u_row.unsafe_load[width=8](off + j)
+                        blk.unsafe_store[width=8](j, _gelu_tanh_8(gv) * uv)
+                        j += 8
+            _fwht128_inplace(blk)
+            _prep_group_dispatch[1](
+                self.fmt,
+                blk_immut,
+                Pointer[Int8, MutAnyOrigin](unsafe_from_address=self.dn_lut_addr + job_idx * lut_stride),
+                Pointer[Float32, MutAnyOrigin](unsafe_from_address=self.dn_inv_addr + job_idx * sc_stride),
+                Pointer[Float32, MutAnyOrigin](unsafe_from_address=self.dn_bias_addr + job_idx * sc_stride),
+                g,
+                0,
+            )
+
+
+@fieldwise_init
+struct _HrqMoeDownTask(ParallelRangeTask):
+    var fmt: Int32
+    var cold_expert_ids_addr: Int
+    var down_ptrs_addr: Int
+    var down_sc_addr: Int
+    var dn_lut_addr: Int
+    var dn_inv_addr: Int
+    var dn_bias_addr: Int
+    var job_out_addr: Int
+    var hidden_size: Int
+    var ng_i: Int
+    var n_tiles: Int
+
+    def run(self, start: Int, end: Int):
+        var exp_ids = Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=self.cold_expert_ids_addr)
+        var w_ptrs = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=self.down_ptrs_addr)
+        var s_ptrs = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=self.down_sc_addr)
+        var lut_stride = self.ng_i * 64 * 16
+        var sc_stride = self.ng_i * 2 * 4
+        var out_stride = self.hidden_size * 4
+
+        var cur = start
+        while cur < end:
+            var job_idx = cur // self.n_tiles
+            var t0 = cur - job_idx * self.n_tiles
+            var job_end = (job_idx + 1) * self.n_tiles
+            var seg_end = end if end < job_end else job_end
+            var t1 = t0 + (seg_end - cur)
+
+            var eid = Int(exp_ids.unsafe_load(job_idx))
+            var task = _HrqGemvTask[1](
+                self.fmt,
+                w_ptrs.unsafe_load(eid),
+                s_ptrs.unsafe_load(eid),
+                self.dn_lut_addr + job_idx * lut_stride,
+                self.dn_inv_addr + job_idx * sc_stride,
+                self.dn_bias_addr + job_idx * sc_stride,
+                self.job_out_addr + job_idx * out_stride,
+                self.hidden_size,
+                self.ng_i,
+            )
+            task.run(t0, t1)
+            cur = seg_end
+
+
+def hrq_moe_cold_experts_pool_impl(
+    pool_ptr_in: Int,
+    x_f32: Pointer[Float32, ImmutAnyOrigin],
+    cold_tok_ids: Pointer[Int32, ImmutAnyOrigin],
+    cold_expert_ids: Pointer[Int32, ImmutAnyOrigin],
+    cold_weights: Pointer[Float32, ImmutAnyOrigin],
+    n_cold_jobs: Int32,
+    gate_up_ptrs: Pointer[Int, ImmutAnyOrigin],
+    gate_up_sc: Pointer[Int, ImmutAnyOrigin],
+    down_ptrs: Pointer[Int, ImmutAnyOrigin],
+    down_sc: Pointer[Int, ImmutAnyOrigin],
+    signs_in_addr: Int,
+    down_signs_addr: Int,
+    hrq_fmt: Int32,
+    hidden_size: Int32,
+    inter_size: Int32,
+    act_kind: Int32,
+    out_f32: Pointer[Float32, MutAnyOrigin],
+) -> Int32:
+    """Execute batched cold-expert HRQ MoE jobs with tile-stealing and PSR deterministic reduction."""
+    var n_jobs = Int(n_cold_jobs)
+    if n_jobs == 0:
+        return Int32(0)
+    var h = Int(hidden_size)
+    var inter = Int(inter_size)
+    if n_jobs < 0 or h <= 0 or inter <= 0 or (h & 127) != 0 or (inter & 127) != 0:
+        return Int32(-1)
+    if (
+        Int(x_f32) == 0
+        or Int(cold_tok_ids) == 0
+        or Int(cold_expert_ids) == 0
+        or Int(cold_weights) == 0
+        or Int(gate_up_ptrs) == 0
+        or Int(gate_up_sc) == 0
+        or Int(down_ptrs) == 0
+        or Int(down_sc) == 0
+        or Int(out_f32) == 0
+    ):
+        return Int32(-2)
+    if _hrq_group_bytes(hrq_fmt) < 0:
+        return Int32(-3)
+    if act_kind != Int32(0) and act_kind != Int32(1):
+        return Int32(-4)
+
+    for j in range(n_jobs):
+        var tok = Int(cold_tok_ids.unsafe_load(j))
+        var eid = Int(cold_expert_ids.unsafe_load(j))
+        if tok < 0 or eid < 0:
+            return Int32(-1)
+        if (
+            gate_up_ptrs.unsafe_load(eid) == 0
+            or gate_up_sc.unsafe_load(eid) == 0
+            or down_ptrs.unsafe_load(eid) == 0
+            or down_sc.unsafe_load(eid) == 0
+        ):
+            return Int32(-2)
+
+    var ws_addr = _get_hrq_moe_workspace(n_jobs, h, inter)
+    if ws_addr == 0:
+        return Int32(-5)
+    var ws = Pointer[_HrqMoeWorkspace, MutAnyOrigin](unsafe_from_address=ws_addr)
+
+    var eff_pool = pool_ptr_in
+    var eff_t = 1
+    if eff_pool != 0:
+        var pool = Pointer[CpuThreadPool, MutAnyOrigin](unsafe_from_address=eff_pool)
+        eff_t = pool[].num_threads
+    else:
+        eff_t = default_num_threads()
+        eff_pool = hrq_get_pool_ptr(eff_t)
+
+    var meta_ptr = Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(ws[].meta_i32_alloc.unsafe_ptr()))
+    var unique_toks = meta_ptr
+    var job_tok_slot = meta_ptr.unsafe_offset(n_jobs)
+    var sort_order = meta_ptr.unsafe_offset(2 * n_jobs)
+
+    # Deduplicate token indices so each token's input FWHT/ActLUT is computed once.
+    var n_unique_toks = 0
+    for j in range(n_jobs):
+        var tok = cold_tok_ids.unsafe_load(j)
+        var found = -1
+        for u in range(n_unique_toks):
+            if unique_toks.unsafe_load(u) == tok:
+                found = u
+                break
+        if found < 0:
+            found = n_unique_toks
+            unique_toks.unsafe_store(n_unique_toks, tok)
+            n_unique_toks += 1
+        job_tok_slot.unsafe_store(j, Int32(found))
+        sort_order.unsafe_store(j, Int32(j))
+
+    # Stable ascending sort by logical cold_expert_ids (PSR deterministic order).
+    for i in range(1, n_jobs):
+        var key_j = sort_order.unsafe_load(i)
+        var key_eid = cold_expert_ids.unsafe_load(Int(key_j))
+        var k = i - 1
+        while k >= 0 and cold_expert_ids.unsafe_load(Int(sort_order.unsafe_load(k))) > key_eid:
+            sort_order.unsafe_store(k + 1, sort_order.unsafe_load(k))
+            k -= 1
+        sort_order.unsafe_store(k + 1, key_j)
+
+    var ng_h = h >> 7
+    var ng_i = inter >> 7
+    var gu_out_n = 2 * inter
+    var n_gu_tiles = ((gu_out_n + 15) >> 4) if hrq_fmt == HRQ_VSHUF_4B else ((gu_out_n + 127) >> 7)
+    var n_dn_tiles = ((h + 15) >> 4) if hrq_fmt == HRQ_VSHUF_4B else ((h + 127) >> 7)
+
+    var in_lut_addr = Int(ws[].in_lut_alloc.unsafe_ptr())
+    var in_inv_addr = Int(ws[].in_inv_alloc.unsafe_ptr())
+    var in_bias_addr = Int(ws[].in_bias_alloc.unsafe_ptr())
+    var gu_buf_addr = Int(ws[].gu_buf_alloc.unsafe_ptr())
+    var dn_lut_addr = Int(ws[].dn_lut_alloc.unsafe_ptr())
+    var dn_inv_addr = Int(ws[].dn_inv_alloc.unsafe_ptr())
+    var dn_bias_addr = Int(ws[].dn_bias_alloc.unsafe_ptr())
+    var job_out_addr = Int(ws[].job_out_alloc.unsafe_ptr())
+
+    # 1. Input signs + FWHT128 + HRQ activation prep for unique tokens.
+    var prep_task = _HrqMoeInputPrepTask(
+        hrq_fmt,
+        Int(x_f32),
+        signs_in_addr,
+        Int(unique_toks),
+        in_lut_addr,
+        in_inv_addr,
+        in_bias_addr,
+        h,
+        ng_h,
+    )
+    var total_in_groups = n_unique_toks * ng_h
+    if eff_pool != 0 and eff_t > 1 and total_in_groups >= 4:
+        var pool = Pointer[CpuThreadPool, MutAnyOrigin](unsafe_from_address=eff_pool)
+        pool[].parallel_for_steal(total_in_groups, 2, prep_task, max_threads=eff_t, min_items=4)
+    else:
+        prep_task.run(0, total_in_groups)
+
+    # 2. Gate + Up HRQ GEMV across all (job, tile) work units via atomic tile-stealing.
+    var gu_task = _HrqMoeGateUpTask(
+        hrq_fmt,
+        Int(cold_expert_ids),
+        Int(job_tok_slot),
+        Int(gate_up_ptrs),
+        Int(gate_up_sc),
+        in_lut_addr,
+        in_inv_addr,
+        in_bias_addr,
+        gu_buf_addr,
+        gu_out_n,
+        ng_h,
+        n_gu_tiles,
+    )
+    var total_gu_tiles = n_jobs * n_gu_tiles
+    if eff_pool != 0 and eff_t > 1 and total_gu_tiles >= 2:
+        var gu_chunk = 2 if (hrq_fmt == HRQ_VSHUF_4B and total_gu_tiles >= eff_t * 8) else 1
+        var pool = Pointer[CpuThreadPool, MutAnyOrigin](unsafe_from_address=eff_pool)
+        pool[].parallel_for_steal(total_gu_tiles, gu_chunk, gu_task, max_threads=eff_t, min_items=2)
+    else:
+        gu_task.run(0, total_gu_tiles)
+
+    # 3. Fused SiLU / GeLU_tanh + down_signs + FWHT128 + HRQ prep for down_proj.
+    var act_task = _HrqMoeActPrepTask(
+        hrq_fmt,
+        gu_buf_addr,
+        down_signs_addr,
+        dn_lut_addr,
+        dn_inv_addr,
+        dn_bias_addr,
+        inter,
+        ng_i,
+        act_kind,
+    )
+    var total_act_groups = n_jobs * ng_i
+    if eff_pool != 0 and eff_t > 1 and total_act_groups >= 4:
+        var pool = Pointer[CpuThreadPool, MutAnyOrigin](unsafe_from_address=eff_pool)
+        pool[].parallel_for_steal(total_act_groups, 2, act_task, max_threads=eff_t, min_items=4)
+    else:
+        act_task.run(0, total_act_groups)
+
+    # 4. Down HRQ GEMV across all (job, tile) work units via atomic tile-stealing.
+    var dn_task = _HrqMoeDownTask(
+        hrq_fmt,
+        Int(cold_expert_ids),
+        Int(down_ptrs),
+        Int(down_sc),
+        dn_lut_addr,
+        dn_inv_addr,
+        dn_bias_addr,
+        job_out_addr,
+        h,
+        ng_i,
+        n_dn_tiles,
+    )
+    var total_dn_tiles = n_jobs * n_dn_tiles
+    if eff_pool != 0 and eff_t > 1 and total_dn_tiles >= 2:
+        var dn_chunk = 2 if (hrq_fmt == HRQ_VSHUF_4B and total_dn_tiles >= eff_t * 8) else 1
+        var pool = Pointer[CpuThreadPool, MutAnyOrigin](unsafe_from_address=eff_pool)
+        pool[].parallel_for_steal(total_dn_tiles, dn_chunk, dn_task, max_threads=eff_t, min_items=2)
+    else:
+        dn_task.run(0, total_dn_tiles)
+
+    # 5. Accumulate weighted expert outputs in deterministic ascending PSR logical ID order.
+    var job_out = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=job_out_addr)
+    for k in range(n_jobs):
+        var j = Int(sort_order.unsafe_load(k))
+        var tok = Int(cold_tok_ids.unsafe_load(j))
+        var vw = SIMD[DType.float32, 8](cold_weights.unsafe_load(j))
+        var dst = out_f32.unsafe_offset(tok * h)
+        var src = job_out.unsafe_offset(j * h)
+        var d = 0
+        while d + 8 <= h:
+            dst.unsafe_store[width=8](d, dst.unsafe_load[width=8](d) + src.unsafe_load[width=8](d) * vw)
+            d += 8
 
     return Int32(0)

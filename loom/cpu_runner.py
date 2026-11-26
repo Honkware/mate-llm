@@ -690,12 +690,34 @@ class CpuFastDecodeRunner:
         """Reset KV sequence length to 0."""
         self.seq_len = 0
 
-    def crop(self, new_len: int) -> None:
-        """Trim KV sequence length to new_len (or by abs(new_len) if negative)."""
-        if new_len < 0:
-            self.seq_len = max(0, self.seq_len - abs(int(new_len)))
+    def crop(self, seq_len: int) -> None:
+        """Trim KV sequence length to seq_len (or by abs(seq_len) if negative)."""
+        if seq_len < 0:
+            self.seq_len = max(0, self.seq_len - abs(int(seq_len)))
         else:
-            self.seq_len = max(0, min(self.seq_len, int(new_len)))
+            self.seq_len = max(0, min(self.seq_len, int(seq_len)))
+
+    def memory_stats(self) -> dict[str, Any]:
+        """Return live memory footprint and state summary for this CPU runner."""
+        kv_bytes = int(
+            sum(a.nbytes for a in self._kv_k_packed)
+            + sum(a.nbytes for a in self._kv_k_scales)
+            + sum(a.nbytes for a in self._kv_v_packed)
+            + sum(a.nbytes for a in self._kv_v_scales)
+        )
+        weight_bytes = int(sum(a.nbytes for a in self._buffers))
+        return {
+            "backend": "cpu_hrq" if self._is_hrq else "cpu_ih4",
+            "codec": self.codec,
+            "seq_len": self.seq_len,
+            "max_seq_len": self.max_seq_len,
+            "num_layers": self.num_layers,
+            "kv_bits": self.kv_bits,
+            "kv_bytes": kv_bytes,
+            "weight_bytes": weight_bytes,
+            "total_bytes": weight_bytes + kv_bytes,
+            "num_threads": self.num_threads,
+        }
 
     def close(self) -> None:
         """Destroy native CpuThreadPool and CpuDecodeArena handles."""
@@ -1003,12 +1025,15 @@ class CpuFastDecodeRunner:
 
     def prefill(
         self,
-        prompt_ids: np.ndarray | Sequence[int] | torch.Tensor,
+        input_ids: np.ndarray | Sequence[int] | torch.Tensor,
         last_only: bool = True,
-    ) -> np.ndarray:
+    ) -> Any:
         """Reset KV cache and run prefill from pos=0."""
         self.reset()
-        return self.forward_tokens(prompt_ids, pos=0, last_only=last_only)
+        out = self.forward_tokens(input_ids, pos=0, last_only=last_only)
+        if isinstance(input_ids, torch.Tensor):
+            return torch.from_numpy(out)
+        return out
 
     def decode_step(
         self,
@@ -1018,6 +1043,20 @@ class CpuFastDecodeRunner:
         """Run a single M=1 autoregressive decode step at pos (default: current seq_len)."""
         p = self.seq_len if pos is None else int(pos)
         return self.forward_tokens(np.array([int(token_id)], dtype=np.int64), pos=p, last_only=False)
+
+    def decode_one(
+        self,
+        token_ids: int | np.ndarray | Sequence[int] | torch.Tensor,
+        pos: int | None = None,
+    ) -> Any:
+        """Run a single decode step (EngineStepBackend interface)."""
+        p = self.seq_len if pos is None else int(pos)
+        if isinstance(token_ids, torch.Tensor):
+            out = self.forward_tokens(token_ids, pos=p, last_only=False)
+            return torch.from_numpy(out)
+        if isinstance(token_ids, (int, np.integer)):
+            return self.forward_tokens(np.array([int(token_ids)], dtype=np.int64), pos=p, last_only=False)
+        return self.forward_tokens(token_ids, pos=p, last_only=False)
 
     def step(
         self,
@@ -1036,11 +1075,20 @@ class CpuFastDecodeRunner:
     def verify_tokens(
         self,
         token_ids: np.ndarray | Sequence[int] | torch.Tensor,
+        start_pos: int | None = None,
+        ancestor_mask: torch.Tensor | None = None,
+        *,
         pos: int | None = None,
-    ) -> np.ndarray:
+    ) -> Any:
         """Run a multi-token speculative verification batch returning all M logit rows."""
-        p = self.seq_len if pos is None else int(pos)
-        return self.forward_tokens(token_ids, pos=p, last_only=False)
+        _ = ancestor_mask
+        p_arg = start_pos if start_pos is not None else pos
+        p = self.seq_len if p_arg is None else int(p_arg)
+        out = self.forward_tokens(token_ids, pos=p, last_only=False)
+        if isinstance(token_ids, torch.Tensor):
+            t = torch.from_numpy(out)
+            return t.unsqueeze(0) if token_ids.ndim == 2 else t
+        return out
 
     def _argmax_row(self, row: np.ndarray) -> int:
         row_c = np.ascontiguousarray(row, dtype=np.float32)

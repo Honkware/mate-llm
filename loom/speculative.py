@@ -9,6 +9,7 @@ from array import array
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
+import json
 import math
 import threading
 import time
@@ -25,6 +26,7 @@ from ._hf_utils import (
     _infer_model_device,
     _resolve_cache_kwarg,
 )
+from ._protocols import EngineStepBackend, SpeculatorProtocol
 from ._sampling import (
     _IncrementalDetokenizer,
     _is_eos,
@@ -3837,20 +3839,1321 @@ class SpeculativeDecoder:
         }
 
 
+# ---------------------------------------------------------------------------
+# DICE Synchronized RNG (2611.27891), GaaD Zero-Logit Grammar Drafter
+# (2611.28349), CopyLoop Training-Free Looped Speculator (2610.38822),
+# and Unified EngineStepBackend + SpeculatorProtocol Driver.
+# ---------------------------------------------------------------------------
+
+
+def _dice_splitmix64_scalar(seed: int, idx: int) -> float:
+    """Deterministic SplitMix64 uniform draw in (0, 1), matching gdn_dice_u01 in loom_gdn.cu."""
+    mask64 = 0xFFFFFFFFFFFFFFFF
+    z = ((idx + seed) & mask64) ^ 0x517CC1B727220A95
+    z = ((z ^ (z >> 30)) * 0x1CE4E5B958476D1D) & mask64
+    z = ((z ^ (z >> 27)) * 0x2545F4914F6CDD1D) & mask64
+    z = z ^ (z >> 31)
+    return ((z & 0xFFFFFF) + 0.5) * (1.0 / 16777216.0)
+
+
+def _dice_splitmix64_vec(seed: int, n: int, device: torch.device) -> torch.Tensor:
+    """Vectorized SplitMix64 uniform draws in (0, 1) of length n (CPU & CUDA bit-identical)."""
+    idx = torch.arange(n, dtype=torch.int64, device=device)
+    z = (idx + int(seed)) ^ 0x517CC1B727220A95
+    z = (z ^ ((z >> 30) & 0x3FFFFFFFF)) * 0x1CE4E5B958476D1D
+    z = (z ^ ((z >> 27) & 0x1FFFFFFFFF)) * 0x2545F4914F6CDD1D
+    z = z ^ ((z >> 31) & 0x1FFFFFFFF)
+    mant = (z & 0xFFFFFF).to(torch.float32)
+    return (mant + 0.5) * (1.0 / 16777216.0)
+
+
+class DICESampler:
+    """DICE synchronized-RNG speculative sampler (2611.27891).
+
+    Pre-samples deterministic per-position (seed_k, u_k) draws shared between
+    drafter and verifier. Under Gumbel-Max coupling, both drafter and verifier
+    evaluate argmax_v(log p(v) + g_v(seed_k)), guaranteeing an exact unbiased
+    target distribution at any T > 0 with zero drafter retraining.
+    """
+
+    def __init__(self, base_seed: int = 42) -> None:
+        self.base_seed = int(base_seed)
+        self._step_counter = 0
+
+    def reset(self, base_seed: int | None = None) -> None:
+        if base_seed is not None:
+            self.base_seed = int(base_seed)
+        self._step_counter = 0
+
+    def next_seeds(self, n_positions: int) -> tuple[list[int], list[float]]:
+        """Pre-sample synchronized (seed_k, u_k) pairs for the next n_positions tokens."""
+        seeds, u_draws = self.pre_sample(n_positions, start_step=self._step_counter)
+        self._step_counter += max(0, int(n_positions))
+        return seeds, u_draws
+
+    def pre_sample(
+        self,
+        n_positions: int,
+        start_step: int = 0,
+    ) -> tuple[list[int], list[float]]:
+        """Derive deterministic per-position (seed_k, u_k) draws without mutating internal counter."""
+        mask63 = 0x7FFFFFFFFFFFFFFF
+        seeds: list[int] = []
+        u_draws: list[float] = []
+        for k in range(max(0, int(n_positions))):
+            pos = int(start_step) + k
+            raw = ((self.base_seed + 1) * 0x1CE4E5B958476D1D + (pos + 1) * 0x2545F4914F6CDD1D) & mask63
+            raw = (raw ^ (raw >> 29)) & mask63
+            seeds.append(int(raw))
+            u_draws.append(_dice_splitmix64_scalar(raw, -1))
+        return seeds, u_draws
+
+    def sample_from_probs(self, probs: torch.Tensor, seed: int) -> int:
+        """Exact Gumbel-Max draw from probability vector probs [V] using synchronized seed."""
+        p = probs.detach().to(dtype=torch.float32)
+        vocab = int(p.shape[-1])
+        u = _dice_splitmix64_vec(int(seed), vocab, p.device)
+        g = -torch.log(-torch.log(u))
+        scores = torch.where(p > 1e-30, torch.log(p.clamp_min(1e-30)) + g, -1e30 + g)
+        return int(torch.argmax(scores).item())
+
+    def sample_from_logits(
+        self,
+        logits: torch.Tensor,
+        seed: int,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        valid_vocab_size: int | None = None,
+    ) -> int:
+        """Sample token from logits [V] with synchronized Gumbel-Max noise (exact target distribution)."""
+        masked = _mask_padding_logits(logits.detach().to(dtype=torch.float32), valid_vocab_size)
+        if temperature <= 0.0:
+            return int(torch.argmax(masked).item())
+        if 0.0 < top_p < 1.0:
+            probs = _logits_to_probs(masked, temperature=temperature, top_p=top_p)
+            return self.sample_from_probs(probs, seed)
+        vocab = int(masked.shape[-1])
+        u = _dice_splitmix64_vec(int(seed), vocab, masked.device)
+        g = -torch.log(-torch.log(u))
+        return int(torch.argmax(masked / float(temperature) + g).item())
+
+    def verify_synchronized(
+        self,
+        target_logits: torch.Tensor,
+        draft_tokens: Sequence[int],
+        seeds: Sequence[int],
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        valid_vocab_size: int | None = None,
+    ) -> tuple[list[int], int, int]:
+        """Exact Gumbel-Max synchronized verification.
+
+        target_logits has shape [k + 1, V]. Returns (accepted_tokens, bonus_token, n_accepted).
+        Because every emitted token equals y_i = GumbelMax(p_i, seed_i), the marginal
+        distribution at every position is provably identical to p_i.
+        """
+        k = len(draft_tokens)
+        if int(target_logits.shape[0]) < k + 1:
+            raise ValueError(
+                f"target_logits length ({target_logits.shape[0]}) must be >= k + 1 ({k + 1})"
+            )
+        if len(seeds) < k + 1:
+            extra_seeds, _ = self.pre_sample(k + 1 - len(seeds), start_step=self._step_counter + len(seeds))
+            use_seeds = list(seeds) + extra_seeds
+        else:
+            use_seeds = list(seeds)
+
+        accepted: list[int] = []
+        for i in range(k):
+            y_i = self.sample_from_logits(
+                target_logits[i],
+                seed=use_seeds[i],
+                temperature=temperature,
+                top_p=top_p,
+                valid_vocab_size=valid_vocab_size,
+            )
+            if int(draft_tokens[i]) == y_i:
+                accepted.append(y_i)
+            else:
+                return accepted, y_i, len(accepted)
+
+        bonus = self.sample_from_logits(
+            target_logits[k],
+            seed=use_seeds[k],
+            temperature=temperature,
+            top_p=top_p,
+            valid_vocab_size=valid_vocab_size,
+        )
+        return accepted, bonus, k
+
+    def verify_coupled_rejection(
+        self,
+        target_probs: torch.Tensor,
+        draft_tokens: Sequence[int],
+        draft_probs: torch.Tensor,
+        seeds: Sequence[int],
+        u_draws: Sequence[float] | None = None,
+    ) -> tuple[list[int], int, int]:
+        """Exact maximal Leviathan/Chen rejection coupling using synchronized (seed_k, u_k)."""
+        k = len(draft_tokens)
+        p = target_probs.detach().to(dtype=torch.float32)
+        q = draft_probs.detach().to(dtype=torch.float32)
+        accepted: list[int] = []
+        for i in range(k):
+            d_i = int(draft_tokens[i])
+            p_d = float(p[i, d_i].item())
+            q_d = float(q[i, d_i].item())
+            u_i = float(u_draws[i]) if u_draws is not None else _dice_splitmix64_scalar(int(seeds[i]), -1)
+            if q_d > 0.0 and (u_i * q_d < p_d):
+                accepted.append(d_i)
+            else:
+                res = torch.clamp(p[i] - q[i], min=0.0)
+                rsum = float(res.sum().item())
+                dist = (res / rsum) if rsum > 1e-12 else (p[i] / p[i].sum().clamp_min(1e-12))
+                bonus = self.sample_from_probs(dist, int(seeds[i]) ^ 0x4B1D3F5A7C9E2013)
+                return accepted, bonus, len(accepted)
+        p_bonus = p[k] / p[k].sum().clamp_min(1e-12)
+        bonus_seed = int(seeds[k]) if len(seeds) > k else (int(seeds[-1]) ^ 0x3A5C7E91B2D4F608 if seeds else 1)
+        bonus = self.sample_from_probs(p_bonus, bonus_seed)
+        return accepted, bonus, k
+
+
+# ---------------------------------------------------------------------------
+# GaaD: Grammar-as-a-Drafter (2611.28349)
+# ---------------------------------------------------------------------------
+
+_JSON_STRING_CHARS = (
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-./:+=@!?()[]"
+)
+_DIGIT_CHARS = "0123456789"
+
+
+class _CharDFABuilder:
+    """Lightweight deterministic character-level automaton builder for JSON Schema / regex."""
+
+    def __init__(self) -> None:
+        self.transitions: dict[int, dict[str, int]] = {0: {}}
+        self.accept_states: set[int] = set()
+        self._next_id = 1
+
+    def new_state(self) -> int:
+        s = self._next_id
+        self._next_id += 1
+        self.transitions[s] = {}
+        return s
+
+    def add_edge(self, src: int, ch: str, dst: int) -> None:
+        self.transitions.setdefault(src, {})[ch] = dst
+
+    def add_literal(self, start: int, text: str, end: int | None = None) -> int:
+        cur = start
+        n = len(text)
+        for i, ch in enumerate(text):
+            existing = self.transitions.setdefault(cur, {}).get(ch)
+            if existing is not None and (i < n - 1 or end is None):
+                cur = existing
+            else:
+                nxt = end if (i == n - 1 and end is not None) else self.new_state()
+                self.add_edge(cur, ch, nxt)
+                cur = nxt
+        return cur
+
+    def add_trie(self, start: int, words: Sequence[str], end: int) -> None:
+        """Insert a finite set of words into the DFA deterministically leading to end."""
+        for word in words:
+            if not word:
+                continue
+            cur = start
+            for i, ch in enumerate(word):
+                if i == len(word) - 1:
+                    self.add_edge(cur, ch, end)
+                else:
+                    nxt = self.transitions.setdefault(cur, {}).get(ch)
+                    if nxt is None or nxt == end:
+                        nxt = self.new_state()
+                        self.add_edge(cur, ch, nxt)
+                    cur = nxt
+
+    def compile_json_schema(
+        self,
+        schema: Mapping[str, Any],
+        start: int,
+        end: int,
+        *,
+        follow_char: str | None = None,
+        follow_target: int | None = None,
+        max_string_len: int = 32,
+        max_num_digits: int = 8,
+        max_array_len: int = 4,
+    ) -> None:
+        """Compile a JSON Schema subset into deterministic character DFA edges."""
+        if "const" in schema:
+            lit = json.dumps(schema["const"], separators=(",", ":"))
+            cur = self.add_literal(start, lit, end if follow_char is None else None)
+            if follow_char is not None and follow_target is not None:
+                self.add_edge(cur, follow_char, follow_target)
+            return
+
+        if "enum" in schema:
+            lits = [json.dumps(v, separators=(",", ":")) for v in schema["enum"]]
+            if len(lits) == 1:
+                cur = self.add_literal(start, lits[0], end if follow_char is None else None)
+                if follow_char is not None and follow_target is not None:
+                    self.add_edge(cur, follow_char, follow_target)
+            else:
+                mid = end if follow_char is None else self.new_state()
+                self.add_trie(start, lits, mid)
+                if follow_char is not None and follow_target is not None:
+                    self.add_edge(mid, follow_char, follow_target)
+            return
+
+        stype = str(schema.get("type", "string"))
+
+        if stype == "null":
+            cur = self.add_literal(start, "null", end if follow_char is None else None)
+            if follow_char is not None and follow_target is not None:
+                self.add_edge(cur, follow_char, follow_target)
+            return
+
+        if stype == "boolean":
+            mid = end if follow_char is None else self.new_state()
+            self.add_trie(start, ("true", "false"), mid)
+            if follow_char is not None and follow_target is not None:
+                self.add_edge(mid, follow_char, follow_target)
+            return
+
+        if stype == "string":
+            open_q = self.new_state()
+            self.add_edge(start, '"', open_q)
+            close_target = end if follow_char is None else self.new_state()
+            # Bounded chain of string body states to prevent unbounded generation.
+            steps = max(1, int(max_string_len))
+            cur = open_q
+            for step_i in range(steps):
+                if step_i > 0:
+                    self.add_edge(cur, '"', close_target)
+                nxt = self.new_state() if step_i < steps - 1 else None
+                if nxt is not None:
+                    for ch in _JSON_STRING_CHARS:
+                        self.add_edge(cur, ch, nxt)
+                    cur = nxt
+                else:
+                    self.add_edge(cur, '"', close_target)
+            if follow_char is not None and follow_target is not None:
+                self.add_edge(close_target, follow_char, follow_target)
+            return
+
+        if stype in ("integer", "number"):
+            after_sign = self.new_state()
+            self.add_edge(start, "-", after_sign)
+            d_cap = max(1, int(max_num_digits))
+            d_states = [self.new_state() for _ in range(d_cap)]
+            for ch in _DIGIT_CHARS:
+                self.add_edge(start, ch, d_states[0])
+                self.add_edge(after_sign, ch, d_states[0])
+            for i in range(d_cap - 1):
+                for ch in _DIGIT_CHARS:
+                    self.add_edge(d_states[i], ch, d_states[i + 1])
+            frac_start: int | None = None
+            frac_states: list[int] = []
+            if stype == "number":
+                frac_start = self.new_state()
+                frac_states = [self.new_state(), self.new_state(), self.new_state()]
+                for ch in _DIGIT_CHARS:
+                    self.add_edge(frac_start, ch, frac_states[0])
+                for i in range(len(frac_states) - 1):
+                    for ch in _DIGIT_CHARS:
+                        self.add_edge(frac_states[i], ch, frac_states[i + 1])
+            for ds in d_states:
+                if frac_start is not None:
+                    self.add_edge(ds, ".", frac_start)
+                if follow_char is not None and follow_target is not None:
+                    self.add_edge(ds, follow_char, follow_target)
+                else:
+                    self.accept_states.add(ds)
+            for fs in frac_states:
+                if follow_char is not None and follow_target is not None:
+                    self.add_edge(fs, follow_char, follow_target)
+                else:
+                    self.accept_states.add(fs)
+            return
+
+        if stype == "array":
+            item_schema = schema.get("items", {"type": "string"})
+            open_b = self.new_state()
+            self.add_edge(start, "[", open_b)
+            close_target = end if follow_char is None else self.new_state()
+            n_items = max(1, int(max_array_len))
+            cur = open_b
+            for i in range(n_items):
+                if i == n_items - 1:
+                    self.compile_json_schema(
+                        item_schema,
+                        cur,
+                        close_target,
+                        follow_char="]",
+                        follow_target=close_target,
+                        max_string_len=max_string_len,
+                        max_num_digits=max_num_digits,
+                        max_array_len=max_array_len,
+                    )
+                else:
+                    nxt = self.new_state()
+                    self.compile_json_schema(
+                        item_schema,
+                        cur,
+                        close_target,
+                        follow_char=",",
+                        follow_target=nxt,
+                        max_string_len=max_string_len,
+                        max_num_digits=max_num_digits,
+                        max_array_len=max_array_len,
+                    )
+                    cur = nxt
+            if follow_char is not None and follow_target is not None:
+                self.add_edge(close_target, follow_char, follow_target)
+            return
+
+        if stype == "object":
+            props: Mapping[str, Any] = schema.get("properties", {})
+            req = list(schema.get("required", []))
+            ordered_keys = [k for k in req if k in props] + [k for k in props if k not in req]
+            close_target = end if follow_char is None else self.new_state()
+            if not ordered_keys:
+                self.add_literal(start, "{}", close_target)
+                if follow_char is not None and follow_target is not None:
+                    self.add_edge(close_target, follow_char, follow_target)
+                return
+
+            cur = self.add_literal(start, "{")
+            for i, key in enumerate(ordered_keys):
+                val_start = self.add_literal(cur, f'"{key}":')
+                is_last = i == len(ordered_keys) - 1
+                f_char = "}" if is_last else ","
+                f_dst = close_target if is_last else self.new_state()
+                self.compile_json_schema(
+                    props[key],
+                    val_start,
+                    f_dst,
+                    follow_char=f_char,
+                    follow_target=f_dst,
+                    max_string_len=max_string_len,
+                    max_num_digits=max_num_digits,
+                    max_array_len=max_array_len,
+                )
+                cur = f_dst
+            if follow_char is not None and follow_target is not None:
+                self.add_edge(close_target, follow_char, follow_target)
+            return
+
+        raise ValueError(f"unsupported JSON schema type {stype!r}")
+
+
+def _compile_simple_regex_dfa(pattern: str) -> tuple[dict[int, dict[str, int]], int, set[int]]:
+    """Compile a practical regex subset (literals, char classes [...], \\d/\\w, ?, *, +, |) to a char DFA."""
+    # Parse into NFA via Thompson construction, then subset-construct into a clean DFA.
+    nfa_eps: dict[int, set[int]] = {}
+    nfa_ch: dict[int, dict[str, set[int]]] = {}
+    nid = [0]
+
+    def new_n() -> int:
+        s = nid[0]
+        nid[0] += 1
+        nfa_eps[s] = set()
+        nfa_ch[s] = {}
+        return s
+
+    def add_eps(a: int, b: int) -> None:
+        nfa_eps[a].add(b)
+
+    def add_ch(a: int, ch: str, b: int) -> None:
+        nfa_ch[a].setdefault(ch, set()).add(b)
+
+    pos = [0]
+    n = len(pattern)
+
+    def parse_alt() -> tuple[int, int]:
+        parts = [parse_concat()]
+        while pos[0] < n and pattern[pos[0]] == "|":
+            pos[0] += 1
+            parts.append(parse_concat())
+        if len(parts) == 1:
+            return parts[0]
+        s, e = new_n(), new_n()
+        for ps, pe in parts:
+            add_eps(s, ps)
+            add_eps(pe, e)
+        return s, e
+
+    def parse_concat() -> tuple[int, int]:
+        items: list[tuple[int, int]] = []
+        while pos[0] < n and pattern[pos[0]] not in "|)":
+            items.append(parse_repeat())
+        if not items:
+            s = new_n()
+            return s, s
+        s, e = items[0]
+        for ns, ne in items[1:]:
+            add_eps(e, ns)
+            e = ne
+        return s, e
+
+    def parse_repeat() -> tuple[int, int]:
+        s, e = parse_atom()
+        while pos[0] < n and pattern[pos[0]] in "*+?":
+            op = pattern[pos[0]]
+            pos[0] += 1
+            ns, ne = new_n(), new_n()
+            if op == "*":
+                add_eps(ns, s)
+                add_eps(ns, ne)
+                add_eps(e, s)
+                add_eps(e, ne)
+            elif op == "+":
+                add_eps(ns, s)
+                add_eps(e, s)
+                add_eps(e, ne)
+            else:  # '?'
+                add_eps(ns, s)
+                add_eps(ns, ne)
+                add_eps(e, ne)
+            s, e = ns, ne
+        return s, e
+
+    def parse_atom() -> tuple[int, int]:
+        ch = pattern[pos[0]]
+        if ch == "(":
+            pos[0] += 1
+            s, e = parse_alt()
+            if pos[0] < n and pattern[pos[0]] == ")":
+                pos[0] += 1
+            return s, e
+        if ch == "[":
+            pos[0] += 1
+            chars: list[str] = []
+            while pos[0] < n and pattern[pos[0]] != "]":
+                c0 = pattern[pos[0]]
+                if pos[0] + 2 < n and pattern[pos[0] + 1] == "-" and pattern[pos[0] + 2] != "]":
+                    c1 = pattern[pos[0] + 2]
+                    chars.extend(chr(code) for code in range(ord(c0), ord(c1) + 1))
+                    pos[0] += 3
+                else:
+                    chars.append(c0)
+                    pos[0] += 1
+            if pos[0] < n and pattern[pos[0]] == "]":
+                pos[0] += 1
+            s, e = new_n(), new_n()
+            for c in chars:
+                add_ch(s, c, e)
+            return s, e
+        if ch == "\\" and pos[0] + 1 < n:
+            pos[0] += 1
+            esc = pattern[pos[0]]
+            pos[0] += 1
+            s, e = new_n(), new_n()
+            if esc == "d":
+                for c in _DIGIT_CHARS:
+                    add_ch(s, c, e)
+            elif esc == "w":
+                for c in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_":
+                    add_ch(s, c, e)
+            elif esc == "s":
+                add_ch(s, " ", e)
+            else:
+                add_ch(s, esc, e)
+            return s, e
+        pos[0] += 1
+        s, e = new_n(), new_n()
+        if ch == ".":
+            for c in _JSON_STRING_CHARS:
+                add_ch(s, c, e)
+        else:
+            add_ch(s, ch, e)
+        return s, e
+
+    nfa_start, nfa_accept = parse_alt()
+
+    def eps_closure(states: set[int]) -> frozenset[int]:
+        stack = list(states)
+        seen = set(states)
+        while stack:
+            cur = stack.pop()
+            for nxt in nfa_eps[cur]:
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        return frozenset(seen)
+
+    start_set = eps_closure({nfa_start})
+    dfa_ids: dict[frozenset[int], int] = {start_set: 0}
+    dfa_trans: dict[int, dict[str, int]] = {0: {}}
+    dfa_accept: set[int] = set()
+    if nfa_accept in start_set:
+        dfa_accept.add(0)
+    queue: deque[frozenset[int]] = deque([start_set])
+    while queue:
+        cur_set = queue.popleft()
+        cur_id = dfa_ids[cur_set]
+        by_char: dict[str, set[int]] = {}
+        for ns in cur_set:
+            for ch, dsts in nfa_ch[ns].items():
+                by_char.setdefault(ch, set()).update(dsts)
+        for ch, dsts in by_char.items():
+            nxt_set = eps_closure(dsts)
+            nxt_id = dfa_ids.get(nxt_set)
+            if nxt_id is None:
+                nxt_id = len(dfa_ids)
+                dfa_ids[nxt_set] = nxt_id
+                dfa_trans[nxt_id] = {}
+                if nfa_accept in nxt_set:
+                    dfa_accept.add(nxt_id)
+                queue.append(nxt_set)
+            dfa_trans[cur_id][ch] = nxt_id
+    return dfa_trans, 0, dfa_accept
+
+
+class GaaDGrammarDrafter:
+    """Grammar-as-a-Drafter (2611.28349) zero-logit speculative drafter.
+
+    Tracks an incremental JSON/regex/FSM automaton, detects deterministic
+    single-valid-token / canonical forced spans, and emits them as zero-logit
+    speculative drafts. Composes cleanly with SuffixSpeculator, NativeMTPDrafter,
+    DFlash2Drafter, or CopyLoopSpeculator via SpeculatorProtocol.
+    """
+
+    def __init__(
+        self,
+        transitions: Mapping[int, Mapping[str, int]],
+        start_state: int,
+        accept_states: set[int],
+        tokenizer: Any,
+        *,
+        gaad_mode: str = "verify",
+        fallback_speculator: SpeculatorProtocol | None = None,
+        vocab_size: int | None = None,
+        eos_token_id: int | None = None,
+    ) -> None:
+        if gaad_mode not in ("verify", "fast_accept"):
+            raise ValueError(f"gaad_mode must be 'verify' or 'fast_accept', got {gaad_mode!r}")
+        self.transitions: dict[int, dict[str, int]] = {
+            int(s): dict(edges) for s, edges in transitions.items()
+        }
+        self.start_state = int(start_state)
+        self.accept_states = {int(s) for s in accept_states}
+        self.tokenizer = tokenizer
+        self.gaad_mode = gaad_mode
+        self.fallback_speculator = fallback_speculator
+        self.eos_token_id = (
+            eos_token_id
+            if eos_token_id is not None
+            else getattr(tokenizer, "eos_token_id", None)
+        )
+
+        # Build compact piece <-> token_id index once at construction.
+        self._id_to_piece: dict[int, str] = {}
+        self._piece_to_id: dict[str, int] = {}
+        self._max_piece_len: int = 1
+        self._build_vocab_index(vocab_size)
+
+        self._state: int = self.start_state
+        self._state_history: list[int] = [self.start_state]
+        self._allowed_cache: dict[int, list[int]] = {}
+        self._emitted_text: list[str] = []
+        self._prompt_observed: bool = False
+
+    def _build_vocab_index(self, vocab_size: int | None) -> None:
+        v_sz = vocab_size
+        if v_sz is None:
+            v_sz = getattr(self.tokenizer, "vocab_size", None)
+        if v_sz is None and hasattr(self.tokenizer, "get_vocab"):
+            v_sz = len(self.tokenizer.get_vocab())
+        if v_sz is None:
+            raise ValueError("unable to infer vocab_size from tokenizer")
+        self.vocab_size = int(v_sz)
+
+        for tid in range(self.vocab_size):
+            if self.eos_token_id is not None and tid == int(self.eos_token_id):
+                continue
+            try:
+                piece = self.tokenizer.decode([tid], skip_special_tokens=True)
+            except TypeError:
+                piece = self.tokenizer.decode([tid])
+            if not piece:
+                continue
+            self._id_to_piece[tid] = piece
+            if piece not in self._piece_to_id:
+                self._piece_to_id[piece] = tid
+            if len(piece) > self._max_piece_len:
+                self._max_piece_len = len(piece)
+
+    @classmethod
+    def from_fsm(
+        cls,
+        transitions: Mapping[int, Mapping[str, int]],
+        start_state: int,
+        accept_states: set[int],
+        tokenizer: Any,
+        *,
+        gaad_mode: str = "verify",
+        fallback_speculator: SpeculatorProtocol | None = None,
+        vocab_size: int | None = None,
+        eos_token_id: int | None = None,
+    ) -> GaaDGrammarDrafter:
+        return cls(
+            transitions=transitions,
+            start_state=start_state,
+            accept_states=accept_states,
+            tokenizer=tokenizer,
+            gaad_mode=gaad_mode,
+            fallback_speculator=fallback_speculator,
+            vocab_size=vocab_size,
+            eos_token_id=eos_token_id,
+        )
+
+    @classmethod
+    def from_json_schema(
+        cls,
+        schema: Mapping[str, Any],
+        tokenizer: Any,
+        *,
+        gaad_mode: str = "verify",
+        fallback_speculator: SpeculatorProtocol | None = None,
+        max_string_len: int = 32,
+        max_num_digits: int = 8,
+        max_array_len: int = 4,
+        vocab_size: int | None = None,
+        eos_token_id: int | None = None,
+    ) -> GaaDGrammarDrafter:
+        builder = _CharDFABuilder()
+        end_s = builder.new_state()
+        builder.accept_states.add(end_s)
+        builder.compile_json_schema(
+            schema,
+            start=0,
+            end=end_s,
+            max_string_len=max_string_len,
+            max_num_digits=max_num_digits,
+            max_array_len=max_array_len,
+        )
+        return cls(
+            transitions=builder.transitions,
+            start_state=0,
+            accept_states=builder.accept_states,
+            tokenizer=tokenizer,
+            gaad_mode=gaad_mode,
+            fallback_speculator=fallback_speculator,
+            vocab_size=vocab_size,
+            eos_token_id=eos_token_id,
+        )
+
+    @classmethod
+    def from_regex(
+        cls,
+        pattern: str,
+        tokenizer: Any,
+        *,
+        gaad_mode: str = "verify",
+        fallback_speculator: SpeculatorProtocol | None = None,
+        vocab_size: int | None = None,
+        eos_token_id: int | None = None,
+    ) -> GaaDGrammarDrafter:
+        trans, start, accept = _compile_simple_regex_dfa(pattern)
+        return cls(
+            transitions=trans,
+            start_state=start,
+            accept_states=accept,
+            tokenizer=tokenizer,
+            gaad_mode=gaad_mode,
+            fallback_speculator=fallback_speculator,
+            vocab_size=vocab_size,
+            eos_token_id=eos_token_id,
+        )
+
+    @property
+    def is_complete(self) -> bool:
+        return self._state in self.accept_states and not self.transitions.get(self._state)
+
+    @property
+    def is_accepting(self) -> bool:
+        return self._state in self.accept_states
+
+    def _step_string(self, state: int, text: str) -> int | None:
+        cur = state
+        for ch in text:
+            nxt = self.transitions.get(cur, {}).get(ch)
+            if nxt is None:
+                return None
+            cur = nxt
+        return cur
+
+    def reset(self) -> None:
+        self._state = self.start_state
+        self._state_history = [self.start_state]
+        self._emitted_text = []
+        self._prompt_observed = False
+        if self.fallback_speculator is not None:
+            self.fallback_speculator.reset()
+
+    def observe_prompt(self, prompt_ids: Sequence[int]) -> None:
+        """Feed prompt tokens to the fallback speculator without advancing the output grammar."""
+        self._prompt_observed = True
+        if self.fallback_speculator is not None:
+            self.fallback_speculator.observe_tokens(prompt_ids)
+
+    def observe_tokens(
+        self,
+        token_ids: Sequence[int],
+        hidden: torch.Tensor | None = None,
+    ) -> None:
+        """Advance the incremental grammar state across committed generated tokens."""
+        for tid in token_ids:
+            tid_i = int(tid)
+            if self.eos_token_id is not None and tid_i == int(self.eos_token_id):
+                continue
+            piece = self._id_to_piece.get(tid_i, "")
+            if not piece:
+                continue
+            nxt = self._step_string(self._state, piece)
+            if nxt is not None:
+                self._state = nxt
+                self._state_history.append(nxt)
+                self._emitted_text.append(piece)
+        if self.fallback_speculator is not None:
+            self.fallback_speculator.observe_tokens(token_ids, hidden=hidden)
+
+    def forced_span(self, max_chars: int = 128) -> str:
+        """Collect the longest deterministic single-transition forced character span from current state."""
+        cur = self._state
+        chars: list[str] = []
+        while len(chars) < max_chars:
+            edges = self.transitions.get(cur, {})
+            if len(edges) != 1 or cur in self.accept_states:
+                break
+            ch, nxt = next(iter(edges.items()))
+            chars.append(ch)
+            cur = nxt
+        return "".join(chars)
+
+    def _tokenize_forced_span(self, span: str, max_k: int) -> list[int]:
+        """Greedily tokenize forced span into canonical valid token IDs (zero logits)."""
+        if not span or max_k <= 0:
+            return []
+        tokens: list[int] = []
+        idx = 0
+        n = len(span)
+        cur_state = self._state
+        while idx < n and len(tokens) < max_k:
+            matched_tid: int | None = None
+            matched_len = 0
+            upper = min(self._max_piece_len, n - idx)
+            for length in range(upper, 0, -1):
+                cand = span[idx : idx + length]
+                tid = self._piece_to_id.get(cand)
+                if tid is not None:
+                    nxt = self._step_string(cur_state, cand)
+                    if nxt is not None:
+                        matched_tid = tid
+                        matched_len = length
+                        cur_state = nxt
+                        break
+            if matched_tid is None:
+                break
+            tokens.append(matched_tid)
+            idx += matched_len
+        return tokens
+
+    def allowed_token_ids(self, state: int | None = None) -> list[int]:
+        """Return all token IDs valid from the given (or current) FSM state."""
+        st = self._state if state is None else int(state)
+        cached = self._allowed_cache.get(st)
+        if cached is not None:
+            return cached
+        allowed: list[int] = []
+        if st in self.accept_states and self.eos_token_id is not None:
+            allowed.append(int(self.eos_token_id))
+        edges = self.transitions.get(st, {})
+        if edges:
+            valid_first = set(edges.keys())
+            for tid, piece in self._id_to_piece.items():
+                if piece[0] in valid_first and self._step_string(st, piece) is not None:
+                    allowed.append(tid)
+        self._allowed_cache[st] = allowed
+        return allowed
+
+    def apply_logit_mask(self, logits: torch.Tensor, state: int | None = None) -> torch.Tensor:
+        """Mask out grammar-invalid token logits in-place on a cloned [V] or [..., V] tensor."""
+        allowed = self.allowed_token_ids(state=state)
+        if not allowed:
+            return logits
+        masked = torch.full_like(logits, float("-inf"))
+        idx_t = torch.tensor(allowed, dtype=torch.long, device=logits.device)
+        idx_t = idx_t[(idx_t >= 0) & (idx_t < logits.shape[-1])]
+        if idx_t.numel() == 0:
+            return logits
+        masked[..., idx_t] = logits[..., idx_t]
+        return masked
+
+    def propose(
+        self,
+        last_token: int,
+        max_k: int,
+        hidden: torch.Tensor | None = None,
+        dice_seed: int | None = None,
+    ) -> tuple[list[int], dict[str, Any]]:
+        """Emit zero-logit deterministic grammar span drafts, or filtered fallback drafts."""
+        if max_k <= 0 or self.is_complete:
+            return [], {"source": "gaad", "fast_accept": False}
+
+        span = self.forced_span(max_chars=max_k * max(1, self._max_piece_len))
+        if span:
+            draft = self._tokenize_forced_span(span, max_k=max_k)
+            if draft:
+                return draft, {
+                    "source": "gaad",
+                    "forced_span": span,
+                    "fast_accept": (self.gaad_mode == "fast_accept"),
+                    "gaad_mode": self.gaad_mode,
+                }
+
+        # Non-deterministic branch point: compose with fallback speculator and filter to grammar-valid prefix.
+        if self.fallback_speculator is not None:
+            fb_draft, fb_meta = self.fallback_speculator.propose(
+                last_token, max_k, hidden=hidden, dice_seed=dice_seed
+            )
+            valid_prefix: list[int] = []
+            sim_state = self._state
+            for tok in fb_draft:
+                piece = self._id_to_piece.get(int(tok), "")
+                if not piece:
+                    break
+                nxt = self._step_string(sim_state, piece)
+                if nxt is None:
+                    break
+                valid_prefix.append(int(tok))
+                sim_state = nxt
+            if valid_prefix:
+                return valid_prefix, {
+                    "source": "gaad_fallback",
+                    "fast_accept": False,
+                    "fallback_meta": fb_meta,
+                }
+
+        return [], {"source": "gaad", "fast_accept": False}
+
+    def on_verify(self, accepted_count: int, new_seq_len: int) -> None:
+        if self.fallback_speculator is not None:
+            self.fallback_speculator.on_verify(accepted_count, new_seq_len)
+
+
+# ---------------------------------------------------------------------------
+# CopyLoop: Training-Free Looped Speculator (2610.38822)
+# ---------------------------------------------------------------------------
+
+
+class CopyLoopSpeculator:
+    """Zero-retraining context-copy + shallow-loop screening drafter (2610.38822).
+
+    Designed for looped transformers (Inkling-2-Mini, Ouro, Huginn). Stage 1
+    extracts candidate continuations via suffix context copying; Stage 2 screens
+    candidates (or drafts directly when no suffix hits) using a shallow-loop
+    early-exit forward pass with zero learned adapter weights.
+    """
+
+    def __init__(
+        self,
+        shallow_logits_fn: Callable[[int, torch.Tensor | None], torch.Tensor] | None = None,
+        *,
+        min_match_len: int = 2,
+        max_verify_len: int = 8,
+        screen_threshold: float = 0.05,
+        shallow_draft_k: int = 2,
+        dice_sampler: DICESampler | None = None,
+    ) -> None:
+        self.shallow_logits_fn = shallow_logits_fn
+        self.screen_threshold = float(screen_threshold)
+        self.shallow_draft_k = max(1, int(shallow_draft_k))
+        self.dice_sampler = dice_sampler
+        self._suffix = SuffixSpeculator(
+            min_match_len=min_match_len,
+            max_verify_len=max_verify_len,
+            enable_session_memory=True,
+        )
+        self._context: list[int] = []
+        self._ema_accept: float = 2.0
+
+    def reset(self) -> None:
+        self._suffix.reset_request(commit_to_session=False)
+        self._context = []
+        self._ema_accept = 2.0
+
+    def observe_tokens(
+        self,
+        token_ids: Sequence[int],
+        hidden: torch.Tensor | None = None,
+    ) -> None:
+        del hidden
+        ids = [int(t) for t in token_ids]
+        if not ids:
+            return
+        self._context.extend(ids)
+        self._suffix.update(ids)
+
+    def propose(
+        self,
+        last_token: int,
+        max_k: int,
+        hidden: torch.Tensor | None = None,
+        dice_seed: int | None = None,
+    ) -> tuple[list[int], dict[str, Any]]:
+        if max_k <= 0:
+            return [], {"source": "copyloop"}
+
+        # Stage 1: Context-copy candidate extraction.
+        copy_cands = self._suffix.propose(self._context, max_draft=int(max_k))
+
+        # Stage 2: Optional shallow-loop probability screening / fallback drafting.
+        if self.shallow_logits_fn is not None:
+            shallow_logits = self.shallow_logits_fn(int(last_token), hidden)
+            if shallow_logits.ndim > 1:
+                shallow_logits = shallow_logits.reshape(-1)
+            probs = torch.softmax(shallow_logits.detach().to(torch.float32), dim=-1)
+            if copy_cands:
+                # Screen the leading copy candidate against shallow-loop confidence.
+                first_cand = int(copy_cands[0])
+                p0 = float(probs[first_cand].item()) if 0 <= first_cand < probs.shape[-1] else 0.0
+                if p0 >= self.screen_threshold:
+                    return copy_cands, {"source": "copyloop_copy", "shallow_p0": p0}
+                # Low-confidence copy rejected by shallow-loop screen -> emit shallow top token.
+                tok = (
+                    self.dice_sampler.sample_from_probs(probs, dice_seed)
+                    if (self.dice_sampler is not None and dice_seed is not None)
+                    else int(torch.argmax(probs).item())
+                )
+                return [tok], {"source": "copyloop_screen_override", "shallow_p0": p0}
+            # No suffix hit -> shallow-loop zero-retraining draft.
+            tok = (
+                self.dice_sampler.sample_from_probs(probs, dice_seed)
+                if (self.dice_sampler is not None and dice_seed is not None)
+                else int(torch.argmax(probs).item())
+            )
+            return [tok], {"source": "copyloop_shallow"}
+
+        if copy_cands:
+            return copy_cands, {"source": "copyloop_copy"}
+        return [], {"source": "copyloop_none"}
+
+    def on_verify(self, accepted_count: int, new_seq_len: int) -> None:
+        del new_seq_len
+        self._ema_accept = 0.8 * self._ema_accept + 0.2 * float(accepted_count)
+
+
+# ---------------------------------------------------------------------------
+# Unified SpeculatorProtocol Adapter & EngineStepBackend Driver
+# ---------------------------------------------------------------------------
+
+
+class SuffixProtocolSpeculator:
+    """SpeculatorProtocol-compliant adapter wrapping SuffixSpeculator."""
+
+    def __init__(
+        self,
+        suffix: SuffixSpeculator | None = None,
+        *,
+        min_match_len: int = 2,
+        max_ngram: int = 32,
+        max_verify_len: int = 8,
+        enable_session_memory: bool = True,
+        alpha: float = 1.5,
+    ) -> None:
+        self.suffix = suffix or SuffixSpeculator(
+            min_match_len=min_match_len,
+            max_ngram=max_ngram,
+            max_verify_len=max_verify_len,
+            enable_session_memory=enable_session_memory,
+        )
+        self.alpha = float(alpha)
+        self._context: list[int] = []
+
+    def reset(self) -> None:
+        self.suffix.reset_request(commit_to_session=False)
+        self._context = []
+
+    def observe_tokens(
+        self,
+        token_ids: Sequence[int],
+        hidden: torch.Tensor | None = None,
+    ) -> None:
+        del hidden
+        ids = [int(t) for t in token_ids]
+        if not ids:
+            return
+        self._context.extend(ids)
+        self.suffix.update(ids)
+
+    def propose(
+        self,
+        last_token: int,
+        max_k: int,
+        hidden: torch.Tensor | None = None,
+        dice_seed: int | None = None,
+    ) -> tuple[list[int], dict[str, Any]]:
+        del last_token, hidden, dice_seed
+        draft = self.suffix.propose(self._context, max_draft=int(max_k), alpha=self.alpha)
+        return draft, {"source": "suffix"}
+
+    def on_verify(self, accepted_count: int, new_seq_len: int) -> None:
+        del accepted_count, new_seq_len
+
+
+class SpeculativeEngineDriver:
+    """Unified speculative driver executing ANY SpeculatorProtocol over ANY EngineStepBackend.
+
+    Supports FastDecodeRunner, HybridFastDecodeRunner, and CpuFastDecodeRunner
+    with optional DICESampler (exact unbiased T > 0) and GaaDGrammarDrafter
+    (100% schema-valid constrained drafting in 'verify' or 'fast_accept' mode).
+    """
+
+    def __init__(
+        self,
+        backend: EngineStepBackend,
+        speculator: SpeculatorProtocol,
+        *,
+        dice_sampler: DICESampler | None = None,
+        tokenizer: Any = None,
+        max_draft_tokens: int = 6,
+    ) -> None:
+        self.backend = backend
+        self.speculator = speculator
+        self.dice_sampler = dice_sampler
+        self.tokenizer = tokenizer
+        self.max_draft_tokens = max(1, int(max_draft_tokens))
+
+    def generate(
+        self,
+        prompt_ids: torch.Tensor | Sequence[int],
+        max_new_tokens: int = 64,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+    ) -> dict[str, Any]:
+        if isinstance(prompt_ids, torch.Tensor):
+            ids = prompt_ids.to(dtype=torch.long)
+            if ids.ndim == 1:
+                ids = ids.unsqueeze(0)
+        else:
+            ids = torch.tensor([list(prompt_ids)], dtype=torch.long)
+
+        prompt_list = [int(t) for t in ids[0].detach().cpu().tolist()]
+        cur_pos = len(prompt_list)
+        eos_id = getattr(self.tokenizer, "eos_token_id", None) if self.tokenizer is not None else None
+        is_gaad = isinstance(self.speculator, GaaDGrammarDrafter)
+
+        self.speculator.reset()
+        if self.dice_sampler is not None:
+            self.dice_sampler.reset()
+        if is_gaad:
+            assert isinstance(self.speculator, GaaDGrammarDrafter)
+            self.speculator.observe_prompt(prompt_list)
+        else:
+            self.speculator.observe_tokens(prompt_list)
+
+        prefill_logits = self.backend.prefill(ids)
+        first_logits = prefill_logits[0]
+        if is_gaad:
+            assert isinstance(self.speculator, GaaDGrammarDrafter)
+            first_logits = self.speculator.apply_logit_mask(first_logits)
+
+        if temperature <= 0.0:
+            first_tok = int(torch.argmax(first_logits).item())
+        elif self.dice_sampler is not None:
+            seeds, _ = self.dice_sampler.next_seeds(1)
+            first_tok = self.dice_sampler.sample_from_logits(
+                first_logits, seeds[0], temperature=temperature, top_p=top_p
+            )
+        else:
+            first_tok = _sample_next_token(first_logits, temperature, top_p)
+
+        generated: list[int] = []
+        if not _is_eos(first_tok, eos_id):
+            generated.append(first_tok)
+            self.speculator.observe_tokens([first_tok])
+        else:
+            return {
+                "token_ids": [],
+                "text": "",
+                "drafted_tokens": 0,
+                "accepted_tokens": 0,
+                "verify_steps": 0,
+                "mean_accepted_length": 0.0,
+            }
+
+        pending_tok = first_tok
+        drafted_total = 0
+        accepted_total = 0
+        verify_steps = 0
+        m1_steps = 0
+
+        while len(generated) < max_new_tokens:
+            if is_gaad and isinstance(self.speculator, GaaDGrammarDrafter) and self.speculator.is_complete:
+                break
+            remaining = max_new_tokens - len(generated)
+            budget = min(self.max_draft_tokens, remaining - 1, 15)
+            seeds_step: list[int] = []
+            if self.dice_sampler is not None and temperature > 0.0:
+                seeds_step, _ = self.dice_sampler.next_seeds(max(1, budget + 1))
+            dice_seed_0 = seeds_step[0] if seeds_step else None
+            draft, meta = (
+                self.speculator.propose(pending_tok, budget, dice_seed=dice_seed_0)
+                if budget >= 1
+                else ([], None)
+            )
+
+            if not draft:
+                step_logits = self.backend.decode_one(
+                    torch.tensor([[pending_tok]], dtype=torch.long), cur_pos
+                )[0]
+                cur_pos += 1
+                m1_steps += 1
+                if is_gaad:
+                    assert isinstance(self.speculator, GaaDGrammarDrafter)
+                    step_logits = self.speculator.apply_logit_mask(step_logits)
+                if temperature <= 0.0:
+                    nxt = int(torch.argmax(step_logits).item())
+                elif self.dice_sampler is not None:
+                    sd = seeds_step[0] if seeds_step else self.dice_sampler.next_seeds(1)[0][0]
+                    nxt = self.dice_sampler.sample_from_logits(
+                        step_logits, sd, temperature=temperature, top_p=top_p
+                    )
+                else:
+                    nxt = _sample_next_token(step_logits, temperature, top_p)
+                if _is_eos(nxt, eos_id):
+                    break
+                generated.append(nxt)
+                self.speculator.observe_tokens([nxt])
+                pending_tok = nxt
+                continue
+
+            k = len(draft)
+            verify_ids = torch.tensor([[pending_tok, *draft]], dtype=torch.long)
+            v_logits = self.backend.verify_tokens(verify_ids, start_pos=cur_pos)[0]
+            verify_steps += 1
+            drafted_total += k
+
+            # Apply incremental grammar masks across verified positions when GaaD is active.
+            if is_gaad:
+                assert isinstance(self.speculator, GaaDGrammarDrafter)
+                masked_rows: list[torch.Tensor] = []
+                sim_state = self.speculator._state
+                for pos_i in range(k + 1):
+                    masked_rows.append(self.speculator.apply_logit_mask(v_logits[pos_i], state=sim_state))
+                    if pos_i < k:
+                        piece = self.speculator._id_to_piece.get(int(draft[pos_i]), "")
+                        nxt_st = self.speculator._step_string(sim_state, piece) if piece else None
+                        if nxt_st is not None:
+                            sim_state = nxt_st
+                v_logits = torch.stack(masked_rows, dim=0)
+
+            fast_accept = isinstance(meta, dict) and bool(meta.get("fast_accept", False))
+            if fast_accept:
+                n_acc = k
+                if temperature <= 0.0:
+                    bonus = int(torch.argmax(v_logits[k]).item())
+                elif self.dice_sampler is not None:
+                    bonus = self.dice_sampler.sample_from_logits(
+                        v_logits[k], seeds_step[k], temperature=temperature, top_p=top_p
+                    )
+                else:
+                    bonus = _sample_next_token(v_logits[k], temperature, top_p)
+            elif temperature <= 0.0:
+                draft_t = torch.tensor(draft, dtype=torch.long, device=v_logits.device)
+                n_acc_t, bonus_t, _ = verify_greedy_vectorized(v_logits, draft_t)
+                n_acc = int(n_acc_t.item())
+                bonus = int(bonus_t.item())
+            elif self.dice_sampler is not None:
+                _, bonus, n_acc = self.dice_sampler.verify_synchronized(
+                    v_logits, draft, seeds_step, temperature=temperature, top_p=top_p
+                )
+            else:
+                n_acc = 0
+                bonus = -1
+                for i in range(k):
+                    p_i = _logits_to_probs(v_logits[i], temperature, top_p)
+                    r = float(torch.rand((), device=p_i.device).item())
+                    if r < float(p_i[draft[i]].item()):
+                        n_acc += 1
+                    else:
+                        res = p_i.clone()
+                        res[draft[i]] = 0.0
+                        rsum = float(res.sum().item())
+                        bonus = (
+                            int(torch.multinomial(res / rsum, 1).item())
+                            if rsum > 1e-12
+                            else draft[i]
+                        )
+                        break
+                if bonus < 0:
+                    bonus = _sample_next_token(v_logits[k], temperature, top_p)
+
+            accepted_total += n_acc
+            new_pos = cur_pos + 1 + n_acc
+            self.backend.crop(new_pos)
+            cur_pos = new_pos
+            self.speculator.on_verify(n_acc, new_pos)
+
+            emitted = list(draft[:n_acc]) + [bonus]
+            committed: list[int] = []
+            stopped = False
+            for tok in emitted:
+                if _is_eos(tok, eos_id):
+                    stopped = True
+                    break
+                generated.append(tok)
+                committed.append(tok)
+                if len(generated) >= max_new_tokens:
+                    stopped = True
+                    break
+            if committed:
+                self.speculator.observe_tokens(committed)
+            if stopped:
+                break
+            pending_tok = bonus
+
+        text = ""
+        if self.tokenizer is not None:
+            try:
+                text = self.tokenizer.decode(generated, skip_special_tokens=True)
+            except TypeError:
+                text = self.tokenizer.decode(generated)
+        total_rounds = verify_steps + m1_steps
+        return {
+            "token_ids": generated,
+            "text": text,
+            "drafted_tokens": drafted_total,
+            "accepted_tokens": accepted_total,
+            "verify_steps": verify_steps,
+            "m1_steps": m1_steps,
+            "mean_accepted_length": (len(generated) / total_rounds) if total_rounds > 0 else 0.0,
+        }
+
+
 __all__ = [
     "BilinearPathSelector",
+    "CopyLoopSpeculator",
     "DFlash2Config",
     "DFlash2DraftBlock",
     "DFlash2Drafter",
+    "DICESampler",
     "DSparkBucketScheduler",
     "DynamicDepthwiseConv2Tap",
     "FRSpecVocabHead",
     "FeatureSink",
+    "GaaDGrammarDrafter",
     "NativeMTPDrafter",
     "SpeculativeChunk",
     "SpeculativeConfig",
     "SpeculativeDecoder",
+    "SpeculativeEngineDriver",
     "SpeculativeStats",
+    "SuffixProtocolSpeculator",
     "SuffixSpeculator",
     "profile_sps",
     "verify_greedy_vectorized",
