@@ -1,0 +1,1104 @@
+"""Low-overhead CPU thread pool, static decode arena, and fused Transformer primitives."""
+from std.atomic import Atomic, Ordering
+from std.ffi import external_call
+from std.math import exp, round, sqrt
+from std.memory import Allocation, Alignment, Layout, Pointer, alloc, dealloc, stack_allocation
+from std.sys import llvm_intrinsic
+from std.sys.info import CompilationTarget, num_physical_cores
+from hadamard import fwht_block_inplace
+
+
+comptime CACHE_LINE_BYTES = 64
+comptime ALIGN_64 = Alignment.of[SIMD[DType.float32, 16]]()
+comptime _RangeFn = def(Int, Int, Int) abi("C") thin -> None
+comptime _PthreadStartFn = def(Int) abi("C") thin -> Int
+
+
+@always_inline
+def _align64(n_bytes: Int) -> Int:
+    return (n_bytes + 63) & ~63
+
+
+@always_inline
+def _next_pow2_min64(dim: Int) -> Int:
+    var p = 64
+    while p < dim:
+        p <<= 1
+    return p
+
+
+@always_inline
+def _cpu_pause():
+    comptime if CompilationTarget.has_sse4():
+        llvm_intrinsic["llvm.x86.sse2.pause", NoneType]()
+
+
+def default_num_threads() -> Int:
+    """Return the runtime CPU parallelism level, clamped to [1, 64]."""
+    var n = num_physical_cores()
+    if n < 1:
+        return 1
+    if n > 64:
+        return 64
+    return n
+
+
+trait ParallelItemTask:
+    """Per-item work unit executed across contiguous thread partitions."""
+
+    def run(self, idx: Int):
+        ...
+
+
+trait ParallelRangeTask:
+    """Contiguous [start, end) slice work unit executed once per thread."""
+
+    def run(self, start: Int, end: Int):
+        ...
+
+
+@fieldwise_init
+struct _PoolJob(Copyable, Movable):
+    var fn_ptr: _RangeFn
+    var ctx_addr: Int
+    var n_items: Int
+    var active_threads: Int
+
+
+@fieldwise_init
+struct _WorkerArg(Copyable, Movable):
+    var state_addr: Int
+    var tid: Int
+
+
+def _nop_range_fn(ctx_addr: Int, start: Int, end: Int) abi("C"):
+    _ = ctx_addr
+    _ = start
+    _ = end
+
+
+def _range_trampoline[T: ParallelRangeTask](ctx_addr: Int, start: Int, end: Int) abi("C"):
+    var ctx = Pointer[T, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    ctx[].run(start, end)
+
+
+def _item_trampoline[T: ParallelItemTask](ctx_addr: Int, start: Int, end: Int) abi("C"):
+    var ctx = Pointer[T, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    for i in range(start, end):
+        ctx[].run(i)
+
+
+def _pool_worker_main(arg_addr: Int) abi("C") -> Int:
+    var arg_ptr = Pointer[_WorkerArg, ImmutAnyOrigin](unsafe_from_address=arg_addr)
+    var state_addr = arg_ptr[].state_addr
+    var tid = arg_ptr[].tid
+
+    var epoch_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=state_addr)
+    var done_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=state_addr + 64)
+    var shut_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=state_addr + 128)
+    var job_ptr = Pointer[_PoolJob, ImmutAnyOrigin](unsafe_from_address=state_addr + 192)
+
+    var local_epoch = Int32(0)
+    while True:
+        var spins = 0
+        var cur_epoch = epoch_ptr[].load[ordering=Ordering.ACQUIRE]()
+        while cur_epoch == local_epoch:
+            if spins < 2048:
+                _cpu_pause()
+                spins += 1
+            elif spins < 2304:
+                _ = external_call["sched_yield", Int32]()
+                spins += 1
+            else:
+                _ = external_call["usleep", Int32](UInt32(50))
+            cur_epoch = epoch_ptr[].load[ordering=Ordering.ACQUIRE]()
+
+        if shut_ptr[].load[ordering=Ordering.ACQUIRE]() != Int32(0):
+            break
+
+        local_epoch = cur_epoch
+        var active = job_ptr[].active_threads
+        if tid < active:
+            var n_items = job_ptr[].n_items
+            var base = n_items // active
+            var rem = n_items % active
+            var start = tid * base + (tid if tid < rem else rem)
+            var end = start + base + (1 if tid < rem else 0)
+            if start < end:
+                var f = job_ptr[].fn_ptr
+                f(job_ptr[].ctx_addr, start, end)
+        _ = done_ptr[].fetch_add[ordering=Ordering.RELEASE](Int32(1))
+
+    return 0
+
+
+struct CpuThreadPool(Movable):
+    """Persistent POSIX spin-barrier thread pool with static contiguous partitioning."""
+
+    var num_threads: Int
+    var _n_workers: Int
+    var _epoch: Int32
+    var _closed: Bool
+    var _state_alloc: Allocation[UInt8, alignment=ALIGN_64]
+    var _tids_alloc: Allocation[UInt64, alignment=ALIGN_64]
+
+    def __init__(out self, num_threads: Int = 0):
+        var req = num_threads if num_threads > 0 else default_num_threads()
+        if req < 1:
+            req = 1
+        elif req > 64:
+            req = 64
+        self.num_threads = req
+        self._n_workers = req - 1
+        self._epoch = Int32(0)
+        self._closed = False
+
+        var state_bytes = _align64(256 + (self._n_workers if self._n_workers > 0 else 1) * 16)
+        self._state_alloc = alloc(Layout[UInt8, alignment=ALIGN_64](count=state_bytes))
+        var tid_count = self._n_workers if self._n_workers > 0 else 1
+        self._tids_alloc = alloc(Layout[UInt64, alignment=ALIGN_64](count=tid_count))
+
+        var base_ptr = self._state_alloc.unsafe_ptr()
+        for i in range(state_bytes):
+            base_ptr.unsafe_store(i, UInt8(0))
+
+        var state_addr = Int(base_ptr)
+        var epoch_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=state_addr)
+        var done_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=state_addr + 64)
+        var shut_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=state_addr + 128)
+        var job_ptr = Pointer[_PoolJob, MutAnyOrigin](unsafe_from_address=state_addr + 192)
+        epoch_ptr[].store[ordering=Ordering.RELAXED](Int32(0))
+        done_ptr[].store[ordering=Ordering.RELAXED](Int32(0))
+        shut_ptr[].store[ordering=Ordering.RELAXED](Int32(0))
+        job_ptr[] = _PoolJob(_nop_range_fn, 0, 0, 1)
+
+        var start_fn: _PthreadStartFn = _pool_worker_main
+        var tids_ptr = self._tids_alloc.unsafe_ptr()
+        for w in range(self._n_workers):
+            var arg_addr = state_addr + 256 + w * 16
+            var arg_ptr = Pointer[_WorkerArg, MutAnyOrigin](unsafe_from_address=arg_addr)
+            arg_ptr[] = _WorkerArg(state_addr, w + 1)
+            _ = external_call["pthread_create", Int32](
+                tids_ptr.unsafe_offset(w),
+                0,
+                start_fn,
+                arg_addr,
+            )
+
+    def close(mut self):
+        if self._closed:
+            return
+        self._closed = True
+        if self._n_workers > 0:
+            var state_addr = Int(self._state_alloc.unsafe_ptr())
+            var epoch_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=state_addr)
+            var shut_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=state_addr + 128)
+            shut_ptr[].store[ordering=Ordering.RELEASE](Int32(1))
+            self._epoch += Int32(1)
+            epoch_ptr[].store[ordering=Ordering.RELEASE](self._epoch)
+            var tids_ptr = self._tids_alloc.unsafe_ptr()
+            var retval = Int(0)
+            for w in range(self._n_workers):
+                _ = external_call["pthread_join", Int32](
+                    tids_ptr.unsafe_load(w),
+                    Pointer(to=retval),
+                )
+
+    def __deinit__(deinit self):
+        self.close()
+        dealloc(self._tids_alloc^)
+        dealloc(self._state_alloc^)
+
+    def dispatch_ranges[T: ParallelRangeTask](
+        mut self,
+        n_items: Int,
+        ref task: T,
+        max_threads: Int = 0,
+        min_items: Int = 8,
+    ):
+        if n_items <= 0:
+            return
+        var eff = self.num_threads
+        if max_threads > 0 and max_threads < eff:
+            eff = max_threads
+        if n_items < eff:
+            eff = n_items
+        if eff <= 1 or n_items < min_items or self._closed:
+            task.run(0, n_items)
+            return
+
+        var state_addr = Int(self._state_alloc.unsafe_ptr())
+        var epoch_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=state_addr)
+        var done_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=state_addr + 64)
+        var job_ptr = Pointer[_PoolJob, MutAnyOrigin](unsafe_from_address=state_addr + 192)
+
+        var tramp: _RangeFn = _range_trampoline[T]
+        job_ptr[] = _PoolJob(tramp, Int(Pointer(to=task)), n_items, eff)
+        done_ptr[].store[ordering=Ordering.RELAXED](Int32(0))
+        self._epoch += Int32(1)
+        epoch_ptr[].store[ordering=Ordering.RELEASE](self._epoch)
+
+        var base = n_items // eff
+        var rem = n_items % eff
+        var end0 = base + (1 if rem > 0 else 0)
+        if end0 > 0:
+            task.run(0, end0)
+
+        var expected = Int32(self._n_workers)
+        while done_ptr[].load[ordering=Ordering.ACQUIRE]() < expected:
+            _cpu_pause()
+
+    def dispatch_items[T: ParallelItemTask](
+        mut self,
+        n_items: Int,
+        ref task: T,
+        max_threads: Int = 0,
+        min_items: Int = 8,
+    ):
+        if n_items <= 0:
+            return
+        var eff = self.num_threads
+        if max_threads > 0 and max_threads < eff:
+            eff = max_threads
+        if n_items < eff:
+            eff = n_items
+        if eff <= 1 or n_items < min_items or self._closed:
+            for i in range(n_items):
+                task.run(i)
+            return
+
+        var state_addr = Int(self._state_alloc.unsafe_ptr())
+        var epoch_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=state_addr)
+        var done_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=state_addr + 64)
+        var job_ptr = Pointer[_PoolJob, MutAnyOrigin](unsafe_from_address=state_addr + 192)
+
+        var tramp: _RangeFn = _item_trampoline[T]
+        job_ptr[] = _PoolJob(tramp, Int(Pointer(to=task)), n_items, eff)
+        done_ptr[].store[ordering=Ordering.RELAXED](Int32(0))
+        self._epoch += Int32(1)
+        epoch_ptr[].store[ordering=Ordering.RELEASE](self._epoch)
+
+        var base = n_items // eff
+        var rem = n_items % eff
+        var end0 = base + (1 if rem > 0 else 0)
+        for i in range(end0):
+            task.run(i)
+
+        var expected = Int32(self._n_workers)
+        while done_ptr[].load[ordering=Ordering.ACQUIRE]() < expected:
+            _cpu_pause()
+
+
+def parallel_for_blocks[func: def(Int) capturing -> None](
+    n_items: Int,
+    num_threads: Int = 0,
+):
+    """Execute func(i) across [0, n_items) in contiguous partitions.
+
+    Skips thread partitioning when num_threads <= 1 or n_items < 8. For
+    multi-threaded execution across persistent workers with zero per-call
+    overhead, prefer CpuThreadPool.dispatch_ranges or parallel_for_blocks
+    with a ParallelItemTask/ParallelRangeTask.
+    """
+    if n_items <= 0:
+        return
+    var eff = num_threads if num_threads > 0 else default_num_threads()
+    if eff <= 1 or n_items < 8:
+        for i in range(n_items):
+            func(i)
+        return
+    if n_items < eff:
+        eff = n_items
+    var base = n_items // eff
+    var rem = n_items % eff
+    for tid in range(eff):
+        var start = tid * base + (tid if tid < rem else rem)
+        var end = start + base + (1 if tid < rem else 0)
+        for i in range(start, end):
+            func(i)
+
+
+def parallel_for_blocks[T: ParallelItemTask](
+    n_items: Int,
+    num_threads: Int,
+    ref task: T,
+    mut pool: CpuThreadPool,
+):
+    """Execute task.run(i) over [0, n_items) using contiguous slices on pool."""
+    pool.dispatch_items(n_items, task, max_threads=num_threads, min_items=8)
+
+
+def parallel_for_ranges[T: ParallelRangeTask](
+    n_items: Int,
+    num_threads: Int,
+    ref task: T,
+    mut pool: CpuThreadPool,
+    min_items: Int = 8,
+):
+    """Execute task.run(start, end) across contiguous slices on pool."""
+    pool.dispatch_ranges(n_items, task, max_threads=num_threads, min_items=min_items)
+
+
+struct CpuDecodeArena(Movable):
+    """Single-slab 64-byte-aligned scratch allocator for a full Transformer decode step.
+
+    Allocates once at startup for M_max <= 8 tokens and performs zero heap
+    allocations during token generation.
+    """
+
+    var m_max: Int
+    var hidden_dim: Int
+    var n_heads: Int
+    var n_kv_heads: Int
+    var head_dim: Int
+    var padded_head_dim: Int
+    var intermediate_dim: Int
+    var vocab_size: Int
+    var group_size: Int
+    var max_in_dim: Int
+    var max_in_groups: Int
+    var qkv_dim: Int
+    var mlp_groups: Int
+    var total_bytes: Int
+
+    var _off_x_norm: Int
+    var _off_x_rot: Int
+    var _off_x_i16: Int
+    var _off_x_scales: Int
+    var _off_x_sum: Int
+    var _off_qkv: Int
+    var _off_attn_out: Int
+    var _off_gate_up: Int
+    var _off_mlp_mid_i16: Int
+    var _off_mlp_mid_scales: Int
+    var _off_mlp_mid_sum: Int
+    var _off_logits: Int
+
+    var _slab: Allocation[UInt8, alignment=ALIGN_64]
+
+    def __init__(
+        out self,
+        hidden_dim: Int,
+        n_heads: Int,
+        n_kv_heads: Int,
+        head_dim: Int,
+        intermediate_dim: Int,
+        vocab_size: Int,
+        m_max: Int = 8,
+        group_size: Int = 64,
+    ):
+        var eff_m = m_max if m_max >= 1 else 1
+        if eff_m > 8:
+            eff_m = 8
+        var eff_grp = group_size if group_size >= 32 else 32
+        var pad_hd = _next_pow2_min64(head_dim)
+        var attn_dim = n_heads * pad_hd
+        var max_in = hidden_dim if hidden_dim >= attn_dim else attn_dim
+        var in_groups = (max_in + eff_grp - 1) // eff_grp
+        var mlp_grps = (intermediate_dim + eff_grp - 1) // eff_grp
+        var qkv_d = (n_heads + 2 * n_kv_heads) * head_dim
+
+        self.m_max = eff_m
+        self.hidden_dim = hidden_dim
+        self.n_heads = n_heads
+        self.n_kv_heads = n_kv_heads
+        self.head_dim = head_dim
+        self.padded_head_dim = pad_hd
+        self.intermediate_dim = intermediate_dim
+        self.vocab_size = vocab_size
+        self.group_size = eff_grp
+        self.max_in_dim = max_in
+        self.max_in_groups = in_groups
+        self.qkv_dim = qkv_d
+        self.mlp_groups = mlp_grps
+
+        var cursor = 0
+        self._off_x_norm = cursor
+        cursor += _align64(eff_m * hidden_dim * 4)
+
+        self._off_x_rot = cursor
+        cursor += _align64(eff_m * max_in * 4)
+
+        self._off_x_i16 = cursor
+        cursor += _align64(eff_m * max_in * 2)
+
+        self._off_x_scales = cursor
+        cursor += _align64(eff_m * in_groups * 4)
+
+        self._off_x_sum = cursor
+        cursor += _align64(eff_m * in_groups * 4)
+
+        self._off_qkv = cursor
+        cursor += _align64(eff_m * qkv_d * 4)
+
+        self._off_attn_out = cursor
+        cursor += _align64(eff_m * attn_dim * 4)
+
+        self._off_gate_up = cursor
+        cursor += _align64(eff_m * 2 * intermediate_dim * 4)
+
+        self._off_mlp_mid_i16 = cursor
+        cursor += _align64(eff_m * intermediate_dim * 2)
+
+        self._off_mlp_mid_scales = cursor
+        cursor += _align64(eff_m * mlp_grps * 4)
+
+        self._off_mlp_mid_sum = cursor
+        cursor += _align64(eff_m * mlp_grps * 4)
+
+        self._off_logits = cursor
+        cursor += _align64(eff_m * vocab_size * 4)
+
+        self.total_bytes = cursor if cursor > 0 else 64
+        self._slab = alloc(Layout[UInt8, alignment=ALIGN_64](count=self.total_bytes))
+
+    def __deinit__(deinit self):
+        dealloc(self._slab^)
+
+    @always_inline
+    def x_norm_f32(self) -> Pointer[Float32, MutAnyOrigin]:
+        return Pointer[Float32, MutAnyOrigin](
+            unsafe_from_address=Int(self._slab.unsafe_ptr()) + self._off_x_norm
+        )
+
+    @always_inline
+    def x_rot_f32(self) -> Pointer[Float32, MutAnyOrigin]:
+        return Pointer[Float32, MutAnyOrigin](
+            unsafe_from_address=Int(self._slab.unsafe_ptr()) + self._off_x_rot
+        )
+
+    @always_inline
+    def x_i16(self) -> Pointer[Int16, MutAnyOrigin]:
+        return Pointer[Int16, MutAnyOrigin](
+            unsafe_from_address=Int(self._slab.unsafe_ptr()) + self._off_x_i16
+        )
+
+    @always_inline
+    def x_scales(self) -> Pointer[Float32, MutAnyOrigin]:
+        return Pointer[Float32, MutAnyOrigin](
+            unsafe_from_address=Int(self._slab.unsafe_ptr()) + self._off_x_scales
+        )
+
+    @always_inline
+    def x_sum(self) -> Pointer[Int32, MutAnyOrigin]:
+        return Pointer[Int32, MutAnyOrigin](
+            unsafe_from_address=Int(self._slab.unsafe_ptr()) + self._off_x_sum
+        )
+
+    @always_inline
+    def qkv_f32(self) -> Pointer[Float32, MutAnyOrigin]:
+        return Pointer[Float32, MutAnyOrigin](
+            unsafe_from_address=Int(self._slab.unsafe_ptr()) + self._off_qkv
+        )
+
+    @always_inline
+    def attn_out_f32(self) -> Pointer[Float32, MutAnyOrigin]:
+        return Pointer[Float32, MutAnyOrigin](
+            unsafe_from_address=Int(self._slab.unsafe_ptr()) + self._off_attn_out
+        )
+
+    @always_inline
+    def gate_up_f32(self) -> Pointer[Float32, MutAnyOrigin]:
+        return Pointer[Float32, MutAnyOrigin](
+            unsafe_from_address=Int(self._slab.unsafe_ptr()) + self._off_gate_up
+        )
+
+    @always_inline
+    def mlp_mid_i16(self) -> Pointer[Int16, MutAnyOrigin]:
+        return Pointer[Int16, MutAnyOrigin](
+            unsafe_from_address=Int(self._slab.unsafe_ptr()) + self._off_mlp_mid_i16
+        )
+
+    @always_inline
+    def mlp_mid_scales(self) -> Pointer[Float32, MutAnyOrigin]:
+        return Pointer[Float32, MutAnyOrigin](
+            unsafe_from_address=Int(self._slab.unsafe_ptr()) + self._off_mlp_mid_scales
+        )
+
+    @always_inline
+    def mlp_mid_sum(self) -> Pointer[Int32, MutAnyOrigin]:
+        return Pointer[Int32, MutAnyOrigin](
+            unsafe_from_address=Int(self._slab.unsafe_ptr()) + self._off_mlp_mid_sum
+        )
+
+    @always_inline
+    def logits_f32(self) -> Pointer[Float32, MutAnyOrigin]:
+        return Pointer[Float32, MutAnyOrigin](
+            unsafe_from_address=Int(self._slab.unsafe_ptr()) + self._off_logits
+        )
+
+
+@always_inline
+def _quantize_block_i16_xsum[o_b: ImmOrigin, m_q: MutOrigin](
+    buf: Pointer[Float32, o_b],
+    dst_i16: Pointer[Int16, m_q],
+    group_size: Int,
+) -> Tuple[Float32, Int32]:
+    """Quantize one L1-resident group of floats to symmetric Int16 [-127, 127] and sum."""
+    var vmax = SIMD[DType.float32, 8](0.0)
+    var i = 0
+    while i + 8 <= group_size:
+        vmax = max(vmax, abs(buf.unsafe_load[width=8](i)))
+        i += 8
+    var amax = vmax.reduce_max()
+    while i < group_size:
+        var a = abs(buf.unsafe_load(i))
+        if a > amax:
+            amax = a
+        i += 1
+
+    var sc = amax * Float32(1.0 / 127.0) if amax > Float32(1e-8) else Float32(1.0)
+    var inv = Float32(127.0) / amax if amax > Float32(1e-8) else Float32(0.0)
+    var v_inv = SIMD[DType.float32, 8](inv)
+    var v_sum = SIMD[DType.int32, 8](0)
+
+    i = 0
+    while i + 8 <= group_size:
+        var v = round(buf.unsafe_load[width=8](i) * v_inv).clamp(Float32(-127.0), Float32(127.0))
+        var qi = v.cast[DType.int32]()
+        v_sum += qi
+        dst_i16.unsafe_store[width=8](i, qi.cast[DType.int16]())
+        i += 8
+    var gsum = v_sum.reduce_add()
+    while i < group_size:
+        var v = round(buf.unsafe_load(i) * inv)
+        if v > Float32(127.0):
+            v = Float32(127.0)
+        elif v < Float32(-127.0):
+            v = Float32(-127.0)
+        var qi = Int32(v)
+        gsum += qi
+        dst_i16.unsafe_store(i, Int16(qi))
+        i += 1
+
+    return (sc, gsum)
+
+
+def cpu_fused_residual_rmsnorm_fwht_i16_xsum[
+    m_h: MutOrigin,
+    o_r: ImmOrigin,
+    o_w: ImmOrigin,
+    o_s: ImmOrigin,
+    m_q: MutOrigin,
+    m_sc: MutOrigin,
+    m_sum: MutOrigin,
+](
+    hidden: Pointer[Float32, m_h],
+    res_in: Pointer[Float32, o_r],
+    norm_weight: Pointer[Float32, o_w],
+    signs: Pointer[Int8, o_s],
+    x_i16_out: Pointer[Int16, m_q],
+    x_scales_out: Pointer[Float32, m_sc],
+    x_sum_out: Pointer[Int32, m_sum],
+    m_tokens: Int,
+    hidden_dim: Int,
+    group_size: Int,
+    eps: Float32,
+    has_residual: Bool = True,
+    has_signs: Bool = True,
+    weight_offset: Float32 = Float32(0.0),
+):
+    """Fused residual add + RMSNorm + signed FWHT + per-group Int16 quant + x_sum in L1."""
+    if m_tokens <= 0 or hidden_dim <= 0:
+        return
+    var n_groups = hidden_dim // group_size
+    var inv_dim = Float32(1.0) / Float32(hidden_dim)
+    var v_woff = SIMD[DType.float32, 8](weight_offset)
+    var block_buf = stack_allocation[256, Float32]()
+
+    for m in range(m_tokens):
+        var h_row = hidden.unsafe_offset(m * hidden_dim)
+        var r_row = res_in.unsafe_offset(m * hidden_dim)
+
+        var a0 = SIMD[DType.float32, 8](0.0)
+        var a1 = SIMD[DType.float32, 8](0.0)
+        var a2 = SIMD[DType.float32, 8](0.0)
+        var a3 = SIMD[DType.float32, 8](0.0)
+        var c = 0
+        if has_residual:
+            while c + 32 <= hidden_dim:
+                var v0 = h_row.unsafe_load[width=8](c) + r_row.unsafe_load[width=8](c)
+                var v1 = h_row.unsafe_load[width=8](c + 8) + r_row.unsafe_load[width=8](c + 8)
+                var v2 = h_row.unsafe_load[width=8](c + 16) + r_row.unsafe_load[width=8](c + 16)
+                var v3 = h_row.unsafe_load[width=8](c + 24) + r_row.unsafe_load[width=8](c + 24)
+                h_row.unsafe_store[width=8](c, v0)
+                h_row.unsafe_store[width=8](c + 8, v1)
+                h_row.unsafe_store[width=8](c + 16, v2)
+                h_row.unsafe_store[width=8](c + 24, v3)
+                a0 += v0 * v0
+                a1 += v1 * v1
+                a2 += v2 * v2
+                a3 += v3 * v3
+                c += 32
+            while c + 8 <= hidden_dim:
+                var v = h_row.unsafe_load[width=8](c) + r_row.unsafe_load[width=8](c)
+                h_row.unsafe_store[width=8](c, v)
+                a0 += v * v
+                c += 8
+            var ss = ((a0 + a1) + (a2 + a3)).reduce_add()
+            while c < hidden_dim:
+                var v = h_row.unsafe_load(c) + r_row.unsafe_load(c)
+                h_row.unsafe_store(c, v)
+                ss += v * v
+                c += 1
+            var rstd = Float32(1.0) / sqrt(ss * inv_dim + eps)
+            var v_rstd = SIMD[DType.float32, 8](rstd)
+
+            var q_row = x_i16_out.unsafe_offset(m * hidden_dim)
+            var sc_row = x_scales_out.unsafe_offset(m * n_groups)
+            var sm_row = x_sum_out.unsafe_offset(m * n_groups)
+            for g in range(n_groups):
+                var off = g * group_size
+                var j = 0
+                if has_signs:
+                    while j + 8 <= group_size:
+                        var hv = h_row.unsafe_load[width=8](off + j)
+                        var wv = norm_weight.unsafe_load[width=8](off + j) + v_woff
+                        var sv = signs.unsafe_load[width=8](off + j).cast[DType.float32]()
+                        block_buf.unsafe_store[width=8](j, hv * v_rstd * wv * sv)
+                        j += 8
+                    while j < group_size:
+                        var hv = h_row.unsafe_load(off + j)
+                        var wv = norm_weight.unsafe_load(off + j) + weight_offset
+                        var sv = Float32(signs.unsafe_load(off + j))
+                        block_buf.unsafe_store(j, hv * rstd * wv * sv)
+                        j += 1
+                else:
+                    while j + 8 <= group_size:
+                        var hv = h_row.unsafe_load[width=8](off + j)
+                        var wv = norm_weight.unsafe_load[width=8](off + j) + v_woff
+                        block_buf.unsafe_store[width=8](j, hv * v_rstd * wv)
+                        j += 8
+                    while j < group_size:
+                        var hv = h_row.unsafe_load(off + j)
+                        var wv = norm_weight.unsafe_load(off + j) + weight_offset
+                        block_buf.unsafe_store(j, hv * rstd * wv)
+                        j += 1
+                fwht_block_inplace(block_buf, group_size)
+                var qres = _quantize_block_i16_xsum(
+                    block_buf, q_row.unsafe_offset(off), group_size
+                )
+                sc_row.unsafe_store(g, qres[0])
+                sm_row.unsafe_store(g, qres[1])
+        else:
+            while c + 32 <= hidden_dim:
+                var v0 = h_row.unsafe_load[width=8](c)
+                var v1 = h_row.unsafe_load[width=8](c + 8)
+                var v2 = h_row.unsafe_load[width=8](c + 16)
+                var v3 = h_row.unsafe_load[width=8](c + 24)
+                a0 += v0 * v0
+                a1 += v1 * v1
+                a2 += v2 * v2
+                a3 += v3 * v3
+                c += 32
+            while c + 8 <= hidden_dim:
+                var v = h_row.unsafe_load[width=8](c)
+                a0 += v * v
+                c += 8
+            var ss = ((a0 + a1) + (a2 + a3)).reduce_add()
+            while c < hidden_dim:
+                var v = h_row.unsafe_load(c)
+                ss += v * v
+                c += 1
+            var rstd = Float32(1.0) / sqrt(ss * inv_dim + eps)
+            var v_rstd = SIMD[DType.float32, 8](rstd)
+
+            var q_row = x_i16_out.unsafe_offset(m * hidden_dim)
+            var sc_row = x_scales_out.unsafe_offset(m * n_groups)
+            var sm_row = x_sum_out.unsafe_offset(m * n_groups)
+            for g in range(n_groups):
+                var off = g * group_size
+                var j = 0
+                if has_signs:
+                    while j + 8 <= group_size:
+                        var hv = h_row.unsafe_load[width=8](off + j)
+                        var wv = norm_weight.unsafe_load[width=8](off + j) + v_woff
+                        var sv = signs.unsafe_load[width=8](off + j).cast[DType.float32]()
+                        block_buf.unsafe_store[width=8](j, hv * v_rstd * wv * sv)
+                        j += 8
+                    while j < group_size:
+                        var hv = h_row.unsafe_load(off + j)
+                        var wv = norm_weight.unsafe_load(off + j) + weight_offset
+                        var sv = Float32(signs.unsafe_load(off + j))
+                        block_buf.unsafe_store(j, hv * rstd * wv * sv)
+                        j += 1
+                else:
+                    while j + 8 <= group_size:
+                        var hv = h_row.unsafe_load[width=8](off + j)
+                        var wv = norm_weight.unsafe_load[width=8](off + j) + v_woff
+                        block_buf.unsafe_store[width=8](j, hv * v_rstd * wv)
+                        j += 8
+                    while j < group_size:
+                        var hv = h_row.unsafe_load(off + j)
+                        var wv = norm_weight.unsafe_load(off + j) + weight_offset
+                        block_buf.unsafe_store(j, hv * rstd * wv)
+                        j += 1
+                fwht_block_inplace(block_buf, group_size)
+                var qres = _quantize_block_i16_xsum(
+                    block_buf, q_row.unsafe_offset(off), group_size
+                )
+                sc_row.unsafe_store(g, qres[0])
+                sm_row.unsafe_store(g, qres[1])
+
+
+def cpu_fused_swiglu_fwht_i16_xsum[
+    o_g: ImmOrigin,
+    o_u: ImmOrigin,
+    o_s: ImmOrigin,
+    m_q: MutOrigin,
+    m_sc: MutOrigin,
+    m_sum: MutOrigin,
+](
+    gate: Pointer[Float32, o_g],
+    up: Pointer[Float32, o_u],
+    signs: Pointer[Int8, o_s],
+    out_i16: Pointer[Int16, m_q],
+    out_scales: Pointer[Float32, m_sc],
+    out_sum: Pointer[Int32, m_sum],
+    m_tokens: Int,
+    inter_dim: Int,
+    group_size: Int,
+    row_stride: Int = 0,
+    has_signs: Bool = True,
+):
+    """Fused silu(gate) * up + signed FWHT + Int16 quant + x_sum with zero FP32 DRAM spills."""
+    if m_tokens <= 0 or inter_dim <= 0:
+        return
+    var stride = row_stride if row_stride > 0 else inter_dim
+    var n_groups = inter_dim // group_size
+    var v_one = SIMD[DType.float32, 8](1.0)
+    var block_buf = stack_allocation[256, Float32]()
+
+    for m in range(m_tokens):
+        var g_row = gate.unsafe_offset(m * stride)
+        var u_row = up.unsafe_offset(m * stride)
+        var q_row = out_i16.unsafe_offset(m * inter_dim)
+        var sc_row = out_scales.unsafe_offset(m * n_groups)
+        var sm_row = out_sum.unsafe_offset(m * n_groups)
+
+        for g in range(n_groups):
+            var off = g * group_size
+            var j = 0
+            if has_signs:
+                while j + 8 <= group_size:
+                    var gv = g_row.unsafe_load[width=8](off + j)
+                    var uv = u_row.unsafe_load[width=8](off + j)
+                    var sv = signs.unsafe_load[width=8](off + j).cast[DType.float32]()
+                    var sig = v_one / (v_one + exp(-gv))
+                    block_buf.unsafe_store[width=8](j, gv * sig * uv * sv)
+                    j += 8
+                while j < group_size:
+                    var gv = g_row.unsafe_load(off + j)
+                    var uv = u_row.unsafe_load(off + j)
+                    var sv = Float32(signs.unsafe_load(off + j))
+                    var sig = Float32(1.0) / (Float32(1.0) + exp(-gv))
+                    block_buf.unsafe_store(j, gv * sig * uv * sv)
+                    j += 1
+            else:
+                while j + 8 <= group_size:
+                    var gv = g_row.unsafe_load[width=8](off + j)
+                    var uv = u_row.unsafe_load[width=8](off + j)
+                    var sig = v_one / (v_one + exp(-gv))
+                    block_buf.unsafe_store[width=8](j, gv * sig * uv)
+                    j += 8
+                while j < group_size:
+                    var gv = g_row.unsafe_load(off + j)
+                    var uv = u_row.unsafe_load(off + j)
+                    var sig = Float32(1.0) / (Float32(1.0) + exp(-gv))
+                    block_buf.unsafe_store(j, gv * sig * uv)
+                    j += 1
+
+            fwht_block_inplace(block_buf, group_size)
+            var qres = _quantize_block_i16_xsum(
+                block_buf, q_row.unsafe_offset(off), group_size
+            )
+            sc_row.unsafe_store(g, qres[0])
+            sm_row.unsafe_store(g, qres[1])
+
+
+@always_inline
+def r4_quantize_pack_4b[
+    scale_dtype: DType = DType.float16,
+    o_v: ImmOrigin = ImmutAnyOrigin,
+    m_p: MutOrigin = MutAnyOrigin,
+    m_s: MutOrigin = MutAnyOrigin,
+](
+    vec: Pointer[Float32, o_v],
+    dst_packed: Pointer[UInt8, m_p],
+    dst_scales: Pointer[Scalar[scale_dtype], m_s],
+    padded_dim: Int,
+):
+    """Symmetric group-32 4-bit R4KV quantizer and nibble packer (lo=even, hi=odd, bias +8)."""
+    var n_groups = padded_dim >> 5
+    var v_eight = SIMD[DType.int32, 8](8)
+    for g in range(n_groups):
+        var base = g << 5
+        var v0 = vec.unsafe_load[width=8](base)
+        var v1 = vec.unsafe_load[width=8](base + 8)
+        var v2 = vec.unsafe_load[width=8](base + 16)
+        var v3 = vec.unsafe_load[width=8](base + 24)
+        var amax = max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3))).reduce_max()
+        var sc = amax * Float32(1.0 / 7.0) if amax > Float32(1e-8) else Float32(1.0)
+        var inv = Float32(7.0) / amax if amax > Float32(1e-8) else Float32(0.0)
+        dst_scales.unsafe_store(g, sc.cast[scale_dtype]())
+
+        var v_inv = SIMD[DType.float32, 8](inv)
+        var p_off = g << 4
+        for seg in range(4):
+            var xv = vec.unsafe_load[width=8](base + seg * 8)
+            var q = round(xv * v_inv).clamp(Float32(-7.0), Float32(7.0)).cast[DType.int32]() + v_eight
+            var u = q.cast[DType.uint8]() & UInt8(0x0F)
+            var b0 = u[0] | (u[1] << UInt8(4))
+            var b1 = u[2] | (u[3] << UInt8(4))
+            var b2 = u[4] | (u[5] << UInt8(4))
+            var b3 = u[6] | (u[7] << UInt8(4))
+            var dst = p_off + seg * 4
+            dst_packed.unsafe_store(dst + 0, b0)
+            dst_packed.unsafe_store(dst + 1, b1)
+            dst_packed.unsafe_store(dst + 2, b2)
+            dst_packed.unsafe_store(dst + 3, b3)
+
+
+@always_inline
+def _apply_head_rmsnorm_inplace[m_b: MutOrigin, o_w: ImmOrigin](
+    buf: Pointer[Float32, m_b],
+    weight: Pointer[Float32, o_w],
+    head_dim: Int,
+    eps: Float32,
+    weight_offset: Float32,
+    has_weight: Bool,
+):
+    var acc = SIMD[DType.float32, 8](0.0)
+    var d = 0
+    while d + 8 <= head_dim:
+        var v = buf.unsafe_load[width=8](d)
+        acc += v * v
+        d += 8
+    var ss = acc.reduce_add()
+    while d < head_dim:
+        var v = buf.unsafe_load(d)
+        ss += v * v
+        d += 1
+    var rstd = Float32(1.0) / sqrt(ss / Float32(head_dim) + eps)
+    var vr = SIMD[DType.float32, 8](rstd)
+    var vw = SIMD[DType.float32, 8](weight_offset)
+    d = 0
+    if has_weight:
+        while d + 8 <= head_dim:
+            var v = buf.unsafe_load[width=8](d)
+            var w = weight.unsafe_load[width=8](d) + vw
+            buf.unsafe_store[width=8](d, v * vr * w)
+            d += 8
+        while d < head_dim:
+            buf.unsafe_store(d, buf.unsafe_load(d) * rstd * (weight.unsafe_load(d) + weight_offset))
+            d += 1
+    else:
+        while d + 8 <= head_dim:
+            buf.unsafe_store[width=8](d, buf.unsafe_load[width=8](d) * vr)
+            d += 8
+        while d < head_dim:
+            buf.unsafe_store(d, buf.unsafe_load(d) * rstd)
+            d += 1
+
+
+@always_inline
+def _apply_head_rope_inplace[m_b: MutOrigin, o_c: ImmOrigin, o_s: ImmOrigin](
+    buf: Pointer[Float32, m_b],
+    cos_row: Pointer[Float32, o_c],
+    sin_row: Pointer[Float32, o_s],
+    rope_dim: Int,
+    interleaved: Bool,
+):
+    if rope_dim <= 0:
+        return
+    var half = rope_dim >> 1
+    if not interleaved:
+        var d = 0
+        while d + 8 <= half:
+            var x0 = buf.unsafe_load[width=8](d)
+            var x1 = buf.unsafe_load[width=8](d + half)
+            var c0 = cos_row.unsafe_load[width=8](d)
+            var s0 = sin_row.unsafe_load[width=8](d)
+            var c1 = cos_row.unsafe_load[width=8](d + half)
+            var s1 = sin_row.unsafe_load[width=8](d + half)
+            buf.unsafe_store[width=8](d, x0 * c0 - x1 * s0)
+            buf.unsafe_store[width=8](d + half, x1 * c1 + x0 * s1)
+            d += 8
+        while d < half:
+            var x0 = buf.unsafe_load(d)
+            var x1 = buf.unsafe_load(d + half)
+            var c0 = cos_row.unsafe_load(d)
+            var s0 = sin_row.unsafe_load(d)
+            var c1 = cos_row.unsafe_load(d + half)
+            var s1 = sin_row.unsafe_load(d + half)
+            buf.unsafe_store(d, x0 * c0 - x1 * s0)
+            buf.unsafe_store(d + half, x1 * c1 + x0 * s1)
+            d += 1
+    else:
+        for i in range(half):
+            var idx = i << 1
+            var x0 = buf.unsafe_load(idx)
+            var x1 = buf.unsafe_load(idx + 1)
+            var c = cos_row.unsafe_load(idx)
+            var s = sin_row.unsafe_load(idx)
+            buf.unsafe_store(idx, x0 * c - x1 * s)
+            buf.unsafe_store(idx + 1, x0 * s + x1 * c)
+
+
+def cpu_fused_qk_norm_rope_r4_pack[
+    scale_dtype: DType = DType.float16,
+    o_q: ImmOrigin = ImmutAnyOrigin,
+    o_k: ImmOrigin = ImmutAnyOrigin,
+    o_v: ImmOrigin = ImmutAnyOrigin,
+    o_qw: ImmOrigin = ImmutAnyOrigin,
+    o_kw: ImmOrigin = ImmutAnyOrigin,
+    o_c: ImmOrigin = ImmutAnyOrigin,
+    o_sn: ImmOrigin = ImmutAnyOrigin,
+    m_qo: MutOrigin = MutAnyOrigin,
+    m_kp: MutOrigin = MutAnyOrigin,
+    m_ks: MutOrigin = MutAnyOrigin,
+    m_vp: MutOrigin = MutAnyOrigin,
+    m_vs: MutOrigin = MutAnyOrigin,
+](
+    q_in: Pointer[Float32, o_q],
+    k_in: Pointer[Float32, o_k],
+    v_in: Pointer[Float32, o_v],
+    q_norm_w: Pointer[Float32, o_qw],
+    k_norm_w: Pointer[Float32, o_kw],
+    cos_cache: Pointer[Float32, o_c],
+    sin_cache: Pointer[Float32, o_sn],
+    q_rot_out: Pointer[Float32, m_qo],
+    k_packed: Pointer[UInt8, m_kp],
+    k_scales: Pointer[Scalar[scale_dtype], m_ks],
+    v_packed: Pointer[UInt8, m_vp],
+    v_scales: Pointer[Scalar[scale_dtype], m_vs],
+    start_pos: Int,
+    m_tokens: Int,
+    n_q_heads: Int,
+    n_kv_heads: Int,
+    head_dim: Int,
+    rope_dim: Int,
+    max_seq_len: Int,
+    norm_eps: Float32 = Float32(1e-6),
+    weight_offset: Float32 = Float32(0.0),
+    has_q_norm: Bool = False,
+    has_k_norm: Bool = False,
+    interleaved_rope: Bool = False,
+    rotate_q: Bool = True,
+    v_norm_eps: Float32 = Float32(0.0),
+    q_tok_stride: Int = 0,
+    k_tok_stride: Int = 0,
+    v_tok_stride: Int = 0,
+    rope_pos_base: Int = 0,
+):
+    """Fused Q/K RMSNorm + RoPE (half-split or interleaved) + FWHT + 4-bit R4KV pack.
+
+    Inputs q_in/k_in/v_in are [M, H, head_dim] (with optional per-token strides
+    for packed QKV buffers). q_rot_out is written in [n_q_heads, M, padded_dim]
+    layout, and K/V are packed into [n_kv_heads, max_seq_len, padded_dim // 2]
+    with group-32 scales in [n_kv_heads, max_seq_len, padded_dim // 32].
+    """
+    if m_tokens <= 0 or max_seq_len <= 0:
+        return
+    var padded_dim = _next_pow2_min64(head_dim)
+    var n_groups = padded_dim >> 5
+    var bpt = padded_dim >> 1
+    var qs = q_tok_stride if q_tok_stride > 0 else n_q_heads * head_dim
+    var ks = k_tok_stride if k_tok_stride > 0 else n_kv_heads * head_dim
+    var vs = v_tok_stride if v_tok_stride > 0 else n_kv_heads * head_dim
+
+    var vec = stack_allocation[256, Float32]()
+
+    for mt in range(m_tokens):
+        var tok_pos = start_pos + mt
+        var slot_pos = tok_pos if tok_pos < max_seq_len else (tok_pos % max_seq_len)
+        var rope_idx = tok_pos - rope_pos_base
+        var cos_row = cos_cache.unsafe_offset(rope_idx * rope_dim)
+        var sin_row = sin_cache.unsafe_offset(rope_idx * rope_dim)
+
+        # Process Q heads -> q_rot_out[h, mt, :]
+        var q_tok_ptr = q_in.unsafe_offset(mt * qs)
+        for h in range(n_q_heads):
+            var src = q_tok_ptr.unsafe_offset(h * head_dim)
+            var d = 0
+            while d + 8 <= head_dim:
+                vec.unsafe_store[width=8](d, src.unsafe_load[width=8](d))
+                d += 8
+            while d < head_dim:
+                vec.unsafe_store(d, src.unsafe_load(d))
+                d += 1
+            while d < padded_dim:
+                vec.unsafe_store(d, Float32(0.0))
+                d += 1
+
+            if has_q_norm:
+                _apply_head_rmsnorm_inplace(vec, q_norm_w, head_dim, norm_eps, weight_offset, True)
+            if rope_dim > 0:
+                _apply_head_rope_inplace(vec, cos_row, sin_row, rope_dim, interleaved_rope)
+            if rotate_q:
+                fwht_block_inplace(vec, padded_dim)
+
+            var dst = q_rot_out.unsafe_offset((h * m_tokens + mt) * padded_dim)
+            d = 0
+            while d + 8 <= padded_dim:
+                dst.unsafe_store[width=8](d, vec.unsafe_load[width=8](d))
+                d += 8
+            while d < padded_dim:
+                dst.unsafe_store(d, vec.unsafe_load(d))
+                d += 1
+
+        # Process K heads -> k_packed / k_scales at [h, slot_pos, :]
+        var k_tok_ptr = k_in.unsafe_offset(mt * ks)
+        for h in range(n_kv_heads):
+            var src = k_tok_ptr.unsafe_offset(h * head_dim)
+            var d = 0
+            while d + 8 <= head_dim:
+                vec.unsafe_store[width=8](d, src.unsafe_load[width=8](d))
+                d += 8
+            while d < head_dim:
+                vec.unsafe_store(d, src.unsafe_load(d))
+                d += 1
+            while d < padded_dim:
+                vec.unsafe_store(d, Float32(0.0))
+                d += 1
+
+            if has_k_norm:
+                _apply_head_rmsnorm_inplace(vec, k_norm_w, head_dim, norm_eps, weight_offset, True)
+            if rope_dim > 0:
+                _apply_head_rope_inplace(vec, cos_row, sin_row, rope_dim, interleaved_rope)
+            fwht_block_inplace(vec, padded_dim)
+
+            var slot = h * max_seq_len + slot_pos
+            r4_quantize_pack_4b[scale_dtype](
+                vec,
+                k_packed.unsafe_offset(slot * bpt),
+                k_scales.unsafe_offset(slot * n_groups),
+                padded_dim,
+            )
+
+        # Process V heads -> v_packed / v_scales at [h, slot_pos, :]
+        var v_tok_ptr = v_in.unsafe_offset(mt * vs)
+        for h in range(n_kv_heads):
+            var src = v_tok_ptr.unsafe_offset(h * head_dim)
+            var d = 0
+            while d + 8 <= head_dim:
+                vec.unsafe_store[width=8](d, src.unsafe_load[width=8](d))
+                d += 8
+            while d < head_dim:
+                vec.unsafe_store(d, src.unsafe_load(d))
+                d += 1
+            while d < padded_dim:
+                vec.unsafe_store(d, Float32(0.0))
+                d += 1
+
+            if v_norm_eps > Float32(0.0):
+                _apply_head_rmsnorm_inplace(vec, k_norm_w, head_dim, v_norm_eps, Float32(0.0), False)
+            fwht_block_inplace(vec, padded_dim)
+
+            var slot = h * max_seq_len + slot_pos
+            r4_quantize_pack_4b[scale_dtype](
+                vec,
+                v_packed.unsafe_offset(slot * bpt),
+                v_scales.unsafe_offset(slot * n_groups),
+                padded_dim,
+            )

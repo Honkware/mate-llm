@@ -11,6 +11,8 @@ _EXPORTS: dict[str, tuple[str, str | None]] = {
     "CPTCCodebook": (".cptc", "CPTCCodebook"),
     "effective_bits_from_mse": (".cptc", "effective_bits_from_mse"),
     "make_codebook": (".cptc", "make_codebook"),
+    # cpu_runner
+    "CpuFastDecodeRunner": (".cpu_runner", "CpuFastDecodeRunner"),
     # double_hadamard
     "DoubleHadamardTrellisLinear": (".double_hadamard", "DoubleHadamardTrellisLinear"),
     # e8_kv
@@ -148,6 +150,7 @@ __all__ = [
     "BilinearPathSelector",
     "CPTCCodebook",
     "CPTCTQIRCodec",
+    "CpuFastDecodeRunner",
     "DFlash2Config",
     "DFlash2Drafter",
     "DSparkBucketScheduler",
