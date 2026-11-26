@@ -13,10 +13,14 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 
-from .exl3_import import _SafetensorsShardReader, _load_config_json, _store_or_quantize_tensor
-from .gguf_import import GGUF_MAGIC
+from ._import_common import (
+    GGUF_MAGIC,
+    _SafetensorsShardReader,
+    _load_config_json,
+    _store_or_quantize_tensor,
+)
+from ._policy import RoleQuantPolicy, classify_module_role
 from .hf import QuantReport
-from .moe import RoleQuantPolicy
 from .quantize import QuantizedMatrix, save_checkpoint
 
 FP4_E2M1_VALUES: tuple[float, ...] = (

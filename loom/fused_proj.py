@@ -3,34 +3,19 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 
-import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from . import cuda_ext
-from ._bridge import as_f32_contiguous, get_lib, get_max_gpu_ops, np_ptr
-from .linear import (
-    TrellisLinear,
-    _PREFILL_CHUNK_TILES,
-    _build_state_vals_1024,
-    _fwht_torch_subspace,
-    _get_gemv_cfg,
-    _gpu_max_prefill_fwd,
-    _gpu_tile_decode_chunk,
-)
-from .moe import Int8Linear
+from ._hadamard import _fwht_torch_subspace
+from ._int8 import Int8Linear
+from ._policy import _set_submodule
+from ._trellis_dispatch import _cpu_rotated_matmul_tensors, trellis_linear_rotated_fwd
+from .linear import TrellisLinear
 from .nf12 import NF12Embedding, NF12Linear
 from .quantize import QuantizedMatrix, TILE_LEN
 from .sensitivity import LMHeadBandPlan, build_probability_banded_lm_head_plan
-
-
-def _set_submodule(root: nn.Module, path: str, new_mod: nn.Module) -> None:
-    parts = path.split(".")
-    parent = root
-    for part in parts[:-1]:
-        parent = getattr(parent, part)
-    setattr(parent, parts[-1], new_mod)
 
 
 def _cpu_rotated_matmul(
@@ -39,57 +24,21 @@ def _cpu_rotated_matmul(
     row_chunk: int = 64,
 ) -> torch.Tensor:
     """Chunked CPU rotated-space matmul via Mojo tile decode without redundant FWHT."""
-    batch_m = int(x_rot2d.shape[0])
-    out_features = lin.out_features
-    padded_in = lin.padded_in
-    subspace_dim = lin.subspace_dim
-    tile_rows = TILE_LEN // subspace_dim
-    n_groups = padded_in // subspace_dim
-    total_blocks = (out_features + tile_rows - 1) // tile_rows
-    bpt = (TILE_LEN * lin.bits) // 8
-    chunk_blocks = max(1, (row_chunk + tile_rows - 1) // tile_rows)
-
-    packed_np = np.ascontiguousarray(lin.packed.detach().cpu().numpy(), dtype=np.uint8)
-    scales_np = np.ascontiguousarray(lin.tile_scales.detach().cpu().numpy(), dtype=np.float32)
-    lut_np = np.ascontiguousarray(lin.lut_f32.detach().cpu().numpy(), dtype=np.float32)
-    lut_ptr = np_ptr(lut_np)
-    lib = get_lib()
-
-    max_tiles = min(total_blocks, chunk_blocks) * n_groups
-    dec_buf = np.empty((max_tiles, TILE_LEN), dtype=np.float32)
-    y = torch.empty((batch_m, out_features), dtype=torch.float32, device=x_rot2d.device)
-
-    for p0 in range(0, total_blocks, chunk_blocks):
-        p1 = min(total_blocks, p0 + chunk_blocks)
-        nb = p1 - p0
-        t_lo = p0 * n_groups
-        t_hi = p1 * n_groups
-        n_tiles = t_hi - t_lo
-        p_slice = np.ascontiguousarray(packed_np[t_lo * bpt : t_hi * bpt])
-        s_slice = np.ascontiguousarray(scales_np[t_lo:t_hi])
-        dec_view = dec_buf[:n_tiles]
-        lib.loom_cptc_decode_tiles_f32(
-            np_ptr(p_slice),
-            np_ptr(s_slice),
-            lut_ptr,
-            np_ptr(dec_view),
-            n_tiles,
-            TILE_LEN,
-            lin.bits,
-            lin.trellis_depth,
-            lin.a0,
-            lin.a1,
-        )
-        r0 = p0 * tile_rows
-        r1 = min(out_features, p1 * tile_rows)
-        w_chunk = (
-            torch.from_numpy(dec_view)
-            .view(nb, n_groups, tile_rows, subspace_dim)
-            .permute(0, 2, 1, 3)
-            .reshape(nb * tile_rows, padded_in)[: r1 - r0]
-        )
-        y[:, r0:r1] = x_rot2d @ w_chunk.T
-    return y
+    return _cpu_rotated_matmul_tensors(
+        x_rot2d,
+        lin.packed,
+        lin.tile_scales,
+        lin.lut_f32,
+        out_features=lin.out_features,
+        padded_in=lin.padded_in,
+        bits=lin.bits,
+        trellis_depth=lin.trellis_depth,
+        a0=lin.a0,
+        a1=lin.a1,
+        subspace_dim=lin.subspace_dim,
+        row_chunk=row_chunk,
+        poly_alu=getattr(lin, "_is_poly_alu", None),
+    )
 
 
 def _linear_forward_from_rotated(
@@ -98,170 +47,23 @@ def _linear_forward_from_rotated(
     out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Evaluate a TrellisLinear directly from pre-rotated activations x_rot (..., padded_in)."""
-    if x_rot.shape[-1] != lin.padded_in:
-        raise ValueError(
-            f"expected x_rot last dim {lin.padded_in}, got {x_rot.shape[-1]}"
-        )
-    orig_shape = x_rot.shape
-    target_dtype = x_rot.dtype if out_dtype is None else out_dtype
-    x_rot2d = as_f32_contiguous(x_rot.reshape(-1, lin.padded_in))
-    batch_m = int(x_rot2d.shape[0])
-
-    if x_rot2d.device.type == "cuda":
-        if (
-            (not torch.is_grad_enabled() or not x_rot.requires_grad)
-            and batch_m <= 16
-            and 8 <= lin.trellis_depth <= 16
-            and 1 <= lin.bits <= 6
-            and lin.subspace_dim in (64, 128)
-            and cuda_ext.is_available()
-        ):
-            import os
-
-            use_v1 = os.environ.get("LOOM_USE_GEMV_V1", "").strip() == "1"
-            use_v2 = os.environ.get("LOOM_USE_GEMV_V2", "").strip() == "1"
-            if use_v1:
-                y = cuda_ext.trellis_gemv(
-                    x_rot2d, lin.packed, lin.tile_scales, lin.lut_f32,
-                    lin.out_features, lin.padded_in, lin.bits, lin.trellis_depth,
-                    lin.a0, lin.a1, lin.subspace_dim, out_dtype=target_dtype,
-                )
-            elif use_v2:
-                gemv_fn = cuda_ext.trellis_gemv_v2 if batch_m == 1 else cuda_ext.trellis_gemv_tc
-                y = gemv_fn(
-                    x_rot2d, lin.packed, lin.tile_scales, lin.lut_f32,
-                    lin.out_features, lin.padded_in, lin.bits, lin.trellis_depth,
-                    lin.a0, lin.a1, lin.subspace_dim, out_dtype=target_dtype,
-                )
-            elif batch_m == 1:
-                dp4a_env = os.environ.get("LOOM_GEMV_DP4A", "1").strip().lower()
-                use_dp4a = (
-                    target_dtype in (torch.bfloat16, torch.float16)
-                    and lin.trellis_depth <= 10
-                    and (
-                        (dp4a_env in ("1", "all") and 2 <= lin.bits <= 4)
-                        or (dp4a_env == "23" and lin.bits in (2, 3))
-                        or (dp4a_env == "2" and lin.bits == 2)
-                    )
-                )
-                if use_dp4a:
-                    y = cuda_ext.trellis_gemv_v3_i8(
-                        x_rot2d, lin.packed, lin.tile_scales, lin.lut_f32,
-                        lin.out_features, lin.padded_in, lin.bits, lin.trellis_depth,
-                        lin.a0, lin.a1, lin.subspace_dim, out_dtype=target_dtype,
-                    )
-                else:
-                    y = cuda_ext.trellis_gemv_v3(
-                        x_rot2d, lin.packed, lin.tile_scales, lin.lut_f32,
-                        lin.out_features, lin.padded_in, lin.bits, lin.trellis_depth,
-                        lin.a0, lin.a1, lin.subspace_dim, out_dtype=target_dtype,
-                        poly_alu=bool(getattr(lin, "_is_poly_alu", False)),
-                    )
-            else:
-                y = cuda_ext.trellis_gemv_tc_v3(
-                    x_rot2d, lin.packed, lin.tile_scales, lin.lut_f32,
-                    lin.out_features, lin.padded_in, lin.bits, lin.trellis_depth,
-                    lin.a0, lin.a1, lin.subspace_dim, out_dtype=target_dtype,
-                )
-            out = y.reshape(*orig_shape[:-1], lin.out_features)
-            if lin.bias is not None:
-                out = out + lin.bias.to(out.dtype)
-            return out
-
-        max_ops = get_max_gpu_ops()
-        if (
-            max_ops is not None
-            and batch_m >= 16
-            and lin.trellis_depth <= 10
-            and lin.subspace_dim in (64, 128)
-            and (lin.padded_in // lin.subspace_dim) <= _PREFILL_CHUNK_TILES
-            and hasattr(max_ops, "loom_cptc_decode_tiles")
-        ):
-            y = _gpu_max_prefill_fwd(
-                max_ops,
-                x_rot2d,
-                lin.packed,
-                lin.tile_scales,
-                lin.lut_f32,
-                lin.out_features,
-                lin.padded_in,
-                lin.bits,
-                lin.trellis_depth,
-                lin.a0,
-                lin.a1,
-                lin.subspace_dim,
-            )
-        elif (
-            max_ops is not None
-            and lin.trellis_depth <= 10
-            and lin.subspace_dim in (64, 128)
-            and hasattr(max_ops, "loom_trellis_gemv_m1")
-        ):
-            y = torch.empty((batch_m, lin.out_features), dtype=torch.float32, device=x_rot2d.device)
-            sv = _build_state_vals_1024(lin.lut_f32, lin.trellis_depth, lin.a0, lin.a1)
-            gemv_cfg = _get_gemv_cfg(
-                lin.bits,
-                lin.trellis_depth,
-                lin.a0,
-                lin.a1,
-                lin.out_features,
-                lin.padded_in,
-                lin.subspace_dim,
-                x_rot2d.device,
-            )
-            max_ops.loom_trellis_gemv_m1(y, x_rot2d, lin.packed, lin.tile_scales, sv, gemv_cfg)
-        elif (
-            max_ops is not None
-            and hasattr(max_ops, "loom_trellis_linear_fwd")
-            and lin.subspace_dim in (64, 128)
-        ):
-            y = torch.empty((batch_m, lin.out_features), dtype=torch.float32, device=x_rot2d.device)
-            max_ops.loom_trellis_linear_fwd[{"subspace_dim": lin.subspace_dim}](
-                y, x_rot2d, lin.packed, lin.tile_scales, lin.lut_f32, lin.op_cfg,
-            )
-        else:
-            y = torch.empty((batch_m, lin.out_features), dtype=torch.float32, device=x_rot2d.device)
-            for r0 in range(0, lin.out_features, 64):
-                r1 = min(lin.out_features, r0 + 64)
-                w_chunk = _gpu_tile_decode_chunk(
-                    lin.packed,
-                    lin.tile_scales,
-                    lin.lut_f32,
-                    r0,
-                    r1,
-                    lin.padded_in,
-                    lin.bits,
-                    lin.trellis_depth,
-                    lin.a0,
-                    lin.a1,
-                    lin.subspace_dim,
-                )
-                y[:, r0:r1] = x_rot2d @ w_chunk.T
-    elif x_rot2d.device.type != "cpu":
-        y = torch.empty((batch_m, lin.out_features), dtype=torch.float32, device=x_rot2d.device)
-        for r0 in range(0, lin.out_features, 64):
-            r1 = min(lin.out_features, r0 + 64)
-            w_chunk = _gpu_tile_decode_chunk(
-                lin.packed,
-                lin.tile_scales,
-                lin.lut_f32,
-                r0,
-                r1,
-                lin.padded_in,
-                lin.bits,
-                lin.trellis_depth,
-                lin.a0,
-                lin.a1,
-                lin.subspace_dim,
-            )
-            y[:, r0:r1] = x_rot2d @ w_chunk.T
-    else:
-        y = _cpu_rotated_matmul(x_rot2d, lin)
-
-    out = y.reshape(*orig_shape[:-1], lin.out_features).to(target_dtype)
-    if lin.bias is not None:
-        out = out + lin.bias.to(out.dtype)
-    return out
+    return trellis_linear_rotated_fwd(
+        x_rot,
+        lin.packed,
+        lin.tile_scales,
+        lin.lut_f32,
+        out_features=lin.out_features,
+        padded_in=lin.padded_in,
+        bits=lin.bits,
+        trellis_depth=lin.trellis_depth,
+        a0=lin.a0,
+        a1=lin.a1,
+        subspace_dim=lin.subspace_dim,
+        bias=lin.bias,
+        op_cfg=lin.op_cfg,
+        out_dtype=out_dtype,
+        poly_alu=getattr(lin, "_is_poly_alu", None),
+    )
 
 
 class FusedTrellisProjection(nn.Module):
@@ -580,6 +382,21 @@ class BandedLMHeadLinear(nn.Module):
         self.register_buffer("perm", perm.to(torch.long).contiguous())
         self.register_buffer("inv_perm", inv_perm.to(torch.long).contiguous())
 
+        self._shared_signs: bool = False
+        self._shared_ref_idx: int = -1
+        trellis_indices = [i for i, m in enumerate(self.bands) if isinstance(m, TrellisLinear)]
+        if len(trellis_indices) >= 2:
+            ref = self.bands[trellis_indices[0]]
+            assert isinstance(ref, TrellisLinear)
+            if all(
+                self.bands[i].padded_in == ref.padded_in
+                and self.bands[i].subspace_dim == ref.subspace_dim
+                and bool(torch.equal(self.bands[i].signs_in, ref.signs_in))
+                for i in trellis_indices[1:]
+            ):
+                self._shared_signs = True
+                self._shared_ref_idx = trellis_indices[0]
+
     @classmethod
     def from_linear(
         cls,
@@ -738,34 +555,26 @@ class BandedLMHeadLinear(nn.Module):
         out_dtype = x.dtype
 
         # Share one FWHT rotation across all TrellisLinear bands that share signs_in.
-        trellis_bands = [m for m in self.bands if isinstance(m, TrellisLinear)]
         shared_x_rot: torch.Tensor | None = None
-        shared_ref: TrellisLinear | None = None
-        if len(trellis_bands) >= 2:
-            ref = trellis_bands[0]
-            if all(
-                m.padded_in == ref.padded_in
-                and m.subspace_dim == ref.subspace_dim
-                and bool(torch.equal(m.signs_in, ref.signs_in))
-                for m in trellis_bands[1:]
-            ):
-                shared_ref = ref
-                if ref.padded_in > self.in_features:
-                    x_in = F.pad(x2d, (0, ref.padded_in - self.in_features)).contiguous()
-                else:
-                    x_in = x2d.contiguous()
-                if x_in.device.type == "cuda" and cuda_ext.is_available():
-                    shared_x_rot = cuda_ext.signed_fwht(
-                        x_in, ref.signs_in, ref.subspace_dim, False
-                    )
-                else:
-                    shared_x_rot = _fwht_torch_subspace(
-                        x_in, ref.signs_in, ref.subspace_dim, inverse=False
-                    ).contiguous()
+        if self._shared_signs and self._shared_ref_idx >= 0:
+            ref = self.bands[self._shared_ref_idx]
+            assert isinstance(ref, TrellisLinear)
+            if ref.padded_in > self.in_features:
+                x_in = F.pad(x2d, (0, ref.padded_in - self.in_features)).contiguous()
+            else:
+                x_in = x2d.contiguous()
+            if x_in.device.type == "cuda" and cuda_ext.is_available():
+                shared_x_rot = cuda_ext.signed_fwht(
+                    x_in, ref.signs_in, ref.subspace_dim, False
+                )
+            else:
+                shared_x_rot = _fwht_torch_subspace(
+                    x_in, ref.signs_in, ref.subspace_dim, inverse=False
+                ).contiguous()
 
         band_outs: list[torch.Tensor] = []
         for mod in self.bands:
-            if shared_x_rot is not None and isinstance(mod, TrellisLinear) and shared_ref is not None:
+            if shared_x_rot is not None and isinstance(mod, TrellisLinear):
                 band_outs.append(
                     _linear_forward_from_rotated(mod, shared_x_rot, out_dtype=out_dtype)
                 )

@@ -22,65 +22,19 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import cuda_ext
-from .fast_decode import (
-    StaticE8KVCache,
-    StaticFP16KVCache,
-    StaticR4KVCache,
+from ._hf_utils import (
+    _apply_partial_rope,
+    _apply_partial_rope_single,
     _apply_rope,
     _extract_rmsnorm_params,
+    _is_gelu_tanh_activation,
     _is_silu_activation,
     _precompute_rope_tables,
+    _unwrap_text_backbone,
 )
 from .fused_proj import FusedTrellisProjection
 from .linear import TrellisLinear, maybe_pack_fp16_tile_scales
-
-
-def _apply_partial_rope(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    rot_dim = int(cos.shape[-1])
-    if rot_dim == int(q.shape[-1]):
-        return _apply_rope(q, k, cos, sin)
-    q_rot, q_pass = q[..., :rot_dim], q[..., rot_dim:]
-    k_rot, k_pass = k[..., :rot_dim], k[..., rot_dim:]
-    q_e, k_e = _apply_rope(q_rot, k_rot, cos, sin)
-    return torch.cat((q_e, q_pass), dim=-1), torch.cat((k_e, k_pass), dim=-1)
-
-
-def _apply_partial_rope_single(
-    x: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-) -> torch.Tensor:
-    rot_dim = int(cos.shape[-1])
-    if rot_dim == int(x.shape[-1]):
-        half = rot_dim // 2
-        x_rot = torch.cat((-x[..., half:], x[..., :half]), dim=-1)
-        return (x * cos) + (x_rot * sin)
-    x_r, x_p = x[..., :rot_dim], x[..., rot_dim:]
-    half = rot_dim // 2
-    x_rot = torch.cat((-x_r[..., half:], x_r[..., :half]), dim=-1)
-    return torch.cat(((x_r * cos) + (x_rot * sin), x_p), dim=-1)
-
-
-def _unwrap_text_backbone(model: nn.Module) -> tuple[nn.Module, nn.Module, Any]:
-    """Return (text_backbone, lm_head, text_config) for CausalLM or ConditionalGeneration."""
-    lm_head = getattr(model, "lm_head", None)
-    if lm_head is None:
-        raise ValueError("model must expose lm_head")
-    inner = getattr(model, "model", None)
-    if inner is None:
-        raise ValueError("model must expose .model")
-    if hasattr(inner, "language_model"):
-        backbone = inner.language_model
-        cfg = getattr(backbone, "config", None) or getattr(
-            getattr(model, "config", None), "text_config", getattr(model, "config", None)
-        )
-        return backbone, lm_head, cfg
-    return inner, lm_head, getattr(model, "config", None)
+from .static_kv import StaticE8KVCache, StaticFP16KVCache, StaticR4KVCache
 
 
 def is_hybrid_supported_model(model: Any) -> bool:
@@ -137,21 +91,6 @@ class _GDNLayerSpec:
     is_silu: bool
     down_is_trellis: bool
     raw_linear_attn: nn.Module
-
-
-def _is_gelu_tanh_activation(act_fn: Any) -> bool:
-    if act_fn is None:
-        return False
-    name = type(act_fn).__name__.lower()
-    if "gelutanh" in name or "newgelu" in name or "gelu_pytorch_tanh" in name:
-        return True
-    try:
-        probe = torch.tensor([-1.5, -0.25, 0.5, 2.0], dtype=torch.float32)
-        out = act_fn(probe)
-        ref = F.gelu(probe, approximate="tanh")
-        return bool(torch.allclose(out.to(torch.float32), ref, atol=1e-4, rtol=1e-4))
-    except Exception:
-        return False
 
 
 def _extract_scaleless_rmsnorm_eps(norm: nn.Module | None, head_dim: int, device: torch.device, dtype: torch.dtype) -> float | None:
@@ -564,6 +503,7 @@ class HybridFastDecodeRunner:
         self._static_next_token: torch.Tensor | None = None
         self._graph: Any = None
         self._graph_captured: bool = False
+        self._graph_has_step_advance: bool = False
 
     def reset_cache(self) -> None:
         self._seq_len = 0
@@ -575,6 +515,18 @@ class HybridFastDecodeRunner:
             t.zero_()
         for t in self._gdn_rec_states.values():
             t.zero_()
+
+    def _spec_uses_fused_conv_gdn(self, spec: _GDNLayerSpec) -> bool:
+        return (
+            self._use_cuda_fusions
+            and spec.out_is_trellis
+            and isinstance(spec.out_proj, TrellisLinear)
+            and spec.head_k_dim == 128
+            and spec.head_v_dim == 128
+            and spec.out_proj.padded_in == spec.num_v_heads * 128
+            and spec.out_proj.subspace_dim in (64, 128)
+            and spec.out_proj.uses_dp4a_i8(self.dtype)
+        )
 
     def _run_mlp(
         self,
@@ -770,6 +722,7 @@ class HybridFastDecodeRunner:
                 ):
                     nw, n_eps, n_off = spec.in_norm_params
                     if spec.qkvz_fused.uses_dp4a_i8(hidden.dtype):
+                        h_norm = torch.empty_like(hidden)
                         if pending_mlp_out is not None:
                             x_i8, x_sc, hidden = cuda_ext.residual_rmsnorm_fwht_i8(
                                 pending_mlp_out,
@@ -780,6 +733,7 @@ class HybridFastDecodeRunner:
                                 padded_in=spec.qkvz_fused.padded_in,
                                 subspace_dim=spec.qkvz_fused.subspace_dim,
                                 weight_offset=n_off,
+                                normed_out=h_norm,
                             )
                             pending_mlp_out = None
                         else:
@@ -792,13 +746,9 @@ class HybridFastDecodeRunner:
                                 padded_in=spec.qkvz_fused.padded_in,
                                 subspace_dim=spec.qkvz_fused.subspace_dim,
                                 weight_offset=n_off,
+                                normed_out=h_norm,
                             )
                         residual = hidden
-                        if spec.in_norm_fast is not None:
-                            iw, ieps = spec.in_norm_fast
-                            h_norm = F.rms_norm(hidden, (iw.shape[0],), iw, ieps)
-                        else:
-                            h_norm = spec.input_layernorm(hidden)
                         qkv_lin, z_lin = spec.qkvz_fused.forward_from_rotated_i8(
                             x_i8, x_sc, out_dtype=hidden.dtype
                         )
@@ -859,24 +809,14 @@ class HybridFastDecodeRunner:
                 conv_st = self._gdn_conv_states[spec.layer_idx]
                 rec_st = self._gdn_rec_states[spec.layer_idx]
                 if use_fusions:
-                    qkv_conv = cuda_ext.causal_conv1d_update(
-                        qkv_lin.view(1, spec.conv_dim),
-                        conv_st,
-                        spec.conv_weight,
-                        spec.conv_bias,
-                        True,
-                    )
-                    if (
-                        spec.out_is_trellis
-                        and isinstance(spec.out_proj, TrellisLinear)
-                        and spec.head_k_dim == 128
-                        and spec.head_v_dim == 128
-                        and spec.out_proj.padded_in == spec.num_v_heads * 128
-                        and spec.out_proj.subspace_dim in (64, 128)
-                        and spec.out_proj.uses_dp4a_i8(hidden.dtype)
-                    ):
-                        gdn_i8, gdn_sc = cuda_ext.gdn_decode_step_fwht_i8(
-                            qkv_conv,
+                    if self._spec_uses_fused_conv_gdn(spec):
+                        assert isinstance(spec.out_proj, TrellisLinear)
+                        gdn_i8, gdn_sc = cuda_ext.conv1d_gdn_decode_step_fwht_i8(
+                            qkv_lin.view(1, spec.conv_dim),
+                            conv_st,
+                            spec.conv_weight,
+                            spec.conv_bias,
+                            pos_t,
                             z_lin.view(1, -1),
                             a_t,
                             b_t,
@@ -896,22 +836,59 @@ class HybridFastDecodeRunner:
                             gdn_i8, gdn_sc, out_dtype=hidden.dtype
                         )
                     else:
-                        gdn_out = cuda_ext.gdn_decode_step(
-                            qkv_conv,
-                            z_lin.view(1, -1),
-                            a_t,
-                            b_t,
-                            spec.A_log,
-                            spec.dt_bias,
-                            spec.gdn_norm_weight,
-                            rec_st,
-                            spec.num_k_heads,
-                            spec.num_v_heads,
-                            spec.head_k_dim,
-                            spec.head_v_dim,
-                            spec.gdn_norm_eps,
+                        qkv_conv = cuda_ext.causal_conv1d_update(
+                            qkv_lin.view(1, spec.conv_dim),
+                            conv_st,
+                            spec.conv_weight,
+                            spec.conv_bias,
+                            True,
                         )
-                        attn_out = spec.out_proj(gdn_out.unsqueeze(1))
+                        if (
+                            spec.out_is_trellis
+                            and isinstance(spec.out_proj, TrellisLinear)
+                            and spec.head_k_dim == 128
+                            and spec.head_v_dim == 128
+                            and spec.out_proj.padded_in == spec.num_v_heads * 128
+                            and spec.out_proj.subspace_dim in (64, 128)
+                            and spec.out_proj.uses_dp4a_i8(hidden.dtype)
+                        ):
+                            gdn_i8, gdn_sc = cuda_ext.gdn_decode_step_fwht_i8(
+                                qkv_conv,
+                                z_lin.view(1, -1),
+                                a_t,
+                                b_t,
+                                spec.A_log,
+                                spec.dt_bias,
+                                spec.gdn_norm_weight,
+                                rec_st,
+                                spec.out_proj.signs_in,
+                                spec.num_k_heads,
+                                spec.num_v_heads,
+                                spec.head_k_dim,
+                                spec.head_v_dim,
+                                spec.out_proj.subspace_dim,
+                                spec.gdn_norm_eps,
+                            )
+                            attn_out = spec.out_proj.forward_from_rotated_i8(
+                                gdn_i8, gdn_sc, out_dtype=hidden.dtype
+                            )
+                        else:
+                            gdn_out = cuda_ext.gdn_decode_step(
+                                qkv_conv,
+                                z_lin.view(1, -1),
+                                a_t,
+                                b_t,
+                                spec.A_log,
+                                spec.dt_bias,
+                                spec.gdn_norm_weight,
+                                rec_st,
+                                spec.num_k_heads,
+                                spec.num_v_heads,
+                                spec.head_k_dim,
+                                spec.head_v_dim,
+                                spec.gdn_norm_eps,
+                            )
+                            attn_out = spec.out_proj(gdn_out.unsqueeze(1))
                 else:
                     # Pure PyTorch fallback for CPU tests
                     conv_st[:, :, :-1].copy_(conv_st[:, :, 1:].clone())
@@ -1047,10 +1024,9 @@ class HybridFastDecodeRunner:
 
                 attn_gate: torch.Tensor | None = None
                 if spec.has_attn_gate:
-                    q_lin, attn_gate = torch.chunk(
-                        q_lin.view(1, 1, spec.num_heads, spec.head_dim * 2), 2, dim=-1
-                    )
-                    attn_gate = attn_gate.reshape(1, 1, spec.num_heads * spec.head_dim)
+                    q_lin_4d = q_lin.view(1, 1, spec.num_heads, spec.head_dim * 2)
+                    q_lin = q_lin_4d[..., : spec.head_dim]
+                    attn_gate = q_lin_4d[:, 0, :, spec.head_dim :]
                 else:
                     q_lin = q_lin.view(1, 1, spec.num_heads, spec.head_dim)
 
@@ -1095,8 +1071,7 @@ class HybridFastDecodeRunner:
                         v_in = v_raw
 
                     can_fuse_o_i8 = (
-                        not spec.has_attn_gate
-                        and spec.o_is_trellis
+                        spec.o_is_trellis
                         and isinstance(spec.o_proj, TrellisLinear)
                         and spec.o_proj.uses_dp4a_i8(hidden.dtype)
                         and spec.o_proj.padded_in == spec.num_heads * spec.head_dim
@@ -1123,6 +1098,7 @@ class HybridFastDecodeRunner:
                             o_quant_i8=True,
                             o_subspace_dim=o_lin.subspace_dim,
                             v_norm_eps=v_eps,
+                            attn_gate=attn_gate,
                         )
                         o_out = o_lin.forward_from_rotated_i8(o_i8, o_sc, out_dtype=hidden.dtype)
                     else:
@@ -1210,7 +1186,9 @@ class HybridFastDecodeRunner:
                 if o_out is None:
                     attn_flat = attn_out.transpose(1, 2).reshape(1, 1, spec.num_heads * spec.head_dim)
                     if attn_gate is not None:
-                        attn_flat = attn_flat * torch.sigmoid(attn_gate)
+                        attn_flat = attn_flat * torch.sigmoid(
+                            attn_gate.reshape(1, 1, spec.num_heads * spec.head_dim)
+                        )
                     o_out = spec.o_proj(attn_flat)
                 if spec.has_gemma_norms and use_fusions and spec.post_ffn_norm_params is not None:
                     hidden, mlp_out_g = self._run_mlp(
@@ -1335,29 +1313,26 @@ class HybridFastDecodeRunner:
                         )
                         qkv_conv = F.silu(conv_out).transpose(1, 2)  # [1, m, C]
 
-                        # Step through chunk tokens via CUDA kernel (fast & zero extra peak VRAM!)
+                        # Step through chunk tokens via single-launch CUDA prefill kernel (zero extra peak VRAM!)
                         rec_st = self._gdn_rec_states[spec.layer_idx]
-                        outs = []
                         if self._use_cuda_fusions:
-                            for t_i in range(m):
-                                o_i = cuda_ext.gdn_decode_step(
-                                    qkv_conv[:, t_i, :].contiguous(),
-                                    z_lin[:, t_i, :].contiguous(),
-                                    a_t[:, t_i, :].contiguous(),
-                                    b_t[:, t_i, :].contiguous(),
-                                    spec.A_log,
-                                    spec.dt_bias,
-                                    spec.gdn_norm_weight,
-                                    rec_st,
-                                    spec.num_k_heads,
-                                    spec.num_v_heads,
-                                    spec.head_k_dim,
-                                    spec.head_v_dim,
-                                    spec.gdn_norm_eps,
-                                )
-                                outs.append(o_i)
-                            gdn_out = torch.stack(outs, dim=1)
+                            gdn_out = cuda_ext.gdn_prefill_chunk(
+                                qkv_conv.contiguous(),
+                                z_lin.contiguous(),
+                                a_t.contiguous(),
+                                b_t.contiguous(),
+                                spec.A_log,
+                                spec.dt_bias,
+                                spec.gdn_norm_weight,
+                                rec_st,
+                                spec.num_k_heads,
+                                spec.num_v_heads,
+                                spec.head_k_dim,
+                                spec.head_v_dim,
+                                spec.gdn_norm_eps,
+                            )
                         else:
+                            outs = []
                             kd = spec.num_k_heads * spec.head_k_dim
                             rep = spec.num_v_heads // spec.num_k_heads
                             for t_i in range(m):
@@ -1474,10 +1449,8 @@ class HybridFastDecodeRunner:
                                 q_pos = pos_vec.view(m, 1)
                                 mask = ((k_pos.view(1, -1) <= q_pos) & (k_pos.view(1, -1) > q_pos - sw)).view(1, 1, m, -1)
                                 gqa = spec.num_heads // spec.num_kv_heads
-                                k_exp = k_cat.repeat_interleave(gqa, dim=1) if gqa > 1 else k_cat
-                                v_exp = v_cat.repeat_interleave(gqa, dim=1) if gqa > 1 else v_cat
                                 attn_out = F.scaled_dot_product_attention(
-                                    q, k_exp, v_exp, attn_mask=mask, scale=spec.scaling
+                                    q, k_cat, v_cat, attn_mask=mask, scale=spec.scaling, enable_gqa=(gqa > 1)
                                 )
                                 # Write the latest <= cap tokens from this chunk into ring buffer
                                 take = min(m, cap)
@@ -1494,10 +1467,8 @@ class HybridFastDecodeRunner:
                                 k_pos = torch.arange(s1, device=self.device).view(1, s1)
                                 mask = (k_pos <= q_pos).view(1, 1, m, s1)
                                 gqa = spec.num_heads // spec.num_kv_heads
-                                k_exp = k_sl.repeat_interleave(gqa, dim=1) if gqa > 1 else k_sl
-                                v_exp = v_sl.repeat_interleave(gqa, dim=1) if gqa > 1 else v_sl
                                 attn_out = F.scaled_dot_product_attention(
-                                    q, k_exp, v_exp, attn_mask=mask, scale=spec.scaling
+                                    q, k_sl, v_sl, attn_mask=mask, scale=spec.scaling, enable_gqa=(gqa > 1)
                                 )
 
                         attn_flat = attn_out.transpose(1, 2).reshape(1, m, spec.num_heads * spec.head_dim)
@@ -1516,6 +1487,13 @@ class HybridFastDecodeRunner:
                         logits = torch.tanh(logits / cap_v) * cap_v
                     last_logits = logits
 
+        for spec in self._specs:
+            if isinstance(spec, _GDNLayerSpec) and self._spec_uses_fused_conv_gdn(spec):
+                conv_st = self._gdn_conv_states[spec.layer_idx]
+                shift = seq_len % spec.conv_kernel_size
+                if shift != 0:
+                    conv_st.copy_(torch.roll(conv_st, shifts=shift, dims=-1))
+
         self._seq_len = seq_len
         if self._uniform_kv is not None:
             self._uniform_kv.seq_len = seq_len
@@ -1531,20 +1509,38 @@ class HybridFastDecodeRunner:
         saved_conv = {k: v.clone() for k, v in self._gdn_conv_states.items()}
         saved_rec = {k: v.clone() for k, v in self._gdn_rec_states.items()}
         saved_seq = self._seq_len
+        use_step_advance = bool(self.device.type == "cuda" and cuda_ext.is_available())
+        cap_pos = min(max(saved_seq, 0), self.max_seq_len - 1)
+        cap_seq = min(max(saved_seq + 1, 1), self.max_seq_len)
 
         self._static_token_id.fill_(1)
-        self._static_pos.fill_(min(max(saved_seq, 0), self.max_seq_len - 1))
-        self._static_seq_len.fill_(min(max(saved_seq + 1, 1), self.max_seq_len))
+        self._static_pos.fill_(cap_pos)
+        self._static_seq_len.fill_(cap_seq)
 
         s = torch.cuda.Stream(device=self.device)
         s.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(s):
             for _ in range(2):
                 with torch.no_grad():
-                    self._decode_step_m1_body(
+                    self._static_token_id.fill_(1)
+                    self._static_pos.fill_(cap_pos)
+                    self._static_seq_len.fill_(cap_seq)
+                    _, nxt_w = self._decode_step_m1_body(
                         self._static_token_id, self._static_pos, self._static_seq_len
                     )
+                    if use_step_advance:
+                        cuda_ext.step_advance(
+                            self._static_token_id,
+                            nxt_w,
+                            self._static_pos,
+                            self._static_seq_len,
+                            self.max_seq_len,
+                        )
         torch.cuda.current_stream(self.device).wait_stream(s)
+
+        self._static_token_id.fill_(1)
+        self._static_pos.fill_(cap_pos)
+        self._static_seq_len.fill_(cap_seq)
 
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
@@ -1552,9 +1548,18 @@ class HybridFastDecodeRunner:
                 self._static_logits, self._static_next_token = self._decode_step_m1_body(
                     self._static_token_id, self._static_pos, self._static_seq_len
                 )
+                if use_step_advance:
+                    cuda_ext.step_advance(
+                        self._static_token_id,
+                        self._static_next_token,
+                        self._static_pos,
+                        self._static_seq_len,
+                        self.max_seq_len,
+                    )
         torch.cuda.synchronize(self.device)
         self._graph = g
         self._graph_captured = True
+        self._graph_has_step_advance = use_step_advance
 
         # Restore states cleanly
         for k, v in saved_conv.items():
@@ -1630,10 +1635,11 @@ class HybridFastDecodeRunner:
                 nxt_slot = cur_slot ^ 1
                 has_next = (step + 1 < n_steps) and (self._seq_len < self.max_seq_len)
                 if has_next:
-                    self._static_token_id.copy_(self._static_next_token.view(1, 1), non_blocking=True)
                     pos = self._seq_len
-                    self._static_pos.fill_(pos)
-                    self._static_seq_len.fill_(pos + 1)
+                    if not self._graph_has_step_advance:
+                        self._static_token_id.copy_(self._static_next_token.view(1, 1), non_blocking=True)
+                        self._static_pos.fill_(pos)
+                        self._static_seq_len.fill_(pos + 1)
                     self._graph.replay()
                     self._seq_len = pos + 1
                     if self._uniform_kv is not None:

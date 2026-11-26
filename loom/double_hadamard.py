@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 
 from ._bridge import as_f32_contiguous, get_lib
+from ._hadamard import _fwht_butterfly_blocks, _get_hadamard_mat
 from .linear import TrellisLinear
 from .quantize import (
     QuantizedMatrix,
@@ -25,7 +26,6 @@ def _fwht_torch_subspace_typed(
     x: torch.Tensor, signs: torch.Tensor, block: int, inverse: bool
 ) -> torch.Tensor:
     """Orthogonal subspace FWHT preserving float64 for gradcheck and using float32 otherwise."""
-    orig_shape = x.shape
     orig_dtype = x.dtype
     work_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
 
@@ -33,15 +33,7 @@ def _fwht_torch_subspace_typed(
     sg = signs.to(device=x.device, dtype=work_dtype)
     if not inverse:
         y = y * sg
-    y = y.reshape(-1, y.shape[-1] // block, block)
-    h = 1
-    while h < block:
-        y = y.reshape(-1, block // (2 * h), 2, h)
-        a = y[:, :, 0, :]
-        b = y[:, :, 1, :]
-        y = torch.stack((a + b, a - b), dim=2).reshape(-1, block)
-        h <<= 1
-    y = y.reshape(orig_shape) * (1.0 / math.sqrt(float(block)))
+    y = _fwht_butterfly_blocks(y, block)
     if inverse:
         y = y * sg
     return y.to(orig_dtype)
@@ -52,22 +44,26 @@ def _signed_fwht_apply(
 ) -> torch.Tensor:
     """Apply signed subspace FWHT along the last dimension using Mojo on CPU float32."""
     if x.device.type == "cpu" and x.dtype == torch.float32:
-        orig_shape = x.shape
-        cols = orig_shape[-1]
-        x2d = as_f32_contiguous(x.reshape(-1, cols))
-        sg = signs.to(device="cpu", dtype=torch.int8).contiguous()
-        dst = torch.empty_like(x2d)
-        lib = get_lib()
-        lib.loom_signed_fwht_rows(
-            x2d.data_ptr(),
-            sg.data_ptr(),
-            dst.data_ptr(),
-            x2d.shape[0],
-            cols,
-            subspace_dim,
-            1 if inverse else 0,
-        )
-        return dst.reshape(orig_shape)
+        try:
+            lib = get_lib()
+        except (FileNotFoundError, OSError, RuntimeError):
+            lib = None
+        if lib is not None:
+            orig_shape = x.shape
+            cols = orig_shape[-1]
+            x2d = as_f32_contiguous(x.reshape(-1, cols))
+            sg = signs.to(device="cpu", dtype=torch.int8).contiguous()
+            dst = torch.empty_like(x2d)
+            lib.loom_signed_fwht_rows(
+                x2d.data_ptr(),
+                sg.data_ptr(),
+                dst.data_ptr(),
+                x2d.shape[0],
+                cols,
+                subspace_dim,
+                1 if inverse else 0,
+            )
+            return dst.reshape(orig_shape)
     return _fwht_torch_subspace_typed(x, signs, subspace_dim, inverse)
 
 
@@ -119,10 +115,7 @@ def build_dense_signed_hadamard(
     dim = signs.numel()
     if dim % subspace_dim != 0:
         raise ValueError(f"dim={dim} must be divisible by subspace_dim={subspace_dim}")
-    h = torch.tensor([[1.0]], dtype=torch.float32)
-    while h.shape[0] < subspace_dim:
-        h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
-    h = h / math.sqrt(float(subspace_dim))
+    h = _get_hadamard_mat(subspace_dim, signs.device, torch.float32)
     n_blocks = dim // subspace_dim
     h_full = torch.block_diag(*([h] * n_blocks))
     return h_full * signs.to(torch.float32).unsqueeze(0)

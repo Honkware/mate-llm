@@ -8,19 +8,13 @@ import torch
 import torch.nn.functional as F
 
 from ._bridge import as_f32_contiguous, get_lib, get_max_gpu_ops, np_ptr
+from ._hadamard import _hadamard_matrix, _next_pow2
 
 # 8-level optimal Lloyd-Max centroids for N(0, 1) (scaled by 1/sqrt(padded_dim) per head).
 LLOYD_MAX_3BIT_UNIT = np.array(
     [-2.15199, -1.34391, -0.75601, -0.24509, 0.24509, 0.75601, 1.34391, 2.15199],
     dtype=np.float32,
 )
-
-
-def _next_pow2(n: int) -> int:
-    p = 8
-    while p < n:
-        p <<= 1
-    return p
 
 
 def random_so4_quaternions(n_heads: int, padded_dim: int, seed: int = 0) -> np.ndarray:
@@ -119,7 +113,54 @@ class IsoQuantKVCache:
         seq_add = k_bhsd.shape[2]
         k_pad = self._pad_last_dim_np(k_bhsd)
         v_pad = self._pad_last_dim_np(v_bhsd)
-        lib = get_lib()
+        try:
+            lib = get_lib()
+        except (FileNotFoundError, OSError, RuntimeError):
+            lib = None
+
+        if lib is None:
+            h_mat = _hadamard_matrix(self.padded_dim)
+            n_blocks = self.padded_dim // 4
+            n_groups = self.padded_dim // 8
+            cb = self.codebook
+            shifts = np.arange(8, dtype=np.uint32) * np.uint32(3)
+
+            def _pack_np(x_seq: np.ndarray, quats_h: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+                y = x_seq @ h_mat
+                v = y.reshape(seq_add, n_blocks, 4)
+                qv = quats_h.reshape(1, n_blocks, 8)
+                l0, l1, l2, l3 = qv[..., 0], qv[..., 1], qv[..., 2], qv[..., 3]
+                r0, r1, r2, r3 = qv[..., 4], -qv[..., 5], -qv[..., 6], -qv[..., 7]
+                v0, v1, v2, v3 = v[..., 0], v[..., 1], v[..., 2], v[..., 3]
+                t0 = l0 * v0 - l1 * v1 - l2 * v2 - l3 * v3
+                t1 = l0 * v1 + l1 * v0 + l2 * v3 - l3 * v2
+                t2 = l0 * v2 - l1 * v3 + l2 * v0 + l3 * v1
+                t3 = l0 * v3 + l1 * v2 - l2 * v1 + l3 * v0
+                o0 = t0 * r0 - t1 * r1 - t2 * r2 - t3 * r3
+                o1 = t0 * r1 + t1 * r0 + t2 * r3 - t3 * r2
+                o2 = t0 * r2 - t1 * r3 + t2 * r0 + t3 * r1
+                o3 = t0 * r3 + t1 * r2 - t2 * r1 + t3 * r0
+                rot = np.stack((o0, o1, o2, o3), axis=-1).reshape(seq_add, self.padded_dim)
+                sc = np.sqrt(np.sum(rot * rot, axis=-1)).astype(np.float32)
+                sc_safe = np.where(sc < 1e-8, np.float32(1.0), sc)
+                normed = rot / sc_safe[:, None]
+                codes = np.argmin(np.abs(normed[..., None] - cb[None, None, :]), axis=-1).astype(np.uint32)
+                codes_g = codes.reshape(seq_add, n_groups, 8)
+                bits24 = np.bitwise_or.reduce(codes_g << shifts[None, None, :], axis=-1)
+                packed = np.stack(
+                    (bits24 & 0xFF, (bits24 >> 8) & 0xFF, (bits24 >> 16) & 0xFF), axis=-1
+                ).astype(np.uint8).reshape(seq_add, self.bytes_per_vec)
+                return packed, sc_safe
+
+            for b in range(self.batch_size):
+                for h in range(self.n_kv_heads):
+                    kp_dst, ks_dst = _pack_np(k_pad[b, h], self.quats_k[h])
+                    vp_dst, vs_dst = _pack_np(v_pad[b, h], self.quats_v[h])
+                    self.k_packed[b, h, start_pos : start_pos + seq_add] = kp_dst
+                    self.k_scales[b, h, start_pos : start_pos + seq_add] = ks_dst
+                    self.v_packed[b, h, start_pos : start_pos + seq_add] = vp_dst
+                    self.v_scales[b, h, start_pos : start_pos + seq_add] = vs_dst
+            return
 
         for b in range(self.batch_size):
             for h in range(self.n_kv_heads):

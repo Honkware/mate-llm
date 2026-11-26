@@ -20,16 +20,17 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ._bridge import as_f32_contiguous, get_lib, get_max_gpu_ops
-from .cptc import HALF_TABLE_LEN, encode_e2m5_unsigned
-from .double_hadamard import DoubleHadamardTrellisLinear, signed_fwht
-from .hf import _set_submodule
-from .linear import (
+from ._hadamard import _fwht_torch_subspace
+from ._hf_utils import _infer_model_device
+from ._policy import _set_submodule
+from ._trellis_dispatch import (
     _PREFILL_CHUNK_TILES,
-    TrellisLinear,
     _build_state_vals_1024,
-    _fwht_torch_subspace,
     _get_decode_scratch,
 )
+from .cptc import HALF_TABLE_LEN, encode_e2m5_unsigned
+from .double_hadamard import DoubleHadamardTrellisLinear, signed_fwht
+from .linear import TrellisLinear
 from .quantize import TILE_LEN
 
 __all__ = [
@@ -598,14 +599,6 @@ class ScaleTunableTrellisLinear(nn.Module):
                         device=t.lut_e2m5.device, dtype=t.lut_e2m5.dtype
                     )
                 )
-
-
-def _infer_model_device(model: nn.Module) -> torch.device:
-    for p in model.parameters():
-        return p.device
-    for b in model.buffers():
-        return b.device
-    return torch.device("cpu")
 
 
 def _move_batch(batch: Any, device: torch.device) -> Any:

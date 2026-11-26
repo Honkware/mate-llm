@@ -16,21 +16,13 @@ import torch.nn.functional as F
 
 from . import cuda_ext
 from ._bridge import get_lib, get_max_gpu_ops, np_ptr
-from .kv_cache import _next_pow2, random_so4_quaternions
-
-_E8_HADAMARD_CACHE: dict[tuple[int, str], torch.Tensor] = {}
-
-
-def _get_e8_hadamard(dim: int, device: torch.device) -> torch.Tensor:
-    key = (dim, str(device))
-    mat = _E8_HADAMARD_CACHE.get(key)
-    if mat is None:
-        h = torch.tensor([[1.0]], dtype=torch.float32)
-        while h.shape[0] < dim:
-            h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
-        mat = (h * (1.0 / math.sqrt(float(dim)))).to(device=device).contiguous()
-        _E8_HADAMARD_CACHE[key] = mat
-    return mat
+from ._hadamard import (
+    _HADAMARD_CACHE as _E8_HADAMARD_CACHE,
+    _fwht_last_dim,
+    _get_hadamard_mat as _get_e8_hadamard,
+    _next_pow2,
+)
+from .kv_cache import random_so4_quaternions
 
 
 # Lower-triangular E8 lattice generator matrix (rows are basis vectors, det(G) = 1).
@@ -167,24 +159,6 @@ def _e8_coset_residual(w: torch.Tensor, q: int) -> torch.Tensor:
     d0 = (r0 * r0).sum(dim=-1, keepdim=True)
     d1 = (r1 * r1).sum(dim=-1, keepdim=True)
     return torch.where(d0 <= d1, r0, r1)
-
-
-def _fwht_last_dim(x: torch.Tensor) -> torch.Tensor:
-    """Normalized Walsh-Hadamard transform along the power-of-2 last dimension."""
-    orig_shape = x.shape
-    dim = orig_shape[-1]
-    if x.device.type != "cpu" and dim <= 256:
-        h_mat = _get_e8_hadamard(dim, x.device)
-        return (x.reshape(-1, dim) @ h_mat).reshape(orig_shape)
-    y = x.reshape(-1, dim)
-    h = 1
-    while h < dim:
-        y = y.reshape(-1, dim // (2 * h), 2, h)
-        a = y[:, :, 0, :]
-        b = y[:, :, 1, :]
-        y = torch.stack((a + b, a - b), dim=2).reshape(-1, dim)
-        h <<= 1
-    return (y * (1.0 / math.sqrt(float(dim)))).reshape(orig_shape)
 
 
 def _apply_so4(x: torch.Tensor, quats: torch.Tensor, inverse: bool = False) -> torch.Tensor:
@@ -834,7 +808,7 @@ class E8LatticeKVCache:
         use_cuda_pack = (
             self.device.type == "cuda"
             and self.padded_dim <= 256
-            and n_add <= 64
+            and n_add <= 65535
             and cuda_ext.is_available()
         )
         if use_cuda_pack and self.cfg_k.bits_per_block in (24, 27, 32):
@@ -1278,8 +1252,11 @@ class E8LatticeKVCache:
                     )
                     out_rot = out_3d.reshape(b_sz, self.n_kv_heads, gqa_ratio, self.padded_dim)
             elif native_supported and self.device.type == "cpu":
-                lib = get_lib()
-                if hasattr(lib, "loom_e8_decode_attn_f32"):
+                try:
+                    lib = get_lib()
+                except (FileNotFoundError, OSError, RuntimeError):
+                    lib = None
+                if lib is not None and hasattr(lib, "loom_e8_decode_attn_f32"):
                     q_rot_np = np.ascontiguousarray(q_rot.detach().numpy(), dtype=np.float32)
                     out_rot_np = np.empty_like(q_rot_np)
                     k_packed_np = self.k_packed.detach().numpy()

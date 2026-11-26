@@ -22,8 +22,7 @@ import torch
 import torch.nn.functional as F
 
 from . import cuda_ext
-from .e8_kv import _fwht_last_dim
-from .kv_cache import _next_pow2
+from ._hadamard import _fwht_last_dim, _next_pow2
 
 
 @dataclass(frozen=True, slots=True)

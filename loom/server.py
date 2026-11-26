@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import inspect
 import json
 import sys
 import threading
@@ -14,10 +13,20 @@ import uuid
 
 import torch
 
+from ._hf_utils import (
+    _cache_kwarg_name,
+    _extract_past_kv,
+    _get_callable_signature_info,
+    _infer_model_device,
+    _resolve_cache_kwarg,
+)
+from ._sampling import (
+    _IncrementalDetokenizer,
+    _is_eos,
+    _sample_next_token,
+)
 from .hf_cache import (
     IsoQuantHFCache,
-    _cache_kwarg_name,
-    _infer_model_device,
     enable_fast_e8_attention,
 )
 
@@ -32,66 +41,27 @@ class StreamChunk:
     kv_compression_ratio: float = 0.0
 
 
-def _sample_next_token(logits: torch.Tensor, temperature: float, top_p: float) -> int:
-    vec = logits.detach().to(dtype=torch.float32)
-    if temperature <= 0.0:
-        return int(torch.argmax(vec).item())
-
-    scaled = vec / float(temperature)
-    if 0.0 < top_p < 1.0:
-        sorted_logits, sorted_idx = torch.sort(scaled, descending=True)
-        probs = torch.softmax(sorted_logits, dim=-1)
-        cumprobs = torch.cumsum(probs, dim=-1)
-        keep = (cumprobs - probs) < top_p
-        keep[0] = True
-        filtered = torch.where(keep, probs, torch.zeros_like(probs))
-        filtered = filtered / filtered.sum().clamp_min(1e-12)
-        pick = int(torch.multinomial(filtered, 1).item())
-        return int(sorted_idx[pick].item())
-
-    probs = torch.softmax(scaled, dim=-1)
-    return int(torch.multinomial(probs, 1).item())
-
-
-def _is_eos(token_id: int, eos_token_id: Any) -> bool:
-    if eos_token_id is None:
-        return False
-    if isinstance(eos_token_id, (list, tuple, set)):
-        return token_id in eos_token_id
-    return token_id == int(eos_token_id)
-
-
-def _extract_past_kv(output: Any) -> Any:
-    if hasattr(output, "cache") and output.cache is not None:
-        return output.cache
-    if hasattr(output, "past_key_values") and output.past_key_values is not None:
-        return output.past_key_values
-    return None
-
-
 def _forward_step(model: Any, input_ids: torch.Tensor, kv_cache: Any) -> Any:
     target = model.forward if hasattr(model, "forward") else model
-    try:
-        sig = inspect.signature(target)
-        params = sig.parameters
-        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-    except (TypeError, ValueError):
-        params = {}
-        has_var_kw = True
+    param_names, has_var_kw = _get_callable_signature_info(target)
 
     kwargs: dict[str, Any] = {}
-    if has_var_kw or "use_cache" in params:
+    if has_var_kw or "use_cache" in param_names:
         kwargs["use_cache"] = True
     if kv_cache is not None:
-        cache_key = _cache_kwarg_name(target, model)
-        if has_var_kw or cache_key in params:
+        cache_key = _resolve_cache_kwarg(param_names, model)
+        if has_var_kw or cache_key in param_names:
             kwargs[cache_key] = kv_cache
-        elif "past_key_values" in params:
+        elif "past_key_values" in param_names:
             kwargs["past_key_values"] = kv_cache
-        elif "cache" in params:
+        elif "cache" in param_names:
             kwargs["cache"] = kv_cache
 
-    return model(input_ids=input_ids, **kwargs) if (has_var_kw or "input_ids" in params) else model(input_ids, **kwargs)
+    return (
+        model(input_ids=input_ids, **kwargs)
+        if (has_var_kw or "input_ids" in param_names)
+        else model(input_ids, **kwargs)
+    )
 
 
 def _format_chat_fallback(messages: list[dict[str, Any]]) -> str:
@@ -188,24 +158,45 @@ class LoomEngine:
         elif len(new_ids) < max_tokens:
             finish_reason = "stop"
 
-        emitted = ""
+        detok = _IncrementalDetokenizer(self.tokenizer, skip_special_tokens=True)
+        pending = ""
+        holdback = max((len(s) - 1 for s in stop_seqs), default=0)
+        stopped_by_seq = False
         kept_ids: list[int] = []
         for tid in new_ids:
             kept_ids.append(int(tid))
-            full_text = self.tokenizer.decode(kept_ids, skip_special_tokens=True)
-            hit = [full_text.find(s) for s in stop_seqs if s in full_text]
-            if hit:
-                clipped = full_text[: min(hit)]
-                delta = clipped[len(emitted) :]
-                if delta:
-                    yield StreamChunk(text=delta)
-                emitted = clipped
-                finish_reason = "stop"
-                break
-            delta = full_text[len(emitted) :]
-            if delta:
-                yield StreamChunk(text=delta)
-                emitted = full_text
+            piece = detok.step(int(tid))
+            if piece:
+                pending += piece
+            if stop_seqs:
+                hit = [pending.find(s) for s in stop_seqs if s in pending]
+                if hit:
+                    clipped = pending[: min(hit)]
+                    if clipped:
+                        yield StreamChunk(text=clipped)
+                    pending = ""
+                    finish_reason = "stop"
+                    stopped_by_seq = True
+                    break
+                if len(pending) > holdback:
+                    emit_len = len(pending) - holdback
+                    yield StreamChunk(text=pending[:emit_len])
+                    pending = pending[emit_len:]
+            elif pending:
+                yield StreamChunk(text=pending)
+                pending = ""
+
+        if not stopped_by_seq:
+            flushed = detok.flush()
+            if flushed:
+                pending += flushed
+            if stop_seqs and pending:
+                hit = [pending.find(s) for s in stop_seqs if s in pending]
+                if hit:
+                    pending = pending[: min(hit)]
+                    finish_reason = "stop"
+            if pending:
+                yield StreamChunk(text=pending)
 
         n_comp = len(kept_ids)
         kv_ratio = kv_cache.memory_stats()["compression_ratio"] if kv_cache is not None else 1.0
@@ -299,8 +290,9 @@ class LoomEngine:
 
             past_kv = kv_cache if kv_cache is not None else _extract_past_kv(out)
             generated_ids: list[int] = []
-            emitted_text = ""
-            full_text = ""
+            detok = _IncrementalDetokenizer(self.tokenizer, skip_special_tokens=True)
+            pending_text = ""
+            stopped_by_seq = False
             finish_reason = "length"
             cur_ids = input_ids
 
@@ -311,28 +303,27 @@ class LoomEngine:
                     break
 
                 generated_ids.append(next_id)
-                full_text = self.tokenizer.decode(generated_ids, skip_special_tokens=True)
+                piece = detok.step(next_id)
+                if piece:
+                    pending_text += piece
 
                 if stop_seqs:
-                    hits = [full_text.find(s) for s in stop_seqs if s in full_text]
+                    hits = [pending_text.find(s) for s in stop_seqs if s in pending_text]
                     if hits:
-                        clipped = full_text[: min(hits)]
-                        delta = clipped[len(emitted_text) :]
-                        if delta:
-                            yield StreamChunk(text=delta)
-                        emitted_text = clipped
+                        clipped = pending_text[: min(hits)]
+                        if clipped:
+                            yield StreamChunk(text=clipped)
+                        pending_text = ""
                         finish_reason = "stop"
+                        stopped_by_seq = True
                         break
-                    safe_end = max(len(emitted_text), len(full_text) - holdback)
-                    delta = full_text[len(emitted_text) : safe_end]
-                    if delta:
-                        yield StreamChunk(text=delta)
-                        emitted_text = full_text[:safe_end]
-                else:
-                    delta = full_text[len(emitted_text) :]
-                    if delta:
-                        yield StreamChunk(text=delta)
-                        emitted_text = full_text
+                    if len(pending_text) > holdback:
+                        emit_len = len(pending_text) - holdback
+                        yield StreamChunk(text=pending_text[:emit_len])
+                        pending_text = pending_text[emit_len:]
+                elif pending_text:
+                    yield StreamChunk(text=pending_text)
+                    pending_text = ""
 
                 if step + 1 >= max_tokens:
                     break
@@ -347,10 +338,17 @@ class LoomEngine:
                         cur_ids = torch.cat([cur_ids, next_tok], dim=1)
                         out = _forward_step(self.model, cur_ids, None)
 
-            if finish_reason != "stop" and len(emitted_text) < len(full_text):
-                tail = full_text[len(emitted_text) :]
-                if tail:
-                    yield StreamChunk(text=tail)
+            if not stopped_by_seq:
+                flushed = detok.flush()
+                if flushed:
+                    pending_text += flushed
+                if stop_seqs and pending_text:
+                    hits = [pending_text.find(s) for s in stop_seqs if s in pending_text]
+                    if hits:
+                        pending_text = pending_text[: min(hits)]
+                        finish_reason = "stop"
+                if pending_text:
+                    yield StreamChunk(text=pending_text)
 
             elapsed = max(1e-9, time.perf_counter() - t0)
             n_comp = len(generated_ids)
@@ -825,7 +823,7 @@ def _load_model_and_tokenizer(
     tokenizer = AutoTokenizer.from_pretrained(model_id_or_path)
     model = AutoModelForCausalLM.from_pretrained(model_id_or_path, dtype=torch_dtype)
     if checkpoint is not None:
-        from .hf import _set_submodule
+        from ._policy import _set_submodule
         from .linear import TrellisLinear
         from .quantize import load_checkpoint
 

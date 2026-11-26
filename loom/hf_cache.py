@@ -1,7 +1,6 @@
 """Hugging Face transformers Cache adapter backed by 3-bit IsoQuant KV compression."""
 from __future__ import annotations
 
-import inspect
 import threading
 import time
 from typing import Any
@@ -10,6 +9,14 @@ import numpy as np
 import torch
 
 from ._bridge import get_lib, np_ptr
+from ._hadamard import _hadamard_matrix
+from ._hf_utils import (
+    _SIG_CACHE,
+    _cache_kwarg_name,
+    _get_callable_signature_info,
+    _infer_model_device,
+    _resolve_cache_kwarg,
+)
 from .kv_cache import IsoQuantKVCache
 
 _ACTIVE_E8_DECODE = threading.local()
@@ -173,7 +180,10 @@ def _reconstruct_side(
         np.stack((o0, o1, o2, o3), axis=-1).reshape(b_sz * n_heads * seq_len, padded_dim),
         dtype=np.float32,
     )
-    get_lib().loom_fwht_rows(np_ptr(unrot), unrot.shape[0], padded_dim, padded_dim)
+    try:
+        get_lib().loom_fwht_rows(np_ptr(unrot), unrot.shape[0], padded_dim, padded_dim)
+    except (FileNotFoundError, OSError, RuntimeError):
+        unrot = np.ascontiguousarray(unrot @ _hadamard_matrix(padded_dim), dtype=np.float32)
     out = unrot.reshape(b_sz, n_heads, seq_len, padded_dim)
     if head_dim == padded_dim:
         return out
@@ -489,34 +499,6 @@ class IsoQuantHFCache(_HFCacheBase):
             "num_layers": active_layers,
             "seq_len": self.get_seq_length(0),
         }
-
-
-def _infer_model_device(model: Any) -> torch.device:
-    params = getattr(model, "parameters", None)
-    if callable(params):
-        first = next(params(), None)
-        if first is not None:
-            return first.device
-    dev = getattr(model, "device", None)
-    if isinstance(dev, torch.device):
-        return dev
-    if isinstance(dev, str):
-        return torch.device(dev)
-    return torch.device("cpu")
-
-
-def _cache_kwarg_name(fn: Any, model: Any) -> str:
-    try:
-        params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        params = {}
-    if "past_key_values" in params and "cache" not in params:
-        return "past_key_values"
-    if "cache" in params:
-        return "cache"
-    if _TRANSFORMERS_MAJOR >= 5 and hasattr(model, "_prepare_cache_for_generation"):
-        return "cache"
-    return "past_key_values"
 
 
 def generate_with_isoquant(

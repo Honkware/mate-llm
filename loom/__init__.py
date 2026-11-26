@@ -1,105 +1,147 @@
 """loom: CPTC-TQIR trellis quantization, Trellis-QLoRA, and 3-bit IsoQuant KV/MoE kernels in Mojo."""
 from __future__ import annotations
 
-from . import cuda_ext
-from .cptc import CPTCCodebook, effective_bits_from_mse, make_codebook
-from .double_hadamard import DoubleHadamardTrellisLinear
-from .e8_kv import E8_RATE_CONFIGS, E8LatticeKVCache, fit_nova_key_preconditioner
-from .exl3_codec import EXL3CompatCodec, compare_cptc_vs_qtip
-from .exl3_import import EXL3Linear, convert_exl3_to_loom, read_exl3_dir
-from .fast_decode import (
-    FastDecodeRunner,
-    StaticE8KVCache,
-    StaticFP16KVCache,
-    StaticKVarNKVCache,
-    is_supported_model,
-)
-from .fused import FusedRMSNorm, fused_chunked_cross_entropy, fused_rope, fused_swiglu
-from .fused_proj import (
-    BandedLMHeadLinear,
-    FusedTrellisProjection,
-    quantize_lm_head,
-)
-from .gguf_import import GGUFReader, quantize_gguf_to_loom
-from .hf import QuantReport, attach_trellis_qlora, export_quantized_model, quantize_model
-from .hf_cache import (
-    IsoQuantHFCache,
-    enable_fast_e8_attention,
-    generate_with_isoquant,
-    register_e8_attention,
-)
-from .kv_cache import IsoQuantKVCache
-from .kvarn_kv import KVARN_PRESETS, KVarNConfig, KVarNKVCache, log_sinkhorn_varn
-from .linear import TrellisLinear, TrellisQLoRALinear
-from .loftq import loftq_trellis_init, make_loftq_trellis_qlora
-from .mlx_import import (
-    convert_awq_gptq_to_loom,
-    convert_bnb_nf4_to_loom,
-    convert_fp4_to_loom,
-    convert_fp8_to_loom,
-    convert_mlx_to_loom,
-    detect_checkpoint_format,
-)
-from .moe import (
-    DeferredColdResidual,
-    HybridMoERouterRunner,
-    Int8Linear,
-    LRCExpertCachePolicy,
-    LRUExpertPager,
-    MoEExpertStat,
-    RoleQuantPolicy,
-    TrellisMoEBlock,
-    allocate_moe_expert_bits,
-)
-from .nf12 import NF12Embedding, NF12Linear, NF12Tensor, nf12_pack, nf12_unpack
-from .quantize import (
-    CPTCTQIRCodec,
-    QuantizedMatrix,
-    TrellisCodec,
-    choose_subspace_dim,
-    compute_esg_permutation,
-    dequantize_matrix,
-    load_checkpoint,
-    quantize_matrix,
-    save_checkpoint,
-)
-from .scale_tune import (
-    ScaleTunableTrellisLinear,
-    ScaleTuneReport,
-    cache_reference_logits,
-    mix_calibration_batches,
-    tune_quantized_scales,
-)
-from .sensitivity import (
-    LMHeadBandPlan,
-    LayerSpec,
-    SensitivityPlan,
-    allocate_layer_bits,
-    allocate_mixed_precision,
-    build_calibration_mixture,
-    build_probability_banded_lm_head_plan,
-    score_layer_sensitivity,
-    score_modules_kl_grad,
-)
-from .server import LoomEngine, create_server, run_interactive_chat, serve_model
-from .speculative import (
-    BilinearPathSelector,
-    DFlash2Config,
-    DFlash2Drafter,
-    DSparkBucketScheduler,
-    DynamicDepthwiseConv2Tap,
-    FRSpecVocabHead,
-    FeatureSink,
-    NativeMTPDrafter,
-    SpeculativeChunk,
-    SpeculativeConfig,
-    SpeculativeDecoder,
-    SpeculativeStats,
-    SuffixSpeculator,
-    profile_sps,
-    verify_greedy_vectorized,
-    verify_rejection_vectorized,
-)
+import importlib
+from typing import Any
+
+# Map public export name -> (relative_module_name, attribute_name_or_None_for_submodule).
+_EXPORTS: dict[str, tuple[str, str | None]] = {
+    "cuda_ext": (".cuda_ext", None),
+    # cptc
+    "CPTCCodebook": (".cptc", "CPTCCodebook"),
+    "effective_bits_from_mse": (".cptc", "effective_bits_from_mse"),
+    "make_codebook": (".cptc", "make_codebook"),
+    # double_hadamard
+    "DoubleHadamardTrellisLinear": (".double_hadamard", "DoubleHadamardTrellisLinear"),
+    # e8_kv
+    "E8_RATE_CONFIGS": (".e8_kv", "E8_RATE_CONFIGS"),
+    "E8LatticeKVCache": (".e8_kv", "E8LatticeKVCache"),
+    "fit_nova_key_preconditioner": (".e8_kv", "fit_nova_key_preconditioner"),
+    # exl3_codec
+    "EXL3CompatCodec": (".exl3_codec", "EXL3CompatCodec"),
+    "compare_cptc_vs_qtip": (".exl3_codec", "compare_cptc_vs_qtip"),
+    # exl3_import
+    "EXL3Linear": (".exl3_import", "EXL3Linear"),
+    "convert_exl3_to_loom": (".exl3_import", "convert_exl3_to_loom"),
+    "read_exl3_dir": (".exl3_import", "read_exl3_dir"),
+    # fast_decode
+    "FastDecodeRunner": (".fast_decode", "FastDecodeRunner"),
+    "is_supported_model": (".fast_decode", "is_supported_model"),
+    # hybrid_decode
+    "HybridFastDecodeRunner": (".hybrid_decode", "HybridFastDecodeRunner"),
+    "is_hybrid_supported_model": (".hybrid_decode", "is_hybrid_supported_model"),
+    # static_kv
+    "StaticE8KVCache": (".static_kv", "StaticE8KVCache"),
+    "StaticFP16KVCache": (".static_kv", "StaticFP16KVCache"),
+    "StaticKVarNKVCache": (".static_kv", "StaticKVarNKVCache"),
+    "StaticR4KVCache": (".static_kv", "StaticR4KVCache"),
+    # fused
+    "FusedRMSNorm": (".fused", "FusedRMSNorm"),
+    "fused_chunked_cross_entropy": (".fused", "fused_chunked_cross_entropy"),
+    "fused_rope": (".fused", "fused_rope"),
+    "fused_swiglu": (".fused", "fused_swiglu"),
+    # fused_proj
+    "BandedLMHeadLinear": (".fused_proj", "BandedLMHeadLinear"),
+    "FusedTrellisProjection": (".fused_proj", "FusedTrellisProjection"),
+    "quantize_lm_head": (".fused_proj", "quantize_lm_head"),
+    # gguf_import
+    "GGUFReader": (".gguf_import", "GGUFReader"),
+    "quantize_gguf_to_loom": (".gguf_import", "quantize_gguf_to_loom"),
+    # hf
+    "QuantReport": (".hf", "QuantReport"),
+    "attach_trellis_qlora": (".hf", "attach_trellis_qlora"),
+    "export_quantized_model": (".hf", "export_quantized_model"),
+    "quantize_model": (".hf", "quantize_model"),
+    # hf_cache
+    "IsoQuantHFCache": (".hf_cache", "IsoQuantHFCache"),
+    "enable_fast_e8_attention": (".hf_cache", "enable_fast_e8_attention"),
+    "generate_with_isoquant": (".hf_cache", "generate_with_isoquant"),
+    "register_e8_attention": (".hf_cache", "register_e8_attention"),
+    # kv_cache
+    "IsoQuantKVCache": (".kv_cache", "IsoQuantKVCache"),
+    # kvarn_kv
+    "KVARN_PRESETS": (".kvarn_kv", "KVARN_PRESETS"),
+    "KVarNConfig": (".kvarn_kv", "KVarNConfig"),
+    "KVarNKVCache": (".kvarn_kv", "KVarNKVCache"),
+    "log_sinkhorn_varn": (".kvarn_kv", "log_sinkhorn_varn"),
+    # linear
+    "TrellisLinear": (".linear", "TrellisLinear"),
+    "TrellisQLoRALinear": (".linear", "TrellisQLoRALinear"),
+    # loftq
+    "loftq_trellis_init": (".loftq", "loftq_trellis_init"),
+    "make_loftq_trellis_qlora": (".loftq", "make_loftq_trellis_qlora"),
+    # mlx_import
+    "convert_awq_gptq_to_loom": (".mlx_import", "convert_awq_gptq_to_loom"),
+    "convert_bnb_nf4_to_loom": (".mlx_import", "convert_bnb_nf4_to_loom"),
+    "convert_fp4_to_loom": (".mlx_import", "convert_fp4_to_loom"),
+    "convert_fp8_to_loom": (".mlx_import", "convert_fp8_to_loom"),
+    "convert_mlx_to_loom": (".mlx_import", "convert_mlx_to_loom"),
+    "detect_checkpoint_format": (".mlx_import", "detect_checkpoint_format"),
+    # moe
+    "DeferredColdResidual": (".moe", "DeferredColdResidual"),
+    "HybridMoERouterRunner": (".moe", "HybridMoERouterRunner"),
+    "Int8Linear": (".moe", "Int8Linear"),
+    "LRCExpertCachePolicy": (".moe", "LRCExpertCachePolicy"),
+    "LRUExpertPager": (".moe", "LRUExpertPager"),
+    "MoEExpertStat": (".moe", "MoEExpertStat"),
+    "RoleQuantPolicy": (".moe", "RoleQuantPolicy"),
+    "TrellisMoEBlock": (".moe", "TrellisMoEBlock"),
+    "allocate_moe_expert_bits": (".moe", "allocate_moe_expert_bits"),
+    # nf12
+    "NF12Embedding": (".nf12", "NF12Embedding"),
+    "NF12Linear": (".nf12", "NF12Linear"),
+    "NF12Tensor": (".nf12", "NF12Tensor"),
+    "nf12_pack": (".nf12", "nf12_pack"),
+    "nf12_unpack": (".nf12", "nf12_unpack"),
+    # quantize
+    "CPTCTQIRCodec": (".quantize", "CPTCTQIRCodec"),
+    "QuantizedMatrix": (".quantize", "QuantizedMatrix"),
+    "TrellisCodec": (".quantize", "TrellisCodec"),
+    "choose_subspace_dim": (".quantize", "choose_subspace_dim"),
+    "compute_esg_permutation": (".quantize", "compute_esg_permutation"),
+    "dequantize_matrix": (".quantize", "dequantize_matrix"),
+    "load_checkpoint": (".quantize", "load_checkpoint"),
+    "quantize_matrix": (".quantize", "quantize_matrix"),
+    "save_checkpoint": (".quantize", "save_checkpoint"),
+    # scale_tune
+    "ScaleTunableTrellisLinear": (".scale_tune", "ScaleTunableTrellisLinear"),
+    "ScaleTuneReport": (".scale_tune", "ScaleTuneReport"),
+    "cache_reference_logits": (".scale_tune", "cache_reference_logits"),
+    "mix_calibration_batches": (".scale_tune", "mix_calibration_batches"),
+    "tune_quantized_scales": (".scale_tune", "tune_quantized_scales"),
+    # sensitivity
+    "LMHeadBandPlan": (".sensitivity", "LMHeadBandPlan"),
+    "LayerSpec": (".sensitivity", "LayerSpec"),
+    "SensitivityPlan": (".sensitivity", "SensitivityPlan"),
+    "allocate_layer_bits": (".sensitivity", "allocate_layer_bits"),
+    "allocate_mixed_precision": (".sensitivity", "allocate_mixed_precision"),
+    "build_calibration_mixture": (".sensitivity", "build_calibration_mixture"),
+    "build_probability_banded_lm_head_plan": (".sensitivity", "build_probability_banded_lm_head_plan"),
+    "score_layer_sensitivity": (".sensitivity", "score_layer_sensitivity"),
+    "score_modules_kl_grad": (".sensitivity", "score_modules_kl_grad"),
+    # server
+    "LoomEngine": (".server", "LoomEngine"),
+    "create_server": (".server", "create_server"),
+    "run_interactive_chat": (".server", "run_interactive_chat"),
+    "serve_model": (".server", "serve_model"),
+    # speculative
+    "BilinearPathSelector": (".speculative", "BilinearPathSelector"),
+    "DFlash2Config": (".speculative", "DFlash2Config"),
+    "DFlash2Drafter": (".speculative", "DFlash2Drafter"),
+    "DSparkBucketScheduler": (".speculative", "DSparkBucketScheduler"),
+    "DynamicDepthwiseConv2Tap": (".speculative", "DynamicDepthwiseConv2Tap"),
+    "FRSpecVocabHead": (".speculative", "FRSpecVocabHead"),
+    "FeatureSink": (".speculative", "FeatureSink"),
+    "NativeMTPDrafter": (".speculative", "NativeMTPDrafter"),
+    "SpeculativeChunk": (".speculative", "SpeculativeChunk"),
+    "SpeculativeConfig": (".speculative", "SpeculativeConfig"),
+    "SpeculativeDecoder": (".speculative", "SpeculativeDecoder"),
+    "SpeculativeStats": (".speculative", "SpeculativeStats"),
+    "SuffixSpeculator": (".speculative", "SuffixSpeculator"),
+    "profile_sps": (".speculative", "profile_sps"),
+    "verify_greedy_vectorized": (".speculative", "verify_greedy_vectorized"),
+    "verify_rejection_vectorized": (".speculative", "verify_rejection_vectorized"),
+}
 
 __all__ = [
     "BandedLMHeadLinear",
@@ -122,6 +164,7 @@ __all__ = [
     "FusedRMSNorm",
     "FusedTrellisProjection",
     "GGUFReader",
+    "HybridFastDecodeRunner",
     "HybridMoERouterRunner",
     "Int8Linear",
     "IsoQuantHFCache",
@@ -152,6 +195,7 @@ __all__ = [
     "StaticE8KVCache",
     "StaticFP16KVCache",
     "StaticKVarNKVCache",
+    "StaticR4KVCache",
     "SuffixSpeculator",
     "TrellisCodec",
     "TrellisLinear",
@@ -185,6 +229,7 @@ __all__ = [
     "fused_rope",
     "fused_swiglu",
     "generate_with_isoquant",
+    "is_hybrid_supported_model",
     "is_supported_model",
     "load_checkpoint",
     "loftq_trellis_init",
@@ -210,3 +255,18 @@ __all__ = [
     "verify_greedy_vectorized",
     "verify_rejection_vectorized",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    spec = _EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = spec
+    module = importlib.import_module(mod_name, __name__)
+    value = module if attr_name is None else getattr(module, attr_name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

@@ -12,8 +12,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .hf import DEFAULT_SKIP_NAMES
-from .moe import classify_module_role
+from ._policy import DEFAULT_SKIP_NAMES, RoleQuantPolicy, classify_module_role
 from .quantize import (
     TILE_LEN,
     choose_subspace_dim,

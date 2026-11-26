@@ -8,8 +8,9 @@ from typing import Callable, Iterable
 import torch
 import torch.nn as nn
 
+from ._int8 import Int8Linear
+from ._policy import DEFAULT_SKIP_NAMES, RoleQuantPolicy, _set_submodule, classify_module_role
 from .linear import TrellisLinear, TrellisQLoRALinear
-from .moe import Int8Linear, RoleQuantPolicy, classify_module_role
 from .quantize import QuantizedMatrix, save_checkpoint
 
 
@@ -32,39 +33,11 @@ class QuantReport:
         return (self.quantized_bytes * 8.0) / float(n_params)
 
 
-def _set_submodule(root: nn.Module, path: str, new_mod: nn.Module) -> None:
-    parts = path.split(".")
-    parent = root
-    for part in parts[:-1]:
-        parent = getattr(parent, part)
-    setattr(parent, parts[-1], new_mod)
-
-
 MTP_SKIP_NAMES: tuple[str, ...] = (
     "mtp",
     "drafter",
     "dspark",
     "nextn",
-)
-
-DEFAULT_SKIP_NAMES: tuple[str, ...] = (
-    "lm_head",
-    "embed_tokens",
-    "wte",
-    "wpe",
-    "vision_tower",
-    "vision_model",
-    "visual",
-    "mmproj",
-    "mm_projector",
-    "multi_modal_projector",
-    "audio_tower",
-    "mtp",
-    "drafter",
-    "dspark",
-    "nextn",
-    "in_proj_a",
-    "in_proj_b",
 )
 
 

@@ -12,11 +12,18 @@ import numpy as np
 import torch
 
 from ._gguf_tables import KSIGNS_IQ2XS, KVALUES_FP4_E2M1, KVALUES_IQ4NL, get_iq_grid
+from ._import_common import (
+    GGUF_MAGIC,
+    _MTP_TENSOR_KEYWORDS,
+    _MULTIMODAL_TENSOR_KEYWORDS,
+    _is_mtp_tensor,
+    _is_preserved_head,
+    _quantize_3d_expert_stack,
+)
+from ._policy import RoleQuantPolicy, classify_module_role
 from .hf import QuantReport
-from .moe import RoleQuantPolicy, classify_module_role
 from .quantize import QuantizedMatrix, quantize_matrix, save_checkpoint
 
-GGUF_MAGIC = b"GGUF"
 GGUF_DEFAULT_ALIGNMENT = 32
 
 GGUF_TYPE_UINT8 = 0
@@ -967,122 +974,11 @@ def write_minimal_gguf(
     return out_path
 
 
-_MTP_TENSOR_KEYWORDS: tuple[str, ...] = (
-    "mtp",
-    "drafter",
-    "dspark",
-    "nextn",
-)
-
-_MULTIMODAL_TENSOR_KEYWORDS: tuple[str, ...] = (
-    "vision",
-    "visual",
-    "mmproj",
-    "mm_projector",
-    "multi_modal",
-    "audio",
-    "v_proj_mm",
-)
-
-
-def _is_mtp_tensor(name: str) -> bool:
-    low = name.lower()
-    return any(k in low for k in _MTP_TENSOR_KEYWORDS)
-
-
-def _is_preserved_head(name: str, role: str) -> bool:
-    if role == "head":
-        return True
-    low = name.lower()
-    if any(k in low for k in _MULTIMODAL_TENSOR_KEYWORDS):
-        return True
-    if any(k in low for k in _MTP_TENSOR_KEYWORDS):
-        return True
-    return (
-        "token_embd" in low
-        or "position_embd" in low
-        or low in ("output.weight", "output")
-        or "_conv" in low
-        or "_clip" in low
-        or "_bias" in low
-        or "gate_inp" in low
-        or "router" in low
-        or "sink_proj" in low
-    )
-
-
 def _is_3d_moe_experts(name: str, shape: tuple[int, ...]) -> bool:
     if len(shape) != 3:
         return False
     low = name.lower()
     return ("exps" in low or "experts" in low) and min(shape[1], shape[2]) >= 64
-
-
-def _quantize_3d_expert_stack(
-    tensor: torch.Tensor,
-    bits: int,
-    trellis_depth: int,
-    mode: str,
-    beam_width: int,
-    seed: int,
-    chunk_experts: int = 32,
-) -> QuantizedMatrix:
-    """Quantize a 3D [n_exp, out_f, in_f] MoE expert stack in bounded-memory chunks."""
-    n_exp, out_f, in_f = tensor.shape
-    from .quantize import TILE_LEN, choose_subspace_dim
-
-    b = choose_subspace_dim(in_f)
-    tile_rows = TILE_LEN // b
-    if out_f % tile_rows != 0 or n_exp <= chunk_experts:
-        return quantize_matrix(
-            tensor.reshape(n_exp * out_f, in_f),
-            bits=bits,
-            trellis_depth=trellis_depth,
-            mode=mode,
-            beam_width=beam_width,
-            seed=seed,
-            role="routed_expert",
-        )
-
-    packed_parts: list[torch.Tensor] = []
-    scale_parts: list[torch.Tensor] = []
-    first_qm: QuantizedMatrix | None = None
-    for e0 in range(0, n_exp, chunk_experts):
-        e1 = min(n_exp, e0 + chunk_experts)
-        sub = tensor[e0:e1].reshape((e1 - e0) * out_f, in_f)
-        qm_c = quantize_matrix(
-            sub,
-            bits=bits,
-            trellis_depth=trellis_depth,
-            mode=mode,
-            beam_width=beam_width,
-            seed=seed,
-            role="routed_expert",
-        )
-        if first_qm is None:
-            first_qm = qm_c
-        packed_parts.append(qm_c.packed)
-        scale_parts.append(qm_c.tile_scales)
-
-    assert first_qm is not None
-    return QuantizedMatrix(
-        out_features=n_exp * out_f,
-        in_features=in_f,
-        padded_in=first_qm.padded_in,
-        bits=first_qm.bits,
-        trellis_depth=first_qm.trellis_depth,
-        a0=first_qm.a0,
-        a1=first_qm.a1,
-        i8_scale=first_qm.i8_scale,
-        packed=torch.cat(packed_parts, dim=0),
-        tile_scales=torch.cat(scale_parts, dim=0),
-        lut_f32=first_qm.lut_f32,
-        lut_i8=first_qm.lut_i8,
-        lut_e2m5=first_qm.lut_e2m5,
-        signs_in=first_qm.signs_in,
-        role="routed_expert",
-        subspace_dim=first_qm.subspace_dim,
-    )
 
 
 def quantize_gguf_to_loom(

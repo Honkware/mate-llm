@@ -9,7 +9,6 @@ from array import array
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
-import inspect
 import math
 import threading
 import time
@@ -19,8 +18,23 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .hf_cache import IsoQuantHFCache, _cache_kwarg_name, _infer_model_device
-from .server import _extract_past_kv, _is_eos, _sample_next_token
+from ._hf_utils import (
+    _cache_kwarg_name,
+    _extract_past_kv,
+    _get_callable_signature_info,
+    _infer_model_device,
+    _resolve_cache_kwarg,
+)
+from ._sampling import (
+    _IncrementalDetokenizer,
+    _is_eos,
+    _logits_to_probs,
+    _mask_padding_logits,
+    _sample_from_probs,
+    _sample_next_token,
+    _sample_with_generator,
+)
+from .hf_cache import IsoQuantHFCache
 
 _SENTINEL = -1
 
@@ -39,65 +53,6 @@ def _rms_norm(
         scale = (1.0 + wf) if qwen35_norm else wf
         normed = normed * scale
     return normed.to(dtype=x.dtype)
-
-
-def _mask_padding_logits(logits: torch.Tensor, valid_vocab_size: int | None) -> torch.Tensor:
-    if valid_vocab_size is None or valid_vocab_size >= logits.shape[-1]:
-        return logits
-    out = logits.clone()
-    out[..., valid_vocab_size:] = float("-inf")
-    return out
-
-
-def _logits_to_probs(
-    logits: torch.Tensor,
-    temperature: float,
-    top_p: float = 1.0,
-    valid_vocab_size: int | None = None,
-) -> torch.Tensor:
-    vec = _mask_padding_logits(logits.detach().to(dtype=torch.float32), valid_vocab_size)
-    if temperature <= 0.0:
-        probs = torch.zeros_like(vec)
-        probs[int(torch.argmax(vec).item())] = 1.0
-        return probs
-
-    scaled = vec / float(temperature)
-    if 0.0 < top_p < 1.0:
-        sorted_logits, sorted_idx = torch.sort(scaled, descending=True)
-        sorted_probs = torch.softmax(sorted_logits, dim=-1)
-        cumprobs = torch.cumsum(sorted_probs, dim=-1)
-        keep = (cumprobs - sorted_probs) < top_p
-        keep[0] = True
-        filtered = torch.where(keep, sorted_probs, torch.zeros_like(sorted_probs))
-        filtered = filtered / filtered.sum().clamp_min(1e-12)
-        out = torch.zeros_like(vec)
-        out.scatter_(0, sorted_idx, filtered)
-        return out
-
-    return torch.softmax(scaled, dim=-1)
-
-
-def _sample_from_probs(probs: torch.Tensor, rng: torch.Generator | None = None) -> int:
-    if rng is not None and probs.device.type != "cpu":
-        # Draw on CPU when caller supplies a CPU Generator so tests stay deterministic.
-        return int(torch.multinomial(probs.cpu(), 1, generator=rng).item())
-    return int(torch.multinomial(probs, 1, generator=rng).item())
-
-
-def _sample_with_generator(
-    logits: torch.Tensor,
-    temperature: float,
-    top_p: float,
-    valid_vocab_size: int | None = None,
-    rng: torch.Generator | None = None,
-) -> int:
-    masked = _mask_padding_logits(logits, valid_vocab_size)
-    if temperature <= 0.0:
-        return int(torch.argmax(masked.detach().to(torch.float32)).item())
-    if rng is None:
-        return _sample_next_token(masked, temperature, top_p)
-    probs = _logits_to_probs(masked, temperature, top_p)
-    return _sample_from_probs(probs, rng=rng)
 
 
 @contextmanager
@@ -126,25 +81,20 @@ def _spec_forward_step(
     output_hidden_states: bool = False,
 ) -> Any:
     target = model.forward if hasattr(model, "forward") else model
-    try:
-        params = inspect.signature(target).parameters
-        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-    except (TypeError, ValueError):
-        params = {}
-        has_var_kw = True
+    param_names, has_var_kw = _get_callable_signature_info(target)
 
     kwargs: dict[str, Any] = {}
-    if has_var_kw or "use_cache" in params:
+    if has_var_kw or "use_cache" in param_names:
         kwargs["use_cache"] = True
-    if output_hidden_states and (has_var_kw or "output_hidden_states" in params):
+    if output_hidden_states and (has_var_kw or "output_hidden_states" in param_names):
         kwargs["output_hidden_states"] = True
     if kv_cache is not None:
-        cache_key = _cache_kwarg_name(target, model)
-        if has_var_kw or cache_key in params:
+        cache_key = _resolve_cache_kwarg(param_names, model)
+        if has_var_kw or cache_key in param_names:
             kwargs[cache_key] = kv_cache
-        elif "past_key_values" in params:
+        elif "past_key_values" in param_names:
             kwargs["past_key_values"] = kv_cache
-        elif "cache" in params:
+        elif "cache" in param_names:
             kwargs["cache"] = kv_cache
 
     is_multi_verify = (
@@ -153,7 +103,7 @@ def _spec_forward_step(
         and _get_cache_seq_len(kv_cache) > 0
     )
     with _causal_sdpa_if_loom_e8(model, active=is_multi_verify):
-        if has_var_kw or "input_ids" in params:
+        if has_var_kw or "input_ids" in param_names:
             return model(input_ids=input_ids, **kwargs)
         return model(input_ids, **kwargs)
 
@@ -3077,15 +3027,20 @@ class _ThinkStateTracker:
         self._open_ids = set(open_token_ids) if open_token_ids is not None else set()
         self._close_ids = set(close_token_ids) if close_token_ids is not None else set()
         self._token_id_mode = bool(self._open_ids or self._close_ids)
-        self._prompt_text = prompt_text
-        self._gen_ids: list[int] = []
+        self._tail_keep = max(0, max(len(open_tag), len(close_tag)) - 1)
+        self._tail = ""
+        self._detok = (
+            _IncrementalDetokenizer(tokenizer, skip_special_tokens=False)
+            if (tokenizer is not None and not self._token_id_mode)
+            else None
+        )
         self.in_think = False
 
         if self._token_id_mode:
             for tid in prompt_ids:
                 self._apply_token_id(int(tid))
         elif prompt_text:
-            self.in_think = self._scan_text(prompt_text)
+            self._update_from_text(prompt_text)
 
     def _apply_token_id(self, tid: int) -> None:
         if tid in self._open_ids:
@@ -3093,24 +3048,35 @@ class _ThinkStateTracker:
         elif tid in self._close_ids:
             self.in_think = False
 
-    def _scan_text(self, text: str) -> bool:
-        open_pos = text.rfind(self._open_tag)
-        close_pos = text.rfind(self._close_tag)
-        return open_pos > close_pos
+    def _update_from_text(self, text: str) -> None:
+        if not text:
+            return
+        buf = self._tail + text
+        open_pos = buf.rfind(self._open_tag) if self._open_tag else -1
+        close_pos = buf.rfind(self._close_tag) if self._close_tag else -1
+        if open_pos >= 0 or close_pos >= 0:
+            if open_pos > close_pos:
+                self.in_think = True
+                start = open_pos + 1
+            else:
+                self.in_think = False
+                start = close_pos + 1
+            self._tail = buf[max(start, len(buf) - self._tail_keep) :] if self._tail_keep > 0 else ""
+        elif self._tail_keep > 0:
+            self._tail = buf[-self._tail_keep :]
+        else:
+            self._tail = ""
 
     def advance(self, token_id: int) -> None:
         tid = int(token_id)
-        self._gen_ids.append(tid)
         if self._token_id_mode:
             self._apply_token_id(tid)
             return
-        if self._tokenizer is None:
+        if self._detok is None:
             return
-        try:
-            decoded = self._tokenizer.decode(self._gen_ids, skip_special_tokens=False)
-        except TypeError:
-            decoded = self._tokenizer.decode(self._gen_ids)
-        self.in_think = self._scan_text(self._prompt_text + decoded)
+        delta = self._detok.step(tid)
+        if delta:
+            self._update_from_text(delta)
 
 
 def _check_relaxed_accept(
@@ -3507,8 +3473,13 @@ class SpeculativeDecoder:
             cur_ids = input_ids
             generated_ids: list[int] = []
             context_ids: list[int] = list(prompt_list)
-            emitted_text = ""
-            full_text = ""
+            detok = (
+                _IncrementalDetokenizer(self.tokenizer, skip_special_tokens=True)
+                if self.tokenizer is not None
+                else None
+            )
+            pending_text = ""
+            stopped_by_seq = False
             finish_reason = "length"
 
             # Emit first token from prefill logits.
@@ -3525,7 +3496,7 @@ class SpeculativeDecoder:
             unemitted_tids: list[int] = []
 
             def _commit_and_yield(new_tokens: list[int]) -> tuple[list[SpeculativeChunk], bool, int]:
-                nonlocal emitted_text, full_text, finish_reason
+                nonlocal pending_text, stopped_by_seq, finish_reason
                 chunks: list[SpeculativeChunk] = []
                 stopped = False
                 committed: list[int] = []
@@ -3540,32 +3511,32 @@ class SpeculativeDecoder:
                     committed.append(tok)
                     unemitted_tids.append(tok)
 
-                    if self.tokenizer is not None:
-                        full_text = self.tokenizer.decode(generated_ids, skip_special_tokens=True)
+                    if detok is not None:
+                        piece = detok.step(tok)
+                        if piece:
+                            pending_text += piece
                         if stop_seqs:
-                            hits = [full_text.find(s) for s in stop_seqs if s in full_text]
+                            hits = [pending_text.find(s) for s in stop_seqs if s in pending_text]
                             if hits:
-                                clipped = full_text[: min(hits)]
-                                delta = clipped[len(emitted_text) :]
-                                if delta or unemitted_tids:
-                                    chunks.append(SpeculativeChunk(text=delta, token_ids=tuple(unemitted_tids)))
+                                clipped = pending_text[: min(hits)]
+                                if clipped or unemitted_tids:
+                                    chunks.append(SpeculativeChunk(text=clipped, token_ids=tuple(unemitted_tids)))
                                     unemitted_tids.clear()
-                                emitted_text = clipped
+                                pending_text = ""
                                 finish_reason = "stop"
+                                stopped_by_seq = True
                                 stopped = True
                                 break
-                            safe_end = max(len(emitted_text), len(full_text) - holdback)
-                            delta = full_text[len(emitted_text) : safe_end]
-                            if delta:
+                            if len(pending_text) > holdback:
+                                emit_len = len(pending_text) - holdback
+                                delta = pending_text[:emit_len]
+                                pending_text = pending_text[emit_len:]
                                 chunks.append(SpeculativeChunk(text=delta, token_ids=tuple(unemitted_tids)))
                                 unemitted_tids.clear()
-                                emitted_text = full_text[:safe_end]
-                        else:
-                            delta = full_text[len(emitted_text) :]
-                            if delta:
-                                chunks.append(SpeculativeChunk(text=delta, token_ids=tuple(unemitted_tids)))
-                                unemitted_tids.clear()
-                                emitted_text = full_text
+                        elif pending_text:
+                            chunks.append(SpeculativeChunk(text=pending_text, token_ids=tuple(unemitted_tids)))
+                            unemitted_tids.clear()
+                            pending_text = ""
                     else:
                         chunks.append(SpeculativeChunk(text="", token_ids=tuple(unemitted_tids)))
                         unemitted_tids.clear()
@@ -3777,11 +3748,19 @@ class SpeculativeDecoder:
                 else:
                     pending_hidden = None
 
-            if finish_reason != "stop" and self.tokenizer is not None and len(emitted_text) < len(full_text):
-                tail = full_text[len(emitted_text) :]
-                if tail or unemitted_tids:
-                    yield SpeculativeChunk(text=tail, token_ids=tuple(unemitted_tids))
+            if detok is not None and not stopped_by_seq:
+                flushed = detok.flush()
+                if flushed:
+                    pending_text += flushed
+                if stop_seqs and pending_text:
+                    hits = [pending_text.find(s) for s in stop_seqs if s in pending_text]
+                    if hits:
+                        pending_text = pending_text[: min(hits)]
+                        finish_reason = "stop"
+                if pending_text or unemitted_tids:
+                    yield SpeculativeChunk(text=pending_text, token_ids=tuple(unemitted_tids))
                     unemitted_tids.clear()
+                    pending_text = ""
             elif unemitted_tids:
                 yield SpeculativeChunk(text="", token_ids=tuple(unemitted_tids))
                 unemitted_tids.clear()
