@@ -2049,6 +2049,123 @@ def _build_tree_ancestor_masks(
     return anc, sanc
 
 
+def build_ddtree_from_log_probs(
+    step_log_probs: torch.Tensor,
+    anchor_tok: int,
+    *,
+    candidate_vocab_ids: torch.Tensor | None = None,
+    max_nodes: int = 16,
+    branch_factor: int = 4,
+    draft_cost: float = 0.0,
+    verify_cost_fn: Callable[[int], float] | None = None,
+    device: torch.device | None = None,
+) -> SpeculativeTree:
+    """Build an optimal prefix-closed draft tree via DDTree/CaDDTree best-first log-prob heap.
+
+    Maximizes cumulative path probability surrogate Phi(T) = sum_{s in T} prod_{i<=d} q_i(s_i)
+    using O(M log M) lazy sibling expansion (arXiv:2606.01813). Every parent precedes its
+    children in topological order and all siblings under a parent carry distinct token IDs.
+    """
+    if step_log_probs.ndim != 2:
+        raise ValueError(f"step_log_probs must be 2D [L, V], got shape {tuple(step_log_probs.shape)}")
+    seq_len, vocab_dim = int(step_log_probs.shape[0]), int(step_log_probs.shape[1])
+    node_cap = max(1, min(16, int(max_nodes)))
+    dev = device if device is not None else step_log_probs.device
+
+    token_ids: list[int] = [int(anchor_tok)]
+    parent_indices: list[int] = [-1]
+    depths: list[int] = [0]
+    scores: list[float] = [0.0]
+    children: list[list[int]] = [[]]
+    node_dists: list[_DraftDistribution | None] = [None]
+
+    if seq_len == 0 or vocab_dim == 0 or node_cap <= 1:
+        anc, sanc = _build_tree_ancestor_masks(parent_indices, device=dev)
+        return SpeculativeTree(
+            token_ids=token_ids,
+            parent_indices=parent_indices,
+            depths=depths,
+            scores=scores,
+            children=children,
+            ancestor_mask=anc,
+            strict_ancestor_mask=sanc,
+            node_dists=node_dists,
+        )
+
+    bf = max(1, min(int(branch_factor), vocab_dim))
+    lp = step_log_probs.detach().to(dtype=torch.float32)
+    top_vals, top_local = torch.topk(lp, k=bf, dim=-1, largest=True, sorted=True)
+    top_vals = top_vals.clamp_max(0.0)
+    if candidate_vocab_ids is not None:
+        cids = candidate_vocab_ids.detach().to(device=top_local.device, dtype=torch.long)
+        if cids.ndim == 1:
+            top_toks = cids[top_local]
+        else:
+            top_toks = cids.gather(1, top_local)
+    else:
+        top_toks = top_local
+
+    top_vals_cpu = top_vals.cpu().tolist()
+    top_toks_cpu = top_toks.cpu().tolist()
+
+    frontier: list[tuple[float, int, int, int, int]] = []
+    tie = 0
+    heapq.heappush(frontier, (-float(top_vals_cpu[0][0]), tie, 0, 1, 0))
+    tie += 1
+    sibling_seen: dict[int, set[int]] = {0: set()}
+    phi_surrogate = 0.0
+
+    while frontier and len(token_ids) < node_cap:
+        neg_lp, _, parent_node, depth, rank = heapq.heappop(frontier)
+        cum_lp = -neg_lp
+        tid = int(top_toks_cpu[depth - 1][rank])
+
+        if rank + 1 < bf:
+            sib_lp = scores[parent_node] + float(top_vals_cpu[depth - 1][rank + 1])
+            heapq.heappush(frontier, (-sib_lp, tie, parent_node, depth, rank + 1))
+            tie += 1
+
+        ps = sibling_seen.setdefault(parent_node, set())
+        if tid in ps:
+            continue
+
+        delta_prob = math.exp(max(-80.0, cum_lp))
+        if verify_cost_fn is not None and len(token_ids) >= 2:
+            cur_n = len(token_ids)
+            c_cur = max(1e-9, float(draft_cost) + float(verify_cost_fn(cur_n)))
+            c_nxt = max(1e-9, float(draft_cost) + float(verify_cost_fn(cur_n + 1)))
+            if (1.0 + phi_surrogate + delta_prob) / c_nxt <= (1.0 + phi_surrogate) / c_cur:
+                break
+
+        ps.add(tid)
+        node_idx = len(token_ids)
+        token_ids.append(tid)
+        parent_indices.append(parent_node)
+        depths.append(depth)
+        scores.append(cum_lp)
+        children.append([])
+        children[parent_node].append(node_idx)
+        node_dists.append(_DraftDistribution(token_id=tid, prob_of_token=1.0, is_point_mass=True))
+        phi_surrogate += delta_prob
+
+        if depth < seq_len and len(token_ids) < node_cap:
+            child_lp = cum_lp + float(top_vals_cpu[depth][0])
+            heapq.heappush(frontier, (-child_lp, tie, node_idx, depth + 1, 0))
+            tie += 1
+
+    anc, sanc = _build_tree_ancestor_masks(parent_indices, device=dev)
+    return SpeculativeTree(
+        token_ids=token_ids,
+        parent_indices=parent_indices,
+        depths=depths,
+        scores=scores,
+        children=children,
+        ancestor_mask=anc,
+        strict_ancestor_mask=sanc,
+        node_dists=node_dists,
+    )
+
+
 class BilinearPathSelector(nn.Module):
     """Low-rank top-K pairwise transition scorer, DP/Markov sampler, and subtree extractor.
 
@@ -2291,12 +2408,19 @@ class BilinearPathSelector(nn.Module):
         branch_factor: int = 2,
         temperature: float = 0.0,
         top_p: float = 1.0,
+        topology: str = "ddtree",
+        draft_cost: float = 0.0,
+        verify_cost_fn: Callable[[int], float] | None = None,
     ) -> SpeculativeTree:
         """Build a multi-branch speculative verify tree from already-computed bilinear scores.
 
-        Uses zero extra drafter forward passes. Every parent's children carry distinct token IDs
+        Uses zero extra drafter forward passes. Default topology="ddtree" runs a DDTree /
+        CaDDTree best-first cumulative log-probability product heap (arXiv:2606.01813) with
+        O(M log M) lazy sibling expansion. Every parent's children carry distinct token IDs
         and nodes are emitted in topological order (parent_indices[i] < i).
         """
+        if topology not in ("ddtree", "legacy"):
+            raise ValueError(f"topology must be 'ddtree' or 'legacy', got {topology!r}")
         top_ids, top_unary, pair_scores = self.score_transitions(
             logits, hidden_states, candidate_vocab_ids=candidate_vocab_ids
         )
@@ -2326,8 +2450,111 @@ class BilinearPathSelector(nn.Module):
             )
 
         init_scores = self._compute_init_scores(top_ids, top_unary, hidden_states, anchor_id)
-        init_scores_cpu = init_scores.detach().cpu().tolist()
         top_ids_cpu = top_ids.detach().cpu().tolist()
+        temp_eff = float(temperature) if temperature > 0.0 else 1.0
+
+        if topology == "ddtree":
+            log_q0 = F.log_softmax(init_scores.to(dtype=torch.float32) / temp_eff, dim=-1).clamp_max(0.0)
+            log_q0_cpu = log_q0.detach().cpu().tolist()
+            order0 = sorted(range(k), key=lambda j: log_q0_cpu[j], reverse=True)
+            log_pair_cpu = (
+                F.log_softmax(pair_scores.to(dtype=torch.float32) / temp_eff, dim=-1)
+                .clamp_max(0.0)
+                .detach()
+                .cpu()
+                .tolist()
+                if seq_len > 1
+                else []
+            )
+            parent_orders: dict[int, list[tuple[int, float]]] = {}
+            root_list: list[tuple[int, float]] = []
+            seen_r0: set[int] = set()
+            for j in order0:
+                tid0 = int(top_ids_cpu[0][j])
+                if tid0 in seen_r0:
+                    continue
+                seen_r0.add(tid0)
+                root_list.append((j, float(log_q0_cpu[j])))
+                if len(root_list) >= bf:
+                    break
+            parent_orders[0] = root_list
+
+            frontier_dd: list[tuple[float, int, int, int, int]] = []
+            tie = 0
+            if root_list:
+                heapq.heappush(frontier_dd, (-root_list[0][1], tie, 0, 1, 0))
+                tie += 1
+            sibling_seen: dict[int, set[int]] = {0: set()}
+            phi_surrogate = 0.0
+
+            while frontier_dd and len(token_ids) < node_cap:
+                neg_lp, _, parent_node, depth, rank = heapq.heappop(frontier_dd)
+                cum_lp = -neg_lp
+                p_ord = parent_orders[parent_node]
+                cand_k, _ = p_ord[rank]
+                tid = int(top_ids_cpu[depth - 1][cand_k])
+
+                if rank + 1 < len(p_ord):
+                    sib_lp = scores[parent_node] + p_ord[rank + 1][1]
+                    heapq.heappush(frontier_dd, (-sib_lp, tie, parent_node, depth, rank + 1))
+                    tie += 1
+
+                ps = sibling_seen.setdefault(parent_node, set())
+                if tid in ps:
+                    continue
+
+                delta_prob = math.exp(max(-80.0, cum_lp))
+                if verify_cost_fn is not None and len(token_ids) >= 2:
+                    cur_n = len(token_ids)
+                    c_cur = max(1e-9, float(draft_cost) + float(verify_cost_fn(cur_n)))
+                    c_nxt = max(1e-9, float(draft_cost) + float(verify_cost_fn(cur_n + 1)))
+                    if (1.0 + phi_surrogate + delta_prob) / c_nxt <= (1.0 + phi_surrogate) / c_cur:
+                        break
+
+                ps.add(tid)
+                node_idx = len(token_ids)
+                token_ids.append(tid)
+                parent_indices.append(parent_node)
+                depths.append(depth)
+                scores.append(cum_lp)
+                children.append([])
+                children[parent_node].append(node_idx)
+                # Deterministic subtree candidate -> point mass yields exact maximal lossless tree verify.
+                node_dists.append(_DraftDistribution(token_id=tid, prob_of_token=1.0, is_point_mass=True))
+                phi_surrogate += delta_prob
+
+                if depth < seq_len and len(token_ids) < node_cap:
+                    row = log_pair_cpu[depth - 1][cand_k]
+                    order_next = sorted(range(k), key=lambda j: row[j], reverse=True)
+                    ch_list: list[tuple[int, float]] = []
+                    seen_ch: set[int] = set()
+                    for j in order_next:
+                        nxt_tid = int(top_ids_cpu[depth][j])
+                        if nxt_tid in seen_ch:
+                            continue
+                        seen_ch.add(nxt_tid)
+                        ch_list.append((j, float(row[j])))
+                        if len(ch_list) >= bf:
+                            break
+                    parent_orders[node_idx] = ch_list
+                    if ch_list:
+                        heapq.heappush(frontier_dd, (-(cum_lp + ch_list[0][1]), tie, node_idx, depth + 1, 0))
+                        tie += 1
+
+            _ = top_p
+            anc, sanc = _build_tree_ancestor_masks(parent_indices, device=dev)
+            return SpeculativeTree(
+                token_ids=token_ids,
+                parent_indices=parent_indices,
+                depths=depths,
+                scores=scores,
+                children=children,
+                ancestor_mask=anc,
+                strict_ancestor_mask=sanc,
+                node_dists=node_dists,
+            )
+
+        init_scores_cpu = init_scores.detach().cpu().tolist()
         pair_scores_cpu = pair_scores.detach().cpu().tolist() if seq_len > 1 else []
 
         # Heap items: (-cum_score, tie_breaker, parent_node, depth, cand_k_idx, tok_id)
@@ -2347,11 +2574,11 @@ class BilinearPathSelector(nn.Module):
             if pushed0 >= bf:
                 break
 
-        sibling_seen: dict[int, set[int]] = {0: set()}
+        sibling_seen_leg: dict[int, set[int]] = {0: set()}
 
         while frontier and len(token_ids) < node_cap:
             neg_sc, _, parent_node, depth, cand_k, tid = heapq.heappop(frontier)
-            ps = sibling_seen.setdefault(parent_node, set())
+            ps = sibling_seen_leg.setdefault(parent_node, set())
             if tid in ps:
                 continue
             ps.add(tid)
@@ -2370,13 +2597,13 @@ class BilinearPathSelector(nn.Module):
             if depth < seq_len and len(token_ids) < node_cap:
                 row = pair_scores_cpu[depth - 1][cand_k]
                 order_next = sorted(range(k), key=lambda j: row[j], reverse=True)
-                seen_ch: set[int] = set()
+                seen_ch_leg: set[int] = set()
                 pushed = 0
                 for j in order_next:
                     nxt_tid = int(top_ids_cpu[depth][j])
-                    if nxt_tid in seen_ch:
+                    if nxt_tid in seen_ch_leg:
                         continue
-                    seen_ch.add(nxt_tid)
+                    seen_ch_leg.add(nxt_tid)
                     nxt_score = cum_sc + float(row[j])
                     heapq.heappush(frontier, (-nxt_score, tie, node_idx, depth + 1, j, nxt_tid))
                     tie += 1
@@ -2973,14 +3200,18 @@ class DFlash2Drafter(nn.Module):
         branch_factor: int = 2,
         temperature: float = 0.0,
         top_p: float = 1.0,
+        topology: str = "ddtree",
+        draft_cost: float = 0.0,
+        verify_cost_fn: Callable[[int], float] | None = None,
     ) -> SpeculativeTree:
         """Build a Top-K candidate verify tree from ONE parallel pass with zero extra drafter FLOPs."""
         if target_features is not None:
             self.ingest_target_features(target_features)
 
         draft_k = (self.config.block_size - 1) if k is None else int(k)
+        node_cap = min(16, max(1, int(max_nodes)))
         dev = self.final_norm_weight.device
-        if draft_k <= 0 or max_nodes <= 1:
+        if draft_k <= 0 or node_cap <= 1:
             self._last_proposed_k = 0
             return SpeculativeTree.from_chain(anchor_tok, [], device=dev)
 
@@ -2992,16 +3223,27 @@ class DFlash2Drafter(nn.Module):
                     draft_h,
                     anchor_id=int(anchor_tok),
                     candidate_vocab_ids=top_ids,
-                    max_nodes=max_nodes,
+                    max_nodes=node_cap,
                     branch_factor=branch_factor,
                     temperature=temperature,
                     top_p=top_p,
+                    topology=topology,
+                    draft_cost=draft_cost,
+                    verify_cost_fn=verify_cost_fn,
                 )
             else:
-                idx = torch.argmax(logits.to(dtype=torch.float32), dim=-1)
-                mapped = top_ids[idx] if top_ids is not None else idx
-                toks = [int(t) for t in mapped.tolist()][: max(0, max_nodes - 1)]
-                tree = SpeculativeTree.from_chain(anchor_tok, toks, device=dev)
+                temp_eff = float(temperature) if temperature > 0.0 else 1.0
+                log_p = F.log_softmax(logits.to(dtype=torch.float32) / temp_eff, dim=-1)
+                tree = build_ddtree_from_log_probs(
+                    log_p,
+                    anchor_tok=int(anchor_tok),
+                    candidate_vocab_ids=top_ids,
+                    max_nodes=node_cap,
+                    branch_factor=branch_factor,
+                    draft_cost=draft_cost,
+                    verify_cost_fn=verify_cost_fn,
+                    device=dev,
+                )
 
         self._last_proposed_k = tree.num_draft_nodes
         return tree
@@ -5701,6 +5943,39 @@ class LosslessVerifyResult:
     emitted_tokens: list[int]
 
 
+def _batched_logits_to_probs(
+    logits_2d: torch.Tensor,
+    temperature: float,
+    top_p: float = 1.0,
+    valid_vocab_size: int | None = None,
+) -> torch.Tensor:
+    """Convert [M, V] logits to [M, V] float32 probabilities in one batched op."""
+    mat = _mask_padding_logits(logits_2d.detach().to(dtype=torch.float32), valid_vocab_size)
+    scaled = mat / float(temperature)
+    if 0.0 < top_p < 1.0:
+        sorted_logits, sorted_idx = torch.sort(scaled, dim=-1, descending=True)
+        sorted_probs = torch.softmax(sorted_logits, dim=-1)
+        cumprobs = torch.cumsum(sorted_probs, dim=-1)
+        keep = (cumprobs - sorted_probs) < top_p
+        keep[:, 0] = True
+        filtered = torch.where(keep, sorted_probs, torch.zeros_like(sorted_probs))
+        filtered = filtered / filtered.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        out = torch.zeros_like(mat)
+        out.scatter_(-1, sorted_idx, filtered)
+        return out
+    return torch.softmax(scaled, dim=-1)
+
+
+def _tree_all_point_mass(tree: SpeculativeTree) -> bool:
+    """Return True when every draft node in tree carries a deterministic point-mass dist."""
+    n = tree.num_nodes
+    for u in range(1, n):
+        dist = tree.node_dists[u] if u < len(tree.node_dists) else None
+        if dist is not None and not dist.is_point_mass:
+            return False
+    return True
+
+
 def lossless_verify_chain(
     target_logits: torch.Tensor,
     draft_tokens: Sequence[int],
@@ -5710,11 +5985,15 @@ def lossless_verify_chain(
     top_p: float = 1.0,
     valid_vocab_size: int | None = None,
     rng: torch.Generator | None = None,
+    use_block_verify: bool = True,
 ) -> LosslessVerifyResult:
     """Strictly lossless chain verification for greedy (T=0) and stochastic (T>0) decoding.
 
     target_logits has shape [k + 1, V] (or [1, k + 1, V]). Position i verifies draft_tokens[i],
     and position k supplies the bonus token when all k draft tokens are accepted.
+    When temperature > 0.0, use_block_verify=True, and draft_dists include non-point-mass
+    stochastic distributions, executes Joint Block Verification (Sun et al., ICLR 2025,
+    arXiv:2403.10444), preserving the exact target joint law while maximizing accepted length.
     """
     logits = target_logits[0] if target_logits.ndim == 3 else target_logits
     if logits.ndim != 2:
@@ -5728,11 +6007,10 @@ def lossless_verify_chain(
     accepted: list[int] = []
     path_indices: list[int] = [0]
 
-    for i in range(k):
-        d_tok = int(draft_tokens[i])
-        logits_i = logits[i]
-        if temperature <= 0.0:
-            masked_i = _mask_padding_logits(logits_i, valid_vocab_size)
+    if k == 0 or temperature <= 0.0:
+        for i in range(k):
+            d_tok = int(draft_tokens[i])
+            masked_i = _mask_padding_logits(logits[i], valid_vocab_size)
             target_tok = int(torch.argmax(masked_i.detach().to(torch.float32)).item())
             if d_tok == target_tok:
                 accepted.append(d_tok)
@@ -5746,13 +6024,105 @@ def lossless_verify_chain(
                 n_accepted=len(accepted),
                 emitted_tokens=emitted,
             )
-
-        p = _logits_to_probs(logits_i, temperature, top_p, valid_vocab_size=valid_vocab_size)
-        dist = (
-            draft_dists[i]
-            if (draft_dists is not None and i < len(draft_dists) and draft_dists[i] is not None)
-            else _DraftDistribution(token_id=d_tok, prob_of_token=1.0, is_point_mass=True)
+        bonus = _sample_with_generator(
+            logits[k],
+            temperature=temperature,
+            top_p=top_p,
+            valid_vocab_size=valid_vocab_size,
+            rng=rng,
         )
+        emitted = [*accepted, bonus]
+        return LosslessVerifyResult(
+            accepted_tokens=accepted,
+            next_token=bonus,
+            accepted_path_indices=path_indices,
+            n_accepted=len(accepted),
+            emitted_tokens=emitted,
+        )
+
+    resolved_dists: list[_DraftDistribution] = [
+        draft_dists[i]
+        if (draft_dists is not None and i < len(draft_dists) and draft_dists[i] is not None)
+        else _DraftDistribution(token_id=int(draft_tokens[i]), prob_of_token=1.0, is_point_mass=True)
+        for i in range(k)
+    ]
+
+    # Joint Block Verification (Sun et al., ICLR 2025, arXiv:2403.10444) for stochastic drafts.
+    if use_block_verify and any(not d.is_point_mass for d in resolved_dists):
+        p_all = _batched_logits_to_probs(
+            logits[: k + 1],
+            temperature=temperature,
+            top_p=top_p,
+            valid_vocab_size=valid_vocab_size,
+        )
+        # Forward prefix acceptance caps pi_0 = 1.0, pi_i = min(pi_{i-1} * p_{i-1}(x_i) / q_{i-1}(x_i), 1.0).
+        pi_caps: list[float] = [1.0] * (k + 1)
+        for i in range(k):
+            d_tok = int(draft_tokens[i])
+            p_d = float(p_all[i, d_tok].item()) if 0 <= d_tok < vocab_size else 0.0
+            q_d = float(resolved_dists[i].prob_of(d_tok))
+            if q_d > 0.0 and pi_caps[i] > 0.0:
+                pi_caps[i + 1] = min(1.0, pi_caps[i] * (p_d / q_d))
+            else:
+                pi_caps[i + 1] = 0.0
+
+        # Single-uniform lazy backward scan (exact inverse-CDF equivalence to eta_1..eta_k ~ U(0, 1)).
+        u = float(torch.rand((), generator=rng).item())
+        if u < pi_caps[k]:
+            acc_all = [int(t) for t in draft_tokens]
+            bonus = _sample_from_probs(p_all[k], rng=rng)
+            return LosslessVerifyResult(
+                accepted_tokens=acc_all,
+                next_token=bonus,
+                accepted_path_indices=list(range(k + 1)),
+                n_accepted=k,
+                emitted_tokens=[*acc_all, bonus],
+            )
+        u = (u - pi_caps[k]) / max(1e-12, 1.0 - pi_caps[k])
+
+        for i in range(k - 1, 0, -1):
+            pi_i = pi_caps[i]
+            if pi_i <= 0.0:
+                continue
+            q_full = resolved_dists[i].to_full_probs(vocab_size, device=p_all.device)
+            r_i = torch.clamp(pi_i * p_all[i] - q_full, min=0.0)
+            d_i = float(r_i.sum().item())
+            denom = d_i + (1.0 - pi_i)
+            h_i = (d_i / denom) if denom > 1e-12 else 0.0
+            if u < h_i and d_i > 1e-12:
+                corr = _sample_from_probs(r_i / d_i, rng=rng)
+                acc_prefix = [int(t) for t in draft_tokens[:i]]
+                return LosslessVerifyResult(
+                    accepted_tokens=acc_prefix,
+                    next_token=corr,
+                    accepted_path_indices=list(range(i + 1)),
+                    n_accepted=i,
+                    emitted_tokens=[*acc_prefix, corr],
+                )
+            if h_i > 0.0:
+                u = min(1.0, max(0.0, (u - h_i) / max(1e-12, 1.0 - h_i)))
+
+        # Fallback tau = 0: sample from root residual max(p_0 - q_0, 0).
+        q0_full = resolved_dists[0].to_full_probs(vocab_size, device=p_all.device)
+        r0 = torch.clamp(p_all[0] - q0_full, min=0.0)
+        d0 = float(r0.sum().item())
+        if d0 > 1e-12:
+            corr0 = _sample_from_probs(r0 / d0, rng=rng)
+        else:
+            corr0 = _sample_from_probs(p_all[0], rng=rng)
+        return LosslessVerifyResult(
+            accepted_tokens=[],
+            next_token=corr0,
+            accepted_path_indices=[0],
+            n_accepted=0,
+            emitted_tokens=[corr0],
+        )
+
+    # Token-wise rejection fast path (point-mass drafts or use_block_verify=False).
+    for i in range(k):
+        d_tok = int(draft_tokens[i])
+        p = _logits_to_probs(logits[i], temperature, top_p, valid_vocab_size=valid_vocab_size)
+        dist = resolved_dists[i]
         p_d = float(p[d_tok].item()) if 0 <= d_tok < vocab_size else 0.0
         q_d = float(dist.prob_of(d_tok))
         accept_prob = min(1.0, p_d / q_d) if q_d > 0.0 else 0.0
@@ -5796,6 +6166,379 @@ def lossless_verify_chain(
     )
 
 
+def _verify_tree_tev(
+    logits: torch.Tensor,
+    tree: SpeculativeTree,
+    *,
+    temperature: float,
+    top_p: float,
+    valid_vocab_size: int | None,
+    rng: torch.Generator | None,
+) -> LosslessVerifyResult:
+    """Tree Exit Verification (TEV, arXiv:2610.11750) for deterministic/point-mass trees at T > 0.
+
+    Computes all node probabilities in one batched op, gathers edge probabilities once,
+    samples a single exit node V ~ Categorical(P * rho), and draws one masked bonus token at V.
+    """
+    n_nodes = tree.num_nodes
+    vocab_size = int(logits.shape[-1])
+    p_all = _batched_logits_to_probs(
+        logits[:n_nodes],
+        temperature=temperature,
+        top_p=top_p,
+        valid_vocab_size=valid_vocab_size,
+    )
+    if n_nodes <= 1:
+        bonus = _sample_from_probs(p_all[0], rng=rng)
+        return LosslessVerifyResult(
+            accepted_tokens=[],
+            next_token=bonus,
+            accepted_path_indices=[0],
+            n_accepted=0,
+            emitted_tokens=[bonus],
+        )
+
+    dev = p_all.device
+    parents_list = [int(tree.parent_indices[u]) for u in range(1, n_nodes)]
+    toks_list = [int(tree.token_ids[u]) for u in range(1, n_nodes)]
+    # Defensively zero duplicate sibling edges if any caller supplied non-distinct siblings.
+    dup_mask_list: list[bool] = []
+    seen_per_parent: dict[int, set[int]] = {}
+    for par, tok in zip(parents_list, toks_list):
+        ps = seen_per_parent.setdefault(par, set())
+        if tok in ps or tok < 0 or tok >= vocab_size:
+            dup_mask_list.append(False)
+        else:
+            ps.add(tok)
+            dup_mask_list.append(True)
+
+    parents_t = torch.tensor(parents_list, dtype=torch.long, device=dev)
+    toks_t = torch.tensor(toks_list, dtype=torch.long, device=dev)
+    valid_t = torch.tensor(dup_mask_list, dtype=torch.bool, device=dev)
+    safe_toks = toks_t.clamp(0, vocab_size - 1)
+    e_edges = torch.where(valid_t, p_all[parents_t, safe_toks], torch.zeros(n_nodes - 1, dtype=torch.float32, device=dev))
+
+    child_e_sum = torch.zeros(n_nodes, dtype=torch.float32, device=dev)
+    child_e_sum.scatter_add_(0, parents_t, e_edges)
+    rho = (1.0 - child_e_sum).clamp_min(0.0)
+
+    e_full = torch.ones(n_nodes, dtype=torch.float32, device=dev)
+    e_full[1:] = e_edges
+    prefix_flow = torch.ones(n_nodes, dtype=torch.float32, device=dev)
+    by_depth: dict[int, list[int]] = {}
+    for u in range(1, n_nodes):
+        by_depth.setdefault(int(tree.depths[u]), []).append(u)
+    for d in sorted(by_depth):
+        nodes_d = by_depth[d]
+        idx_d = torch.tensor(nodes_d, dtype=torch.long, device=dev)
+        par_d = torch.tensor([int(tree.parent_indices[u]) for u in nodes_d], dtype=torch.long, device=dev)
+        prefix_flow[idx_d] = prefix_flow[par_d] * e_full[idx_d]
+
+    exit_weights = (prefix_flow * rho).clamp_min(0.0)
+    w_sum = float(exit_weights.sum().item())
+    if w_sum > 1e-12:
+        exit_probs = exit_weights / w_sum
+        exit_node = _sample_from_probs(exit_probs, rng=rng)
+    else:
+        exit_node = 0
+
+    path_indices = tree.path_to_node(exit_node)
+    accepted = [int(tree.token_ids[idx]) for idx in path_indices[1:]]
+
+    p_exit = p_all[exit_node].clone()
+    exit_children = tree.children[exit_node] if exit_node < len(tree.children) else []
+    for child_u in exit_children:
+        c_tok = int(tree.token_ids[child_u])
+        if 0 <= c_tok < vocab_size:
+            p_exit[c_tok] = 0.0
+    rsum = float(p_exit.sum().item())
+    if rsum > 1e-12:
+        bonus = _sample_from_probs(p_exit / rsum, rng=rng)
+    else:
+        bonus = _sample_from_probs(p_all[exit_node], rng=rng)
+
+    return LosslessVerifyResult(
+        accepted_tokens=accepted,
+        next_token=bonus,
+        accepted_path_indices=path_indices,
+        n_accepted=len(accepted),
+        emitted_tokens=[*accepted, bonus],
+    )
+
+
+def _verify_tree_univer(
+    logits: torch.Tensor,
+    tree: SpeculativeTree,
+    *,
+    temperature: float,
+    top_p: float,
+    valid_vocab_size: int | None,
+    rng: torch.Generator | None,
+) -> LosslessVerifyResult:
+    """UniVer Conditional Optimal Transport tree verifier (Weng et al., arXiv:2605.04543).
+
+    Executes Phase 1 top-down closed-form O(V) conditional OT allocation (with WoR draft
+    zeroing over preceding siblings) followed by Phase 2 single-pass post-order decision.
+    Strictly lossless at all temperatures T > 0 for both mixed Top_{m-1}+1 and WoR trees.
+    """
+    n_nodes = tree.num_nodes
+    vocab_size = int(logits.shape[-1])
+    p_all = _batched_logits_to_probs(
+        logits[:n_nodes],
+        temperature=temperature,
+        top_p=top_p,
+        valid_vocab_size=valid_vocab_size,
+    )
+    if n_nodes <= 1:
+        bonus = _sample_from_probs(p_all[0], rng=rng)
+        return LosslessVerifyResult(
+            accepted_tokens=[],
+            next_token=bonus,
+            accepted_path_indices=[0],
+            n_accepted=0,
+            emitted_tokens=[bonus],
+        )
+
+    dev = p_all.device
+    p_tilde: list[float] = [0.0] * n_nodes
+    p_tilde[0] = 1.0
+    p_tilde_res: list[float] = [0.0] * n_nodes
+    ordered_children: list[list[int]] = [[] for _ in range(n_nodes)]
+    res_dists: list[torch.Tensor | None] = [None] * n_nodes
+
+    # Phase 1: Top-down allocation in topological order (parents always precede children).
+    for v in range(n_nodes):
+        ch = tree.children[v] if v < len(tree.children) else []
+        if not ch:
+            continue
+        pt_v = p_tilde[v]
+        p_v = p_all[v]
+
+        pm_ch: list[int] = []
+        st_ch: list[int] = []
+        for u in ch:
+            dist_u = tree.node_dists[u] if u < len(tree.node_dists) else None
+            if dist_u is None or dist_u.is_point_mass:
+                pm_ch.append(int(u))
+            else:
+                st_ch.append(int(u))
+
+        if not st_ch:
+            ord_ch = pm_ch
+            ordered_children[v] = ord_ch
+            p_ch_masses: list[float] = []
+            seen_t: set[int] = set()
+            for u in ord_ch:
+                tk = int(tree.token_ids[u])
+                if 0 <= tk < vocab_size and tk not in seen_t:
+                    seen_t.add(tk)
+                    p_ch_masses.append(pt_v * float(p_v[tk].item()))
+                else:
+                    p_ch_masses.append(0.0)
+            diff_v = (pt_v * p_v).clone()
+            for tk in seen_t:
+                diff_v[tk] = 0.0
+            p_not_v = max(0.0, 1.0 - pt_v)
+        else:
+            ord_ch = [*pm_ch, *st_ch]
+            ordered_children[v] = ord_ch
+            u_m = ord_ch[-1]
+            tok_m = int(tree.token_ids[u_m])
+            dist_m = tree.node_dists[u_m]
+            assert dist_m is not None
+            q_not = dist_m.to_full_probs(vocab_size, device=dev).clone()
+            # WoR draft zeroing: remove mass on all preceding siblings {u_1, ..., u_{m-1}}.
+            for u_prev in ord_ch[:-1]:
+                tp = int(tree.token_ids[u_prev])
+                if 0 <= tp < vocab_size:
+                    q_not[tp] = 0.0
+            q_sum = float(q_not.sum().item())
+            if q_sum > 1e-12:
+                q_not = q_not / q_sum
+            else:
+                q_not.zero_()
+                if 0 <= tok_m < vocab_size:
+                    q_not[tok_m] = 1.0
+
+            diff_full = torch.clamp(pt_v * p_v - q_not, min=0.0)
+            z_v = (1.0 - pt_v) + float(diff_full.sum().item())
+            p_vm_tok = float(p_v[tok_m].item()) if 0 <= tok_m < vocab_size else 0.0
+            q_vm_tok = float(q_not[tok_m].item()) if 0 <= tok_m < vocab_size else 0.0
+            p_u_m = min(1.0, (pt_v * p_vm_tok) / q_vm_tok) if (q_vm_tok > 0.0 and pt_v > 0.0) else 0.0
+            scale_v = ((1.0 - p_u_m) / z_v) if z_v > 1e-12 else 0.0
+
+            p_ch_masses = []
+            seen_prev: set[int] = set()
+            for u_k in ord_ch[:-1]:
+                tk = int(tree.token_ids[u_k])
+                if 0 <= tk < vocab_size and tk not in seen_prev:
+                    seen_prev.add(tk)
+                    p_ch_masses.append(pt_v * float(p_v[tk].item()) * scale_v)
+                else:
+                    p_ch_masses.append(0.0)
+            p_ch_masses.append(p_u_m)
+            p_not_v = ((1.0 - p_u_m) * (1.0 - pt_v) / z_v) if z_v > 1e-12 else 0.0
+
+            diff_v = diff_full.clone()
+            for u_c in ord_ch:
+                tc = int(tree.token_ids[u_c])
+                if 0 <= tc < vocab_size:
+                    diff_v[tc] = 0.0
+
+        cum_p = 0.0
+        for u_j, mass_j in zip(ord_ch, p_ch_masses):
+            rem = 1.0 - cum_p
+            p_tilde[u_j] = min(1.0, max(0.0, mass_j / rem)) if rem > 1e-12 else 0.0
+            cum_p += mass_j
+
+        rem_after = 1.0 - cum_p
+        if v == 0:
+            p_tilde_res[v] = 1.0
+        elif rem_after > 1e-12:
+            p_tilde_res[v] = min(1.0, max(0.0, 1.0 - p_not_v / rem_after))
+        else:
+            p_tilde_res[v] = 0.0 if p_not_v > 1e-12 else 1.0
+        res_dists[v] = diff_v
+
+    # Phase 2: Single-pass post-order decision (children in exact ord_ch order before parent).
+    post_order: list[int] = []
+    stack: list[tuple[int, bool]] = [(0, False)]
+    while stack:
+        node, expanded = stack.pop()
+        if expanded:
+            post_order.append(node)
+        else:
+            stack.append((node, True))
+            for child_u in reversed(ordered_children[node]):
+                stack.append((child_u, False))
+
+    etas_uv = torch.rand((n_nodes,), generator=rng).tolist()
+    for v in post_order:
+        eta = float(etas_uv[v])
+        if not ordered_children[v]:
+            if eta < p_tilde[v]:
+                path_indices = tree.path_to_node(v)
+                accepted = [int(tree.token_ids[idx]) for idx in path_indices[1:]]
+                bonus = _sample_from_probs(p_all[v], rng=rng)
+                return LosslessVerifyResult(
+                    accepted_tokens=accepted,
+                    next_token=bonus,
+                    accepted_path_indices=path_indices,
+                    n_accepted=len(accepted),
+                    emitted_tokens=[*accepted, bonus],
+                )
+        else:
+            if eta < p_tilde_res[v]:
+                path_indices = tree.path_to_node(v)
+                accepted = [int(tree.token_ids[idx]) for idx in path_indices[1:]]
+                dv = res_dists[v]
+                dsum = float(dv.sum().item()) if dv is not None else 0.0
+                if dv is not None and dsum > 1e-12:
+                    bonus = _sample_from_probs(dv / dsum, rng=rng)
+                else:
+                    bonus = _sample_from_probs(p_all[v], rng=rng)
+                return LosslessVerifyResult(
+                    accepted_tokens=accepted,
+                    next_token=bonus,
+                    accepted_path_indices=path_indices,
+                    n_accepted=len(accepted),
+                    emitted_tokens=[*accepted, bonus],
+                )
+
+    bonus0 = _sample_from_probs(p_all[0], rng=rng)
+    return LosslessVerifyResult(
+        accepted_tokens=[],
+        next_token=bonus0,
+        accepted_path_indices=[0],
+        n_accepted=0,
+        emitted_tokens=[bonus0],
+    )
+
+
+def _verify_tree_rrs(
+    logits: torch.Tensor,
+    tree: SpeculativeTree,
+    *,
+    temperature: float,
+    top_p: float,
+    valid_vocab_size: int | None,
+    rng: torch.Generator | None,
+) -> LosslessVerifyResult:
+    """Sequential top-down Recursive Rejection Sampling (RRSw) with WoR draft zeroing."""
+    vocab_size = int(logits.shape[-1])
+    cur_node = 0
+    accepted: list[int] = []
+    path_indices: list[int] = [0]
+
+    while True:
+        children = tree.children[cur_node] if cur_node < len(tree.children) else []
+        p_rem = _logits_to_probs(logits[cur_node], temperature, top_p, valid_vocab_size=valid_vocab_size)
+        if not children:
+            bonus = _sample_from_probs(p_rem, rng=rng)
+            return LosslessVerifyResult(
+                accepted_tokens=accepted,
+                next_token=bonus,
+                accepted_path_indices=path_indices,
+                n_accepted=len(accepted),
+                emitted_tokens=[*accepted, bonus],
+            )
+
+        accepted_child = -1
+        rejected_toks: list[int] = []
+        for child_idx in children:
+            c_tok = int(tree.token_ids[child_idx])
+            c_dist = (
+                tree.node_dists[child_idx]
+                if (child_idx < len(tree.node_dists) and tree.node_dists[child_idx] is not None)
+                else _DraftDistribution(token_id=c_tok, prob_of_token=1.0, is_point_mass=True)
+            )
+            p_c = float(p_rem[c_tok].item()) if 0 <= c_tok < vocab_size else 0.0
+            if c_dist.is_point_mass:
+                q_full = c_dist.to_full_probs(vocab_size, device=p_rem.device)
+                q_c = float(c_dist.prob_of(c_tok))
+            else:
+                q_full = c_dist.to_full_probs(vocab_size, device=p_rem.device).clone()
+                if rejected_toks:
+                    for rt in rejected_toks:
+                        if 0 <= rt < vocab_size:
+                            q_full[rt] = 0.0
+                    qsum = float(q_full.sum().item())
+                    if qsum > 1e-12:
+                        q_full = q_full / qsum
+                q_c = float(q_full[c_tok].item()) if 0 <= c_tok < vocab_size else 0.0
+
+            accept_prob = min(1.0, p_c / q_c) if q_c > 0.0 else 0.0
+            r = float(torch.rand((), generator=rng).item())
+
+            if r < accept_prob:
+                accepted_child = int(child_idx)
+                break
+
+            rejected_toks.append(c_tok)
+            residual = torch.clamp(p_rem - q_full, min=0.0)
+            rsum = float(residual.sum().item())
+            if rsum > 1e-12:
+                p_rem = residual / rsum
+            else:
+                break
+
+        if accepted_child >= 0:
+            tok = int(tree.token_ids[accepted_child])
+            accepted.append(tok)
+            path_indices.append(accepted_child)
+            cur_node = accepted_child
+            continue
+
+        correction = _sample_from_probs(p_rem, rng=rng)
+        return LosslessVerifyResult(
+            accepted_tokens=accepted,
+            next_token=correction,
+            accepted_path_indices=path_indices,
+            n_accepted=len(accepted),
+            emitted_tokens=[*accepted, correction],
+        )
+
+
 def lossless_verify_tree(
     target_logits: torch.Tensor,
     tree: SpeculativeTree,
@@ -5804,14 +6547,20 @@ def lossless_verify_tree(
     top_p: float = 1.0,
     valid_vocab_size: int | None = None,
     rng: torch.Generator | None = None,
+    verifier_mode: str = "auto",
 ) -> LosslessVerifyResult:
     """Strictly lossless multi-branch speculative tree verifier (greedy T=0 and exact T>0).
 
     target_logits has shape [N, V] (or [1, N, V]) where N == tree.num_nodes and node 0
-    is the anchor token. At every depth, stochastic verification applies sequential exact
-    residual updates across sibling branches so marginal output probabilities equal the
-    target distribution p identically for every token in the vocabulary.
+    is the anchor token. At T == 0 runs exact greedy tree walk. At T > 0 supports:
+      - "auto": TEV direct exit sampling (arXiv:2610.11750) for point-mass trees, or
+        UniVer Conditional OT (arXiv:2605.04543) for stochastic multi-branch trees.
+      - "tev": TEV batched exit sampling (1 exit draw + 1 masked bonus draw).
+      - "univer": UniVer Conditional OT top-down allocation + post-order decision.
+      - "rrs": sequential top-down Recursive Rejection Sampling with WoR draft zeroing.
     """
+    if verifier_mode not in ("auto", "tev", "univer", "rrs"):
+        raise ValueError(f"verifier_mode must be 'auto', 'tev', 'univer', or 'rrs', got {verifier_mode!r}")
     logits = target_logits[0] if target_logits.ndim == 3 else target_logits
     if logits.ndim != 2:
         raise ValueError(f"target_logits must be 2D or 3D, got shape {tuple(target_logits.shape)}")
@@ -5820,17 +6569,13 @@ def lossless_verify_tree(
             f"target_logits nodes ({int(logits.shape[0])}) must be >= tree.num_nodes ({tree.num_nodes})"
         )
 
-    vocab_size = int(logits.shape[-1])
-    cur_node = 0
-    accepted: list[int] = []
-    path_indices: list[int] = [0]
-
-    while True:
-        children = tree.children[cur_node] if cur_node < len(tree.children) else []
-        logits_u = logits[cur_node]
-
-        if temperature <= 0.0:
-            masked_u = _mask_padding_logits(logits_u, valid_vocab_size)
+    if temperature <= 0.0:
+        cur_node = 0
+        accepted: list[int] = []
+        path_indices: list[int] = [0]
+        while True:
+            children = tree.children[cur_node] if cur_node < len(tree.children) else []
+            masked_u = _mask_padding_logits(logits[cur_node], valid_vocab_size)
             target_tok = int(torch.argmax(masked_u.detach().to(torch.float32)).item())
             matched_child = -1
             for child_idx in children:
@@ -5851,59 +6596,35 @@ def lossless_verify_tree(
                 emitted_tokens=emitted,
             )
 
-        p_rem = _logits_to_probs(logits_u, temperature, top_p, valid_vocab_size=valid_vocab_size)
-        if not children:
-            bonus = _sample_from_probs(p_rem, rng=rng)
-            emitted = [*accepted, bonus]
-            return LosslessVerifyResult(
-                accepted_tokens=accepted,
-                next_token=bonus,
-                accepted_path_indices=path_indices,
-                n_accepted=len(accepted),
-                emitted_tokens=emitted,
-            )
-
-        accepted_child = -1
-        for child_idx in children:
-            c_tok = int(tree.token_ids[child_idx])
-            c_dist = (
-                tree.node_dists[child_idx]
-                if (child_idx < len(tree.node_dists) and tree.node_dists[child_idx] is not None)
-                else _DraftDistribution(token_id=c_tok, prob_of_token=1.0, is_point_mass=True)
-            )
-            p_c = float(p_rem[c_tok].item()) if 0 <= c_tok < vocab_size else 0.0
-            q_c = float(c_dist.prob_of(c_tok))
-            accept_prob = min(1.0, p_c / q_c) if q_c > 0.0 else 0.0
-            r = float(torch.rand((), generator=rng).item())
-
-            if r < accept_prob:
-                accepted_child = int(child_idx)
-                break
-
-            q_full = c_dist.to_full_probs(vocab_size, device=p_rem.device)
-            residual = torch.clamp(p_rem - q_full, min=0.0)
-            rsum = float(residual.sum().item())
-            if rsum > 1e-12:
-                p_rem = residual / rsum
-            else:
-                break
-
-        if accepted_child >= 0:
-            tok = int(tree.token_ids[accepted_child])
-            accepted.append(tok)
-            path_indices.append(accepted_child)
-            cur_node = accepted_child
-            continue
-
-        correction = _sample_from_probs(p_rem, rng=rng)
-        emitted = [*accepted, correction]
-        return LosslessVerifyResult(
-            accepted_tokens=accepted,
-            next_token=correction,
-            accepted_path_indices=path_indices,
-            n_accepted=len(accepted),
-            emitted_tokens=emitted,
+    if verifier_mode == "rrs":
+        return _verify_tree_rrs(
+            logits,
+            tree,
+            temperature=temperature,
+            top_p=top_p,
+            valid_vocab_size=valid_vocab_size,
+            rng=rng,
         )
+
+    all_pm = _tree_all_point_mass(tree)
+    if verifier_mode == "tev" or (verifier_mode == "auto" and all_pm):
+        return _verify_tree_tev(
+            logits,
+            tree,
+            temperature=temperature,
+            top_p=top_p,
+            valid_vocab_size=valid_vocab_size,
+            rng=rng,
+        )
+
+    return _verify_tree_univer(
+        logits,
+        tree,
+        temperature=temperature,
+        top_p=top_p,
+        valid_vocab_size=valid_vocab_size,
+        rng=rng,
+    )
 
 
 def _lazy_gdn_ops():
@@ -7081,13 +7802,17 @@ class DSpineB16Drafter(nn.Module):
         branch_factor: int = 2,
         temperature: float = 0.0,
         top_p: float = 1.0,
+        topology: str = "ddtree",
+        draft_cost: float = 0.0,
+        verify_cost_fn: Callable[[int], float] | None = None,
     ) -> SpeculativeTree:
         """Extract a dynamic multi-branch verify tree from one block-16 forward pass."""
         if target_features is not None:
             self.ingest_target_features(target_features)
         draft_k = (self.config.block_size - 1) if k is None else min(int(k), self.config.block_size - 1)
+        node_cap = min(16, max(1, int(max_nodes)))
         dev = self.final_norm_weight.device
-        if draft_k <= 0 or max_nodes <= 1:
+        if draft_k <= 0 or node_cap <= 1:
             self._last_proposed_k = 0
             return SpeculativeTree.from_chain(anchor_tok, [], device=dev)
 
@@ -7098,10 +7823,13 @@ class DSpineB16Drafter(nn.Module):
                 draft_h,
                 anchor_id=int(anchor_tok),
                 candidate_vocab_ids=top_ids,
-                max_nodes=max_nodes,
+                max_nodes=node_cap,
                 branch_factor=branch_factor,
                 temperature=temperature,
                 top_p=top_p,
+                topology=topology,
+                draft_cost=draft_cost,
+                verify_cost_fn=verify_cost_fn,
             )
         self._last_proposed_k = tree.num_draft_nodes
         return tree
@@ -7955,11 +8683,13 @@ class AgSpecIndex:
 
 
 class TokenRecyclingSpeculator:
-    """Zero-VRAM <2.25 MB Token Recycling adjacency drafter (ACL 2025, arXiv:2408.08696).
+    """Zero-VRAM <2.3 MB Token Recycling adjacency drafter (ACL 2025, arXiv:2408.08696)
+    with Goose anisotropic spine tree topology (COLM 2026, arXiv:2604.02047).
 
-    Maintains a tag-checked direct-mapped top-k (k=8) successor table updated directly
-    from target verification/decode logits, and emits BFS draft trees (or top-1 chains)
-    for non-repetitive prose and reasoning where suffix matching misses.
+    Maintains a tag-checked direct-mapped top-k (k=8) successor table plus a compact
+    bounded bigram cache updated directly from target verification/decode logits, and
+    emits Goose anisotropic spine trees (or BFS fallback trees / top-1 chains) within
+    max_nodes <= 16.
     """
 
     def __init__(
@@ -7970,6 +8700,7 @@ class TokenRecyclingSpeculator:
         max_nodes: int = 8,
         max_depth: int = 4,
         branch_profile: Sequence[int] = (3, 2, 1, 1),
+        max_bigram_entries: int = 1024,
     ) -> None:
         self.top_k = max(1, min(16, int(top_k)))
         # Power-of-two direct-mapped table keeps RAM <= 2.25 MB even for 262K vocabs.
@@ -7982,17 +8713,21 @@ class TokenRecyclingSpeculator:
         self.max_nodes = max(2, int(max_nodes))
         self.max_depth = max(1, int(max_depth))
         self.branch_profile = tuple(max(1, int(b)) for b in branch_profile)
+        self._max_bigram_entries = max(0, int(max_bigram_entries))
         self._keys = array("i", [-1]) * slots
         self._adj = array("i", [-1]) * (slots * self.top_k)
+        self._bigram_adj: dict[tuple[int, int], tuple[int, ...]] = {}
         self.updates: int = 0
 
     @property
     def ram_bytes(self) -> int:
-        return (len(self._keys) + len(self._adj)) * 4
+        bigram_bytes = len(self._bigram_adj) * (2 + self.top_k) * 4
+        return (len(self._keys) + len(self._adj)) * 4 + bigram_bytes
 
     def reset(self) -> None:
         self._keys = array("i", [-1]) * self.table_slots
         self._adj = array("i", [-1]) * (self.table_slots * self.top_k)
+        self._bigram_adj.clear()
         self.updates = 0
 
     def update_row(self, token_id: int, successors: Sequence[int]) -> None:
@@ -8009,10 +8744,26 @@ class TokenRecyclingSpeculator:
             self._adj[base + i] = -1
         self.updates += 1
 
-    def get_successors(self, token_id: int) -> list[int]:
+    def update_bigram_row(self, prev_token_id: int, token_id: int, successors: Sequence[int]) -> None:
+        """Record a bounded bigram transition (prev_tok, cur_tok) -> top-k successors."""
+        p_tok = int(prev_token_id)
+        tok = int(token_id)
+        if self._max_bigram_entries <= 0 or p_tok < 0 or tok < 0 or not successors:
+            return
+        key = (p_tok, tok)
+        if key not in self._bigram_adj and len(self._bigram_adj) >= self._max_bigram_entries:
+            oldest = next(iter(self._bigram_adj))
+            del self._bigram_adj[oldest]
+        self._bigram_adj[key] = tuple(int(s) for s in successors[: self.top_k])
+
+    def get_successors(self, token_id: int, prev_token_id: int | None = None) -> list[int]:
         tok = int(token_id)
         if tok < 0:
             return []
+        if prev_token_id is not None and self._bigram_adj:
+            b_row = self._bigram_adj.get((int(prev_token_id), tok))
+            if b_row:
+                return list(b_row)
         slot = tok & self._slot_mask
         if self._keys[slot] != tok:
             return []
@@ -8051,7 +8802,10 @@ class TokenRecyclingSpeculator:
             top_idx = torch.topk(sub.detach().to(torch.float32), k=k_eff, dim=-1).indices
             rows = top_idx.cpu().tolist()
         for i in range(n_rows):
-            self.update_row(int(prev_tokens[i]), rows[i])
+            tok_i = int(prev_tokens[i])
+            self.update_row(tok_i, rows[i])
+            if i >= 1:
+                self.update_bigram_row(int(prev_tokens[i - 1]), tok_i, rows[i])
 
     def propose_tree(
         self,
@@ -8060,10 +8814,20 @@ class TokenRecyclingSpeculator:
         max_nodes: int | None = None,
         max_depth: int | None = None,
         device: torch.device | None = None,
+        topology: str = "goose",
+        spine_tokens: Sequence[int] | None = None,
+        prev_tok: int | None = None,
     ) -> SpeculativeTree:
-        """Construct a BFS draft tree rooted at anchor_tok using recycled successor rows."""
-        node_cap = self.max_nodes if max_nodes is None else max(1, int(max_nodes))
-        depth_cap = self.max_depth if max_depth is None else max(1, int(max_depth))
+        """Construct a draft tree rooted at anchor_tok using recycled successor rows.
+
+        Supports topology="goose" (COLM 2026, arXiv:2604.02047: deep anisotropic top-1/top-2
+        spine plus root-concentrated shallow high-rank side branches within max_nodes <= 16)
+        and fallback topology="bfs" (static isotropic branch_profile BFS).
+        """
+        if topology not in ("goose", "bfs"):
+            raise ValueError(f"topology must be 'goose' or 'bfs', got {topology!r}")
+        raw_cap = self.max_nodes if max_nodes is None else max(1, int(max_nodes))
+        node_cap = min(16, raw_cap) if topology == "goose" else raw_cap
 
         token_ids: list[int] = [int(anchor_tok)]
         parent_indices: list[int] = [-1]
@@ -8072,34 +8836,177 @@ class TokenRecyclingSpeculator:
         children: list[list[int]] = [[]]
         node_dists: list[_DraftDistribution | None] = [None]
 
-        frontier: deque[int] = deque([0])
-        while frontier and len(token_ids) < node_cap:
-            u = frontier.popleft()
+        if node_cap <= 1:
+            anc, sanc = _build_tree_ancestor_masks(parent_indices, device=device)
+            return SpeculativeTree(
+                token_ids=token_ids,
+                parent_indices=parent_indices,
+                depths=depths,
+                scores=scores,
+                children=children,
+                ancestor_mask=anc,
+                strict_ancestor_mask=sanc,
+                node_dists=node_dists,
+            )
+
+        if topology == "bfs":
+            depth_cap = self.max_depth if max_depth is None else max(1, int(max_depth))
+            frontier: deque[int] = deque([0])
+            while frontier and len(token_ids) < node_cap:
+                u = frontier.popleft()
+                d_u = depths[u]
+                if d_u >= depth_cap:
+                    continue
+                p_u = prev_tok if u == 0 else token_ids[parent_indices[u]]
+                succs = self.get_successors(token_ids[u], prev_token_id=p_u)
+                if not succs:
+                    continue
+                b_lim = self.branch_profile[min(d_u, len(self.branch_profile) - 1)]
+                seen_siblings: set[int] = set()
+                added = 0
+                for rank, nxt_tok in enumerate(succs):
+                    if len(token_ids) >= node_cap or added >= b_lim:
+                        break
+                    if nxt_tok in seen_siblings:
+                        continue
+                    seen_siblings.add(nxt_tok)
+                    child_id = len(token_ids)
+                    token_ids.append(nxt_tok)
+                    parent_indices.append(u)
+                    depths.append(d_u + 1)
+                    scores.append(scores[u] - 0.1 * float(rank + 1))
+                    children.append([])
+                    children[u].append(child_id)
+                    node_dists.append(_DraftDistribution(token_id=nxt_tok, prob_of_token=1.0, is_point_mass=True))
+                    frontier.append(child_id)
+                    added += 1
+
+            anc, sanc = _build_tree_ancestor_masks(parent_indices, device=device)
+            return SpeculativeTree(
+                token_ids=token_ids,
+                parent_indices=parent_indices,
+                depths=depths,
+                scores=scores,
+                children=children,
+                ancestor_mask=anc,
+                strict_ancestor_mask=sanc,
+                node_dists=node_dists,
+            )
+
+        # Goose anisotropic spine tree (COLM 2026, arXiv:2604.02047).
+        if max_depth is not None:
+            depth_cap = max(1, int(max_depth))
+        else:
+            depth_cap = max(self.max_depth, min(node_cap - 1, max(6, (node_cap * 2) // 3)))
+
+        if spine_tokens:
+            spine_target = min(len(spine_tokens), depth_cap, max(1, (node_cap * 2) // 3))
+        else:
+            spine_target = min(depth_cap, max(2, (node_cap + 1) // 2))
+
+        spine_nodes: list[int] = [0]
+        sibling_sets: dict[int, set[int]] = {0: set()}
+        spine_visited: set[int] = {int(anchor_tok)}
+
+        # Phase 1: Deep primary spine (suffix/SAM spine if supplied, else top-1 recycled chain).
+        cur_node = 0
+        for step in range(spine_target):
+            if len(token_ids) >= node_cap or depths[cur_node] >= depth_cap:
+                break
+            if spine_tokens is not None and step < len(spine_tokens):
+                nxt_tok = int(spine_tokens[step])
+            else:
+                p_cur = prev_tok if cur_node == 0 else token_ids[parent_indices[cur_node]]
+                succs = self.get_successors(token_ids[cur_node], prev_token_id=p_cur)
+                if not succs:
+                    break
+                nxt_tok = -1
+                for cand in succs:
+                    if cand not in spine_visited:
+                        nxt_tok = int(cand)
+                        break
+                if nxt_tok < 0:
+                    nxt_tok = int(succs[0])
+                    if nxt_tok in sibling_sets.setdefault(cur_node, set()):
+                        break
+            if nxt_tok in sibling_sets.setdefault(cur_node, set()):
+                break
+            child_id = len(token_ids)
+            token_ids.append(nxt_tok)
+            parent_indices.append(cur_node)
+            depths.append(depths[cur_node] + 1)
+            scores.append(scores[cur_node] - 0.05)
+            children.append([])
+            children[cur_node].append(child_id)
+            sibling_sets[cur_node].add(nxt_tok)
+            sibling_sets[child_id] = set()
+            node_dists.append(_DraftDistribution(token_id=nxt_tok, prob_of_token=1.0, is_point_mass=True))
+            spine_nodes.append(child_id)
+            spine_visited.add(nxt_tok)
+            cur_node = child_id
+
+        # Phase 2: Root-concentrated monotone-decreasing side branches off spine nodes (1/i harmonic).
+        w0 = max(3, min(self.top_k, max(3, node_cap // 3)))
+        side_queue: deque[int] = deque()
+        for sp_idx, u in enumerate(spine_nodes):
+            if len(token_ids) >= node_cap:
+                break
             d_u = depths[u]
             if d_u >= depth_cap:
                 continue
-            succs = self.get_successors(token_ids[u])
+            p_u = prev_tok if u == 0 else token_ids[parent_indices[u]]
+            succs = self.get_successors(token_ids[u], prev_token_id=p_u)
             if not succs:
                 continue
-            b_lim = self.branch_profile[min(d_u, len(self.branch_profile) - 1)]
-            seen_siblings: set[int] = set()
-            added = 0
+            width_lim = max(1, int(round(float(w0) / float(sp_idx + 1))))
+            if sp_idx == 1:
+                width_lim = max(2, width_lim)
+            seen_u = sibling_sets.setdefault(u, set())
             for rank, nxt_tok in enumerate(succs):
-                if len(token_ids) >= node_cap or added >= b_lim:
+                if len(token_ids) >= node_cap or len(children[u]) >= width_lim:
                     break
-                if nxt_tok in seen_siblings:
+                if nxt_tok in seen_u:
                     continue
-                seen_siblings.add(nxt_tok)
+                seen_u.add(nxt_tok)
                 child_id = len(token_ids)
                 token_ids.append(nxt_tok)
                 parent_indices.append(u)
                 depths.append(d_u + 1)
-                scores.append(scores[u] - 0.1 * float(rank + 1))
+                scores.append(scores[u] - 0.15 * float(rank + 1))
                 children.append([])
                 children[u].append(child_id)
+                sibling_sets[child_id] = set()
                 node_dists.append(_DraftDistribution(token_id=nxt_tok, prob_of_token=1.0, is_point_mass=True))
-                frontier.append(child_id)
-                added += 1
+                side_queue.append(child_id)
+
+        # Phase 3: Shallow continuation off side branches if budget remains (e.g., short spine).
+        while side_queue and len(token_ids) < node_cap:
+            u = side_queue.popleft()
+            d_u = depths[u]
+            if d_u >= depth_cap:
+                continue
+            p_u = token_ids[parent_indices[u]] if parent_indices[u] >= 0 else prev_tok
+            succs = self.get_successors(token_ids[u], prev_token_id=p_u)
+            if not succs:
+                continue
+            b_lim = self.branch_profile[min(d_u, len(self.branch_profile) - 1)]
+            seen_u = sibling_sets.setdefault(u, set())
+            for rank, nxt_tok in enumerate(succs):
+                if len(token_ids) >= node_cap or len(children[u]) >= b_lim:
+                    break
+                if nxt_tok in seen_u:
+                    continue
+                seen_u.add(nxt_tok)
+                child_id = len(token_ids)
+                token_ids.append(nxt_tok)
+                parent_indices.append(u)
+                depths.append(d_u + 1)
+                scores.append(scores[u] - 0.15 * float(rank + 1))
+                children.append([])
+                children[u].append(child_id)
+                sibling_sets[child_id] = set()
+                node_dists.append(_DraftDistribution(token_id=nxt_tok, prob_of_token=1.0, is_point_mass=True))
+                side_queue.append(child_id)
 
         anc, sanc = _build_tree_ancestor_masks(parent_indices, device=device)
         return SpeculativeTree(
@@ -8113,16 +9020,17 @@ class TokenRecyclingSpeculator:
             node_dists=node_dists,
         )
 
-    def propose_chain(self, anchor_tok: int, max_draft: int = 4) -> list[int]:
+    def propose_chain(self, anchor_tok: int, max_draft: int = 4, prev_tok: int | None = None) -> list[int]:
         """Follow top-1 recycled transitions for chain-only backends."""
         k_cap = max(0, int(max_draft))
         if k_cap <= 0:
             return []
         cur = int(anchor_tok)
+        prev = prev_tok
         out: list[int] = []
         visited: set[int] = {cur}
         for _ in range(k_cap):
-            succs = self.get_successors(cur)
+            succs = self.get_successors(cur, prev_token_id=prev)
             if not succs:
                 break
             nxt = succs[0]
@@ -8130,8 +9038,284 @@ class TokenRecyclingSpeculator:
             if nxt in visited:
                 break
             visited.add(nxt)
+            prev = cur
             cur = nxt
         return out
+
+
+def _resolve_node_experts(
+    token_ids: Sequence[int],
+    predicted_experts: Mapping[int, Sequence[int]] | None,
+) -> list[set[int]]:
+    """Map predicted_experts (keyed either by node index or token ID) to per-node expert sets."""
+    n = len(token_ids)
+    if not predicted_experts or n == 0:
+        return [set() for _ in range(n)]
+    use_node_idx = all(i in predicted_experts for i in range(n))
+    out: list[set[int]] = []
+    for i, tid in enumerate(token_ids):
+        if use_node_idx:
+            raw = predicted_experts.get(i, ())
+        elif int(tid) in predicted_experts:
+            raw = predicted_experts[int(tid)]
+        else:
+            raw = predicted_experts.get(i, ())
+        out.append({int(e) for e in raw})
+    return out
+
+
+def _tier_extra_expert_unit_cost(tier_cost_summary: Mapping[str, float] | None) -> float:
+    """Return normalized marginal cost multiplier for a newly activated expert."""
+    if not tier_cost_summary:
+        return 1.0
+    hot_ms = max(1e-6, float(tier_cost_summary.get("hot_ms", 1.0)))
+    pcie_ms = max(0.0, float(tier_cost_summary.get("pcie_ms", 0.0)))
+    cold_ms = max(0.0, float(tier_cost_summary.get("cold_miss_ms", pcie_ms)))
+    return max(1.0, (hot_ms + max(cold_ms, pcie_ms)) / hot_ms)
+
+
+def evict_prune_tree(
+    tree: SpeculativeTree,
+    *,
+    expert_predictor: Callable[[Sequence[int]], dict[int, list[int]]] | None = None,
+    predicted_experts: Mapping[int, Sequence[int]] | None = None,
+    tier_cost_summary: Mapping[str, float] | None = None,
+    node_probs: Sequence[float] | None = None,
+    allowed_buckets: Sequence[int] | None = None,
+    routing_penalty_alpha: float = 0.5,
+    moe_weight_frac: float = 0.45,
+    dense_m_slope: float = 0.03,
+    max_unique_experts: int | None = None,
+    min_nodes: int = 1,
+) -> tuple[SpeculativeTree, dict[int, list[int]] | None]:
+    """Pure draft-side EVICT ancestor-closed tree truncation (arXiv:2605.00342) combined
+    with S2-MoE Component-1 routing-similarity branch pruning (arXiv:2608.15018).
+
+    100% strictly lossless: only prunes candidate draft nodes before target verification
+    while preserving ancestor closure, distinct sibling tokens, and topological ordering.
+    Returns (pruned_tree, pruned_predicted_experts).
+    """
+    n_orig = tree.num_nodes
+    if n_orig <= 1:
+        pred_map = (
+            dict(predicted_experts)
+            if predicted_experts is not None
+            else (expert_predictor(tree.token_ids) if expert_predictor is not None else None)
+        )
+        return tree, {int(k): [int(e) for e in v] for k, v in pred_map.items()} if pred_map is not None else None
+
+    raw_pred = (
+        predicted_experts
+        if predicted_experts is not None
+        else (expert_predictor(tree.token_ids) if expert_predictor is not None else None)
+    )
+    node_exps = _resolve_node_experts(tree.token_ids, raw_pred)
+    has_exps = any(bool(s) for s in node_exps)
+    unit_extra = _tier_extra_expert_unit_cost(tier_cost_summary)
+    alpha = max(0.0, float(routing_penalty_alpha))
+    min_keep = max(1, min(n_orig, int(min_nodes)))
+
+    # Derive cumulative node survival probabilities p_cum(v) in (0, 1].
+    p_cum: list[float] = [1.0] * n_orig
+    for u in range(1, n_orig):
+        if node_probs is not None and u < len(node_probs):
+            p_cum[u] = min(1.0, max(0.0, float(node_probs[u])))
+        elif u < len(tree.scores) and float(tree.scores[u]) < 0.0:
+            p_cum[u] = min(1.0, max(1e-6, math.exp(max(-40.0, float(tree.scores[u])))))
+        else:
+            p_cum[u] = 0.75 ** max(1, int(tree.depths[u]))
+
+    # S2-MoE Component-1 routing-similarity ancestor-closed ordering.
+    selected: list[int] = [0]
+    activated: set[int] = set(node_exps[0])
+    frontier: list[int] = list(tree.children[0]) if tree.children else []
+
+    while frontier:
+        best_pos = -1
+        best_prio = -1.0
+        for idx, v in enumerate(frontier):
+            new_exps = node_exps[v] - activated
+            delta_c = float(len(new_exps)) * unit_extra if has_exps else 0.0
+            prio = p_cum[v] / (1.0 + alpha * delta_c)
+            if prio > best_prio:
+                best_prio = prio
+                best_pos = idx
+        if best_pos < 0:
+            break
+        v_star = frontier.pop(best_pos)
+        if (
+            max_unique_experts is not None
+            and len(selected) >= min_keep
+            and len(activated | node_exps[v_star]) > int(max_unique_experts)
+        ):
+            continue
+        selected.append(v_star)
+        activated |= node_exps[v_star]
+        if v_star < len(tree.children):
+            frontier.extend(tree.children[v_star])
+
+    k_avail = len(selected)
+    # EVICT ancestor-closed prefix truncation maximizing E[tau(T_k)] / C_hat(T_k).
+    if allowed_buckets is not None:
+        cand_ks = sorted({b for b in (int(x) for x in allowed_buckets) if min_keep <= b <= k_avail})
+        if min_keep not in cand_ks:
+            cand_ks.insert(0, min_keep)
+        if not cand_ks:
+            cand_ks = [min_keep]
+    else:
+        cand_ks = list(range(min_keep, k_avail + 1))
+
+    prefix_tau: list[float] = [1.0] * (k_avail + 1)
+    prefix_uniq: list[int] = [0] * (k_avail + 1)
+    run_exps: set[int] = set()
+    for pos in range(k_avail):
+        u = selected[pos]
+        run_exps |= node_exps[u]
+        prefix_uniq[pos + 1] = len(run_exps)
+        if pos == 0:
+            prefix_tau[1] = 1.0
+        else:
+            prefix_tau[pos + 1] = prefix_tau[pos] + p_cum[u]
+
+    u0 = max(1, prefix_uniq[1])
+    best_k = cand_ks[0]
+    best_obj = -1.0
+    for k in cand_ks:
+        dense_part = 1.0 + float(dense_m_slope) * float(k - 1)
+        if has_exps:
+            extra_u = max(0, prefix_uniq[k] - u0)
+            moe_cost = 1.0 + (float(extra_u) / float(u0)) * unit_extra
+            c_hat = (1.0 - float(moe_weight_frac)) * dense_part + float(moe_weight_frac) * moe_cost
+        else:
+            c_hat = dense_part
+        obj = prefix_tau[k] / max(1e-6, c_hat)
+        if obj > best_obj + 1e-12:
+            best_obj = obj
+            best_k = k
+
+    kept_old = selected[:best_k]
+    old_to_new = {old_id: new_id for new_id, old_id in enumerate(kept_old)}
+
+    new_tokens: list[int] = []
+    new_parents: list[int] = []
+    new_depths: list[int] = []
+    new_scores: list[float] = []
+    new_children: list[list[int]] = [[] for _ in range(best_k)]
+    new_dists: list[_DraftDistribution | None] = []
+
+    for new_id, old_id in enumerate(kept_old):
+        new_tokens.append(int(tree.token_ids[old_id]))
+        old_p = int(tree.parent_indices[old_id])
+        new_p = -1 if old_p < 0 else old_to_new[old_p]
+        new_parents.append(new_p)
+        new_depths.append(0 if new_p < 0 else new_depths[new_p] + 1)
+        new_scores.append(float(tree.scores[old_id]) if old_id < len(tree.scores) else 0.0)
+        if new_p >= 0:
+            new_children[new_p].append(new_id)
+        dist_u = tree.node_dists[old_id] if old_id < len(tree.node_dists) else None
+        new_dists.append(dist_u)
+
+    anc, sanc = _build_tree_ancestor_masks(new_parents, device=tree.ancestor_mask.device)
+    pruned_tree = SpeculativeTree(
+        token_ids=new_tokens,
+        parent_indices=new_parents,
+        depths=new_depths,
+        scores=new_scores,
+        children=new_children,
+        ancestor_mask=anc,
+        strict_ancestor_mask=sanc,
+        node_dists=new_dists,
+    )
+    if has_exps:
+        pruned_pred: dict[int, list[int]] | None = {
+            new_id: sorted(node_exps[old_id]) for new_id, old_id in enumerate(kept_old)
+        }
+    else:
+        pruned_pred = None
+    return pruned_tree, pruned_pred
+
+
+def evict_prune_chain(
+    anchor_tok: int,
+    draft_tokens: Sequence[int],
+    confidences: Sequence[float],
+    *,
+    expert_predictor: Callable[[Sequence[int]], dict[int, list[int]]] | None = None,
+    predicted_experts: Mapping[int, Sequence[int]] | None = None,
+    tier_cost_summary: Mapping[str, float] | None = None,
+    allowed_buckets: Sequence[int] | None = None,
+    moe_weight_frac: float = 0.45,
+    dense_m_slope: float = 0.03,
+    max_unique_experts: int | None = None,
+    min_drafts: int = 0,
+) -> tuple[int, dict[int, list[int]] | None]:
+    """Pure draft-side EVICT prefix truncation for linear chains.
+
+    Returns (kept_draft_count, predicted_experts_for_kept_nodes).
+    """
+    k_total = len(draft_tokens)
+    full_toks = [int(anchor_tok), *[int(t) for t in draft_tokens]]
+    raw_pred = (
+        predicted_experts
+        if predicted_experts is not None
+        else (expert_predictor(full_toks) if expert_predictor is not None else None)
+    )
+    node_exps = _resolve_node_experts(full_toks, raw_pred)
+    has_exps = any(bool(s) for s in node_exps)
+    if k_total == 0:
+        pred_out = {0: sorted(node_exps[0])} if has_exps else None
+        return 0, pred_out
+
+    unit_extra = _tier_extra_expert_unit_cost(tier_cost_summary)
+    min_m = max(1, min(k_total + 1, int(min_drafts) + 1))
+
+    # Build cumulative survival and unique-expert counts along prefix [0..m-1].
+    prefix_tau: list[float] = [1.0] * (k_total + 2)
+    prefix_uniq: list[int] = [0] * (k_total + 2)
+    run_exps: set[int] = set(node_exps[0])
+    prefix_uniq[1] = len(run_exps)
+    surv = 1.0
+    max_feasible_m = k_total + 1
+    for j in range(k_total):
+        c_j = min(1.0, max(0.0, float(confidences[j]))) if j < len(confidences) else 0.75
+        surv *= c_j
+        prefix_tau[j + 2] = prefix_tau[j + 1] + surv
+        run_exps |= node_exps[j + 1]
+        prefix_uniq[j + 2] = len(run_exps)
+        if (
+            max_unique_experts is not None
+            and (j + 2) > min_m
+            and len(run_exps) > int(max_unique_experts)
+            and max_feasible_m == k_total + 1
+        ):
+            max_feasible_m = j + 1
+
+    if allowed_buckets is not None:
+        cand_ms = sorted({b for b in (int(x) for x in allowed_buckets) if min_m <= b <= max_feasible_m})
+        if min_m not in cand_ms:
+            cand_ms.insert(0, min_m)
+    else:
+        cand_ms = list(range(min_m, max_feasible_m + 1))
+
+    u0 = max(1, prefix_uniq[1])
+    best_m = cand_ms[0]
+    best_obj = -1.0
+    for m in cand_ms:
+        dense_part = 1.0 + float(dense_m_slope) * float(m - 1)
+        if has_exps:
+            extra_u = max(0, prefix_uniq[m] - u0)
+            moe_cost = 1.0 + (float(extra_u) / float(u0)) * unit_extra
+            c_hat = (1.0 - float(moe_weight_frac)) * dense_part + float(moe_weight_frac) * moe_cost
+        else:
+            c_hat = dense_part
+        obj = prefix_tau[m] / max(1e-6, c_hat)
+        if obj > best_obj + 1e-12:
+            best_obj = obj
+            best_m = m
+
+    kept_k = max(0, best_m - 1)
+    pred_out = {i: sorted(node_exps[i]) for i in range(kept_k + 1)} if has_exps else None
+    return kept_k, pred_out
 
 
 @dataclass(slots=True)
@@ -8176,9 +9360,9 @@ class AdaptiveMBudgetController:
     """Cohere temporal-overlap adaptive M in {1, 2, 4, 6, 8, 16} verify-width controller.
 
     Balances expected emitted tokens E[tau(M)] against MoE unique-expert read amplification
-    (avoiding the M=8 51.2-expert blowup on Inkling-2-Mini while capturing the M=4 sweet spot),
-    enforces the MoE expert-union divergence guard (arXiv:2609.22156), and supports D-Cut
-    cross-request prefix-product verify pruning for batched serving.
+    (including optional 3-tier cold-miss/PCIe offload penalties), enforces the MoE expert-union
+    divergence guard (arXiv:2609.22156), supports EVICT ancestor-closed tree/chain pruning
+    (arXiv:2605.00342), and supports D-Cut cross-request prefix-product verify pruning.
     """
 
     def __init__(self, config: AdaptiveMBudgetConfig | None = None) -> None:
@@ -8187,12 +9371,23 @@ class AdaptiveMBudgetController:
         self.ema_tau: float = 1.0
         self.observations: int = 0
         self._ema_unique_experts: dict[int, float] = {}
+        self._ema_cold_misses: dict[int, float] = {}
+        self._tier_cost_summary: dict[str, float] | None = None
 
     def reset(self) -> None:
         self.ema_accept_rate = float(self.config.init_accept_rate)
         self.ema_tau = 1.0
         self.observations = 0
         self._ema_unique_experts.clear()
+        self._ema_cold_misses.clear()
+        self._tier_cost_summary = None
+
+    def update_tier_costs(self, tier_cost_summary: Mapping[str, float] | None) -> None:
+        """Record live 3-tier offload cost telemetry (hot_ms, pcie_ms, cold_miss_ms)."""
+        if tier_cost_summary is None:
+            self._tier_cost_summary = None
+        else:
+            self._tier_cost_summary = {str(k): float(v) for k, v in tier_cost_summary.items()}
 
     def estimated_unique_experts(self, m: int) -> float:
         """Estimate unique routed experts read for verify width M using temporal overlap."""
@@ -8209,15 +9404,27 @@ class AdaptiveMBudgetController:
             u = min(float(cfg.num_experts), u + float(cfg.top_k_experts) * (1.0 - overlap) * p_unseen)
         return u
 
-    def relative_step_cost(self, m: int) -> float:
-        """Normalized verify step latency relative to M=1 (1.0)."""
+    def relative_step_cost(
+        self,
+        m: int,
+        *,
+        tier_cost_summary: Mapping[str, float] | None = None,
+    ) -> float:
+        """Normalized verify step latency relative to M=1 (1.0), optionally weighted by offload tiers."""
         m_i = max(1, int(m))
         cfg = self.config
         dense_part = 1.0 + cfg.dense_m_slope * float(m_i - 1)
         if cfg.num_experts <= 1:
             return dense_part
         uniq = self.estimated_unique_experts(m_i)
-        moe_ratio = uniq / max(1.0, float(cfg.top_k_experts))
+        top_k_f = max(1.0, float(cfg.top_k_experts))
+        eff_tiers = tier_cost_summary if tier_cost_summary is not None else self._tier_cost_summary
+        if eff_tiers is not None:
+            unit_extra = _tier_extra_expert_unit_cost(eff_tiers)
+            extra_experts = max(0.0, uniq - top_k_f)
+            moe_ratio = 1.0 + (extra_experts / top_k_f) * unit_extra
+        else:
+            moe_ratio = uniq / top_k_f
         return (1.0 - cfg.moe_weight_frac) * dense_part + cfg.moe_weight_frac * moe_ratio
 
     def expected_tau(
@@ -8276,6 +9483,7 @@ class AdaptiveMBudgetController:
         max_slots: int | None = None,
         draft_confidences: Sequence[float] | None = None,
         suffix_hit: bool = False,
+        tier_cost_summary: Mapping[str, float] | None = None,
     ) -> int:
         """Select optimal verify width M in allowed_m maximizing E[tau(M)] / relative_step_cost(M)."""
         pressure_cap = self.slot_pressure_cap(active_slots=active_slots, max_slots=max_slots)
@@ -8300,11 +9508,71 @@ class AdaptiveMBudgetController:
                 tau = 1.0 + sum(p_suf ** (j + 1) for j in range(m - 1))
             else:
                 tau = self.expected_tau(m, draft_confidences=draft_confidences)
-            score = tau / max(1e-6, self.relative_step_cost(m))
+            score = tau / max(1e-6, self.relative_step_cost(m, tier_cost_summary=tier_cost_summary))
             if score > best_score:
                 best_score = score
                 best_m = m
         return best_m
+
+    def evict_prune_tree(
+        self,
+        tree: SpeculativeTree,
+        *,
+        expert_predictor: Callable[[Sequence[int]], dict[int, list[int]]] | None = None,
+        predicted_experts: Mapping[int, Sequence[int]] | None = None,
+        tier_cost_summary: Mapping[str, float] | None = None,
+        node_probs: Sequence[float] | None = None,
+        routing_penalty_alpha: float = 0.5,
+        max_unique_experts: int | None = None,
+        min_nodes: int = 1,
+        snap_to_buckets: bool = False,
+    ) -> tuple[SpeculativeTree, dict[int, list[int]] | None]:
+        """Run EVICT ancestor-closed tree truncation + S2-MoE routing-similarity pruning."""
+        eff_tiers = tier_cost_summary if tier_cost_summary is not None else self._tier_cost_summary
+        buckets = self.config.allowed_m if snap_to_buckets else None
+        return evict_prune_tree(
+            tree,
+            expert_predictor=expert_predictor,
+            predicted_experts=predicted_experts,
+            tier_cost_summary=eff_tiers,
+            node_probs=node_probs,
+            allowed_buckets=buckets,
+            routing_penalty_alpha=routing_penalty_alpha,
+            moe_weight_frac=self.config.moe_weight_frac,
+            dense_m_slope=self.config.dense_m_slope,
+            max_unique_experts=max_unique_experts,
+            min_nodes=min_nodes,
+        )
+
+    def evict_prune_chain(
+        self,
+        anchor_tok: int,
+        draft_tokens: Sequence[int],
+        confidences: Sequence[float],
+        *,
+        expert_predictor: Callable[[Sequence[int]], dict[int, list[int]]] | None = None,
+        predicted_experts: Mapping[int, Sequence[int]] | None = None,
+        tier_cost_summary: Mapping[str, float] | None = None,
+        max_unique_experts: int | None = None,
+        min_drafts: int = 0,
+        snap_to_buckets: bool = False,
+    ) -> tuple[int, dict[int, list[int]] | None]:
+        """Run EVICT prefix truncation for linear draft chains."""
+        eff_tiers = tier_cost_summary if tier_cost_summary is not None else self._tier_cost_summary
+        buckets = self.config.allowed_m if snap_to_buckets else None
+        return evict_prune_chain(
+            anchor_tok,
+            draft_tokens,
+            confidences,
+            expert_predictor=expert_predictor,
+            predicted_experts=predicted_experts,
+            tier_cost_summary=eff_tiers,
+            allowed_buckets=buckets,
+            moe_weight_frac=self.config.moe_weight_frac,
+            dense_m_slope=self.config.dense_m_slope,
+            max_unique_experts=max_unique_experts,
+            min_drafts=min_drafts,
+        )
 
     @staticmethod
     def prune_batch_dcut(
@@ -8378,8 +9646,9 @@ class AdaptiveMBudgetController:
         n_accepted: int,
         *,
         unique_experts_observed: int | None = None,
+        cold_misses_observed: int | None = None,
     ) -> None:
-        """Update EMA acceptance rate and optional observed MoE unique-expert count."""
+        """Update EMA acceptance rate and optional observed MoE unique-expert/cold-miss counts."""
         k = max(0, int(k_drafted))
         acc = max(0, min(k, int(n_accepted)))
         if k == 0:
@@ -8395,6 +9664,10 @@ class AdaptiveMBudgetController:
             m_obs = k + 1
             prev = self._ema_unique_experts.get(m_obs, float(unique_experts_observed))
             self._ema_unique_experts[m_obs] = decay * prev + (1.0 - decay) * float(unique_experts_observed)
+        if cold_misses_observed is not None and cold_misses_observed >= 0:
+            m_obs = k + 1
+            prev_c = self._ema_cold_misses.get(m_obs, float(cold_misses_observed))
+            self._ema_cold_misses[m_obs] = decay * prev_c + (1.0 - decay) * float(cold_misses_observed)
 
 
 # Tier 1 Mojo Suffix Helper & 3-Tier UnifiedSpeculatorRouter
@@ -8445,6 +9718,7 @@ class UnifiedSpeculatorRouterConfig:
     use_token_recycling: bool = True
     token_recycling_top_k: int = 8
     token_recycling_max_nodes: int = 8
+    token_recycling_topology: str = "goose"
     suffix_min_match_len: int = 2
     suffix_max_ngram: int = 32
     suffix_alpha: float = 1.5
@@ -8456,6 +9730,12 @@ class UnifiedSpeculatorRouterConfig:
     conf_threshold: float = 0.0
     min_drafts: int = 1
     valid_vocab_size: int | None = None
+    # Verifier controls: Joint Block Verification for chains, TEV/UniVer/RRS for trees.
+    verifier_mode: str = "auto"
+    use_block_verify: bool = True
+    # Pure draft-side EVICT + S2-MoE Component-1 pruning (100% lossless).
+    enable_evict_pruning: bool = True
+    evict_routing_alpha: float = 0.5
     # DLoop (arXiv:2610.07659): zero-parameter confidence-gated multi-stage drafting.
     enable_dloop: bool = True
     dloop_max_extra_stages: int = 2
@@ -8476,17 +9756,21 @@ class RoutedProposal:
     verify_m: int
     neural_bypassed: bool = False
     tree: SpeculativeTree | None = None
+    skip_draft_kv_update: bool = False
+    predicted_experts: dict[int, list[int]] | None = None
+    verifier_mode: str = "auto"
 
 
 class UnifiedSpeculatorRouter:
     """3-tier strictly lossless speculative router with Cohere adaptive M budgeting.
 
     Tier 1 (<20 us): Zero-GIL Mojo cpu_suffix_propose + O(1) SAMSpeculator / AgSpecIndex
-            (with SuffixSpeculator fallback) and <2.25 MB TokenRecyclingSpeculator (Tier 1.5)
-            when suffix matching misses on non-repetitive prose/reasoning.
-    Tier 2: Parallel block drafter (DFlash2Drafter or DSpineB16Drafter) with optional
-            zero-extra-FLOP Top-K candidate subtree extraction, DLoop multi-stage unrolling,
-            and exact Markov top-16 q_d.
+            (with SuffixSpeculator fallback) and <2.3 MB TokenRecyclingSpeculator (Tier 1.5,
+            Goose anisotropic spine tree) when suffix matching misses.
+    Tier 2: Parallel block drafter (DFlash2Drafter or DSpineB16Drafter) with DDTree/CaDDTree
+            best-first candidate subtree extraction, DLoop multi-stage unrolling, and exact q_d.
+    Tier 2.5: Optional zero-extra-weight self-speculation drafter hook (resident MoE / tight-TopK
+            sparse KV) when no neural drafter produces drafts.
     Tier 3: Autoregressive / Markov drafter (DSparkDrafter, DFly2Drafter, NativeMTPDrafter)
             with optional DLoop confidence-gated multi-stage drafting.
     """
@@ -8501,8 +9785,11 @@ class UnifiedSpeculatorRouter:
         token_recycler: TokenRecyclingSpeculator | None = None,
         block_drafter: DFlash2Drafter | DSpineB16Drafter | None = None,
         ar_drafter: DSparkDrafter | DFly2Drafter | NativeMTPDrafter | None = None,
+        self_spec_drafter: Any | None = None,
         budget_controller: AdaptiveMBudgetController | None = None,
         rollback_manager: SpeculativeRollbackManager | None = None,
+        expert_predictor: Callable[[Sequence[int]], dict[int, list[int]]] | None = None,
+        offload_prefetch_cb: Callable[[Sequence[int]], Any] | None = None,
     ) -> None:
         self.config = config or UnifiedSpeculatorRouterConfig()
         self.suffix_speculator = suffix_speculator or SuffixSpeculator(
@@ -8531,8 +9818,11 @@ class UnifiedSpeculatorRouter:
         )
         self.block_drafter = block_drafter
         self.ar_drafter = ar_drafter
+        self.self_spec_drafter = self_spec_drafter
         self.budget_controller = budget_controller or AdaptiveMBudgetController()
         self.rollback_manager = rollback_manager
+        self.expert_predictor = expert_predictor
+        self.offload_prefetch_cb = offload_prefetch_cb
 
         self._history: list[int] = []
         self._last_hidden: torch.Tensor | None = None
@@ -8544,6 +9834,8 @@ class UnifiedSpeculatorRouter:
         self.mojo_suffix_hits: int = 0
         self.sam_suffix_hits: int = 0
         self.token_recycling_hits: int = 0
+        self.self_spec_hits: int = 0
+        self.evict_pruned_nodes: int = 0
         self.dloop_extra_stages: int = 0
         self.total_drafted: int = 0
         self.total_accepted: int = 0
@@ -8574,6 +9866,8 @@ class UnifiedSpeculatorRouter:
             self.block_drafter.reset()
         if self.ar_drafter is not None and hasattr(self.ar_drafter, "reset"):
             self.ar_drafter.reset()
+        if self.self_spec_drafter is not None and hasattr(self.self_spec_drafter, "reset"):
+            self.self_spec_drafter.reset()
         self.budget_controller.reset()
 
     def _join_async_tier1(self) -> None:
@@ -8634,7 +9928,7 @@ class UnifiedSpeculatorRouter:
         prev_tokens: Sequence[int],
         target_logits: torch.Tensor,
     ) -> None:
-        """Feed target decode/verify logits into the <2.25 MB Token Recycling table."""
+        """Feed target decode/verify logits into the <2.3 MB Token Recycling table."""
         if self.token_recycler is not None and prev_tokens:
             self.token_recycler.update_from_logits(
                 prev_tokens,
@@ -8789,6 +10083,199 @@ class UnifiedSpeculatorRouter:
             self.dloop_extra_stages += 1
         return cur_ids, cur_dists, cur_confs
 
+    def _invoke_self_spec_drafter(
+        self,
+        *,
+        last_token: int,
+        k_budget: int,
+        temperature: float,
+        top_p: float,
+        want_tree: bool,
+        rng: torch.Generator | None,
+    ) -> RoutedProposal | None:
+        """Invoke Tier 2.5 self_spec_drafter hook (callback or drafter object)."""
+        hook = self.self_spec_drafter
+        if hook is None or k_budget <= 0:
+            return None
+
+        fn: Any = None
+        if want_tree and callable(getattr(hook, "propose_tree", None)):
+            fn = hook.propose_tree
+        elif callable(getattr(hook, "propose_with_dists", None)):
+            fn = hook.propose_with_dists
+        elif callable(getattr(hook, "propose", None)):
+            fn = hook.propose
+        elif callable(getattr(hook, "draft", None)):
+            fn = hook.draft
+        elif callable(hook):
+            fn = hook
+        if fn is None:
+            return None
+
+        param_names, has_var_kw = _get_callable_signature_info(fn)
+        kw: dict[str, Any] = {}
+        used_pos = False
+        if "last_token_id" in param_names:
+            kw["last_token_id"] = int(last_token)
+        elif "last_token" in param_names:
+            kw["last_token"] = int(last_token)
+        elif "anchor_tok" in param_names:
+            kw["anchor_tok"] = int(last_token)
+        else:
+            used_pos = True
+
+        if "max_k" in param_names:
+            kw["max_k"] = int(k_budget)
+        elif "k" in param_names:
+            kw["k"] = int(k_budget)
+        elif "max_draft" in param_names:
+            kw["max_draft"] = int(k_budget)
+        elif "max_nodes" in param_names:
+            kw["max_nodes"] = int(k_budget) + 1
+
+        if "temperature" in param_names or has_var_kw:
+            kw["temperature"] = float(temperature)
+        if "top_p" in param_names or has_var_kw:
+            kw["top_p"] = float(top_p)
+        if "hidden" in param_names and self._last_hidden is not None:
+            kw["hidden"] = self._last_hidden
+        if "rng" in param_names:
+            kw["rng"] = rng
+
+        if used_pos:
+            res = fn(int(last_token), int(k_budget))
+        else:
+            res = fn(**kw)
+
+        if res is None:
+            return None
+        if isinstance(res, RoutedProposal):
+            return res
+        if isinstance(res, SpeculativeTree):
+            if res.num_draft_nodes <= 0:
+                return None
+            return RoutedProposal(
+                tier=2,
+                source="self_spec_tree",
+                draft_tokens=list(res.token_ids[1:]),
+                draft_dists=[
+                    d if d is not None else _DraftDistribution(int(t), 1.0, is_point_mass=True)
+                    for t, d in zip(res.token_ids[1:], res.node_dists[1:])
+                ],
+                confidences=[0.6] * res.num_draft_nodes,
+                verify_m=res.num_nodes,
+                tree=res,
+            )
+
+        if isinstance(res, tuple):
+            if len(res) >= 3:
+                raw_ids, raw_dists, raw_confs = res[0], res[1], res[2]
+            elif len(res) == 2:
+                raw_ids, raw_dists = res[0], res[1]
+                raw_confs = None
+            else:
+                raw_ids = res[0] if res else []
+                raw_dists, raw_confs = None, None
+        else:
+            raw_ids = res
+            raw_dists, raw_confs = None, None
+
+        ids = [int(t) for t in raw_ids][:k_budget] if raw_ids else []
+        if not ids:
+            return None
+        if raw_dists is not None and isinstance(raw_dists, Sequence) and not isinstance(raw_dists, (str, bytes)):
+            dists = [
+                d if isinstance(d, _DraftDistribution) else _DraftDistribution(t, 1.0, is_point_mass=True)
+                for t, d in zip(ids, list(raw_dists)[: len(ids)])
+            ]
+            while len(dists) < len(ids):
+                dists.append(_DraftDistribution(ids[len(dists)], 1.0, is_point_mass=True))
+        else:
+            dists = [_DraftDistribution(t, 1.0, is_point_mass=True) for t in ids]
+
+        if raw_confs is not None and isinstance(raw_confs, Sequence) and not isinstance(raw_confs, (str, bytes)):
+            confs = [float(c) for c in list(raw_confs)[: len(ids)]]
+            while len(confs) < len(ids):
+                confs.append(0.6)
+        else:
+            confs = [float(d.prob_of_token) if not d.is_point_mass else 0.6 for d in dists]
+
+        return RoutedProposal(
+            tier=2,
+            source="self_spec",
+            draft_tokens=ids,
+            draft_dists=dists,
+            confidences=confs,
+            verify_m=len(ids) + 1,
+        )
+
+    def _finalize_proposal(
+        self,
+        proposal: RoutedProposal,
+        *,
+        anchor_tok: int,
+        expert_predictor: Callable[[Sequence[int]], dict[int, list[int]]] | None,
+        tier_cost_summary: Mapping[str, float] | None,
+        offload_prefetch_cb: Callable[[Sequence[int]], Any] | None,
+    ) -> RoutedProposal:
+        """Apply optional lossless draft-side EVICT pruning, set verifier_mode, and trigger async prefetch."""
+        proposal.verifier_mode = self.config.verifier_mode
+        eff_pred = expert_predictor if expert_predictor is not None else self.expert_predictor
+        eff_tiers = tier_cost_summary if tier_cost_summary is not None else self.budget_controller._tier_cost_summary
+        eff_prefetch = offload_prefetch_cb if offload_prefetch_cb is not None else self.offload_prefetch_cb
+
+        if eff_pred is not None and proposal.draft_tokens:
+            if self.config.enable_evict_pruning:
+                if proposal.tree is not None:
+                    orig_nodes = proposal.tree.num_nodes
+                    pruned_tree, pred_map = self.budget_controller.evict_prune_tree(
+                        proposal.tree,
+                        expert_predictor=eff_pred,
+                        tier_cost_summary=eff_tiers,
+                        routing_penalty_alpha=self.config.evict_routing_alpha,
+                        min_nodes=1,
+                    )
+                    self.evict_pruned_nodes += max(0, orig_nodes - pruned_tree.num_nodes)
+                    proposal.tree = pruned_tree if pruned_tree.num_draft_nodes > 0 else None
+                    proposal.draft_tokens = list(pruned_tree.token_ids[1:])
+                    proposal.draft_dists = [
+                        d if d is not None else _DraftDistribution(int(t), 1.0, is_point_mass=True)
+                        for t, d in zip(pruned_tree.token_ids[1:], pruned_tree.node_dists[1:])
+                    ]
+                    proposal.confidences = [
+                        min(1.0, max(1e-6, math.exp(max(-40.0, float(s))))) if float(s) < 0.0 else 0.75
+                        for s in pruned_tree.scores[1:]
+                    ]
+                    proposal.verify_m = pruned_tree.num_nodes
+                    proposal.predicted_experts = pred_map
+                else:
+                    orig_k = len(proposal.draft_tokens)
+                    kept_k, pred_map = self.budget_controller.evict_prune_chain(
+                        anchor_tok,
+                        proposal.draft_tokens,
+                        proposal.confidences,
+                        expert_predictor=eff_pred,
+                        tier_cost_summary=eff_tiers,
+                        min_drafts=0,
+                    )
+                    self.evict_pruned_nodes += max(0, orig_k - kept_k)
+                    proposal.draft_tokens = proposal.draft_tokens[:kept_k]
+                    proposal.draft_dists = proposal.draft_dists[:kept_k]
+                    proposal.confidences = proposal.confidences[:kept_k]
+                    proposal.verify_m = kept_k + 1
+                    proposal.predicted_experts = pred_map
+
+                if not proposal.draft_tokens:
+                    proposal.skip_draft_kv_update = True
+            else:
+                full_ids = proposal.tree.token_ids if proposal.tree is not None else [anchor_tok, *proposal.draft_tokens]
+                proposal.predicted_experts = eff_pred(full_ids)
+
+        self._last_k = len(proposal.draft_tokens)
+        if eff_prefetch is not None and proposal.draft_tokens:
+            eff_prefetch(proposal.draft_tokens)
+        return proposal
+
     def propose_route(
         self,
         last_token: int,
@@ -8804,8 +10291,11 @@ class UnifiedSpeculatorRouter:
         target_block_indices: torch.Tensor | Sequence[int] | None = None,
         use_tree: bool | None = None,
         rng: torch.Generator | None = None,
+        tier_cost_summary: Mapping[str, float] | None = None,
+        expert_predictor: Callable[[Sequence[int]], dict[int, list[int]]] | None = None,
+        offload_prefetch_cb: Callable[[Sequence[int]], Any] | None = None,
     ) -> RoutedProposal:
-        """Select optimal verify width M and route across Tiers 1 -> 1.5 -> 2 -> 3."""
+        """Select optimal verify width M and route across Tiers 1 -> 2 -> 3 -> 2.5 -> 1.5."""
         if hidden is not None:
             self._last_hidden = hidden
         if target_features is not None and self.block_drafter is not None:
@@ -8829,6 +10319,8 @@ class UnifiedSpeculatorRouter:
                 draft_dists=[],
                 confidences=[],
                 verify_m=1,
+                skip_draft_kv_update=True,
+                verifier_mode=self.config.verifier_mode,
             )
 
         # Tier 1: Zero-GIL Mojo suffix / AgSpec / O(1) SAM (bypasses neural drafters on high-conf hit).
@@ -8837,6 +10329,7 @@ class UnifiedSpeculatorRouter:
             active_slots=active_slots,
             max_slots=max_slots,
             suffix_hit=True,
+            tier_cost_summary=tier_cost_summary,
         )
         suf_k = max(0, suf_m - 1)
         has_neural = (self.block_drafter is not None) or (self.ar_drafter is not None)
@@ -8862,14 +10355,20 @@ class UnifiedSpeculatorRouter:
                 self.tier_counts[1] += 1
                 if has_neural:
                     self.neural_bypass_count += 1
-                return RoutedProposal(
-                    tier=1,
-                    source=suf_src,
-                    draft_tokens=suf_draft,
-                    draft_dists=dists,
-                    confidences=confs,
-                    verify_m=len(suf_draft) + 1,
-                    neural_bypassed=True,
+                return self._finalize_proposal(
+                    RoutedProposal(
+                        tier=1,
+                        source=suf_src,
+                        draft_tokens=suf_draft,
+                        draft_dists=dists,
+                        confidences=confs,
+                        verify_m=len(suf_draft) + 1,
+                        neural_bypassed=True,
+                    ),
+                    anchor_tok=int(last_token),
+                    expert_predictor=expert_predictor,
+                    tier_cost_summary=tier_cost_summary,
+                    offload_prefetch_cb=offload_prefetch_cb,
                 )
 
         target_m = self.budget_controller.select_m(
@@ -8877,9 +10376,11 @@ class UnifiedSpeculatorRouter:
             active_slots=active_slots,
             max_slots=max_slots,
             suffix_hit=False,
+            tier_cost_summary=tier_cost_summary,
         )
         k_budget = max(0, target_m - 1)
         if k_budget <= 0:
+            # TableTune true k=0 off-switch: skip draft KV maintenance when M <= 1.
             self._last_tier = 0
             self._last_source = "m1_fallback"
             self._last_k = 0
@@ -8890,6 +10391,8 @@ class UnifiedSpeculatorRouter:
                 draft_dists=[],
                 confidences=[],
                 verify_m=1,
+                skip_draft_kv_update=True,
+                verifier_mode=self.config.verifier_mode,
             )
 
         want_tree = (self.config.use_tree_verify if use_tree is None else bool(use_tree)) and (active_slots <= 4)
@@ -8912,17 +10415,23 @@ class UnifiedSpeculatorRouter:
                     self._last_source = f"{src_name}_tree"
                     self._last_k = tree.num_draft_nodes
                     self.tier_counts[2] += 1
-                    return RoutedProposal(
-                        tier=2,
-                        source=f"{src_name}_tree",
-                        draft_tokens=list(tree.token_ids[1:]),
-                        draft_dists=[
-                            d if d is not None else _DraftDistribution(t, 1.0, is_point_mass=True)
-                            for t, d in zip(tree.token_ids[1:], tree.node_dists[1:])
-                        ],
-                        confidences=[1.0] * tree.num_draft_nodes,
-                        verify_m=tree.num_nodes,
-                        tree=tree,
+                    return self._finalize_proposal(
+                        RoutedProposal(
+                            tier=2,
+                            source=f"{src_name}_tree",
+                            draft_tokens=list(tree.token_ids[1:]),
+                            draft_dists=[
+                                d if d is not None else _DraftDistribution(t, 1.0, is_point_mass=True)
+                                for t, d in zip(tree.token_ids[1:], tree.node_dists[1:])
+                            ],
+                            confidences=[1.0] * tree.num_draft_nodes,
+                            verify_m=tree.num_nodes,
+                            tree=tree,
+                        ),
+                        anchor_tok=int(last_token),
+                        expert_predictor=expert_predictor,
+                        tier_cost_summary=tier_cost_summary,
+                        offload_prefetch_cb=offload_prefetch_cb,
                     )
             else:
                 if isinstance(self.block_drafter, DSpineB16Drafter):
@@ -8980,13 +10489,19 @@ class UnifiedSpeculatorRouter:
                     self._last_source = src_name
                     self._last_k = len(d_ids)
                     self.tier_counts[2] += 1
-                    return RoutedProposal(
-                        tier=2,
-                        source=src_name,
-                        draft_tokens=d_ids,
-                        draft_dists=d_dists,
-                        confidences=d_confs,
-                        verify_m=len(d_ids) + 1,
+                    return self._finalize_proposal(
+                        RoutedProposal(
+                            tier=2,
+                            source=src_name,
+                            draft_tokens=d_ids,
+                            draft_dists=d_dists,
+                            confidences=d_confs,
+                            verify_m=len(d_ids) + 1,
+                        ),
+                        anchor_tok=int(last_token),
+                        expert_predictor=expert_predictor,
+                        tier_cost_summary=tier_cost_summary,
+                        offload_prefetch_cb=offload_prefetch_cb,
                     )
 
         # Tier 3: Autoregressive / Markov drafter (DSpark / DFly2 / NativeMTP) + optional DLoop.
@@ -9045,22 +10560,55 @@ class UnifiedSpeculatorRouter:
                 self._last_source = src_name
                 self._last_k = len(d_ids)
                 self.tier_counts[3] += 1
-                return RoutedProposal(
-                    tier=3,
-                    source=src_name,
-                    draft_tokens=d_ids,
-                    draft_dists=d_dists,
-                    confidences=d_confs,
-                    verify_m=len(d_ids) + 1,
+                return self._finalize_proposal(
+                    RoutedProposal(
+                        tier=3,
+                        source=src_name,
+                        draft_tokens=d_ids,
+                        draft_dists=d_dists,
+                        confidences=d_confs,
+                        verify_m=len(d_ids) + 1,
+                    ),
+                    anchor_tok=int(last_token),
+                    expert_predictor=expert_predictor,
+                    tier_cost_summary=tier_cost_summary,
+                    offload_prefetch_cb=offload_prefetch_cb,
                 )
 
-        # Tier 1.5 fallback: <2.25 MB Token Recycling (zero-VRAM coverage for non-repetitive text).
+        # Tier 2.5: Zero-extra-weight self-speculation hook (before Token Recycling fallback).
+        if self.self_spec_drafter is not None:
+            ss_prop = self._invoke_self_spec_drafter(
+                last_token=int(last_token),
+                k_budget=k_budget,
+                temperature=temperature,
+                top_p=top_p,
+                want_tree=want_tree,
+                rng=rng,
+            )
+            if ss_prop is not None and ss_prop.draft_tokens:
+                self._last_tier = ss_prop.tier
+                self._last_source = ss_prop.source
+                self._last_k = len(ss_prop.draft_tokens)
+                self.tier_counts[ss_prop.tier] = self.tier_counts.get(ss_prop.tier, 0) + 1
+                self.self_spec_hits += 1
+                return self._finalize_proposal(
+                    ss_prop,
+                    anchor_tok=int(last_token),
+                    expert_predictor=expert_predictor,
+                    tier_cost_summary=tier_cost_summary,
+                    offload_prefetch_cb=offload_prefetch_cb,
+                )
+
+        # Tier 1.5 fallback: <2.3 MB Token Recycling (Goose anisotropic spine tree / chain).
         if self.token_recycler is not None and self.token_recycler.updates > 0:
+            prev_t = self._history[-2] if len(self._history) >= 2 else None
             if want_tree:
                 tr_nodes = min(target_m, self.config.token_recycling_max_nodes)
                 tr_tree = self.token_recycler.propose_tree(
                     anchor_tok=int(last_token),
                     max_nodes=tr_nodes,
+                    topology=self.config.token_recycling_topology,
+                    prev_tok=prev_t,
                 )
                 if tr_tree.num_draft_nodes > 0:
                     self._last_tier = 1
@@ -9068,21 +10616,27 @@ class UnifiedSpeculatorRouter:
                     self._last_k = tr_tree.num_draft_nodes
                     self.tier_counts[1] += 1
                     self.token_recycling_hits += 1
-                    return RoutedProposal(
-                        tier=1,
-                        source="token_recycling_tree",
-                        draft_tokens=list(tr_tree.token_ids[1:]),
-                        draft_dists=[
-                            d if d is not None else _DraftDistribution(t, 1.0, is_point_mass=True)
-                            for t, d in zip(tr_tree.token_ids[1:], tr_tree.node_dists[1:])
-                        ],
-                        confidences=[0.5] * tr_tree.num_draft_nodes,
-                        verify_m=tr_tree.num_nodes,
-                        neural_bypassed=True,
-                        tree=tr_tree,
+                    return self._finalize_proposal(
+                        RoutedProposal(
+                            tier=1,
+                            source="token_recycling_tree",
+                            draft_tokens=list(tr_tree.token_ids[1:]),
+                            draft_dists=[
+                                d if d is not None else _DraftDistribution(t, 1.0, is_point_mass=True)
+                                for t, d in zip(tr_tree.token_ids[1:], tr_tree.node_dists[1:])
+                            ],
+                            confidences=[0.5] * tr_tree.num_draft_nodes,
+                            verify_m=tr_tree.num_nodes,
+                            neural_bypassed=True,
+                            tree=tr_tree,
+                        ),
+                        anchor_tok=int(last_token),
+                        expert_predictor=expert_predictor,
+                        tier_cost_summary=tier_cost_summary,
+                        offload_prefetch_cb=offload_prefetch_cb,
                     )
             else:
-                tr_chain = self.token_recycler.propose_chain(int(last_token), max_draft=k_budget)
+                tr_chain = self.token_recycler.propose_chain(int(last_token), max_draft=k_budget, prev_tok=prev_t)
                 if tr_chain:
                     dists = [
                         _DraftDistribution(token_id=t, prob_of_token=1.0, is_point_mass=True)
@@ -9093,14 +10647,20 @@ class UnifiedSpeculatorRouter:
                     self._last_k = len(tr_chain)
                     self.tier_counts[1] += 1
                     self.token_recycling_hits += 1
-                    return RoutedProposal(
-                        tier=1,
-                        source="token_recycling_chain",
-                        draft_tokens=tr_chain,
-                        draft_dists=dists,
-                        confidences=[0.5] * len(tr_chain),
-                        verify_m=len(tr_chain) + 1,
-                        neural_bypassed=True,
+                    return self._finalize_proposal(
+                        RoutedProposal(
+                            tier=1,
+                            source="token_recycling_chain",
+                            draft_tokens=tr_chain,
+                            draft_dists=dists,
+                            confidences=[0.5] * len(tr_chain),
+                            verify_m=len(tr_chain) + 1,
+                            neural_bypassed=True,
+                        ),
+                        anchor_tok=int(last_token),
+                        expert_predictor=expert_predictor,
+                        tier_cost_summary=tier_cost_summary,
+                        offload_prefetch_cb=offload_prefetch_cb,
                     )
 
         self._last_tier = 0
@@ -9113,6 +10673,7 @@ class UnifiedSpeculatorRouter:
             draft_dists=[],
             confidences=[],
             verify_m=1,
+            verifier_mode=self.config.verifier_mode,
         )
 
     def propose(
@@ -9132,6 +10693,9 @@ class UnifiedSpeculatorRouter:
             "neural_bypassed": res.neural_bypassed,
             "confidences": res.confidences,
             "dists": res.draft_dists,
+            "skip_draft_kv_update": res.skip_draft_kv_update,
+            "predicted_experts": res.predicted_experts,
+            "verifier_mode": res.verifier_mode,
         }
 
     def on_verify(
@@ -9140,6 +10704,7 @@ class UnifiedSpeculatorRouter:
         new_seq_len: int,
         *,
         unique_experts_observed: int | None = None,
+        cold_misses_observed: int | None = None,
     ) -> None:
         """Update budget controller, AgSpec cap, and roll back drafter states in O(1)."""
         n_acc = max(0, int(accepted_count))
@@ -9149,10 +10714,14 @@ class UnifiedSpeculatorRouter:
             self._last_k,
             n_acc,
             unique_experts_observed=unique_experts_observed,
+            cold_misses_observed=cold_misses_observed,
         )
         if self._last_source == "agspec_sam" and self.agspec_index is not None:
             self.agspec_index.on_verify(self._last_k, n_acc)
-        if self._last_tier == 2 and self.block_drafter is not None:
+        if self._last_source.startswith("self_spec") and self.self_spec_drafter is not None:
+            if hasattr(self.self_spec_drafter, "on_accept"):
+                self.self_spec_drafter.on_accept(n_acc)
+        elif self._last_tier == 2 and self.block_drafter is not None:
             self.block_drafter.on_accept(n_acc)
         elif self._last_tier == 3 and self.ar_drafter is not None:
             if isinstance(self.ar_drafter, (DSparkDrafter, DFly2Drafter)):
@@ -9170,6 +10739,7 @@ class UnifiedSpeculatorRouter:
         top_p: float = 1.0,
         rng: torch.Generator | None = None,
         unique_experts_observed: int | None = None,
+        cold_misses_observed: int | None = None,
         conv1d_specs: Sequence[torch.Tensor] | None = None,
         gdn_tree_inputs: Sequence[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
         rollback_snapshot: dict[str, Any] | None = None,
@@ -9185,6 +10755,7 @@ class UnifiedSpeculatorRouter:
                 top_p=top_p,
                 valid_vocab_size=self.config.valid_vocab_size,
                 rng=rng,
+                verifier_mode=proposal.verifier_mode,
             )
         else:
             root_tok = int(anchor_token) if anchor_token is not None else (int(self._history[-1]) if self._history else None)
@@ -9198,10 +10769,16 @@ class UnifiedSpeculatorRouter:
                 top_p=top_p,
                 valid_vocab_size=self.config.valid_vocab_size,
                 rng=rng,
+                use_block_verify=self.config.use_block_verify,
             )
 
         new_seq_len = int(target_kv_len_before) + 1 + ver.n_accepted
-        self.on_verify(ver.n_accepted, new_seq_len, unique_experts_observed=unique_experts_observed)
+        self.on_verify(
+            ver.n_accepted,
+            new_seq_len,
+            unique_experts_observed=unique_experts_observed,
+            cold_misses_observed=cold_misses_observed,
+        )
         if self.rollback_manager is not None:
             self.rollback_manager.on_verify(
                 target_kv_len=new_seq_len,
@@ -9311,8 +10888,9 @@ class UnifiedSpeculatorRouter:
 
             if not prop.draft_tokens:
                 step_ids = torch.tensor([[pending_tok]], dtype=torch.long, device=device)
+                want_h = need_hidden and not prop.skip_draft_kv_update
                 with torch.no_grad():
-                    out = _spec_forward_step(model, step_ids, past_kv, output_hidden_states=need_hidden)
+                    out = _spec_forward_step(model, step_ids, past_kv, output_hidden_states=want_h)
                 past_kv = _extract_past_kv(out) if _extract_past_kv(out) is not None else past_kv
                 m1_steps += 1
                 self.observe_logits([pending_tok], out.logits[0, -1:, :])
@@ -9324,14 +10902,17 @@ class UnifiedSpeculatorRouter:
                     rng=rng,
                 )
                 generated.append(nxt)
-                h_states = getattr(out, "hidden_states", None)
-                last_h = _extract_last_hidden(out)
-                self.observe_tokens(
-                    [nxt],
-                    hidden=last_h[:, -1:, :] if last_h is not None else None,
-                    target_features=h_states if h_states is not None else last_h,
-                    target_visits=h_states if h_states is not None else last_h,
-                )
+                if want_h:
+                    h_states = getattr(out, "hidden_states", None)
+                    last_h = _extract_last_hidden(out)
+                    self.observe_tokens(
+                        [nxt],
+                        hidden=last_h[:, -1:, :] if last_h is not None else None,
+                        target_features=h_states if h_states is not None else last_h,
+                        target_visits=h_states if h_states is not None else last_h,
+                    )
+                else:
+                    self.observe_tokens([nxt])
                 pending_tok = nxt
                 continue
 
@@ -9426,6 +11007,8 @@ class UnifiedSpeculatorRouter:
             "neural_bypass_count": self.neural_bypass_count,
             "sam_suffix_hits": self.sam_suffix_hits,
             "token_recycling_hits": self.token_recycling_hits,
+            "self_spec_hits": self.self_spec_hits,
+            "evict_pruned_nodes": self.evict_pruned_nodes,
             "dloop_extra_stages": self.dloop_extra_stages,
             "total_drafted": self.total_drafted,
             "total_accepted": self.total_accepted,
@@ -9469,6 +11052,9 @@ __all__ = [
     "TokenRecyclingSpeculator",
     "UnifiedSpeculatorRouter",
     "UnifiedSpeculatorRouterConfig",
+    "build_ddtree_from_log_probs",
+    "evict_prune_chain",
+    "evict_prune_tree",
     "lossless_verify_chain",
     "lossless_verify_tree",
     "profile_sps",
