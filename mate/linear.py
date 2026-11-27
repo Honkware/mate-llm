@@ -140,7 +140,7 @@ class _TrellisLinearFn(torch.autograd.Function):
                     subspace_dim,
                     poly_alu=poly_alu,
                 )
-            elif compute_mode == "int8":
+            elif compute_mode == "int8" and not poly_alu:
                 y = torch.empty((batch_m, out_features), dtype=torch.float32, device=x.device)
                 lib.mate_trellis_linear_fwd_i8(
                     x_in.data_ptr(),

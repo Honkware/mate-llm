@@ -1,6 +1,7 @@
 """Fused CPTC-TQIR forward and tile-transposed backward GEMM kernels."""
 from std.memory import Pointer, stack_allocation
 from cptc import cptc_decode_tile_f32, cptc_decode_tile_i8
+from cptc_ih4_cpu import ih4_decode_tile_f32
 from hadamard import signed_fwht_rows, SUBSPACE_DIM
 
 
@@ -309,6 +310,7 @@ def trellis_linear_backward_dx[
     var n_blocks = (out_n + tile_rows - 1) // tile_rows
     var bytes_per_tile = (256 * bits) >> 3
     var tile_buf = stack_allocation[256, Float32]()
+    var inv_sc = lut_f32.unsafe_load(0)
 
     for p in range(n_blocks):
         var row_base = p * tile_rows
@@ -319,17 +321,30 @@ def trellis_linear_backward_dx[
         for g in range(n_groups):
             var tile_idx = p * n_groups + g
             var scale = tile_scales.unsafe_load(tile_idx)
-            cptc_decode_tile_f32(
-                packed_w.unsafe_offset(tile_idx * bytes_per_tile),
-                lut_f32,
-                tile_buf,
-                256,
-                bits,
-                trellis_depth,
-                a0,
-                a1,
-                scale,
-            )
+            if inv_sc > Float32(0.0):
+                ih4_decode_tile_f32(
+                    packed_w.unsafe_offset(tile_idx * bytes_per_tile),
+                    tile_buf,
+                    256,
+                    bits,
+                    trellis_depth,
+                    a0,
+                    a1,
+                    scale,
+                    inv_sc,
+                )
+            else:
+                cptc_decode_tile_f32(
+                    packed_w.unsafe_offset(tile_idx * bytes_per_tile),
+                    lut_f32,
+                    tile_buf,
+                    256,
+                    bits,
+                    trellis_depth,
+                    a0,
+                    a1,
+                    scale,
+                )
             var col_off = g * subspace_dim
 
             if tile_rows == 2 and valid_rows == 2:

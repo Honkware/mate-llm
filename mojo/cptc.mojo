@@ -700,8 +700,21 @@ def cptc_encode_tiles[o_w: Origin, o_l: Origin, m_p: MutOrigin, m_s: MutOrigin](
     var bytes_per_tile = (tile_len * bits + 7) >> 3
 
     var state_vals = List[Float32](length=n_states, fill=Float32(0.0))
-    for q in range(n_states):
-        state_vals[q] = cptc_decode_f32(UInt16(q), a0, a1, lut)
+    var inv_sc = lut.unsafe_load(0)
+    if inv_sc > Float32(0.0):
+        var mult = (UInt32(a1) << 16) | UInt32(a0)
+        for q in range(n_states):
+            var h = UInt32(q) * mult
+            var s = (
+                (h & UInt32(0xFF))
+                + ((h >> 8) & UInt32(0xFF))
+                + ((h >> 16) & UInt32(0xFF))
+                + (h >> 24)
+            )
+            state_vals[q] = (Float32(s) - Float32(510.0)) * inv_sc
+    else:
+        for q in range(n_states):
+            state_vals[q] = cptc_decode_f32(UInt16(q), a0, a1, lut)
 
     var sv_t_len = n_states if (m_bits >= bits + 3 and (bits == 2 or bits == 3 or bits == 4)) else 1
     var state_vals_t = List[Float32](length=sv_t_len, fill=Float32(0.0))

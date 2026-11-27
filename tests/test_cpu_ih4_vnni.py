@@ -666,3 +666,42 @@ def test_mate_package_has_zero_import_cycles() -> None:
             strongconnect(node)
 
     assert sccs == [], f"import cycle(s) detected in mate package: {sccs}"
+
+
+@pytest.mark.parametrize("bits,exact_cap,beam1_cap", [(2, 0.35, 0.45), (3, 0.20, 0.25), (4, 0.12, 0.16)])
+@pytest.mark.parametrize("beam_width", [0, 1])
+def test_ih4_cpu_viterbi_encode_decode_and_backward_parity(
+    bits: int, exact_cap: float, beam1_cap: float, beam_width: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MATE_CPTC_IH4", "1")
+    torch.manual_seed(13 + bits * 7 + beam_width)
+    src = torch.nn.Linear(128, 64, bias=False)
+    with torch.no_grad():
+        src.weight.normal_(0.0, 0.05)
+    w_ref = src.weight.detach()
+    max_rel_err = exact_cap if beam_width == 0 else beam1_cap
+
+    for compute_mode in ("fp32", "int8"):
+        lin = TrellisLinear.from_linear(
+            src,
+            bits=bits,
+            trellis_depth=8,
+            beam_width=beam_width,
+            seed=41,
+            compute_mode=compute_mode,
+        )
+        w_deq = lin.dequantize()
+        rel_err = float((w_deq - w_ref).norm() / w_ref.norm())
+        assert rel_err < max_rel_err, f"bits={bits} beam={beam_width} mode={compute_mode} rel_err={rel_err:.4f}"
+
+        x = torch.randn(3, 128, dtype=torch.float32, requires_grad=True)
+        y = lin(x)
+        y_ref = F.linear(x.detach(), w_deq)
+        assert torch.allclose(y.detach(), y_ref, rtol=1e-4, atol=2e-4)
+
+        dy = torch.randn_like(y)
+        y.backward(dy)
+        assert x.grad is not None
+        dx_ref = dy @ w_deq
+        assert torch.allclose(x.grad, dx_ref, rtol=1e-4, atol=2e-4)
+
