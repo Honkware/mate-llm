@@ -1035,6 +1035,190 @@ __global__ void qk_norm_rope_r4_pack_kernel(
         return;
     }
 
+    // Register-resident vectorized fast path for head_dim == 256 (8 elems/lane, zero sh_vec round-trips).
+    if (head_dim == 256 && padded_dim == 256 &&
+        (cos_cache == nullptr || rope_dim == 0 || rope_dim == 256 || rope_dim == 128)) {
+        float v0, v1, v2, v3, v4, v5, v6, v7;
+        r4_load8_typed(src_ptr, src_base + lane * 8, src_dtype, v0, v1, v2, v3, v4, v5, v6, v7);
+
+        if (nw_ptr != nullptr) {
+            const int nw_dtype = is_q ? qnw_dtype : knw_dtype;
+            float sq = fmaf(v0, v0, fmaf(v1, v1, fmaf(v2, v2, fmaf(v3, v3,
+                       fmaf(v4, v4, fmaf(v5, v5, fmaf(v6, v6, v7 * v7)))))));
+            #pragma unroll
+            for (int delta = 16; delta > 0; delta >>= 1) {
+                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, delta);
+            }
+            const float inv_rms = rsqrtf(sq * (1.0f / 256.0f) + norm_eps);
+            float w0, w1, w2, w3, w4, w5, w6, w7;
+            r4_load8_typed(nw_ptr, lane * 8, nw_dtype, w0, w1, w2, w3, w4, w5, w6, w7);
+            v0 = v0 * inv_rms * (w0 + weight_offset);
+            v1 = v1 * inv_rms * (w1 + weight_offset);
+            v2 = v2 * inv_rms * (w2 + weight_offset);
+            v3 = v3 * inv_rms * (w3 + weight_offset);
+            v4 = v4 * inv_rms * (w4 + weight_offset);
+            v5 = v5 * inv_rms * (w5 + weight_offset);
+            v6 = v6 * inv_rms * (w6 + weight_offset);
+            v7 = v7 * inv_rms * (w7 + weight_offset);
+        } else if (!is_q && !is_k && v_norm_eps > 0.0f) {
+            float sq = fmaf(v0, v0, fmaf(v1, v1, fmaf(v2, v2, fmaf(v3, v3,
+                       fmaf(v4, v4, fmaf(v5, v5, fmaf(v6, v6, v7 * v7)))))));
+            #pragma unroll
+            for (int delta = 16; delta > 0; delta >>= 1) {
+                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, delta);
+            }
+            const float inv_rms = rsqrtf(sq * (1.0f / 256.0f) + v_norm_eps);
+            v0 *= inv_rms; v1 *= inv_rms; v2 *= inv_rms; v3 *= inv_rms;
+            v4 *= inv_rms; v5 *= inv_rms; v6 *= inv_rms; v7 *= inv_rms;
+        }
+
+        if (is_k && carrier_bk != nullptr) {
+            const float4* bk4 = reinterpret_cast<const float4*>(
+                carrier_bk + static_cast<int64_t>(h) * 256);
+            const float4 b0 = bk4[lane * 2 + 0];
+            const float4 b1 = bk4[lane * 2 + 1];
+            v0 -= b0.x; v1 -= b0.y; v2 -= b0.z; v3 -= b0.w;
+            v4 -= b1.x; v5 -= b1.y; v6 -= b1.z; v7 -= b1.w;
+        }
+
+        if ((is_q || is_k) && cos_cache != nullptr && rope_dim > 0) {
+            const int64_t cs_base = tok_pos * rope_dim;
+            if (rope_dim == 256) {
+                const float p0 = __shfl_xor_sync(0xFFFFFFFFu, v0, 16);
+                const float p1 = __shfl_xor_sync(0xFFFFFFFFu, v1, 16);
+                const float p2 = __shfl_xor_sync(0xFFFFFFFFu, v2, 16);
+                const float p3 = __shfl_xor_sync(0xFFFFFFFFu, v3, 16);
+                const float p4 = __shfl_xor_sync(0xFFFFFFFFu, v4, 16);
+                const float p5 = __shfl_xor_sync(0xFFFFFFFFu, v5, 16);
+                const float p6 = __shfl_xor_sync(0xFFFFFFFFu, v6, 16);
+                const float p7 = __shfl_xor_sync(0xFFFFFFFFu, v7, 16);
+                float c0, c1, c2, c3, c4, c5, c6, c7;
+                float s0, s1, s2, s3, s4, s5, s6, s7;
+                r4_load8_typed(cos_cache, cs_base + lane * 8, cos_dtype, c0, c1, c2, c3, c4, c5, c6, c7);
+                r4_load8_typed(sin_cache, cs_base + lane * 8, cos_dtype, s0, s1, s2, s3, s4, s5, s6, s7);
+                const float sign = (lane < 16) ? -1.0f : 1.0f;
+                v0 = fmaf(v0, c0, sign * p0 * s0);
+                v1 = fmaf(v1, c1, sign * p1 * s1);
+                v2 = fmaf(v2, c2, sign * p2 * s2);
+                v3 = fmaf(v3, c3, sign * p3 * s3);
+                v4 = fmaf(v4, c4, sign * p4 * s4);
+                v5 = fmaf(v5, c5, sign * p5 * s5);
+                v6 = fmaf(v6, c6, sign * p6 * s6);
+                v7 = fmaf(v7, c7, sign * p7 * s7);
+            } else {
+                // rope_dim == 128: lanes 0..7 pair with lanes 8..15; lanes 16..31 pass through.
+                const float p0 = __shfl_xor_sync(0xFFFFFFFFu, v0, 8);
+                const float p1 = __shfl_xor_sync(0xFFFFFFFFu, v1, 8);
+                const float p2 = __shfl_xor_sync(0xFFFFFFFFu, v2, 8);
+                const float p3 = __shfl_xor_sync(0xFFFFFFFFu, v3, 8);
+                const float p4 = __shfl_xor_sync(0xFFFFFFFFu, v4, 8);
+                const float p5 = __shfl_xor_sync(0xFFFFFFFFu, v5, 8);
+                const float p6 = __shfl_xor_sync(0xFFFFFFFFu, v6, 8);
+                const float p7 = __shfl_xor_sync(0xFFFFFFFFu, v7, 8);
+                if (lane < 16) {
+                    float c0, c1, c2, c3, c4, c5, c6, c7;
+                    float s0, s1, s2, s3, s4, s5, s6, s7;
+                    r4_load8_typed(cos_cache, cs_base + lane * 8, cos_dtype, c0, c1, c2, c3, c4, c5, c6, c7);
+                    r4_load8_typed(sin_cache, cs_base + lane * 8, cos_dtype, s0, s1, s2, s3, s4, s5, s6, s7);
+                    const float sign = (lane < 8) ? -1.0f : 1.0f;
+                    v0 = fmaf(v0, c0, sign * p0 * s0);
+                    v1 = fmaf(v1, c1, sign * p1 * s1);
+                    v2 = fmaf(v2, c2, sign * p2 * s2);
+                    v3 = fmaf(v3, c3, sign * p3 * s3);
+                    v4 = fmaf(v4, c4, sign * p4 * s4);
+                    v5 = fmaf(v5, c5, sign * p5 * s5);
+                    v6 = fmaf(v6, c6, sign * p6 * s6);
+                    v7 = fmaf(v7, c7, sign * p7 * s7);
+                }
+            }
+        }
+
+        if (!is_q || rotate_q) {
+            r4_fwht_warp_8(v0, v1, v2, v3, v4, v5, v6, v7, lane);
+        }
+
+        if (is_q) {
+            const int64_t dst_base =
+                ((static_cast<int64_t>(b) * n_q_heads + h) * m_tok + mt) * 256;
+            float4* q4 = reinterpret_cast<float4*>(q_out + dst_base);
+            q4[lane * 2 + 0] = make_float4(v0, v1, v2, v3);
+            q4[lane * 2 + 1] = make_float4(v4, v5, v6, v7);
+        } else {
+            const int64_t slot =
+                (static_cast<int64_t>(b) * n_kv_heads + h) * max_seq_len + slot_pos;
+            uint8_t* dst_packed = is_k ? (k_packed + slot * k_bytes_per_tok)
+                                       : (v_packed + slot * v_bytes_per_tok);
+            __half* dst_scales = is_k ? (k_scales + slot * n_groups)
+                                      : (v_scales + slot * n_groups);
+            const int bits = is_k ? k_bits : v_bits;
+            const int g = lane >> 2;
+            const int sub = lane & 3;
+            if (bits == 4) {
+                float amax = fmaxf(
+                    fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))),
+                    fmaxf(fmaxf(fabsf(v4), fabsf(v5)), fmaxf(fabsf(v6), fabsf(v7))));
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+                const float scale = (amax > 1e-8f) ? (amax / 7.0f) : 1.0f;
+                const float inv_scale = (amax > 1e-8f) ? (7.0f / amax) : 0.0f;
+                if (sub == 0) {
+                    dst_scales[g] = __float2half(scale);
+                }
+                int q0 = max(-7, min(7, static_cast<int>(rintf(v0 * inv_scale))));
+                int q1 = max(-7, min(7, static_cast<int>(rintf(v1 * inv_scale))));
+                int q2 = max(-7, min(7, static_cast<int>(rintf(v2 * inv_scale))));
+                int q3 = max(-7, min(7, static_cast<int>(rintf(v3 * inv_scale))));
+                int q4 = max(-7, min(7, static_cast<int>(rintf(v4 * inv_scale))));
+                int q5 = max(-7, min(7, static_cast<int>(rintf(v5 * inv_scale))));
+                int q6 = max(-7, min(7, static_cast<int>(rintf(v6 * inv_scale))));
+                int q7 = max(-7, min(7, static_cast<int>(rintf(v7 * inv_scale))));
+                const uint32_t w32 =
+                    (static_cast<uint32_t>(q0 + 8) & 0xFu) |
+                    ((static_cast<uint32_t>(q1 + 8) & 0xFu) << 4) |
+                    ((static_cast<uint32_t>(q2 + 8) & 0xFu) << 8) |
+                    ((static_cast<uint32_t>(q3 + 8) & 0xFu) << 12) |
+                    ((static_cast<uint32_t>(q4 + 8) & 0xFu) << 16) |
+                    ((static_cast<uint32_t>(q5 + 8) & 0xFu) << 20) |
+                    ((static_cast<uint32_t>(q6 + 8) & 0xFu) << 24) |
+                    ((static_cast<uint32_t>(q7 + 8) & 0xFu) << 28);
+                reinterpret_cast<uint32_t*>(dst_packed)[lane] = w32;
+            } else {
+                float sq = fmaf(v0, v0, fmaf(v1, v1, fmaf(v2, v2, fmaf(v3, v3,
+                           fmaf(v4, v4, fmaf(v5, v5, fmaf(v6, v6, v7 * v7)))))));
+                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 2);
+                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 1);
+                const float rms = sqrtf(sq * 0.03125f);
+                const float scale = (rms > 1e-8f) ? (rms * 0.9957f) : 1.0f;
+                const float inv_scale = (rms > 1e-8f) ? (1.0f / scale) : 0.0f;
+                if (sub == 0) {
+                    dst_scales[g] = __float2half(scale);
+                }
+                const float x0 = v0 * inv_scale;
+                const float x1 = v1 * inv_scale;
+                const float x2 = v2 * inv_scale;
+                const float x3 = v3 * inv_scale;
+                const float x4 = v4 * inv_scale;
+                const float x5 = v5 * inv_scale;
+                const float x6 = v6 * inv_scale;
+                const float x7 = v7 * inv_scale;
+                const uint32_t c0 = (x0 < -1.0f) ? 0u : ((x0 < 0.0f) ? 1u : ((x0 < 1.0f) ? 2u : 3u));
+                const uint32_t c1 = (x1 < -1.0f) ? 0u : ((x1 < 0.0f) ? 1u : ((x1 < 1.0f) ? 2u : 3u));
+                const uint32_t c2 = (x2 < -1.0f) ? 0u : ((x2 < 0.0f) ? 1u : ((x2 < 1.0f) ? 2u : 3u));
+                const uint32_t c3 = (x3 < -1.0f) ? 0u : ((x3 < 0.0f) ? 1u : ((x3 < 1.0f) ? 2u : 3u));
+                const uint32_t c4 = (x4 < -1.0f) ? 0u : ((x4 < 0.0f) ? 1u : ((x4 < 1.0f) ? 2u : 3u));
+                const uint32_t c5 = (x5 < -1.0f) ? 0u : ((x5 < 0.0f) ? 1u : ((x5 < 1.0f) ? 2u : 3u));
+                const uint32_t c6 = (x6 < -1.0f) ? 0u : ((x6 < 0.0f) ? 1u : ((x6 < 1.0f) ? 2u : 3u));
+                const uint32_t c7 = (x7 < -1.0f) ? 0u : ((x7 < 0.0f) ? 1u : ((x7 < 1.0f) ? 2u : 3u));
+                const uint16_t b16 = static_cast<uint16_t>(
+                    c0 | (c1 << 2) | (c2 << 4) | (c3 << 6) |
+                    (c4 << 8) | (c5 << 10) | (c6 << 12) | (c7 << 14));
+                reinterpret_cast<uint16_t*>(dst_packed)[lane] = b16;
+            }
+        }
+        r4_trigger_pdl();
+        return;
+    }
+
     for (int d = lane; d < padded_dim; d += 32) {
         sh_vec[d] = (d < head_dim) ? r4_load_typed(src_ptr, src_base + d, src_dtype) : 0.0f;
     }
@@ -7928,23 +8112,29 @@ torch::Tensor mate_cuda_r4kv_decode_attn_ext(
     if (eff_len > max_seq_len) eff_len = max_seq_len;
     if (cap_splits > 1 && eff_len >= 512) {
         const int64_t base_blocks = b_sz * n_kv_heads * n_g_tiles;
-        if (eff_sm >= 100 && eff_len <= 2048 && base_blocks <= 16) {
+        if (eff_sm >= 100 && base_blocks <= 16 && (eff_len <= 2048 || dim >= 256)) {
             min_tok_per_split = 32;
         }
         const int64_t target_ctas = (eff_sm >= 100)
-            ? ((eff_len >= 4096) ? (static_cast<int64_t>(eff_sm) * 2) : static_cast<int64_t>(eff_sm))
+            ? ((dim >= 256 && base_blocks <= 8 && eff_len >= 4096)
+                   ? (static_cast<int64_t>(eff_sm) * 4)
+                   : ((eff_len >= 4096) ? (static_cast<int64_t>(eff_sm) * 2) : static_cast<int64_t>(eff_sm)))
             : ((eff_len >= 2048) ? (static_cast<int64_t>(eff_sm) * 4) : (static_cast<int64_t>(eff_sm) * 2));
         num_splits = static_cast<int>(target_ctas / base_blocks);
 
-        // Bound by min_toks_per_split (32 for Blackwell small sliding windows, else 128 for D>=256, 256 for D<=128).
+        // Bound by min_toks_per_split (32 for Blackwell small-grid/D>=256, else 128 for D>=256, 256 for D<=128).
         const int max_splits_tok = static_cast<int>((eff_len + min_tok_per_split - 1) / min_tok_per_split);
         if (num_splits > max_splits_tok) num_splits = max_splits_tok;
 
-        // Bound by partial-buffer traffic ratio: 2 * n_q_heads * num_splits * dim * 2 <= 0.25 * kv_bytes_per_layer.
+        // Bound partial-buffer traffic: allow up to 8 MB L2-resident partials on Blackwell (96 MB L2).
         const int64_t kv_bytes_per_tok = k_bpt + v_bpt + 2 * n_groups * 2;
         const int64_t kv_bytes_per_layer = b_sz * n_kv_heads * eff_len * kv_bytes_per_tok;
         const int64_t partial_bytes_per_split = 2 * b_sz * n_q_heads * dim * 2;
-        int max_splits_bw = static_cast<int>((kv_bytes_per_layer / 4) / partial_bytes_per_split);
+        int64_t partial_budget = kv_bytes_per_layer / 4;
+        if (eff_sm >= 100 && dim >= 256 && partial_budget < (8LL * 1024 * 1024)) {
+            partial_budget = 8LL * 1024 * 1024;
+        }
+        int max_splits_bw = static_cast<int>(partial_budget / partial_bytes_per_split);
         if (max_splits_bw < 1) max_splits_bw = 1;
         if (num_splits > max_splits_bw) num_splits = max_splits_bw;
 
@@ -8014,9 +8204,7 @@ torch::Tensor mate_cuda_r4kv_decode_attn_ext(
     } else if (env_sl != nullptr && env_sl[0] == '0') {
         single_launch_merge = 0;
     } else if (eff_sm >= 100) {
-        single_launch_merge =
-            (num_splits > 1 && num_splits <= 32 &&
-             max_g_cnt <= 4 && total_tiles <= R4_SPLIT_DONE_SLOTS) ? 1 : 0;
+        single_launch_merge = 0;
     } else {
         single_launch_merge =
             (num_splits > 1 && num_splits <= 16 &&

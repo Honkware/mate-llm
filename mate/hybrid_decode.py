@@ -6195,7 +6195,10 @@ class HybridFastDecodeRunner:
             and self.use_cuda_graph
             and self._can_use_fused_greedy_argmax()
         )
-        want_short = (self._seq_len + max_new_tokens < 512)
+        has_large_hd = any(
+            isinstance(sp, _AttnLayerSpec) and sp.head_dim >= 256 for sp in self._specs
+        )
+        want_short = (self._seq_len + max_new_tokens < 512) and (not has_large_hd)
         if use_greedy_graph:
             if (not self._greedy_graph_captured) or (self._greedy_graph_r4_short != want_short):
                 self._capture_greedy_graph(r4_short=want_short)
