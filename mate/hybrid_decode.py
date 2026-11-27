@@ -151,68 +151,112 @@ class LoopExecutionConfig:
     ) -> "LoopExecutionConfig | None":
         if isinstance(override, cls):
             return override
-        raw = override if isinstance(override, dict) else getattr(cfg, "loop_config", None)
+
+        def _get_field(obj: Any, key: str, default: Any = None) -> Any:
+            if obj is None:
+                return default
+            if isinstance(obj, dict):
+                return obj.get(key, default)
+            return getattr(obj, key, default)
+
+        def _has_field(obj: Any, key: str) -> bool:
+            if obj is None:
+                return False
+            if isinstance(obj, dict):
+                return key in obj and obj[key] is not None
+            return hasattr(obj, key) and getattr(obj, key) is not None
+
+        cfg_src = cfg
+        if (
+            not _has_field(cfg_src, "loop_config")
+            and not _has_field(cfg_src, "num_passes")
+            and not _has_field(cfg_src, "num_loops")
+            and not _has_field(cfg_src, "num_recurrent_steps")
+            and _has_field(cfg_src, "text_config")
+        ):
+            cfg_src = _get_field(cfg_src, "text_config")
+
+        raw = override if isinstance(override, dict) else _get_field(cfg_src, "loop_config", None)
         if isinstance(raw, cls):
             return raw
+
+        def _lookup(*keys: str, default: Any = None) -> Any:
+            if isinstance(raw, dict):
+                for k in keys:
+                    if k in raw and raw[k] is not None:
+                        return raw[k]
+            for k in keys:
+                if _has_field(cfg_src, k):
+                    return _get_field(cfg_src, k)
+            return default
+
         if isinstance(raw, dict):
             num_loops = int(raw.get("num_passes", raw.get("num_loops", raw.get("loops", 1))))
-            if num_loops <= 1:
+        else:
+            raw_loops = _lookup("num_passes", "num_loops", "num_recurrent_steps", default=1)
+            if not isinstance(raw_loops, int) or isinstance(raw_loops, bool):
                 return None
-            l_start = int(raw.get("core_start", raw.get("loop_start", raw.get("start_layer", 0))))
-            l_end = int(raw.get("core_end", raw.get("loop_end", raw.get("end_layer", num_layers))))
-            raw_d_rel = raw.get("d_rel", 0)
-            if isinstance(raw_d_rel, bool):
-                d_rel_dim = 0
-                use_d_rel = bool(raw.get("use_d_rel", raw_d_rel))
-            else:
-                d_rel_dim = int(raw_d_rel)
-                use_d_rel = bool(raw.get("use_d_rel", d_rel_dim > 0))
-            default_no_rope = d_rel_dim > 0
-            return cls(
-                loop_start=max(0, min(l_start, num_layers)),
-                loop_end=max(l_start, min(l_end, num_layers)),
-                num_loops=num_loops,
-                gate_rank=int(raw.get("gate_rank", 64)),
-                block_size=int(raw.get("block_size", 6)),
-                use_d_rel=use_d_rel,
-                d_rel=d_rel_dim,
-                rel_extent=int(raw.get("rel_extent", 1024)),
-                rel_l2_clip=float(raw.get("rel_l2_clip", 8.0)),
-                qk_l2_clip=float(raw.get("qk_l2_clip", _INKLING_DEFAULT_QK_L2_CLIP if d_rel_dim > 0 else 0.0)),
-                log_scale_n_floor=int(raw.get("log_scale_n_floor", 8192 if d_rel_dim > 0 else 0)),
-                log_scale_alpha=float(raw.get("log_scale_alpha", 0.1 if d_rel_dim > 0 else 0.0)),
-                no_rope=bool(raw.get("no_rope", default_no_rope)),
-                use_sconv=bool(raw.get("use_sconv", raw.get("sconv", False))),
-                use_dyn_conv4=bool(raw.get("use_dyn_conv4", raw.get("dyn_conv4", False))),
-                residual_quant_loop_kv=bool(raw.get("residual_quant_loop_kv", False)),
-            )
-        num_loops_attr = getattr(
-            cfg, "num_passes", getattr(cfg, "num_loops", getattr(cfg, "num_recurrent_steps", 1))
+            num_loops = int(raw_loops)
+
+        if num_loops <= 1:
+            return None
+
+        l_start = int(_lookup("core_start", "loop_start", "start_layer", default=0))
+        l_end = int(_lookup("core_end", "loop_end", "end_layer", default=num_layers))
+        raw_d_rel = _lookup("d_rel", default=0)
+        if isinstance(raw_d_rel, bool):
+            d_rel_dim = 0
+            default_use_d_rel = raw_d_rel
+        else:
+            d_rel_dim = int(raw_d_rel)
+            default_use_d_rel = d_rel_dim > 0
+        use_d_rel = bool(_lookup("use_d_rel", default=default_use_d_rel))
+        default_no_rope = d_rel_dim > 0
+
+        sconv_ks = _lookup("sconv_kernel_size", default=0)
+        default_sconv = (
+            isinstance(sconv_ks, (int, float))
+            and not isinstance(sconv_ks, bool)
+            and int(sconv_ks) > 1
         )
-        if isinstance(num_loops_attr, int) and num_loops_attr > 1:
-            l_start = int(getattr(cfg, "core_start", getattr(cfg, "loop_start", 0)))
-            l_end = int(getattr(cfg, "core_end", getattr(cfg, "loop_end", num_layers)))
-            d_rel_attr = getattr(cfg, "d_rel", 0)
-            d_rel_dim = 0 if isinstance(d_rel_attr, bool) else int(d_rel_attr)
-            return cls(
-                loop_start=max(0, min(l_start, num_layers)),
-                loop_end=max(l_start, min(l_end, num_layers)),
-                num_loops=num_loops_attr,
-                gate_rank=int(getattr(cfg, "gate_rank", 64)),
-                block_size=int(getattr(cfg, "block_size", 6)),
-                use_d_rel=bool(getattr(cfg, "use_d_rel", d_rel_dim > 0)),
-                d_rel=d_rel_dim,
-                rel_extent=int(getattr(cfg, "rel_extent", 1024)),
-                rel_l2_clip=float(getattr(cfg, "rel_l2_clip", 8.0)),
-                qk_l2_clip=float(getattr(cfg, "qk_l2_clip", _INKLING_DEFAULT_QK_L2_CLIP if d_rel_dim > 0 else 0.0)),
-                log_scale_n_floor=int(getattr(cfg, "log_scale_n_floor", 8192 if d_rel_dim > 0 else 0)),
-                log_scale_alpha=float(getattr(cfg, "log_scale_alpha", 0.1 if d_rel_dim > 0 else 0.0)),
-                no_rope=bool(getattr(cfg, "no_rope", d_rel_dim > 0)),
-                use_sconv=bool(getattr(cfg, "use_sconv", False)),
-                use_dyn_conv4=bool(getattr(cfg, "use_dyn_conv4", False)),
-                residual_quant_loop_kv=bool(getattr(cfg, "residual_quant_loop_kv", False)),
-            )
-        return None
+        use_sconv = bool(_lookup("use_sconv", "sconv", default=default_sconv))
+
+        return cls(
+            loop_start=max(0, min(l_start, num_layers)),
+            loop_end=max(l_start, min(l_end, num_layers)),
+            num_loops=num_loops,
+            gate_rank=int(_lookup("gate_rank", default=64)),
+            block_size=int(_lookup("block_size", "n_layers_per_attn_res_block", default=6)),
+            use_d_rel=use_d_rel,
+            d_rel=d_rel_dim,
+            rel_extent=int(_lookup("rel_extent", default=1024)),
+            rel_l2_clip=float(_lookup("rel_l2_clip", "rel_l2_clip_threshold", default=8.0)),
+            qk_l2_clip=float(
+                _lookup(
+                    "qk_l2_clip",
+                    "qk_l2_clip_threshold",
+                    default=_INKLING_DEFAULT_QK_L2_CLIP if d_rel_dim > 0 else 0.0,
+                )
+            ),
+            log_scale_n_floor=int(
+                _lookup(
+                    "log_scale_n_floor",
+                    "log_scaling_n_floor",
+                    default=8192 if d_rel_dim > 0 else 0,
+                )
+            ),
+            log_scale_alpha=float(
+                _lookup(
+                    "log_scale_alpha",
+                    "log_scaling_alpha",
+                    default=0.1 if d_rel_dim > 0 else 0.0,
+                )
+            ),
+            no_rope=bool(_lookup("no_rope", default=default_no_rope)),
+            use_sconv=use_sconv,
+            use_dyn_conv4=bool(_lookup("use_dyn_conv4", "dyn_conv4", default=False)),
+            residual_quant_loop_kv=bool(_lookup("residual_quant_loop_kv", default=False)),
+        )
 
 
 def _residual_quant_2b_delta(base_kv: torch.Tensor, cur_kv: torch.Tensor) -> torch.Tensor:

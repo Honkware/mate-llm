@@ -53,7 +53,18 @@ DEFAULT_HOST_RAM_CAP_BYTES = 16 * 1024 * 1024 * 1024
 DEFAULT_DISK_CAP_BYTES = 180 * 1024 * 1024 * 1024
 
 _EXPERT_ID_RE = re.compile(r"(?:^|\.)(?:experts|exps)\.(\d+)(?:\.|$)")
-_EXPERT_PROJ_RE = re.compile(r"(gate_up_proj|gate_proj|up_proj|down_proj|w1|w2|w3)(?:\.weight)?$")
+_EXPERT_PROJ_RE = re.compile(
+    r"(?:^|\.)(gate_up_proj|gate_proj|up_proj|down_proj|w13|w1|w2|w3)(?:[._]weight)?$"
+)
+_SHARD_SUFFIX_RE = re.compile(r"\.shard_\d+$")
+
+_VISION_SUBSTRINGS: tuple[str, ...] = (
+    "model.visual.",
+    "visual.",
+    "vit.",
+    "vision_tower",
+    "vision_model",
+)
 
 _CONTROLLER_OR_NORM_KEYWORDS: tuple[str, ...] = (
     "loop_controllers",
@@ -82,13 +93,17 @@ _CONTROLLER_OR_NORM_KEYWORDS: tuple[str, ...] = (
 _PLE_OR_ENGRAM_KEYWORDS: tuple[str, ...] = (
     "ple.table",
     "ple_embd",
+    "ple_embedding",
     "ple_table",
     "per_layer_embed",
     "per_layer_embd",
     "engram.table",
     "engram_table",
     "engram_embd",
+    "engram_embedding",
+    "engram_layer.multi_head_embedding",
     "ngram_embd",
+    "ngram_embedding",
     "ngram_table",
 )
 
@@ -96,10 +111,17 @@ _SCALE_COMPANION_SUFFIXES: tuple[str, ...] = (
     ".weight_scale",
     ".weight_scale_2",
     ".weight_scale_inv",
+    "_weight_scale",
+    "_weight_scale_2",
     "_scale_inv",
+    "_amax",
+    ".amax",
+    "_outer_scale_denominator",
+    ".outer_scale_denominator",
     ".scales",
     "_scales",
     ".input_scale",
+    "_input_scale",
     ".input_global_scale",
     ".activation_scale",
 )
@@ -130,6 +152,8 @@ def _extract_expert_proj_kind(name: str) -> str | None:
     if m is None:
         return None
     tok = m.group(1)
+    if tok == "w13":
+        return "gate_up_proj"
     if tok == "w1":
         return "gate_proj"
     if tok == "w3":
@@ -137,6 +161,12 @@ def _extract_expert_proj_kind(name: str) -> str | None:
     if tok == "w2":
         return "down_proj"
     return tok
+
+
+def is_vision_tensor(name: str) -> bool:
+    """Return True when a tensor key belongs to a vision encoder / ViT tower."""
+    low = name.lower()
+    return any(tok in low for tok in _VISION_SUBSTRINGS)
 
 
 def is_ple_or_engram_tensor(name: str, shape: tuple[int, ...] | None = None) -> bool:
@@ -757,18 +787,145 @@ def dequantize_mxfp8(
     return out.contiguous()
 
 
-def dequantize_stream_tensor(
+_MAX_GPU_DEQUANT_BYTES = 512 * 1024 * 1024
+_MAX_GPU_QUANT_FP32_BYTES = 256 * 1024 * 1024
+_MAX_GPU_QUANT_BF16_BYTES = 512 * 1024 * 1024
+
+
+def _apply_nvfp4_global_scale(
+    out: torch.Tensor,
+    scale: torch.Tensor | float | None,
+) -> torch.Tensor:
+    if scale is None:
+        return out
+    if not isinstance(scale, torch.Tensor):
+        return out * float(scale)
+    s2 = scale.to(device=out.device, dtype=torch.float32)
+    if s2.ndim == 0 or s2.numel() == 1:
+        return out * s2.reshape(())
+    if s2.ndim == 1 and out.ndim >= 2 and s2.shape[0] == out.shape[0]:
+        view_shape = (s2.shape[0],) + (1,) * (out.ndim - 1)
+        return out * s2.reshape(view_shape)
+    if s2.ndim == 2 and out.ndim == 3 and s2.shape[0] == out.shape[0]:
+        if s2.shape[1] == 1:
+            return out * s2.reshape(out.shape[0], 1, 1)
+        if s2.shape[1] == out.shape[1]:
+            return out * s2.unsqueeze(-1)
+        if out.shape[1] % s2.shape[1] == 0:
+            return out * s2.repeat_interleave(out.shape[1] // s2.shape[1], dim=1).unsqueeze(-1)
+    if s2.ndim == out.ndim:
+        if (
+            out.ndim == 3
+            and s2.shape[0] == out.shape[0]
+            and s2.shape[2] == 1
+            and s2.shape[1] not in (1, out.shape[1])
+            and out.shape[1] % s2.shape[1] == 0
+        ):
+            return out * s2.repeat_interleave(out.shape[1] // s2.shape[1], dim=1)
+        return out * s2
+    return out * s2
+
+
+def dequantize_modelopt_nvfp4_3d(
+    weight_u8: torch.Tensor,
+    weight_scale: torch.Tensor,
+    outer_scale_denom: torch.Tensor | float | None = None,
+    *,
+    weight_amax: torch.Tensor | float | None = None,
+    weight_scale_2: torch.Tensor | float | None = None,
+) -> torch.Tensor:
+    """Dequantize 2D or 3D TensorRT-ModelOpt NVFP4 weights to FP32.
+
+    ``weight_u8`` packs 2 E2M1 nibbles per byte along the last dim, ``weight_scale``
+    holds FP8 E4M3 scales per 16 elements along the last dim, and the global per-expert
+    or per-tensor float32 scale is resolved from ``weight_scale_2``,
+    ``1.0 / outer_scale_denom``, or ``weight_amax / (6.0 * 448.0)``.
+    """
+    out = dequantize_nvfp4(weight_u8, weight_scale, weight_scale_2=None)
+    global_scale: torch.Tensor | float | None = None
+    if weight_scale_2 is not None:
+        global_scale = weight_scale_2
+    elif outer_scale_denom is not None:
+        if isinstance(outer_scale_denom, torch.Tensor):
+            denom = outer_scale_denom.to(device=out.device, dtype=torch.float32)
+            nz = denom.abs() > 1e-12
+            safe_denom = torch.where(nz, denom, torch.ones_like(denom))
+            global_scale = torch.where(nz, 1.0 / safe_denom, torch.zeros_like(denom))
+        else:
+            d_val = float(outer_scale_denom)
+            global_scale = (1.0 / d_val) if abs(d_val) > 1e-12 else 0.0
+    elif weight_amax is not None:
+        inv_max = 1.0 / (6.0 * 448.0)
+        if isinstance(weight_amax, torch.Tensor):
+            global_scale = weight_amax.to(device=out.device, dtype=torch.float32) * inv_max
+        else:
+            global_scale = float(weight_amax) * inv_max
+    return _apply_nvfp4_global_scale(out, global_scale).contiguous()
+
+
+def _estimate_dequant_fp32_bytes(
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor | None,
+) -> int:
+    if weight.dtype in (torch.uint8, torch.int8, torch.uint32, torch.int32) and weight_scale is not None:
+        return int(weight.numel() * weight.element_size() * 2 * 4)
+    return int(weight.numel() * 4)
+
+
+def _slice_scale_range(
+    scale: torch.Tensor | None,
+    lo: int,
+    hi: int,
+    n_exp: int,
+) -> torch.Tensor | None:
+    if scale is None:
+        return None
+    if scale.ndim == 0 or scale.numel() == 1:
+        return scale
+    if scale.shape[0] == n_exp:
+        return scale[lo:hi]
+    return scale
+
+
+def _slice_scale_for_expert(
+    scale: torch.Tensor | None,
+    e: int,
+    n_exp: int,
+) -> torch.Tensor | None:
+    if scale is None:
+        return None
+    if scale.ndim == 0 or scale.numel() == 1:
+        return scale
+    if scale.shape[0] == n_exp:
+        return scale[e]
+    return scale
+
+
+def _dequantize_stream_tensor_core(
     weight: torch.Tensor,
     weight_scale: torch.Tensor | None = None,
     weight_scale_2: torch.Tensor | None = None,
     weight_scale_inv: torch.Tensor | None = None,
     *,
+    outer_scale_denom: torch.Tensor | None = None,
+    weight_amax: torch.Tensor | None = None,
     fp8_block_size: tuple[int, int] = (128, 128),
 ) -> tuple[torch.Tensor, str]:
-    """Dequantize an NVFP4, MXFP8, MXFP4, or block-scaled FP8 source tensor on the fly."""
     if weight_scale_inv is not None:
+        blk = fp8_block_size
+        if (
+            weight.ndim >= 2
+            and weight_scale_inv.ndim == weight.ndim
+            and weight_scale_inv.shape[-2] > 1
+            and weight_scale_inv.shape[-1] > 1
+        ):
+            m_dim, k_dim = int(weight.shape[-2]), int(weight.shape[-1])
+            sm, sk = int(weight_scale_inv.shape[-2]), int(weight_scale_inv.shape[-1])
+            if (math.ceil(m_dim / blk[0]), math.ceil(k_dim / blk[1])) != (sm, sk):
+                if m_dim % sm == 0 and k_dim % sk == 0:
+                    blk = (m_dim // sm, k_dim // sk)
         return (
-            dequantize_fp8_block_scaled(weight, weight_scale_inv, block_size=fp8_block_size),
+            dequantize_fp8_block_scaled(weight, weight_scale_inv, block_size=blk),
             "fp8",
         )
 
@@ -783,22 +940,57 @@ def dequantize_stream_tensor(
             "mxfp8",
         )
 
+    if weight.dtype == torch.int8 and weight_scale.is_floating_point():
+        w_f32 = weight.to(torch.float32)
+        sc = weight_scale.to(device=w_f32.device, dtype=torch.float32)
+        if sc.ndim == 0 or sc.numel() == 1:
+            return (w_f32 * sc.reshape(())).contiguous(), "int8"
+        if sc.ndim == w_f32.ndim - 1 and tuple(sc.shape) == tuple(w_f32.shape[:-1]):
+            return (w_f32 * sc.unsqueeze(-1)).contiguous(), "int8"
+        if (
+            sc.ndim == w_f32.ndim
+            and sc.shape[-1] in (1, w_f32.shape[-1])
+            and tuple(sc.shape[:-1]) == tuple(w_f32.shape[:-1])
+        ):
+            return (w_f32 * sc).contiguous(), "int8"
+
     if weight.dtype in (torch.uint8, torch.int8, torch.uint32, torch.int32):
         raw = _as_uint8_bytes(weight)
+        if weight_scale.ndim == 0:
+            w_f32 = weight.to(torch.float32)
+            sc = weight_scale.to(device=w_f32.device, dtype=torch.float32)
+            return (w_f32 * sc.reshape(())).contiguous(), "dense"
         s_last = int(weight_scale.shape[-1])
         r_last = int(raw.shape[-1])
-        if weight_scale_2 is not None:
-            if raw.ndim == weight_scale.ndim + 1 and r_last == 8:
-                return dequantize_nvfp4(weight, weight_scale, weight_scale_2), "nvfp4"
-            if r_last == s_last * 8:
-                return dequantize_nvfp4(weight, weight_scale, weight_scale_2), "nvfp4"
+        has_outer = outer_scale_denom is not None or weight_amax is not None
+        if weight_scale_2 is not None or has_outer:
+            if (raw.ndim == weight_scale.ndim + 1 and r_last == 8) or (r_last == s_last * 8):
+                return (
+                    dequantize_modelopt_nvfp4_3d(
+                        weight,
+                        weight_scale,
+                        outer_scale_denom,
+                        weight_amax=weight_amax,
+                        weight_scale_2=weight_scale_2,
+                    ),
+                    "nvfp4",
+                )
             if r_last == s_last * 32:
                 return (
                     dequantize_mxfp8(weight, weight_scale, block_size=32, weight_scale_2=weight_scale_2),
                     "mxfp8",
                 )
         if weight_scale.dtype == torch.float8_e4m3fn or r_last == s_last * 8:
-            return dequantize_nvfp4(weight, weight_scale, weight_scale_2), "nvfp4"
+            return (
+                dequantize_modelopt_nvfp4_3d(
+                    weight,
+                    weight_scale,
+                    outer_scale_denom,
+                    weight_amax=weight_amax,
+                    weight_scale_2=weight_scale_2,
+                ),
+                "nvfp4",
+            )
         if raw.ndim == weight_scale.ndim + 1 and r_last == 16:
             return dequantize_mxfp4(weight, weight_scale), "mxfp4"
         if r_last == s_last * 16:
@@ -810,6 +1002,86 @@ def dequantize_stream_tensor(
             )
 
     return weight.to(torch.float32), "dense"
+
+
+def dequantize_stream_tensor(
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor | None = None,
+    weight_scale_2: torch.Tensor | None = None,
+    weight_scale_inv: torch.Tensor | None = None,
+    *,
+    outer_scale_denom: torch.Tensor | None = None,
+    weight_amax: torch.Tensor | None = None,
+    fp8_block_size: tuple[int, int] = (128, 128),
+    device: str | torch.device | None = None,
+) -> tuple[torch.Tensor, str]:
+    """Dequantize an NVFP4, MXFP8, MXFP4, ModelOpt NVFP4, or block-scaled FP8 source tensor."""
+    if device is None:
+        return _dequantize_stream_tensor_core(
+            weight,
+            weight_scale=weight_scale,
+            weight_scale_2=weight_scale_2,
+            weight_scale_inv=weight_scale_inv,
+            outer_scale_denom=outer_scale_denom,
+            weight_amax=weight_amax,
+            fp8_block_size=fp8_block_size,
+        )
+
+    target_dev = torch.device(device)
+    if target_dev.type == "cuda":
+        est_bytes = _estimate_dequant_fp32_bytes(weight, weight_scale)
+        if est_bytes <= _MAX_GPU_DEQUANT_BYTES:
+            return _dequantize_stream_tensor_core(
+                weight.to(device=target_dev),
+                weight_scale=weight_scale.to(device=target_dev) if weight_scale is not None else None,
+                weight_scale_2=weight_scale_2.to(device=target_dev) if weight_scale_2 is not None else None,
+                weight_scale_inv=weight_scale_inv.to(device=target_dev) if weight_scale_inv is not None else None,
+                outer_scale_denom=outer_scale_denom.to(device=target_dev) if outer_scale_denom is not None else None,
+                weight_amax=weight_amax.to(device=target_dev) if weight_amax is not None else None,
+                fp8_block_size=fp8_block_size,
+            )
+        if weight.ndim == 3 and (weight_scale is not None or weight_scale_inv is not None):
+            n_exp = int(weight.shape[0])
+            per_exp = max(1, est_bytes // max(1, n_exp))
+            chunk_e = max(1, (256 * 1024 * 1024) // per_exp)
+            out_cpu: torch.Tensor | None = None
+            src_fmt = "dense"
+            for e0 in range(0, n_exp, chunk_e):
+                e1 = min(n_exp, e0 + chunk_e)
+                ws_c = _slice_scale_range(weight_scale, e0, e1, n_exp)
+                ws2_c = _slice_scale_range(weight_scale_2, e0, e1, n_exp)
+                wsi_c = _slice_scale_range(weight_scale_inv, e0, e1, n_exp)
+                osd_c = _slice_scale_range(outer_scale_denom, e0, e1, n_exp)
+                amx_c = _slice_scale_range(weight_amax, e0, e1, n_exp)
+                dec_c, src_fmt = _dequantize_stream_tensor_core(
+                    weight[e0:e1].to(device=target_dev),
+                    weight_scale=ws_c.to(device=target_dev) if ws_c is not None else None,
+                    weight_scale_2=ws2_c.to(device=target_dev) if ws2_c is not None else None,
+                    weight_scale_inv=wsi_c.to(device=target_dev) if wsi_c is not None else None,
+                    outer_scale_denom=osd_c.to(device=target_dev) if osd_c is not None else None,
+                    weight_amax=amx_c.to(device=target_dev) if amx_c is not None else None,
+                    fp8_block_size=fp8_block_size,
+                )
+                if out_cpu is None:
+                    out_cpu = torch.empty(
+                        (n_exp, dec_c.shape[1], dec_c.shape[2]),
+                        dtype=dec_c.dtype,
+                        device="cpu",
+                    )
+                out_cpu[e0:e1].copy_(dec_c.cpu())
+                del dec_c
+            assert out_cpu is not None
+            return out_cpu, src_fmt
+
+    return _dequantize_stream_tensor_core(
+        weight.to(device="cpu") if weight.device.type != "cpu" else weight,
+        weight_scale=weight_scale.to(device="cpu") if (weight_scale is not None and weight_scale.device.type != "cpu") else weight_scale,
+        weight_scale_2=weight_scale_2.to(device="cpu") if (weight_scale_2 is not None and weight_scale_2.device.type != "cpu") else weight_scale_2,
+        weight_scale_inv=weight_scale_inv.to(device="cpu") if (weight_scale_inv is not None and weight_scale_inv.device.type != "cpu") else weight_scale_inv,
+        outer_scale_denom=outer_scale_denom.to(device="cpu") if (outer_scale_denom is not None and outer_scale_denom.device.type != "cpu") else outer_scale_denom,
+        weight_amax=weight_amax.to(device="cpu") if (weight_amax is not None and weight_amax.device.type != "cpu") else weight_amax,
+        fp8_block_size=fp8_block_size,
+    )
 
 
 @dataclass(slots=True)
@@ -1486,12 +1758,107 @@ def _evict_shard_file(shard_path: Path, *, is_remote: bool) -> bool:
     return deleted
 
 
-def _quantize_int8_rowwise(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, int]:
-    w_f32 = tensor.detach().to(device="cpu", dtype=torch.float32)
+def _resolve_quant_device(quant_device: str | torch.device | None) -> torch.device:
+    if quant_device is None:
+        return torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+    return torch.device(quant_device)
+
+
+def _quantized_matrix_to_cpu(qm: QuantizedMatrix) -> QuantizedMatrix:
+    if (
+        qm.packed.device.type == "cpu"
+        and qm.tile_scales.device.type == "cpu"
+        and qm.lut_f32.device.type == "cpu"
+        and qm.lut_i8.device.type == "cpu"
+        and qm.lut_e2m5.device.type == "cpu"
+        and qm.signs_in.device.type == "cpu"
+    ):
+        return qm
+    return QuantizedMatrix(
+        out_features=qm.out_features,
+        in_features=qm.in_features,
+        padded_in=qm.padded_in,
+        bits=qm.bits,
+        trellis_depth=qm.trellis_depth,
+        a0=qm.a0,
+        a1=qm.a1,
+        i8_scale=qm.i8_scale,
+        packed=qm.packed.detach().cpu(),
+        tile_scales=qm.tile_scales.detach().cpu(),
+        lut_f32=qm.lut_f32.detach().cpu(),
+        lut_i8=qm.lut_i8.detach().cpu(),
+        lut_e2m5=qm.lut_e2m5.detach().cpu(),
+        signs_in=qm.signs_in.detach().cpu(),
+        role=qm.role,
+        codec=qm.codec,
+        subspace_dim=qm.subspace_dim,
+    )
+
+
+def _quantize_2d_on_device(
+    mat: torch.Tensor,
+    *,
+    bits: int,
+    trellis_depth: int,
+    mode: str,
+    seed: int,
+    role: str,
+    qdev: torch.device,
+) -> QuantizedMatrix:
+    if qdev.type == "cuda":
+        numel = int(mat.numel())
+        if mat.device == qdev:
+            w_in = mat if mat.dtype in (torch.float32, torch.bfloat16) else mat.to(torch.float32)
+        elif numel * 4 <= _MAX_GPU_QUANT_FP32_BYTES:
+            w_in = mat.to(device=qdev, dtype=torch.float32)
+        elif numel * 2 <= _MAX_GPU_QUANT_BF16_BYTES and mat.is_floating_point():
+            w_in = mat.to(device=qdev, dtype=torch.bfloat16)
+        else:
+            w_in = mat.detach().to(device="cpu")
+        with torch.cuda.device(qdev):
+            qm = quantize_matrix(
+                w_in,
+                bits=bits,
+                trellis_depth=trellis_depth,
+                mode=mode,
+                seed=seed,
+                role=role,
+            )
+        if w_in is not mat:
+            del w_in
+        return _quantized_matrix_to_cpu(qm)
+
+    w_in = mat.detach().to(device="cpu", dtype=torch.float32)
+    qm = quantize_matrix(
+        w_in,
+        bits=bits,
+        trellis_depth=trellis_depth,
+        mode=mode,
+        seed=seed,
+        role=role,
+    )
+    return _quantized_matrix_to_cpu(qm)
+
+
+def _quantize_int8_rowwise(
+    tensor: torch.Tensor,
+    *,
+    qdev: torch.device | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    use_gpu = (
+        qdev is not None
+        and qdev.type == "cuda"
+        and int(tensor.numel()) * 4 <= _MAX_GPU_DEQUANT_BYTES
+    )
+    work_dev = qdev if use_gpu else torch.device("cpu")
+    w_f32 = tensor.detach().to(device=work_dev, dtype=torch.float32)
     amax = w_f32.abs().amax(dim=1).clamp(min=1e-8)
     scales = amax / 127.0
     qw = torch.clamp(torch.round(w_f32 / scales.unsqueeze(1)), -127, 127).to(torch.int8)
-    return qw, scales, int(qw.numel() + scales.numel() * 4)
+    qw_cpu = qw.cpu()
+    sc_cpu = scales.cpu()
+    del w_f32, amax, scales, qw
+    return qw_cpu, sc_cpu, int(qw_cpu.numel() + sc_cpu.numel() * 4)
 
 
 def stream_quantize_hf_repo(
@@ -1507,6 +1874,8 @@ def stream_quantize_hf_repo(
     seed: int = 0,
     trellis_depth: int | None = None,
     drop_mtp: bool = False,
+    quant_device: str | torch.device | None = None,
+    skip_vision: bool = False,
     revision: str | None = None,
     token: str | None = None,
     cache_dir: str | Path | None = None,
@@ -1522,6 +1891,7 @@ def stream_quantize_hf_repo(
     """
     prof = get_quant_profile(profile)
     eff_depth = int(trellis_depth) if trellis_depth is not None else int(prof.trellis_depth)
+    qdev = _resolve_quant_device(quant_device)
 
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
@@ -1548,6 +1918,8 @@ def stream_quantize_hf_repo(
     max_layer_idx = -1
     for k in all_keys:
         if _is_companion_scale_key(k):
+            continue
+        if skip_vision and is_vision_tensor(k):
             continue
         l_idx = _extract_layer_index(k)
         if l_idx is not None and l_idx > max_layer_idx:
@@ -1583,6 +1955,7 @@ def stream_quantize_hf_repo(
     pending_experts: dict[tuple[int, int], dict[str, QuantizedMatrix]] = {}
     # Small staging cache for companion scale tensors that precede their weight shard.
     deferred_scales: dict[str, torch.Tensor] = {}
+    shared_scale_keys: set[str] = set()
 
     out_weight_map: dict[str, str] = {}
     quantized_layers_meta: dict[str, dict[str, object]] = {}
@@ -1629,7 +2002,6 @@ def stream_quantize_hf_repo(
     for shard_idx, shard_name in enumerate(ordered_shards):
         shard_path = fetch_shard(shard_name)
         shard_keys = shard_to_keys.get(shard_name, [])
-        shard_key_set = set(shard_keys)
 
         shard_qms: dict[str, QuantizedMatrix] = {}
         shard_extra: dict[str, torch.Tensor] = {}
@@ -1640,19 +2012,28 @@ def stream_quantize_hf_repo(
             available_in_shard = set(sf.keys())
             if not shard_keys:
                 shard_keys = list(sf.keys())
-                shard_key_set = available_in_shard
 
             # Stash companion scale tensors whose parent weight lives in a later shard.
             for k in shard_keys:
+                if skip_vision and is_vision_tensor(k):
+                    continue
                 if _is_companion_scale_key(k):
                     base_w = _parent_weight_key_for_scale(k)
-                    if base_w is not None and base_w not in available_in_shard and base_w in all_key_set:
-                        deferred_scales[k] = sf.get_tensor(k)
+                    if base_w is not None:
+                        if base_w not in available_in_shard and base_w in all_key_set:
+                            deferred_scales[k] = sf.get_tensor(k)
+                        elif base_w not in all_key_set and base_w.endswith(".weight"):
+                            shard_pref = base_w[: -len(".weight")] + ".shard_"
+                            if any(ak.startswith(shard_pref) for ak in all_key_set):
+                                deferred_scales[k] = sf.get_tensor(k)
+                                shared_scale_keys.add(k)
 
             consumed_scales: set[str] = set()
 
             for key in shard_keys:
                 if _is_companion_scale_key(key):
+                    continue
+                if skip_vision and is_vision_tensor(key):
                     continue
                 if drop_mtp and _is_mtp_tensor(key):
                     continue
@@ -1661,6 +2042,9 @@ def stream_quantize_hf_repo(
                 raw_t = sf.get_tensor(key)
 
                 ws_key, ws2_key, wsinv_key = _find_companion_scales(
+                    key, all_key_set, available_in_shard, deferred_scales
+                )
+                outer_denom_key, amax_key = _find_modelopt_outer_scales(
                     key, all_key_set, available_in_shard, deferred_scales
                 )
                 ws_t = _load_scale_tensor(
@@ -1672,7 +2056,13 @@ def stream_quantize_hf_repo(
                 wsinv_t = _load_scale_tensor(
                     wsinv_key, sf, available_in_shard, deferred_scales, weight_map, fetch_shard
                 )
-                for sk in (ws_key, ws2_key, wsinv_key):
+                outer_denom_t = _load_scale_tensor(
+                    outer_denom_key, sf, available_in_shard, deferred_scales, weight_map, fetch_shard
+                )
+                amax_t = _load_scale_tensor(
+                    amax_key, sf, available_in_shard, deferred_scales, weight_map, fetch_shard
+                )
+                for sk in (ws_key, ws2_key, wsinv_key, outer_denom_key, amax_key):
                     if sk is not None:
                         consumed_scales.add(sk)
 
@@ -1682,36 +2072,113 @@ def stream_quantize_hf_repo(
                 if prof.preserve_native_fp4_fp8 and is_native_quant:
                     shard_extra[key] = raw_t
                     out_weight_map[key] = out_shard_name
-                    if ws_t is not None and ws_key is not None:
-                        shard_extra[ws_key] = ws_t
-                        out_weight_map[ws_key] = out_shard_name
-                    if ws2_t is not None and ws2_key is not None:
-                        shard_extra[ws2_key] = ws2_t
-                        out_weight_map[ws2_key] = out_shard_name
-                    if wsinv_t is not None and wsinv_key is not None:
-                        shard_extra[wsinv_key] = wsinv_t
-                        out_weight_map[wsinv_key] = out_shard_name
-                    nbytes_native = (
-                        raw_t.numel() * raw_t.element_size()
-                        + (ws_t.numel() * ws_t.element_size() if ws_t is not None else 0)
-                        + (ws2_t.numel() * ws2_t.element_size() if ws2_t is not None else 0)
-                        + (wsinv_t.numel() * wsinv_t.element_size() if wsinv_t is not None else 0)
-                    )
+                    nbytes_native = raw_t.numel() * raw_t.element_size()
+                    for sk_name, sk_t in (
+                        (ws_key, ws_t),
+                        (ws2_key, ws2_t),
+                        (wsinv_key, wsinv_t),
+                        (outer_denom_key, outer_denom_t),
+                        (amax_key, amax_t),
+                    ):
+                        if sk_t is not None and sk_name is not None:
+                            shard_extra[sk_name] = sk_t
+                            out_weight_map[sk_name] = out_shard_name
+                            nbytes_native += sk_t.numel() * sk_t.element_size()
                     quantized_bytes += nbytes_native
                     original_bytes += nbytes_native * 2
-                    del raw_t, ws_t, ws2_t, wsinv_t
+                    del raw_t, ws_t, ws2_t, wsinv_t, outer_denom_t, amax_t
                     continue
+
+                is_ple_key = emit_engram_ngq2 and is_ple_or_engram_tensor(key)
+
+                # Per-expert streaming path for 3D routed stacks when writing experts.mate.
+                if emit_experts_mate and raw_t.ndim == 3 and not is_ple_key:
+                    layer_idx = _extract_layer_index(key)
+                    proj_kind = _extract_expert_proj_kind(key)
+                    if layer_idx is not None and proj_kind is not None:
+                        n_exp = int(raw_t.shape[0])
+                        w0, _ = dequantize_stream_tensor(
+                            raw_t[0],
+                            weight_scale=_slice_scale_for_expert(ws_t, 0, n_exp),
+                            weight_scale_2=_slice_scale_for_expert(ws2_t, 0, n_exp),
+                            weight_scale_inv=_slice_scale_for_expert(wsinv_t, 0, n_exp),
+                            outer_scale_denom=_slice_scale_for_expert(outer_denom_t, 0, n_exp),
+                            weight_amax=_slice_scale_for_expert(amax_t, 0, n_exp),
+                            fp8_block_size=fp8_block_size,
+                            device=qdev,
+                        )
+                        if w0.ndim == 2 and min(int(w0.shape[0]), int(w0.shape[1])) >= 64:
+                            exp_keys = [
+                                f"layers.{layer_idx}.experts.{e}.{proj_kind}" for e in range(n_exp)
+                            ]
+                            e_bits_map = assign_routed_expert_bits(
+                                exp_keys,
+                                prof,
+                                sensitivity_ranks=sensitivity_ranks,
+                                total_layers=total_layers,
+                            )
+                            for e in range(n_exp):
+                                if e == 0:
+                                    w_e = w0
+                                    w0 = None
+                                else:
+                                    w_e, _ = dequantize_stream_tensor(
+                                        raw_t[e],
+                                        weight_scale=_slice_scale_for_expert(ws_t, e, n_exp),
+                                        weight_scale_2=_slice_scale_for_expert(ws2_t, e, n_exp),
+                                        weight_scale_inv=_slice_scale_for_expert(wsinv_t, e, n_exp),
+                                        outer_scale_denom=_slice_scale_for_expert(
+                                            outer_denom_t, e, n_exp
+                                        ),
+                                        weight_amax=_slice_scale_for_expert(amax_t, e, n_exp),
+                                        fp8_block_size=fp8_block_size,
+                                        device=qdev,
+                                    )
+                                original_bytes += w_e.numel() * 2
+                                ebits = e_bits_map[exp_keys[e]]
+                                qm_e = _quantize_2d_on_device(
+                                    w_e,
+                                    bits=ebits,
+                                    trellis_depth=eff_depth,
+                                    mode=mode,
+                                    seed=seed + global_tensor_idx + e,
+                                    role="routed_expert",
+                                    qdev=qdev,
+                                )
+                                del w_e
+                                bit_histogram[ebits] = bit_histogram.get(ebits, 0) + 1
+                                by_role["routed_expert"] = by_role.get("routed_expert", 0) + 1
+                                layers_quantized += 1
+                                pending_experts.setdefault((layer_idx, e), {})[proj_kind] = qm_e
+                                _flush_expert_if_ready(layer_idx, e)
+                            del raw_t, ws_t, ws2_t, wsinv_t, outer_denom_t, amax_t
+                            continue
+                        del w0
+
+                if is_ple_key:
+                    dequant_dev: torch.device | None = torch.device("cpu")
+                elif is_native_quant or raw_t.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+                    dequant_dev = qdev
+                else:
+                    dequant_dev = None
 
                 tensor, _src_fmt = dequantize_stream_tensor(
                     raw_t,
                     weight_scale=ws_t,
                     weight_scale_2=ws2_t,
                     weight_scale_inv=wsinv_t,
+                    outer_scale_denom=outer_denom_t,
+                    weight_amax=amax_t,
                     fp8_block_size=fp8_block_size,
+                    device=dequant_dev,
                 )
-                del raw_t, ws_t, ws2_t, wsinv_t
+                del raw_t, ws_t, ws2_t, wsinv_t, outer_denom_t, amax_t
 
-                if emit_engram_ngq2 and is_ple_or_engram_tensor(key, tuple(tensor.shape)):
+                if (
+                    emit_engram_ngq2
+                    and tensor.is_floating_point()
+                    and is_ple_or_engram_tensor(key, tuple(tensor.shape))
+                ):
                     if ngq2_writer is None:
                         ngq2_writer = NGQ2SlabWriter(
                             out_root / "engram.ngq2",
@@ -1724,7 +2191,11 @@ def stream_quantize_hf_repo(
                     del tensor
                     continue
 
-                if tensor.ndim == 3 and min(tensor.shape[1], tensor.shape[2]) >= 64:
+                if (
+                    tensor.ndim == 3
+                    and tensor.is_floating_point()
+                    and min(tensor.shape[1], tensor.shape[2]) >= 64
+                ):
                     layer_idx = _extract_layer_index(key)
                     layer_name = key[:-7] if key.endswith(".weight") else key
                     n_exp, out_f, in_f = int(tensor.shape[0]), int(tensor.shape[1]), int(tensor.shape[2])
@@ -1741,13 +2212,14 @@ def stream_quantize_hf_repo(
                         )
                         for e in range(n_exp):
                             ebits = e_bits_map[exp_keys[e]]
-                            qm_e = quantize_matrix(
-                                tensor[e].to(torch.float32),
+                            qm_e = _quantize_2d_on_device(
+                                tensor[e],
                                 bits=ebits,
                                 trellis_depth=eff_depth,
                                 mode=mode,
                                 seed=seed + global_tensor_idx + e,
                                 role="routed_expert",
+                                qdev=qdev,
                             )
                             bit_histogram[ebits] = bit_histogram.get(ebits, 0) + 1
                             by_role["routed_expert"] = by_role.get("routed_expert", 0) + 1
@@ -1756,13 +2228,14 @@ def stream_quantize_hf_repo(
                             _flush_expert_if_ready(layer_idx, e)
                     else:
                         bits = routed_bits_map.get(key, prof.bits_for_layer_expert(layer_idx))
-                        qm = quantize_matrix(
-                            tensor.reshape(n_exp * out_f, in_f).to(torch.float32),
+                        qm = _quantize_2d_on_device(
+                            tensor.reshape(n_exp * out_f, in_f),
                             bits=bits,
                             trellis_depth=eff_depth,
                             mode=mode,
                             seed=seed + global_tensor_idx,
                             role="routed_expert",
+                            qdev=qdev,
                         )
                         shard_qms[layer_name] = qm
                         shard_moe_3d_shapes[layer_name] = [n_exp, out_f, in_f]
@@ -1782,16 +2255,21 @@ def stream_quantize_hf_repo(
                     del tensor
                     continue
 
-                if tensor.ndim != 2 or min(tensor.shape) < 64 or is_controller_or_norm_tensor(key):
+                if (
+                    tensor.ndim != 2
+                    or not tensor.is_floating_point()
+                    or min(tensor.shape) < 64
+                    or is_controller_or_norm_tensor(key)
+                ):
                     if tensor.is_floating_point():
                         target_dt = (
                             torch.float32
                             if prof.controller_dtype == "float32"
                             else torch.bfloat16
                         )
-                        saved_t = tensor.to(target_dt)
+                        saved_t = tensor.detach().to(device="cpu", dtype=target_dt)
                     else:
-                        saved_t = tensor
+                        saved_t = tensor.detach().cpu()
                     shard_extra[key] = saved_t
                     out_weight_map[key] = out_shard_name
                     quantized_bytes += saved_t.numel() * saved_t.element_size()
@@ -1809,12 +2287,16 @@ def stream_quantize_hf_repo(
                     layer_name = key[:-7] if key.endswith(".weight") else key
                     original_bytes += tensor.numel() * 2
                     if target_bits >= 16:
-                        saved_t = tensor.to(torch.bfloat16) if tensor.is_floating_point() else tensor
+                        saved_t = (
+                            tensor.detach().to(device="cpu", dtype=torch.bfloat16)
+                            if tensor.is_floating_point()
+                            else tensor.detach().cpu()
+                        )
                         shard_extra[key] = saved_t
                         out_weight_map[key] = out_shard_name
                         quantized_bytes += saved_t.numel() * saved_t.element_size()
                     elif target_bits == 8:
-                        qw, sc, q_b = _quantize_int8_rowwise(tensor)
+                        qw, sc, q_b = _quantize_int8_rowwise(tensor, qdev=qdev)
                         shard_extra[f"{layer_name}.int8_qweight"] = qw
                         shard_extra[f"{layer_name}.int8_scales"] = sc
                         out_weight_map[f"{layer_name}.int8_qweight"] = out_shard_name
@@ -1824,13 +2306,14 @@ def stream_quantize_hf_repo(
                         by_role["head"] = by_role.get("head", 0) + 1
                         bit_histogram[8] = bit_histogram.get(8, 0) + 1
                     else:
-                        qm = quantize_matrix(
-                            tensor.to(torch.float32),
+                        qm = _quantize_2d_on_device(
+                            tensor,
                             bits=target_bits,
                             trellis_depth=eff_depth,
                             mode=mode,
                             seed=seed + global_tensor_idx,
                             role="head",
+                            qdev=qdev,
                         )
                         shard_qms[layer_name] = qm
                         out_weight_map[layer_name] = out_shard_name
@@ -1850,7 +2333,11 @@ def stream_quantize_hf_repo(
                     continue
 
                 if _is_preserved_head(key, role):
-                    saved_t = tensor.to(torch.bfloat16) if tensor.is_floating_point() else tensor
+                    saved_t = (
+                        tensor.detach().to(device="cpu", dtype=torch.bfloat16)
+                        if tensor.is_floating_point()
+                        else tensor.detach().cpu()
+                    )
                     shard_extra[key] = saved_t
                     out_weight_map[key] = out_shard_name
                     quantized_bytes += saved_t.numel() * saved_t.element_size()
@@ -1871,7 +2358,11 @@ def stream_quantize_hf_repo(
                     bits = prof.dense_bits
 
                 if bits >= 16:
-                    saved_t = tensor.to(torch.bfloat16) if tensor.is_floating_point() else tensor
+                    saved_t = (
+                        tensor.detach().to(device="cpu", dtype=torch.bfloat16)
+                        if tensor.is_floating_point()
+                        else tensor.detach().cpu()
+                    )
                     shard_extra[key] = saved_t
                     out_weight_map[key] = out_shard_name
                     quantized_bytes += saved_t.numel() * saved_t.element_size()
@@ -1879,7 +2370,7 @@ def stream_quantize_hf_repo(
                     continue
 
                 if bits == 8:
-                    qw, sc, q_b = _quantize_int8_rowwise(tensor)
+                    qw, sc, q_b = _quantize_int8_rowwise(tensor, qdev=qdev)
                     shard_extra[f"{layer_name}.int8_qweight"] = qw
                     shard_extra[f"{layer_name}.int8_scales"] = sc
                     out_weight_map[f"{layer_name}.int8_qweight"] = out_shard_name
@@ -1891,13 +2382,14 @@ def stream_quantize_hf_repo(
                     del tensor
                     continue
 
-                qm = quantize_matrix(
-                    tensor.to(torch.float32),
+                qm = _quantize_2d_on_device(
+                    tensor,
                     bits=bits,
                     trellis_depth=eff_depth,
                     mode=mode,
                     seed=seed + global_tensor_idx,
                     role=role,
+                    qdev=qdev,
                 )
                 del tensor
 
@@ -1931,7 +2423,8 @@ def stream_quantize_hf_repo(
                     }
 
             for sk in consumed_scales:
-                deferred_scales.pop(sk, None)
+                if sk not in shared_scale_keys:
+                    deferred_scales.pop(sk, None)
 
         if shard_qms or shard_extra:
             shard_meta: dict[str, object] = {
@@ -1957,6 +2450,8 @@ def stream_quantize_hf_repo(
                 shards_deleted += 1
 
         gc.collect()
+        if qdev.type == "cuda":
+            torch.cuda.empty_cache()
 
     # Flush any partial routed experts remaining across shards.
     for l_idx, e_idx in sorted(list(pending_experts.keys())):
@@ -2053,6 +2548,18 @@ def _parent_weight_key_for_scale(scale_key: str) -> str | None:
         return scale_key[: -len(".weight_scale_inv")] + ".weight"
     if scale_key.endswith(".weight_scale"):
         return scale_key[: -len(".weight_scale")] + ".weight"
+    if scale_key.endswith("_weight_scale_2"):
+        return scale_key[: -len("_scale_2")]
+    if scale_key.endswith("_weight_scale"):
+        return scale_key[: -len("_scale")]
+    if scale_key.endswith("_outer_scale_denominator"):
+        return scale_key[: -len("_outer_scale_denominator")]
+    if scale_key.endswith(".outer_scale_denominator"):
+        return scale_key[: -len(".outer_scale_denominator")] + ".weight"
+    if scale_key.endswith("_amax"):
+        return scale_key[: -len("_amax")]
+    if scale_key.endswith(".amax"):
+        return scale_key[: -len(".amax")] + ".weight"
     if scale_key.endswith("_scale_inv"):
         return scale_key[: -len("_scale_inv")]
     if scale_key.endswith(".scales"):
@@ -2080,6 +2587,12 @@ def _find_companion_scales(
         ws2 = f"{base}.weight_scale_2"
         if _has(ws):
             return ws, (ws2 if _has(ws2) else None), None
+        if _SHARD_SUFFIX_RE.search(base):
+            shared_base = _SHARD_SUFFIX_RE.sub("", base)
+            shared_ws = f"{shared_base}.weight_scale"
+            shared_ws2 = f"{shared_base}.weight_scale_2"
+            if _has(shared_ws):
+                return shared_ws, (shared_ws2 if _has(shared_ws2) else None), None
         sc = f"{base}.scales"
         if _has(sc) and not _has(f"{base}.biases"):
             return sc, None, None
@@ -2095,7 +2608,41 @@ def _find_companion_scales(
         ws_inv = f"{key}_scale_inv"
         if _has(ws_inv):
             return None, None, ws_inv
+        ws = f"{key}_scale"
+        ws2 = f"{key}_scale_2"
+        if _has(ws):
+            return ws, (ws2 if _has(ws2) else None), None
     return None, None, None
+
+
+def _find_modelopt_outer_scales(
+    key: str,
+    all_keys: set[str],
+    shard_keys: set[str],
+    deferred: dict[str, torch.Tensor],
+) -> tuple[str | None, str | None]:
+    def _has(k: str) -> bool:
+        return k in shard_keys or k in deferred or k in all_keys
+
+    outer_denom_key: str | None = None
+    amax_key: str | None = None
+
+    cands_denom = [f"{key}_outer_scale_denominator"]
+    cands_amax = [f"{key}_amax"]
+    if key.endswith(".weight"):
+        base = key[: -len(".weight")]
+        cands_denom.append(f"{base}.outer_scale_denominator")
+        cands_amax.append(f"{base}.amax")
+
+    for cand in cands_denom:
+        if _has(cand):
+            outer_denom_key = cand
+            break
+    for cand in cands_amax:
+        if _has(cand):
+            amax_key = cand
+            break
+    return outer_denom_key, amax_key
 
 
 def _load_scale_tensor(

@@ -20,6 +20,7 @@ from mate.gguf_import import (
     quantize_gguf_to_mate,
     write_minimal_gguf,
 )
+from mate.hybrid_decode import LoopExecutionConfig
 from mate.mlx_import import FP4_E2M1_VALUES, pack_fp4_e2m1_nibbles
 from mate.moe import RoleQuantPolicy
 from mate.quantize import dequantize_matrix, load_checkpoint
@@ -28,12 +29,19 @@ from mate.stream_quant import (
     NGQ2_ALIGNMENT,
     NGQ2SlabWriter,
     QUANT_PROFILES,
+    _find_companion_scales,
+    _find_modelopt_outer_scales,
+    _is_companion_scale_key,
+    _parent_weight_key_for_scale,
     assign_routed_expert_bits,
     decode_ngq2_table,
+    dequantize_modelopt_nvfp4_3d,
     dequantize_mxfp8,
     dequantize_stream_tensor,
     estimate_profile_byte_budget,
     get_quant_profile,
+    is_ple_or_engram_tensor,
+    is_vision_tensor,
     list_quant_profiles,
     read_expert_record_header,
     read_experts_mate_index,
@@ -591,3 +599,289 @@ def test_gguf_architecture_recognition_and_name_mapping_for_frontier_models(tmp_
     assert "model.layers.6.loop_controllers.2.q.f_down.weight" in extra
     assert "model.layers.6.block_attn_res.query_weight" in extra
     assert "model.embed_tokens.weight" in extra
+
+
+def test_stream_quantize_skip_vision_and_cpu_quant_device(tmp_path: Path):
+    torch.manual_seed(42)
+    src_dir = tmp_path / "vlm_src"
+    src_dir.mkdir()
+    out_skip = tmp_path / "vlm_out_skip"
+    out_keep = tmp_path / "vlm_out_keep"
+
+    assert is_vision_tensor("model.visual.blocks.0.attn.qkv.weight")
+    assert is_vision_tensor("vit.encoder.layer.0.mlp.fc1.weight")
+    assert is_vision_tensor("vision_tower.vision_model.patch_embed.weight")
+    assert not is_vision_tensor("model.language_model.layers.0.self_attn.q_proj.weight")
+
+    tensors = {
+        "model.language_model.layers.0.self_attn.q_proj.weight": (
+            torch.randn((128, 128)) * 0.05
+        ).to(torch.bfloat16),
+        "model.visual.blocks.0.attn.qkv.weight": (torch.randn((128, 128)) * 0.05).to(torch.bfloat16),
+        "vit.encoder.layers.0.fc1.weight": (torch.randn((128, 128)) * 0.05).to(torch.bfloat16),
+        "vision_tower.proj.weight": (torch.randn((128, 128)) * 0.05).to(torch.bfloat16),
+    }
+    save_file(tensors, str(src_dir / "model.safetensors"))
+
+    rep_skip = stream_quantize_hf_repo(
+        src_dir,
+        out_skip,
+        profile="mixed_234_moe",
+        trellis_depth=8,
+        quant_device="cpu",
+        skip_vision=True,
+        seed=1,
+    )
+    qms_skip, extra_skip, _ = load_checkpoint(out_skip / rep_skip.output_shards[0])
+    assert "model.language_model.layers.0.self_attn.q_proj" in qms_skip
+    assert not any("visual" in k or "vit." in k or "vision_tower" in k for k in qms_skip)
+    assert not any("visual" in k or "vit." in k or "vision_tower" in k for k in extra_skip)
+    assert qms_skip["model.language_model.layers.0.self_attn.q_proj"].packed.device.type == "cpu"
+
+    rep_keep = stream_quantize_hf_repo(
+        src_dir,
+        out_keep,
+        profile="mixed_234_moe",
+        trellis_depth=8,
+        quant_device="cpu",
+        skip_vision=False,
+        seed=1,
+    )
+    qms_keep, extra_keep, _ = load_checkpoint(out_keep / rep_keep.output_shards[0])
+    all_keep = set(qms_keep.keys()) | set(extra_keep.keys())
+    assert any("model.visual." in k for k in all_keep)
+    assert any("vit." in k for k in all_keep)
+
+
+def test_frontier_hf_schemas_qwen38_hy4_and_inkling_modelopt(tmp_path: Path):
+    torch.manual_seed(101)
+
+    qwen_ple_key = "model.language_model.layers.0.ple.ple_embedding.ngram_embedding.shard_0.weight"
+    qwen_ple_scale_key = "model.language_model.layers.0.ple.ple_embedding.ngram_embedding.weight_scale"
+    hy4_engram_key = "model.layers.0.engram_layer.multi_head_embedding.embedding.weight"
+    assert is_ple_or_engram_tensor(qwen_ple_key, (64, 256))
+    assert not is_ple_or_engram_tensor(qwen_ple_scale_key, (64, 256))
+    assert is_ple_or_engram_tensor(hy4_engram_key, (64, 256))
+
+    hy4_gu_key = "model.layers.0.mlp.experts.gate_up_proj"
+    hy4_gu_sc_key = "model.layers.0.mlp.experts.gate_up_proj_scale_inv"
+    hy4_dn_key = "model.layers.0.mlp.experts.down_proj"
+    hy4_dn_sc_key = "model.layers.0.mlp.experts.down_proj_scale_inv"
+    assert _is_companion_scale_key(hy4_gu_sc_key)
+    assert _parent_weight_key_for_scale(hy4_gu_sc_key) == hy4_gu_key
+    assert _find_companion_scales(
+        hy4_gu_key, {hy4_gu_key, hy4_gu_sc_key}, {hy4_gu_key, hy4_gu_sc_key}, {}
+    ) == (None, None, hy4_gu_sc_key)
+
+    ink_w13 = "model.llm.layers.0.mlp.experts.w13_weight"
+    ink_w13_sc = "model.llm.layers.0.mlp.experts.w13_weight_scale"
+    ink_w13_amax = "model.llm.layers.0.mlp.experts.w13_weight_amax"
+    ink_w13_osd = "model.llm.layers.0.mlp.experts.w13_weight_outer_scale_denominator"
+    assert _is_companion_scale_key(ink_w13_sc)
+    assert _is_companion_scale_key(ink_w13_amax)
+    assert _is_companion_scale_key(ink_w13_osd)
+    assert not _is_companion_scale_key(ink_w13)
+    assert _parent_weight_key_for_scale(ink_w13_sc) == ink_w13
+    assert _parent_weight_key_for_scale(ink_w13_amax) == ink_w13
+    assert _parent_weight_key_for_scale(ink_w13_osd) == ink_w13
+    ink_keys = {ink_w13, ink_w13_sc, ink_w13_amax, ink_w13_osd}
+    assert _find_companion_scales(ink_w13, ink_keys, ink_keys, {}) == (ink_w13_sc, None, None)
+    assert _find_modelopt_outer_scales(ink_w13, ink_keys, ink_keys, {}) == (ink_w13_osd, ink_w13_amax)
+
+    # 3D FP8 block-scaled dequantization (Hy4-Flash layout).
+    w_fp8_ref = torch.randn((2, 128, 128), dtype=torch.float32) * 0.25
+    sc_inv_3d = torch.tensor([[[0.5]], [[0.25]]], dtype=torch.float32)
+    w_fp8_q = (w_fp8_ref / sc_inv_3d).to(torch.float8_e4m3fn)
+    w_fp8_rec, fmt_fp8 = dequantize_stream_tensor(w_fp8_q, weight_scale_inv=sc_inv_3d)
+    assert fmt_fp8 == "fp8"
+    assert w_fp8_rec.shape == (2, 128, 128)
+    cos_fp8 = float(
+        torch.nn.functional.cosine_similarity(w_fp8_ref.reshape(1, -1), w_fp8_rec.reshape(1, -1))
+    )
+    assert cos_fp8 > 0.995
+
+    # 3D ModelOpt NVFP4 dequantization (Inkling-2-Mini layout).
+    w_nv3d_ref = torch.randn((2, 128, 128), dtype=torch.float32) * 0.4
+    packed_list, scale_list, denom_list = [], [], []
+    for e in range(2):
+        p_e, s_e, s2_e = _encode_synthetic_nvfp4(w_nv3d_ref[e])
+        packed_list.append(p_e)
+        scale_list.append(s_e)
+        denom_list.append(1.0 / s2_e)
+    w_nv3d_u8 = torch.stack(packed_list, dim=0)
+    w_nv3d_sc = torch.stack(scale_list, dim=0)
+    w_nv3d_osd = torch.stack(denom_list, dim=0)
+    w_nv3d_amax = w_nv3d_ref.abs().amax(dim=(1, 2))
+
+    rec_osd = dequantize_modelopt_nvfp4_3d(w_nv3d_u8, w_nv3d_sc, w_nv3d_osd)
+    assert rec_osd.shape == (2, 128, 128)
+    cos_osd = float(
+        torch.nn.functional.cosine_similarity(w_nv3d_ref.reshape(1, -1), rec_osd.reshape(1, -1))
+    )
+    assert cos_osd > 0.97
+
+    rec_2d = dequantize_modelopt_nvfp4_3d(w_nv3d_u8[0], w_nv3d_sc[0], w_nv3d_osd[0])
+    assert torch.allclose(rec_2d, rec_osd[0], atol=1e-6)
+
+    rec_stream, fmt_nv3d = dequantize_stream_tensor(
+        w_nv3d_u8,
+        weight_scale=w_nv3d_sc,
+        outer_scale_denom=w_nv3d_osd,
+        weight_amax=w_nv3d_amax,
+    )
+    assert fmt_nv3d == "nvfp4"
+    assert torch.allclose(rec_stream, rec_osd, atol=1e-6)
+
+    # End-to-end streaming quantization covering Qwen3.8 PLE shard + NVFP4, Hy4 3D FP8 + Engram, and Inkling 3D NVFP4.
+    src_dir = tmp_path / "frontier_src"
+    src_dir.mkdir()
+    out_dir = tmp_path / "frontier_out"
+
+    qwen_g_p, qwen_g_s, qwen_g_s2 = _encode_synthetic_nvfp4(torch.randn((128, 128)) * 0.1)
+    ple_shard_f32 = torch.randn((64, 256), dtype=torch.float32) * 0.2
+    ple_scale = torch.tensor(0.01, dtype=torch.float32)
+    ple_shard_i8 = torch.clamp(torch.round(ple_shard_f32 / ple_scale), -127, 127).to(torch.int8)
+    hy4_engram_tbl = (torch.randn((64, 256)) * 0.2).to(torch.bfloat16)
+    hy4_lookup_idx = torch.randint(0, 64, (64, 64), dtype=torch.int32)
+
+    w_dn_fp8_ref = torch.randn((2, 128, 128), dtype=torch.float32) * 0.25
+    w_dn_fp8_q = (w_dn_fp8_ref / sc_inv_3d).to(torch.float8_e4m3fn)
+
+    w2_packed, w2_scale, w2_denom = [], [], []
+    for e in range(2):
+        p_e, s_e, s2_e = _encode_synthetic_nvfp4(torch.randn((128, 128)) * 0.2)
+        w2_packed.append(p_e)
+        w2_scale.append(s_e)
+        w2_denom.append(1.0 / s2_e)
+
+    save_file(
+        {
+            qwen_ple_key: ple_shard_i8,
+            qwen_ple_scale_key: ple_scale,
+            "model.language_model.layers.0.mlp.experts.0.gate_proj.weight": qwen_g_p,
+            "model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale": qwen_g_s,
+            "model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale_2": qwen_g_s2,
+            "model.language_model.layers.0.mlp.experts.0.gate_proj.input_scale": torch.tensor(1.0),
+            hy4_engram_key: hy4_engram_tbl,
+            "model.layers.0.engram_layer.lookup_table": hy4_lookup_idx,
+            hy4_gu_key: w_fp8_q,
+            hy4_gu_sc_key: sc_inv_3d,
+            hy4_dn_key: w_dn_fp8_q,
+            hy4_dn_sc_key: sc_inv_3d.clone(),
+            ink_w13: w_nv3d_u8,
+            ink_w13_sc: w_nv3d_sc,
+            ink_w13_amax: w_nv3d_amax,
+            ink_w13_osd: w_nv3d_osd,
+            "model.llm.layers.0.mlp.experts.w2_weight": torch.stack(w2_packed, dim=0),
+            "model.llm.layers.0.mlp.experts.w2_weight_scale": torch.stack(w2_scale, dim=0),
+            "model.llm.layers.0.mlp.experts.w2_weight_amax": w_nv3d_amax.clone(),
+            "model.llm.layers.0.mlp.experts.w2_weight_outer_scale_denominator": torch.stack(w2_denom, dim=0),
+        },
+        str(src_dir / "model.safetensors"),
+    )
+
+    rep = stream_quantize_hf_repo(
+        src_dir,
+        out_dir,
+        profile="mixed_234_moe",
+        emit_experts_mate=False,
+        emit_engram_ngq2=True,
+        trellis_depth=8,
+        quant_device="cpu",
+        seed=11,
+    )
+    assert rep.engram_tables_written == 2
+    assert rep.engram_ngq2_path is not None
+    ngq2_idx = read_ngq2_index(rep.engram_ngq2_path)
+    table_names = {t["name"] for t in ngq2_idx["tables"]}  # type: ignore[union-attr]
+    assert table_names == {qwen_ple_key, hy4_engram_key}
+
+    qms, extra, shard_meta = load_checkpoint(out_dir / rep.output_shards[0])
+    assert "model.language_model.layers.0.mlp.experts.0.gate_proj" in qms
+    assert hy4_gu_key in qms
+    assert hy4_dn_key in qms
+    assert ink_w13 in qms
+    assert "model.llm.layers.0.mlp.experts.w2_weight" in qms
+    assert shard_meta["moe_3d_shapes"][hy4_gu_key] == [2, 128, 128]  # type: ignore[index]
+    assert shard_meta["moe_3d_shapes"][ink_w13] == [2, 128, 128]  # type: ignore[index]
+    # Companion metadata keys must never be emitted as standalone weights.
+    assert ink_w13_amax not in extra and ink_w13_osd not in extra and hy4_gu_sc_key not in extra
+    # Integer lookup_table stays preserved losslessly in extra.
+    assert torch.equal(extra["model.layers.0.engram_layer.lookup_table"], hy4_lookup_idx)
+
+    # Verify per-expert 3D streaming fast path into experts.mate for ModelOpt w13_weight/w2_weight.
+    ink_only_dir = tmp_path / "inkling_3d_src"
+    ink_only_dir.mkdir()
+    save_file(
+        {
+            ink_w13: w_nv3d_u8,
+            ink_w13_sc: w_nv3d_sc,
+            ink_w13_amax: w_nv3d_amax,
+            ink_w13_osd: w_nv3d_osd,
+            "model.llm.layers.0.mlp.experts.w2_weight": torch.stack(w2_packed, dim=0),
+            "model.llm.layers.0.mlp.experts.w2_weight_scale": torch.stack(w2_scale, dim=0),
+            "model.llm.layers.0.mlp.experts.w2_weight_amax": w_nv3d_amax.clone(),
+            "model.llm.layers.0.mlp.experts.w2_weight_outer_scale_denominator": torch.stack(w2_denom, dim=0),
+        },
+        str(ink_only_dir / "model.safetensors"),
+    )
+    rep_mate = stream_quantize_hf_repo(
+        ink_only_dir,
+        tmp_path / "inkling_3d_mate_out",
+        profile="inkling_l4_8gb",
+        emit_experts_mate=True,
+        emit_engram_ngq2=False,
+        trellis_depth=8,
+        quant_device="cpu",
+        seed=13,
+    )
+    assert rep_mate.experts_written == 2
+    assert rep_mate.experts_mate_path is not None and rep_mate.experts_mate_path.is_file()
+    exp_idx = read_experts_mate_index(rep_mate.experts_mate_path)
+    assert exp_idx["num_records"] == 2
+    for rec in exp_idx["records"]:  # type: ignore[union-attr]
+        hdr = read_expert_record_header(rep_mate.experts_mate_path, rec["offset"])
+        assert hdr["gate_packed_bytes"] > 0
+        assert hdr["down_packed_bytes"] > 0
+        assert (hdr["flags"] & 0x8) == 0x8
+
+
+def test_loop_execution_config_from_real_inkling2_mini_text_config():
+    text_config = {
+        "loop_config": {
+            "core_start": 6,
+            "core_end": 18,
+            "num_passes": 3,
+            "gate_rank": 64,
+            "is_varloop": False,
+        },
+        "d_rel": 16,
+        "rel_extent": 1024,
+        "rel_l2_clip_threshold": 8.0,
+        "qk_l2_clip_threshold": 22.6274,
+        "log_scaling_alpha": 0.1,
+        "log_scaling_n_floor": 8192,
+        "sconv_kernel_size": 4,
+        "n_layers_per_attn_res_block": 6,
+    }
+    lc = LoopExecutionConfig.from_model_config(text_config, num_layers=24)
+    assert lc is not None
+    assert lc.core_start == 6
+    assert lc.core_end == 18
+    assert lc.num_passes == 3
+    assert lc.total_visits(24) == 48
+    assert lc.gate_rank == 64
+    assert lc.block_size == 6
+    assert lc.use_d_rel is True
+    assert lc.d_rel == 16
+    assert lc.rel_extent == 1024
+    assert lc.rel_l2_clip == pytest.approx(8.0)
+    assert lc.qk_l2_clip == pytest.approx(22.6274)
+    assert lc.log_scale_alpha == pytest.approx(0.1)
+    assert lc.log_scale_n_floor == 8192
+    assert lc.no_rope is True
+    assert lc.use_sconv is True
+
+    lc_nested = LoopExecutionConfig.from_model_config({"text_config": text_config}, num_layers=24)
+    assert lc_nested == lc
+
