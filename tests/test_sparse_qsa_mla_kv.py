@@ -696,3 +696,83 @@ def test_cuda_tu_ascii_and_exports() -> None:
 
     # Verify has_sparse_kv_ops returns a clean bool without throwing on CPU-only environments.
     assert isinstance(has_sparse_kv_ops(), bool)
+
+
+def test_sparse_kv_partial_page_crop_and_causal_verify_boundary() -> None:
+    """Partial-page crop and multi-query verify across a page boundary match sequential M=1."""
+    torch.manual_seed(2026)
+    page_size = 4
+    n_tok = 36
+
+    # 1. SparseR4KVCache: write 32 tokens, write 3 drafts [32,33,34], crop to 33, overwrite [33,34,35].
+    c_seq = SparseR4KVCache(
+        num_layers=1, n_kv_heads=2, head_dim=32, max_seq_len=64,
+        page_size=page_size, h_idx_k=1, d_idx=16,
+        top_k_blocks=6, n_sink_blocks=1, n_local_blocks=2, device="cpu",
+    )
+    c_spec = SparseR4KVCache(
+        num_layers=1, n_kv_heads=2, head_dim=32, max_seq_len=64,
+        page_size=page_size, h_idx_k=1, d_idx=16,
+        top_k_blocks=6, n_sink_blocks=1, n_local_blocks=2, device="cpu",
+    )
+    k_all = torch.randn((1, 2, n_tok, 32), dtype=torch.float32)
+    v_all = torch.randn((1, 2, n_tok, 32), dtype=torch.float32)
+    k_rej = torch.randn((1, 2, 2, 32), dtype=torch.float32) * 5.0
+    v_rej = torch.randn((1, 2, 2, 32), dtype=torch.float32) * 5.0
+
+    c_seq.write_range(0, k_all[:, :, :35], v_all[:, :, :35], start_pos=0)
+    c_spec.write_range(0, k_all[:, :, :32], v_all[:, :, :32], start_pos=0)
+    c_spec.write_range(
+        0,
+        torch.cat([k_all[:, :, 32:33], k_rej], dim=2),
+        torch.cat([v_all[:, :, 32:33], v_rej], dim=2),
+        start_pos=32,
+    )
+    c_spec.crop(33)
+    c_spec.write_range(0, k_all[:, :, 33:35], v_all[:, :, 33:35], start_pos=33)
+    assert torch.equal(c_seq.k_blk_summary[0][0, :9], c_spec.k_blk_summary[0][0, :9])
+
+    # Cross page boundary [30, 31, 32] (blocks 7 and 8): query at pos 30 must match seq_len=31.
+    q_idx = torch.randn((1, 3, 2, 16), dtype=torch.float32)
+    q_pos = torch.tensor([30, 31, 32], dtype=torch.int32)
+    sel_multi, _ = c_spec.select_blocks(0, q_idx, q_pos=q_pos)
+    for qi, p in enumerate((30, 31, 32)):
+        sel_one, _ = c_spec.select_blocks(0, q_idx[:, qi : qi + 1], q_pos=torch.tensor([p], dtype=torch.int32))
+        assert torch.equal(sel_multi[:, qi : qi + 1], sel_one)
+
+    # 2. MLALatentFP4Cache: same partial-page crop + page-boundary check.
+    m_seq = MLALatentFP4Cache(
+        num_layers=1, d_c=32, d_rope=16, max_seq_len=64,
+        page_size=page_size, top_k_blocks=6, n_sink_blocks=1, n_local_blocks=2, device="cpu",
+    )
+    m_spec = MLALatentFP4Cache(
+        num_layers=1, d_c=32, d_rope=16, max_seq_len=64,
+        page_size=page_size, top_k_blocks=6, n_sink_blocks=1, n_local_blocks=2, device="cpu",
+    )
+    c_all = torch.randn((1, n_tok, 32), dtype=torch.float32)
+    pe_all = torch.randn((1, n_tok, 16), dtype=torch.float32)
+    c_rej = torch.randn((1, 2, 32), dtype=torch.float32) * 5.0
+    pe_rej = torch.randn((1, 2, 16), dtype=torch.float32) * 5.0
+
+    m_seq.write_range(0, c_all[:, :35], pe_all[:, :35], start_pos=0)
+    m_spec.write_range(0, c_all[:, :32], pe_all[:, :32], start_pos=0)
+    m_spec.write_range(
+        0,
+        torch.cat([c_all[:, 32:33], c_rej], dim=1),
+        torch.cat([pe_all[:, 32:33], pe_rej], dim=1),
+        start_pos=32,
+    )
+    m_spec.crop(33)
+    m_spec.write_range(0, c_all[:, 33:35], pe_all[:, 33:35], start_pos=33)
+    assert torch.equal(m_seq.k_pool_summary[0][0, :9], m_spec.k_pool_summary[0][0, :9])
+
+    mq_idx = torch.randn((1, 3, 1, 32), dtype=torch.float32)
+    mq_pe = torch.randn((1, 3, 1, 16), dtype=torch.float32)
+    msel_multi, _ = m_spec.select_blocks(0, mq_idx, q_pe_idx=mq_pe, q_pos=q_pos)
+    for qi, p in enumerate((30, 31, 32)):
+        msel_one, _ = m_spec.select_blocks(
+            0, mq_idx[:, qi : qi + 1], q_pe_idx=mq_pe[:, qi : qi + 1],
+            q_pos=torch.tensor([p], dtype=torch.int32),
+        )
+        assert torch.equal(msel_multi[:, qi : qi + 1], msel_one)
+

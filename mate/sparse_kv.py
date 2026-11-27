@@ -252,6 +252,9 @@ class SparseR4KVCache:
         )
         self.last_staged_block_count: int = 0
         self.last_staged_bytes: int = 0
+        # Exact per-slot indexer keys for recent tail blocks so speculative crop/overwrite
+        # recomputes partial-page summaries without drift.
+        self._tail_k_idx: dict[tuple[int, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
 
     def _init_staging_slab(self, cap_blocks: int) -> None:
         self.max_staging_blocks = int(cap_blocks)
@@ -327,6 +330,7 @@ class SparseR4KVCache:
             self.cached_block_indices[idx] = None
         self.last_staged_block_count = 0
         self.last_staged_bytes = 0
+        self._tail_k_idx.clear()
 
     def crop(self, new_len: int, seq_id: int = 0) -> None:
         cur_len = int(self.seq_lens[seq_id].item())
@@ -343,10 +347,32 @@ class SparseR4KVCache:
             del cur[keep_blocks:]
             self.block_table[seq_id, keep_blocks : keep_blocks + len(released)] = -1
             self._free_blocks.extend(reversed(released))
+        partial_rem = target % self.page_size
+        partial_blk = target // self.page_size
         for idx in range(self.num_layers):
             if keep_blocks < self.max_blocks_per_seq:
                 self.k_blk_summary[idx][seq_id, keep_blocks:].zero_()
                 self._blk_tok_counts[idx][seq_id, keep_blocks:].zero_()
+            stale_keys = [
+                k for k in self._tail_k_idx
+                if k[0] == idx and k[1] == seq_id and k[2] >= keep_blocks
+            ]
+            for k in stale_keys:
+                del self._tail_k_idx[k]
+            if partial_rem > 0:
+                entry = self._tail_k_idx.get((idx, seq_id, partial_blk))
+                if entry is not None:
+                    buf, valid = entry
+                    valid[partial_rem:] = False
+                    buf[partial_rem:].zero_()
+                    cnt = int(valid.sum().item())
+                    if cnt > 0:
+                        self.k_blk_summary[idx][seq_id, partial_blk] = (
+                            buf[valid].sum(dim=0) / float(cnt)
+                        ).to(self.summary_dtype)
+                    else:
+                        self.k_blk_summary[idx][seq_id, partial_blk].zero_()
+                    self._blk_tok_counts[idx][seq_id, partial_blk] = cnt
         if seq_id == 0:
             self.seq_len = target
 
@@ -379,20 +405,38 @@ class SparseR4KVCache:
 
         pos = torch.arange(start_pos, start_pos + m_tok, dtype=torch.long, device=self.device)
         blk_ids = torch.div(pos, self.page_size, rounding_mode="floor")
-        uniq_blks = torch.unique(blk_ids)
-        for ub in uniq_blks.tolist():
+        uniq_blks = torch.unique(blk_ids).tolist()
+        max_blk = max(uniq_blks)
+        for ub in uniq_blks:
             mask = blk_ids == ub
-            new_cnt = int(mask.sum().item())
-            old_cnt = int(counts[ub].item())
-            new_sum = k_idx_f[mask].sum(dim=0)
-            if old_cnt == 0 or (start_pos <= ub * self.page_size and (start_pos + m_tok) >= (ub + 1) * self.page_size):
-                summary[ub] = (new_sum / float(new_cnt)).to(self.summary_dtype)
-                counts[ub] = min(self.page_size, new_cnt)
-            else:
-                tot = old_cnt + new_cnt
-                updated = (summary[ub].to(torch.float32) * float(old_cnt) + new_sum) / float(tot)
-                summary[ub] = updated.to(self.summary_dtype)
-                counts[ub] = min(self.page_size, tot)
+            slots = pos[mask] - ub * self.page_size
+            key = (layer_idx, seq_id, ub)
+            entry = self._tail_k_idx.get(key)
+            if entry is None:
+                buf = torch.zeros(
+                    (self.page_size, self.h_idx_k, self.d_idx),
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                valid = torch.zeros((self.page_size,), dtype=torch.bool, device=self.device)
+                entry = (buf, valid)
+                self._tail_k_idx[key] = entry
+            buf, valid = entry
+            buf[slots] = k_idx_f[mask]
+            valid[slots] = True
+            cnt = int(valid.sum().item())
+            summary[ub] = (buf[valid].sum(dim=0) / float(cnt)).to(self.summary_dtype)
+            counts[ub] = cnt
+
+        # Retain only the trailing window of blocks for speculative rollback.
+        evict_before = max_blk - 4
+        if evict_before > 0:
+            drop_keys = [
+                k for k in self._tail_k_idx
+                if k[0] == layer_idx and k[1] == seq_id and k[2] < evict_before
+            ]
+            for k in drop_keys:
+                del self._tail_k_idx[k]
 
     def write_range(
         self,
@@ -478,9 +522,11 @@ class SparseR4KVCache:
         idx_weights: torch.Tensor | None = None,
         idx_scale: float = -1.0,
         relu_scores: bool = True,
+        q_pos: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run QSA HyTopK 4Q/1K block selection over block summaries on compute device."""
-        bsz = int(q_idx.shape[0])
+        q_dev = q_idx.to(self.device)
+        bsz = int(q_dev.shape[0])
         if bsz == 1:
             k_sum = self.k_blk_summary[layer_idx][seq_id : seq_id + 1]
             seq_t = self.seq_lens[seq_id : seq_id + 1]
@@ -488,14 +534,63 @@ class SparseR4KVCache:
             k_sum = self.k_blk_summary[layer_idx][:bsz]
             seq_t = self.seq_lens[:bsz]
 
+        eff_top_k = self.top_k_blocks if top_k_blocks is None else int(top_k_blocks)
+        eff_sink = self.n_sink_blocks if n_sink_blocks is None else int(n_sink_blocks)
+        eff_local = self.n_local_blocks if n_local_blocks is None else int(n_local_blocks)
+
+        # During multi-token speculative verify, each query m at q_pos[m] must only see
+        # causal blocks <= q_pos[m] // page_size so its local window and top-K match M=1 decode.
+        if q_pos is not None and bsz == 1:
+            qp = q_pos.reshape(-1).to(device=self.device, dtype=torch.int32)
+            m_q = int(q_dev.shape[1]) if q_dev.ndim == 4 else 1
+            if int(qp.numel()) >= m_q:
+                qp = qp[:m_q]
+                blk_end = torch.div(qp, self.page_size, rounding_mode="floor")
+                cur_blk_end = max(0, (int(seq_t[0].item()) - 1) // self.page_size)
+                if m_q == 1:
+                    seq_t = (qp + 1).clamp(min=1)
+                elif int(blk_end.min().item()) != cur_blk_end or int(blk_end.max().item()) != cur_blk_end:
+                    sel_parts = []
+                    sc_parts = []
+                    for qi in range(m_q):
+                        q_slice = q_dev[:, qi : qi + 1]
+                        st_i = (qp[qi : qi + 1] + 1).clamp(min=1)
+                        iw_i = (
+                            idx_weights[:, qi : qi + 1]
+                            if (
+                                idx_weights is not None
+                                and idx_weights.ndim >= 3
+                                and int(idx_weights.shape[1]) == m_q
+                            )
+                            else idx_weights
+                        )
+                        si, sci = qsa_hytopk_select(
+                            q_idx=q_slice,
+                            k_blk_summary=k_sum,
+                            seq_len_tensor=st_i,
+                            page_size=self.page_size,
+                            top_k_blocks=eff_top_k,
+                            n_sink_blocks=eff_sink,
+                            n_local_blocks=eff_local,
+                            idx_weights=iw_i,
+                            idx_scale=idx_scale,
+                            relu_scores=relu_scores,
+                        )
+                        sel_parts.append(si)
+                        sc_parts.append(sci)
+                    sel_idx = torch.cat(sel_parts, dim=1)
+                    sel_sc = torch.cat(sc_parts, dim=1)
+                    self.cached_block_indices[layer_idx] = sel_idx
+                    return sel_idx, sel_sc
+
         sel_idx, sel_sc = qsa_hytopk_select(
-            q_idx=q_idx.to(self.device),
+            q_idx=q_dev,
             k_blk_summary=k_sum,
             seq_len_tensor=seq_t,
             page_size=self.page_size,
-            top_k_blocks=self.top_k_blocks if top_k_blocks is None else int(top_k_blocks),
-            n_sink_blocks=self.n_sink_blocks if n_sink_blocks is None else int(n_sink_blocks),
-            n_local_blocks=self.n_local_blocks if n_local_blocks is None else int(n_local_blocks),
+            top_k_blocks=eff_top_k,
+            n_sink_blocks=eff_sink,
+            n_local_blocks=eff_local,
             idx_weights=idx_weights,
             idx_scale=idx_scale,
             relu_scores=relu_scores,
@@ -704,6 +799,7 @@ class SparseR4KVCache:
                     idx_weights=idx_weights,
                     idx_scale=idx_scale,
                     relu_scores=relu_scores,
+                    q_pos=q_pos,
                 )
 
         sel_kern, bt_kern, lblk_kern, kp, ks, vp, vs = self.stage_selected_blocks(
@@ -1022,6 +1118,11 @@ class MLALatentFP4Cache:
         )
         self.last_staged_block_count: int = 0
         self.last_staged_bytes: int = 0
+        # Exact per-slot pool/PE summaries for trailing blocks so speculative crop/overwrite
+        # recomputes partial-page summaries without drift.
+        self._tail_pool_sum: dict[
+            tuple[int, int, int], tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]
+        ] = {}
 
     def _init_staging_slab(self, cap_blocks: int) -> None:
         self.max_staging_blocks = int(cap_blocks)
@@ -1091,6 +1192,7 @@ class MLALatentFP4Cache:
             self.cached_block_indices[idx] = None
         self.last_staged_block_count = 0
         self.last_staged_bytes = 0
+        self._tail_pool_sum.clear()
 
     def crop(self, new_len: int, seq_id: int = 0) -> None:
         cur_len = int(self.seq_lens[seq_id].item())
@@ -1107,12 +1209,42 @@ class MLALatentFP4Cache:
             del cur[keep_blocks:]
             self.block_table[seq_id, keep_blocks : keep_blocks + len(released)] = -1
             self._free_blocks.extend(reversed(released))
+        partial_rem = target % self.page_size
+        partial_blk = target // self.page_size
         for idx in range(self.num_layers):
             if keep_blocks < self.max_blocks_per_seq:
                 self.k_pool_summary[idx][seq_id, keep_blocks:].zero_()
                 if self.store_k_pe_summary:
                     self.k_pe_summary[idx][seq_id, keep_blocks:].zero_()
                 self._blk_tok_counts[idx][seq_id, keep_blocks:].zero_()
+            stale_keys = [
+                k for k in self._tail_pool_sum
+                if k[0] == idx and k[1] == seq_id and k[2] >= keep_blocks
+            ]
+            for k in stale_keys:
+                del self._tail_pool_sum[k]
+            if partial_rem > 0:
+                entry = self._tail_pool_sum.get((idx, seq_id, partial_blk))
+                if entry is not None:
+                    ks_buf, pe_buf, valid = entry
+                    valid[partial_rem:] = False
+                    ks_buf[partial_rem:].zero_()
+                    if pe_buf is not None:
+                        pe_buf[partial_rem:].zero_()
+                    cnt = int(valid.sum().item())
+                    if cnt > 0:
+                        self.k_pool_summary[idx][seq_id, partial_blk] = (
+                            ks_buf[valid].sum(dim=0) / float(cnt)
+                        ).to(self.summary_dtype)
+                        if self.store_k_pe_summary and pe_buf is not None:
+                            self.k_pe_summary[idx][seq_id, partial_blk] = (
+                                pe_buf[valid].sum(dim=0) / float(cnt)
+                            ).to(self.summary_dtype)
+                    else:
+                        self.k_pool_summary[idx][seq_id, partial_blk].zero_()
+                        if self.store_k_pe_summary:
+                            self.k_pe_summary[idx][seq_id, partial_blk].zero_()
+                    self._blk_tok_counts[idx][seq_id, partial_blk] = cnt
         if seq_id == 0:
             self.seq_len = target
 
@@ -1135,31 +1267,44 @@ class MLALatentFP4Cache:
 
         pos = torch.arange(start_pos, start_pos + m_tok, dtype=torch.long, device=self.device)
         blk_ids = torch.div(pos, self.page_size, rounding_mode="floor")
-        for ub in torch.unique(blk_ids).tolist():
+        uniq_blks = torch.unique(blk_ids).tolist()
+        max_blk = max(uniq_blks)
+        for ub in uniq_blks:
             mask = blk_ids == ub
-            new_cnt = int(mask.sum().item())
-            old_cnt = int(counts[ub].item())
-            new_sum = ks_f[mask].sum(dim=0)
-            full_overwrite = old_cnt == 0 or (
-                start_pos <= ub * self.page_size
-                and (start_pos + m_tok) >= (ub + 1) * self.page_size
-            )
-            if full_overwrite:
-                summary[ub] = (new_sum / float(new_cnt)).to(self.summary_dtype)
-                if pe_summary is not None and kpe_f is not None:
-                    pe_summary[ub] = (kpe_f[mask].sum(dim=0) / float(new_cnt)).to(self.summary_dtype)
-                counts[ub] = min(self.page_size, new_cnt)
-            else:
-                tot = old_cnt + new_cnt
-                summary[ub] = (
-                    (summary[ub].to(torch.float32) * float(old_cnt) + new_sum) / float(tot)
-                ).to(self.summary_dtype)
-                if pe_summary is not None and kpe_f is not None:
-                    pe_summary[ub] = (
-                        (pe_summary[ub].to(torch.float32) * float(old_cnt) + kpe_f[mask].sum(dim=0))
-                        / float(tot)
-                    ).to(self.summary_dtype)
-                counts[ub] = min(self.page_size, tot)
+            slots = pos[mask] - ub * self.page_size
+            key = (layer_idx, seq_id, ub)
+            entry = self._tail_pool_sum.get(key)
+            if entry is None:
+                ks_buf = torch.zeros(
+                    (self.page_size, self.d_pool), dtype=torch.float32, device=self.device
+                )
+                pe_buf = (
+                    torch.zeros((self.page_size, self.d_rope), dtype=torch.float32, device=self.device)
+                    if self.store_k_pe_summary
+                    else None
+                )
+                valid = torch.zeros((self.page_size,), dtype=torch.bool, device=self.device)
+                entry = (ks_buf, pe_buf, valid)
+                self._tail_pool_sum[key] = entry
+            ks_buf, pe_buf, valid = entry
+            ks_buf[slots] = ks_f[mask]
+            if pe_buf is not None and kpe_f is not None:
+                pe_buf[slots] = kpe_f[mask]
+            valid[slots] = True
+            cnt = int(valid.sum().item())
+            summary[ub] = (ks_buf[valid].sum(dim=0) / float(cnt)).to(self.summary_dtype)
+            if pe_summary is not None and pe_buf is not None:
+                pe_summary[ub] = (pe_buf[valid].sum(dim=0) / float(cnt)).to(self.summary_dtype)
+            counts[ub] = cnt
+
+        evict_before = max_blk - 4
+        if evict_before > 0:
+            drop_keys = [
+                k for k in self._tail_pool_sum
+                if k[0] == layer_idx and k[1] == seq_id and k[2] < evict_before
+            ]
+            for k in drop_keys:
+                del self._tail_pool_sum[k]
 
     def write_range(
         self,
@@ -1235,9 +1380,12 @@ class MLALatentFP4Cache:
         idx_weights: torch.Tensor | None = None,
         idx_scale: float = -1.0,
         relu_scores: bool = True,
+        q_pos: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run Hy4/CSA2 MLA IndexPool selection over block summaries."""
-        bsz = int(q_idx.shape[0])
+        q_dev = q_idx.to(self.device)
+        q_pe_dev = q_pe_idx.to(self.device) if q_pe_idx is not None else None
+        bsz = int(q_dev.shape[0])
         if bsz == 1:
             k_sum = self.k_pool_summary[layer_idx][seq_id : seq_id + 1]
             k_pe_sum = self.k_pe_summary[layer_idx][seq_id : seq_id + 1] if self.store_k_pe_summary else None
@@ -1247,15 +1395,65 @@ class MLALatentFP4Cache:
             k_pe_sum = self.k_pe_summary[layer_idx][:bsz] if self.store_k_pe_summary else None
             seq_t = self.seq_lens[:bsz]
 
+        eff_top_k = self.top_k_blocks if top_k_blocks is None else int(top_k_blocks)
+        eff_sink = self.n_sink_blocks if n_sink_blocks is None else int(n_sink_blocks)
+        eff_local = self.n_local_blocks if n_local_blocks is None else int(n_local_blocks)
+
+        if q_pos is not None and bsz == 1:
+            qp = q_pos.reshape(-1).to(device=self.device, dtype=torch.int32)
+            m_q = int(q_dev.shape[1]) if q_dev.ndim == 4 else 1
+            if int(qp.numel()) >= m_q:
+                qp = qp[:m_q]
+                blk_end = torch.div(qp, self.page_size, rounding_mode="floor")
+                cur_blk_end = max(0, (int(seq_t[0].item()) - 1) // self.page_size)
+                if m_q == 1:
+                    seq_t = (qp + 1).clamp(min=1)
+                elif int(blk_end.min().item()) != cur_blk_end or int(blk_end.max().item()) != cur_blk_end:
+                    sel_parts = []
+                    sc_parts = []
+                    for qi in range(m_q):
+                        q_slice = q_dev[:, qi : qi + 1]
+                        qpe_slice = q_pe_dev[:, qi : qi + 1] if q_pe_dev is not None else None
+                        st_i = (qp[qi : qi + 1] + 1).clamp(min=1)
+                        iw_i = (
+                            idx_weights[:, qi : qi + 1]
+                            if (
+                                idx_weights is not None
+                                and idx_weights.ndim >= 3
+                                and int(idx_weights.shape[1]) == m_q
+                            )
+                            else idx_weights
+                        )
+                        si, sci = mla_indexpool_select(
+                            q_idx=q_slice,
+                            k_pool_summary=k_sum,
+                            seq_len_tensor=st_i,
+                            page_size=self.page_size,
+                            top_k_blocks=eff_top_k,
+                            n_sink_blocks=eff_sink,
+                            n_local_blocks=eff_local,
+                            q_pe_idx=qpe_slice,
+                            k_pe_summary=k_pe_sum,
+                            idx_weights=iw_i,
+                            idx_scale=idx_scale,
+                            relu_scores=relu_scores,
+                        )
+                        sel_parts.append(si)
+                        sc_parts.append(sci)
+                    sel_idx = torch.cat(sel_parts, dim=1)
+                    sel_sc = torch.cat(sc_parts, dim=1)
+                    self.cached_block_indices[layer_idx] = sel_idx
+                    return sel_idx, sel_sc
+
         sel_idx, sel_sc = mla_indexpool_select(
-            q_idx=q_idx.to(self.device),
+            q_idx=q_dev,
             k_pool_summary=k_sum,
             seq_len_tensor=seq_t,
             page_size=self.page_size,
-            top_k_blocks=self.top_k_blocks if top_k_blocks is None else int(top_k_blocks),
-            n_sink_blocks=self.n_sink_blocks if n_sink_blocks is None else int(n_sink_blocks),
-            n_local_blocks=self.n_local_blocks if n_local_blocks is None else int(n_local_blocks),
-            q_pe_idx=q_pe_idx.to(self.device) if q_pe_idx is not None else None,
+            top_k_blocks=eff_top_k,
+            n_sink_blocks=eff_sink,
+            n_local_blocks=eff_local,
+            q_pe_idx=q_pe_dev,
             k_pe_summary=k_pe_sum,
             idx_weights=idx_weights,
             idx_scale=idx_scale,
@@ -1443,10 +1641,27 @@ class MLALatentFP4Cache:
                 self.cached_block_indices[layer_idx] = selected_blocks
                 eff_mode = CSA2_REUSE
             elif mode == CSA2_REINDEX:
-                cached_idx = torch.empty(
-                    (bsz, m_q, self.top_k_blocks), dtype=torch.int32, device=self.device
-                )
-                self.cached_block_indices[layer_idx] = cached_idx
+                if q_idx is not None and q_pos is not None and bsz == 1 and m_q > 1:
+                    qp = q_pos.reshape(-1)[:m_q]
+                    blk_end = torch.div(qp.to(torch.int64), self.page_size, rounding_mode="floor")
+                    cur_blk_end = max(0, (int(seq_t[0].item()) - 1) // self.page_size)
+                    if int(blk_end.min().item()) != cur_blk_end or int(blk_end.max().item()) != cur_blk_end:
+                        cached_idx, _ = self.select_blocks(
+                            layer_idx=layer_idx,
+                            q_idx=q_idx,
+                            q_pe_idx=q_pe_idx,
+                            seq_id=seq_id,
+                            idx_weights=idx_weights,
+                            idx_scale=idx_scale,
+                            relu_scores=relu_scores,
+                            q_pos=q_pos,
+                        )
+                        eff_mode = CSA2_REUSE
+                if eff_mode == CSA2_REINDEX:
+                    cached_idx = torch.empty(
+                        (bsz, m_q, self.top_k_blocks), dtype=torch.int32, device=self.device
+                    )
+                    self.cached_block_indices[layer_idx] = cached_idx
             elif mode == CSA2_REUSE:
                 src_layer = self.layer_reuse_source[layer_idx]
                 cached_idx = self.cached_block_indices[src_layer]
@@ -1506,6 +1721,7 @@ class MLALatentFP4Cache:
                 idx_weights=idx_weights,
                 idx_scale=idx_scale,
                 relu_scores=relu_scores,
+                q_pos=q_pos,
             )
         else:
             src_layer = self.layer_reuse_source[layer_idx]
