@@ -1764,7 +1764,7 @@ def _run_section_1a_for_model(
         r4_rate="r4v4",
         use_cuda_graph=(device.type == "cuda"),
         gdn_state_mode="bf16_sr" if device.type == "cuda" else "fp32",
-        use_screened_head=True,
+        use_screened_head=False,
         engram_engine=engram_engine,
         engram_layer_ids=[1] if engram_engine is not None else None,
         sparse_page_size=4,
@@ -1980,7 +1980,7 @@ def _run_section_1b_qwen27b(
         r4_rate="r4v4",
         use_cuda_graph=False,
         gdn_state_mode="bf16_sr" if device.type == "cuda" else "fp32",
-        use_screened_head=True,
+        use_screened_head=False,
     )
 
     drafter_specs = (
@@ -2295,7 +2295,7 @@ def _run_section_2_qwen27b(
         kv_mode="r4kv",
         use_cuda_graph=False,
         max_batch_size=16,
-        use_screened_head=True,
+        use_screened_head=False,
     )
     if probe._gdn_state_mode != GDN_STATE_H2_FP8 or not probe.gdn_state_fp8:
         raise RuntimeError("expected HybridFastDecodeRunner to select GDN_STATE_H2_FP8 for B >= 16")

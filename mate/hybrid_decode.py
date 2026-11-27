@@ -990,14 +990,7 @@ class HybridFastDecodeRunner:
         # Optional Bit-Exact Cauchy-Schwarz Screened LM-Head index.
         self._screened_head_coarse_bits = int(screened_head_coarse_bits)
         self._screened_head_index: dict[str, torch.Tensor | int] | None = None
-        want_screened = (
-            bool(use_screened_head)
-            if use_screened_head is not None
-            else (
-                isinstance(self._lm_head, TrellisLinear)
-                and int(self._lm_head.out_features) >= 131072
-            )
-        )
+        want_screened = bool(use_screened_head) if use_screened_head is not None else False
         if (
             want_screened
             and isinstance(self._lm_head, TrellisLinear)

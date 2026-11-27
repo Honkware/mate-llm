@@ -345,7 +345,7 @@ class FastDecodeRunner:
         fuse_projections: bool = True,
         seed: int = 0,
         pin_embed_tokens: bool = False,
-        use_screened_head: bool | str = "auto",
+        use_screened_head: bool | str = False,
         screened_head_min_vocab: int = 131072,
         screened_head_coarse_bits: int = 2,
     ) -> None:
