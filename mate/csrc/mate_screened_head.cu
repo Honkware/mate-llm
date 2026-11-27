@@ -256,7 +256,7 @@ __device__ __forceinline__ uint32_t sh_state_to_u8(
 
 template <int SUBSPACE_DIM, int BITS, int LUT_MODE>
 __device__ __forceinline__ uint32_t sh_extract_quad_i8_smem(
-    const uint32_t* __restrict__ tile_smem,
+    const uint32_t* tile_smem,
     int rr,
     int k,
     int m_bits,
@@ -315,7 +315,7 @@ __device__ __forceinline__ float sh_eval_exact_trellis_row_dp4a(
     const uint32_t* __restrict__ packed_u32,
     const void* __restrict__ tile_scales,
     bool w_scales_fp16,
-    uint4* __restrict__ sh_tile_u4,
+    uint32_t* sh_tile_u32,
     int n_groups,
     int m_bits,
     uint32_t u_mask,
@@ -335,14 +335,17 @@ __device__ __forceinline__ float sh_eval_exact_trellis_row_dp4a(
     const int p = row_id / TILE_ROWS;
     const int rr = row_id - p * TILE_ROWS;
     const int64_t tile_base = static_cast<int64_t>(p) * n_groups;
-    const uint32_t* sh_tile_u32 = reinterpret_cast<const uint32_t*>(sh_tile_u4);
 
     float acc = 0.0f;
     for (int g = 0; g < n_groups; ++g) {
         const uint32_t* tile_ptr = packed_u32 + (tile_base + g) * WORDS_PER_TILE;
         if (lane < U4_PER_TILE) {
-            sh_tile_u4[lane] = sh_ldg_weight_na_u4(
+            const uint4 v = sh_ldg_weight_na_u4(
                 reinterpret_cast<const uint4*>(tile_ptr) + lane);
+            sh_tile_u32[lane * 4 + 0] = v.x;
+            sh_tile_u32[lane * 4 + 1] = v.y;
+            sh_tile_u32[lane * 4 + 2] = v.z;
+            sh_tile_u32[lane * 4 + 3] = v.w;
         }
         __syncwarp();
 
@@ -361,6 +364,7 @@ __device__ __forceinline__ float sh_eval_exact_trellis_row_dp4a(
             const float ws = sh_ldg_scale_opt(tile_scales, tile_base + g, w_scales_fp16);
             acc = fmaf(static_cast<float>(idot), ws * xs * w_code_scale, acc);
         }
+        __syncwarp();
     }
     return __shfl_sync(0xFFFFFFFFu, acc, 0);
 }
@@ -391,7 +395,7 @@ screened_head_build_index_kernel(
     constexpr int BYTES_PER_GROUP = (SUBSPACE_DIM * COARSE_BITS) / 8;
 
     __shared__ ShLutStorage<LUT_MODE> lut_smem;
-    __shared__ uint4 sh_tile_u4[SCREEN_WARPS][U4_PER_TILE];
+    __shared__ uint32_t sh_tile_u32_all[SCREEN_WARPS][WORDS_PER_TILE];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int w = tid >> 5;
@@ -422,13 +426,17 @@ screened_head_build_index_kernel(
     const int rr = row_id - p * TILE_ROWS;
     const int64_t tile_base = static_cast<int64_t>(p) * n_groups;
     const int64_t row_bytes_stride = static_cast<int64_t>(n_groups) * BYTES_PER_GROUP;
-    const uint32_t* sh_tile_u32 = reinterpret_cast<const uint32_t*>(sh_tile_u4[w]);
+    uint32_t* sh_tile_u32 = sh_tile_u32_all[w];
 
     for (int g = 0; g < n_groups; ++g) {
         const uint32_t* tile_ptr = packed_u32 + (tile_base + g) * WORDS_PER_TILE;
         if (lane < U4_PER_TILE) {
-            sh_tile_u4[w][lane] = sh_ldg_weight_na_u4(
+            const uint4 v = sh_ldg_weight_na_u4(
                 reinterpret_cast<const uint4*>(tile_ptr) + lane);
+            sh_tile_u32[lane * 4 + 0] = v.x;
+            sh_tile_u32[lane * 4 + 1] = v.y;
+            sh_tile_u32[lane * 4 + 2] = v.z;
+            sh_tile_u32[lane * 4 + 3] = v.w;
         }
         __syncwarp();
 
@@ -951,10 +959,10 @@ screened_head_seed_threshold_kernel(
     bool w_scales_fp16,
     int num_ctas,
     int k_eff) {
-    constexpr int U4_PER_TILE = 2 * BITS;
+    constexpr int WORDS_PER_TILE = 8 * BITS;
 
     __shared__ ShLutStorage<LUT_MODE> lut_smem;
-    __shared__ uint4 sh_tile_u4[SCREEN_WARPS][U4_PER_TILE];
+    __shared__ uint32_t sh_tile_u32[SCREEN_WARPS][WORDS_PER_TILE];
     __shared__ float sh_wval[SCREEN_WARPS];
     __shared__ int32_t sh_widx[SCREEN_WARPS];
     __shared__ int32_t sh_wsrc[SCREEN_WARPS];
@@ -1100,7 +1108,7 @@ screened_head_seed_threshold_kernel(
         if (row_id >= 0 && row_id < vocab_size) {
             const float sc = sh_eval_exact_trellis_row_dp4a<SUBSPACE_DIM, BITS, LUT_MODE>(
                 row_id, x_row, x_scales, xsc_off, x_scales_fp16,
-                packed_u32, tile_scales, w_scales_fp16, sh_tile_u4[w],
+                packed_u32, tile_scales, w_scales_fp16, sh_tile_u32[w],
                 n_groups, m_bits, u_mask, a0, a1, ih4_mult, is_ih4, inv_w, w_code_scale,
                 lut_smem, lane);
             if (lane == 0) {
@@ -1206,10 +1214,10 @@ screened_head_stage2_refine_kernel(
     bool w_scales_fp16,
     int k_eff,
     float softcap) {
-    constexpr int U4_PER_TILE = 2 * BITS;
+    constexpr int WORDS_PER_TILE = 8 * BITS;
 
     __shared__ ShLutStorage<LUT_MODE> lut_smem;
-    __shared__ uint4 sh_tile_u4[SCREEN_WARPS][U4_PER_TILE];
+    __shared__ uint32_t sh_tile_u32[SCREEN_WARPS][WORDS_PER_TILE];
     __shared__ float sh_top_val[SCREEN_MAX_K];
     __shared__ int32_t sh_top_idx[SCREEN_MAX_K];
     __shared__ float sh_cand_val[SCREEN_WARPS];
@@ -1278,7 +1286,7 @@ screened_head_stage2_refine_kernel(
             if (row_id >= 0 && row_id < vocab_size) {
                 score = sh_eval_exact_trellis_row_dp4a<SUBSPACE_DIM, BITS, LUT_MODE>(
                     row_id, x_row, x_scales, xsc_off, x_scales_fp16,
-                    packed_u32, tile_scales, w_scales_fp16, sh_tile_u4[w],
+                    packed_u32, tile_scales, w_scales_fp16, sh_tile_u32[w],
                     n_groups, m_bits, u_mask, a0, a1, ih4_mult, is_ih4, inv_w, w_code_scale,
                     lut_smem, lane);
                 score = sh_apply_softcap(score, softcap);
