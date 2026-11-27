@@ -4804,6 +4804,7 @@ trellis_gemv_v3_i8_b4_alu_argmax_kernel(
 
     const int p0_init = (static_cast<int>(blockIdx.x) * GEMV_V3_WARPS_PER_BLOCK + w) * 2;
     const int p0_step = static_cast<int>(gridDim.x) * GEMV_V3_WARPS_PER_BLOCK * 2;
+    v3_pdl_wait_dependents();
 
     for (int p0 = p0_init; p0 < total_blocks; p0 += p0_step) {
         if (p0 + 1 < total_blocks) {
@@ -4940,10 +4941,11 @@ trellis_gemv_v3_i8_b4_alu_argmax_kernel(
         g_v3_argmax_val[blockIdx.x] = bv;
         g_v3_argmax_idx[blockIdx.x] = bi;
     }
+    v3_pdl_trigger_launch_completion();
 }
 
 template <int SUBSPACE_DIM, int BITS, bool SCALES_FP16>
-__global__ void __launch_bounds__(GEMV_V3_BLOCK_THREADS, (BITS == 4 ? 3 : 4))
+__global__ void __launch_bounds__(GEMV_V3_BLOCK_THREADS, (BITS == 2 ? 8 : (BITS == 3 ? 5 : 3)))
 trellis_gemv_v3_i8_pair_argmax_kernel(
     const uint2* x_i8_gmem,
     const float* x_scales_gmem,
@@ -5026,6 +5028,7 @@ trellis_gemv_v3_i8_pair_argmax_kernel(
 
     const int p0_init = (static_cast<int>(blockIdx.x) * GEMV_V3_WARPS_PER_BLOCK + w) * 2;
     const int p0_step = static_cast<int>(gridDim.x) * GEMV_V3_WARPS_PER_BLOCK * 2;
+    v3_pdl_wait_dependents();
 
     for (int p0 = p0_init; p0 < total_blocks; p0 += p0_step) {
         if (p0 + 1 < total_blocks) {
@@ -5370,6 +5373,7 @@ trellis_gemv_v3_i8_pair_argmax_kernel(
         g_v3_argmax_val[blockIdx.x] = bv;
         g_v3_argmax_idx[blockIdx.x] = bi;
     }
+    v3_pdl_trigger_launch_completion();
 }
 
 __global__ void v3_argmax_final_merge_kernel(
@@ -5388,6 +5392,7 @@ __global__ void v3_argmax_final_merge_kernel(
 
     float bv = -__int_as_float(0x7F800000);
     int32_t bi = 0x7FFFFFFF;
+    v3_pdl_wait_dependents();
     for (int i = tid; i < num_ctas; i += 256) {
         v3_argmax_update(bv, bi, g_v3_argmax_val[i], g_v3_argmax_idx[i]);
     }
@@ -5419,6 +5424,7 @@ __global__ void v3_argmax_final_merge_kernel(
             seq_len_ptr[0] = (max_seq_len > 0 && s > max_seq_len) ? max_seq_len : s;
         }
     }
+    v3_pdl_trigger_launch_completion();
 }
 
 template <int SUBSPACE_DIM, bool SCALES_FP16>
@@ -5456,6 +5462,7 @@ static int dispatch_trellis_gemv_v3_i8_argmax_bits(
     int total_blocks,
     int eff_sm,
     bool use_b4_alu,
+    bool use_pdl,
     uint32_t ih4_mult,
     const uint2* x_i8_gmem,
     const float* x_scales_gmem,
@@ -5472,15 +5479,16 @@ static int dispatch_trellis_gemv_v3_i8_argmax_bits(
     const dim3 block(GEMV_V3_BLOCK_THREADS, 1u, 1u);
 
     if (bits == 4 && use_b4_alu) {
-        int gx = v3_balanced_persistent_grid(pair_ctas, eff_sm, 6);
+        int gx = v3_balanced_persistent_grid(pair_ctas, eff_sm, 8);
         if (gx > V3_ARGMAX_MAX_CTAS) gx = V3_ARGMAX_MAX_CTAS;
         if (gx < 1) gx = 1;
         v3_prefer_b4_alu_argmax_carveout_once<SUBSPACE_DIM, SCALES_FP16>(stream);
-        trellis_gemv_v3_i8_b4_alu_argmax_kernel<SUBSPACE_DIM, SCALES_FP16>
-            <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), block, 0, stream>>>(
-                reinterpret_cast<const uint4*>(x_i8_gmem), x_scales_gmem,
-                reinterpret_cast<const uint4*>(packed_u32), tile_scales, lut_f32,
-                out_features, padded_in, ih4_mult);
+        v3_launch_pdl(
+            trellis_gemv_v3_i8_b4_alu_argmax_kernel<SUBSPACE_DIM, SCALES_FP16>,
+            dim3(static_cast<unsigned int>(gx), 1u, 1u), block, 0, stream, use_pdl,
+            reinterpret_cast<const uint4*>(x_i8_gmem), x_scales_gmem,
+            reinterpret_cast<const uint4*>(packed_u32), tile_scales, lut_f32,
+            out_features, padded_in, ih4_mult);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return gx;
     }
@@ -5490,23 +5498,25 @@ static int dispatch_trellis_gemv_v3_i8_argmax_bits(
         if (gx > V3_ARGMAX_MAX_CTAS) gx = V3_ARGMAX_MAX_CTAS;
         if (gx < 1) gx = 1;
         v3_prefer_pair_argmax_carveout_once<SUBSPACE_DIM, 2, SCALES_FP16>(stream, 50);
-        trellis_gemv_v3_i8_pair_argmax_kernel<SUBSPACE_DIM, 2, SCALES_FP16>
-            <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), block, smem, stream>>>(
-                x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem,
-                out_features, padded_in, trellis_depth);
+        v3_launch_pdl(
+            trellis_gemv_v3_i8_pair_argmax_kernel<SUBSPACE_DIM, 2, SCALES_FP16>,
+            dim3(static_cast<unsigned int>(gx), 1u, 1u), block, smem, stream, use_pdl,
+            x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem,
+            out_features, padded_in, trellis_depth);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return gx;
     }
     if (bits == 3) {
         const size_t smem = (static_cast<size_t>(1) << (trellis_depth + 3)) * sizeof(uint16_t);
-        int gx = v3_balanced_persistent_grid(pair_ctas, eff_sm, 4);
+        int gx = v3_balanced_persistent_grid(pair_ctas, eff_sm, 5);
         if (gx > V3_ARGMAX_MAX_CTAS) gx = V3_ARGMAX_MAX_CTAS;
         if (gx < 1) gx = 1;
         v3_prefer_pair_argmax_carveout_once<SUBSPACE_DIM, 3, SCALES_FP16>(stream, 100);
-        trellis_gemv_v3_i8_pair_argmax_kernel<SUBSPACE_DIM, 3, SCALES_FP16>
-            <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), block, smem, stream>>>(
-                x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem,
-                out_features, padded_in, trellis_depth);
+        v3_launch_pdl(
+            trellis_gemv_v3_i8_pair_argmax_kernel<SUBSPACE_DIM, 3, SCALES_FP16>,
+            dim3(static_cast<unsigned int>(gx), 1u, 1u), block, smem, stream, use_pdl,
+            x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem,
+            out_features, padded_in, trellis_depth);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return gx;
     }
@@ -5515,10 +5525,11 @@ static int dispatch_trellis_gemv_v3_i8_argmax_bits(
     if (gx > V3_ARGMAX_MAX_CTAS) gx = V3_ARGMAX_MAX_CTAS;
     if (gx < 1) gx = 1;
     v3_prefer_pair_argmax_carveout_once<SUBSPACE_DIM, 4, SCALES_FP16>(stream, 100);
-    trellis_gemv_v3_i8_pair_argmax_kernel<SUBSPACE_DIM, 4, SCALES_FP16>
-        <<<dim3(static_cast<unsigned int>(gx), 1u, 1u), block, smem, stream>>>(
-            x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem,
-            out_features, padded_in, trellis_depth);
+    v3_launch_pdl(
+        trellis_gemv_v3_i8_pair_argmax_kernel<SUBSPACE_DIM, 4, SCALES_FP16>,
+        dim3(static_cast<unsigned int>(gx), 1u, 1u), block, smem, stream, use_pdl,
+        x_i8_gmem, x_scales_gmem, packed_u32, tile_scales, lut_f32, pair_lut_gmem,
+        out_features, padded_in, trellis_depth);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return gx;
 }
@@ -5605,6 +5616,7 @@ torch::Tensor mate_cuda_trellis_gemv_v3_i8_argmax_preq(
     const cudaDeviceProp* dev_prop = at::cuda::getCurrentDeviceProperties();
     const int sm_count = dev_prop->multiProcessorCount;
     const int eff_sm = (sm_count > 0) ? sm_count : 58;
+    const bool use_pdl = (dev_prop->major >= 9) && !v3_pdl_env_disabled();
     const uint32_t a0_u32 = static_cast<uint32_t>(a0 & 0xFFFF);
     const uint32_t a1_u32 = static_cast<uint32_t>(a1 & 0xFFFF);
     const uint32_t ih4_mult = (a1_u32 << 16) | a0_u32;
@@ -5631,13 +5643,13 @@ torch::Tensor mate_cuda_trellis_gemv_v3_i8_argmax_preq(
     if (subspace_dim == 128) {
         if (scales_fp16) {
             num_ctas = dispatch_trellis_gemv_v3_i8_argmax_bits<128, true>(
-                static_cast<int>(total_blocks), eff_sm, use_b4_alu, ih4_mult,
+                static_cast<int>(total_blocks), eff_sm, use_b4_alu, use_pdl, ih4_mult,
                 x_i8_u2, xs_c.data_ptr<float>(), packed_u32, scales_c.data_ptr(),
                 lut_c.data_ptr<float>(), pair_lut, static_cast<int>(out_features),
                 static_cast<int>(padded_in), static_cast<int>(bits), static_cast<int>(trellis_depth), stream);
         } else {
             num_ctas = dispatch_trellis_gemv_v3_i8_argmax_bits<128, false>(
-                static_cast<int>(total_blocks), eff_sm, use_b4_alu, ih4_mult,
+                static_cast<int>(total_blocks), eff_sm, use_b4_alu, use_pdl, ih4_mult,
                 x_i8_u2, xs_c.data_ptr<float>(), packed_u32, scales_c.data_ptr(),
                 lut_c.data_ptr<float>(), pair_lut, static_cast<int>(out_features),
                 static_cast<int>(padded_in), static_cast<int>(bits), static_cast<int>(trellis_depth), stream);
@@ -5645,20 +5657,22 @@ torch::Tensor mate_cuda_trellis_gemv_v3_i8_argmax_preq(
     } else {
         if (scales_fp16) {
             num_ctas = dispatch_trellis_gemv_v3_i8_argmax_bits<64, true>(
-                static_cast<int>(total_blocks), eff_sm, use_b4_alu, ih4_mult,
+                static_cast<int>(total_blocks), eff_sm, use_b4_alu, use_pdl, ih4_mult,
                 x_i8_u2, xs_c.data_ptr<float>(), packed_u32, scales_c.data_ptr(),
                 lut_c.data_ptr<float>(), pair_lut, static_cast<int>(out_features),
                 static_cast<int>(padded_in), static_cast<int>(bits), static_cast<int>(trellis_depth), stream);
         } else {
             num_ctas = dispatch_trellis_gemv_v3_i8_argmax_bits<64, false>(
-                static_cast<int>(total_blocks), eff_sm, use_b4_alu, ih4_mult,
+                static_cast<int>(total_blocks), eff_sm, use_b4_alu, use_pdl, ih4_mult,
                 x_i8_u2, xs_c.data_ptr<float>(), packed_u32, scales_c.data_ptr(),
                 lut_c.data_ptr<float>(), pair_lut, static_cast<int>(out_features),
                 static_cast<int>(padded_in), static_cast<int>(bits), static_cast<int>(trellis_depth), stream);
         }
     }
 
-    v3_argmax_final_merge_kernel<<<1, 256, 0, stream>>>(
+    v3_launch_pdl(
+        v3_argmax_final_merge_kernel,
+        dim3(1u, 1u, 1u), dim3(256u, 1u, 1u), 0, stream, use_pdl,
         num_ctas, out_tok.data_ptr<int64_t>(), token_id_ptr, pos_ptr, seq_len_ptr, max_seq_len);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out_tok;

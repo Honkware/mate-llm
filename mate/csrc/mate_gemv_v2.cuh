@@ -3512,8 +3512,8 @@ template <typename InT, typename SignT, bool USE_GELU = false>
 static void dispatch_swiglu_packed_fwht_i8_dim(
     const InT* gate_ptr, const SignT* s_ptr, int8_t* x_i8_ptr, float* x_sc_ptr,
     int64_t total_groups, int inter_dim, int padded_in, int n_groups, int64_t subspace_dim, cudaStream_t stream) {
-    constexpr int threads = 128;
-    constexpr int warps_per_blk = 4;
+    const int threads = (total_groups <= 256) ? 32 : 128;
+    const int warps_per_blk = threads >> 5;
     const int grid = static_cast<int>((total_groups + warps_per_blk - 1) / warps_per_blk);
     if (grid <= 0) {
         return;

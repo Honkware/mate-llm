@@ -7918,7 +7918,7 @@ torch::Tensor mate_cuda_r4kv_decode_attn_ext(
     }
     int n_g_tiles = (gqa_ratio + g_tile - 1) / g_tile;
 
-    const int min_tok_per_split = (dim >= 256) ? 128 : 256;
+    int min_tok_per_split = (dim >= 256) ? 128 : 256;
 
     int num_splits = 1;
     const int cap_splits = (max_splits < 1)
@@ -7928,12 +7928,15 @@ torch::Tensor mate_cuda_r4kv_decode_attn_ext(
     if (eff_len > max_seq_len) eff_len = max_seq_len;
     if (cap_splits > 1 && eff_len >= 512) {
         const int64_t base_blocks = b_sz * n_kv_heads * n_g_tiles;
+        if (eff_sm >= 100 && eff_len <= 2048 && base_blocks <= 16) {
+            min_tok_per_split = 32;
+        }
         const int64_t target_ctas = (eff_sm >= 100)
             ? ((eff_len >= 4096) ? (static_cast<int64_t>(eff_sm) * 2) : static_cast<int64_t>(eff_sm))
             : ((eff_len >= 2048) ? (static_cast<int64_t>(eff_sm) * 4) : (static_cast<int64_t>(eff_sm) * 2));
         num_splits = static_cast<int>(target_ctas / base_blocks);
 
-        // Bound by min_toks_per_split (128 for D >= 256, 256 for D <= 128).
+        // Bound by min_toks_per_split (32 for Blackwell small sliding windows, else 128 for D>=256, 256 for D<=128).
         const int max_splits_tok = static_cast<int>((eff_len + min_tok_per_split - 1) / min_tok_per_split);
         if (num_splits > max_splits_tok) num_splits = max_splits_tok;
 
@@ -8010,9 +8013,13 @@ torch::Tensor mate_cuda_r4kv_decode_attn_ext(
         single_launch_merge = (num_splits > 1 && total_tiles <= R4_SPLIT_DONE_SLOTS) ? 1 : 0;
     } else if (env_sl != nullptr && env_sl[0] == '0') {
         single_launch_merge = 0;
+    } else if (eff_sm >= 100) {
+        single_launch_merge =
+            (num_splits > 1 && num_splits <= 32 &&
+             max_g_cnt <= 4 && total_tiles <= R4_SPLIT_DONE_SLOTS) ? 1 : 0;
     } else {
         single_launch_merge =
-            (eff_sm < 100 && num_splits > 1 && num_splits <= 16 &&
+            (num_splits > 1 && num_splits <= 16 &&
              max_g_cnt <= 2 && total_tiles <= R4_SPLIT_DONE_SLOTS) ? 1 : 0;
     }
 
