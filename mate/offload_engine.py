@@ -19,14 +19,16 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
+import heapq
 import math
 import os
 from pathlib import Path
 import struct
 import threading
 import time
-from typing import Any
+from typing import Any, Iterator
 import zlib
 
 import torch
@@ -886,14 +888,24 @@ class ThreeTierExpertStore:
         self._lent_slots_per_layer: list[int] = [0] * self.num_layers
         self._lent_bytes: int = 0
 
-        # Tier 1: per-layer VRAM hot pools + device slot_table[num_experts].
+        # Tier 1: per-layer VRAM hot pools + lock-free snapshot + device slot_table[num_experts].
         self._vram_hot: list[OrderedDict[int, QuantizedExpertFFN]] = [
             OrderedDict() for _ in range(self.num_layers)
+        ]
+        self._vram_hot_sets: list[frozenset[int]] = [
+            frozenset() for _ in range(self.num_layers)
         ]
         self.slot_tables: list[torch.Tensor] = [
             torch.full((self.num_experts_per_layer,), -1, dtype=torch.int32, device=self.device)
             for _ in range(self.num_layers)
         ]
+
+        # MoE-SpAc K=4 discrete inertial utility table (0..4) per (layer, expert).
+        self._utility_scores: list[list[int]] = [
+            [0] * self.num_experts_per_layer for _ in range(self.num_layers)
+        ]
+        self._utility_step_counters: list[int] = [0] * self.num_layers
+        self._utility_decay_interval: int = 4
 
         # Tier 2: strictly-exclusive pinned host-RAM victim cache.
         self.victim_cache = ExclusivePinnedVictimCache(
@@ -918,22 +930,70 @@ class ThreeTierExpertStore:
                         self.promote_to_vram(lid, eid)
 
     def _rebuild_slot_table(self, layer_id: int) -> None:
+        hot_map = self._vram_hot[layer_id]
         table = torch.full(
             (self.num_experts_per_layer,), -1, dtype=torch.int32, device=self.device
         )
-        for phys_slot, (eid, exp) in enumerate(self._vram_hot[layer_id].items()):
+        for phys_slot, (eid, exp) in enumerate(hot_map.items()):
             if self.mixed_bit_slot_table:
                 bits = int(getattr(exp.gate_proj, "bits", 2))
                 table[eid] = encode_mixed_slot_entry(phys_slot, bits)
             else:
                 table[eid] = phys_slot
         self.slot_tables[layer_id].copy_(table)
+        self._vram_hot_sets[layer_id] = frozenset(hot_map.keys())
+
+    def update_expert_utilities(
+        self,
+        layer_id: int,
+        hit_counts: Mapping[int, int],
+    ) -> None:
+        """Update K=4 discrete inertial utility scores (0..4) for a layer."""
+        lid = int(layer_id)
+        if not (0 <= lid < self.num_layers):
+            return
+        scores = self._utility_scores[lid]
+        self._utility_step_counters[lid] += 1
+        active_set = {int(e) for e, c in hit_counts.items() if int(c) > 0}
+        if (self._utility_step_counters[lid] % self._utility_decay_interval) == 0:
+            for eid in range(self.num_experts_per_layer):
+                if eid not in active_set and scores[eid] > 0:
+                    scores[eid] -= 1
+        for eid, cnt in hit_counts.items():
+            ei = int(eid)
+            ci = int(cnt)
+            if 0 <= ei < self.num_experts_per_layer and ci > 0:
+                boost = 2 if ci >= 2 else 1
+                scores[ei] = min(4, scores[ei] + boost)
+
+    def expert_utility(self, layer_id: int, expert_id: int) -> int:
+        """Read current K=4 inertial utility score in {0..4} without locking."""
+        lid, eid = int(layer_id), int(expert_id)
+        if 0 <= lid < self.num_layers and 0 <= eid < self.num_experts_per_layer:
+            return int(self._utility_scores[lid][eid])
+        return 0
+
+    def vram_hot_coverage(self) -> float:
+        """Return fraction of total experts currently resident in Tier 1 VRAM."""
+        total = max(1, self.num_layers * self.num_experts_per_layer)
+        resident = sum(len(s) for s in self._vram_hot_sets)
+        return float(resident) / float(total)
+
+    def is_vram_hot_fast(self, layer_id: int, expert_id: int) -> bool:
+        """Lock-free check against the latest atomic Tier 1 VRAM resident snapshot."""
+        lid, eid = int(layer_id), int(expert_id)
+        if not (0 <= lid < self.num_layers):
+            return False
+        return eid in self._vram_hot_sets[lid]
 
     def _evict_one_from_vram(self, layer_id: int) -> int | None:
         hot_map = self._vram_hot[layer_id]
         if not hot_map:
             return None
-        ev_eid, ev_mod = hot_map.popitem(last=False)
+        scores = self._utility_scores[layer_id]
+        # Utility-ordered eviction: pick lowest K=4 inertial utility, tie-breaking by oldest LRU.
+        ev_eid = min(hot_map.keys(), key=lambda e: scores[e])
+        ev_mod = hot_map.pop(ev_eid)
         self.vram_evictions += 1
         # Demote evicted VRAM expert into strictly-exclusive Tier 2 pinned RAM victim cache.
         payload, _ = serialize_expert_blob(ev_mod)
@@ -1061,22 +1121,55 @@ class ThreeTierExpertStore:
         expert_id: int,
         *,
         promote_to_vram: bool = False,
+        cuda_stream: Any = None,
     ) -> str:
-        """Lossless oracle prefetch into Tier 2 RAM victim cache (or Tier 1 VRAM if requested)."""
+        """Lossless oracle prefetch into Tier 2 RAM victim cache (or Tier 1 VRAM if requested).
+
+        Performs NVMe pread and deserialization outside self._lock so background prefetch
+        never stalls hot expert lookups while strictly preserving Tier 1 / Tier 2 exclusivity.
+        """
         lid, eid = int(layer_id), int(expert_id)
         if not (0 <= lid < self.num_layers and 0 <= eid < self.num_experts_per_layer):
             return "invalid"
+
         with self._lock:
             self.prefetch_issued += 1
             if eid in self._vram_hot[lid]:
                 self.prefetch_hits += 1
                 return "vram"
-            if promote_to_vram and self.vram_slot_capacities[lid] > 0:
-                return self.promote_to_vram(lid, eid)
-            if self.victim_cache.contains((lid, eid)):
+            want_vram = bool(promote_to_vram and self.vram_slot_capacities[lid] > 0)
+            if not want_vram and self.victim_cache.contains((lid, eid)):
                 self.prefetch_hits += 1
                 return "ram_victim"
-            raw = self.reader.read_expert_raw(lid, eid)
+            if want_vram and self.victim_cache.contains((lid, eid)):
+                return self.promote_to_vram(lid, eid)
+
+        # Perform blocking NVMe pread and tensor deserialization outside self._lock.
+        raw = self.reader.read_expert_raw(lid, eid)
+        exp_promoted: QuantizedExpertFFN | None = None
+        if want_vram:
+            if cuda_stream is not None and self.device.type == "cuda":
+                with torch.cuda.stream(cuda_stream):
+                    exp_promoted = deserialize_expert_blob(raw, device=self.device)
+                cuda_stream.synchronize()
+            else:
+                exp_promoted = deserialize_expert_blob(raw, device=self.device)
+
+        with self._lock:
+            hot_map = self._vram_hot[lid]
+            if eid in hot_map:
+                self.victim_cache.remove((lid, eid))
+                self.prefetch_hits += 1
+                return "vram"
+            if want_vram and self.vram_slot_capacities[lid] > 0 and exp_promoted is not None:
+                self.victim_cache.remove((lid, eid))
+                cap = self.vram_slot_capacities[lid]
+                while len(hot_map) >= cap:
+                    self._evict_one_from_vram(lid)
+                hot_map[eid] = exp_promoted
+                self.vram_promotions += 1
+                self._rebuild_slot_table(lid)
+                return "nvme"
             self.victim_cache.put((lid, eid), raw)
             return "nvme_prefetched"
 
@@ -1425,8 +1518,132 @@ class LearnedResidualLookaheadPredictor:
         return loss
 
 
+class _AsyncPrefetchWorker:
+    """Non-blocking background prefetch worker with a bounded priority queue.
+
+    ``submit()`` only touches a dedicated tiny queue lock and NEVER acquires
+    ``ThreeTierExpertStore._lock``, preventing hot-path stalls or lock inversions.
+    """
+
+    def __init__(
+        self,
+        store: ThreeTierExpertStore,
+        *,
+        max_queue_size: int = 256,
+    ) -> None:
+        self.store = store
+        self.max_queue_size = max(1, int(max_queue_size))
+        self._pq_lock = threading.Lock()
+        self._pq_cond = threading.Condition(self._pq_lock)
+        self._heap: list[tuple[float, int, int, int, bool]] = []
+        self._queued_keys: set[tuple[int, int]] = set()
+        self._seq = 0
+        self._in_flight = False
+        self._stop = False
+        self._cuda_stream: Any = None
+        if store.device.type == "cuda" and torch.cuda.is_available():
+            self._cuda_stream = torch.cuda.Stream(device=store.device)
+
+        self.submitted = 0
+        self.completed = 0
+        self.dropped_full = 0
+        self.errors = 0
+
+        self._thread: threading.Thread | None = threading.Thread(
+            target=self._worker_loop,
+            name="mate_async_prefetch",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def submit(
+        self,
+        layer_id: int,
+        expert_id: int,
+        *,
+        priority: float = 0.0,
+        promote_to_vram: bool = False,
+    ) -> bool:
+        """Enqueue a prefetch request without blocking on store._lock."""
+        lid, eid = int(layer_id), int(expert_id)
+        key = (lid, eid)
+        with self._pq_cond:
+            if self._stop:
+                return False
+            if key in self._queued_keys:
+                return False
+            if len(self._heap) >= self.max_queue_size:
+                self.dropped_full += 1
+                return False
+            self._seq += 1
+            heapq.heappush(self._heap, (float(priority), self._seq, lid, eid, bool(promote_to_vram)))
+            self._queued_keys.add(key)
+            self.submitted += 1
+            self._pq_cond.notify()
+            return True
+
+    def _worker_loop(self) -> None:
+        while True:
+            with self._pq_cond:
+                while not self._heap and not self._stop:
+                    self._pq_cond.wait(timeout=0.05)
+                if self._stop:
+                    return
+                _prio, _seq, lid, eid, promote = heapq.heappop(self._heap)
+                self._queued_keys.discard((lid, eid))
+                self._in_flight = True
+
+            try:
+                self.store.prefetch_expert(
+                    lid,
+                    eid,
+                    promote_to_vram=promote,
+                    cuda_stream=self._cuda_stream,
+                )
+            except (RuntimeError, OSError, KeyError):
+                with self._pq_cond:
+                    self.errors += 1
+            finally:
+                with self._pq_cond:
+                    self.completed += 1
+                    self._in_flight = False
+                    if not self._heap:
+                        self._pq_cond.notify_all()
+
+    def flush(self, timeout: float = 2.0) -> bool:
+        """Wait until all queued prefetches finish (returns False on timeout)."""
+        deadline = time.perf_counter() + max(0.0, float(timeout))
+        with self._pq_cond:
+            while (self._heap or self._in_flight) and not self._stop:
+                rem = deadline - time.perf_counter()
+                if rem <= 0.0:
+                    return False
+                self._pq_cond.wait(timeout=min(0.02, rem))
+            return True
+
+    def pending_count(self) -> int:
+        with self._pq_lock:
+            return len(self._heap) + (1 if self._in_flight else 0)
+
+    def close(self, timeout: float = 2.0) -> None:
+        thread: threading.Thread | None
+        with self._pq_cond:
+            self._stop = True
+            self._heap.clear()
+            self._queued_keys.clear()
+            self._pq_cond.notify_all()
+            thread = self._thread
+            self._thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+
+
 class DualHorizonOraclePrefetcher:
-    """Combines Horizon 1 (Specter draft lookahead) + Horizon 2 (online residual lookahead)."""
+    """Combines Horizon 1 (Specter draft lookahead) + Horizon 2 (online residual lookahead).
+
+    Supports SP-MoE cutoff-layer slack gating and an optional non-blocking background
+    prefetch worker thread that never stalls ``ThreeTierExpertStore._lock``.
+    """
 
     def __init__(
         self,
@@ -1434,10 +1651,87 @@ class DualHorizonOraclePrefetcher:
         *,
         specter: SpecterSpeculativePrefetcher | None = None,
         residual_predictor: LearnedResidualLookaheadPredictor | None = None,
+        async_worker: bool = False,
+        max_queue_size: int = 256,
     ) -> None:
         self.store = store
         self.specter = specter or SpecterSpeculativePrefetcher()
         self.residual_predictor = residual_predictor
+        self._max_queue_size = max(1, int(max_queue_size))
+        self._async_worker: _AsyncPrefetchWorker | None = (
+            _AsyncPrefetchWorker(store, max_queue_size=self._max_queue_size)
+            if async_worker
+            else None
+        )
+        self.slack_skipped_layers = 0
+        self.slack_scheduled_experts = 0
+
+    def _ensure_async_worker(self) -> _AsyncPrefetchWorker:
+        if self._async_worker is None:
+            self._async_worker = _AsyncPrefetchWorker(
+                self.store, max_queue_size=self._max_queue_size
+            )
+        return self._async_worker
+
+    def evaluate_cutoff_slack_gate(
+        self,
+        predicted_by_layer: Mapping[int, Sequence[int]],
+        *,
+        current_layer: int = -1,
+        draft_remaining_ms: float = 0.0,
+        layer_compute_ms: float = 0.5,
+        pcie_ms_per_expert: float = 0.25,
+        cutoff_layer: int | None = None,
+    ) -> tuple[dict[int, list[int]], int]:
+        """SP-MoE cutoff-layer slack gate: keep only layers with positive PCIe transfer slack.
+
+        For each layer ``lid`` in ascending order, computes available compute slack
+        ``window_ms = draft_remaining_ms + max(0, lid - current_layer) * layer_compute_ms``.
+        Layers where remaining slack after earlier queued layers is less than
+        ``pcie_ms_per_expert`` (or beyond ``cutoff_layer``) are skipped so prefetching
+        never contends with active PCIe transfers.
+        """
+        eff_pcie_ms = max(1e-6, float(pcie_ms_per_expert))
+        eff_layer_ms = max(0.0, float(layer_compute_ms))
+        cur_l = int(current_layer)
+        cum_transfer_ms = 0.0
+        allowed: dict[int, list[int]] = {}
+        skipped_layers = 0
+
+        for lid in sorted(int(k) for k in predicted_by_layer.keys()):
+            if not (0 <= lid < self.store.num_layers):
+                continue
+            cold_eids = [
+                int(eid)
+                for eid in predicted_by_layer[lid]
+                if 0 <= int(eid) < self.store.num_experts_per_layer
+                and not self.store.is_vram_hot_fast(lid, int(eid))
+            ]
+            if not cold_eids:
+                continue
+            if cutoff_layer is not None and lid > int(cutoff_layer):
+                skipped_layers += 1
+                continue
+            layers_ahead = max(0, lid - cur_l)
+            window_ms = float(draft_remaining_ms) + float(layers_ahead) * eff_layer_ms
+            avail_slack_ms = window_ms - cum_transfer_ms
+            if avail_slack_ms < eff_pcie_ms:
+                skipped_layers += 1
+                continue
+            max_fetch = int(avail_slack_ms // eff_pcie_ms)
+            if max_fetch <= 0:
+                skipped_layers += 1
+                continue
+            # Prioritize higher K=4 inertial utility experts within each layer's slack budget.
+            ranked = sorted(
+                set(cold_eids),
+                key=lambda e: (-self.store.expert_utility(lid, e), e),
+            )
+            chosen = ranked[:max_fetch]
+            allowed[lid] = chosen
+            cum_transfer_ms += float(len(chosen)) * eff_pcie_ms
+
+        return allowed, skipped_layers
 
     def prefetch_from_speculative_draft(
         self,
@@ -1446,16 +1740,53 @@ class DualHorizonOraclePrefetcher:
         top_k: int,
         *,
         promote_to_vram: bool = False,
+        async_prefetch: bool | None = None,
+        apply_slack_gate: bool = False,
+        current_layer: int = -1,
+        draft_remaining_ms: float = 0.0,
+        layer_compute_ms: float = 0.5,
+        pcie_ms_per_expert: float = 0.25,
+        cutoff_layer: int | None = None,
     ) -> dict[int, list[int]]:
         """Horizon 1: prefetch predicted cold experts for draft tokens ahead of verification."""
         predicted = self.specter.extract_draft_experts(
             draft_hidden_states, router_weights_by_layer, top_k=top_k
         )
-        for lid, eids in predicted.items():
-            for eid in eids:
-                if not self.store.is_vram_hot(lid, eid):
-                    self.store.prefetch_expert(lid, eid, promote_to_vram=promote_to_vram)
-        return predicted
+        if apply_slack_gate:
+            to_fetch, skipped = self.evaluate_cutoff_slack_gate(
+                predicted,
+                current_layer=current_layer,
+                draft_remaining_ms=draft_remaining_ms,
+                layer_compute_ms=layer_compute_ms,
+                pcie_ms_per_expert=pcie_ms_per_expert,
+                cutoff_layer=cutoff_layer,
+            )
+            self.slack_skipped_layers += skipped
+        else:
+            to_fetch = predicted
+
+        use_async = (
+            bool(async_prefetch)
+            if async_prefetch is not None
+            else (self._async_worker is not None)
+        )
+        if use_async:
+            worker = self._ensure_async_worker()
+            for lid, eids in sorted(to_fetch.items()):
+                for eid in eids:
+                    if not self.store.is_vram_hot_fast(lid, eid):
+                        prio = float(lid) - 0.1 * float(self.store.expert_utility(lid, eid))
+                        if worker.submit(
+                            lid, eid, priority=prio, promote_to_vram=promote_to_vram
+                        ):
+                            self.slack_scheduled_experts += 1
+        else:
+            for lid, eids in to_fetch.items():
+                for eid in eids:
+                    if not self.store.is_vram_hot_fast(lid, eid):
+                        self.store.prefetch_expert(lid, eid, promote_to_vram=promote_to_vram)
+                        self.slack_scheduled_experts += 1
+        return to_fetch if apply_slack_gate else predicted
 
     def prefetch_from_residual(
         self,
@@ -1464,11 +1795,18 @@ class DualHorizonOraclePrefetcher:
         top_k: int,
         *,
         promote_to_vram: bool = False,
+        async_prefetch: bool | None = None,
     ) -> dict[int, list[int]]:
         """Horizon 2: forecast L+h experts from layer L's residual stream and prefetch cold targets."""
         if self.residual_predictor is None:
             return {}
         scheduled: dict[int, list[int]] = {}
+        use_async = (
+            bool(async_prefetch)
+            if async_prefetch is not None
+            else (self._async_worker is not None)
+        )
+        worker = self._ensure_async_worker() if use_async else None
         for h in self.residual_predictor.horizons:
             target_layer = int(layer_id) + h
             if not self.residual_predictor.has_head(layer_id, horizon=h):
@@ -1479,11 +1817,29 @@ class DualHorizonOraclePrefetcher:
             uniq = sorted({int(v) for v in pred_ids.detach().cpu().reshape(-1).tolist()})
             scheduled[target_layer] = uniq
             for eid in uniq:
-                if not self.store.is_vram_hot(target_layer, eid):
-                    self.store.prefetch_expert(
-                        target_layer, eid, promote_to_vram=promote_to_vram
-                    )
+                if not self.store.is_vram_hot_fast(target_layer, eid):
+                    if worker is not None:
+                        prio = float(target_layer) - 0.1 * float(
+                            self.store.expert_utility(target_layer, eid)
+                        )
+                        worker.submit(
+                            target_layer, eid, priority=prio, promote_to_vram=promote_to_vram
+                        )
+                    else:
+                        self.store.prefetch_expert(
+                            target_layer, eid, promote_to_vram=promote_to_vram
+                        )
         return scheduled
+
+    def flush(self, timeout: float = 2.0) -> bool:
+        if self._async_worker is None:
+            return True
+        return self._async_worker.flush(timeout=timeout)
+
+    def close(self) -> None:
+        if self._async_worker is not None:
+            self._async_worker.close()
+            self._async_worker = None
 
 
 # Single-CUDA-Graph Doorbell + 3-Way Strictly-Lossless Co-Execution Engine
@@ -1499,7 +1855,8 @@ class DoorbellOffloadEngine:
            - Main stream: Shared Expert + VRAM-hot routed experts.
            - Background/overlapped cold servicer: resolves cold misses via Tier 2
              (RAM Victim) -> Tier 3 (single 4 KiB-aligned pread from ``experts.mate``),
-             partitions cold misses via FreeToken ``q*`` across PCIe DMA->GPU and
+             partitions cold misses using MoE-SpAc verify-batch multiplicity ``f_{l,e}``
+             plus K=4 inertial utility / FreeToken ``q*`` across PCIe DMA->GPU and
              CPU Mojo HRQ (zero expert dropping, zero stand-in substitution!), and
              publishes ``done_seq = kick_seq``.
       3. WAIT: poll ``mailbox[done_seq]`` until ``done_seq >= kick_seq``.
@@ -1514,17 +1871,36 @@ class DoorbellOffloadEngine:
         co_executor: FreeTokenCoExecutor | None = None,
         max_misses_per_layer: int = 64,
         async_doorbell_worker: bool = True,
+        async_prefetch_worker: bool = True,
         adaptive_q_star: bool = True,
         promote_cold_on_miss: bool = False,
+        promote_multi_hit_to_vram: bool = True,
+        multiplicity_routing: bool = True,
+        multi_hit_threshold: int = 2,
+        layer_compute_ms_default: float = 0.5,
+        cascade_breakeven_accept_rate: float = 0.25,
+        cascade_min_observations: int = 4,
+        cascade_min_hot_coverage: float = 0.05,
         prefetcher: DualHorizonOraclePrefetcher | None = None,
     ) -> None:
         self.store = store
         self.co_executor = co_executor or FreeTokenCoExecutor()
         self.max_misses_per_layer = max(1, int(max_misses_per_layer))
         self.async_doorbell_worker = bool(async_doorbell_worker)
+        self.async_prefetch_worker = bool(async_prefetch_worker)
         self.adaptive_q_star = bool(adaptive_q_star)
         self.promote_cold_on_miss = bool(promote_cold_on_miss)
+        self.promote_multi_hit_to_vram = bool(promote_multi_hit_to_vram)
+        self.multiplicity_routing = bool(multiplicity_routing)
+        self.multi_hit_threshold = max(2, int(multi_hit_threshold))
+        self.layer_compute_ms_default = max(0.0, float(layer_compute_ms_default))
+        self.cascade_breakeven_accept_rate = float(cascade_breakeven_accept_rate)
+        self.cascade_min_observations = max(1, int(cascade_min_observations))
+        self.cascade_min_hot_coverage = float(cascade_min_hot_coverage)
         self.prefetcher = prefetcher
+        self._specter = (
+            prefetcher.specter if prefetcher is not None else SpecterSpeculativePrefetcher()
+        )
 
         self.mailboxes: list[torch.Tensor] = [
             alloc_doorbell_mailbox(
@@ -1535,10 +1911,14 @@ class DoorbellOffloadEngine:
             for _ in range(store.num_layers)
         ]
 
-        # Adaptive FreeToken q* state tracking EWMA per-expert wall time on PCIe vs CPU.
+        # Live EWMA per-expert timings (microseconds) for adaptive q* and tier_cost_summary().
         self._q_star_current = self.co_executor.q_star
+        self._hot_us_per_exp = 0.0
         self._pcie_us_per_exp = 0.0
         self._cpu_us_per_exp = 0.0
+        self._nvme_us_per_exp = 0.0
+        self._layer_compute_ms_ewma = 0.0
+        self._nvme_miss_rate_ewma = 0.25
 
         self.total_steps = 0
         self.total_kicks = 0
@@ -1546,6 +1926,27 @@ class DoorbellOffloadEngine:
         self.total_hot_routes = 0
         self.total_pcie_cold_routes = 0
         self.total_cpu_cold_routes = 0
+        self.total_multi_hit_promotions = 0
+        self.total_single_hit_cpu_routes = 0
+        self.total_prefetch_scheduled = 0
+        self.total_prefetch_slack_skipped = 0
+        self.total_draft_resident_only_steps = 0
+        self.last_unique_experts = 0
+        self._last_draft_predicted_experts: dict[int, list[int]] = {}
+        self._last_cold_partition: dict[str, list[int]] = {"pcie": [], "cpu": []}
+
+        # Cascade break-even auto-gate state for Mode 3A VRAM-hot-only self-drafting.
+        self._cascade_ema_accept = 0.5
+        self._cascade_observations = 0
+        self._cascade_auto_disabled = False
+        self._draft_mode_local = threading.local()
+
+        # Non-blocking async prefetch worker thread + queue (never stalls store._lock).
+        self._prefetch_worker: _AsyncPrefetchWorker | None = (
+            _AsyncPrefetchWorker(store, max_queue_size=256)
+            if self.async_prefetch_worker
+            else None
+        )
 
         # Optional background doorbell servicer thread overlapping cold miss servicing with hot compute.
         self._worker_lock = threading.Lock()
@@ -1566,6 +1967,172 @@ class DoorbellOffloadEngine:
     def q_star(self) -> float:
         return float(self._q_star_current)
 
+    @property
+    def in_draft_resident_mode(self) -> bool:
+        return bool(getattr(self._draft_mode_local, "depth", 0) > 0)
+
+    @contextmanager
+    def draft_resident_context(self) -> Iterator[None]:
+        """Thread-local guard marking Mode 3A VRAM-hot-only drafting scope."""
+        depth = int(getattr(self._draft_mode_local, "depth", 0))
+        self._draft_mode_local.depth = depth + 1
+        try:
+            yield
+        finally:
+            self._draft_mode_local.depth = depth
+
+    def observe_draft_acceptance(self, k_drafted: int, n_accepted: int) -> None:
+        """Update Cascade break-even auto-gate from observed Mode 3A draft acceptance."""
+        k = max(0, int(k_drafted))
+        if k <= 0:
+            return
+        acc = max(0, min(k, int(n_accepted)))
+        reached = min(k, acc + 1)
+        rate = float(acc) / float(max(1, reached))
+        alpha = 0.25
+        self._cascade_ema_accept = (
+            rate
+            if self._cascade_observations == 0
+            else (1.0 - alpha) * self._cascade_ema_accept + alpha * rate
+        )
+        self._cascade_observations += 1
+        if (
+            self._cascade_observations >= self.cascade_min_observations
+            and self._cascade_ema_accept < self.cascade_breakeven_accept_rate
+        ):
+            self._cascade_auto_disabled = True
+
+    def cascade_draft_gate_open(self) -> bool:
+        """Return True when Mode 3A VRAM-hot-only self-drafting clears Cascade break-even."""
+        if self._cascade_auto_disabled:
+            return False
+        if self.store.vram_hot_coverage() < self.cascade_min_hot_coverage:
+            return False
+        if self._cascade_observations >= self.cascade_min_observations:
+            return self._cascade_ema_accept >= self.cascade_breakeven_accept_rate
+        return True
+
+    def reset_cascade_gate(self) -> None:
+        self._cascade_ema_accept = 0.5
+        self._cascade_observations = 0
+        self._cascade_auto_disabled = False
+
+    def tier_cost_summary(self) -> dict[str, float]:
+        """Export live per-expert tier latencies (ms) for AdaptiveMBudgetController / router."""
+        slot_bytes = float(max(EXPERTS_MATE_ALIGNMENT, self.store.estimate_expert_slot_bytes()))
+        gpu_gbps = max(1.0, float(self.co_executor.gpu_gbps))
+        pcie_gbps = max(1.0, float(self.co_executor.pcie_gbps))
+        cpu_gbps = max(1.0, float(self.co_executor.cpu_hrq_gbps))
+
+        fallback_hot_ms = max(1e-4, slot_bytes / (gpu_gbps * 1e6))
+        fallback_pcie_ms = max(1e-4, slot_bytes / (pcie_gbps * 1e6))
+        fallback_cpu_ms = max(1e-4, slot_bytes / (cpu_gbps * 1e6))
+        # Analytical NVMe Gen4 fallback (~5 GB/s effective random 4K-aligned pread).
+        fallback_nvme_ms = max(1e-4, slot_bytes / (5.0 * 1e6))
+
+        hot_ms = (self._hot_us_per_exp / 1000.0) if self._hot_us_per_exp > 0.0 else fallback_hot_ms
+        pcie_ms = (self._pcie_us_per_exp / 1000.0) if self._pcie_us_per_exp > 0.0 else fallback_pcie_ms
+        cpu_ms = (self._cpu_us_per_exp / 1000.0) if self._cpu_us_per_exp > 0.0 else fallback_cpu_ms
+        nvme_ms = (self._nvme_us_per_exp / 1000.0) if self._nvme_us_per_exp > 0.0 else fallback_nvme_ms
+
+        q = float(self._q_star_current)
+        co_exec_ms = q * pcie_ms + (1.0 - q) * cpu_ms
+        cold_miss_ms = max(co_exec_ms, min(pcie_ms, cpu_ms)) + self._nvme_miss_rate_ewma * nvme_ms
+        return {
+            "hot_ms": float(hot_ms),
+            "pcie_ms": float(pcie_ms),
+            "cpu_hrq_ms": float(cpu_ms),
+            "cold_miss_ms": float(cold_miss_ms),
+        }
+
+    def schedule_speculative_prefetch(
+        self,
+        draft_hidden_states: torch.Tensor | Mapping[int, torch.Tensor] | None = None,
+        router_weights_by_layer: Mapping[int, torch.Tensor] | None = None,
+        *,
+        top_k: int = 2,
+        predicted_experts_by_layer: Mapping[int, Sequence[int]] | None = None,
+        current_layer: int = -1,
+        draft_remaining_ms: float = 0.0,
+        layer_compute_ms: float | None = None,
+        pcie_ms_per_expert: float | None = None,
+        promote_to_vram: bool = False,
+        cutoff_layer: int | None = None,
+    ) -> dict[int, list[int]]:
+        """Non-blocking SP-MoE slack-gated speculative prefetch ahead of verify_tokens.
+
+        Never acquires ``self.store._lock`` on the calling thread.
+        """
+        if predicted_experts_by_layer is not None:
+            predicted: dict[int, list[int]] = {
+                int(lid): sorted({int(e) for e in eids})
+                for lid, eids in predicted_experts_by_layer.items()
+            }
+        elif draft_hidden_states is not None and router_weights_by_layer is not None:
+            predicted = self._specter.extract_draft_experts(
+                draft_hidden_states, router_weights_by_layer, top_k=max(1, int(top_k))
+            )
+        elif self._last_draft_predicted_experts:
+            predicted = {
+                lid: list(eids) for lid, eids in self._last_draft_predicted_experts.items()
+            }
+        else:
+            return {}
+
+        costs = self.tier_cost_summary()
+        eff_layer_ms = (
+            float(layer_compute_ms)
+            if layer_compute_ms is not None
+            else (
+                self._layer_compute_ms_ewma
+                if self._layer_compute_ms_ewma > 0.0
+                else self.layer_compute_ms_default
+            )
+        )
+        eff_pcie_ms = (
+            float(pcie_ms_per_expert)
+            if pcie_ms_per_expert is not None
+            else max(1e-4, costs["pcie_ms"])
+        )
+
+        gate_owner = self.prefetcher or DualHorizonOraclePrefetcher(
+            self.store, specter=self._specter, async_worker=False
+        )
+        allowed, skipped_layers = gate_owner.evaluate_cutoff_slack_gate(
+            predicted,
+            current_layer=current_layer,
+            draft_remaining_ms=draft_remaining_ms,
+            layer_compute_ms=eff_layer_ms,
+            pcie_ms_per_expert=eff_pcie_ms,
+            cutoff_layer=cutoff_layer,
+        )
+        self.total_prefetch_slack_skipped += skipped_layers
+
+        if self._prefetch_worker is None:
+            self._prefetch_worker = _AsyncPrefetchWorker(self.store, max_queue_size=256)
+
+        scheduled: dict[int, list[int]] = {}
+        for lid, eids in sorted(allowed.items()):
+            enq: list[int] = []
+            for eid in eids:
+                prio = float(lid) - 0.1 * float(self.store.expert_utility(lid, eid))
+                if self._prefetch_worker.submit(
+                    lid, eid, priority=prio, promote_to_vram=promote_to_vram
+                ):
+                    enq.append(eid)
+                    self.total_prefetch_scheduled += 1
+            if enq:
+                scheduled[lid] = enq
+        return scheduled
+
+    def flush_prefetch_queue(self, timeout: float = 2.0) -> bool:
+        ok = True
+        if self._prefetch_worker is not None:
+            ok = self._prefetch_worker.flush(timeout=timeout) and ok
+        if self.prefetcher is not None:
+            ok = self.prefetcher.flush(timeout=timeout) and ok
+        return ok
+
     def _update_adaptive_q_star(
         self,
         n_pcie: int,
@@ -1573,22 +2140,76 @@ class DoorbellOffloadEngine:
         n_cpu: int,
         cpu_sec: float,
     ) -> None:
+        alpha = 0.2
+        if n_pcie > 0 and pcie_sec > 0.0:
+            pcie_us = (pcie_sec * 1e6) / float(n_pcie)
+            self._pcie_us_per_exp = (
+                pcie_us
+                if self._pcie_us_per_exp == 0.0
+                else (1.0 - alpha) * self._pcie_us_per_exp + alpha * pcie_us
+            )
+        if n_cpu > 0 and cpu_sec > 0.0:
+            cpu_us = (cpu_sec * 1e6) / float(n_cpu)
+            self._cpu_us_per_exp = (
+                cpu_us
+                if self._cpu_us_per_exp == 0.0
+                else (1.0 - alpha) * self._cpu_us_per_exp + alpha * cpu_us
+            )
         if not self.adaptive_q_star or n_pcie <= 0 or n_cpu <= 0:
             return
-        pcie_us = (pcie_sec * 1e6) / float(n_pcie)
-        cpu_us = (cpu_sec * 1e6) / float(n_cpu)
-        alpha = 0.2
-        self._pcie_us_per_exp = (
-            pcie_us if self._pcie_us_per_exp == 0.0 else (1.0 - alpha) * self._pcie_us_per_exp + alpha * pcie_us
-        )
-        self._cpu_us_per_exp = (
-            cpu_us if self._cpu_us_per_exp == 0.0 else (1.0 - alpha) * self._cpu_us_per_exp + alpha * cpu_us
-        )
         # Equalize wall times: q * t_pcie = (1 - q) * t_cpu => q* = t_cpu / (t_pcie + t_cpu).
         denom = self._pcie_us_per_exp + self._cpu_us_per_exp
         if denom > 0.0:
             q_new = self._cpu_us_per_exp / denom
             self._q_star_current = max(0.0, min(1.0, q_new))
+
+    def _partition_cold_misses(
+        self,
+        layer_id: int,
+        miss_eids: Sequence[int],
+        ids_cpu: list[list[int]],
+    ) -> tuple[list[int], list[int], list[int], int]:
+        """MoE-SpAc verify-batch multiplicity + K=4 inertial utility cold partitioning.
+
+        For a multi-token verify batch (M >= 2), cold experts hit >= multi_hit_threshold
+        times amortize a single PCIe DMA->GPU transfer and are DMA-promoted, while 1-hit
+        cold experts run on CPU Mojo HRQ with zero PCIe weight transfer. For M == 1,
+        ranks cold misses by K=4 inertial utility and splits via adaptive FreeToken q*.
+        """
+        batch_m = len(ids_cpu)
+        miss_set = set(int(e) for e in miss_eids)
+        mult: dict[int, int] = {eid: 0 for eid in miss_set}
+        for row in ids_cpu:
+            for eid_raw in row:
+                ei = int(eid_raw)
+                if ei in mult:
+                    mult[ei] += 1
+
+        if self.multiplicity_routing and batch_m >= 2:
+            multi_hit = [
+                eid for eid in miss_set if mult[eid] >= self.multi_hit_threshold
+            ]
+            single_hit = [
+                eid for eid in miss_set if mult[eid] < self.multi_hit_threshold
+            ]
+            pcie_eids_list = sorted(
+                multi_hit,
+                key=lambda e: (-mult[e], -self.store.expert_utility(layer_id, e), e),
+            )
+            cpu_eids_list = sorted(
+                single_hit,
+                key=lambda e: (-self.store.expert_utility(layer_id, e), e),
+            )
+            return pcie_eids_list, cpu_eids_list, list(pcie_eids_list), len(cpu_eids_list)
+
+        ranked_misses = sorted(
+            miss_set,
+            key=lambda e: (-self.store.expert_utility(layer_id, e), e),
+        )
+        pcie_eids_list, cpu_eids_list = self.co_executor.split_cold_experts(
+            ranked_misses, q_star=self._q_star_current
+        )
+        return pcie_eids_list, cpu_eids_list, [], 0
 
     def _service_cold_misses(
         self,
@@ -1600,7 +2221,7 @@ class DoorbellOffloadEngine:
         weights_cpu: list[list[float]],
         target_device: torch.device,
     ) -> dict[str, Any]:
-        """Resolve all cold misses in mailbox via Tier 2/3 + FreeToken q* split (100% lossless)."""
+        """Resolve all cold misses in mailbox via Tier 2/3 + MoE-SpAc / FreeToken split (100% lossless)."""
         _mb_seq, _mb_layer, miss_eids = read_mailbox_misses(mailbox)
         batch_m = int(x_f32_cpu.shape[0])
         hidden_dim = int(x_f32_cpu.shape[1])
@@ -1617,11 +2238,13 @@ class DoorbellOffloadEngine:
                 "cpu_weights": None,
                 "pcie_eids_list": [],
                 "cpu_eids_list": [],
+                "multi_hit_eids": [],
+                "n_single_hit_cpu": 0,
             }
 
         # Partition ALL unique cold misses strictly between PCIe DMA->GPU and CPU Mojo HRQ.
-        pcie_eids_list, cpu_eids_list = self.co_executor.split_cold_experts(
-            miss_eids, q_star=self._q_star_current
+        pcie_eids_list, cpu_eids_list, multi_hit_eids, n_single_hit_cpu = (
+            self._partition_cold_misses(layer_id, miss_eids, ids_cpu)
         )
         pcie_set = set(pcie_eids_list)
         cpu_set = set(cpu_eids_list)
@@ -1636,12 +2259,30 @@ class DoorbellOffloadEngine:
 
         # Resolve cold experts from Tier 2 (RAM victim) -> Tier 3 (single 4 KiB-aligned pread).
         resolved_experts: dict[int, QuantizedExpertFFN] = {}
+        n_nvme_resolved = 0
+        nvme_sec_total = 0.0
         for eid in miss_eids:
             exp_dev = target_device if eid in pcie_set else torch.device("cpu")
-            exp_mod, _tier = self.store.fetch_cold_expert(
+            t_res0 = time.perf_counter()
+            exp_mod, src_tier = self.store.fetch_cold_expert(
                 layer_id, eid, device=exp_dev, cache_in_victim=True
             )
+            t_res = time.perf_counter() - t_res0
+            if src_tier == "nvme":
+                n_nvme_resolved += 1
+                nvme_sec_total += t_res
             resolved_experts[eid] = exp_mod
+
+        if miss_eids:
+            miss_frac = float(n_nvme_resolved) / float(len(miss_eids))
+            self._nvme_miss_rate_ewma = 0.8 * self._nvme_miss_rate_ewma + 0.2 * miss_frac
+        if n_nvme_resolved > 0 and nvme_sec_total > 0.0:
+            nvme_us = (nvme_sec_total * 1e6) / float(n_nvme_resolved)
+            self._nvme_us_per_exp = (
+                nvme_us
+                if self._nvme_us_per_exp == 0.0
+                else 0.8 * self._nvme_us_per_exp + 0.2 * nvme_us
+            )
 
         # Sub-path B1: PCIe DMA -> GPU cold experts.
         t0 = time.perf_counter()
@@ -1697,6 +2338,8 @@ class DoorbellOffloadEngine:
             "cpu_weights": cpu_w_t if n_cpu_routes > 0 else None,
             "pcie_eids_list": pcie_eids_list,
             "cpu_eids_list": cpu_eids_list,
+            "multi_hit_eids": multi_hit_eids,
+            "n_single_hit_cpu": n_single_hit_cpu,
             "n_pcie_routes": n_pcie_routes,
             "n_cpu_routes": n_cpu_routes,
         }
@@ -1725,6 +2368,72 @@ class DoorbellOffloadEngine:
                 self._pending_result = res
                 self._worker_cond.notify_all()
 
+    def _forward_draft_resident_only(
+        self,
+        layer_id: int,
+        x2d: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        *,
+        shared_expert: nn.Module | None = None,
+        out_dtype: torch.dtype = torch.float32,
+        record_draft_predictions: bool = True,
+    ) -> torch.Tensor:
+        """Mode 3A zero-weight self-drafting: VRAM-hot + shared experts only (zero Tier 2/3 traffic).
+
+        Used STRICTLY during drafting, NEVER during target verification. Records unmasked
+        cold router predictions so Rank 1 async prefetch can warm them ahead of verification.
+        """
+        lid = int(layer_id)
+        batch_m, hidden_dim = int(x2d.shape[0]), int(x2d.shape[1])
+        top_k = int(topk_ids.shape[1])
+        target_device = x2d.device
+
+        ids_cpu = topk_ids.detach().cpu().tolist()
+        weights_cpu = topk_weights.detach().cpu().to(torch.float32).tolist()
+        x_f32_dev = x2d.detach().to(device=target_device, dtype=torch.float32)
+
+        cold_predicted: set[int] = set()
+        self.total_draft_resident_only_steps += 1
+
+        with torch.no_grad():
+            out_acc = (
+                shared_expert(x2d).to(device=target_device, dtype=torch.float32)
+                if shared_expert is not None
+                else torch.zeros((batch_m, hidden_dim), dtype=torch.float32, device=target_device)
+            )
+            for m in range(batch_m):
+                x_row = x_f32_dev[m : m + 1]
+                hit_terms: list[tuple[int, float, torch.Tensor]] = []
+                w_sum = 0.0
+                for k_idx in range(top_k):
+                    eid = int(ids_cpu[m][k_idx])
+                    if not (0 <= eid < self.store.num_experts_per_layer):
+                        continue
+                    hot_exp = self.store.get_vram_expert(lid, eid)
+                    if hot_exp is not None:
+                        w_val = float(weights_cpu[m][k_idx])
+                        y_row = hot_exp(x_row).to(device=target_device, dtype=torch.float32)[0]
+                        hit_terms.append((eid, w_val, y_row))
+                        w_sum += w_val
+                    else:
+                        cold_predicted.add(eid)
+                if hit_terms:
+                    inv_w = (1.0 / w_sum) if w_sum > 1e-8 else 1.0
+                    hit_terms.sort(key=lambda item: item[0])
+                    for _eid, w_val, y_row in hit_terms:
+                        out_acc[m] = out_acc[m] + (w_val * inv_w) * y_row
+
+        if record_draft_predictions and cold_predicted:
+            self._last_draft_predicted_experts[lid] = sorted(cold_predicted)
+            if self._prefetch_worker is not None:
+                for eid in sorted(cold_predicted):
+                    prio = float(lid) - 0.1 * float(self.store.expert_utility(lid, eid))
+                    if self._prefetch_worker.submit(lid, eid, priority=prio, promote_to_vram=False):
+                        self.total_prefetch_scheduled += 1
+
+        return out_acc.to(dtype=out_dtype)
+
     def forward_layer(
         self,
         layer_id: int,
@@ -1735,8 +2444,14 @@ class DoorbellOffloadEngine:
         shared_expert: nn.Module | None = None,
         update_prefetch_predictor: bool = False,
         prev_layer_residual: torch.Tensor | None = None,
+        draft_resident_only: bool = False,
+        record_draft_predictions: bool = True,
     ) -> torch.Tensor:
-        """Execute one MoE layer via KICK -> Overlapped (VRAM Hot + PCIe + CPU HRQ) -> WAIT -> PSR Merge."""
+        """Execute one MoE layer via KICK -> Overlapped (VRAM Hot + PCIe + CPU HRQ) -> WAIT -> PSR Merge.
+
+        When ``draft_resident_only=True`` (strictly for Mode 3A self-drafting, NEVER target
+        verification), skips Tier 2/3 fetches and evaluates only VRAM-resident hot + shared experts.
+        """
         lid = int(layer_id)
         if not (0 <= lid < self.store.num_layers):
             raise ValueError(f"layer_id {lid} out of range [0, {self.store.num_layers})")
@@ -1747,6 +2462,18 @@ class DoorbellOffloadEngine:
         top_k = int(topk_ids.shape[1])
         target_device = x2d.device
         out_dtype = x.dtype
+
+        if draft_resident_only:
+            out_draft = self._forward_draft_resident_only(
+                lid,
+                x2d,
+                topk_ids,
+                topk_weights,
+                shared_expert=shared_expert,
+                out_dtype=out_dtype,
+                record_draft_predictions=record_draft_predictions,
+            )
+            return out_draft.reshape(orig_shape)
 
         mailbox = self.mailboxes[lid]
         slot_table = self.store.slot_tables[lid]
@@ -1769,6 +2496,15 @@ class DoorbellOffloadEngine:
         weights_cpu = topk_weights.detach().cpu().to(torch.float32).tolist()
         x_f32_dev = x2d.detach().to(device=target_device, dtype=torch.float32)
         x_f32_cpu = x_f32_dev.to(device="cpu")
+
+        # Track live unique experts and per-expert hit multiplicity across the verify batch.
+        all_hit_counts: dict[int, int] = {}
+        for row in ids_cpu:
+            for eid_raw in row:
+                ei = int(eid_raw)
+                if 0 <= ei < self.store.num_experts_per_layer:
+                    all_hit_counts[ei] = all_hit_counts.get(ei, 0) + 1
+        self.last_unique_experts = len(all_hit_counts)
 
         # 2a. Dispatch overlapped cold-miss servicing BEFORE/CONCURRENTLY WITH VRAM hot + shared compute.
         cold_res: dict[str, Any] | None = None
@@ -1798,8 +2534,10 @@ class DoorbellOffloadEngine:
                 )
         else:
             self.total_zero_miss_fast_paths += 1
+            self._last_cold_partition = {"pcie": [], "cpu": []}
 
         # 2b. VRAM-resident Shared Expert + Hot Routed Experts compute (overlapped with cold misses).
+        t_layer0 = time.perf_counter()
         shared_out: torch.Tensor | None = None
         with torch.no_grad():
             if shared_expert is not None:
@@ -1812,6 +2550,7 @@ class DoorbellOffloadEngine:
             hot_w_t = torch.zeros((batch_m, top_k), dtype=torch.float32, device=target_device)
             n_hot_routes = 0
 
+            t_hot0 = time.perf_counter()
             for m in range(batch_m):
                 x_row = x_f32_dev[m : m + 1]
                 for k_idx in range(top_k):
@@ -1825,6 +2564,21 @@ class DoorbellOffloadEngine:
                         hot_eids_t[m, k_idx] = eid
                         hot_w_t[m, k_idx] = float(weights_cpu[m][k_idx])
                         n_hot_routes += 1
+            t_hot = time.perf_counter() - t_hot0
+        t_layer_ms = (time.perf_counter() - t_layer0) * 1000.0
+        if t_layer_ms > 0.0:
+            self._layer_compute_ms_ewma = (
+                t_layer_ms
+                if self._layer_compute_ms_ewma == 0.0
+                else 0.8 * self._layer_compute_ms_ewma + 0.2 * t_layer_ms
+            )
+        if n_hot_routes > 0 and t_hot > 0.0:
+            hot_us = (t_hot * 1e6) / float(n_hot_routes)
+            self._hot_us_per_exp = (
+                hot_us
+                if self._hot_us_per_exp == 0.0
+                else 0.8 * self._hot_us_per_exp + 0.2 * hot_us
+            )
 
         # 3. GPU Doorbell WAIT AFTER VRAM-resident Shared + Hot Expert compute.
         doorbell_wait(mailbox, expected_seq=kick_seq, sleep_ns=64, max_spins=0)
@@ -1837,9 +2591,17 @@ class DoorbellOffloadEngine:
                 self._pending_result = None
 
         self.total_hot_routes += n_hot_routes
+        multi_hit_eids: list[int] = []
         if cold_res is not None:
             self.total_pcie_cold_routes += int(cold_res.get("n_pcie_routes", 0))
             self.total_cpu_cold_routes += int(cold_res.get("n_cpu_routes", 0))
+            multi_hit_eids = list(cold_res.get("multi_hit_eids", []))
+            self.total_multi_hit_promotions += len(multi_hit_eids)
+            self.total_single_hit_cpu_routes += int(cold_res.get("n_single_hit_cpu", 0))
+            self._last_cold_partition = {
+                "pcie": list(cold_res.get("pcie_eids_list", [])),
+                "cpu": list(cold_res.get("cpu_eids_list", [])),
+            }
 
         # 4. Deterministic PSR merge in strictly ascending logical expert_id order (0.000e+00 diff!).
         out = psr_merge_partials(
@@ -1856,9 +2618,17 @@ class DoorbellOffloadEngine:
             out_dtype=out_dtype,
         )
 
-        # Optional post-step LRU VRAM promotion & Horizon 2 online lookahead update (strictly lossless).
-        if has_misses and self.promote_cold_on_miss:
-            for eid in miss_eids:
+        # Update MoE-SpAc K=4 inertial utility scores before post-step VRAM promotions.
+        self.store.update_expert_utilities(lid, all_hit_counts)
+
+        # Post-step strictly-lossless VRAM promotion (multi-hit cold experts + optional full miss promote).
+        if has_misses:
+            promote_list = (
+                list(miss_eids)
+                if self.promote_cold_on_miss
+                else (multi_hit_eids if self.promote_multi_hit_to_vram else [])
+            )
+            for eid in promote_list:
                 self.store.promote_to_vram(lid, eid)
 
         if self.prefetcher is not None:
@@ -1872,11 +2642,30 @@ class DoorbellOffloadEngine:
                 self.prefetcher.residual_predictor.online_update(
                     lid - 1, prev_layer_residual, topk_ids, horizon=1
                 )
-            self.prefetcher.prefetch_from_residual(lid, x2d, top_k=top_k, promote_to_vram=False)
+            if self._prefetch_worker is not None and self.prefetcher.residual_predictor is not None:
+                pred = self.prefetcher.residual_predictor
+                for h in pred.horizons:
+                    t_lid = lid + h
+                    if not pred.has_head(lid, horizon=h):
+                        continue
+                    pred_ids = pred.predict_topk(lid, x2d, top_k=top_k, horizon=h)
+                    for eid in sorted({int(v) for v in pred_ids.detach().cpu().reshape(-1).tolist()}):
+                        if not self.store.is_vram_hot_fast(t_lid, eid):
+                            prio = float(t_lid) - 0.1 * float(self.store.expert_utility(t_lid, eid))
+                            if self._prefetch_worker.submit(
+                                t_lid, eid, priority=prio, promote_to_vram=False
+                            ):
+                                self.total_prefetch_scheduled += 1
+            else:
+                self.prefetcher.prefetch_from_residual(lid, x2d, top_k=top_k, promote_to_vram=False)
 
         return out.reshape(orig_shape)
 
     def stats(self) -> dict[str, Any]:
+        store_st = self.store.stats()
+        pf_completed = (
+            self._prefetch_worker.completed if self._prefetch_worker is not None else 0
+        )
         return {
             "total_steps": self.total_steps,
             "total_kicks": self.total_kicks,
@@ -1884,17 +2673,261 @@ class DoorbellOffloadEngine:
             "total_hot_routes": self.total_hot_routes,
             "total_pcie_cold_routes": self.total_pcie_cold_routes,
             "total_cpu_cold_routes": self.total_cpu_cold_routes,
+            "multi_hit_promotions": self.total_multi_hit_promotions,
+            "single_hit_cpu_routes": self.total_single_hit_cpu_routes,
+            "prefetch_scheduled": self.total_prefetch_scheduled,
+            "prefetch_completed": pf_completed,
+            "prefetch_hits": int(store_st.get("prefetch_hits", 0)),
+            "prefetch_slack_skipped": self.total_prefetch_slack_skipped,
+            "draft_resident_only_steps": self.total_draft_resident_only_steps,
+            "last_unique_experts": self.last_unique_experts,
+            "cascade_gate_open": self.cascade_draft_gate_open(),
+            "cascade_ema_accept": self._cascade_ema_accept,
             "q_star": self._q_star_current,
-            "store": self.store.stats(),
+            "tier_cost_summary": self.tier_cost_summary(),
+            "store": store_st,
         }
 
     def close(self) -> None:
+        if self._prefetch_worker is not None:
+            self._prefetch_worker.close()
+            self._prefetch_worker = None
+        if self.prefetcher is not None:
+            self.prefetcher.close()
         if self._worker_thread is not None:
             with self._worker_cond:
                 self._worker_stop = True
                 self._worker_cond.notify_all()
             self._worker_thread.join(timeout=2.0)
             self._worker_thread = None
+
+
+# Rank 3A: Zero-Weight VRAM-Hot-Only MoE Self-Drafter (duck-typed for Tier 2.5 router hook)
+
+
+@dataclass(slots=True)
+class _SelfDraftDistribution:
+    """Duck-typed draft token distribution compatible with lossless_verify_chain."""
+
+    token_id: int
+    prob_of_token: float
+    full_probs: torch.Tensor | None = None
+    sub_probs: torch.Tensor | None = None
+    top_token_ids: torch.Tensor | None = None
+    fr_spec_head: Any = None
+    is_point_mass: bool = False
+
+    def prob_of(self, token_id: int) -> float:
+        tid = int(token_id)
+        if tid == self.token_id:
+            return float(self.prob_of_token)
+        if self.is_point_mass:
+            return 0.0
+        if self.full_probs is not None:
+            if 0 <= tid < int(self.full_probs.shape[-1]):
+                return float(self.full_probs[tid].item())
+            return 0.0
+        return 0.0
+
+    def to_full_probs(self, full_vocab_size: int, device: torch.device) -> torch.Tensor:
+        if self.full_probs is not None:
+            return self.full_probs.to(device=device, dtype=torch.float32)
+        out = torch.zeros(full_vocab_size, dtype=torch.float32, device=device)
+        if 0 <= self.token_id < full_vocab_size:
+            out[self.token_id] = 1.0 if self.is_point_mass else float(self.prob_of_token)
+        return out
+
+
+class ResidentExpertSelfDrafter:
+    """Zero-extra-weight Mode 3A MoE self-drafter using only VRAM-hot + shared experts.
+
+    Duck-typed for ``UnifiedSpeculatorRouter`` Tier 2.5 ``self_spec_drafter`` without
+    importing ``mate.speculative``. Enforces Cascade break-even auto-gating so low-coverage
+    cold offload regimes automatically disable self-drafting rather than turning net-negative.
+    """
+
+    name: str = "resident_moe_self_spec"
+
+    def __init__(
+        self,
+        offload_engine: DoorbellOffloadEngine,
+        draft_step_fn: Callable[[int, int], torch.Tensor],
+        *,
+        max_draft_tokens: int = 4,
+        breakeven_accept_rate: float = 0.25,
+        min_observations: int = 4,
+        min_hot_coverage: float = 0.05,
+        schedule_prefetch_after_draft: bool = True,
+    ) -> None:
+        self.offload_engine = offload_engine
+        self.draft_step_fn = draft_step_fn
+        self.max_draft_tokens = max(1, int(max_draft_tokens))
+        self.breakeven_accept_rate = float(breakeven_accept_rate)
+        self.min_observations = max(1, int(min_observations))
+        self.min_hot_coverage = float(min_hot_coverage)
+        self.schedule_prefetch_after_draft = bool(schedule_prefetch_after_draft)
+
+        self.ema_accept_rate: float = 0.5
+        self.observations: int = 0
+        self.cascade_auto_disabled: bool = False
+        self.total_proposals: int = 0
+        self.total_drafted: int = 0
+        self.total_accepted: int = 0
+        self._last_k: int = 0
+        self._history_len: int = 0
+
+    def reset(self) -> None:
+        self.ema_accept_rate = 0.5
+        self.observations = 0
+        self.cascade_auto_disabled = False
+        self._last_k = 0
+        self._history_len = 0
+        self.offload_engine.reset_cascade_gate()
+
+    def observe_tokens(
+        self,
+        token_ids: Sequence[int],
+        hidden: torch.Tensor | None = None,
+    ) -> None:
+        del hidden
+        self._history_len += len(token_ids)
+
+    def is_enabled(self) -> bool:
+        """Return True when Cascade break-even and VRAM coverage gates allow Mode 3A drafting."""
+        if self.cascade_auto_disabled:
+            return False
+        if not self.offload_engine.cascade_draft_gate_open():
+            return False
+        if self.offload_engine.store.vram_hot_coverage() < self.min_hot_coverage:
+            return False
+        if self.observations >= self.min_observations:
+            return self.ema_accept_rate >= self.breakeven_accept_rate
+        return True
+
+    def propose_with_dists(
+        self,
+        last_token_id: int,
+        k: int | None = None,
+        *,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        conf_threshold: float = 0.0,
+        min_drafts: int = 1,
+        rng: torch.Generator | None = None,
+    ) -> tuple[list[int], list[_SelfDraftDistribution], list[float]]:
+        """Draft up to ``k`` tokens strictly with VRAM-hot experts (zero cold fetches)."""
+        del top_p
+        k_req = self.max_draft_tokens if k is None else min(self.max_draft_tokens, max(0, int(k)))
+        if k_req <= 0 or not self.is_enabled():
+            self._last_k = 0
+            return [], [], []
+
+        draft_ids: list[int] = []
+        draft_dists: list[_SelfDraftDistribution] = []
+        draft_confs: list[float] = []
+        cur_tok = int(last_token_id)
+
+        with torch.no_grad(), self.offload_engine.draft_resident_context():
+            for step_i in range(k_req):
+                logits_raw = self.draft_step_fn(cur_tok, step_i)
+                logits_1d = logits_raw.detach().reshape(-1).to(dtype=torch.float32)
+                if float(temperature) <= 0.0:
+                    probs = torch.softmax(logits_1d, dim=-1)
+                    top_p_val, top_i_val = torch.max(probs, dim=-1)
+                    tok = int(top_i_val.item())
+                    conf = float(top_p_val.item())
+                    dist = _SelfDraftDistribution(
+                        token_id=tok,
+                        prob_of_token=1.0,
+                        is_point_mass=True,
+                    )
+                else:
+                    scaled = logits_1d / max(1e-5, float(temperature))
+                    probs = torch.softmax(scaled, dim=-1)
+                    if rng is not None:
+                        tok = int(torch.multinomial(probs.cpu(), 1, generator=rng).item())
+                    else:
+                        tok = int(torch.multinomial(probs, 1).item())
+                    conf = float(probs[tok].item())
+                    dist = _SelfDraftDistribution(
+                        token_id=tok,
+                        prob_of_token=conf,
+                        full_probs=probs.detach().cpu(),
+                        is_point_mass=False,
+                    )
+
+                if (
+                    float(conf_threshold) > 0.0
+                    and len(draft_ids) >= int(min_drafts)
+                    and conf < float(conf_threshold)
+                ):
+                    break
+                draft_ids.append(tok)
+                draft_dists.append(dist)
+                draft_confs.append(conf)
+                cur_tok = tok
+
+        self._last_k = len(draft_ids)
+        self.total_proposals += 1
+        self.total_drafted += self._last_k
+
+        if self.schedule_prefetch_after_draft and self.offload_engine._last_draft_predicted_experts:
+            self.offload_engine.schedule_speculative_prefetch(
+                predicted_experts_by_layer=self.offload_engine._last_draft_predicted_experts,
+                current_layer=-1,
+                draft_remaining_ms=0.5,
+            )
+
+        return draft_ids, draft_dists, draft_confs
+
+    def propose(
+        self,
+        last_token: int,
+        max_k: int,
+        hidden: torch.Tensor | None = None,
+        dice_seed: int | None = None,
+    ) -> tuple[list[int], dict[str, Any]]:
+        """SpeculatorProtocol-compatible propose() hook."""
+        del hidden, dice_seed
+        ids, dists, confs = self.propose_with_dists(last_token, k=max_k, temperature=0.0)
+        return ids, {"dists": dists, "confidences": confs, "source": self.name}
+
+    def on_verify(self, accepted_count: int, new_seq_len: int = 0) -> None:
+        del new_seq_len
+        if self._last_k <= 0:
+            return
+        acc = max(0, min(self._last_k, int(accepted_count)))
+        self.total_accepted += acc
+        reached = min(self._last_k, acc + 1)
+        rate = float(acc) / float(max(1, reached))
+        alpha = 0.25
+        self.ema_accept_rate = (
+            rate
+            if self.observations == 0
+            else (1.0 - alpha) * self.ema_accept_rate + alpha * rate
+        )
+        self.observations += 1
+        if (
+            self.observations >= self.min_observations
+            and self.ema_accept_rate < self.breakeven_accept_rate
+        ):
+            self.cascade_auto_disabled = True
+        self.offload_engine.observe_draft_acceptance(self._last_k, acc)
+
+    def on_accept(self, accepted_count: int) -> None:
+        self.on_verify(accepted_count, 0)
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "enabled": self.is_enabled(),
+            "cascade_auto_disabled": self.cascade_auto_disabled,
+            "ema_accept_rate": self.ema_accept_rate,
+            "observations": self.observations,
+            "total_proposals": self.total_proposals,
+            "total_drafted": self.total_drafted,
+            "total_accepted": self.total_accepted,
+        }
 
 
 __all__ = [
@@ -1908,6 +2941,7 @@ __all__ = [
     "ExpertsMateReader",
     "ExpertsMateWriter",
     "LearnedResidualLookaheadPredictor",
+    "ResidentExpertSelfDrafter",
     "SpecterSpeculativePrefetcher",
     "ThreeTierExpertStore",
     "align_up_4k",

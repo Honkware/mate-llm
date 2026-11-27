@@ -1167,6 +1167,43 @@ def _extract_anchor_hidden(model: nn.Module, token_id: int, device: torch.device
     return model.model.norm(emb)
 
 
+def _collect_model_router_weights(model: nn.Module) -> tuple[dict[int, torch.Tensor], int]:
+    router_weights: dict[int, torch.Tensor] = {}
+    top_k = 2
+    for lid, layer in enumerate(getattr(model.model, "layers", [])):
+        mlp = getattr(layer, "mlp", None)
+        if mlp is None:
+            continue
+        router = getattr(mlp, "router", None) or getattr(mlp, "gate", None)
+        r_w = getattr(router, "weight", None)
+        if isinstance(r_w, torch.Tensor):
+            router_weights[int(lid)] = r_w.detach()
+            top_k = max(top_k, int(getattr(mlp, "top_k", 2)))
+    return router_weights, top_k
+
+
+def _schedule_bench_spec_prefetch(
+    offload_eng: DoorbellOffloadEngine | None,
+    model: nn.Module,
+    verify_tokens_list: Sequence[int],
+    router_weights: dict[int, torch.Tensor],
+    top_k: int,
+    device: torch.device,
+) -> None:
+    if offload_eng is None or not router_weights or not verify_tokens_list:
+        return
+    with torch.no_grad():
+        tok_t = torch.tensor([list(verify_tokens_list)], dtype=torch.long, device=device)
+        draft_h = model.model.embed_tokens(tok_t)
+        offload_eng.schedule_speculative_prefetch(
+            draft_h,
+            router_weights,
+            top_k=top_k,
+            current_layer=-1,
+            draft_remaining_ms=0.5,
+        )
+
+
 def _propose_mtp_plus_suffix(
     suffix: SuffixSpeculator | SAMSpeculator,
     mtp: NativeMTPDrafter | None,
@@ -1323,6 +1360,9 @@ def _run_section_1b_cell(
         )
 
     mtp = NativeMTPDrafter.from_model(model)
+    router_weights_1b, router_top_k_1b = (
+        _collect_model_router_weights(model) if offload_eng is not None else ({}, 2)
+    )
     qsa_layers = [
         i
         for i, layer in enumerate(model.model.layers)
@@ -1378,8 +1418,8 @@ def _run_section_1b_cell(
             anchor = int(torch.argmax(_last_logits_1d(sp_logits)).item())
             spec_tokens = [anchor]
             history = list(audit_prefix) + [anchor]
-            suffix = SAMSpeculator(min_match_len=2, max_verify_len=spec_width)
-            suffix.update(history)
+            suffix = SAMSpeculator(min_match_len=2)
+            suffix.observe_tokens(history)
             recycler = TokenRecyclingSpeculator(top_k=8, max_nodes=spec_width)
             if audit_prefix:
                 recycler.update_from_logits([int(audit_prefix[-1])], _last_logits_1d(sp_logits).unsqueeze(0))
@@ -1399,16 +1439,20 @@ def _run_section_1b_cell(
                     device=device,
                     recycler=recycler,
                 )
-                verify_in = torch.tensor([[anchor, *d_toks]], dtype=torch.long, device=device)
+                verify_seq = [anchor, *d_toks]
+                _schedule_bench_spec_prefetch(
+                    offload_eng, model, verify_seq, router_weights_1b, router_top_k_1b, device
+                )
+                verify_in = torch.tensor([verify_seq], dtype=torch.long, device=device)
                 v_logits = runner.verify_tokens(verify_in, start_pos=cur_pos)
-                recycler.update_from_logits([anchor, *d_toks], v_logits)
+                recycler.update_from_logits(verify_seq, v_logits)
                 vres = lossless_verify_chain(v_logits, d_toks, d_dists, temperature=0.0, rng=rng_sp)
                 keep_len = cur_pos + vres.n_accepted + 1
                 runner.crop(keep_len)
                 emitted = vres.emitted_tokens[:need]
                 spec_tokens.extend(emitted)
                 history.extend(emitted)
-                suffix.update(emitted)
+                suffix.observe_tokens(emitted)
                 anchor = emitted[-1]
                 cur_pos = keep_len
 
@@ -1445,8 +1489,8 @@ def _run_section_1b_cell(
             logits0, _ = _seed_runner_to_depth(runner, prompt_ids, depth, synthetic=synthetic)
             anchor = int(torch.argmax(_last_logits_1d(logits0)).item())
             history = list(prompt_ids[: min(len(prompt_ids), 256)]) + [anchor]
-            suffix = SAMSpeculator(min_match_len=2, max_verify_len=spec_width)
-            suffix.update(history)
+            suffix = SAMSpeculator(min_match_len=2)
+            suffix.observe_tokens(history)
             recycler = TokenRecyclingSpeculator(top_k=8, max_nodes=spec_width)
             if prompt_ids:
                 recycler.update_from_logits([int(prompt_ids[-1])], _last_logits_1d(logits0).unsqueeze(0))
@@ -1469,9 +1513,13 @@ def _run_section_1b_cell(
                     device=device,
                     recycler=recycler,
                 )
-                verify_in = torch.tensor([[anchor, *d_toks]], dtype=torch.long, device=device)
+                verify_seq = [anchor, *d_toks]
+                _schedule_bench_spec_prefetch(
+                    offload_eng, model, verify_seq, router_weights_1b, router_top_k_1b, device
+                )
+                verify_in = torch.tensor([verify_seq], dtype=torch.long, device=device)
                 v_logits = runner.verify_tokens(verify_in, start_pos=cur_pos)
-                recycler.update_from_logits([anchor, *d_toks], v_logits)
+                recycler.update_from_logits(verify_seq, v_logits)
                 vres = lossless_verify_chain(v_logits, d_toks, d_dists, temperature=temp, rng=rng_t)
                 keep_len = cur_pos + vres.n_accepted + 1
                 runner.crop(keep_len)
@@ -1482,7 +1530,7 @@ def _run_section_1b_cell(
                     suffix_hits_total += s_u
                     mtp_drafts_total += m_u
                 history.extend(emitted)
-                suffix.update(emitted)
+                suffix.observe_tokens(emitted)
                 anchor = emitted[-1]
                 cur_pos = keep_len
             _sync_device(device)
@@ -1516,7 +1564,7 @@ def _run_section_1b_cell(
             t1_samples=t1_samples,
             lossless_verified=lossless_ok,
         )
-        cell.telemetry = {
+        telemetry_1b: dict[str, Any] = {
             "mode": mode,
             "synthetic": synthetic,
             "mtp_present": mtp is not None,
@@ -1525,6 +1573,18 @@ def _run_section_1b_cell(
             "t1_chi2_stat": t1_chi2,
             "t1_tv_distance": t1_tv,
         }
+        if offload_eng is not None:
+            off_st = offload_eng.stats()
+            telemetry_1b["offload_prefetch"] = {
+                "prefetch_scheduled": int(off_st.get("prefetch_scheduled", 0)),
+                "prefetch_completed": int(off_st.get("prefetch_completed", 0)),
+                "prefetch_hits": int(off_st.get("prefetch_hits", 0)),
+                "prefetch_slack_skipped": int(off_st.get("prefetch_slack_skipped", 0)),
+                "multi_hit_promotions": int(off_st.get("multi_hit_promotions", 0)),
+                "single_hit_cpu_routes": int(off_st.get("single_hit_cpu_routes", 0)),
+                "tier_cost_summary": off_st.get("tier_cost_summary", {}),
+            }
+        cell.telemetry = telemetry_1b
         return cell
     finally:
         engram_eng.close()
@@ -1881,6 +1941,9 @@ def _run_section_3_cell(
             torch.cuda.reset_peak_memory_stats(device)
 
         mtp = NativeMTPDrafter.from_model(model) if use_spec else None
+        router_weights_3, router_top_k_3 = (
+            _collect_model_router_weights(model) if use_spec else ({}, 2)
+        )
         trial_tps: list[float] = []
         trial_tau: list[float] = []
         measured_tokens_total = 0
@@ -1920,7 +1983,11 @@ def _run_section_3_cell(
                     d_toks, d_dists, _, _ = _propose_mtp_plus_suffix(
                         suffix, mtp, model, history, max_draft=k_prop, temperature=0.0, rng=rng_o, device=device
                     )
-                    verify_in = torch.tensor([[anchor, *d_toks]], dtype=torch.long, device=device)
+                    verify_seq = [anchor, *d_toks]
+                    _schedule_bench_spec_prefetch(
+                        offload_eng, model, verify_seq, router_weights_3, router_top_k_3, device
+                    )
+                    verify_in = torch.tensor([verify_seq], dtype=torch.long, device=device)
                     v_logits = r_off.verify_tokens(verify_in, start_pos=cur_pos)
                     vres = lossless_verify_chain(v_logits, d_toks, d_dists, temperature=0.0, rng=rng_o)
                     keep_len = cur_pos + vres.n_accepted + 1
@@ -1958,6 +2025,7 @@ def _run_section_3_cell(
             vram_gb = float(vram_slots_used * slot_b) / 1e9
 
         nvme_gb = float(int(experts_path.stat().st_size) + int(engram_path.stat().st_size)) / 1e9
+        off_stats = offload_eng.stats()
 
         cell.evidence_tag = "MEASURED"
         cell.status = "ok"
@@ -1984,7 +2052,14 @@ def _run_section_3_cell(
             "q_star": round(offload_eng.q_star, 4),
             "nvme_pread_count": int(reader.pread_count),
             "nvme_bytes_read_measured": nvme_bytes_delta,
-            "offload_stats": offload_eng.stats(),
+            "prefetch_scheduled": int(off_stats.get("prefetch_scheduled", 0)),
+            "prefetch_completed": int(off_stats.get("prefetch_completed", 0)),
+            "prefetch_hits": int(off_stats.get("prefetch_hits", 0)),
+            "prefetch_slack_skipped": int(off_stats.get("prefetch_slack_skipped", 0)),
+            "multi_hit_promotions": int(off_stats.get("multi_hit_promotions", 0)),
+            "single_hit_cpu_routes": int(off_stats.get("single_hit_cpu_routes", 0)),
+            "tier_cost_summary": off_stats.get("tier_cost_summary", {}),
+            "offload_stats": off_stats,
             "engram_stats": engram_off.stats(),
             "hrq_cpu_miss_tier": hrq_probe,
         }

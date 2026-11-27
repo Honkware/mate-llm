@@ -54,7 +54,9 @@ from .cuda_ext._ops_gdn import (
     gdn_tree_verify_fwht_i8,
     gdn_tree_verify_ref,
     gdn_treewy_commit,
+    gdn_bole_tree_verify,
     gdn_treewy_verify,
+    has_gdn_bole_tree_verify,
     has_conv1d_gdn_ab_decode_step_fwht_i8,
     precompute_ab_rot_i8,
 )
@@ -1051,6 +1053,11 @@ class HybridFastDecodeRunner:
         self._engram_layer_mods: dict[int, tuple[nn.Module | None, Any]] = {}
         self._engram_token_history: list[int] = []
         detected_engram_layers: list[int] = []
+        self._offload_engine: DoorbellOffloadEngine | None = offload_engine
+        self._collecting_moe_telemetry: bool = False
+        self._step_unique_experts_sum: int = 0
+        self._step_moe_layer_count: int = 0
+        self._last_verify_unique_experts: int | None = None
 
         self._hyper_num_branches: int = 1
         self._hyper_collapse: str = str(getattr(config, "hyper_collapse", "mean")).strip().lower()
@@ -1861,6 +1868,48 @@ class HybridFastDecodeRunner:
                 sp.moe.offload_engine = engine
                 sp.moe.offload_layer_id = moe_cursor
             moe_cursor += 1
+        if target_ids is None:
+            self._offload_engine = engine
+        else:
+            found = next(
+                (sp.moe.offload_engine for sp in self._specs if sp.moe is not None and sp.moe.offload_engine is not None),
+                None,
+            )
+            self._offload_engine = found
+
+    def _schedule_offload_prefetch_for_verify(self, token_ids: torch.Tensor) -> None:
+        """Invoke non-blocking speculative offload prefetch ahead of verify_tokens when attached."""
+        eng = self._offload_engine
+        if eng is None:
+            for sp in self._specs:
+                if sp.moe is not None and sp.moe.offload_engine is not None:
+                    eng = sp.moe.offload_engine
+                    self._offload_engine = eng
+                    break
+        if eng is None or not hasattr(eng, "schedule_speculative_prefetch"):
+            return
+
+        router_weights: dict[int, torch.Tensor] = {}
+        top_k = 2
+        with torch.no_grad():
+            ids_2d = token_ids if token_ids.ndim == 2 else token_ids.unsqueeze(0)
+            draft_h = self._lookup_embed(ids_2d)
+            h_dim = int(draft_h.shape[-1])
+            for sp in self._specs:
+                if sp.moe is None or sp.moe.offload_engine is not eng:
+                    continue
+                r_w = getattr(sp.moe.router, "weight", None)
+                if isinstance(r_w, torch.Tensor) and int(r_w.shape[-1]) == h_dim:
+                    router_weights[int(sp.moe.offload_layer_id)] = r_w.detach()
+                    top_k = max(top_k, int(sp.moe.top_k))
+            if router_weights:
+                eng.schedule_speculative_prefetch(
+                    draft_h,
+                    router_weights,
+                    top_k=top_k,
+                    current_layer=-1,
+                    draft_remaining_ms=0.5,
+                )
 
     def reset_cache(self) -> None:
         self._seq_len = 0
@@ -2336,6 +2385,11 @@ class HybridFastDecodeRunner:
             route_scale=moe_spec.route_scale,
             renorm=moe_spec.renorm,
         )
+        if self._collecting_moe_telemetry:
+            flat_ids = topk_ids.detach().reshape(-1)
+            valid_ids = flat_ids[flat_ids >= 0]
+            self._step_unique_experts_sum += int(torch.unique(valid_ids).numel())
+            self._step_moe_layer_count += 1
 
         # Path 1: Strictly-lossless 3-tier Doorbell offload (0.000e+00 diff vs resident PSR).
         if moe_spec.offload_engine is not None:
@@ -5336,6 +5390,10 @@ class HybridFastDecodeRunner:
         tape_len_t = torch.tensor([tape_prefix], dtype=torch.int32, device=self.device)
         tap_set = self._resolve_tap_layers() if capture_hidden else None
         layer_taps: list[torch.Tensor] = []
+        self._step_unique_experts_sum = 0
+        self._step_moe_layer_count = 0
+        self._last_verify_unique_experts = None
+        self._collecting_moe_telemetry = True
 
         with torch.no_grad():
             hidden = self._lookup_embed(ids)
@@ -5433,29 +5491,57 @@ class HybridFastDecodeRunner:
                     ta = self._gdn_tape_a[idx]
                     tb = self._gdn_tape_b[idx]
 
-                    gdn_out = gdn_treewy_verify(
-                        qkv_conv.contiguous(),
-                        z_lin.contiguous(),
-                        a_t.contiguous(),
-                        b_t.contiguous(),
-                        spec.A_log,
-                        spec.dt_bias,
-                        spec.gdn_norm_weight,
-                        state_ckpt,
-                        parent_idx_t=parent_idx_t,
-                        num_k_heads=spec.num_k_heads,
-                        num_v_heads=spec.num_v_heads,
-                        head_k_dim=spec.head_k_dim,
-                        head_v_dim=spec.head_v_dim,
-                        state_row_scale_opt=state_sc,
-                        tape_qkv_opt=tqkv if tape_prefix > 0 else None,
-                        tape_a_opt=ta if tape_prefix > 0 else None,
-                        tape_b_opt=tb if tape_prefix > 0 else None,
-                        tape_len_t_opt=tape_len_t if tape_prefix > 0 else None,
-                        state_mode=self._gdn_state_mode,
-                        norm_eps=spec.gdn_norm_eps,
-                        pace_clip_alpha=self.pace_clip_alpha,
+                    use_bole = bool(
+                        (state_ckpt.is_cuda and has_gdn_bole_tree_verify()) or (m > 32)
                     )
+                    if use_bole:
+                        gdn_out = gdn_bole_tree_verify(
+                            qkv_conv.contiguous(),
+                            z_lin.contiguous(),
+                            a_t.contiguous(),
+                            b_t.contiguous(),
+                            spec.A_log,
+                            spec.dt_bias,
+                            spec.gdn_norm_weight,
+                            state_ckpt,
+                            parent_idx_t=parent_idx_t,
+                            num_k_heads=spec.num_k_heads,
+                            num_v_heads=spec.num_v_heads,
+                            head_k_dim=spec.head_k_dim,
+                            head_v_dim=spec.head_v_dim,
+                            state_row_scale_opt=state_sc,
+                            tape_qkv_opt=tqkv if tape_prefix > 0 else None,
+                            tape_a_opt=ta if tape_prefix > 0 else None,
+                            tape_b_opt=tb if tape_prefix > 0 else None,
+                            tape_len_t_opt=tape_len_t if tape_prefix > 0 else None,
+                            state_mode=self._gdn_state_mode,
+                            norm_eps=spec.gdn_norm_eps,
+                            pace_clip_alpha=self.pace_clip_alpha,
+                        )
+                    else:
+                        gdn_out = gdn_treewy_verify(
+                            qkv_conv.contiguous(),
+                            z_lin.contiguous(),
+                            a_t.contiguous(),
+                            b_t.contiguous(),
+                            spec.A_log,
+                            spec.dt_bias,
+                            spec.gdn_norm_weight,
+                            state_ckpt,
+                            parent_idx_t=parent_idx_t,
+                            num_k_heads=spec.num_k_heads,
+                            num_v_heads=spec.num_v_heads,
+                            head_k_dim=spec.head_k_dim,
+                            head_v_dim=spec.head_v_dim,
+                            state_row_scale_opt=state_sc,
+                            tape_qkv_opt=tqkv if tape_prefix > 0 else None,
+                            tape_a_opt=ta if tape_prefix > 0 else None,
+                            tape_b_opt=tb if tape_prefix > 0 else None,
+                            tape_len_t_opt=tape_len_t if tape_prefix > 0 else None,
+                            state_mode=self._gdn_state_mode,
+                            norm_eps=spec.gdn_norm_eps,
+                            pace_clip_alpha=self.pace_clip_alpha,
+                        )
                     attn_out = spec.out_proj(gdn_out)
 
                     self._gdn_tape_qkv_raw[idx][:, tape_prefix : tape_prefix + m, :].copy_(qkv_lin)
@@ -5532,6 +5618,11 @@ class HybridFastDecodeRunner:
                 cap_v = self._final_logit_softcapping
                 logits = torch.tanh(logits / cap_v) * cap_v
 
+        self._collecting_moe_telemetry = False
+        if self._step_moe_layer_count > 0:
+            self._last_verify_unique_experts = max(
+                1, int(round(float(self._step_unique_experts_sum) / float(self._step_moe_layer_count)))
+            )
         self._record_engram_tokens(ids_list, start_pos=s0)
         self._seq_len = s1
         if self._gdn_rec_states:
@@ -6226,6 +6317,32 @@ class HybridFastDecodeRunner:
             else:
                 active_spec.observe_tokens(prompt_list + [first_tok])
 
+            ver_accepts_uniq = False
+            prop_accepts_tier_costs = False
+            if is_routed_spec:
+                try:
+                    sig = inspect.signature(active_spec.verify_and_update)
+                    ver_accepts_uniq = (
+                        "unique_experts_observed" in sig.parameters
+                        or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in sig.parameters.values()
+                        )
+                    )
+                except (TypeError, ValueError):
+                    ver_accepts_uniq = True
+                try:
+                    p_sig = inspect.signature(active_spec.propose_route)
+                    prop_accepts_tier_costs = (
+                        "tier_cost_summary" in p_sig.parameters
+                        or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in p_sig.parameters.values()
+                        )
+                    )
+                except (TypeError, ValueError):
+                    prop_accepts_tier_costs = False
+
             cur_tok = first_tok
             while len(generated) < max_new_tokens and self._seq_len < self.max_seq_len:
                 rem = max_new_tokens - len(generated)
@@ -6233,21 +6350,36 @@ class HybridFastDecodeRunner:
                 routed_prop: Any = None
                 if budget >= 1:
                     if is_routed_spec:
-                        routed_prop = active_spec.propose_route(
-                            last_token=cur_tok,
-                            max_k=budget,
-                            temperature=float(temperature),
-                            top_p=float(top_p),
-                        )
+                        prop_kwargs: dict[str, Any] = {
+                            "last_token": cur_tok,
+                            "max_k": budget,
+                            "temperature": float(temperature),
+                            "top_p": float(top_p),
+                        }
+                        if (
+                            prop_accepts_tier_costs
+                            and self._offload_engine is not None
+                            and hasattr(self._offload_engine, "tier_cost_summary")
+                        ):
+                            prop_kwargs["tier_cost_summary"] = (
+                                self._offload_engine.tier_cost_summary()
+                            )
+                        routed_prop = active_spec.propose_route(**prop_kwargs)
                         draft = routed_prop.draft_tokens
                     else:
                         draft, _ = active_spec.propose(cur_tok, budget)
                 else:
                     draft = []
 
+                skip_draft_kv = bool(
+                    routed_prop is not None
+                    and getattr(routed_prop, "skip_draft_kv_update", False)
+                )
+
                 if not draft:
                     start_p = self._seq_len
-                    if need_hidden_tap:
+                    capture_step_tap = need_hidden_tap and (not skip_draft_kv)
+                    if capture_step_tap:
                         step_logits = self.verify_tokens(
                             torch.tensor([[cur_tok]], dtype=torch.long, device=self.device),
                             start_pos=start_p,
@@ -6267,7 +6399,7 @@ class HybridFastDecodeRunner:
 
                         nxt = _sample_next_token(step_logits[0], float(temperature), float(top_p))
                     generated.append(nxt)
-                    if is_routed_spec and need_hidden_tap:
+                    if is_routed_spec and capture_step_tap:
                         active_spec.observe_tokens(
                             [nxt],
                             hidden=getattr(self, "_last_hidden_tap", None),
@@ -6281,32 +6413,40 @@ class HybridFastDecodeRunner:
 
                 start_p = self._seq_len
                 if is_routed_spec and routed_prop is not None:
+                    capture_step_tap = need_hidden_tap and (not skip_draft_kv)
                     if routed_prop.tree is not None:
                         tree = routed_prop.tree
                         v_ids = tree.token_tensor(device=self.device)
+                        self._schedule_offload_prefetch_for_verify(v_ids)
                         v_logits = self.verify_tokens(
                             v_ids,
                             start_pos=start_p,
                             ancestor_mask=tree.ancestor_mask,
-                            capture_hidden=need_hidden_tap,
+                            capture_hidden=capture_step_tap,
                         )
                     else:
                         verify_ids_list = [cur_tok, *draft]
                         v_ids = torch.tensor([verify_ids_list], dtype=torch.long, device=self.device)
+                        self._schedule_offload_prefetch_for_verify(v_ids)
                         v_logits = self.verify_tokens(
                             v_ids,
                             start_pos=start_p,
                             ancestor_mask=None,
-                            capture_hidden=need_hidden_tap,
+                            capture_hidden=capture_step_tap,
                         )
 
+                    ver_kwargs: dict[str, Any] = {
+                        "target_kv_len_before": start_p,
+                        "temperature": float(temperature),
+                        "top_p": float(top_p),
+                        "anchor_token": cur_tok,
+                    }
+                    if ver_accepts_uniq:
+                        ver_kwargs["unique_experts_observed"] = self._last_verify_unique_experts
                     ver = active_spec.verify_and_update(
                         routed_prop,
                         v_logits[0],
-                        target_kv_len_before=start_p,
-                        temperature=float(temperature),
-                        top_p=float(top_p),
-                        anchor_token=cur_tok,
+                        **ver_kwargs,
                     )
                     self.compact_kv_path(start_p, ver.accepted_path_indices)
                     emitted = list(ver.emitted_tokens)
@@ -6314,7 +6454,7 @@ class HybridFastDecodeRunner:
                         if len(generated) >= max_new_tokens:
                             break
                         generated.append(tok)
-                    if need_hidden_tap:
+                    if capture_step_tap:
                         path_t = torch.tensor(
                             ver.accepted_path_indices, dtype=torch.long, device=self.device
                         )
@@ -6342,6 +6482,7 @@ class HybridFastDecodeRunner:
                     continue
 
                 verify_ids = torch.tensor([[cur_tok, *draft]], dtype=torch.long, device=self.device)
+                self._schedule_offload_prefetch_for_verify(verify_ids)
                 v_logits = self.verify_tokens(verify_ids, start_pos=start_p)
                 tgt_toks = torch.argmax(v_logits[0], dim=-1).detach().cpu().tolist()
                 n_acc = 0
