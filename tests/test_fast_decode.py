@@ -780,3 +780,254 @@ def test_static_r4kv_attend_m_graph_multitoken() -> None:
     assert (out_graph - out_ref).abs().max().item() < 1e-4
 
 
+def test_set_tap_layers_exact_post_layer_tensors_cpu() -> None:
+    model = _make_qwen3(seed=307, num_layers=4, hidden_size=64, intermediate_size=128)
+    prompt_ids = torch.tensor([[3, 11, 25, 42, 7]], dtype=torch.long)
+    verify_ids = torch.tensor([[9, 17, 31, 53]], dtype=torch.long)
+    full_ids = torch.cat([prompt_ids, verify_ids], dim=1)
+    p_len = int(prompt_ids.shape[1])
+
+    with torch.no_grad():
+        hf_prefill = model(input_ids=prompt_ids, output_hidden_states=True, use_cache=False)
+        hf_full = model(input_ids=full_ids, output_hidden_states=True, use_cache=False)
+
+    runner = FastDecodeRunner(model, max_seq_len=64, kv_mode="fp16", use_cuda_graph=False)
+    # Normalization, deduplication, sorting, and range validation.
+    runner.set_tap_layers((2, -4, 0))
+    assert runner._custom_tap_layers == (0, 2)
+    assert runner._resolve_tap_layers() == {0, 2}
+    with pytest.raises(ValueError):
+        runner.set_tap_layers((4,))
+    with pytest.raises(ValueError):
+        runner.set_tap_layers((-5,))
+
+    runner.prefill(prompt_ids, capture_hidden=True)
+    assert runner._last_layer_taps is not None
+    assert len(runner._last_layer_taps) == 2
+    for tap_t, hf_idx in zip(runner._last_layer_taps, (1, 3)):
+        ref = hf_prefill.hidden_states[hf_idx][:, -1:, :]
+        assert tap_t.shape == (1, 1, 64)
+        diff = (tap_t - ref).abs().max().item()
+        assert diff < 1e-4, f"prefill tap hf_idx={hf_idx} diff={diff:.3e}"
+
+    runner._forward_range(verify_ids, start_pos=p_len, last_only=False, capture_hidden=True)
+    assert runner._last_layer_taps is not None
+    assert len(runner._last_layer_taps) == 2
+    for tap_t, hf_idx in zip(runner._last_layer_taps, (1, 3)):
+        ref = hf_full.hidden_states[hf_idx][:, p_len:, :]
+        assert tap_t.shape == (1, 4, 64)
+        diff = (tap_t - ref).abs().max().item()
+        assert diff < 1e-4, f"forward_range tap hf_idx={hf_idx} diff={diff:.3e}"
+
+    # Verify M=1 decode_step_m1 populates identical post-layer taps in eager mode.
+    runner.prefill(prompt_ids, capture_hidden=False)
+    runner.decode_step_m1(int(verify_ids[0, 0].item()), pos=p_len)
+    assert runner._last_layer_taps is not None
+    assert len(runner._last_layer_taps) == 2
+    for tap_t, hf_idx in zip(runner._last_layer_taps, (1, 3)):
+        ref = hf_full.hidden_states[hf_idx][:, p_len : p_len + 1, :]
+        diff = (tap_t - ref).abs().max().item()
+        assert diff < 1e-4, f"decode_step_m1 tap hf_idx={hf_idx} diff={diff:.3e}"
+
+    # Changing tap layers invalidates captured graph state.
+    runner._graph_captured = True
+    runner._verify_graphs[4] = object()
+    runner._verify_tree_graphs[4] = object()
+    runner.set_tap_layers((0, 2))
+    assert runner._graph_captured is True
+    assert 4 in runner._verify_graphs
+    runner.set_tap_layers((1, 3))
+    assert runner._graph_captured is False
+    assert runner._verify_graphs == {}
+    assert runner._verify_tree_graphs == {}
+
+
+def test_runner_properties_and_draft_model_loader_hook() -> None:
+    import mate.fast_decode as fd
+
+    model = _make_qwen3(seed=311, num_layers=4, hidden_size=64, intermediate_size=128, vocab_size=96)
+    prompt = [3, 7, 11, 15, 19]
+
+    class _DummyRoutedSpec:
+        needs_hidden_states = True
+        target_layer_ids = (0, 2)
+
+        def __init__(self) -> None:
+            self.observed_calls: list[dict[str, object]] = []
+            self.propose_calls = 0
+
+        def reset(self) -> None:
+            self.observed_calls.clear()
+
+        def observe_tokens(
+            self,
+            token_ids,
+            hidden=None,
+            target_features=None,
+            target_visits=None,
+        ) -> None:
+            self.observed_calls.append(
+                {
+                    "tokens": list(token_ids),
+                    "hidden": hidden,
+                    "target_features": target_features,
+                    "target_visits": target_visits,
+                }
+            )
+
+        def propose_route(self, last_token: int, max_k: int, temperature: float = 0.0, top_p: float = 1.0):
+            del last_token, max_k, temperature, top_p
+            self.propose_calls += 1
+
+            class _Prop:
+                draft_tokens: list[int] = []
+                tree = None
+
+            return _Prop()
+
+        def verify_and_update(self, *args, **kwargs):
+            raise AssertionError("not called when draft_tokens is empty")
+
+    prev_loader = fd._DRAFT_MODEL_LOADER
+    loader_calls: list[tuple[object, object, int | None]] = []
+
+    def _fake_loader(spec, runner_obj, draft_bits=None):
+        loader_calls.append((spec, runner_obj, draft_bits))
+        return _DummyRoutedSpec()
+
+    try:
+        # Lazy load path: loader registered after runner construction.
+        fd.register_draft_model_loader(None)
+        runner = FastDecodeRunner(
+            model,
+            tokenizer=_SimpleTokenizer(vocab_size=96),
+            max_seq_len=64,
+            kv_mode="fp16",
+            use_cuda_graph=False,
+            draft_model="fake/dflash",
+            draft_bits=4,
+        )
+        assert runner.embed_tokens_module is model.model.embed_tokens
+        assert runner.lm_head_module is model.lm_head
+        assert runner.final_norm_module is model.model.norm
+        assert runner.hidden_size == 64
+        assert runner.vocab_size == 96
+        assert runner._default_draft_router is None
+
+        # speculative=None stays strictly M=1 baseline even after loader is registered.
+        fd.register_draft_model_loader(_fake_loader)
+        out_base = runner.generate(prompt, max_new_tokens=6, temperature=0.0, speculative=None)
+        assert out_base["speculative_stats"] is None
+        assert loader_calls == []
+
+        # speculative="auto" resolves lazily, sets tap layers, and feeds prefill hidden taps.
+        out_auto = runner.generate(prompt, max_new_tokens=6, temperature=0.0, speculative="auto")
+        assert len(loader_calls) == 1
+        assert loader_calls[0] == ("fake/dflash", runner, 4)
+        assert runner._default_draft_router is not None
+        assert runner._custom_tap_layers == (0, 2)
+        assert out_auto["token_ids"] == out_base["token_ids"]
+        assert out_auto["speculative_stats"] is not None
+        assert runner._default_draft_router.propose_calls > 0
+        first_obs = runner._default_draft_router.observed_calls[0]
+        assert first_obs["hidden"] is not None
+        assert isinstance(first_obs["target_features"], tuple)
+        assert len(first_obs["target_features"]) == 2
+
+        # Eager load path: loader already registered at __init__ time.
+        runner2 = FastDecodeRunner(
+            model,
+            max_seq_len=64,
+            kv_mode="fp16",
+            use_cuda_graph=False,
+            draft_model="fake/eagle3",
+            draft_bits=3,
+        )
+        assert len(loader_calls) == 2
+        assert loader_calls[1] == ("fake/eagle3", runner2, 3)
+        assert runner2._default_draft_router is not None
+    finally:
+        fd.register_draft_model_loader(prev_loader)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("kv_mode", ["fp16", "r4kv"])
+def test_cuda_graph_verify_bucket_tap_layers_parity(kv_mode: str) -> None:
+    device = torch.device("cuda")
+    model = _quantize_3bit(
+        _make_qwen3(
+            seed=313,
+            num_layers=4,
+            head_dim=64,
+            hidden_size=128,
+            intermediate_size=256,
+        )
+    )
+    model = model.to(device=device, dtype=torch.bfloat16)
+    prompt_ids = torch.tensor([[3, 9, 15, 21, 27, 33]], dtype=torch.long, device=device)
+    draft_ids = torch.tensor([[5, 11, 17, 23]], dtype=torch.long, device=device)
+    pos = int(prompt_ids.shape[1])
+
+    eager = FastDecodeRunner(
+        model,
+        max_seq_len=64,
+        kv_mode=kv_mode,
+        r4_rate="r4v4",
+        use_cuda_graph=False,
+        seed=23,
+    )
+    graph = FastDecodeRunner(
+        model,
+        max_seq_len=64,
+        kv_mode=kv_mode,
+        r4_rate="r4v4",
+        use_cuda_graph=True,
+        seed=23,
+    )
+    assert all(layer.gate_up_fused is not None for layer in graph._layers)
+
+    eager.set_tap_layers((0, 2))
+    graph.set_tap_layers((0, 2))
+
+    eager.prefill(prompt_ids, capture_hidden=True)
+    graph.prefill(prompt_ids, capture_hidden=True)
+
+    eager._forward_range(draft_ids, start_pos=pos, last_only=False, capture_hidden=True)
+    eager_taps = eager._last_layer_taps
+    assert eager_taps is not None and len(eager_taps) == 2
+
+    graph._forward_verify_bucket(draft_ids[0].tolist(), start_pos=pos, capture_hidden=True)
+    assert 4 in graph._verify_graphs
+    assert 4 in graph._verify_tap_bufs
+    graph_taps = graph._last_layer_taps
+    assert graph_taps is not None and len(graph_taps) == 2
+
+    for lid, e_t, g_t in zip((0, 2), eager_taps, graph_taps):
+        assert g_t.shape == (1, 4, 128)
+        diff = (e_t.float() - g_t.float()).abs().max().item()
+        assert diff < 2e-2, f"kv_mode={kv_mode} layer={lid} tap diff={diff:.3e}"
+
+    # Verify verify_tokens(..., capture_hidden=True) routes directly through the CUDA graph.
+    graph.crop(pos)
+    graph.verify_tokens(draft_ids, start_pos=pos, capture_hidden=True)
+    assert graph._last_layer_taps is not None
+    for lid, e_t, g_t in zip((0, 2), eager_taps, graph._last_layer_taps):
+        diff = (e_t.float() - g_t.float()).abs().max().item()
+        assert diff < 2e-2, f"verify_tokens kv_mode={kv_mode} layer={lid} tap diff={diff:.3e}"
+
+    # Changing tap layers clears and re-captures verify graphs cleanly.
+    graph.set_tap_layers((1, 3))
+    assert 4 not in graph._verify_graphs
+    graph.crop(pos)
+    eager.set_tap_layers((1, 3))
+    eager.crop(pos)
+    eager._forward_range(draft_ids, start_pos=pos, last_only=False, capture_hidden=True)
+    graph.verify_tokens(draft_ids, start_pos=pos, capture_hidden=True)
+    assert 4 in graph._verify_graphs
+    assert eager._last_layer_taps is not None and graph._last_layer_taps is not None
+    for lid, e_t, g_t in zip((1, 3), eager._last_layer_taps, graph._last_layer_taps):
+        diff = (e_t.float() - g_t.float()).abs().max().item()
+        assert diff < 2e-2, f"re-captured kv_mode={kv_mode} layer={lid} tap diff={diff:.3e}"
+
+
+

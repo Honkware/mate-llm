@@ -64,12 +64,19 @@ def _verify_greedy_prefix(
 
 
 _AUTO_ROUTER_FACTORY: Any = None
+_DRAFT_MODEL_LOADER: Any = None
 
 
 def register_auto_router_factory(factory: Any) -> None:
     """Register the default lossless router factory used by speculative='auto'."""
     global _AUTO_ROUTER_FACTORY
     _AUTO_ROUTER_FACTORY = factory
+
+
+def register_draft_model_loader(loader: Any) -> None:
+    """Register the optional draft-model loader used by FastDecodeRunner(draft_model=...)."""
+    global _DRAFT_MODEL_LOADER
+    _DRAFT_MODEL_LOADER = loader
 
 
 class _BuiltinSuffixSpeculator:
@@ -357,6 +364,8 @@ class FastDecodeRunner:
         use_screened_head: bool | str = False,
         screened_head_min_vocab: int = 131072,
         screened_head_coarse_bits: int = 2,
+        draft_model: Any | None = None,
+        draft_bits: int | None = None,
     ) -> None:
         if max_seq_len < 1:
             raise ValueError(f"max_seq_len must be positive, got {max_seq_len}")
@@ -578,6 +587,37 @@ class FastDecodeRunner:
         self.n_kv_heads = n_kv_heads_ref
         self.head_dim = head_dim_ref
 
+        embed_dim = getattr(self._embed_tokens, "embedding_dim", None)
+        lm_in = getattr(self._lm_head, "in_features", None)
+        cfg_hidden = getattr(config, "hidden_size", None) if config is not None else None
+        if isinstance(embed_w, torch.Tensor) and embed_w.ndim == 2:
+            self._hidden_size = int(embed_w.shape[1])
+        elif isinstance(embed_dim, int) and embed_dim > 0:
+            self._hidden_size = int(embed_dim)
+        elif isinstance(lm_in, int) and lm_in > 0:
+            self._hidden_size = int(lm_in)
+        elif isinstance(cfg_hidden, int) and cfg_hidden > 0:
+            self._hidden_size = int(cfg_hidden)
+        else:
+            self._hidden_size = int(self._layers[0].attn_out_dim)
+
+        lm_out = getattr(self._lm_head, "out_features", None)
+        lm_w = getattr(self._lm_head, "weight", None)
+        embed_num = getattr(self._embed_tokens, "num_embeddings", None)
+        cfg_vocab = getattr(config, "vocab_size", None) if config is not None else None
+        if isinstance(lm_out, int) and lm_out > 0:
+            self._vocab_size = int(lm_out)
+        elif isinstance(lm_w, torch.Tensor) and lm_w.ndim == 2:
+            self._vocab_size = int(lm_w.shape[0])
+        elif isinstance(embed_w, torch.Tensor) and embed_w.ndim == 2:
+            self._vocab_size = int(embed_w.shape[0])
+        elif isinstance(embed_num, int) and embed_num > 0:
+            self._vocab_size = int(embed_num)
+        elif isinstance(cfg_vocab, int) and cfg_vocab > 0:
+            self._vocab_size = int(cfg_vocab)
+        else:
+            self._vocab_size = 0
+
         if kv_mode == "fp16":
             self.kv_cache: StaticFP16KVCache | StaticE8KVCache | StaticKVarNKVCache | StaticR4KVCache = StaticFP16KVCache(
                 num_layers=self.num_layers,
@@ -664,6 +704,8 @@ class FastDecodeRunner:
         self._verify_static_seq_len: dict[int, torch.Tensor] = {}
         self._verify_static_logits: dict[int, torch.Tensor] = {}
         self._verify_arange: dict[int, torch.Tensor] = {}
+        self._verify_tap_bufs: dict[int, tuple[torch.Tensor, ...]] = {}
+        self._verify_last_hidden_buf: dict[int, torch.Tensor] = {}
 
         self._verify_tree_graphs: dict[int, Any] = {}
         self._verify_tree_static_ids: dict[int, torch.Tensor] = {}
@@ -672,6 +714,14 @@ class FastDecodeRunner:
         self._verify_tree_static_seq_len: dict[int, torch.Tensor] = {}
         self._verify_tree_static_mask: dict[int, torch.Tensor] = {}
         self._verify_tree_static_logits: dict[int, torch.Tensor] = {}
+        self._verify_tree_tap_bufs: dict[int, tuple[torch.Tensor, ...]] = {}
+        self._verify_tree_last_hidden_buf: dict[int, torch.Tensor] = {}
+
+        self._custom_tap_layers: tuple[int, ...] | None = None
+        self._last_hidden_tap: torch.Tensor | None = None
+        self._last_layer_taps: tuple[torch.Tensor, ...] | None = None
+        self._m1_tap_bufs: tuple[torch.Tensor, ...] | None = None
+        self._m1_last_hidden_buf: torch.Tensor | None = None
 
         self._use_screened_head: bool = False
         self._screened_head_index: dict[str, torch.Tensor | int] | None = None
@@ -702,6 +752,14 @@ class FastDecodeRunner:
         self._ragged_fp16_v: dict[int, list[torch.Tensor]] = {}
         self._ragged_slot_lens: dict[int, int] = {}
 
+        self._draft_model_spec: Any = draft_model
+        self._draft_bits: int | None = draft_bits
+        self._default_draft_router: Any = None
+        if draft_model is not None and _DRAFT_MODEL_LOADER is not None:
+            self._default_draft_router = _DRAFT_MODEL_LOADER(
+                draft_model, self, draft_bits=draft_bits
+            )
+
     def _is_screened_head_eligible(self) -> bool:
         if not isinstance(self._lm_head, TrellisLinear):
             return False
@@ -712,6 +770,26 @@ class FastDecodeRunner:
             and lm_lin.trellis_depth <= 10
             and lm_lin.subspace_dim in (64, 128)
         )
+
+    @property
+    def embed_tokens_module(self) -> nn.Module:
+        return self._embed_tokens
+
+    @property
+    def lm_head_module(self) -> nn.Module:
+        return self._lm_head
+
+    @property
+    def final_norm_module(self) -> nn.Module:
+        return self._norm
+
+    @property
+    def hidden_size(self) -> int:
+        return self._hidden_size
+
+    @property
+    def vocab_size(self) -> int:
+        return self._vocab_size
 
     @property
     def screened_head_active(self) -> bool:
@@ -741,7 +819,89 @@ class FastDecodeRunner:
         else:
             self.kv_cache.crop(int(start_pos) + len(p_list))
 
+    def set_tap_layers(self, layer_ids: Sequence[int] | None) -> None:
+        """Configure exact decoder layer indices tapped into hidden-state buffers."""
+        if layer_ids is None:
+            normalized: tuple[int, ...] | None = None
+        else:
+            resolved: list[int] = []
+            for raw_idx in layer_ids:
+                idx = int(raw_idx)
+                if idx < 0:
+                    idx += self.num_layers
+                if idx < 0 or idx >= self.num_layers:
+                    raise ValueError(
+                        f"tap layer index {raw_idx} out of range for num_layers={self.num_layers}"
+                    )
+                resolved.append(idx)
+            normalized = tuple(sorted(set(resolved)))
+
+        if normalized == self._custom_tap_layers:
+            return
+        self._custom_tap_layers = normalized
+        self._graph = None
+        self._graph_captured = False
+        self._static_logits = None
+        self._static_next_token = None
+        self._m1_tap_bufs = None
+        self._m1_last_hidden_buf = None
+        self._verify_graphs.clear()
+        self._verify_static_ids.clear()
+        self._verify_static_pos.clear()
+        self._verify_static_pos_vec.clear()
+        self._verify_static_seq_len.clear()
+        self._verify_static_logits.clear()
+        self._verify_arange.clear()
+        self._verify_tap_bufs.clear()
+        self._verify_last_hidden_buf.clear()
+        self._verify_tree_graphs.clear()
+        self._verify_tree_static_ids.clear()
+        self._verify_tree_static_pos.clear()
+        self._verify_tree_static_pos_vec.clear()
+        self._verify_tree_static_seq_len.clear()
+        self._verify_tree_static_mask.clear()
+        self._verify_tree_static_logits.clear()
+        self._verify_tree_tap_bufs.clear()
+        self._verify_tree_last_hidden_buf.clear()
+
+    def _alloc_tap_buffers(
+        self, bucket_m: int
+    ) -> tuple[dict[int, int] | None, list[torch.Tensor] | None, torch.Tensor | None]:
+        tap_ids = self._custom_tap_layers
+        if not tap_ids:
+            return None, None, None
+        tap_layer_map = {layer_idx: slot for slot, layer_idx in enumerate(tap_ids)}
+        tap_bufs = [
+            torch.empty((1, bucket_m, self.hidden_size), dtype=self.dtype, device=self.device)
+            for _ in tap_ids
+        ]
+        last_hidden_buf = torch.empty(
+            (1, bucket_m, self.hidden_size), dtype=self.dtype, device=self.device
+        )
+        return tap_layer_map, tap_bufs, last_hidden_buf
+
+    @staticmethod
+    def _resolve_spec_tap_layers(spec: Any) -> Sequence[int] | None:
+        for candidate in (
+            spec,
+            getattr(spec, "block_drafter", None),
+            getattr(spec, "ar_drafter", None),
+        ):
+            if candidate is None:
+                continue
+            tids = getattr(candidate, "target_layer_ids", None)
+            if tids is not None:
+                return tids
+            cfg = getattr(candidate, "config", None)
+            if cfg is not None:
+                tids = getattr(cfg, "target_layer_ids", None)
+                if tids is not None:
+                    return tids
+        return None
+
     def _resolve_tap_layers(self, num_taps: int = 5) -> set[int]:
+        if self._custom_tap_layers is not None:
+            return set(self._custom_tap_layers)
         n_l = len(self._layers)
         if n_l <= 0:
             return set()
@@ -792,6 +952,9 @@ class FastDecodeRunner:
         next_token_out: torch.Tensor | None = None,
         r4_seq_len_hint: int | None = None,
         ancestor_mask: torch.Tensor | None = None,
+        tap_layer_map: dict[int, int] | None = None,
+        tap_bufs: list[torch.Tensor] | None = None,
+        last_hidden_buf: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
         use_fusions = self._use_cuda_v2_fusions and m_tok <= 16
         use_fused_e8 = (
@@ -1395,6 +1558,23 @@ class FastDecodeRunner:
                     mlp_out = layer.down_proj(layer.act_fn(gate_o) * up_o)
                 hidden = residual + mlp_out
 
+            want_layer_tap = (
+                tap_layer_map is not None
+                and tap_bufs is not None
+                and idx in tap_layer_map
+            )
+            want_last_tap = last_hidden_buf is not None and idx == len(self._layers) - 1
+            if want_layer_tap or want_last_tap:
+                layer_out_h = (
+                    hidden + pending_mlp_out if pending_mlp_out is not None else hidden
+                )
+                if want_layer_tap:
+                    assert tap_layer_map is not None and tap_bufs is not None
+                    tap_bufs[tap_layer_map[idx]].copy_(layer_out_h)
+                if want_last_tap:
+                    assert last_hidden_buf is not None
+                    last_hidden_buf.copy_(layer_out_h)
+
         if (
             use_fusions
             and isinstance(self._lm_head, TrellisLinear)
@@ -1619,6 +1799,9 @@ class FastDecodeRunner:
         seq_len_t: torch.Tensor,
         hidden_override: torch.Tensor | None = None,
         r4_seq_len_hint: int | None = None,
+        tap_layer_map: dict[int, int] | None = None,
+        tap_bufs: list[torch.Tensor] | None = None,
+        last_hidden_buf: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         logits, next_tok = self._forward_m_step_body(
             token_id_2d,
@@ -1628,6 +1811,9 @@ class FastDecodeRunner:
             m_tok=1,
             hidden_override=hidden_override,
             r4_seq_len_hint=r4_seq_len_hint,
+            tap_layer_map=tap_layer_map,
+            tap_bufs=tap_bufs,
+            last_hidden_buf=last_hidden_buf,
         )
         assert logits is not None
         return logits, next_tok
@@ -1643,6 +1829,7 @@ class FastDecodeRunner:
             and ((pos + 1 < 512) if r4_short is None else bool(r4_short))
         )
         r4_hint = 511 if use_r4_short else self.max_seq_len
+        tap_layer_map, tap_bufs, last_hidden_buf = self._alloc_tap_buffers(1)
         if use_pinned:
             self._stage_pinned_embed_m1(saved_tok)
         self._static_pos.fill_(pos)
@@ -1662,6 +1849,9 @@ class FastDecodeRunner:
                         self._static_seq_len,
                         hidden_override=self._static_embed_buf if use_pinned else None,
                         r4_seq_len_hint=r4_hint,
+                        tap_layer_map=tap_layer_map,
+                        tap_bufs=tap_bufs,
+                        last_hidden_buf=last_hidden_buf,
                     )
                     if use_step_advance:
                         cuda_ext.step_advance(
@@ -1687,6 +1877,9 @@ class FastDecodeRunner:
                     self._static_seq_len,
                     hidden_override=self._static_embed_buf if use_pinned else None,
                     r4_seq_len_hint=r4_hint,
+                    tap_layer_map=tap_layer_map,
+                    tap_bufs=tap_bufs,
+                    last_hidden_buf=last_hidden_buf,
                 )
                 if use_step_advance:
                     cuda_ext.step_advance(
@@ -1700,6 +1893,8 @@ class FastDecodeRunner:
         self._graph = graph
         self._static_logits = logits
         self._static_next_token = next_tok
+        self._m1_tap_bufs = tuple(tap_bufs) if tap_bufs is not None else None
+        self._m1_last_hidden_buf = last_hidden_buf
         self._graph_captured = True
         self._graph_has_step_advance = use_step_advance
         self._graph_r4_short = use_r4_short
@@ -1778,6 +1973,7 @@ class FastDecodeRunner:
         arange_buf = torch.arange(bucket_m, dtype=torch.long, device=self.device)
         pos_vec_buf = pos_buf + arange_buf
         seq_len_buf = torch.tensor([pos + bucket_m], dtype=torch.long, device=self.device)
+        tap_layer_map, tap_bufs, last_hidden_buf = self._alloc_tap_buffers(bucket_m)
 
         side_stream = torch.cuda.Stream(device=self.device)
         side_stream.wait_stream(torch.cuda.current_stream(self.device))
@@ -1786,7 +1982,14 @@ class FastDecodeRunner:
                 for _ in range(2):
                     pos_vec_buf.copy_(pos_buf + arange_buf)
                     _ = self._forward_m_step_body(
-                        ids_buf, pos_buf, pos_vec_buf, seq_len_buf, m_tok=bucket_m
+                        ids_buf,
+                        pos_buf,
+                        pos_vec_buf,
+                        seq_len_buf,
+                        m_tok=bucket_m,
+                        tap_layer_map=tap_layer_map,
+                        tap_bufs=tap_bufs,
+                        last_hidden_buf=last_hidden_buf,
                     )
         torch.cuda.current_stream(self.device).wait_stream(side_stream)
         torch.cuda.synchronize(self.device)
@@ -1796,7 +1999,14 @@ class FastDecodeRunner:
             with torch.no_grad():
                 pos_vec_buf.copy_(pos_buf + arange_buf)
                 logits, _ = self._forward_m_step_body(
-                    ids_buf, pos_buf, pos_vec_buf, seq_len_buf, m_tok=bucket_m
+                    ids_buf,
+                    pos_buf,
+                    pos_vec_buf,
+                    seq_len_buf,
+                    m_tok=bucket_m,
+                    tap_layer_map=tap_layer_map,
+                    tap_bufs=tap_bufs,
+                    last_hidden_buf=last_hidden_buf,
                 )
 
         self._verify_graphs[bucket_m] = graph
@@ -1806,13 +2016,26 @@ class FastDecodeRunner:
         self._verify_static_seq_len[bucket_m] = seq_len_buf
         self._verify_static_logits[bucket_m] = logits
         self._verify_arange[bucket_m] = arange_buf
+        if tap_bufs is not None:
+            self._verify_tap_bufs[bucket_m] = tuple(tap_bufs)
+        else:
+            self._verify_tap_bufs.pop(bucket_m, None)
+        if last_hidden_buf is not None:
+            self._verify_last_hidden_buf[bucket_m] = last_hidden_buf
+        else:
+            self._verify_last_hidden_buf.pop(bucket_m, None)
 
     def _forward_verify_bucket(
-        self, verify_ids: list[int], start_pos: int
+        self,
+        verify_ids: list[int],
+        start_pos: int,
+        *,
+        capture_hidden: bool = False,
     ) -> torch.Tensor:
         """Run M=2..16 speculative chain verify via bucketed CUDA Graph (M in {2, 4, 8, 16}) when active."""
         m_eff = len(verify_ids)
         max_b = 16 if isinstance(self.kv_cache, StaticR4KVCache) else 8
+        want_tap = bool(capture_hidden or self._custom_tap_layers)
         if (
             not self.use_cuda_graph
             or self._pinned_embed_weight is not None
@@ -1820,12 +2043,16 @@ class FastDecodeRunner:
             or (start_pos + m_eff) > self.max_seq_len
         ):
             verify_t = torch.tensor([verify_ids], dtype=torch.long, device=self.device)
-            return self.forward_tokens(verify_t, start_pos=start_pos)
+            return self._forward_range(
+                verify_t, start_pos=start_pos, last_only=False, capture_hidden=want_tap
+            )
 
         bucket_m = 2 if m_eff <= 2 else (4 if m_eff <= 4 else (8 if m_eff <= 8 else 16))
         if (start_pos + bucket_m) > self.max_seq_len:
             verify_t = torch.tensor([verify_ids], dtype=torch.long, device=self.device)
-            return self.forward_tokens(verify_t, start_pos=start_pos)
+            return self._forward_range(
+                verify_t, start_pos=start_pos, last_only=False, capture_hidden=want_tap
+            )
 
         if bucket_m not in self._verify_graphs:
             self._capture_verify_graph(bucket_m, start_pos)
@@ -1838,6 +2065,12 @@ class FastDecodeRunner:
         self._verify_static_seq_len[bucket_m].fill_(int(start_pos + bucket_m))
         self._verify_graphs[bucket_m].replay()
         self.kv_cache.seq_len = int(start_pos + bucket_m)
+        tap_bufs = self._verify_tap_bufs.get(bucket_m)
+        if tap_bufs is not None:
+            self._last_layer_taps = tuple(b[:, :m_eff, :] for b in tap_bufs)
+        last_buf = self._verify_last_hidden_buf.get(bucket_m)
+        if last_buf is not None:
+            self._last_hidden_tap = last_buf[:, :m_eff, :]
         return self._verify_static_logits[bucket_m][:, :m_eff, :]
 
     def _capture_verify_tree_graph(self, bucket_m: int, pos: int) -> None:
@@ -1846,6 +2079,7 @@ class FastDecodeRunner:
         pos_vec_buf = torch.full((bucket_m,), pos, dtype=torch.long, device=self.device)
         seq_len_buf = torch.tensor([pos + bucket_m], dtype=torch.long, device=self.device)
         mask_buf = torch.ones((bucket_m,), dtype=torch.int32, device=self.device)
+        tap_layer_map, tap_bufs, last_hidden_buf = self._alloc_tap_buffers(bucket_m)
 
         side_stream = torch.cuda.Stream(device=self.device)
         side_stream.wait_stream(torch.cuda.current_stream(self.device))
@@ -1859,6 +2093,9 @@ class FastDecodeRunner:
                         seq_len_buf,
                         m_tok=bucket_m,
                         ancestor_mask=mask_buf,
+                        tap_layer_map=tap_layer_map,
+                        tap_bufs=tap_bufs,
+                        last_hidden_buf=last_hidden_buf,
                     )
         torch.cuda.current_stream(self.device).wait_stream(side_stream)
         torch.cuda.synchronize(self.device)
@@ -1873,6 +2110,9 @@ class FastDecodeRunner:
                     seq_len_buf,
                     m_tok=bucket_m,
                     ancestor_mask=mask_buf,
+                    tap_layer_map=tap_layer_map,
+                    tap_bufs=tap_bufs,
+                    last_hidden_buf=last_hidden_buf,
                 )
 
         self._verify_tree_graphs[bucket_m] = graph
@@ -1882,16 +2122,27 @@ class FastDecodeRunner:
         self._verify_tree_static_seq_len[bucket_m] = seq_len_buf
         self._verify_tree_static_mask[bucket_m] = mask_buf
         self._verify_tree_static_logits[bucket_m] = logits
+        if tap_bufs is not None:
+            self._verify_tree_tap_bufs[bucket_m] = tuple(tap_bufs)
+        else:
+            self._verify_tree_tap_bufs.pop(bucket_m, None)
+        if last_hidden_buf is not None:
+            self._verify_tree_last_hidden_buf[bucket_m] = last_hidden_buf
+        else:
+            self._verify_tree_last_hidden_buf.pop(bucket_m, None)
 
     def _forward_verify_tree_bucket(
         self,
         verify_ids: list[int],
         start_pos: int,
         ancestor_mask: torch.Tensor,
+        *,
+        capture_hidden: bool = False,
     ) -> torch.Tensor:
         """Run M=2..16 speculative tree verify via bucketed CUDA Graph (M in {4, 8, 16})."""
         m_eff = len(verify_ids)
         bucket_m = 4 if m_eff <= 4 else (8 if m_eff <= 8 else 16)
+        want_tap = bool(capture_hidden or self._custom_tap_layers)
         if (
             not self.use_cuda_graph
             or self._pinned_embed_weight is not None
@@ -1901,7 +2152,11 @@ class FastDecodeRunner:
         ):
             verify_t = torch.tensor([verify_ids], dtype=torch.long, device=self.device)
             return self._forward_range(
-                verify_t, start_pos=start_pos, last_only=False, ancestor_mask=ancestor_mask
+                verify_t,
+                start_pos=start_pos,
+                last_only=False,
+                ancestor_mask=ancestor_mask,
+                capture_hidden=want_tap,
             )
 
         if ancestor_mask.ndim == 1:
@@ -1939,6 +2194,12 @@ class FastDecodeRunner:
         )
         self._verify_tree_graphs[bucket_m].replay()
         self.kv_cache.seq_len = int(start_pos + bucket_m)
+        tap_bufs = self._verify_tree_tap_bufs.get(bucket_m)
+        if tap_bufs is not None:
+            self._last_layer_taps = tuple(b[:, :m_eff, :] for b in tap_bufs)
+        last_buf = self._verify_tree_last_hidden_buf.get(bucket_m)
+        if last_buf is not None:
+            self._last_hidden_tap = last_buf[:, :m_eff, :]
         return self._verify_tree_static_logits[bucket_m][:, :m_eff, :]
 
     def warmup_verify_graphs(
@@ -2002,17 +2263,29 @@ class FastDecodeRunner:
             assert self._static_logits is not None and self._static_next_token is not None
             self._graph.replay()
             self.kv_cache.seq_len = pos_i + 1
+            if self._m1_tap_bufs is not None:
+                self._last_layer_taps = tuple(b[:, :1, :] for b in self._m1_tap_bufs)
+            if self._m1_last_hidden_buf is not None:
+                self._last_hidden_tap = self._m1_last_hidden_buf[:, :1, :]
             return self._static_logits, self._static_next_token
 
         self._static_pos.fill_(pos_i)
         self._static_seq_len.fill_(pos_i + 1)
+        tap_layer_map, tap_bufs, last_hidden_buf = self._alloc_tap_buffers(1)
         with torch.no_grad():
             logits, next_tok = self._forward_m1_step_body(
                 self._static_token_id,
                 self._static_pos,
                 self._static_seq_len,
                 hidden_override=self._static_embed_buf if self._pinned_embed_weight is not None else None,
+                tap_layer_map=tap_layer_map,
+                tap_bufs=tap_bufs,
+                last_hidden_buf=last_hidden_buf,
             )
+        if tap_bufs is not None:
+            self._last_layer_taps = tuple(tap_bufs)
+        if last_hidden_buf is not None:
+            self._last_hidden_tap = last_hidden_buf
         self.kv_cache.seq_len = pos_i + 1
         return logits, next_tok
 
@@ -2313,19 +2586,22 @@ class FastDecodeRunner:
         """EngineStepBackend.verify_tokens: verify M=1..16 chain or tree tokens, returning [1, M, V]."""
         ids_2d = self._normalize_ids_2d(token_ids)
         m_eff = int(ids_2d.shape[1])
-        if not capture_hidden and self.use_cuda_graph and 2 <= m_eff <= 16:
+        graph_tap_ok = (not capture_hidden) or bool(self._custom_tap_layers)
+        if graph_tap_ok and self.use_cuda_graph and 2 <= m_eff <= 16:
             if ancestor_mask is None:
                 max_b = 16 if isinstance(self.kv_cache, StaticR4KVCache) else 8
                 if m_eff <= max_b:
                     return self._forward_verify_bucket(
                         [int(t) for t in ids_2d[0].detach().cpu().tolist()],
                         start_pos=int(start_pos),
+                        capture_hidden=bool(capture_hidden),
                     )
             elif isinstance(self.kv_cache, StaticR4KVCache):
                 return self._forward_verify_tree_bucket(
                     [int(t) for t in ids_2d[0].detach().cpu().tolist()],
                     start_pos=int(start_pos),
                     ancestor_mask=ancestor_mask,
+                    capture_hidden=bool(capture_hidden),
                 )
         return self._forward_range(
             ids_2d,
@@ -2822,7 +3098,17 @@ class FastDecodeRunner:
             injected_spec = speculative
             spec_mode_label = type(speculative).__name__
         elif speculative in ("auto", "router"):
-            if _AUTO_ROUTER_FACTORY is not None:
+            if (
+                self._default_draft_router is None
+                and self._draft_model_spec is not None
+                and _DRAFT_MODEL_LOADER is not None
+            ):
+                self._default_draft_router = _DRAFT_MODEL_LOADER(
+                    self._draft_model_spec, self, draft_bits=self._draft_bits
+                )
+            if self._default_draft_router is not None:
+                injected_spec = self._default_draft_router
+            elif _AUTO_ROUTER_FACTORY is not None:
                 injected_spec = _AUTO_ROUTER_FACTORY(min(16, max(2, int(max_draft_tokens) + 1)))
             else:
                 injected_spec = _BuiltinSuffixSpeculator(
@@ -2876,6 +3162,10 @@ class FastDecodeRunner:
             and hasattr(injected_spec, "verify_and_update")
         )
         need_hidden_tap = bool(is_routed_spec and getattr(injected_spec, "needs_hidden_states", False))
+        if injected_spec is not None:
+            spec_tap_ids = self._resolve_spec_tap_layers(injected_spec)
+            if spec_tap_ids:
+                self.set_tap_layers(spec_tap_ids)
 
         self._sync_device()
         t_start = time.perf_counter()
@@ -3079,13 +3369,16 @@ class FastDecodeRunner:
                     )
                 )
                 step_logits: torch.Tensor | None = None
-                if need_hidden_tap:
+                use_graph_m1_tap = bool(
+                    need_hidden_tap and self.use_cuda_graph and bool(self._custom_tap_layers)
+                )
+                if need_hidden_tap and not use_graph_m1_tap:
                     step_ids = torch.tensor([[pending_tok]], dtype=torch.long, device=self.device)
                     step_logits = self._forward_range(
                         step_ids, start_pos=cur_pos, last_only=True, capture_hidden=True
                     )
                     next_tok_t = torch.argmax(step_logits[0], dim=-1) if greedy else None
-                elif greedy and not need_m1_logits:
+                elif greedy and not need_m1_logits and not need_hidden_tap:
                     tok_arg: torch.Tensor | int = (
                         pending_tok_t if pending_tok_t is not None else pending_tok
                     )
