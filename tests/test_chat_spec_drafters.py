@@ -21,6 +21,8 @@ from mate.chat_drafters import (
     SmallModelDrafter,
     _apply_rotary,
     _build_rope_tables,
+    _sample_batch_tokens_and_dists,
+    _sample_token_and_dist,
     build_target_layer_ids,
     default_eagle3_target_layer_ids,
     detect_draft_model_kind,
@@ -30,10 +32,13 @@ from mate.chat_drafters import (
 from mate.fast_decode import FastDecodeRunner
 from mate.linear import TrellisLinear
 from mate.speculative import (
+    AdaptiveMBudgetConfig,
+    AdaptiveMBudgetController,
     UnifiedSpeculatorRouter,
     _DraftDistribution,
     lossless_verify_chain,
 )
+from mate.static_kv import StaticR4KVCache
 
 
 def _make_tiny_qwen3(
@@ -224,10 +229,44 @@ def test_build_target_layer_ids_and_eagle3_defaults() -> None:
     assert build_target_layer_ids(36, 5) == [1, 9, 17, 25, 33]
     assert build_target_layer_ids(36, 1) == [18]
     assert build_target_layer_ids(28, 4) == [1, 9, 17, 25]
-    assert default_eagle3_target_layer_ids(36) == (2, 18, 33)
-    assert default_eagle3_target_layer_ids(32) == (2, 16, 29)
-    assert default_eagle3_target_layer_ids(8) == (2, 4, 5)
+    assert default_eagle3_target_layer_ids(36) == (1, 17, 32)
+    assert default_eagle3_target_layer_ids(32) == (1, 15, 28)
+    assert default_eagle3_target_layer_ids(8) == (1, 3, 4)
     assert default_eagle3_target_layer_ids(4) == (0, 2, 3)
+
+    # DFlashHFConfig keeps z-lab 0-based target_layer_ids verbatim, but converts speculators 1-based aux IDs.
+    base_df = {
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 5,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+    }
+    zlab_cfg = DFlashHFConfig.from_dict(
+        {**base_df, "dflash_config": {"target_layer_ids": [1, 9, 17, 25, 33]}},
+        num_target_layers=36,
+    )
+    assert zlab_cfg.target_layer_ids == (1, 9, 17, 25, 33)
+
+    spec_df_cfg = DFlashHFConfig.from_dict(
+        {**base_df, "aux_hidden_state_layer_ids": [2, 10, 18, 26, 34]},
+        num_target_layers=36,
+    )
+    assert spec_df_cfg.target_layer_ids == (1, 9, 17, 25, 33)
+
+    e3_aux_cfg = Eagle3HFConfig.from_dict(
+        {
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "eagle_aux_hidden_state_layer_ids": [2, 18, 33],
+        },
+        num_target_layers=36,
+    )
+    assert e3_aux_cfg.target_layer_ids == (1, 17, 32)
 
 
 def test_dflash_bit_accurate_against_explicit_reference() -> None:
@@ -291,11 +330,9 @@ def test_dflash_bit_accurate_against_explicit_reference() -> None:
 
         ref_logits = _ref_dflash_forward(drafter, torch.cat(accum_feats, dim=1), anchor, k_eff=5)
         ref_toks = torch.argmax(ref_logits, dim=-1).tolist()
-        ref_probs = torch.softmax(ref_logits.float(), dim=-1)
-        ref_confs = [float(ref_probs[i, ref_toks[i]].item()) for i in range(5)]
 
         assert toks == ref_toks
-        assert all(abs(a - b) < 1e-5 for a, b in zip(confs, ref_confs))
+        assert confs == [1.0] * 5
         assert all(isinstance(d, _DraftDistribution) and d.is_point_mass for d in dists)
 
     # Re-proposing with a new anchor without new features must overwrite noise slots cleanly.
@@ -354,11 +391,7 @@ def test_dflash_crop_rollback_and_reset() -> None:
         drafter, torch.cat((f_prefill, f_verify[:, :1, :]), dim=1), 9, k_eff=4
     )
     assert toks_cropped == torch.argmax(ref_logits, dim=-1).tolist()
-    ref_probs = torch.softmax(ref_logits.float(), dim=-1)
-    assert all(
-        abs(confs_cropped[i] - float(ref_probs[i, toks_cropped[i]].item())) < 1e-5
-        for i in range(4)
-    )
+    assert confs_cropped == [1.0] * 4
 
     # Rewind inside already-committed KV cache and verify exact parity.
     drafter.crop(2)
@@ -469,7 +502,7 @@ def test_eagle3_bit_accurate_both_residual_modes_and_d2t_mapping(norm_before_res
         draft_vocab_size=32,
         target_hidden_size=64,
         norm_before_residual=norm_before_residual,
-        target_layer_ids=(2, 4, 5),
+        target_layer_ids=(1, 3, 4),
     )
     torch.manual_seed(71)
     drafter = HFEagle3Drafter(cfg, max_seq_len=64, device="cpu", dtype=torch.float32).eval()
@@ -494,18 +527,15 @@ def test_eagle3_bit_accurate_both_residual_modes_and_d2t_mapping(norm_before_res
     assert drafter.committed_len == 4  # speculative KV slots rolled back
     assert all(t in set(target_ids.tolist()) for t in toks0)
 
-    ref_toks0, ref_logits0 = _ref_eagle3_propose(
+    ref_toks0, _ = _ref_eagle3_propose(
         drafter,
         torch.cat(prompt_taps, dim=-1),
         [14, 17, 20, 23],
         k_steps=4,
     )
     assert toks0 == ref_toks0
-    for i in range(4):
-        ref_p = torch.softmax(ref_logits0[i].float(), dim=-1)
-        d_idx = int(torch.argmax(ref_logits0[i].float()).item())
-        assert abs(confs0[i] - float(ref_p[d_idx].item())) < 1e-5
-        assert isinstance(dists0[i], _DraftDistribution)
+    assert confs0 == [1.0] * 4
+    assert all(isinstance(d, _DraftDistribution) and d.is_point_mass for d in dists0)
 
     # Second step: observe 2 verified/committed tokens + their 2 target feature steps.
     verify_taps = [torch.randn(1, 2, 64, generator=g) for _ in range(3)]
@@ -533,7 +563,7 @@ def test_eagle3_norm_before_residual_toggle_changes_output() -> None:
         head_dim=16,
         target_vocab_size=128,
         draft_vocab_size=32,
-        target_layer_ids=(2, 4, 5),
+        target_layer_ids=(1, 3, 4),
     )
     torch.manual_seed(81)
     d_false = HFEagle3Drafter(Eagle3HFConfig(norm_before_residual=False, **base_kw), max_seq_len=32).eval()
@@ -544,9 +574,10 @@ def test_eagle3_norm_before_residual_toggle_changes_output() -> None:
     feat = torch.randn(1, 3, 192) * 3.0
     d_false.observe_tokens([1, 2, 3, 4], feat)
     d_true.observe_tokens([1, 2, 3, 4], feat)
-    _, _, c_false = d_false.propose(4, max_k=3)
-    _, _, c_true = d_true.propose(4, max_k=3)
-    assert any(abs(a - b) > 1e-3 for a, b in zip(c_false, c_true))
+    _, dists_false, _ = d_false.propose(4, max_k=3, temperature=1.0, rng=torch.Generator().manual_seed(5))
+    _, dists_true, _ = d_true.propose(4, max_k=3, temperature=1.0, rng=torch.Generator().manual_seed(5))
+    assert dists_false[0].sub_probs is not None and dists_true[0].sub_probs is not None
+    assert float((dists_false[0].sub_probs - dists_true[0].sub_probs).abs().max().item()) > 1e-3
 
 
 def test_eagle3_from_pretrained_speculators_and_legacy_bin_and_quantized(tmp_path: Path) -> None:
@@ -563,7 +594,7 @@ def test_eagle3_from_pretrained_speculators_and_legacy_bin_and_quantized(tmp_pat
         target_vocab_size=128,
         draft_vocab_size=32,
         norm_before_residual=True,
-        target_layer_ids=(2, 4, 5),
+        target_layer_ids=(1, 3, 4),
     )
     torch.manual_seed(92)
     src_spec = HFEagle3Drafter(
@@ -608,7 +639,7 @@ def test_eagle3_from_pretrained_speculators_and_legacy_bin_and_quantized(tmp_pat
     assert isinstance(loaded_spec, HFEagle3Drafter)
     assert loaded_spec.embed_tokens is None
     assert loaded_spec.config.norm_before_residual is True
-    assert loaded_spec.target_layer_ids == (2, 4, 5)
+    assert loaded_spec.target_layer_ids == (1, 3, 4)
 
     feat = torch.randn(1, 3, 192)
     src_spec.observe_tokens([1, 2, 3, 4], feat)
@@ -627,7 +658,7 @@ def test_eagle3_from_pretrained_speculators_and_legacy_bin_and_quantized(tmp_pat
         target_vocab_size=128,
         draft_vocab_size=32,
         norm_before_residual=False,
-        target_layer_ids=(2, 4, 5),
+        target_layer_ids=(1, 3, 4),
     )
     torch.manual_seed(94)
     src_flat = HFEagle3Drafter(flat_cfg, own_embed_tokens=True, max_seq_len=64).eval()
@@ -701,15 +732,18 @@ def test_small_model_drafter_bit_accurate_rollback_and_factory(tmp_path: Path) -
     d_toks, d_dists, d_confs = drafter.propose(first_tok, max_k=4, temperature=0.0)
     assert d_toks == ref_chain
     assert len(d_dists) == 4 and len(d_confs) == 4
-    # Uncommitted speculative KV slots must be rolled back to len(prompt) + 1.
-    assert draft_runner.kv_cache.seq_len == len(prompt) + 1
-    assert drafter.seq_len == len(prompt) + 1
+    # Draft KV retains [prompt, first_tok, d_0, d_1, d_2] so accepted slots are reused on the next step.
+    assert draft_runner.kv_cache.seq_len == len(prompt) + 4
+    assert drafter.seq_len == len(prompt) + 4
 
-    # Advance with 2 newly committed tokens and verify incremental sync matches full decode.
+    # Simulate 1 accepted token (new_seq_len = len(prompt) + 2) + bonus token.
+    drafter.crop(len(prompt) + 2)
+    assert draft_runner.kv_cache.seq_len == len(prompt) + 2
+    assert drafter.seq_len == len(prompt) + 2
     bonus = 42
     drafter.observe_tokens([d_toks[0], bonus])
     d_toks2, _, _ = drafter.propose(bonus, max_k=3, temperature=0.0)
-    assert draft_runner.kv_cache.seq_len == len(prompt) + 3
+    assert draft_runner.kv_cache.seq_len == len(prompt) + 5
 
     ref_runner.reset()
     ref_logits2 = ref_runner.prefill(prompt + [first_tok, d_toks[0], bonus])
@@ -729,13 +763,14 @@ def test_small_model_drafter_bit_accurate_rollback_and_factory(tmp_path: Path) -
     assert draft_runner.kv_cache.seq_len == 0
     assert drafter.seq_len == 0
 
-    # Factory auto-detection + default 4-bit CPTC quantization from local HF dir.
+    # Factory auto-detection + default 4-bit CPTC quantization (including lm_head) from local HF dir.
     lm_dir = tmp_path / "tiny_qwen3"
     draft_model.save_pretrained(lm_dir)
     assert detect_draft_model_kind(lm_dir) == "small_lm"
     loaded_q4 = load_chat_drafter(lm_dir, ref_runner, kv_mode="fp16", use_cuda_graph=False)
     assert isinstance(loaded_q4, SmallModelDrafter)
     assert isinstance(loaded_q4.draft_runner.model.model.layers[0].self_attn.q_proj, TrellisLinear)
+    assert isinstance(loaded_q4.draft_runner.lm_head_module, TrellisLinear)
     loaded_q4.observe_tokens(prompt + [first_tok])
     qt, qd, qc = loaded_q4.propose(first_tok, max_k=3, temperature=0.8, top_p=0.95)
     assert len(qt) == 3 and len(qd) == 3 and len(qc) == 3
@@ -949,4 +984,313 @@ def test_end_to_end_fast_decode_runner_with_dflash_and_eagle3_routers(tmp_path: 
     assert isinstance(auto_runner._default_draft_router, UnifiedSpeculatorRouter)
     auto_ids = auto_runner.generate(prompt, max_new_tokens=8, temperature=0.0)["token_ids"]
     assert auto_ids == base_ids
+
+
+def test_dflash_and_eagle3_full_prefill_alignment_p8() -> None:
+    target_model = _make_tiny_qwen3(seed=141, num_layers=8, hidden_size=64, vocab_size=128)
+    runner = FastDecodeRunner(target_model, max_seq_len=64, kv_mode="fp16", use_cuda_graph=False)
+
+    p_len = 8
+    prompt_ids = [5, 9, 12, 18, 21, 27, 33, 40]
+    first_tok = 55
+    context_ids = prompt_ids + [first_tok]
+    g = torch.Generator().manual_seed(142)
+
+    # DFlash full [1, P, D] prefill taps: cache_len must equal P with zero RoPE shift.
+    df_cfg = DFlashHFConfig(
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        block_size=8,
+        mask_token_id=127,
+        target_layer_ids=(1, 4, 6),
+        vocab_size=128,
+    )
+    torch.manual_seed(143)
+    df = HFDFlashDrafter(
+        df_cfg,
+        embed_tokens=runner.embed_tokens_module,
+        lm_head=runner.lm_head_module,
+        max_seq_len=64,
+        device="cpu",
+        dtype=torch.float32,
+    ).eval()
+    _randomize_norms(df, seed=144)
+
+    prefill_taps = [torch.randn(1, p_len, 64, generator=g) for _ in range(3)]
+    df.observe_tokens(context_ids, prefill_taps)
+    df_toks0, _, _ = df.propose(first_tok, max_k=7, temperature=0.0)
+    assert df.cache_len == p_len
+    assert df.pending_len == 0
+    ref_df0 = torch.argmax(
+        _ref_dflash_forward(df, torch.cat(prefill_taps, dim=-1), first_tok, k_eff=7), dim=-1
+    ).tolist()
+    assert df_toks0 == ref_df0
+
+    verify_taps = [torch.randn(1, 3, 64, generator=g) for _ in range(3)]
+    bonus_tok = 61
+    df.crop(p_len + 3)
+    df.observe_tokens([df_toks0[0], df_toks0[1], bonus_tok], verify_taps)
+    df_toks1, _, _ = df.propose(bonus_tok, max_k=7, temperature=0.0)
+    assert df.cache_len == p_len + 3
+    all_df_feats = torch.cat((torch.cat(prefill_taps, dim=-1), torch.cat(verify_taps, dim=-1)), dim=1)
+    ref_df1 = torch.argmax(_ref_dflash_forward(df, all_df_feats, bonus_tok, k_eff=7), dim=-1).tolist()
+    assert df_toks1 == ref_df1
+
+    # EAGLE-3 full [1, P, D] prefill taps + verify alignment.
+    e3_cfg = Eagle3HFConfig(
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        target_vocab_size=128,
+        draft_vocab_size=32,
+        norm_before_residual=True,
+        target_layer_ids=(1, 3, 4),
+    )
+    torch.manual_seed(145)
+    e3 = HFEagle3Drafter(
+        e3_cfg,
+        shared_embed_tokens=runner.embed_tokens_module,
+        own_embed_tokens=False,
+        max_seq_len=64,
+        device="cpu",
+        dtype=torch.float32,
+    ).eval()
+    _randomize_norms(e3, seed=146)
+    e3.d2t.copy_(torch.full((32,), 2, dtype=torch.long))
+
+    # Inspect _resolve_pending_inputs directly on prefill [1, P, D] + context_ids (len P + 1).
+    e3.observe_tokens(context_ids, prefill_taps)
+    resolved_prefill = e3._resolve_pending_inputs(first_tok)
+    assert resolved_prefill is not None
+    prefill_feat_cat, prefill_aligned = resolved_prefill
+    assert tuple(prefill_feat_cat.shape) == (1, p_len, 192)
+    assert prefill_aligned == context_ids[1 : p_len + 1]
+
+    # Re-observe and run propose to verify KV length == P and bit-exact match against reference.
+    e3.observe_tokens(context_ids, prefill_taps)
+    e3_toks0, _, _ = e3.propose(first_tok, max_k=4, temperature=0.0)
+    assert e3.committed_len == p_len
+    ref_e3_0, _ = _ref_eagle3_propose(
+        e3, torch.cat(prefill_taps, dim=-1), context_ids[1 : p_len + 1], k_steps=4
+    )
+    assert e3_toks0 == ref_e3_0
+
+    # Verify step with a=2 accepted tokens + bonus_tok: aligned tokens == [d_0, d_1, bonus_tok].
+    e3_committed = [e3_toks0[0], e3_toks0[1], bonus_tok]
+    e3.crop(p_len + 3)
+    e3.observe_tokens(e3_committed, verify_taps)
+    resolved_verify = e3._resolve_pending_inputs(bonus_tok)
+    assert resolved_verify is not None
+    assert resolved_verify[1] == e3_committed
+
+    e3.observe_tokens(e3_committed, verify_taps)
+    e3_toks1, _, _ = e3.propose(bonus_tok, max_k=4, temperature=0.0)
+    assert e3.committed_len == p_len + 3
+    all_e3_feats = torch.cat((torch.cat(prefill_taps, dim=-1), torch.cat(verify_taps, dim=-1)), dim=1)
+    ref_e3_1, _ = _ref_eagle3_propose(
+        e3, all_e3_feats, context_ids[1 : p_len + 1] + e3_committed, k_steps=4
+    )
+    assert e3_toks1 == ref_e3_1
+
+
+def test_dflash_vectorized_sampling_parity_t0_and_stochastic() -> None:
+    g = torch.Generator().manual_seed(151)
+    logits = torch.randn(15, 128, generator=g, dtype=torch.float32)
+
+    # T=0.0 parity with and without valid_vocab_size slice.
+    for valid_v in (None, 96):
+        b_toks, b_dists, b_confs = _sample_batch_tokens_and_dists(
+            logits, temperature=0.0, top_p=1.0, valid_vocab_size=valid_v
+        )
+        s_toks = []
+        for i in range(15):
+            tok, dist, conf = _sample_token_and_dist(
+                logits[i], temperature=0.0, top_p=1.0, valid_vocab_size=valid_v
+            )
+            s_toks.append(tok)
+            assert dist.is_point_mass and conf == 1.0
+        assert b_toks == s_toks
+        assert b_confs == [1.0] * 15
+        assert all(d.is_point_mass and d.token_id == t for d, t in zip(b_dists, b_toks))
+        if valid_v is not None:
+            assert all(0 <= t < valid_v for t in b_toks)
+
+    # T>0.0 parity for both full softmax (top_p=1.0) and nucleus filtering (top_p=0.9).
+    for temp, top_p, valid_v in ((0.8, 1.0, None), (0.7, 0.9, 100)):
+        b_toks, b_dists, b_confs = _sample_batch_tokens_and_dists(
+            logits,
+            temperature=temp,
+            top_p=top_p,
+            valid_vocab_size=valid_v,
+            rng=torch.Generator().manual_seed(777),
+        )
+        assert len(b_toks) == 15
+        for i in range(15):
+            _, ref_dist, _ = _sample_token_and_dist(
+                logits[i],
+                temperature=temp,
+                top_p=top_p,
+                valid_vocab_size=valid_v,
+                rng=torch.Generator().manual_seed(777 + i),
+            )
+            assert b_dists[i].full_probs is not None and ref_dist.full_probs is not None
+            max_err = float((b_dists[i].full_probs - ref_dist.full_probs).abs().max().item())
+            assert max_err < 1e-6
+            assert abs(b_confs[i] - float(b_dists[i].full_probs[b_toks[i]].item())) < 1e-6
+            assert b_dists[i].prob_of_token == b_confs[i]
+            if valid_v is not None:
+                assert 0 <= b_toks[i] < valid_v
+
+
+def test_dflash_router_proposes_full_block_width_under_low_accept_rate() -> None:
+    target_model = _make_tiny_qwen3(seed=161, num_layers=8, hidden_size=64, vocab_size=128)
+    runner = FastDecodeRunner(target_model, max_seq_len=64, kv_mode="fp16", use_cuda_graph=False)
+    df_cfg = DFlashHFConfig(
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        block_size=16,
+        mask_token_id=127,
+        target_layer_ids=(1, 4, 6),
+        vocab_size=128,
+    )
+    torch.manual_seed(162)
+    df = HFDFlashDrafter(
+        df_cfg,
+        embed_tokens=runner.embed_tokens_module,
+        lm_head=runner.lm_head_module,
+        max_seq_len=64,
+    ).eval()
+
+    # Low accept rate would make AdaptiveMBudgetController shrink M down to 1 or 4.
+    low_ctrl = AdaptiveMBudgetController(AdaptiveMBudgetConfig(init_accept_rate=0.20))
+    assert low_ctrl.select_m(max_m=16) <= 4
+
+    router = wrap_drafter_in_router(df, runner, budget_controller=low_ctrl)
+    router.observe_tokens([1, 2, 3, 4], target_features=torch.randn(1, 3, 192))
+
+    prop_full = router.propose_route(last_token=4, max_k=15, temperature=0.0)
+    assert prop_full.tier == 2
+    assert len(prop_full.draft_tokens) == 15
+    assert prop_full.verify_m == 16
+
+    # Caller max_k cap is still respected when smaller than block_size - 1.
+    prop_capped = router.propose_route(last_token=4, max_k=6, temperature=0.0)
+    assert len(prop_capped.draft_tokens) == 6
+    assert prop_capped.verify_m == 7
+
+
+def test_small_model_drafter_kv_retention_greedy_m1_and_r4kv_defaults(tmp_path: Path) -> None:
+    draft_model = _make_tiny_qwen3(seed=171, num_layers=2, hidden_size=64, vocab_size=128)
+    draft_runner = FastDecodeRunner(draft_model, max_seq_len=64, kv_mode="fp16", use_cuda_graph=False)
+    ref_runner = FastDecodeRunner(draft_model, max_seq_len=64, kv_mode="fp16", use_cuda_graph=False)
+
+    forward_tokens_calls = 0
+    greedy_m1_calls = 0
+    orig_forward_tokens = draft_runner.forward_tokens
+    orig_greedy_m1 = draft_runner.decode_step_m1_greedy
+
+    def _spy_forward_tokens(*args: Any, **kwargs: Any) -> torch.Tensor:
+        nonlocal forward_tokens_calls
+        forward_tokens_calls += 1
+        return orig_forward_tokens(*args, **kwargs)
+
+    def _spy_greedy_m1(*args: Any, **kwargs: Any) -> torch.Tensor:
+        nonlocal greedy_m1_calls
+        greedy_m1_calls += 1
+        return orig_greedy_m1(*args, **kwargs)
+
+    draft_runner.forward_tokens = _spy_forward_tokens  # type: ignore[method-assign]
+    draft_runner.decode_step_m1_greedy = _spy_greedy_m1  # type: ignore[method-assign]
+
+    def _ref_greedy_draft(prefix: list[int], k: int) -> list[int]:
+        ref_runner.reset()
+        l0 = ref_runner.prefill(prefix)
+        out = [int(torch.argmax(l0[0]).item())]
+        pos = len(prefix)
+        for _ in range(k - 1):
+            nxt = int(ref_runner.decode_step_m1_greedy(out[-1], pos).item())
+            out.append(nxt)
+            pos += 1
+        return out
+
+    drafter = SmallModelDrafter(draft_runner)
+    prompt = [4, 8, 13, 19, 25]
+    first_tok = 31
+    history = prompt + [first_tok]
+    drafter.observe_tokens(history)
+
+    # Initial draft (k=4): KV holds len(history) + 3 tokens.
+    d0, _, _ = drafter.propose(first_tok, max_k=4, temperature=0.0)
+    assert d0 == _ref_greedy_draft(history, 4)
+    assert drafter._kv_synced_len == len(history) + 3
+    assert draft_runner.kv_cache.seq_len == len(history) + 3
+    assert greedy_m1_calls == 3
+    assert forward_tokens_calls == 0
+
+    # Partial acceptance (a=2): crop keeps [prompt, first_tok, d0[0], d0[1]] intact in draft KV.
+    bonus1 = 44
+    new_kv_len1 = len(prompt) + 2 + 1
+    drafter.crop(new_kv_len1)
+    assert drafter._kv_synced_len == new_kv_len1
+    assert draft_runner.kv_cache.seq_len == new_kv_len1
+    drafter.observe_tokens([d0[0], d0[1], bonus1])
+    history = history + [d0[0], d0[1], bonus1]
+
+    calls_before = greedy_m1_calls
+    d1, _, _ = drafter.propose(bonus1, max_k=4, temperature=0.0)
+    assert d1 == _ref_greedy_draft(history, 4)
+    assert drafter._kv_synced_len == len(history) + 3
+    # Only 1 sync step (bonus1) + 3 draft steps = 4 greedy M=1 calls; zero forward_tokens.
+    assert greedy_m1_calls - calls_before == 4
+    assert forward_tokens_calls == 0
+
+    # Zero acceptance (a=0): crop keeps prefix up to bonus1, then runs bonus2 + 3 draft steps.
+    bonus2 = 52
+    new_kv_len2 = len(history)
+    drafter.crop(new_kv_len2)
+    assert drafter._kv_synced_len == new_kv_len2
+    drafter.observe_tokens([bonus2])
+    history = history + [bonus2]
+
+    calls_before = greedy_m1_calls
+    d2, _, _ = drafter.propose(bonus2, max_k=4, temperature=0.0)
+    assert d2 == _ref_greedy_draft(history, 4)
+    assert greedy_m1_calls - calls_before == 4
+    assert forward_tokens_calls == 0
+
+    # Full acceptance (a=4): crop is a no-op, next step feeds only [d2[3], bonus3] via greedy M=1.
+    bonus3 = 67
+    new_kv_len3 = len(history) + 4
+    drafter.crop(new_kv_len3)
+    assert drafter._kv_synced_len == len(history) + 3
+    drafter.observe_tokens(d2 + [bonus3])
+    history = history + d2 + [bonus3]
+
+    calls_before = greedy_m1_calls
+    d3, _, _ = drafter.propose(bonus3, max_k=4, temperature=0.0)
+    assert d3 == _ref_greedy_draft(history, 4)
+    # 2 unsynced tokens (d2[3], bonus3) + 3 draft steps = 5 greedy M=1 calls; zero forward_tokens.
+    assert greedy_m1_calls - calls_before == 5
+    assert forward_tokens_calls == 0
+
+    # Default SmallModelDrafter.from_pretrained uses kv_mode="r4kv" and 4-bit quantized lm_head.
+    lm_dir = tmp_path / "tiny_r4kv_small_lm"
+    draft_model.save_pretrained(lm_dir)
+    loaded_default = SmallModelDrafter.from_pretrained(lm_dir, ref_runner, use_cuda_graph=False)
+    assert isinstance(loaded_default.draft_runner.kv_cache, StaticR4KVCache)
+    assert isinstance(loaded_default.draft_runner.lm_head_module, TrellisLinear)
+    loaded_default.observe_tokens(prompt + [first_tok])
+    r4_toks, r4_dists, _ = loaded_default.propose(first_tok, max_k=3, temperature=0.0)
+    assert len(r4_toks) == 3 and all(d.is_point_mass for d in r4_dists)
+
 

@@ -45,10 +45,12 @@ def build_target_layer_ids(num_target_layers: int, num_draft_layers: int) -> lis
 
 
 def default_eagle3_target_layer_ids(num_target_layers: int) -> tuple[int, int, int]:
-    """Return the standard 3 EAGLE-3 tap layers (2, N // 2, N - 3) with small-model fallback."""
+    """Return 0-based post-layer tap indices matching HF/vLLM EAGLE-3 (2, N//2, N-3)."""
     n = int(num_target_layers)
     if n >= 7:
-        return (2, n // 2, n - 3)
+        raw = (1, n // 2 - 1, n - 4)
+        clamped = tuple(sorted(min(n - 1, max(0, idx)) for idx in raw))
+        return (clamped[0], clamped[1], clamped[2])
     if n >= 3:
         return (0, n // 2, n - 1)
     if n == 2:
@@ -59,14 +61,19 @@ def default_eagle3_target_layer_ids(num_target_layers: int) -> tuple[int, int, i
 class _RMSNorm(nn.Module):
     def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
         super().__init__()
-        self.weight = nn.Parameter(torch.ones(int(hidden_size)))
+        self.hidden_size = int(hidden_size)
+        self.weight = nn.Parameter(torch.ones(self.hidden_size))
         self.eps = float(eps)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = self.weight
+        if w.device != x.device or w.dtype != x.dtype:
+            w = w.to(device=x.device, dtype=x.dtype)
+        if hasattr(F, "rms_norm"):
+            return F.rms_norm(x, (self.hidden_size,), w, self.eps)
         xf = x.to(torch.float32)
         inv_rms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        normed = (xf * inv_rms).to(dtype=x.dtype)
-        return normed * self.weight.to(device=x.device, dtype=x.dtype)
+        return (xf * inv_rms).to(dtype=x.dtype) * w
 
 
 class _SwiGLUMLP(nn.Module):
@@ -221,6 +228,12 @@ def _infer_target_hidden_size(target_runner: Any) -> int | None:
 def _module_device(mod: nn.Module | torch.Tensor) -> torch.device:
     if isinstance(mod, torch.Tensor):
         return mod.device
+    w = getattr(mod, "weight", None)
+    if isinstance(w, torch.Tensor):
+        return w.device
+    packed = getattr(mod, "packed", None)
+    if isinstance(packed, torch.Tensor):
+        return packed.device
     for p in mod.parameters():
         return p.device
     for b in mod.buffers():
@@ -234,6 +247,8 @@ def _module_dtype(mod: nn.Module | torch.Tensor, fallback: torch.dtype) -> torch
     w = getattr(mod, "weight", None)
     if isinstance(w, torch.Tensor) and w.is_floating_point():
         return w.dtype
+    if hasattr(mod, "packed"):
+        return fallback
     for p in mod.parameters():
         if p.is_floating_point():
             return p.dtype
@@ -248,11 +263,23 @@ def _call_shared_embed(
     dtype: torch.dtype,
 ) -> torch.Tensor:
     if isinstance(embed, torch.Tensor):
-        out = F.embedding(token_ids.to(device=embed.device, dtype=torch.long), embed)
+        ids = (
+            token_ids
+            if (token_ids.device == embed.device and token_ids.dtype == torch.long)
+            else token_ids.to(device=embed.device, dtype=torch.long)
+        )
+        out = F.embedding(ids, embed)
     else:
         emb_dev = _module_device(embed)
-        out = embed(token_ids.to(device=emb_dev, dtype=torch.long))
-    return out.to(device=device, dtype=dtype)
+        ids = (
+            token_ids
+            if (token_ids.device == emb_dev and token_ids.dtype == torch.long)
+            else token_ids.to(device=emb_dev, dtype=torch.long)
+        )
+        out = embed(ids)
+    if out.device != device or out.dtype != dtype:
+        out = out.to(device=device, dtype=dtype)
+    return out
 
 
 def _call_shared_lm_head(
@@ -263,12 +290,20 @@ def _call_shared_lm_head(
 ) -> torch.Tensor:
     if isinstance(lm_head, torch.Tensor):
         w = lm_head
-        inp = hidden.to(device=w.device, dtype=w.dtype)
+        inp = (
+            hidden
+            if (hidden.device == w.device and hidden.dtype == w.dtype)
+            else hidden.to(device=w.device, dtype=w.dtype)
+        )
         logits = F.linear(inp, w)
     else:
         head_dev = _module_device(lm_head)
         head_dtype = _module_dtype(lm_head, hidden.dtype)
-        inp = hidden.to(device=head_dev, dtype=head_dtype)
+        inp = (
+            hidden
+            if (hidden.device == head_dev and hidden.dtype == head_dtype)
+            else hidden.to(device=head_dev, dtype=head_dtype)
+        )
         logits = lm_head(inp)
     if softcap is not None and softcap > 0.0:
         logits = torch.tanh(logits / float(softcap)) * float(softcap)
@@ -295,7 +330,7 @@ def _concat_target_features(
             raise ValueError(
                 f"target_features last dim ({int(t.shape[-1])}) != expected ({expected_dim})"
             )
-        return t.to(device=device, dtype=dtype)
+        return t if (t.device == device and t.dtype == dtype) else t.to(device=device, dtype=dtype)
 
     if isinstance(target_features, Mapping):
         chunks = [target_features[int(lid)] for lid in layer_ids]
@@ -313,7 +348,7 @@ def _concat_target_features(
             t = t.unsqueeze(0)
         if t.ndim != 3:
             raise ValueError(f"each target feature tensor must be 2D or 3D, got {tuple(t.shape)}")
-        normed.append(t.to(device=device, dtype=dtype))
+        normed.append(t if (t.device == device and t.dtype == dtype) else t.to(device=device, dtype=dtype))
     cat = torch.cat(normed, dim=-1)
     if int(cat.shape[-1]) != expected_dim:
         raise ValueError(
@@ -330,16 +365,19 @@ def _sample_token_and_dist(
     valid_vocab_size: int | None = None,
     rng: torch.Generator | None = None,
 ) -> tuple[int, _DraftDistribution, float]:
-    vec = logits_1d.detach().to(dtype=torch.float32)
-    if valid_vocab_size is not None and 0 < int(valid_vocab_size) < int(vec.shape[-1]):
+    logits_v = logits_1d.detach()
+    has_valid_slice = (
+        valid_vocab_size is not None and 0 < int(valid_vocab_size) < int(logits_v.shape[-1])
+    )
+    if temperature <= 0.0:
+        eff = logits_v[: int(valid_vocab_size)] if has_valid_slice else logits_v
+        tok = int(torch.argmax(eff).item())
+        dist = _DraftDistribution(token_id=tok, prob_of_token=1.0, is_point_mass=True)
+        return tok, dist, 1.0
+    vec = logits_v.to(dtype=torch.float32)
+    if has_valid_slice:
         vec = vec.clone()
         vec[int(valid_vocab_size) :] = float("-inf")
-    if temperature <= 0.0:
-        tok = int(torch.argmax(vec).item())
-        probs = torch.softmax(vec, dim=-1)
-        conf = float(probs[tok].item())
-        dist = _DraftDistribution(token_id=tok, prob_of_token=1.0, is_point_mass=True)
-        return tok, dist, conf
     probs = _logits_to_probs(vec, temperature=temperature, top_p=top_p)
     tok = _sample_from_probs(probs, rng=rng)
     p_tok = float(probs[tok].item())
@@ -350,6 +388,74 @@ def _sample_token_and_dist(
         is_point_mass=False,
     )
     return tok, dist, p_tok
+
+
+def _sample_batch_tokens_and_dists(
+    logits_2d: torch.Tensor,
+    *,
+    temperature: float,
+    top_p: float,
+    valid_vocab_size: int | None = None,
+    rng: torch.Generator | None = None,
+) -> tuple[list[int], list[_DraftDistribution], list[float]]:
+    k_eff = int(logits_2d.shape[0])
+    if k_eff <= 0:
+        return [], [], []
+    logits_v = logits_2d.detach()
+    has_valid_slice = (
+        valid_vocab_size is not None and 0 < int(valid_vocab_size) < int(logits_v.shape[-1])
+    )
+    if temperature <= 0.0:
+        eff = logits_v[:, : int(valid_vocab_size)] if has_valid_slice else logits_v
+        tok_ids = [int(t) for t in torch.argmax(eff, dim=-1).cpu().tolist()]
+        dists = [
+            _DraftDistribution(token_id=t, prob_of_token=1.0, is_point_mass=True)
+            for t in tok_ids
+        ]
+        return tok_ids, dists, [1.0] * k_eff
+
+    vec = logits_v.to(dtype=torch.float32)
+    if has_valid_slice:
+        vec = vec.clone()
+        vec[:, int(valid_vocab_size) :] = float("-inf")
+    scaled = vec / float(temperature)
+    if 0.0 < top_p < 1.0:
+        sorted_logits, sorted_idx = torch.sort(scaled, dim=-1, descending=True)
+        sorted_probs = torch.softmax(sorted_logits, dim=-1)
+        cumprobs = torch.cumsum(sorted_probs, dim=-1)
+        keep = (cumprobs - sorted_probs) < top_p
+        keep[:, 0] = True
+        filtered = torch.where(keep, sorted_probs, torch.zeros_like(sorted_probs))
+        filtered = filtered / filtered.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        probs = torch.zeros_like(scaled)
+        probs.scatter_(-1, sorted_idx, filtered)
+    else:
+        probs = torch.softmax(scaled, dim=-1)
+
+    if rng is not None and probs.device.type != "cpu":
+        probs_cpu = probs.cpu()
+        sampled_t = torch.multinomial(probs_cpu, 1, generator=rng).squeeze(-1)
+        row_idx_cpu = torch.arange(k_eff, dtype=torch.long)
+        tok_ids = [int(t) for t in sampled_t.tolist()]
+        p_toks = [float(p) for p in probs_cpu[row_idx_cpu, sampled_t].tolist()]
+    else:
+        sampled_t = torch.multinomial(probs, 1, generator=rng).squeeze(-1)
+        row_idx = torch.arange(k_eff, device=probs.device, dtype=torch.long)
+        p_toks_t = probs[row_idx, sampled_t]
+        packed = torch.stack((sampled_t.to(torch.float64), p_toks_t.to(torch.float64)), dim=0).cpu().tolist()
+        tok_ids = [int(t) for t in packed[0]]
+        p_toks = [float(p) for p in packed[1]]
+
+    dists = [
+        _DraftDistribution(
+            token_id=tok_ids[i],
+            prob_of_token=p_toks[i],
+            full_probs=probs[i],
+            is_point_mass=False,
+        )
+        for i in range(k_eff)
+    ]
+    return tok_ids, dists, p_toks
 
 
 def _read_config_json(repo_or_path: str | Path) -> dict[str, Any]:
@@ -440,7 +546,12 @@ def _load_weights_dict(repo_or_path: str | Path) -> dict[str, torch.Tensor]:
     raise FileNotFoundError(f"no supported weight files found in HF repo {repo_id!r}")
 
 
-def _maybe_quantize_drafter(module: nn.Module, draft_bits: int | None) -> None:
+def _maybe_quantize_drafter(
+    module: nn.Module,
+    draft_bits: int | None,
+    *,
+    quantize_lm_head: bool = False,
+) -> None:
     if draft_bits is None:
         return
     bits_i = int(draft_bits)
@@ -449,7 +560,14 @@ def _maybe_quantize_drafter(module: nn.Module, draft_bits: int | None) -> None:
     if bits_i not in (2, 3, 4):
         raise ValueError(f"draft_bits must be None, 2, 3, or 4, got {draft_bits}")
     policy = RoleQuantPolicy(dense_bits=bits_i, trellis_depth=10)
-    quantize_model(module, policy=policy, mode="mse", skip_names=("lm_head", "embed_tokens"))
+    lm_mode = "trellis4" if quantize_lm_head else "skip"
+    quantize_model(
+        module,
+        policy=policy,
+        mode="mse",
+        skip_names=("lm_head", "embed_tokens"),
+        lm_head_mode=lm_mode,
+    )
 
 
 @dataclass(slots=True)
@@ -504,14 +622,32 @@ class DFlashHFConfig:
         mask_token_id = int(df_cfg.get("mask_token_id", base.get("mask_token_id", 151669)))
 
         raw_taps = df_cfg.get("target_layer_ids", base.get("target_layer_ids"))
+        taps_one_based = False
+        if raw_taps is None:
+            raw_aux = df_cfg.get("aux_hidden_state_layer_ids") or base.get("aux_hidden_state_layer_ids")
+            if raw_aux is not None:
+                raw_taps = raw_aux
+                taps_one_based = True
         if raw_taps is None:
             spec_cfg = raw.get("speculators_config")
             if isinstance(spec_cfg, Mapping):
                 ver_cfg = spec_cfg.get("verifier")
                 if isinstance(ver_cfg, Mapping):
                     raw_taps = ver_cfg.get("target_layer_ids")
+                    if raw_taps is None:
+                        raw_aux = ver_cfg.get("aux_hidden_state_layer_ids")
+                        if raw_aux is not None:
+                            raw_taps = raw_aux
+                            taps_one_based = True
         if raw_taps is not None:
-            taps = tuple(int(x) for x in raw_taps)
+            if taps_one_based:
+                max_idx = (int(num_target_layers) - 1) if num_target_layers is not None else None
+                taps = tuple(
+                    min(max_idx, max(0, int(x) - 1)) if max_idx is not None else max(0, int(x) - 1)
+                    for x in raw_taps
+                )
+            else:
+                taps = tuple(int(x) for x in raw_taps)
         else:
             n_tgt = num_target_layers
             if n_tgt is None:
@@ -602,16 +738,22 @@ class Qwen3DFlashAttention(nn.Module):
             q = self.q_norm(q)
         q = q.transpose(1, 2)
 
-        k_noise = self.k_proj(h_norm)
-        v_noise = self.v_proj(h_norm)
         if target_ctx is not None and ctx_len > 0:
-            k_ctx = self.k_proj(target_ctx)
-            v_ctx = self.v_proj(target_ctx)
-            k_cat = torch.cat((k_ctx, k_noise), dim=1)
-            v_cat = torch.cat((v_ctx, v_noise), dim=1)
+            # Keep quantized TrellisLinear batches <= 16 so they stay on the fused GEMV/GEMM kernel.
+            fuse_kv_in = (
+                (isinstance(self.k_proj, nn.Linear) and isinstance(self.v_proj, nn.Linear))
+                or (total_new <= 16)
+            )
+            if fuse_kv_in:
+                kv_in = torch.cat((target_ctx, h_norm), dim=1)
+                k_cat = self.k_proj(kv_in)
+                v_cat = self.v_proj(kv_in)
+            else:
+                k_cat = torch.cat((self.k_proj(target_ctx), self.k_proj(h_norm)), dim=1)
+                v_cat = torch.cat((self.v_proj(target_ctx), self.v_proj(h_norm)), dim=1)
         else:
-            k_cat = k_noise
-            v_cat = v_noise
+            k_cat = self.k_proj(h_norm)
+            v_cat = self.v_proj(h_norm)
 
         k_cat = k_cat.view(1, total_new, self.num_kv_heads, self.head_dim)
         if self.k_norm is not None:
@@ -624,11 +766,19 @@ class Qwen3DFlashAttention(nn.Module):
 
         # Write committed context + temporary noise into static KV slots to avoid concat.
         # Caller advances _cache_len only by ctx_len so noise slots are overwritten next step.
-        k_cache[:, :, cache_len:end_pos, :].copy_(k_cat.to(dtype=k_cache.dtype))
-        v_cache[:, :, cache_len:end_pos, :].copy_(v_cat.to(dtype=v_cache.dtype))
+        k_cache[:, :, cache_len:end_pos, :].copy_(
+            k_cat if k_cat.dtype == k_cache.dtype else k_cat.to(dtype=k_cache.dtype)
+        )
+        v_cache[:, :, cache_len:end_pos, :].copy_(
+            v_cat if v_cat.dtype == v_cache.dtype else v_cat.to(dtype=v_cache.dtype)
+        )
 
-        k_all = k_cache[:, :, :end_pos, :].to(dtype=q.dtype)
-        v_all = v_cache[:, :, :end_pos, :].to(dtype=q.dtype)
+        k_all = k_cache[:, :, :end_pos, :]
+        v_all = v_cache[:, :, :end_pos, :]
+        if k_all.dtype != q.dtype:
+            k_all = k_all.to(dtype=q.dtype)
+        if v_all.dtype != q.dtype:
+            v_all = v_all.to(dtype=q.dtype)
 
         attn_out = F.scaled_dot_product_attention(
             q,
@@ -691,6 +841,8 @@ class HFDFlashDrafter(nn.Module):
     emits exact _DraftDistribution records for lossless greedy and stochastic verify.
     """
 
+    is_fixed_block_drafter: bool = True
+
     def __init__(
         self,
         config: DFlashHFConfig,
@@ -751,8 +903,13 @@ class HFDFlashDrafter(nn.Module):
             device=device,
             rope_scaling=self.config.rope_scaling,
         )
-        self.register_buffer("_cos_cache", cos_t, persistent=False)
-        self.register_buffer("_sin_cache", sin_t, persistent=False)
+        self.register_buffer("_cos_cache", cos_t.to(dtype=dtype), persistent=False)
+        self.register_buffer("_sin_cache", sin_t.to(dtype=dtype), persistent=False)
+        self.register_buffer(
+            "_block_ids_buf",
+            torch.full((1, self.block_size), self.mask_token_id, dtype=torch.long, device=device),
+            persistent=False,
+        )
         self._k_cache: list[torch.Tensor] = [
             torch.empty(
                 (1, self.config.num_key_value_heads, self._kv_capacity, self.config.head_dim),
@@ -771,12 +928,11 @@ class HFDFlashDrafter(nn.Module):
         ]
 
     def _ensure_kv_device_dtype(self) -> None:
-        dev = _module_device(self.hidden_norm)
-        dt = _module_dtype(self.hidden_norm, self._dtype)
-        if dev != self._device or dt != self._dtype:
-            self._device = dev
-            self._dtype = dt
-            self._init_static_buffers(dev, dt)
+        w = self.hidden_norm.weight
+        if w.device != self._device or w.dtype != self._dtype:
+            self._device = w.device
+            self._dtype = w.dtype
+            self._init_static_buffers(w.device, w.dtype)
 
     @property
     def target_layer_ids(self) -> tuple[int, ...]:
@@ -905,18 +1061,20 @@ class HFDFlashDrafter(nn.Module):
         if raw_ctx is not None and ctx_len > 0:
             target_ctx = self.hidden_norm(self.fc(raw_ctx))
 
-        block_ids = [int(last_token)] + [self.mask_token_id] * (self.block_size - 1)
-        block_t = torch.tensor([block_ids], dtype=torch.long, device=self._device)
+        self._block_ids_buf.narrow(1, 0, 1).fill_(int(last_token))
         h = _call_shared_embed(
             self.embed_tokens_module,
-            block_t,
+            self._block_ids_buf,
             device=self._device,
             dtype=self._dtype,
         )
 
         end_pos = start + self.block_size
-        cos_k = self._cos_cache[cache_len:end_pos].view(1, 1, ctx_len + self.block_size, self.config.head_dim).to(h.dtype)
-        sin_k = self._sin_cache[cache_len:end_pos].view(1, 1, ctx_len + self.block_size, self.config.head_dim).to(h.dtype)
+        cos_k = self._cos_cache[cache_len:end_pos].view(1, 1, ctx_len + self.block_size, self.config.head_dim)
+        sin_k = self._sin_cache[cache_len:end_pos].view(1, 1, ctx_len + self.block_size, self.config.head_dim)
+        if cos_k.dtype != h.dtype:
+            cos_k = cos_k.to(h.dtype)
+            sin_k = sin_k.to(h.dtype)
         cos_q = cos_k[:, :, ctx_len:, :]
         sin_q = sin_k[:, :, ctx_len:, :]
 
@@ -936,27 +1094,20 @@ class HFDFlashDrafter(nn.Module):
         self._pending_target_hidden.clear()
         self._cache_len = start
 
-        h_out = self.norm(h)[:, 1 : 1 + k_eff, :]
+        h_out = self.norm(h[:, 1 : 1 + k_eff, :])
         draft_logits = _call_shared_lm_head(
             self.lm_head_module,
             h_out,
             softcap=self._final_logit_softcapping,
         )[0]
 
-        draft_tokens: list[int] = []
-        draft_dists: list[_DraftDistribution] = []
-        confidences: list[float] = []
-        for i in range(k_eff):
-            tok, dist, conf = _sample_token_and_dist(
-                draft_logits[i],
-                temperature=temperature,
-                top_p=top_p,
-                valid_vocab_size=self.valid_vocab_size,
-                rng=rng,
-            )
-            draft_tokens.append(tok)
-            draft_dists.append(dist)
-            confidences.append(conf)
+        draft_tokens, draft_dists, confidences = _sample_batch_tokens_and_dists(
+            draft_logits,
+            temperature=temperature,
+            top_p=top_p,
+            valid_vocab_size=self.valid_vocab_size,
+            rng=rng,
+        )
 
         self._last_proposed_k = len(draft_tokens)
         return draft_tokens, draft_dists, confidences
@@ -1048,7 +1199,7 @@ class Eagle3HFConfig:
     draft_vocab_size: int = 32000
     target_hidden_size: int | None = None
     norm_before_residual: bool = False
-    target_layer_ids: tuple[int, ...] = (2, 18, 33)
+    target_layer_ids: tuple[int, ...] = (1, 17, 32)
     attention_bias: bool = False
     qk_norm: bool = False
     has_fc_norm: bool = False
@@ -1104,20 +1255,36 @@ class Eagle3HFConfig:
         else:
             norm_before_residual = bool(is_speculators)
 
-        raw_taps = (
+        raw_aux_taps = (
             eagle_sub.get("eagle_aux_hidden_state_layer_ids")
             or base.get("eagle_aux_hidden_state_layer_ids")
             or base.get("aux_hidden_state_layer_ids")
-            or base.get("target_layer_ids")
         )
+        raw_taps = base.get("target_layer_ids")
+        taps_one_based = False
+        if raw_aux_taps is not None:
+            raw_taps = raw_aux_taps
+            taps_one_based = True
         if raw_taps is None:
             spec_cfg = raw.get("speculators_config")
             if isinstance(spec_cfg, Mapping):
                 ver_cfg = spec_cfg.get("verifier")
                 if isinstance(ver_cfg, Mapping):
                     raw_taps = ver_cfg.get("target_layer_ids")
+                    if raw_taps is None:
+                        raw_aux = ver_cfg.get("aux_hidden_state_layer_ids")
+                        if raw_aux is not None:
+                            raw_taps = raw_aux
+                            taps_one_based = True
         if raw_taps is not None:
-            taps = tuple(int(x) for x in raw_taps)
+            if taps_one_based:
+                max_idx = (int(num_target_layers) - 1) if num_target_layers is not None else None
+                taps = tuple(
+                    min(max_idx, max(0, int(x) - 1)) if max_idx is not None else max(0, int(x) - 1)
+                    for x in raw_taps
+                )
+            else:
+                taps = tuple(int(x) for x in raw_taps)
         else:
             n_tgt = num_target_layers if num_target_layers is not None else 36
             taps = default_eagle3_target_layer_ids(int(n_tgt))
@@ -1190,11 +1357,19 @@ class Eagle3Attention(nn.Module):
         k = _apply_rotary(k.transpose(1, 2), cos, sin)
         v = v.transpose(1, 2)
 
-        k_cache[:, :, start_pos:end_pos, :].copy_(k.to(dtype=k_cache.dtype))
-        v_cache[:, :, start_pos:end_pos, :].copy_(v.to(dtype=v_cache.dtype))
+        k_cache[:, :, start_pos:end_pos, :].copy_(
+            k if k.dtype == k_cache.dtype else k.to(dtype=k_cache.dtype)
+        )
+        v_cache[:, :, start_pos:end_pos, :].copy_(
+            v if v.dtype == v_cache.dtype else v.to(dtype=v_cache.dtype)
+        )
 
-        k_all = k_cache[:, :, :end_pos, :].to(dtype=q.dtype)
-        v_all = v_cache[:, :, :end_pos, :].to(dtype=q.dtype)
+        k_all = k_cache[:, :, :end_pos, :]
+        v_all = v_cache[:, :, :end_pos, :]
+        if k_all.dtype != q.dtype:
+            k_all = k_all.to(dtype=q.dtype)
+        if v_all.dtype != q.dtype:
+            v_all = v_all.to(dtype=q.dtype)
 
         if seq_len == 1:
             attn_out = F.scaled_dot_product_attention(
@@ -1360,8 +1535,8 @@ class HFEagle3Drafter(nn.Module):
             device=device,
             rope_scaling=self.config.rope_scaling,
         )
-        self.register_buffer("_cos_cache", cos_t, persistent=False)
-        self.register_buffer("_sin_cache", sin_t, persistent=False)
+        self.register_buffer("_cos_cache", cos_t.to(dtype=dtype), persistent=False)
+        self.register_buffer("_sin_cache", sin_t.to(dtype=dtype), persistent=False)
         self._k_cache = torch.empty(
             (1, self.config.num_key_value_heads, self._kv_capacity, self.config.head_dim),
             device=device,
@@ -1374,12 +1549,11 @@ class HFEagle3Drafter(nn.Module):
         )
 
     def _ensure_kv_device_dtype(self) -> None:
-        dev = _module_device(self.norm)
-        dt = _module_dtype(self.norm, self._dtype)
-        if dev != self._device or dt != self._dtype:
-            self._device = dev
-            self._dtype = dt
-            self._init_static_buffers(dev, dt)
+        w = self.norm.weight
+        if w.device != self._device or w.dtype != self._dtype:
+            self._device = w.device
+            self._dtype = w.dtype
+            self._init_static_buffers(w.device, w.dtype)
 
     @property
     def target_layer_ids(self) -> tuple[int, ...]:
@@ -1399,17 +1573,23 @@ class HFEagle3Drafter(nn.Module):
 
     def draft_to_target_ids(self, device: torch.device | None = None) -> torch.Tensor:
         dev = device if device is not None else self.d2t.device
-        d2t_t = self.d2t.to(device=dev, dtype=torch.long)
+        d2t_t = self.d2t if (self.d2t.device == dev and self.d2t.dtype == torch.long) else self.d2t.to(device=dev, dtype=torch.long)
         return torch.arange(int(d2t_t.shape[0]), device=dev, dtype=torch.long) + d2t_t
 
-    def _embed(self, token_ids: Sequence[int]) -> torch.Tensor:
-        ids_t = torch.tensor([[int(t) for t in token_ids]], dtype=torch.long, device=self._device)
+    def _embed_tensor(self, ids_t: torch.Tensor) -> torch.Tensor:
         if self.embed_tokens is not None:
-            return self.embed_tokens(ids_t).to(device=self._device, dtype=self._dtype)
+            out = self.embed_tokens(ids_t)
+            if out.device != self._device or out.dtype != self._dtype:
+                out = out.to(device=self._device, dtype=self._dtype)
+            return out
         shared = object.__getattribute__(self, "_shared_embed_tokens")
         if shared is None:
             raise RuntimeError("HFEagle3Drafter has neither own embed_tokens nor shared_embed_tokens")
         return _call_shared_embed(shared, ids_t, device=self._device, dtype=self._dtype)
+
+    def _embed(self, token_ids: Sequence[int]) -> torch.Tensor:
+        ids_t = torch.tensor([[int(t) for t in token_ids]], dtype=torch.long, device=self._device)
+        return self._embed_tensor(ids_t)
 
     def reset(self) -> None:
         self._committed_len = 0
@@ -1529,8 +1709,11 @@ class HFEagle3Drafter(nn.Module):
     ) -> torch.Tensor:
         seq_len = int(emb.shape[1])
         end_pos = start_pos + seq_len
-        cos = self._cos_cache[start_pos:end_pos].view(1, 1, seq_len, self.config.head_dim).to(emb.dtype)
-        sin = self._sin_cache[start_pos:end_pos].view(1, 1, seq_len, self.config.head_dim).to(emb.dtype)
+        cos = self._cos_cache[start_pos:end_pos].view(1, 1, seq_len, self.config.head_dim)
+        sin = self._sin_cache[start_pos:end_pos].view(1, 1, seq_len, self.config.head_dim)
+        if cos.dtype != emb.dtype:
+            cos = cos.to(emb.dtype)
+            sin = sin.to(emb.dtype)
         layer = self.layers[0]
         return layer(
             emb,
@@ -1590,25 +1773,36 @@ class HFEagle3Drafter(nn.Module):
             return [], [], []
 
         draft_to_target = self.draft_to_target_ids(device=self._device)
-        draft_tokens: list[int] = []
-        draft_dists: list[_DraftDistribution] = []
-        confidences: list[float] = []
-
         spec_pos = saved_committed
-        for step in range(k_eff):
-            draft_logits = self.lm_head(self.norm(cur_hidden))[0, 0, :]
-            vec = draft_logits.detach().to(dtype=torch.float32)
-            if temperature <= 0.0:
-                draft_id = int(torch.argmax(vec).item())
-                target_id = int(draft_to_target[draft_id].item())
-                conf = float(torch.softmax(vec, dim=-1)[draft_id].item())
-                dist = _DraftDistribution(token_id=target_id, prob_of_token=1.0, is_point_mass=True)
-            else:
+
+        if temperature <= 0.0:
+            target_id_ts: list[torch.Tensor] = []
+            for step in range(k_eff):
+                draft_logits = self.lm_head(self.norm(cur_hidden))[0, 0, :]
+                draft_id_t = torch.argmax(draft_logits)
+                target_id_t = draft_to_target[draft_id_t]
+                target_id_ts.append(target_id_t)
+                if step + 1 < k_eff:
+                    emb_next = self._embed_tensor(target_id_t.view(1, 1))
+                    cur_hidden = self._run_layer(emb_next, cur_hidden, start_pos=spec_pos)
+                    spec_pos += 1
+            draft_tokens = [int(t) for t in torch.stack(target_id_ts).cpu().tolist()]
+            draft_dists = [
+                _DraftDistribution(token_id=t, prob_of_token=1.0, is_point_mass=True)
+                for t in draft_tokens
+            ]
+            confidences = [1.0] * len(draft_tokens)
+        else:
+            draft_tokens = []
+            draft_dists = []
+            confidences = []
+            for step in range(k_eff):
+                draft_logits = self.lm_head(self.norm(cur_hidden))[0, 0, :]
+                vec = draft_logits.detach().to(dtype=torch.float32)
                 sub_probs = _logits_to_probs(vec, temperature=temperature, top_p=top_p)
                 draft_id = _sample_from_probs(sub_probs, rng=rng)
                 target_id = int(draft_to_target[draft_id].item())
                 p_tok = float(sub_probs[draft_id].item())
-                conf = p_tok
                 dist = _DraftDistribution(
                     token_id=target_id,
                     prob_of_token=p_tok,
@@ -1616,15 +1810,13 @@ class HFEagle3Drafter(nn.Module):
                     top_token_ids=draft_to_target,
                     is_point_mass=False,
                 )
-
-            draft_tokens.append(target_id)
-            draft_dists.append(dist)
-            confidences.append(conf)
-
-            if step + 1 < k_eff:
-                emb_next = self._embed([target_id])
-                cur_hidden = self._run_layer(emb_next, cur_hidden, start_pos=spec_pos)
-                spec_pos += 1
+                draft_tokens.append(target_id)
+                draft_dists.append(dist)
+                confidences.append(p_tok)
+                if step + 1 < k_eff:
+                    emb_next = self._embed([target_id])
+                    cur_hidden = self._run_layer(emb_next, cur_hidden, start_pos=spec_pos)
+                    spec_pos += 1
 
         self.crop(saved_committed)
         self._last_proposed_k = len(draft_tokens)
@@ -1728,12 +1920,15 @@ class SmallModelDrafter:
         valid_vocab_size: int | None = None,
     ) -> None:
         self.draft_runner = draft_runner
+        self._draft_vocab_size = _infer_target_vocab_size(draft_runner)
         self.valid_vocab_size = (
-            valid_vocab_size if valid_vocab_size is not None else _infer_target_vocab_size(draft_runner)
+            valid_vocab_size if valid_vocab_size is not None else self._draft_vocab_size
         )
         self._committed_tokens: list[int] = []
+        self._kv_tokens: list[int] = []
         self._kv_synced_len: int = 0
         self._last_synced_logits: torch.Tensor | None = None
+        self._last_synced_logits_len: int = -1
         self._last_proposed_k: int = 0
         self.total_proposed: int = 0
         self.total_accepted: int = 0
@@ -1749,16 +1944,20 @@ class SmallModelDrafter:
     def reset(self) -> None:
         self.draft_runner.reset()
         self._committed_tokens.clear()
+        self._kv_tokens.clear()
         self._kv_synced_len = 0
         self._last_synced_logits = None
+        self._last_synced_logits_len = -1
         self._last_proposed_k = 0
 
     def crop(self, new_len: int) -> None:
         target = max(0, int(new_len))
-        if target < self._kv_synced_len:
+        if target < len(self._kv_tokens):
             self.draft_runner.crop(target)
-            self._kv_synced_len = target
+            del self._kv_tokens[target:]
+            self._kv_synced_len = len(self._kv_tokens)
             self._last_synced_logits = None
+            self._last_synced_logits_len = -1
         if target < len(self._committed_tokens):
             del self._committed_tokens[target:]
 
@@ -1778,38 +1977,138 @@ class SmallModelDrafter:
         if new_seq_len is not None:
             self.crop(new_seq_len)
 
-    def _sync_committed_prefix(self, last_token: int) -> torch.Tensor | None:
+    def _can_use_greedy_m1(self, temperature: float) -> bool:
+        if temperature > 0.0:
+            return False
+        if not callable(getattr(self.draft_runner, "decode_step_m1_greedy", None)):
+            return False
+        if (
+            self.valid_vocab_size is not None
+            and self._draft_vocab_size is not None
+            and int(self.valid_vocab_size) < int(self._draft_vocab_size)
+        ):
+            return False
+        return True
+
+    def _prepare_desired_prefix(self, last_token: int) -> list[int] | None:
         tok_i = int(last_token)
-        if self._kv_synced_len < len(self._committed_tokens):
-            unsynced = list(self._committed_tokens[self._kv_synced_len :])
-            if unsynced[-1] != tok_i:
-                self._committed_tokens.append(tok_i)
-                unsynced.append(tok_i)
-        elif self._committed_tokens and self._committed_tokens[-1] == tok_i and self._last_synced_logits is not None:
-            return self._last_synced_logits
-        else:
+        if not self._committed_tokens or self._committed_tokens[-1] != tok_i:
             self._committed_tokens.append(tok_i)
-            unsynced = [tok_i]
-
-        if self._kv_synced_len + len(unsynced) > self.draft_runner.max_seq_len:
-            room = max(0, self.draft_runner.max_seq_len - self._kv_synced_len)
-            if room == 0:
+        desired = self._committed_tokens
+        if len(desired) > self.draft_runner.max_seq_len:
+            if len(self._kv_tokens) >= self.draft_runner.max_seq_len:
                 return None
-            unsynced = unsynced[:room]
+            desired = desired[: self.draft_runner.max_seq_len]
 
-        if self._kv_synced_len == 0:
+        # Retain all matching accepted draft KV slots; only crop diverged tail if present.
+        limit = min(len(self._kv_tokens), len(desired))
+        lcp = 0
+        while lcp < limit and self._kv_tokens[lcp] == desired[lcp]:
+            lcp += 1
+        if lcp < len(self._kv_tokens):
+            self.draft_runner.crop(lcp)
+            del self._kv_tokens[lcp:]
+            self._kv_synced_len = lcp
+            self._last_synced_logits = None
+            self._last_synced_logits_len = -1
+        return desired
+
+    def _sync_committed_prefix(self, desired: list[int]) -> torch.Tensor | None:
+        unsynced = desired[len(self._kv_tokens) :]
+        if not unsynced:
+            if self._last_synced_logits is not None and self._last_synced_logits_len == len(desired):
+                return self._last_synced_logits
+            rewind_to = max(0, len(desired) - 1)
+            self.draft_runner.crop(rewind_to)
+            del self._kv_tokens[rewind_to:]
+            self._kv_synced_len = len(self._kv_tokens)
+            self._last_synced_logits = None
+            self._last_synced_logits_len = -1
+            unsynced = desired[len(self._kv_tokens) :]
+
+        if len(self._kv_tokens) == 0:
             logits_1v = self.draft_runner.prefill(unsynced)
-            self._kv_synced_len = len(unsynced)
         elif len(unsynced) == 1:
-            logits_1v, _ = self.draft_runner.decode_step_m1(unsynced[0], self._kv_synced_len)
-            self._kv_synced_len += 1
-        else:
-            out = self.draft_runner.forward_tokens(unsynced, start_pos=self._kv_synced_len)
+            logits_1v, _ = self.draft_runner.decode_step_m1(unsynced[0], len(self._kv_tokens))
+        elif len(unsynced) <= 16 and callable(getattr(self.draft_runner, "verify_tokens", None)):
+            out = self.draft_runner.verify_tokens(unsynced, start_pos=len(self._kv_tokens))
             logits_1v = out[:, -1, :]
-            self._kv_synced_len += len(unsynced)
+        else:
+            out = self.draft_runner.forward_tokens(unsynced, start_pos=len(self._kv_tokens))
+            logits_1v = out[:, -1, :]
 
+        self._kv_tokens.extend(unsynced)
+        self._kv_synced_len = len(self._kv_tokens)
         self._last_synced_logits = logits_1v.detach().clone()
+        self._last_synced_logits_len = self._kv_synced_len
         return self._last_synced_logits
+
+    def _propose_greedy_m1(
+        self,
+        desired: list[int],
+        max_k: int,
+    ) -> tuple[list[int], list[_DraftDistribution], list[float]]:
+        unsynced = desired[len(self._kv_tokens) :]
+        if not unsynced:
+            rewind_to = max(0, len(desired) - 1)
+            self.draft_runner.crop(rewind_to)
+            del self._kv_tokens[rewind_to:]
+            self._kv_synced_len = len(self._kv_tokens)
+            unsynced = desired[len(self._kv_tokens) :]
+
+        if len(self._kv_tokens) == 0:
+            logits_1v = self.draft_runner.prefill(unsynced)
+            first_tok_t = torch.argmax(logits_1v[0]).reshape(1)
+            self._kv_tokens = list(unsynced)
+        elif len(unsynced) <= 4:
+            pos = len(self._kv_tokens)
+            for t in unsynced[:-1]:
+                self.draft_runner.decode_step_m1_greedy(t, pos)
+                pos += 1
+            first_tok_t = self.draft_runner.decode_step_m1_greedy(unsynced[-1], pos)
+            self._kv_tokens.extend(unsynced)
+        elif len(unsynced) <= 16 and callable(getattr(self.draft_runner, "verify_tokens", None)):
+            out = self.draft_runner.verify_tokens(unsynced, start_pos=len(self._kv_tokens))
+            first_tok_t = torch.argmax(out[0, -1, :]).reshape(1)
+            self._kv_tokens.extend(unsynced)
+        else:
+            out = self.draft_runner.forward_tokens(unsynced, start_pos=len(self._kv_tokens))
+            first_tok_t = torch.argmax(out[0, -1, :]).reshape(1)
+            self._kv_tokens.extend(unsynced)
+
+        committed_kv_len = len(self._kv_tokens)
+        self._kv_synced_len = committed_kv_len
+        self._last_synced_logits = None
+        self._last_synced_logits_len = -1
+
+        room = max(0, self.draft_runner.max_seq_len - committed_kv_len)
+        k_eff = min(int(max_k), room + 1)
+        if k_eff <= 0:
+            self._last_proposed_k = 0
+            return [], [], []
+
+        tok_ts: list[torch.Tensor] = [first_tok_t.reshape(1).clone()]
+        cur_tok_t = tok_ts[0]
+        spec_pos = committed_kv_len
+        for _ in range(k_eff - 1):
+            nxt_t = self.draft_runner.decode_step_m1_greedy(cur_tok_t, spec_pos)
+            spec_pos += 1
+            nxt_saved = nxt_t.reshape(1).clone()
+            tok_ts.append(nxt_saved)
+            cur_tok_t = nxt_saved
+
+        draft_tokens = [int(t) for t in torch.cat(tok_ts, dim=0).cpu().tolist()]
+        if len(draft_tokens) > 1:
+            self._kv_tokens.extend(draft_tokens[:-1])
+        self._kv_synced_len = len(self._kv_tokens)
+
+        draft_dists = [
+            _DraftDistribution(token_id=t, prob_of_token=1.0, is_point_mass=True)
+            for t in draft_tokens
+        ]
+        confidences = [1.0] * len(draft_tokens)
+        self._last_proposed_k = len(draft_tokens)
+        return draft_tokens, draft_dists, confidences
 
     @torch.no_grad()
     def propose(
@@ -1825,7 +2124,15 @@ class SmallModelDrafter:
             self._last_proposed_k = 0
             return [], [], []
 
-        logits_1v = self._sync_committed_prefix(int(last_token))
+        desired = self._prepare_desired_prefix(int(last_token))
+        if desired is None:
+            self._last_proposed_k = 0
+            return [], [], []
+
+        if self._can_use_greedy_m1(temperature):
+            return self._propose_greedy_m1(desired, int(max_k))
+
+        logits_1v = self._sync_committed_prefix(desired)
         if logits_1v is None:
             self._last_proposed_k = 0
             return [], [], []
@@ -1857,10 +2164,14 @@ class SmallModelDrafter:
 
             if step + 1 < k_eff:
                 next_logits_1v, _ = self.draft_runner.decode_step_m1(tok, spec_pos)
+                self._kv_tokens.append(tok)
                 cur_logits = next_logits_1v[0]
                 spec_pos += 1
 
-        self.draft_runner.crop(committed_kv_len)
+        self._kv_synced_len = len(self._kv_tokens)
+        if k_eff > 1:
+            self._last_synced_logits = None
+            self._last_synced_logits_len = -1
         self._last_proposed_k = len(draft_tokens)
         return draft_tokens, draft_dists, confidences
 
@@ -1872,8 +2183,9 @@ class SmallModelDrafter:
         *,
         draft_bits: int | None = 4,
         max_seq_len: int | None = None,
-        kv_mode: str = "fp16",
+        kv_mode: str = "r4kv",
         use_cuda_graph: bool = True,
+        use_screened_head: bool | str = "auto",
         device: torch.device | str | None = None,
         dtype: torch.dtype | None = None,
         trust_remote_code: bool = False,
@@ -1896,13 +2208,15 @@ class SmallModelDrafter:
                 str(repo_or_path), torch_dtype=eff_dtype, **load_kw
             )
         model = model.to(device=eff_dev, dtype=eff_dtype).eval()
-        _maybe_quantize_drafter(model, draft_bits)
+        _maybe_quantize_drafter(model, draft_bits, quantize_lm_head=True)
 
+        eff_screened: bool | str = use_screened_head if eff_dev.type == "cuda" else False
         draft_runner = FastDecodeRunner(
             model,
             max_seq_len=eff_max_seq,
             kv_mode=kv_mode,
             use_cuda_graph=use_cuda_graph,
+            use_screened_head=eff_screened,
         )
         t_vocab = _infer_target_vocab_size(target_runner)
         d_vocab = _infer_target_vocab_size(draft_runner)

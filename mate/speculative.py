@@ -10571,6 +10571,25 @@ class UnifiedSpeculatorRouter:
                     offload_prefetch_cb=offload_prefetch_cb,
                 )
 
+        is_parallel_fixed_block = False
+        fixed_block_k_cap = 0
+        if self.block_drafter is not None and not isinstance(
+            self.block_drafter, (DFlash2Drafter, DSpineB16Drafter)
+        ):
+            raw_bs = getattr(self.block_drafter, "block_size", None)
+            if raw_bs is None:
+                b_cfg = getattr(self.block_drafter, "config", None)
+                raw_bs = getattr(b_cfg, "block_size", None) if b_cfg is not None else None
+            if bool(getattr(self.block_drafter, "is_fixed_block_drafter", False)) or (
+                raw_bs is not None and int(raw_bs) > 1
+            ):
+                is_parallel_fixed_block = True
+                max_k_cap = max(0, max_m_cap - 1)
+                if raw_bs is not None and int(raw_bs) > 1:
+                    fixed_block_k_cap = min(max_k_cap, int(raw_bs) - 1)
+                else:
+                    fixed_block_k_cap = max_k_cap
+
         target_m = self.budget_controller.select_m(
             max_m=max_m_cap,
             active_slots=active_slots,
@@ -10579,7 +10598,7 @@ class UnifiedSpeculatorRouter:
             tier_cost_summary=tier_cost_summary,
         )
         k_budget = max(0, target_m - 1)
-        if k_budget <= 0:
+        if k_budget <= 0 and not (is_parallel_fixed_block and fixed_block_k_cap > 0):
             # TableTune true k=0 off-switch: skip draft KV maintenance when M <= 1.
             self._last_tier = 0
             self._last_source = "m1_fallback"
@@ -10706,14 +10725,10 @@ class UnifiedSpeculatorRouter:
                             offload_prefetch_cb=offload_prefetch_cb,
                         )
             else:
-                raw_bs = getattr(self.block_drafter, "block_size", None)
-                if raw_bs is None:
-                    b_cfg = getattr(self.block_drafter, "config", None)
-                    raw_bs = getattr(b_cfg, "block_size", None) if b_cfg is not None else None
-                max_cfg_k = max(1, self.config.max_verify_len - 1)
-                if raw_bs is not None and int(raw_bs) > 1:
-                    blk_cap = min(k_budget, int(raw_bs) - 1, max_cfg_k)
+                if is_parallel_fixed_block:
+                    blk_cap = fixed_block_k_cap
                 else:
+                    max_cfg_k = max(1, self.config.max_verify_len - 1)
                     blk_cap = min(k_budget, max_cfg_k)
                 src_name = str(
                     getattr(self.block_drafter, "name", None)
