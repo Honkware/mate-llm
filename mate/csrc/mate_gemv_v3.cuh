@@ -332,11 +332,7 @@ __device__ __forceinline__ void v3_pdl_trigger_launch_completion() {
 static inline bool v3_pdl_env_disabled() {
     static const bool disabled = []() {
         const char* dis = std::getenv("MATE_DISABLE_PDL");
-        if (dis != nullptr && dis[0] == '1') {
-            return true;
-        }
-        const char* en = std::getenv("MATE_ENABLE_PDL");
-        return !(en != nullptr && en[0] == '1');
+        return (dis != nullptr && dis[0] == '1');
     }();
     return disabled;
 }
@@ -3368,162 +3364,171 @@ trellis_gemv_v3_i8_b4_alu_kernel(
         return;
     }
 
-    const int p0 = (static_cast<int>(blockIdx.x) * GEMV_V3_WARPS_PER_BLOCK + w) * ROW_UNROLL;
-    if (p0 >= total_blocks) {
-        v3_pdl_wait_dependents();
-        v3_pdl_trigger_launch_completion();
-        return;
-    }
+    const int stride_p = static_cast<int>(gridDim.x) * GEMV_V3_WARPS_PER_BLOCK * ROW_UNROLL;
+    bool pdl_synced = false;
+    for (int p0 = (static_cast<int>(blockIdx.x) * GEMV_V3_WARPS_PER_BLOCK + w) * ROW_UNROLL;
+         p0 < total_blocks;
+         p0 += stride_p) {
+        if constexpr (ROW_UNROLL == 2) {
+            if (p0 + 1 < total_blocks) {
+                const int64_t base0 = static_cast<int64_t>(p0) * n_groups;
+                const int64_t base1 = base0 + n_groups;
+                const uint4* __restrict__ ptr0 = packed_u4 + base0 * U4_PER_TILE;
+                const uint4* __restrict__ ptr1 = packed_u4 + base1 * U4_PER_TILE;
+                int64_t sc0 = base0;
+                int64_t sc1 = base1;
+                const float* xsc_ptr = x_scales_gmem;
+                const uint4* xm_u4 = x_u4_base;
+                float acc0 = 0.0f;
+                float acc1 = 0.0f;
+                int g = 0;
 
-    if constexpr (ROW_UNROLL == 2) {
-        if (p0 + 1 < total_blocks) {
-            const int64_t base0 = static_cast<int64_t>(p0) * n_groups;
-            const int64_t base1 = base0 + n_groups;
-            const uint4* __restrict__ ptr0 = packed_u4 + base0 * U4_PER_TILE;
-            const uint4* __restrict__ ptr1 = packed_u4 + base1 * U4_PER_TILE;
-            int64_t sc0 = base0;
-            int64_t sc1 = base1;
-            const float* xsc_ptr = x_scales_gmem;
-            const uint4* xm_u4 = x_u4_base;
-            float acc0 = 0.0f;
-            float acc1 = 0.0f;
-            int g = 0;
-
-            if (g + 3 < n_groups) {
-                uint4 c0 = v3_ldg_weight_na_u4(ptr0 + lane);
-                uint4 c1 = v3_ldg_weight_na_u4(ptr1 + lane);
-                v3_pdl_wait_dependents();
-
-                for (; g + 3 < n_groups; g += 4) {
-                    const bool has_next = (g + 7 < n_groups);
-                    uint4 n0 = make_uint4(0u, 0u, 0u, 0u);
-                    uint4 n1 = make_uint4(0u, 0u, 0u, 0u);
-                    if (has_next) {
-                        n0 = v3_ldg_weight_na_u4(ptr0 + 32 + lane);
-                        n1 = v3_ldg_weight_na_u4(ptr1 + 32 + lane);
+                if (g + 3 < n_groups) {
+                    uint4 c0 = v3_ldg_weight_na_u4(ptr0 + lane);
+                    uint4 c1 = v3_ldg_weight_na_u4(ptr1 + lane);
+                    if (!pdl_synced) {
+                        v3_pdl_wait_dependents();
+                        pdl_synced = true;
                     }
 
-                    v3_b4_alu_step_u4_row2<L_DEPTH, SCALES_FP16>(
-                        c0, c1, xm_u4, xsc_ptr, tile_scales, sc0, sc1,
-                        tile_id, prev_in_tile4, ih4_mult, b_off, shift_q6, shift_q7,
-                        depth_bits, w_scale_mul, acc0, acc1);
+                    for (; g + 3 < n_groups; g += 4) {
+                        const bool has_next = (g + 7 < n_groups);
+                        uint4 n0 = make_uint4(0u, 0u, 0u, 0u);
+                        uint4 n1 = make_uint4(0u, 0u, 0u, 0u);
+                        if (has_next) {
+                            n0 = v3_ldg_weight_na_u4(ptr0 + 32 + lane);
+                            n1 = v3_ldg_weight_na_u4(ptr1 + 32 + lane);
+                        }
 
-                    c0 = n0; c1 = n1;
-                    ptr0 += 32; ptr1 += 32;
-                    sc0 += 4; sc1 += 4;
-                    xsc_ptr += 4;
-                    xm_u4 += 4 * SUBSPACE_U4;
+                        v3_b4_alu_step_u4_row2<L_DEPTH, SCALES_FP16>(
+                            c0, c1, xm_u4, xsc_ptr, tile_scales, sc0, sc1,
+                            tile_id, prev_in_tile4, ih4_mult, b_off, shift_q6, shift_q7,
+                            depth_bits, w_scale_mul, acc0, acc1);
+
+                        c0 = n0; c1 = n1;
+                        ptr0 += 32; ptr1 += 32;
+                        sc0 += 4; sc1 += 4;
+                        xsc_ptr += 4;
+                        xm_u4 += 4 * SUBSPACE_U4;
+                    }
+                } else if (!pdl_synced) {
+                    v3_pdl_wait_dependents();
+                    pdl_synced = true;
                 }
-            } else {
+
+                for (; g < n_groups; ++g) {
+                    const uint4 w0 = (lane < 8) ? v3_ldg_weight_na_u4(ptr0 + lane) : make_uint4(0u, 0u, 0u, 0u);
+                    const uint4 w1 = (lane < 8) ? v3_ldg_weight_na_u4(ptr1 + lane) : make_uint4(0u, 0u, 0u, 0u);
+                    const uint32_t prev0 = __shfl_sync(0xFFFFFFFFu, w0.w, prev_in_tile4);
+                    const uint32_t prev1 = __shfl_sync(0xFFFFFFFFu, w1.w, prev_in_tile4);
+                    if (tile_id == 0) {
+                        v3_b4_alu_tail_u4_row2<L_DEPTH, SCALES_FP16>(
+                            w0, w1, prev0, prev1, xm_u4, xsc_ptr, tile_scales, sc0, sc1,
+                            ih4_mult, b_off, shift_q6, shift_q7, depth_bits, w_scale_mul, acc0, acc1);
+                    }
+                    ptr0 += 8; ptr1 += 8;
+                    sc0 += 1; sc1 += 1;
+                    xsc_ptr += 1;
+                    xm_u4 += SUBSPACE_U4;
+                }
+
+                acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, 16);
+                acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, 16);
+                acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, 8);
+                acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, 8);
+                #pragma unroll
+                for (int offset = LANES_PER_ROW_32 >> 1; offset >= 1; offset >>= 1) {
+                    acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, offset);
+                    acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, offset);
+                }
+                if (is_row_leader) {
+                    const int r0 = p0 * TILE_ROWS + rr_lane;
+                    if (r0 < out_features) {
+                        float tot = acc0;
+                        if (residual_ptr != nullptr) tot += v3_load_typed(residual_ptr, r0, res_dtype_code);
+                        v3_store_typed(y_out, r0, tot, out_dtype_code);
+                    }
+                    const int r1 = (p0 + 1) * TILE_ROWS + rr_lane;
+                    if (r1 < out_features) {
+                        float tot = acc1;
+                        if (residual_ptr != nullptr) tot += v3_load_typed(residual_ptr, r1, res_dtype_code);
+                        v3_store_typed(y_out, r1, tot, out_dtype_code);
+                    }
+                }
+                continue;
+            }
+        }
+
+        // Single tile-row path (ROW_UNROLL == 1 or odd total_blocks tail)
+        const int64_t base0 = static_cast<int64_t>(p0) * n_groups;
+        const uint4* __restrict__ ptr0 = packed_u4 + base0 * U4_PER_TILE;
+        int64_t sc0 = base0;
+        const float* xsc_ptr = x_scales_gmem;
+        const uint4* xm_u4 = x_u4_base;
+        float acc0 = 0.0f;
+        int g = 0;
+
+        if (g + 3 < n_groups) {
+            uint4 c0 = v3_ldg_weight_na_u4(ptr0 + lane);
+            if (!pdl_synced) {
                 v3_pdl_wait_dependents();
+                pdl_synced = true;
             }
 
-            for (; g < n_groups; ++g) {
-                const uint4 w0 = (lane < 8) ? v3_ldg_weight_na_u4(ptr0 + lane) : make_uint4(0u, 0u, 0u, 0u);
-                const uint4 w1 = (lane < 8) ? v3_ldg_weight_na_u4(ptr1 + lane) : make_uint4(0u, 0u, 0u, 0u);
-                const uint32_t prev0 = __shfl_sync(0xFFFFFFFFu, w0.w, prev_in_tile4);
-                const uint32_t prev1 = __shfl_sync(0xFFFFFFFFu, w1.w, prev_in_tile4);
-                if (tile_id == 0) {
-                    v3_b4_alu_tail_u4_row2<L_DEPTH, SCALES_FP16>(
-                        w0, w1, prev0, prev1, xm_u4, xsc_ptr, tile_scales, sc0, sc1,
-                        ih4_mult, b_off, shift_q6, shift_q7, depth_bits, w_scale_mul, acc0, acc1);
+            for (; g + 3 < n_groups; g += 4) {
+                const bool has_next = (g + 7 < n_groups);
+                uint4 n0 = make_uint4(0u, 0u, 0u, 0u);
+                if (has_next) {
+                    n0 = v3_ldg_weight_na_u4(ptr0 + 32 + lane);
                 }
-                ptr0 += 8; ptr1 += 8;
-                sc0 += 1; sc1 += 1;
-                xsc_ptr += 1;
-                xm_u4 += SUBSPACE_U4;
-            }
 
-            acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, 16);
-            acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, 16);
-            acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, 8);
-            acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, 8);
-            #pragma unroll
-            for (int offset = LANES_PER_ROW_32 >> 1; offset >= 1; offset >>= 1) {
-                acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, offset);
-                acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, offset);
+                v3_b4_alu_step_u4_row1<L_DEPTH, SCALES_FP16>(
+                    c0, xm_u4, xsc_ptr, tile_scales, sc0,
+                    tile_id, prev_in_tile4, ih4_mult, b_off, shift_q6, shift_q7,
+                    depth_bits, w_scale_mul, acc0);
+
+                c0 = n0;
+                ptr0 += 32;
+                sc0 += 4;
+                xsc_ptr += 4;
+                xm_u4 += 4 * SUBSPACE_U4;
             }
-            if (is_row_leader) {
-                const int r0 = p0 * TILE_ROWS + rr_lane;
-                if (r0 < out_features) {
-                    float tot = acc0;
-                    if (residual_ptr != nullptr) tot += v3_load_typed(residual_ptr, r0, res_dtype_code);
-                    v3_store_typed(y_out, r0, tot, out_dtype_code);
-                }
-                const int r1 = (p0 + 1) * TILE_ROWS + rr_lane;
-                if (r1 < out_features) {
-                    float tot = acc1;
-                    if (residual_ptr != nullptr) tot += v3_load_typed(residual_ptr, r1, res_dtype_code);
-                    v3_store_typed(y_out, r1, tot, out_dtype_code);
-                }
+        } else if (!pdl_synced) {
+            v3_pdl_wait_dependents();
+            pdl_synced = true;
+        }
+
+        for (; g < n_groups; ++g) {
+            const uint4 w0 = (lane < 8) ? v3_ldg_weight_na_u4(ptr0 + lane) : make_uint4(0u, 0u, 0u, 0u);
+            const uint32_t prev0 = __shfl_sync(0xFFFFFFFFu, w0.w, prev_in_tile4);
+            if (tile_id == 0) {
+                v3_b4_alu_tail_u4_row1<L_DEPTH, SCALES_FP16>(
+                    w0, prev0, xm_u4, xsc_ptr, tile_scales, sc0,
+                    ih4_mult, b_off, shift_q6, shift_q7, depth_bits, w_scale_mul, acc0);
             }
-            v3_pdl_trigger_launch_completion();
-            return;
+            ptr0 += 8;
+            sc0 += 1;
+            xsc_ptr += 1;
+            xm_u4 += SUBSPACE_U4;
+        }
+
+        acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, 16);
+        acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, 8);
+        #pragma unroll
+        for (int offset = LANES_PER_ROW_32 >> 1; offset >= 1; offset >>= 1) {
+            acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, offset);
+        }
+        if (is_row_leader) {
+            const int r0 = p0 * TILE_ROWS + rr_lane;
+            if (r0 < out_features) {
+                float tot = acc0;
+                if (residual_ptr != nullptr) tot += v3_load_typed(residual_ptr, r0, res_dtype_code);
+                v3_store_typed(y_out, r0, tot, out_dtype_code);
+            }
         }
     }
-
-    // Single tile-row path (ROW_UNROLL == 1 or odd total_blocks tail)
-    const int64_t base0 = static_cast<int64_t>(p0) * n_groups;
-    const uint4* __restrict__ ptr0 = packed_u4 + base0 * U4_PER_TILE;
-    int64_t sc0 = base0;
-    const float* xsc_ptr = x_scales_gmem;
-    const uint4* xm_u4 = x_u4_base;
-    float acc0 = 0.0f;
-    int g = 0;
-
-    if (g + 3 < n_groups) {
-        uint4 c0 = v3_ldg_weight_na_u4(ptr0 + lane);
+    if (!pdl_synced) {
         v3_pdl_wait_dependents();
-
-        for (; g + 3 < n_groups; g += 4) {
-            const bool has_next = (g + 7 < n_groups);
-            uint4 n0 = make_uint4(0u, 0u, 0u, 0u);
-            if (has_next) {
-                n0 = v3_ldg_weight_na_u4(ptr0 + 32 + lane);
-            }
-
-            v3_b4_alu_step_u4_row1<L_DEPTH, SCALES_FP16>(
-                c0, xm_u4, xsc_ptr, tile_scales, sc0,
-                tile_id, prev_in_tile4, ih4_mult, b_off, shift_q6, shift_q7,
-                depth_bits, w_scale_mul, acc0);
-
-            c0 = n0;
-            ptr0 += 32;
-            sc0 += 4;
-            xsc_ptr += 4;
-            xm_u4 += 4 * SUBSPACE_U4;
-        }
-    } else {
-        v3_pdl_wait_dependents();
-    }
-
-    for (; g < n_groups; ++g) {
-        const uint4 w0 = (lane < 8) ? v3_ldg_weight_na_u4(ptr0 + lane) : make_uint4(0u, 0u, 0u, 0u);
-        const uint32_t prev0 = __shfl_sync(0xFFFFFFFFu, w0.w, prev_in_tile4);
-        if (tile_id == 0) {
-            v3_b4_alu_tail_u4_row1<L_DEPTH, SCALES_FP16>(
-                w0, prev0, xm_u4, xsc_ptr, tile_scales, sc0,
-                ih4_mult, b_off, shift_q6, shift_q7, depth_bits, w_scale_mul, acc0);
-        }
-        ptr0 += 8;
-        sc0 += 1;
-        xsc_ptr += 1;
-        xm_u4 += SUBSPACE_U4;
-    }
-
-    acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, 16);
-    acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, 8);
-    #pragma unroll
-    for (int offset = LANES_PER_ROW_32 >> 1; offset >= 1; offset >>= 1) {
-        acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, offset);
-    }
-    if (is_row_leader) {
-        const int r0 = p0 * TILE_ROWS + rr_lane;
-        if (r0 < out_features) {
-            float tot = acc0;
-            if (residual_ptr != nullptr) tot += v3_load_typed(residual_ptr, r0, res_dtype_code);
-            v3_store_typed(y_out, r0, tot, out_dtype_code);
-        }
     }
     v3_pdl_trigger_launch_completion();
 }
@@ -4381,6 +4386,14 @@ static void dispatch_trellis_gemv_v3_i8_bits_l(
             (total_pairs > 0) &&
             (total_pairs <= V3_STREAMK_MAX_PAIRS) &&
             (total_units >= 4);
+        const int alu_wave_cap = eff_sm * 8;
+        const bool alu_use_kw4 = use_kw4 && (kw4_ctas <= alu_wave_cap);
+        const bool alu_use_kw2 =
+            (!alu_use_kw4) &&
+            ((total_blocks & 1) == 0) &&
+            (n_groups >= 16) &&
+            (total_blocks <= kw2_max_blocks) &&
+            (kw2_ctas <= alu_wave_cap);
         if (use_streamk) {
             constexpr int occ_ctas = 6;
             const int64_t max_ctas_i64 = total_units / 4;
@@ -4398,14 +4411,14 @@ static void dispatch_trellis_gemv_v3_i8_bits_l(
                 x_i8_u4, x_scales_gmem, packed_u4, tile_scales, lut_f32, res_ptr, y_out,
                 out_features, padded_in, trellis_depth, ih4_mult, res_dtype_code, out_dtype_code,
                 total_pairs, units_per_pair);
-        } else if (use_kw4) {
+        } else if (alu_use_kw4) {
             v3_prefer_b4_alu_carveout_once<SUBSPACE_DIM, SCALES_FP16, 2, 4, L_DEPTH>(stream);
             v3_launch_pdl(
                 trellis_gemv_v3_i8_b4_alu_kernel<SUBSPACE_DIM, SCALES_FP16, 2, 4, L_DEPTH>,
                 dim3(static_cast<unsigned int>(kw4_ctas), 1u, 1u), block, 0, stream, use_pdl,
                 x_i8_u4, x_scales_gmem, packed_u4, tile_scales, lut_f32, res_ptr, y_out,
                 out_features, padded_in, trellis_depth, ih4_mult, res_dtype_code, out_dtype_code);
-        } else if (use_kw2) {
+        } else if (alu_use_kw2) {
             v3_prefer_b4_alu_carveout_once<SUBSPACE_DIM, SCALES_FP16, 2, 2, L_DEPTH>(stream);
             v3_launch_pdl(
                 trellis_gemv_v3_i8_b4_alu_kernel<SUBSPACE_DIM, SCALES_FP16, 2, 2, L_DEPTH>,
@@ -4414,16 +4427,18 @@ static void dispatch_trellis_gemv_v3_i8_bits_l(
                 out_features, padded_in, trellis_depth, ih4_mult, res_dtype_code, out_dtype_code);
         } else if (total_blocks > 2048) {
             v3_prefer_b4_alu_carveout_once<SUBSPACE_DIM, SCALES_FP16, 2, 1, L_DEPTH>(stream);
+            const int gx = v3_balanced_persistent_grid(pair_ctas, eff_sm, 8);
             v3_launch_pdl(
                 trellis_gemv_v3_i8_b4_alu_kernel<SUBSPACE_DIM, SCALES_FP16, 2, 1, L_DEPTH>,
-                dim3(static_cast<unsigned int>(pair_ctas), 1u, 1u), block, 0, stream, use_pdl,
+                dim3(static_cast<unsigned int>(gx), 1u, 1u), block, 0, stream, use_pdl,
                 x_i8_u4, x_scales_gmem, packed_u4, tile_scales, lut_f32, res_ptr, y_out,
                 out_features, padded_in, trellis_depth, ih4_mult, res_dtype_code, out_dtype_code);
         } else {
             v3_prefer_b4_alu_carveout_once<SUBSPACE_DIM, SCALES_FP16, 1, 1, L_DEPTH>(stream);
+            const int gx = v3_balanced_persistent_grid(total_ctas, eff_sm, 8);
             v3_launch_pdl(
                 trellis_gemv_v3_i8_b4_alu_kernel<SUBSPACE_DIM, SCALES_FP16, 1, 1, L_DEPTH>,
-                dim3(static_cast<unsigned int>(total_ctas), 1u, 1u), block, 0, stream, use_pdl,
+                dim3(static_cast<unsigned int>(gx), 1u, 1u), block, 0, stream, use_pdl,
                 x_i8_u4, x_scales_gmem, packed_u4, tile_scales, lut_f32, res_ptr, y_out,
                 out_features, padded_in, trellis_depth, ih4_mult, res_dtype_code, out_dtype_code);
         }

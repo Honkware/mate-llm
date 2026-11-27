@@ -7866,6 +7866,8 @@ torch::Tensor mate_cuda_r4kv_decode_attn_ext(
         out = out_i8_opt.value();
     }
 
+    const int sm_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    const int eff_sm = (sm_count > 0) ? sm_count : 58;
     const int gqa_ratio = static_cast<int>(n_q_heads / n_kv_heads);
     int g_tile = 1;
     if (has_carrier || dual_res_q) {
@@ -7884,7 +7886,7 @@ torch::Tensor mate_cuda_r4kv_decode_attn_ext(
             g_tile = 8;
         }
     } else if (gqa_ratio == 6) {
-        g_tile = 6;
+        g_tile = (eff_sm >= 100 && dim >= 256) ? 3 : 6;
     } else if (gqa_ratio == 5) {
         g_tile = 5;
     } else if (gqa_ratio == 4) {
@@ -7916,8 +7918,6 @@ torch::Tensor mate_cuda_r4kv_decode_attn_ext(
     }
     int n_g_tiles = (gqa_ratio + g_tile - 1) / g_tile;
 
-    const int sm_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
-    const int eff_sm = (sm_count > 0) ? sm_count : 58;
     const int min_tok_per_split = (dim >= 256) ? 128 : 256;
 
     int num_splits = 1;
