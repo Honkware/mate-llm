@@ -805,8 +805,8 @@ def test_set_tap_layers_exact_post_layer_tensors_cpu() -> None:
     assert runner._last_layer_taps is not None
     assert len(runner._last_layer_taps) == 2
     for tap_t, hf_idx in zip(runner._last_layer_taps, (1, 3)):
-        ref = hf_prefill.hidden_states[hf_idx][:, -1:, :]
-        assert tap_t.shape == (1, 1, 64)
+        ref = hf_prefill.hidden_states[hf_idx]
+        assert tap_t.shape == (1, p_len, 64)
         diff = (tap_t - ref).abs().max().item()
         assert diff < 1e-4, f"prefill tap hf_idx={hf_idx} diff={diff:.3e}"
 
@@ -1030,4 +1030,119 @@ def test_cuda_graph_verify_bucket_tap_layers_parity(kv_mode: str) -> None:
         assert diff < 2e-2, f"re-captured kv_mode={kv_mode} layer={lid} tap diff={diff:.3e}"
 
 
+def test_prefill_full_sequence_layer_taps_unchunked_and_chunked() -> None:
+    from mate.hybrid_decode import HybridFastDecodeRunner
 
+    model = _make_qwen3(seed=409, num_layers=4, hidden_size=64, intermediate_size=128)
+    prompt_ids = torch.tensor([[3, 11, 25, 42, 7, 19, 31, 5, 48, 13, 27, 9]], dtype=torch.long)
+    p_len = int(prompt_ids.shape[1])
+    assert p_len == 12
+
+    with torch.no_grad():
+        hf_out = model(input_ids=prompt_ids, output_hidden_states=True, use_cache=False)
+        ref_last_normed = hf_out.hidden_states[-1]
+        ref_logits = hf_out.logits[:, -1, :]
+
+    tap_layers = (0, 1, 2)
+    hf_indices = (1, 2, 3)
+
+    fast_runner = FastDecodeRunner(model, max_seq_len=64, kv_mode="fp16", use_cuda_graph=False)
+    fast_runner.set_tap_layers(tap_layers)
+    for chunk_size in (512, 5):
+        logits = fast_runner.prefill(prompt_ids, chunk_size=chunk_size, capture_hidden=True)
+        assert (logits - ref_logits).abs().max().item() < 1e-4
+        assert fast_runner._last_hidden_tap is not None
+        assert fast_runner._last_hidden_tap.shape == (1, p_len, 64)
+        assert (fast_runner._last_hidden_tap - ref_last_normed).abs().max().item() < 1e-4
+        assert fast_runner._last_layer_taps is not None
+        assert len(fast_runner._last_layer_taps) == len(tap_layers)
+        for tap_t, hf_idx in zip(fast_runner._last_layer_taps, hf_indices):
+            assert tap_t.shape == (1, p_len, 64)
+            diff = (tap_t - hf_out.hidden_states[hf_idx]).abs().max().item()
+            assert diff < 1e-4, f"fast chunk={chunk_size} hf_idx={hf_idx} diff={diff:.3e}"
+
+    hybrid_runner = HybridFastDecodeRunner(model, max_seq_len=64, kv_mode="fp16", use_cuda_graph=False)
+    hybrid_runner.set_tap_layers(tap_layers)
+    for chunk_size in (512, 5):
+        logits = hybrid_runner.prefill(prompt_ids, chunk_size=chunk_size, capture_hidden=True)
+        assert (logits - ref_logits).abs().max().item() < 1e-4
+        assert hybrid_runner._last_hidden_tap is not None
+        assert hybrid_runner._last_hidden_tap.shape == (1, p_len, 64)
+        assert (hybrid_runner._last_hidden_tap - ref_last_normed).abs().max().item() < 1e-4
+        assert hybrid_runner._last_layer_taps is not None
+        assert len(hybrid_runner._last_layer_taps) == len(tap_layers)
+        for tap_t, hf_idx in zip(hybrid_runner._last_layer_taps, hf_indices):
+            assert tap_t.shape == (1, p_len, 64)
+            diff = (tap_t - hf_out.hidden_states[hf_idx]).abs().max().item()
+            assert diff < 1e-4, f"hybrid chunk={chunk_size} hf_idx={hf_idx} diff={diff:.3e}"
+
+
+def test_generate_max_draft_tokens_auto_expands_for_routed_drafter() -> None:
+    model = _make_qwen3(seed=419, num_layers=4, hidden_size=64, intermediate_size=128, vocab_size=96)
+    prompt = [3, 7, 11, 15, 19, 23, 27, 31]
+
+    class _Cfg:
+        def __init__(self, max_verify_len: int) -> None:
+            self.max_verify_len = max_verify_len
+
+    class _RecordingRoutedSpec:
+        needs_hidden_states = True
+        target_layer_ids = (0, 2)
+
+        def __init__(self, max_verify_len: int | None) -> None:
+            self.config = _Cfg(max_verify_len) if max_verify_len is not None else None
+            self.seen_max_k: list[int] = []
+            self.prefill_tap_shapes: list[tuple[int, ...]] = []
+
+        def reset(self) -> None:
+            self.seen_max_k.clear()
+            self.prefill_tap_shapes.clear()
+
+        def observe_tokens(
+            self,
+            token_ids,
+            hidden=None,
+            target_features=None,
+            target_visits=None,
+        ) -> None:
+            del token_ids, hidden, target_visits
+            if not self.prefill_tap_shapes and target_features is not None:
+                self.prefill_tap_shapes = [tuple(int(d) for d in t.shape) for t in target_features]
+
+        def propose_route(self, last_token: int, max_k: int, temperature: float = 0.0, top_p: float = 1.0):
+            del last_token, temperature, top_p
+            self.seen_max_k.append(int(max_k))
+
+            class _Prop:
+                draft_tokens: list[int] = []
+                tree = None
+
+            return _Prop()
+
+        def verify_and_update(self, *args, **kwargs):
+            raise AssertionError("not called when draft_tokens is empty")
+
+    runner = FastDecodeRunner(model, max_seq_len=128, kv_mode="fp16", use_cuda_graph=False)
+
+    # DFlash-b16 router (max_verify_len=16) auto-expands to max_k=15 when max_draft_tokens is None.
+    spec_b16 = _RecordingRoutedSpec(max_verify_len=16)
+    runner.generate(prompt, max_new_tokens=24, temperature=0.0, speculative=spec_b16)
+    assert spec_b16.seen_max_k[0] == 15
+    assert spec_b16.prefill_tap_shapes == [(1, len(prompt), 64), (1, len(prompt), 64)]
+
+    # 8-width router (max_verify_len=8) auto-expands to max_k=7.
+    spec_b8 = _RecordingRoutedSpec(max_verify_len=8)
+    runner.generate(prompt, max_new_tokens=24, temperature=0.0, speculative=spec_b8)
+    assert spec_b8.seen_max_k[0] == 7
+
+    # Router without config.max_verify_len falls back to 6.
+    spec_none = _RecordingRoutedSpec(max_verify_len=None)
+    runner.generate(prompt, max_new_tokens=24, temperature=0.0, speculative=spec_none)
+    assert spec_none.seen_max_k[0] == 6
+
+    # Explicit max_draft_tokens overrides auto-expansion.
+    spec_override = _RecordingRoutedSpec(max_verify_len=16)
+    runner.generate(
+        prompt, max_new_tokens=24, temperature=0.0, speculative=spec_override, max_draft_tokens=4
+    )
+    assert spec_override.seen_max_k[0] == 4

@@ -2433,7 +2433,7 @@ class FastDecodeRunner:
             depths = (tree_mask.to(torch.long).sum(dim=-1) - 1).clamp_min(0)
             rope_pos = (int(start_pos) + depths).clamp(max=self.max_seq_len - 1)
 
-        tap_set = self._resolve_tap_layers() if (capture_hidden and not skip_lm_head) else None
+        tap_set = self._resolve_tap_layers() if capture_hidden else None
         layer_taps: list[torch.Tensor] = []
 
         with torch.no_grad():
@@ -2516,24 +2516,35 @@ class FastDecodeRunner:
                     hidden = residual + mlp_out
 
                 if tap_set is not None and idx in tap_set:
-                    layer_taps.append(
-                        hidden[:, -1:, :].detach() if last_only else hidden.detach()
-                    )
+                    layer_taps.append(hidden.detach())
 
             self.kv_cache.seq_len = end_pos
             if skip_lm_head:
+                if capture_hidden:
+                    normed_h = self._norm(hidden)
+                    self._last_hidden_tap = normed_h.detach()
+                    self._last_layer_taps = (
+                        tuple(layer_taps) if layer_taps else (self._last_hidden_tap,)
+                    )
                 return hidden[:, -1:, :]
             if last_only:
-                hidden = self._norm(hidden[:, -1:, :])
                 if capture_hidden:
-                    self._last_hidden_tap = hidden.detach()
-                    self._last_layer_taps = tuple(layer_taps) if layer_taps else (self._last_hidden_tap,)
+                    normed_h = self._norm(hidden)
+                    self._last_hidden_tap = normed_h.detach()
+                    self._last_layer_taps = (
+                        tuple(layer_taps) if layer_taps else (self._last_hidden_tap,)
+                    )
+                    hidden = normed_h[:, -1:, :]
+                else:
+                    hidden = self._norm(hidden[:, -1:, :])
                 logits = self._lm_head(hidden)[:, 0, :]
             else:
                 hidden = self._norm(hidden)
                 if capture_hidden:
                     self._last_hidden_tap = hidden.detach()
-                    self._last_layer_taps = tuple(layer_taps) if layer_taps else (self._last_hidden_tap,)
+                    self._last_layer_taps = (
+                        tuple(layer_taps) if layer_taps else (self._last_hidden_tap,)
+                    )
                 logits = self._lm_head(hidden)
             if self._final_logit_softcapping is not None:
                 cap = self._final_logit_softcapping
@@ -2556,6 +2567,8 @@ class FastDecodeRunner:
                 ids_2d, start_pos=0, last_only=True, capture_hidden=bool(capture_hidden)
             )
         logits: torch.Tensor | None = None
+        acc_hidden: list[torch.Tensor] = []
+        acc_layer_taps: list[list[torch.Tensor]] | None = None
         for s0 in range(0, seq_len, chunk_size):
             s1 = min(seq_len, s0 + chunk_size)
             is_last = s1 == seq_len
@@ -2564,10 +2577,29 @@ class FastDecodeRunner:
                 start_pos=s0,
                 last_only=True,
                 skip_lm_head=not is_last,
-                capture_hidden=bool(capture_hidden and is_last),
+                capture_hidden=bool(capture_hidden),
             )
+            if capture_hidden:
+                if self._last_hidden_tap is not None:
+                    acc_hidden.append(self._last_hidden_tap)
+                if self._last_layer_taps is not None:
+                    if acc_layer_taps is None:
+                        acc_layer_taps = [[t] for t in self._last_layer_taps]
+                    else:
+                        for i, t in enumerate(self._last_layer_taps):
+                            acc_layer_taps[i].append(t)
             if is_last:
                 logits = out
+        if capture_hidden:
+            if acc_hidden:
+                self._last_hidden_tap = (
+                    acc_hidden[0] if len(acc_hidden) == 1 else torch.cat(acc_hidden, dim=1)
+                )
+            if acc_layer_taps is not None:
+                self._last_layer_taps = tuple(
+                    chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=1)
+                    for chunks in acc_layer_taps
+                )
         assert logits is not None
         return logits
 
@@ -3086,10 +3118,14 @@ class FastDecodeRunner:
         top_p: float = 1.0,
         stop: list[str] | str | None = None,
         speculative: str | SpeculatorProtocol | None = None,
-        max_draft_tokens: int = 6,
+        max_draft_tokens: int | None = None,
         speculator: SpeculatorProtocol | None = None,
     ) -> dict[str, Any]:
         """Generate up to max_new_tokens using CUDA-Graph M=1 decode and optional speculation."""
+        if max_draft_tokens is not None and int(max_draft_tokens) < 1:
+            raise ValueError(f"max_draft_tokens must be >= 1, got {max_draft_tokens}")
+        req_max_draft = 6 if max_draft_tokens is None else int(max_draft_tokens)
+
         injected_spec: SpeculatorProtocol | None = speculator
         spec_mode_label: str | None = None
         if isinstance(speculative, SpeculatorProtocol) or (
@@ -3109,11 +3145,11 @@ class FastDecodeRunner:
             if self._default_draft_router is not None:
                 injected_spec = self._default_draft_router
             elif _AUTO_ROUTER_FACTORY is not None:
-                injected_spec = _AUTO_ROUTER_FACTORY(min(16, max(2, int(max_draft_tokens) + 1)))
+                injected_spec = _AUTO_ROUTER_FACTORY(min(16, max(2, req_max_draft + 1)))
             else:
                 injected_spec = _BuiltinSuffixSpeculator(
                     min_match_len=2,
-                    max_verify_len=min(8, max(2, int(max_draft_tokens) + 1)),
+                    max_verify_len=min(8, max(2, req_max_draft + 1)),
                 )
             spec_mode_label = str(speculative)
         elif speculative not in (None, "suffix"):
@@ -3124,9 +3160,6 @@ class FastDecodeRunner:
             spec_mode_label = "suffix"
         elif injected_spec is not None:
             spec_mode_label = type(injected_spec).__name__
-
-        if max_draft_tokens < 1:
-            raise ValueError(f"max_draft_tokens must be >= 1, got {max_draft_tokens}")
 
         if isinstance(stop, str):
             stop_seqs = [stop] if stop else []
@@ -3161,6 +3194,13 @@ class FastDecodeRunner:
             and hasattr(injected_spec, "propose_route")
             and hasattr(injected_spec, "verify_and_update")
         )
+        if max_draft_tokens is None:
+            spec_cfg = getattr(injected_spec, "config", None) if is_routed_spec else None
+            cfg_max_v = getattr(spec_cfg, "max_verify_len", None) if spec_cfg is not None else None
+            eff_max_draft = max(1, int(cfg_max_v) - 1) if cfg_max_v is not None else 6
+        else:
+            eff_max_draft = int(max_draft_tokens)
+
         need_hidden_tap = bool(is_routed_spec and getattr(injected_spec, "needs_hidden_states", False))
         if injected_spec is not None:
             spec_tap_ids = self._resolve_spec_tap_layers(injected_spec)
@@ -3244,7 +3284,7 @@ class FastDecodeRunner:
                 active_spec.observe_tokens(context_ids)
         elif speculative == "suffix":
             active_spec = _BuiltinSuffixSpeculator(
-                max_verify_len=min(8, max(2, int(max_draft_tokens) + 1)),
+                max_verify_len=min(8, max(2, eff_max_draft + 1)),
             )
             active_spec.observe_tokens(context_ids)
 
@@ -3346,7 +3386,7 @@ class FastDecodeRunner:
             if active_spec is not None:
                 max_space = self.max_seq_len - cur_pos - 1
                 max_cap = 15 if is_routed_spec else 7
-                draft_budget = min(int(max_draft_tokens), remaining - 1, max_space, max_cap)
+                draft_budget = min(eff_max_draft, remaining - 1, max_space, max_cap)
                 if draft_budget >= 1:
                     if is_routed_spec:
                         routed_prop = active_spec.propose_route(
@@ -3440,13 +3480,25 @@ class FastDecodeRunner:
                 else:
                     k_draft = len(draft)
                     verify_ids = [pending_tok] + draft
-                    v_ids_t = torch.tensor([verify_ids], dtype=torch.long, device=self.device)
-                    verify_logits = self.verify_tokens(
-                        v_ids_t,
-                        start_pos=cur_pos,
-                        ancestor_mask=None,
-                        capture_hidden=need_hidden_tap,
-                    )
+                    max_b = 16 if isinstance(self.kv_cache, StaticR4KVCache) else 8
+                    if (
+                        self.use_cuda_graph
+                        and 2 <= len(verify_ids) <= max_b
+                        and ((not need_hidden_tap) or bool(self._custom_tap_layers))
+                    ):
+                        verify_logits = self._forward_verify_bucket(
+                            verify_ids,
+                            start_pos=cur_pos,
+                            capture_hidden=need_hidden_tap,
+                        )
+                    else:
+                        v_ids_t = torch.tensor([verify_ids], dtype=torch.long, device=self.device)
+                        verify_logits = self.verify_tokens(
+                            v_ids_t,
+                            start_pos=cur_pos,
+                            ancestor_mask=None,
+                            capture_hidden=need_hidden_tap,
+                        )
 
                 ver = active_spec.verify_and_update(
                     routed_prop,
@@ -3509,7 +3561,7 @@ class FastDecodeRunner:
                     and getattr(active_spec.config, "enable_async_tier1", False)
                     and hasattr(active_spec, "prefetch_tier1_async")
                 ):
-                    active_spec.prefetch_tier1_async(bonus_tok, int(max_draft_tokens))
+                    active_spec.prefetch_tier1_async(bonus_tok, eff_max_draft)
                 pending_tok = bonus_tok
                 pending_tok_t = None
                 continue

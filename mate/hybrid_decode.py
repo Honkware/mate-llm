@@ -5129,6 +5129,8 @@ class HybridFastDecodeRunner:
         all_ids_cpu = [int(t) for t in ids[0].detach().cpu().tolist()]
         last_logits: torch.Tensor | None = None
         tap_set = self._resolve_tap_layers() if capture_hidden else None
+        acc_hidden: list[torch.Tensor] = []
+        acc_layer_taps: list[list[torch.Tensor]] | None = None
         with torch.no_grad():
             for s0 in range(0, seq_len, chunk_size):
                 s1 = min(seq_len, s0 + chunk_size)
@@ -5150,8 +5152,9 @@ class HybridFastDecodeRunner:
                 completed_blocks: list[torch.Tensor] = [hidden] if self._has_inkling_block_res else []
                 block_count = 0
                 pass_mem: dict[int, torch.Tensor] = {}
+                chunk_layer_taps: list[torch.Tensor] = []
 
-                for spec_idx, loop_iter in self._exec_schedule:
+                for sched_i, (spec_idx, loop_iter) in enumerate(self._exec_schedule):
                     spec = self._specs[spec_idx]
 
                     if (
@@ -5308,25 +5311,49 @@ class HybridFastDecodeRunner:
                         block_count += 1
                         if self._inkling_block_size > 0 and (block_count % self._inkling_block_size) == 0:
                             completed_blocks.append(hidden)
+                    if tap_set is not None and sched_i in tap_set:
+                        chunk_layer_taps.append(hidden.detach())
 
                 self._record_engram_tokens(chunk_ids_list, start_pos=s0)
 
-                if s1 == seq_len:
+                if capture_hidden or s1 == seq_len:
                     if h_state is not None:
                         if pending_hyper_sub is not None:
                             h_state = h_state + pending_hyper_sub.unsqueeze(2)
                             pending_hyper_sub = None
                         hidden = h_state.mean(dim=2)
-                    last_h = self._norm(hidden[:, -1:, :])
                     if capture_hidden:
-                        self._last_hidden_tap = last_h.detach()
-                        self._last_layer_taps = (self._last_hidden_tap,)
-                        del tap_set
-                    logits = self._lm_head(last_h).squeeze(1)
-                    if self._final_logit_softcapping is not None:
-                        cap_v = self._final_logit_softcapping
-                        logits = torch.tanh(logits / cap_v) * cap_v
-                    last_logits = logits
+                        normed_h = self._norm(hidden)
+                        acc_hidden.append(normed_h.detach())
+                        if chunk_layer_taps:
+                            if acc_layer_taps is None:
+                                acc_layer_taps = [[t] for t in chunk_layer_taps]
+                            else:
+                                for i, t in enumerate(chunk_layer_taps):
+                                    acc_layer_taps[i].append(t)
+                        if s1 == seq_len:
+                            last_h = normed_h[:, -1:, :]
+                    else:
+                        last_h = self._norm(hidden[:, -1:, :])
+                    if s1 == seq_len:
+                        logits = self._lm_head(last_h).squeeze(1)
+                        if self._final_logit_softcapping is not None:
+                            cap_v = self._final_logit_softcapping
+                            logits = torch.tanh(logits / cap_v) * cap_v
+                        last_logits = logits
+
+        if capture_hidden:
+            if acc_hidden:
+                self._last_hidden_tap = (
+                    acc_hidden[0] if len(acc_hidden) == 1 else torch.cat(acc_hidden, dim=1)
+                )
+            if acc_layer_taps is not None:
+                self._last_layer_taps = tuple(
+                    chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=1)
+                    for chunks in acc_layer_taps
+                )
+            elif self._last_hidden_tap is not None:
+                self._last_layer_taps = (self._last_hidden_tap,)
 
         for spec in self._specs:
             if isinstance(spec, _GDNLayerSpec):
@@ -6230,10 +6257,14 @@ class HybridFastDecodeRunner:
         max_new_tokens: int = 64,
         temperature: float = 0.0,
         speculator: SpeculatorProtocol | None = None,
-        max_draft_tokens: int = 6,
+        max_draft_tokens: int | None = None,
         top_p: float = 1.0,
         speculative: str | SpeculatorProtocol | None = None,
     ) -> dict[str, Any]:
+        if max_draft_tokens is not None and int(max_draft_tokens) < 1:
+            raise ValueError(f"max_draft_tokens must be >= 1, got {max_draft_tokens}")
+        req_max_draft = 6 if max_draft_tokens is None else int(max_draft_tokens)
+
         active_spec: Any = speculator
         if active_spec is None and speculative is None and self._draft_router is not None:
             active_spec = self._draft_router
@@ -6247,7 +6278,7 @@ class HybridFastDecodeRunner:
                     from .speculative import _make_default_auto_router
 
                     active_spec = _make_default_auto_router(
-                        max_verify_len=min(16, max(2, int(max_draft_tokens) + 1)),
+                        max_verify_len=min(16, max(2, req_max_draft + 1)),
                         model=self.model,
                         device=self.device,
                     )
@@ -6256,7 +6287,7 @@ class HybridFastDecodeRunner:
 
                 active_spec = UnifiedSpeculatorRouter(
                     config=UnifiedSpeculatorRouterConfig(
-                        max_verify_len=min(16, max(2, int(max_draft_tokens) + 1)),
+                        max_verify_len=min(16, max(2, req_max_draft + 1)),
                         use_token_recycling=False,
                         use_tree_verify=False,
                     )
@@ -6269,6 +6300,12 @@ class HybridFastDecodeRunner:
             and hasattr(active_spec, "propose_route")
             and hasattr(active_spec, "verify_and_update")
         )
+        if max_draft_tokens is None:
+            spec_cfg = getattr(active_spec, "config", None) if is_routed_spec else None
+            cfg_max_v = getattr(spec_cfg, "max_verify_len", None) if spec_cfg is not None else None
+            eff_max_draft = max(1, int(cfg_max_v) - 1) if cfg_max_v is not None else 6
+        else:
+            eff_max_draft = int(max_draft_tokens)
         need_hidden_tap = bool(
             is_routed_spec
             and getattr(
@@ -6391,7 +6428,7 @@ class HybridFastDecodeRunner:
             cur_tok = first_tok
             while len(generated) < max_new_tokens and self._seq_len < self.max_seq_len:
                 rem = max_new_tokens - len(generated)
-                budget = min(int(max_draft_tokens), rem - 1, self.max_seq_len - self._seq_len - 1, 15)
+                budget = min(eff_max_draft, rem - 1, self.max_seq_len - self._seq_len - 1, 15)
                 routed_prop: Any = None
                 if budget >= 1:
                     if is_routed_spec:
