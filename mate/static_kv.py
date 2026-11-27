@@ -1604,9 +1604,11 @@ class StaticR4KVCache:
         attn_gate: torch.Tensor | None = None,
         dual_res_q: bool | None = None,
         skip_o_fwht: bool = False,
+        seq_len_hint: int | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         b_sz = int(q_raw.shape[0])
         n_q_heads = int(q_raw.shape[2])
+        eff_seq_hint = self.max_seq_len if seq_len_hint is None else int(seq_len_hint)
         q_nw = q_norm_params[0] if q_norm_params is not None else None
         k_nw = k_norm_params[0] if k_norm_params is not None else None
         norm_eps = q_norm_params[1] if q_norm_params is not None else (k_norm_params[1] if k_norm_params is not None else 1e-6)
@@ -1642,7 +1644,7 @@ class StaticR4KVCache:
                 seq_len_t, self.k_bits, self.v_bits, float(scaling),
                 q_is_rotated=True,
                 partial_out=p_out, partial_m=p_m, partial_l=p_l,
-                seq_len_hint=self.max_seq_len, max_splits=max_splits,
+                seq_len_hint=eff_seq_hint, max_splits=max_splits,
                 o_signs=o_signs, out_i8=o_i8, out_sc=o_sc,
                 attn_gate=attn_gate,
                 skip_o_fwht=eff_skip_o_fwht,
@@ -1659,7 +1661,7 @@ class StaticR4KVCache:
                 seq_len_t, self.k_bits, self.v_bits, float(scaling),
                 q_is_rotated=True,
                 partial_out=p_out, partial_m=p_m, partial_l=p_l,
-                seq_len_hint=self.max_seq_len, max_splits=max_splits,
+                seq_len_hint=eff_seq_hint, max_splits=max_splits,
                 o_signs=o_signs,
                 attn_gate=attn_gate,
                 skip_o_fwht=eff_skip_o_fwht,
@@ -1675,7 +1677,7 @@ class StaticR4KVCache:
             seq_len_t, self.k_bits, self.v_bits, float(scaling),
             q_is_rotated=True,
             partial_out=p_out, partial_m=p_m, partial_l=p_l,
-            seq_len_hint=self.max_seq_len, max_splits=max_splits,
+            seq_len_hint=eff_seq_hint, max_splits=max_splits,
             attn_gate=attn_gate,
             skip_o_fwht=eff_skip_o_fwht,
             carrier_bk=bk_opt,

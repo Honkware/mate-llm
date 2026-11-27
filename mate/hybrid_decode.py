@@ -1825,10 +1825,12 @@ class HybridFastDecodeRunner:
         self._graph: Any = None
         self._graph_captured: bool = False
         self._graph_has_step_advance: bool = False
+        self._graph_r4_short: bool = False
         self._greedy_graph: Any = None
         self._greedy_graph_captured: bool = False
         self._greedy_next_token: torch.Tensor | None = None
         self._greedy_has_step_advance: bool = False
+        self._greedy_graph_r4_short: bool = False
         self._m_graphs: dict[int, Any] = {}
         self._m_static_inputs: dict[int, dict[str, torch.Tensor]] = {}
         self._m_static_logits: dict[int, torch.Tensor] = {}
@@ -3279,6 +3281,7 @@ class HybridFastDecodeRunner:
         next_token_out: torch.Tensor | None = None,
         engram_handle: PrefetchHandle | None = None,
         start_pos_int: int | None = None,
+        r4_seq_len_hint: int | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
         use_fusions = self._use_cuda_fusions
         hidden = hidden_override if hidden_override is not None else self._lookup_embed(token_id_2d)
@@ -4141,6 +4144,7 @@ class HybridFastDecodeRunner:
                                     v_norm_eps=v_eps,
                                     attn_gate=attn_gate,
                                     skip_o_fwht=use_skip_o_fwht,
+                                    seq_len_hint=r4_seq_len_hint,
                                 )
                             elif use_skip_o_fwht:
                                 q_nw = spec.q_norm_params[0] if spec.q_norm_params is not None else None
@@ -4199,7 +4203,7 @@ class HybridFastDecodeRunner:
                                     partial_out=p_out,
                                     partial_m=p_m,
                                     partial_l=p_l,
-                                    seq_len_hint=r4_cache.max_seq_len,
+                                    seq_len_hint=(r4_cache.max_seq_len if r4_seq_len_hint is None else int(r4_seq_len_hint)),
                                     max_splits=max_splits,
                                     o_signs=o_lin.signs_in,
                                     out_i8=o_i8,
@@ -4225,6 +4229,7 @@ class HybridFastDecodeRunner:
                                     o_subspace_dim=o_lin.subspace_dim,
                                     v_norm_eps=v_eps,
                                     attn_gate=attn_gate,
+                                    seq_len_hint=r4_seq_len_hint,
                                 )
                             o_out = o_lin.forward_from_rotated_i8(o_i8, o_sc, out_dtype=hidden.dtype)
                         else:
@@ -4241,6 +4246,7 @@ class HybridFastDecodeRunner:
                                 seq_len_t,
                                 scaling=spec.scaling,
                                 v_norm_eps=v_eps,
+                                seq_len_hint=r4_seq_len_hint,
                             )
                             assert isinstance(attn_out, torch.Tensor)
                     else:
@@ -5835,17 +5841,21 @@ class HybridFastDecodeRunner:
             logits = torch.tanh(logits / cap_v) * cap_v
         return logits
 
-    def _capture_graph(self) -> None:
-        if self._graph_captured or not self.use_cuda_graph:
+    def _capture_graph(self, r4_short: bool | None = None) -> None:
+        if not self.use_cuda_graph:
             return
         saved = self._save_mutable_states()
         saved_seq = int(saved["seq_len"])
+        cap_pos = min(max(saved_seq, 0), self.max_seq_len - 1)
+        cap_seq = min(max(saved_seq + 1, 1), self.max_seq_len)
+        use_r4_short = (cap_seq < 512) if r4_short is None else bool(r4_short)
+        if self._graph_captured and self._graph_r4_short == use_r4_short:
+            return
+        r4_hint = 511 if use_r4_short else self.max_seq_len
         use_pinned = self._pinned_embed_weight is not None and self._static_embed_buf is not None
         use_step_advance = bool(
             self.device.type == "cuda" and cuda_ext.is_available() and not use_pinned
         )
-        cap_pos = min(max(saved_seq, 0), self.max_seq_len - 1)
-        cap_seq = min(max(saved_seq + 1, 1), self.max_seq_len)
 
         self._static_token_id.fill_(1)
         self._static_pos.fill_(cap_pos)
@@ -5866,6 +5876,7 @@ class HybridFastDecodeRunner:
                         self._static_pos,
                         self._static_seq_len,
                         hidden_override=self._static_embed_buf if use_pinned else None,
+                        r4_seq_len_hint=r4_hint,
                     )
                     if use_step_advance:
                         cuda_ext.step_advance(
@@ -5889,6 +5900,7 @@ class HybridFastDecodeRunner:
                     self._static_pos,
                     self._static_seq_len,
                     hidden_override=self._static_embed_buf if use_pinned else None,
+                    r4_seq_len_hint=r4_hint,
                 )
                 if use_step_advance:
                     cuda_ext.step_advance(
@@ -5902,15 +5914,20 @@ class HybridFastDecodeRunner:
         self._graph = g
         self._graph_captured = True
         self._graph_has_step_advance = use_step_advance
+        self._graph_r4_short = use_r4_short
         self._restore_mutable_states(saved)
 
-    def _capture_greedy_graph(self) -> None:
-        if self._greedy_graph_captured or not self.use_cuda_graph:
+    def _capture_greedy_graph(self, r4_short: bool | None = None) -> None:
+        if not self.use_cuda_graph:
             return
         saved = self._save_mutable_states()
         saved_seq = int(saved["seq_len"])
         cap_pos = min(max(saved_seq, 0), self.max_seq_len - 1)
         cap_seq = min(max(saved_seq + 1, 1), self.max_seq_len)
+        use_r4_short = (cap_seq < 512) if r4_short is None else bool(r4_short)
+        if self._greedy_graph_captured and self._greedy_graph_r4_short == use_r4_short:
+            return
+        r4_hint = 511 if use_r4_short else self.max_seq_len
         next_out = torch.zeros((1,), dtype=torch.long, device=self.device)
 
         self._static_token_id.fill_(1)
@@ -5934,6 +5951,7 @@ class HybridFastDecodeRunner:
                         advance_pos=self._static_pos,
                         advance_seq_len=self._static_seq_len,
                         next_token_out=next_out,
+                        r4_seq_len_hint=r4_hint,
                     )
         torch.cuda.current_stream(self.device).wait_stream(s)
 
@@ -5953,11 +5971,13 @@ class HybridFastDecodeRunner:
                     advance_pos=self._static_pos,
                     advance_seq_len=self._static_seq_len,
                     next_token_out=next_out,
+                    r4_seq_len_hint=r4_hint,
                 )
         torch.cuda.synchronize(self.device)
         self._greedy_graph = g
         self._greedy_graph_captured = True
         self._greedy_has_step_advance = True
+        self._greedy_graph_r4_short = use_r4_short
         self._restore_mutable_states(saved)
 
     def _capture_m_graph(self, m: int) -> None:
@@ -6058,11 +6078,14 @@ class HybridFastDecodeRunner:
             and self.use_cuda_graph
             and self._can_use_fused_greedy_argmax()
         )
+        want_short = (self._seq_len + max_new_tokens < 512)
         if use_greedy_graph:
-            if not self._greedy_graph_captured:
-                self._capture_greedy_graph()
-        elif use_fast_graph and self.use_cuda_graph and not self._graph_captured:
-            self._capture_graph()
+            if (not self._greedy_graph_captured) or (self._greedy_graph_r4_short != want_short):
+                self._capture_greedy_graph(r4_short=want_short)
+        elif use_fast_graph and self.use_cuda_graph and (
+            (not self._graph_captured) or (self._graph_r4_short != want_short)
+        ):
+            self._capture_graph(r4_short=want_short)
 
         t_dec_start = time.perf_counter()
         if speculator is not None:

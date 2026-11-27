@@ -641,10 +641,12 @@ class FastDecodeRunner:
         self._graph: Any = None
         self._graph_captured: bool = False
         self._graph_has_step_advance: bool = False
+        self._graph_r4_short: bool = False
         self._greedy_graph: Any = None
         self._greedy_graph_captured: bool = False
         self._greedy_next_token: torch.Tensor | None = None
         self._greedy_has_step_advance: bool = False
+        self._greedy_graph_r4_short: bool = False
 
         self._verify_graphs: dict[int, Any] = {}
         self._verify_static_ids: dict[int, torch.Tensor] = {}
@@ -755,6 +757,7 @@ class FastDecodeRunner:
         advance_pos: torch.Tensor | None = None,
         advance_seq_len: torch.Tensor | None = None,
         next_token_out: torch.Tensor | None = None,
+        r4_seq_len_hint: int | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
         use_fusions = self._use_cuda_v2_fusions and m_tok <= 8
         use_fused_e8 = (
@@ -908,6 +911,7 @@ class FastDecodeRunner:
                             o_quant_i8=True,
                             o_subspace_dim=o_lin.subspace_dim,
                             skip_o_fwht=use_skip_o_fwht,
+                            seq_len_hint=r4_seq_len_hint,
                         )
                     elif use_skip_o_fwht:
                         r4_cache = self.kv_cache
@@ -966,7 +970,7 @@ class FastDecodeRunner:
                             partial_out=p_out,
                             partial_m=p_m,
                             partial_l=p_l,
-                            seq_len_hint=r4_cache.max_seq_len,
+                            seq_len_hint=(r4_cache.max_seq_len if r4_seq_len_hint is None else int(r4_seq_len_hint)),
                             max_splits=max_splits,
                             o_signs=o_lin.signs_in,
                             out_i8=o_i8,
@@ -989,6 +993,7 @@ class FastDecodeRunner:
                             o_signs=o_lin.signs_in,
                             o_quant_i8=True,
                             o_subspace_dim=o_lin.subspace_dim,
+                            seq_len_hint=r4_seq_len_hint,
                         )
                     attn_out = o_lin.forward_from_rotated_i8(o_i8, o_sc, out_dtype=hidden.dtype)
                 else:
@@ -1008,6 +1013,7 @@ class FastDecodeRunner:
                             o_signs=o_lin.signs_in,
                             o_quant_i8=False,
                             skip_o_fwht=use_skip_o_fwht,
+                            seq_len_hint=r4_seq_len_hint,
                         )
                     elif use_skip_o_fwht:
                         r4_cache = self.kv_cache
@@ -1057,7 +1063,7 @@ class FastDecodeRunner:
                             partial_out=p_out,
                             partial_m=p_m,
                             partial_l=p_l,
-                            seq_len_hint=r4_cache.max_seq_len,
+                            seq_len_hint=(r4_cache.max_seq_len if r4_seq_len_hint is None else int(r4_seq_len_hint)),
                             max_splits=max_splits,
                             o_signs=o_lin.signs_in,
                             skip_o_fwht=True,
@@ -1077,26 +1083,44 @@ class FastDecodeRunner:
                             scaling=layer.scaling,
                             o_signs=o_lin.signs_in,
                             o_quant_i8=False,
+                            seq_len_hint=r4_seq_len_hint,
                         )
                     assert isinstance(o_rot, torch.Tensor)
                     attn_out = o_lin.forward_from_rotated(o_rot, out_dtype=hidden.dtype)
                 o_done = True
             elif can_fuse_qk:
                 assert isinstance(self.kv_cache, (StaticE8KVCache, StaticR4KVCache))
-                attn_out = self.kv_cache.fused_qk_norm_rope_pack_and_attend(
-                    idx,
-                    q_raw,
-                    k_raw,
-                    v_raw,
-                    layer.q_norm_params,
-                    layer.k_norm_params,
-                    layer.cos_cache,
-                    layer.sin_cache,
-                    pos_t=pos_t,
-                    seq_len_t=seq_len_t,
-                    scaling=layer.scaling,
-                    keep_f32=(has_bhsd_fwht and layer.o_is_trellis),
-                )
+                if isinstance(self.kv_cache, StaticR4KVCache):
+                    attn_out = self.kv_cache.fused_qk_norm_rope_pack_and_attend(
+                        idx,
+                        q_raw,
+                        k_raw,
+                        v_raw,
+                        layer.q_norm_params,
+                        layer.k_norm_params,
+                        layer.cos_cache,
+                        layer.sin_cache,
+                        pos_t=pos_t,
+                        seq_len_t=seq_len_t,
+                        scaling=layer.scaling,
+                        keep_f32=(has_bhsd_fwht and layer.o_is_trellis),
+                        seq_len_hint=r4_seq_len_hint,
+                    )
+                else:
+                    attn_out = self.kv_cache.fused_qk_norm_rope_pack_and_attend(
+                        idx,
+                        q_raw,
+                        k_raw,
+                        v_raw,
+                        layer.q_norm_params,
+                        layer.k_norm_params,
+                        layer.cos_cache,
+                        layer.sin_cache,
+                        pos_t=pos_t,
+                        seq_len_t=seq_len_t,
+                        scaling=layer.scaling,
+                        keep_f32=(has_bhsd_fwht and layer.o_is_trellis),
+                    )
             else:
                 q = layer.q_norm(q_raw) if layer.q_norm is not None else q_raw
                 k = layer.k_norm(k_raw) if layer.k_norm is not None else k_raw
@@ -1503,19 +1527,31 @@ class FastDecodeRunner:
         pos_t: torch.Tensor,
         seq_len_t: torch.Tensor,
         hidden_override: torch.Tensor | None = None,
+        r4_seq_len_hint: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         logits, next_tok = self._forward_m_step_body(
-            token_id_2d, pos_t, pos_t, seq_len_t, m_tok=1, hidden_override=hidden_override
+            token_id_2d,
+            pos_t,
+            pos_t,
+            seq_len_t,
+            m_tok=1,
+            hidden_override=hidden_override,
+            r4_seq_len_hint=r4_seq_len_hint,
         )
         assert logits is not None
         return logits, next_tok
 
-    def _capture_m1_graph(self, pos: int) -> None:
+    def _capture_m1_graph(self, pos: int, r4_short: bool | None = None) -> None:
         saved_tok = self._static_token_id.clone()
         use_pinned = self._pinned_embed_weight is not None and self._static_embed_buf is not None
         use_step_advance = bool(
             self.device.type == "cuda" and cuda_ext.is_available() and not use_pinned
         )
+        use_r4_short = (
+            isinstance(self.kv_cache, StaticR4KVCache)
+            and ((pos + 1 < 512) if r4_short is None else bool(r4_short))
+        )
+        r4_hint = 511 if use_r4_short else self.max_seq_len
         if use_pinned:
             self._stage_pinned_embed_m1(saved_tok)
         self._static_pos.fill_(pos)
@@ -1534,6 +1570,7 @@ class FastDecodeRunner:
                         self._static_pos,
                         self._static_seq_len,
                         hidden_override=self._static_embed_buf if use_pinned else None,
+                        r4_seq_len_hint=r4_hint,
                     )
                     if use_step_advance:
                         cuda_ext.step_advance(
@@ -1558,6 +1595,7 @@ class FastDecodeRunner:
                     self._static_pos,
                     self._static_seq_len,
                     hidden_override=self._static_embed_buf if use_pinned else None,
+                    r4_seq_len_hint=r4_hint,
                 )
                 if use_step_advance:
                     cuda_ext.step_advance(
@@ -1573,13 +1611,19 @@ class FastDecodeRunner:
         self._static_next_token = next_tok
         self._graph_captured = True
         self._graph_has_step_advance = use_step_advance
+        self._graph_r4_short = use_r4_short
         self._static_token_id.copy_(saved_tok)
         self._static_pos.fill_(pos)
         self._static_seq_len.fill_(pos + 1)
 
-    def _capture_m1_greedy_graph(self, pos: int) -> None:
+    def _capture_m1_greedy_graph(self, pos: int, r4_short: bool | None = None) -> None:
         saved_tok = self._static_token_id.clone()
         next_out = torch.zeros((1,), dtype=torch.long, device=self.device)
+        use_r4_short = (
+            isinstance(self.kv_cache, StaticR4KVCache)
+            and ((pos + 1 < 512) if r4_short is None else bool(r4_short))
+        )
+        r4_hint = 511 if use_r4_short else self.max_seq_len
         self._static_pos.fill_(pos)
         self._static_seq_len.fill_(pos + 1)
 
@@ -1602,6 +1646,7 @@ class FastDecodeRunner:
                         advance_pos=self._static_pos,
                         advance_seq_len=self._static_seq_len,
                         next_token_out=next_out,
+                        r4_seq_len_hint=r4_hint,
                     )
         torch.cuda.current_stream(self.device).wait_stream(side_stream)
         torch.cuda.synchronize(self.device)
@@ -1624,12 +1669,14 @@ class FastDecodeRunner:
                     advance_pos=self._static_pos,
                     advance_seq_len=self._static_seq_len,
                     next_token_out=next_out,
+                    r4_seq_len_hint=r4_hint,
                 )
 
         self._greedy_graph = graph
         self._greedy_next_token = next_tok
         self._greedy_graph_captured = True
         self._greedy_has_step_advance = True
+        self._greedy_graph_r4_short = use_r4_short
         self._static_token_id.copy_(saved_tok)
         self._static_pos.fill_(pos)
         self._static_seq_len.fill_(pos + 1)
@@ -1730,8 +1777,9 @@ class FastDecodeRunner:
         if self._pinned_embed_weight is not None:
             self._stage_pinned_embed_m1(token_id)
         if self.use_cuda_graph:
-            if not self._graph_captured:
-                self._capture_m1_graph(pos_i)
+            want_short = isinstance(self.kv_cache, StaticR4KVCache) and (pos_i + 1 < 512)
+            if (not self._graph_captured) or (self._graph_r4_short and not want_short):
+                self._capture_m1_graph(pos_i, r4_short=want_short)
             self._static_pos.fill_(pos_i)
             self._static_seq_len.fill_(pos_i + 1)
             assert self._graph is not None
@@ -1776,8 +1824,9 @@ class FastDecodeRunner:
             and self._pinned_embed_weight is None
             and self._can_use_fused_greedy_argmax()
         ):
-            if not self._greedy_graph_captured:
-                self._capture_m1_greedy_graph(pos_i)
+            want_short = isinstance(self.kv_cache, StaticR4KVCache) and (pos_i + 1 < 512)
+            if (not self._greedy_graph_captured) or (self._greedy_graph_r4_short and not want_short):
+                self._capture_m1_greedy_graph(pos_i, r4_short=want_short)
             self._static_pos.fill_(pos_i)
             self._static_seq_len.fill_(pos_i + 1)
             assert self._greedy_graph is not None and self._greedy_next_token is not None
@@ -2572,6 +2621,7 @@ class FastDecodeRunner:
 
         self._sync_device()
         t_prefill_end = time.perf_counter()
+        t_decode_start = t_prefill_end
 
         generated_ids: list[int] = []
         context_ids: list[int] = [int(t) for t in input_ids[0].detach().cpu().tolist()]
@@ -2640,18 +2690,27 @@ class FastDecodeRunner:
         ):
             cur_pos = len(context_ids) - 1
             if cur_pos < self.max_seq_len:
+                want_short = isinstance(self.kv_cache, StaticR4KVCache) and (
+                    cur_pos + max_new_tokens < 512
+                )
+                captured_now = False
                 if self._can_use_fused_greedy_argmax():
-                    if not self._greedy_graph_captured:
-                        self._capture_m1_greedy_graph(cur_pos)
+                    if (not self._greedy_graph_captured) or (self._greedy_graph_r4_short != want_short):
+                        self._capture_m1_greedy_graph(cur_pos, r4_short=want_short)
+                        captured_now = True
                     active_graph = self._greedy_graph
                     active_next_tok = self._greedy_next_token
                     active_has_advance = self._greedy_has_step_advance
                 else:
-                    if not self._graph_captured:
-                        self._capture_m1_graph(cur_pos)
+                    if (not self._graph_captured) or (self._graph_r4_short != want_short):
+                        self._capture_m1_graph(cur_pos, r4_short=want_short)
+                        captured_now = True
                     active_graph = self._graph
                     active_next_tok = self._static_next_token
                     active_has_advance = self._graph_has_step_advance
+                if captured_now:
+                    self._sync_device()
+                    t_decode_start = time.perf_counter()
                 assert active_graph is not None and active_next_tok is not None
                 host_bufs = (
                     torch.empty((1,), dtype=torch.long, pin_memory=True),
@@ -2808,9 +2867,9 @@ class FastDecodeRunner:
         t_end = time.perf_counter()
 
         prefill_ms = (t_prefill_end - t_start) * 1000.0
-        decode_ms = (t_end - t_prefill_end) * 1000.0
+        decode_ms = (t_end - t_decode_start) * 1000.0
         elapsed_sec = max(1e-9, t_end - t_start)
-        decode_sec = max(1e-9, t_end - t_prefill_end)
+        decode_sec = max(1e-9, t_end - t_decode_start)
         completion_tokens = len(generated_ids)
         tok_per_sec = (completion_tokens / elapsed_sec) if completion_tokens > 0 else 0.0
         decode_tok_per_sec = (
