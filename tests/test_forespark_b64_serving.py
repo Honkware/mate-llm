@@ -815,3 +815,259 @@ def test_fast_decode_batch_ragged_exact_parity_vs_sequential_b1(
     for i, h in enumerate(hs):
         res = h.collect()
         assert res["text"] == _TokenTokenizer(vocab_size=64).decode(ref_tokens[i])
+
+
+def test_cuda_ext_is_available_with_prebuilt_so_without_nvcc(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mate.cuda_ext import _build
+
+    fake_so = tmp_path / "mate_cuda_ext_native.so"
+    fake_so.write_bytes(b"prebuilt-stub")
+
+    monkeypatch.delenv("MATE_DISABLE_CUDA_EXT", raising=False)
+    monkeypatch.delenv("MATE_CUDA_FORCE_REBUILD", raising=False)
+    monkeypatch.setenv("MATE_CUDA_EXT_PREBUILT", str(fake_so))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(_build, "_find_nvcc", lambda: None)
+    monkeypatch.setattr(_build, "_EXT_MOD", None)
+    monkeypatch.setattr(_build, "_EXT_BUILD_FAILED", False)
+    monkeypatch.setattr(_build, "_IS_AVAILABLE_CACHE", None)
+
+    assert _build.is_available() is True
+
+    monkeypatch.setenv("MATE_CUDA_EXT_PREBUILT", str(tmp_path / "missing.so"))
+    monkeypatch.setattr(_build, "_IS_AVAILABLE_CACHE", None)
+    monkeypatch.setattr(_build, "_bundled_prebuilt_candidates", lambda: ())
+    assert _build.is_available() is False
+
+
+def test_sse_handlers_emit_content_and_finish_when_chunk_carries_both() -> None:
+    from mate.server import StreamChunk
+
+    combined = StreamChunk(
+        text="speculative reply",
+        finish_reason="stop",
+        prompt_tokens=5,
+        completion_tokens=2,
+        tok_per_sec=42.0,
+        kv_compression_ratio=3.5,
+    )
+
+    class _StubEngine:
+        model_name = "stub-spec-model"
+
+        def stream_generate(self, prompt: str, **kwargs):
+            del prompt, kwargs
+            yield combined
+
+        def stream_chat(self, messages, **kwargs):
+            del messages, kwargs
+            yield combined
+
+        def close(self) -> None:
+            pass
+
+    def _parse_sse(raw: str) -> list[object]:
+        events: list[object] = []
+        for line in raw.splitlines():
+            if not line.startswith("data: "):
+                continue
+            payload = line[len("data: ") :].strip()
+            if payload == "[DONE]":
+                events.append("[DONE]")
+            else:
+                events.append(json.loads(payload))
+        return events
+
+    server = create_server(_StubEngine(), host="127.0.0.1", port=0)  # type: ignore[arg-type]
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        chat_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps(
+                {
+                    "model": "stub-spec-model",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": True,
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(chat_req, timeout=5) as resp:
+            assert resp.status == 200
+            chat_events = _parse_sse(resp.read().decode("utf-8"))
+
+        assert len(chat_events) == 3
+        assert chat_events[0]["choices"][0]["delta"] == {
+            "content": "speculative reply",
+            "role": "assistant",
+        }
+        assert chat_events[0]["choices"][0]["finish_reason"] is None
+        assert chat_events[1]["choices"][0]["delta"] == {}
+        assert chat_events[1]["choices"][0]["finish_reason"] == "stop"
+        assert chat_events[1]["usage"]["completion_tokens"] == 2
+        assert chat_events[2] == "[DONE]"
+
+        cmpl_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/completions",
+            data=json.dumps(
+                {
+                    "model": "stub-spec-model",
+                    "prompt": "hi",
+                    "stream": True,
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(cmpl_req, timeout=5) as resp2:
+            assert resp2.status == 200
+            cmpl_events = _parse_sse(resp2.read().decode("utf-8"))
+
+        assert len(cmpl_events) == 3
+        assert cmpl_events[0]["choices"][0]["text"] == "speculative reply"
+        assert cmpl_events[0]["choices"][0]["finish_reason"] is None
+        assert cmpl_events[1]["choices"][0]["text"] == ""
+        assert cmpl_events[1]["choices"][0]["finish_reason"] == "stop"
+        assert cmpl_events[2] == "[DONE]"
+    finally:
+        server.shutdown()
+        server.server_close()
+        t.join(timeout=5)
+
+
+def test_stream_generate_cancels_request_on_early_close() -> None:
+    from mate.server import ScheduledRequest, StreamChunk
+
+    class _TrackingRequest(ScheduledRequest):
+        def __init__(self, req_id: str) -> None:
+            super().__init__(req_id)
+            self.cancel_calls = 0
+
+        def cancel(self) -> None:
+            self.cancel_calls += 1
+            super().cancel()
+
+    submitted: list[_TrackingRequest] = []
+
+    class _FakeScheduler:
+        def submit(self, prompt_ids, **kwargs):
+            del prompt_ids, kwargs
+            req = _TrackingRequest(f"track_{len(submitted)}")
+            req._put(StreamChunk(text="a"))
+            req._put(StreamChunk(text="b"))
+            req._put(
+                StreamChunk(
+                    text="",
+                    finish_reason="stop",
+                    prompt_tokens=2,
+                    completion_tokens=2,
+                )
+            )
+            req._finish()
+            submitted.append(req)
+            return req
+
+        def stop(self) -> None:
+            pass
+
+    model = _make_qwen3(seed=91, num_layers=1, hidden_size=64, intermediate_size=128, head_dim=16, vocab_size=64)
+    tok = _TokenTokenizer(vocab_size=64)
+    engine = MateEngine(
+        model=model,
+        tokenizer=tok,
+        model_name="cancel-test",
+        use_isoquant_kv=False,
+        enable_continuous_batching=True,
+    )
+    engine.scheduler.stop()
+    engine.scheduler = _FakeScheduler()  # type: ignore[assignment]
+
+    gen = engine.stream_generate("hi", max_tokens=8)
+    first = next(gen)
+    assert first.text == "a"
+    gen.close()
+
+    assert len(submitted) == 1
+    assert submitted[0].is_cancelled is True
+    assert submitted[0].cancel_calls == 1
+
+    # Full consumption completes cleanly without invoking cancel().
+    chunks = list(engine.stream_generate("hi", max_tokens=8))
+    assert [c.text for c in chunks] == ["a", "b", ""]
+    assert len(submitted) == 2
+    assert submitted[1].is_cancelled is False
+    assert submitted[1].cancel_calls == 0
+
+
+def test_cli_parser_fast_path_flags_and_auto_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mate.cli import build_parser
+    from mate.server import create_step_backend
+
+    parser = build_parser()
+
+    srv_args = parser.parse_args(
+        [
+            "serve",
+            "Qwen/Qwen3-4B",
+            "--backend",
+            "auto",
+            "--kv-backend",
+            "r4kv",
+            "--speculative",
+            "auto",
+            "--draft-model",
+            "z-lab/Qwen3-4B-DFlash-b16",
+            "--draft-bits",
+            "4",
+        ]
+    )
+    assert srv_args.backend == "auto"
+    assert srv_args.kv_backend == "r4kv"
+    assert srv_args.speculative == "auto"
+    assert srv_args.draft_model == "z-lab/Qwen3-4B-DFlash-b16"
+    assert srv_args.draft_bits == 4
+
+    chat_args = parser.parse_args(
+        [
+            "chat",
+            "Qwen/Qwen3-4B",
+            "--backend",
+            "fast",
+            "--kv-backend",
+            "kvarn",
+            "--speculative",
+            "router",
+            "--draft-model",
+            "Qwen/Qwen3-0.6B",
+            "--draft-bits",
+            "3",
+        ]
+    )
+    assert chat_args.backend == "fast"
+    assert chat_args.kv_backend == "kvarn"
+    assert chat_args.speculative == "router"
+    assert chat_args.draft_model == "Qwen/Qwen3-0.6B"
+    assert chat_args.draft_bits == 3
+
+    default_srv = parser.parse_args(["serve", "Qwen/Qwen3-4B"])
+    assert default_srv.backend == "auto"
+    assert default_srv.kv_backend == "auto"
+    assert default_srv.speculative == "auto"
+
+    model = _make_qwen3(seed=97, num_layers=1, hidden_size=64, intermediate_size=128, head_dim=16, vocab_size=64)
+    assert create_step_backend(model, backend="eager") is None
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    resolved = create_step_backend(
+        model,
+        backend="auto",
+        max_seq_len=64,
+        kv_backend="r4kv",
+    )
+    assert isinstance(resolved, FastDecodeRunner)
+

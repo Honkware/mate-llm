@@ -101,21 +101,66 @@ def get_last_error() -> Exception | None:
     return _LAST_ERROR
 
 
+def _bundled_prebuilt_candidates() -> tuple[Path, ...]:
+    here = Path(__file__).resolve().parent
+    return (
+        here / "mate_cuda_ext_native.so",
+        _PKG_DIR / "mate_cuda_ext_native.so",
+    )
+
+
+def _expected_cache_build_dir(fp: dict[str, str]) -> Path:
+    base = Path(os.environ.get("MATE_CUDA_EXT_CACHE", str(_DEFAULT_CACHE_DIR)))
+    return base / f"mate_cuda_t{fp['torch']}_cu{fp['cuda']}_{fp['arch']}_{fp['flags_hash']}"
+
+
+def _has_prebuilt_so() -> bool:
+    """Return True when a prebuilt native CUDA extension .so is present on disk."""
+    if os.environ.get("MATE_CUDA_FORCE_REBUILD", "").strip() == "1":
+        return False
+
+    env_so = os.environ.get("MATE_CUDA_EXT_PREBUILT", "").strip()
+    if env_so:
+        try:
+            if Path(env_so).is_file():
+                return True
+        except OSError:
+            pass
+
+    for cand in _bundled_prebuilt_candidates():
+        try:
+            if cand.is_file():
+                return True
+        except OSError:
+            pass
+
+    try:
+        fp = _cuda_build_fingerprint()
+        build_dir = _expected_cache_build_dir(fp)
+        cached_so = build_dir / "mate_cuda_ext_native.so"
+        cached_meta = build_dir / "mate_cuda_meta.json"
+        if cached_so.is_file() and _meta_matches(cached_meta, fp):
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def is_available() -> bool:
-    """Return True when CUDA device + nvcc toolchain are ready and not disabled."""
+    """Return True when CUDA device and either a prebuilt .so or nvcc toolchain are ready."""
     global _IS_AVAILABLE_CACHE
     if _is_disabled_by_env():
         return False
     if _EXT_BUILD_FAILED:
         return False
+    if _EXT_MOD is not None:
+        return True
     if _IS_AVAILABLE_CACHE is not None:
         return _IS_AVAILABLE_CACHE
-    avail = (
-        _CSRC_PATH.is_file()
-        and bool(torch.cuda.is_available())
-        and torch.version.cuda is not None
-        and _find_nvcc() is not None
-    )
+    if not bool(torch.cuda.is_available()) or getattr(torch.version, "hip", None) is not None:
+        _IS_AVAILABLE_CACHE = False
+        return False
+    avail = _has_prebuilt_so() or (_CSRC_PATH.is_file() and _find_nvcc() is not None)
     _IS_AVAILABLE_CACHE = avail
     return avail
 
@@ -273,6 +318,18 @@ def _try_load_prebuilt(build_dir: Path, fp: dict[str, str]) -> Any | None:
                 except Exception:
                     pass
 
+    for cand in _bundled_prebuilt_candidates():
+        if cand.is_file():
+            meta_cand = cand.with_suffix(".meta.json")
+            if not meta_cand.is_file():
+                meta_cand = cand.parent / "mate_cuda_meta.json"
+            strict = os.environ.get("MATE_CUDA_EXT_PREBUILT_STRICT", "1").strip() != "0"
+            if (not strict) or (not meta_cand.is_file()) or _meta_matches(meta_cand, fp):
+                try:
+                    return _load_so_module(cand)
+                except Exception:
+                    pass
+
     cached_so = build_dir / "mate_cuda_ext_native.so"
     cached_meta = build_dir / "mate_cuda_meta.json"
     if cached_so.is_file() and _meta_matches(cached_meta, fp):
@@ -292,7 +349,7 @@ def get_cuda_ext() -> Any:
         return _EXT_MOD
     if not is_available():
         raise RuntimeError(
-            "mate CUDA extension unavailable (requires CUDA GPU, PyTorch CUDA build, and nvcc)"
+            "mate CUDA extension unavailable (requires CUDA GPU and either a prebuilt .so or nvcc)"
         )
 
     cuda_flags = _extra_cuda_cflags()
@@ -303,6 +360,14 @@ def get_cuda_ext() -> Any:
     if prebuilt is not None:
         _EXT_MOD = prebuilt
         return _EXT_MOD
+
+    if not _CSRC_PATH.is_file() or _find_nvcc() is None:
+        exc = RuntimeError(
+            "mate CUDA extension prebuilt .so failed to load and nvcc/source is unavailable for JIT build"
+        )
+        _EXT_BUILD_FAILED = True
+        _LAST_ERROR = exc
+        raise exc
 
     from torch.utils.cpp_extension import load
 

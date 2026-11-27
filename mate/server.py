@@ -625,6 +625,46 @@ def _backend_kv_ratio(backend: Any) -> float:
     return 1.0
 
 
+def _resolve_runner_kv_mode(kv_backend: str, *, mode: str) -> str:
+    kv = str(kv_backend or "auto").strip().lower()
+    if kv in ("r4", "r4kv"):
+        return "r4kv"
+    if kv == "kvarn":
+        return "kvarn" if mode == "fast" else "r4kv"
+    if kv == "e8":
+        return "e8"
+    if kv == "fp16":
+        return "fp16"
+    if kv == "auto":
+        return "r4kv" if torch.cuda.is_available() else "e8"
+    return "r4kv"
+
+
+def _build_fast_decode_kwargs(
+    runner_cls: type[Any],
+    *,
+    tokenizer: Any,
+    max_seq_len: int,
+    kv_backend: str,
+    e8_rate: str,
+    draft_model: str | Any | None,
+    draft_bits: int | None,
+) -> dict[str, Any]:
+    fast_kw: dict[str, Any] = {
+        "tokenizer": tokenizer,
+        "max_seq_len": max_seq_len,
+        "kv_mode": _resolve_runner_kv_mode(kv_backend, mode="fast"),
+        "e8_rate": e8_rate,
+    }
+    if draft_model is not None or draft_bits is not None:
+        fd_params = inspect.signature(runner_cls.__init__).parameters
+        if "draft_model" in fd_params:
+            fast_kw["draft_model"] = draft_model
+        if "draft_bits" in fd_params:
+            fast_kw["draft_bits"] = draft_bits
+    return fast_kw
+
+
 def create_step_backend(
     model: Any,
     *,
@@ -647,21 +687,51 @@ def create_step_backend(
         return backend
 
     mode = str(backend).strip().lower()
+    if mode == "auto":
+        from .fast_decode import FastDecodeRunner, is_supported_model
+        from .hybrid_decode import HybridFastDecodeRunner, is_hybrid_supported_model
+
+        if is_hybrid_supported_model(model):
+            return HybridFastDecodeRunner(
+                model,
+                tokenizer=tokenizer,
+                max_seq_len=max_seq_len,
+                kv_mode=_resolve_runner_kv_mode(kv_backend, mode="hybrid"),
+                e8_rate=e8_rate,
+                draft_model=draft_model,
+                draft_bits=draft_bits,
+            )
+        if is_supported_model(model) and torch.cuda.is_available():
+            fast_kw = _build_fast_decode_kwargs(
+                FastDecodeRunner,
+                tokenizer=tokenizer,
+                max_seq_len=max_seq_len,
+                kv_backend=kv_backend,
+                e8_rate=e8_rate,
+                draft_model=draft_model,
+                draft_bits=draft_bits,
+            )
+            return FastDecodeRunner(model, **fast_kw)
+        if is_supported_model(model):
+            try:
+                from .cpu_runner import CpuFastDecodeRunner
+
+                return CpuFastDecodeRunner(model, max_seq_len=max_seq_len)
+            except Exception:
+                return None
+        return None
     if mode == "fast":
         from .fast_decode import FastDecodeRunner
 
-        fast_kw: dict[str, Any] = {
-            "tokenizer": tokenizer,
-            "max_seq_len": max_seq_len,
-            "kv_mode": "e8" if kv_backend == "e8" else "r4",
-            "e8_rate": e8_rate,
-        }
-        if draft_model is not None or draft_bits is not None:
-            fd_params = inspect.signature(FastDecodeRunner.__init__).parameters
-            if "draft_model" in fd_params:
-                fast_kw["draft_model"] = draft_model
-            if "draft_bits" in fd_params:
-                fast_kw["draft_bits"] = draft_bits
+        fast_kw = _build_fast_decode_kwargs(
+            FastDecodeRunner,
+            tokenizer=tokenizer,
+            max_seq_len=max_seq_len,
+            kv_backend=kv_backend,
+            e8_rate=e8_rate,
+            draft_model=draft_model,
+            draft_bits=draft_bits,
+        )
         return FastDecodeRunner(model, **fast_kw)
     if mode == "hybrid":
         from .hybrid_decode import HybridFastDecodeRunner
@@ -670,7 +740,7 @@ def create_step_backend(
             model,
             tokenizer=tokenizer,
             max_seq_len=max_seq_len,
-            kv_mode="e8" if kv_backend == "e8" else "r4",
+            kv_mode=_resolve_runner_kv_mode(kv_backend, mode="hybrid"),
             e8_rate=e8_rate,
             draft_model=draft_model,
             draft_bits=draft_bits,
@@ -679,9 +749,11 @@ def create_step_backend(
         from .cpu_runner import CpuFastDecodeRunner
 
         return CpuFastDecodeRunner(model, max_seq_len=max_seq_len)
-    if mode in ("hf", "eager", "auto"):
+    if mode in ("hf", "eager"):
         return None
-    raise ValueError(f"unsupported backend {backend!r}; expected None, 'fast', 'hybrid', 'cpu', or EngineStepBackend")
+    raise ValueError(
+        f"unsupported backend {backend!r}; expected None, 'auto', 'fast', 'hybrid', 'cpu', 'eager', or EngineStepBackend"
+    )
 
 
 _STREAM_SENTINEL = object()
@@ -4118,9 +4190,10 @@ class MateEngine:
     def _make_kv_cache(self) -> IsoQuantHFCache | None:
         if not self.use_isoquant_kv:
             return None
+        hf_kv_backend = self.kv_backend if self.kv_backend in ("isoquant", "e8") else "e8"
         return IsoQuantHFCache(
             max_seq_len=self.max_seq_len,
-            backend=self.kv_backend,
+            backend=hf_kv_backend,
             e8_rate=self.e8_rate,
             zero_copy_decode=self._zero_copy_e8,
         )
@@ -4312,7 +4385,9 @@ class MateEngine:
                     )
                 self._step_spec_router = router
             with self._spec_lock:
+                spec_req_id = f"spec-{uuid.uuid4().hex[:12]}"
                 t_s = time.perf_counter()
+                self.telemetry.on_request_submit(spec_req_id, prompt_tokens, now=t_s)
                 gen_kw: dict[str, Any] = {
                     "max_new_tokens": int(max_tokens),
                     "temperature": float(temperature),
@@ -4322,14 +4397,29 @@ class MateEngine:
                     gen_kw["top_p"] = float(top_p)
                 if "stop" in inspect.signature(self.step_backend.generate).parameters:
                     gen_kw["stop"] = stop
-                res = self.step_backend.generate(input_ids, **gen_kw)
-                elapsed = max(1e-9, time.perf_counter() - t_s)
+                try:
+                    res = self.step_backend.generate(input_ids, **gen_kw)
+                except Exception:
+                    self.telemetry.on_request_complete(spec_req_id, completion_tokens=0)
+                    raise
+                t_e = time.perf_counter()
+                elapsed = max(1e-9, t_e - t_s)
                 toks = res.get("token_ids", [])
+                if toks:
+                    self.telemetry.on_token_emitted(spec_req_id, now=t_e)
+                self.telemetry.on_request_complete(spec_req_id, completion_tokens=len(toks), now=t_e)
+                spec_drafted = int(res.get("drafted_tokens", res.get("spec_drafted", 0)) or 0)
+                spec_accepted = int(res.get("accepted_tokens", res.get("spec_accepted", 0)) or 0)
+                if spec_drafted > 0:
+                    self.telemetry.on_spec_step(drafted=spec_drafted, accepted=spec_accepted)
                 out_text = res.get("text") or self.tokenizer.decode(toks, skip_special_tokens=True)
                 kv_ratio = float(res.get("kv_compression_ratio", 1.0))
+                finish_reason = "length" if len(toks) >= max_tokens else "stop"
+                if out_text:
+                    yield StreamChunk(text=out_text)
                 yield StreamChunk(
-                    text=out_text,
-                    finish_reason="length" if len(toks) >= max_tokens else "stop",
+                    text="",
+                    finish_reason=finish_reason,
                     prompt_tokens=prompt_tokens,
                     completion_tokens=len(toks),
                     tok_per_sec=(len(toks) / elapsed) if toks else 0.0,
@@ -4383,16 +4473,33 @@ class MateEngine:
                 session_id=session_id,
                 fsm=fsm,
             )
+            completed = False
+            cancelled = False
             try:
-                yield from req
+                for chunk in req:
+                    yield chunk
+                completed = True
                 return
             except RuntimeError as exc:
                 if "did not return logits" not in str(exc):
                     raise
+                if not cancelled:
+                    req.cancel()
+                    cancelled = True
+                completed = True
                 yield from self._stream_via_generate_fallback(
                     input_ids, max_tokens, temperature, top_p, stop_seqs
                 )
                 return
+            except (BrokenPipeError, ConnectionResetError):
+                if not cancelled:
+                    req.cancel()
+                    cancelled = True
+                raise
+            finally:
+                if not completed and not cancelled:
+                    req.cancel()
+                    cancelled = True
 
         # Direct non-batched fallback when enable_continuous_batching=False.
         kv_cache = self._make_kv_cache()
@@ -4799,18 +4906,19 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
             return
 
         self._start_sse()
+        gen = engine.stream_generate(
+            prompt,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            stop=stop,
+            tenant_id=tenant_id,
+            adapter_id=adapter_id,
+            session_id=str(session_id) if session_id is not None else None,
+        )
         try:
-            for chunk in engine.stream_generate(
-                prompt,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                stop=stop,
-                tenant_id=tenant_id,
-                adapter_id=adapter_id,
-                session_id=str(session_id) if session_id is not None else None,
-            ):
-                if chunk.finish_reason is None:
+            for chunk in gen:
+                if chunk.text:
                     self._write_sse(
                         {
                             "id": req_id,
@@ -4827,7 +4935,7 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                             ],
                         }
                     )
-                else:
+                if chunk.finish_reason is not None:
                     self._write_sse(
                         {
                             "id": req_id,
@@ -4856,6 +4964,9 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
             self._write_sse("[DONE]")
         except (BrokenPipeError, ConnectionResetError):
             pass
+        finally:
+            if hasattr(gen, "close"):
+                gen.close()
 
     def _handle_chat_completions(self) -> None:
         body = self._read_json_body()
@@ -4920,18 +5031,19 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
 
         self._start_sse()
         sent_role = False
+        gen = engine.stream_chat(
+            messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            stop=stop,
+            tenant_id=tenant_id,
+            adapter_id=adapter_id,
+            session_id=str(session_id) if session_id is not None else None,
+        )
         try:
-            for chunk in engine.stream_chat(
-                messages,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                stop=stop,
-                tenant_id=tenant_id,
-                adapter_id=adapter_id,
-                session_id=str(session_id) if session_id is not None else None,
-            ):
-                if chunk.finish_reason is None:
+            for chunk in gen:
+                if chunk.text:
                     delta: dict[str, str] = {"content": chunk.text}
                     if not sent_role:
                         delta["role"] = "assistant"
@@ -4945,7 +5057,7 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                             "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
                         }
                     )
-                else:
+                if chunk.finish_reason is not None:
                     if not sent_role:
                         self._write_sse(
                             {
@@ -4980,6 +5092,9 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
             self._write_sse("[DONE]")
         except (BrokenPipeError, ConnectionResetError):
             pass
+        finally:
+            if hasattr(gen, "close"):
+                gen.close()
 
 
 def create_server(
@@ -5056,10 +5171,11 @@ def serve_model(
     device: str | None = None,
     dtype: str = "auto",
     verbose: bool = True,
-    kv_backend: str = "isoquant",
+    kv_backend: str = "auto",
     e8_rate: str = "3.375",
     max_batch_size: int = 64,
-    backend: EngineStepBackend | str | None = None,
+    backend: EngineStepBackend | str | None = "auto",
+    speculative: str | None = "auto",
     draft_model: str | None = None,
     draft_bits: int | None = None,
 ) -> None:
@@ -5079,6 +5195,7 @@ def serve_model(
         max_seq_len=max_seq_len,
         kv_backend=kv_backend,
         e8_rate=e8_rate,
+        speculative=speculative,
         backend=backend,
         max_batch_size=max_batch_size,
         draft_model=draft_model,
@@ -5088,8 +5205,8 @@ def serve_model(
     bound_host, bound_port = server.server_address[:2]
     print(
         f"serving {model_id_or_path} on http://{bound_host}:{bound_port} "
-        f"(kv_cache={use_isoquant_kv}, backend={kv_backend}, max_seq_len={max_seq_len}, "
-        f"max_batch_size={max_batch_size})",
+        f"(kv_cache={use_isoquant_kv}, kv_backend={kv_backend}, backend={backend}, "
+        f"speculative={speculative}, max_seq_len={max_seq_len}, max_batch_size={max_batch_size})",
         flush=True,
     )
     try:

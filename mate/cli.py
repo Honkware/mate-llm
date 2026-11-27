@@ -152,6 +152,15 @@ def _cmd_quantize(args: argparse.Namespace) -> None:
     print(json.dumps(summary, indent=2))
 
 
+def _normalize_speculative_arg(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned or cleaned.lower() in ("none", "off", "false", "0"):
+        return None
+    return cleaned
+
+
 def _cmd_serve(args: argparse.Namespace) -> None:
     from .server import serve_model
 
@@ -167,6 +176,8 @@ def _cmd_serve(args: argparse.Namespace) -> None:
         dtype=args.dtype,
         kv_backend=args.kv_backend,
         e8_rate=args.e8_rate,
+        backend=args.backend,
+        speculative=_normalize_speculative_arg(args.speculative),
         draft_model=args.draft_model,
         draft_bits=args.draft_bits,
     )
@@ -190,6 +201,8 @@ def _cmd_chat(args: argparse.Namespace) -> None:
         max_seq_len=args.max_seq_len,
         kv_backend=args.kv_backend,
         e8_rate=args.e8_rate,
+        speculative=_normalize_speculative_arg(args.speculative),
+        backend=args.backend,
         draft_model=args.draft_model,
         draft_bits=args.draft_bits,
     )
@@ -240,11 +253,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--bits", type=int, default=None, help="Quantize in-place at this bitwidth before serving")
     p_srv.add_argument("--checkpoint", type=Path, default=None, help="Optional pre-quantized MATE .safetensors checkpoint")
     p_srv.add_argument("--max-seq-len", type=int, default=4096)
-    p_srv.add_argument("--kv-backend", choices=("isoquant", "e8"), default="e8", help="Compressed KV cache backend (default: e8)")
+    p_srv.add_argument(
+        "--backend",
+        choices=("auto", "fast", "hybrid", "cpu", "eager"),
+        default="auto",
+        help="Execution backend (default: auto)",
+    )
+    p_srv.add_argument(
+        "--kv-backend",
+        choices=("auto", "r4kv", "kvarn", "e8", "isoquant"),
+        default="auto",
+        help="Compressed KV cache backend (default: auto)",
+    )
     p_srv.add_argument("--e8-rate", choices=("3.0", "3.375", "4.0"), default="3.375", help="E8 nested-lattice KV rate in bpw (default: 3.375)")
     p_srv.add_argument("--no-isoquant-kv", action="store_true", help="Disable compressed KV cache")
     p_srv.add_argument("--device", default=None)
     p_srv.add_argument("--dtype", default="auto")
+    p_srv.add_argument(
+        "--speculative",
+        default="auto",
+        help="Speculative decoding mode: auto, router, suffix, or none (default: auto)",
+    )
     p_srv.add_argument("--draft-model", default=None, help="Optional HF draft model ID or local path for speculative decoding")
     p_srv.add_argument("--draft-bits", type=int, default=None, help="Optional trellis bitwidth for quantizing the draft model")
     p_srv.set_defaults(func=_cmd_serve)
@@ -257,11 +286,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--max-tokens", type=int, default=256)
     p_chat.add_argument("--temperature", type=float, default=0.7)
     p_chat.add_argument("--system", default=None)
-    p_chat.add_argument("--kv-backend", choices=("isoquant", "e8"), default="e8", help="Compressed KV cache backend (default: e8)")
+    p_chat.add_argument(
+        "--backend",
+        choices=("auto", "fast", "hybrid", "cpu", "eager"),
+        default="auto",
+        help="Execution backend (default: auto)",
+    )
+    p_chat.add_argument(
+        "--kv-backend",
+        choices=("auto", "r4kv", "kvarn", "e8", "isoquant"),
+        default="auto",
+        help="Compressed KV cache backend (default: auto)",
+    )
     p_chat.add_argument("--e8-rate", choices=("3.0", "3.375", "4.0"), default="3.375", help="E8 nested-lattice KV rate in bpw (default: 3.375)")
     p_chat.add_argument("--no-isoquant-kv", action="store_true", help="Disable compressed KV cache")
     p_chat.add_argument("--device", default=None)
     p_chat.add_argument("--dtype", default="auto")
+    p_chat.add_argument(
+        "--speculative",
+        default="auto",
+        help="Speculative decoding mode: auto, router, suffix, or none (default: auto)",
+    )
     p_chat.add_argument("--draft-model", default=None, help="Optional HF draft model ID or local path for speculative decoding")
     p_chat.add_argument("--draft-bits", type=int, default=None, help="Optional trellis bitwidth for quantizing the draft model")
     p_chat.set_defaults(func=_cmd_chat)
