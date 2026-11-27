@@ -5,6 +5,7 @@ from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 import hashlib
+import heapq
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
@@ -16,8 +17,10 @@ from typing import Any
 from urllib.parse import urlsplit
 import uuid
 
+import numpy as np
 import torch
 
+from . import _bridge
 from ._hf_utils import (
     _cache_kwarg_name,
     _extract_past_kv,
@@ -29,6 +32,7 @@ from ._protocols import EngineStepBackend
 from ._sampling import (
     _IncrementalDetokenizer,
     _is_eos,
+    _logits_to_probs,
     _sample_next_token,
 )
 from .hf_cache import (
@@ -751,6 +755,14 @@ class _ActiveSlot:
     pos: int = 0
     t0: float = 0.0
     kv_ratio: float = 1.0
+    slot_id: int = -1
+    prefill_offset: int = 0
+    kv_tier: str = "vram"
+    last_verify_width: int = 1
+    last_active_step: int = 0
+    fsm: Any = None
+    verify_width_history: list[int] = field(default_factory=list)
+    t_sent: float = 0.0
 
 
 class ContinuousBatchScheduler:
@@ -834,6 +846,9 @@ class ContinuousBatchScheduler:
                 break
             self.step()
 
+    def _on_slot_submitted(self, slot: _ActiveSlot) -> None:
+        del slot
+
     def submit(
         self,
         prompt_ids: Sequence[int],
@@ -845,6 +860,7 @@ class ContinuousBatchScheduler:
         provenance: KVProvenance | None = None,
         session_id: str | None = None,
         req_id: str | None = None,
+        fsm: Any = None,
     ) -> ScheduledRequest:
         rid = req_id or f"req-{uuid.uuid4().hex[:16]}"
         sid = session_id or rid
@@ -884,7 +900,10 @@ class ContinuousBatchScheduler:
             detok=detok,
             eos_id=eos_id,
             holdback=holdback,
+            fsm=fsm,
+            t_sent=time.perf_counter(),
         )
+        self._on_slot_submitted(slot)
 
         with self._wakeup:
             self._waiting.append(slot)
@@ -1039,6 +1058,13 @@ class ContinuousBatchScheduler:
             for cand in reversed(deferred_back):
                 self._waiting.appendleft(cand)
 
+    def _sample_for_slot(self, slot: _ActiveSlot, logits_1d: torch.Tensor) -> int:
+        l_use = logits_1d
+        if slot.fsm is not None and hasattr(slot.fsm, "allowed_bitset"):
+            bitset = slot.fsm.allowed_bitset(int(l_use.shape[-1]))
+            l_use = apply_fsm_logits_mask(l_use, bitset)
+        return _sample_next_token(l_use, slot.temperature, slot.top_p)
+
     def _prefill_slot(self, slot: _ActiveSlot) -> bool:
         """Prefill one newly admitted slot and sample its first token. Returns True if finished."""
         device = _infer_model_device(self.model) if self.model is not None else torch.device("cpu")
@@ -1051,7 +1077,7 @@ class ContinuousBatchScheduler:
             slot.pos = len(slot.prompt_ids)
             slot.kv_ratio = _backend_kv_ratio(self.backend)
             slot.prefilled = True
-            next_id = _sample_next_token(logits, slot.temperature, slot.top_p)
+            next_id = self._sample_for_slot(slot, logits)
             return self._emit_token(slot, next_id)
 
         if self._batch_step_fn is not None:
@@ -1060,7 +1086,7 @@ class ContinuousBatchScheduler:
             logits = _extract_logits_1d(logits_b)
             slot.pos = len(slot.prompt_ids)
             slot.prefilled = True
-            next_id = _sample_next_token(logits, slot.temperature, slot.top_p)
+            next_id = self._sample_for_slot(slot, logits)
             return self._emit_token(slot, next_id)
 
         kv_cache = self._make_kv_cache() if self._make_kv_cache is not None else None
@@ -1073,7 +1099,7 @@ class ContinuousBatchScheduler:
         slot.past_kv = kv_cache if kv_cache is not None else _extract_past_kv(out)
         slot.pos = len(slot.prompt_ids)
         slot.prefilled = True
-        next_id = _sample_next_token(out.logits[0, -1, :], slot.temperature, slot.top_p)
+        next_id = self._sample_for_slot(slot, out.logits[0, -1, :])
         return self._emit_token(slot, next_id)
 
     def _decode_batch(self, slots: list[_ActiveSlot]) -> list[tuple[_ActiveSlot, bool]]:
@@ -1092,7 +1118,7 @@ class ContinuousBatchScheduler:
             results: list[tuple[_ActiveSlot, bool]] = []
             for idx, slot in enumerate(slots):
                 row_logits = logits_b[idx, -1, :] if logits_b.ndim == 3 else logits_b[idx]
-                next_id = _sample_next_token(row_logits, slot.temperature, slot.top_p)
+                next_id = self._sample_for_slot(slot, row_logits)
                 slot.pos += 1
                 done = self._emit_token(slot, next_id)
                 self.basin.on_step(slot.req_id, len(slot.generated_ids))
@@ -1109,7 +1135,7 @@ class ContinuousBatchScheduler:
             results = []
             for idx, slot in enumerate(slots):
                 row_logits = logits_b[idx, -1, :] if logits_b.ndim == 3 else logits_b[idx]
-                next_id = _sample_next_token(row_logits, slot.temperature, slot.top_p)
+                next_id = self._sample_for_slot(slot, row_logits)
                 slot.pos += 1
                 done = self._emit_token(slot, next_id)
                 self.basin.on_step(slot.req_id, len(slot.generated_ids))
@@ -1123,7 +1149,7 @@ class ContinuousBatchScheduler:
                 with torch.no_grad():
                     logits = _backend_decode_one(self.backend, next_tok, slot.pos)
                 slot.pos += 1
-                next_id = _sample_next_token(logits, slot.temperature, slot.top_p)
+                next_id = self._sample_for_slot(slot, logits)
             else:
                 with torch.no_grad():
                     if slot.past_kv is not None:
@@ -1135,7 +1161,7 @@ class ContinuousBatchScheduler:
                         slot.cur_ids = torch.cat([slot.cur_ids, next_tok], dim=1)
                         out = _forward_step(self.model, slot.cur_ids, None)
                 slot.pos += 1
-                next_id = _sample_next_token(out.logits[0, -1, :], slot.temperature, slot.top_p)
+                next_id = self._sample_for_slot(slot, out.logits[0, -1, :])
             done = self._emit_token(slot, next_id)
             self.basin.on_step(slot.req_id, len(slot.generated_ids))
             results.append((slot, done))
@@ -1215,6 +1241,1584 @@ class ContinuousBatchScheduler:
         }
 
 
+# ---------------------------------------------------------------------------
+# Zero-overhead structured output FSM + CPU suffix proposal hooks
+# ---------------------------------------------------------------------------
+
+
+def pack_allowed_tokens_bitset(
+    allowed_token_ids: Sequence[int],
+    vocab_size: int,
+) -> np.ndarray:
+    """Pack allowed token IDs into a little-endian uint8 bitset of length ceil(vocab_size / 8)."""
+    v = max(0, int(vocab_size))
+    n_bytes = max(1, (v + 7) // 8)
+    bitset = np.zeros((n_bytes,), dtype=np.uint8)
+    for raw_tid in allowed_token_ids:
+        tid = int(raw_tid)
+        if 0 <= tid < v:
+            bitset[tid >> 3] |= np.uint8(1 << (tid & 7))
+    return bitset
+
+
+def apply_fsm_logits_mask(
+    logits: torch.Tensor,
+    allowed_bitset: np.ndarray | torch.Tensor,
+) -> torch.Tensor:
+    """Apply a packed uint8 FSM token bitmask to [V] or [M, V] logits.
+
+    Uses mate._bridge.cpu_fsm_mask_logits (zero-GIL Mojo kernel) on CPU when
+    exported by libmate.so, with an exact PyTorch fallback on CUDA or when the
+    native symbol is unavailable.
+    """
+    if logits.numel() == 0:
+        return logits
+    orig_shape = logits.shape
+    orig_dtype = logits.dtype
+    v = int(orig_shape[-1])
+    n_bytes = (v + 7) // 8
+
+    if isinstance(allowed_bitset, torch.Tensor):
+        bs_np = np.ascontiguousarray(
+            allowed_bitset.detach().to(device="cpu", dtype=torch.uint8).reshape(-1).numpy()
+        )
+    else:
+        bs_np = np.ascontiguousarray(allowed_bitset, dtype=np.uint8).reshape(-1)
+    if bs_np.size < n_bytes:
+        padded = np.zeros((n_bytes,), dtype=np.uint8)
+        padded[: bs_np.size] = bs_np
+        bs_np = padded
+
+    if logits.device.type == "cpu":
+        try:
+            l2d = logits.detach().to(dtype=torch.float32).reshape(-1, v).contiguous()
+            out_rows: list[np.ndarray] = []
+            for row_idx in range(int(l2d.shape[0])):
+                row_np = np.array(l2d[row_idx].numpy(), dtype=np.float32, copy=True)
+                masked_np = _bridge.cpu_fsm_mask_logits(row_np, bs_np)
+                out_rows.append(masked_np)
+            stacked = np.stack(out_rows, axis=0) if len(out_rows) > 1 else out_rows[0]
+            return torch.from_numpy(stacked).reshape(orig_shape).to(dtype=orig_dtype)
+        except (RuntimeError, OSError, FileNotFoundError, AttributeError):
+            pass
+
+    unpacked_np = np.unpackbits(bs_np[:n_bytes], bitorder="little")[:v].astype(bool)
+    allow_mask = torch.from_numpy(unpacked_np).to(device=logits.device)
+    return logits.masked_fill(~allow_mask, float("-inf"))
+
+
+class BitsetFSM:
+    """Stateful bitset-backed finite-state machine for constrained JSON/tool-call decoding."""
+
+    def __init__(
+        self,
+        vocab_size: int,
+        allowed_by_state: dict[int, Sequence[int]] | Sequence[int],
+        transitions: dict[int, dict[int, int]] | None = None,
+        initial_state: int = 0,
+    ) -> None:
+        self.vocab_size = int(vocab_size)
+        self.state = int(initial_state)
+        self._transitions = dict(transitions) if transitions is not None else {}
+        self._bitsets: dict[int, np.ndarray] = {}
+        if isinstance(allowed_by_state, dict):
+            for st, toks in allowed_by_state.items():
+                self._bitsets[int(st)] = pack_allowed_tokens_bitset(toks, self.vocab_size)
+        else:
+            self._bitsets[self.state] = pack_allowed_tokens_bitset(
+                allowed_by_state, self.vocab_size
+            )
+        self._all_allowed = np.full((max(1, (self.vocab_size + 7) // 8),), 0xFF, dtype=np.uint8)
+
+    def allowed_bitset(self, vocab_size: int | None = None) -> np.ndarray:
+        del vocab_size
+        return self._bitsets.get(self.state, self._all_allowed)
+
+    def advance(self, token_id: int) -> None:
+        nxt_map = self._transitions.get(self.state)
+        if nxt_map is not None:
+            tid = int(token_id)
+            if tid in nxt_map:
+                self.state = int(nxt_map[tid])
+            elif -1 in nxt_map:
+                self.state = int(nxt_map[-1])
+
+    def snapshot(self) -> int:
+        return self.state
+
+    def restore(self, saved_state: int) -> None:
+        self.state = int(saved_state)
+
+
+def propose_suffix_draft(history: Sequence[int], max_draft: int = 8) -> list[int]:
+    """Propose up to max_draft continuation tokens using Mojo cpu_suffix_propose or Python fallback."""
+    cap = int(max_draft)
+    n = len(history)
+    if n < 2 or cap <= 0:
+        return []
+    try:
+        hist_arr = np.ascontiguousarray(np.asarray(history, dtype=np.int32).reshape(-1))
+        draft_arr = _bridge.cpu_suffix_propose(hist_arr, max_draft=cap)
+        return [int(t) for t in draft_arr.tolist()]
+    except (RuntimeError, OSError, FileNotFoundError, AttributeError):
+        pass
+
+    seq = [int(t) for t in history]
+    best_len = 0
+    best_avail = 0
+    best_pos = -1
+    for pos in range(n - 2, -1, -1):
+        m = 0
+        while pos - m >= 0 and seq[pos - m] == seq[n - 1 - m]:
+            m += 1
+        if m > 0:
+            avail = min(cap, n - 1 - pos)
+            if m > best_len or (m == best_len and best_avail < cap and avail > best_avail):
+                best_len = m
+                best_avail = avail
+                best_pos = pos
+    if best_pos < 0:
+        return []
+    return seq[best_pos + 1 : best_pos + 1 + best_avail]
+
+
+# ---------------------------------------------------------------------------
+# EAGLE-4 dynamic width table + ragged confidence-gated per-request width
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Eagle4SpecPlan:
+    topology: str
+    max_verify_width: int
+    max_draft_tokens: int
+    reason: str
+
+
+class Eagle4WidthController:
+    """EAGLE-4 concurrency-adaptive speculative width table with break-even W=1 fallback.
+
+    Base width cap by active concurrency B:
+      - B <= 4:    tree verify (W = 8..16)
+      - B = 5..16: chain verify (W = 6)
+      - B = 17..64: chain verify (W = 4)
+      - B >= 65:   chain verify (W = 3)
+    Automatically falls back to W=1 (0 drafts) whenever EMA acceptance drops below
+    ``break_even_acceptance``, and honors optional memory-pressure width caps.
+    """
+
+    def __init__(
+        self,
+        *,
+        tree_max_batch: int = 4,
+        tree_width_min: int = 8,
+        tree_width_max: int = 16,
+        mid_max_batch: int = 16,
+        mid_chain_width: int = 6,
+        high_max_batch: int = 64,
+        high_chain_width: int = 4,
+        ultra_chain_width: int = 3,
+        break_even_acceptance: float = 0.15,
+        ema_alpha: float = 0.20,
+        min_samples_for_fallback: int = 4,
+        probe_interval_steps: int = 16,
+    ) -> None:
+        self.tree_max_batch = max(1, int(tree_max_batch))
+        self.tree_width_min = max(2, int(tree_width_min))
+        self.tree_width_max = max(self.tree_width_min, int(tree_width_max))
+        self.mid_max_batch = max(self.tree_max_batch + 1, int(mid_max_batch))
+        self.mid_chain_width = max(2, int(mid_chain_width))
+        self.high_max_batch = max(self.mid_max_batch + 1, int(high_max_batch))
+        self.high_chain_width = max(2, int(high_chain_width))
+        self.ultra_chain_width = max(2, int(ultra_chain_width))
+        self.break_even_acceptance = float(break_even_acceptance)
+        self.ema_alpha = max(0.01, min(1.0, float(ema_alpha)))
+        self.min_samples_for_fallback = max(1, int(min_samples_for_fallback))
+        self.probe_interval_steps = max(0, int(probe_interval_steps))
+
+        self.acceptance_ema: float = 1.0
+        self.num_verify_samples: int = 0
+        self.total_drafted: int = 0
+        self.total_accepted: int = 0
+        self.fallback_steps: int = 0
+
+    def _base_table_plan(self, active_batch_size: int) -> Eagle4SpecPlan:
+        b = max(1, int(active_batch_size))
+        if b <= self.tree_max_batch:
+            if b <= 1:
+                w = self.tree_width_max
+            elif b == 2:
+                w = min(self.tree_width_max, max(self.tree_width_min, 12))
+            elif b == 3:
+                w = min(self.tree_width_max, max(self.tree_width_min, 10))
+            else:
+                w = self.tree_width_min
+            return Eagle4SpecPlan(
+                topology="tree",
+                max_verify_width=w,
+                max_draft_tokens=max(0, w - 1),
+                reason="tree_low_b",
+            )
+        if b <= self.mid_max_batch:
+            w = self.mid_chain_width
+            return Eagle4SpecPlan(
+                topology="chain",
+                max_verify_width=w,
+                max_draft_tokens=max(0, w - 1),
+                reason="chain_mid_b",
+            )
+        if b <= self.high_max_batch:
+            w = self.high_chain_width
+            return Eagle4SpecPlan(
+                topology="chain",
+                max_verify_width=w,
+                max_draft_tokens=max(0, w - 1),
+                reason="chain_b64",
+            )
+        w = self.ultra_chain_width
+        return Eagle4SpecPlan(
+            topology="chain",
+            max_verify_width=w,
+            max_draft_tokens=max(0, w - 1),
+            reason="chain_high_b",
+        )
+
+    def plan_for_batch(
+        self,
+        active_batch_size: int,
+        *,
+        pressure_width_cap: int | None = None,
+        step_index: int = 0,
+    ) -> Eagle4SpecPlan:
+        plan = self._base_table_plan(active_batch_size)
+        if (
+            self.num_verify_samples >= self.min_samples_for_fallback
+            and self.acceptance_ema < self.break_even_acceptance
+        ):
+            is_probe = (
+                self.probe_interval_steps > 0
+                and int(step_index) > 0
+                and (int(step_index) % self.probe_interval_steps) == 0
+            )
+            if not is_probe:
+                self.fallback_steps += 1
+                return Eagle4SpecPlan(
+                    topology="greedy_m1",
+                    max_verify_width=1,
+                    max_draft_tokens=0,
+                    reason="low_acceptance_fallback",
+                )
+
+        if pressure_width_cap is not None and int(pressure_width_cap) < plan.max_verify_width:
+            w_cap = max(1, int(pressure_width_cap))
+            topo = "greedy_m1" if w_cap == 1 else ("chain" if w_cap < self.tree_width_min else plan.topology)
+            return Eagle4SpecPlan(
+                topology=topo,
+                max_verify_width=w_cap,
+                max_draft_tokens=max(0, w_cap - 1),
+                reason="memory_pressure_throttle",
+            )
+        return plan
+
+    def observe_verification(self, drafted: int, accepted: int) -> None:
+        d = int(drafted)
+        a = max(0, min(d, int(accepted)))
+        if d <= 0:
+            return
+        rate = float(a) / float(d)
+        if self.num_verify_samples == 0:
+            self.acceptance_ema = rate
+        else:
+            self.acceptance_ema = (
+                (1.0 - self.ema_alpha) * self.acceptance_ema + self.ema_alpha * rate
+            )
+        self.num_verify_samples += 1
+        self.total_drafted += d
+        self.total_accepted += a
+
+    def stats(self) -> dict[str, Any]:
+        overall = (
+            float(self.total_accepted) / float(self.total_drafted)
+            if self.total_drafted > 0
+            else 0.0
+        )
+        return {
+            "acceptance_ema": self.acceptance_ema,
+            "overall_acceptance_rate": overall,
+            "num_verify_samples": self.num_verify_samples,
+            "total_drafted": self.total_drafted,
+            "total_accepted": self.total_accepted,
+            "break_even_acceptance": self.break_even_acceptance,
+            "fallback_steps": self.fallback_steps,
+        }
+
+
+def compute_ragged_draft_width(
+    confidences: Sequence[float],
+    *,
+    active_slots: int,
+    max_slots: int,
+    base_verify_width: int,
+    confidence_threshold: float = 0.50,
+    min_spec_width: int = 1,
+) -> int:
+    """Compute per-request ragged draft count under concurrency-scaled cumulative confidence gating.
+
+    Verifies drafts k whose cumulative confidence ``prod_{j <= k} conf_j`` satisfies
+    ``>= confidence_threshold * (active_slots / max_slots)``, bounded below by
+    ``min_spec_width - 1`` (when drafts exist and ``base_verify_width >= 2``) and
+    above by ``base_verify_width - 1``. Returns the number of draft tokens to keep
+    (total verify width is ``1 + returned_count``).
+    """
+    if int(base_verify_width) <= 1 or not confidences:
+        return 0
+    max_drafts = min(len(confidences), int(base_verify_width) - 1)
+    min_drafts = min(max_drafts, max(0, int(min_spec_width) - 1))
+    load_ratio = float(max(1, int(active_slots))) / float(max(1, int(max_slots)))
+    eff_threshold = float(confidence_threshold) * load_ratio
+
+    cum = 1.0
+    kept = 0
+    for idx in range(max_drafts):
+        c = max(0.0, min(1.0, float(confidences[idx])))
+        cum *= c
+        if cum >= eff_threshold:
+            kept = idx + 1
+        else:
+            break
+    return max(min_drafts, kept)
+
+
+# ---------------------------------------------------------------------------
+# Dual batched telemetry (wall-clock total vs summed stream + TTFT/ITL p50/p99)
+# ---------------------------------------------------------------------------
+
+
+def _percentile(values: Sequence[float], q: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(float(v) for v in values)
+    if len(ordered) == 1:
+        return ordered[0]
+    pct = max(0.0, min(100.0, float(q))) / 100.0
+    pos = pct * float(len(ordered) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(ordered) - 1, lo + 1)
+    frac = pos - float(lo)
+    return ordered[lo] * (1.0 - frac) + ordered[hi] * frac
+
+
+@dataclass(slots=True)
+class _ReqTiming:
+    t_sent: float
+    prompt_tokens: int
+    t_first_token: float | None = None
+    t_last_token: float | None = None
+    completion_tokens: int = 0
+
+
+class BatchTelemetry:
+    """Dual batched serving telemetry tracking wall-clock and summed-stream tok/s plus TTFT/ITL."""
+
+    def __init__(self, clock_fn: Callable[[], float] = time.perf_counter) -> None:
+        self._clock = clock_fn
+        self._lock = threading.Lock()
+        self._in_flight: dict[str, _ReqTiming] = {}
+        self._t_first_sent: float | None = None
+        self._t_last_done: float | None = None
+        self._total_prompt_tokens: int = 0
+        self._total_completion_tokens: int = 0
+        self._summed_stream_tok_s: float = 0.0
+        self._completed_requests: int = 0
+        self._ttft_ms: list[float] = []
+        self._itl_ms: list[float] = []
+        self._spec_drafted: int = 0
+        self._spec_accepted: int = 0
+        self._verify_width_sum: int = 0
+        self._verify_width_count: int = 0
+
+    def reset(self) -> None:
+        with self._lock:
+            self._in_flight.clear()
+            self._t_first_sent = None
+            self._t_last_done = None
+            self._total_prompt_tokens = 0
+            self._total_completion_tokens = 0
+            self._summed_stream_tok_s = 0.0
+            self._completed_requests = 0
+            self._ttft_ms.clear()
+            self._itl_ms.clear()
+            self._spec_drafted = 0
+            self._spec_accepted = 0
+            self._verify_width_sum = 0
+            self._verify_width_count = 0
+
+    def on_request_submit(
+        self,
+        req_id: str,
+        prompt_tokens: int,
+        now: float | None = None,
+    ) -> None:
+        t = float(self._clock() if now is None else now)
+        with self._lock:
+            self._in_flight[str(req_id)] = _ReqTiming(t_sent=t, prompt_tokens=int(prompt_tokens))
+            if self._t_first_sent is None or t < self._t_first_sent:
+                self._t_first_sent = t
+
+    def on_token_emitted(self, req_id: str, now: float | None = None) -> None:
+        t = float(self._clock() if now is None else now)
+        with self._lock:
+            rec = self._in_flight.get(str(req_id))
+            if rec is None:
+                return
+            if rec.t_first_token is None:
+                rec.t_first_token = t
+                self._ttft_ms.append(max(0.0, (t - rec.t_sent) * 1000.0))
+            elif rec.t_last_token is not None:
+                self._itl_ms.append(max(0.0, (t - rec.t_last_token) * 1000.0))
+            rec.t_last_token = t
+            rec.completion_tokens += 1
+
+    def on_request_complete(
+        self,
+        req_id: str,
+        completion_tokens: int | None = None,
+        now: float | None = None,
+    ) -> None:
+        t = float(self._clock() if now is None else now)
+        with self._lock:
+            rec = self._in_flight.pop(str(req_id), None)
+            if rec is None:
+                return
+            comp = rec.completion_tokens if completion_tokens is None else int(completion_tokens)
+            dur = max(1e-9, t - rec.t_sent)
+            self._total_prompt_tokens += rec.prompt_tokens
+            self._total_completion_tokens += comp
+            self._summed_stream_tok_s += float(comp) / dur
+            self._completed_requests += 1
+            if self._t_last_done is None or t > self._t_last_done:
+                self._t_last_done = t
+
+    def on_spec_step(
+        self,
+        drafted: int,
+        accepted: int,
+        verify_widths: Sequence[int] = (),
+    ) -> None:
+        with self._lock:
+            self._spec_drafted += max(0, int(drafted))
+            self._spec_accepted += max(0, int(accepted))
+            for w in verify_widths:
+                self._verify_width_sum += int(w)
+                self._verify_width_count += 1
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            wall_tok_s = 0.0
+            if (
+                self._t_first_sent is not None
+                and self._t_last_done is not None
+                and self._total_completion_tokens > 0
+            ):
+                wall_span = max(1e-9, self._t_last_done - self._t_first_sent)
+                wall_tok_s = float(self._total_completion_tokens) / wall_span
+            acc_rate = (
+                float(self._spec_accepted) / float(self._spec_drafted)
+                if self._spec_drafted > 0
+                else 0.0
+            )
+            mean_w = (
+                float(self._verify_width_sum) / float(self._verify_width_count)
+                if self._verify_width_count > 0
+                else 1.0
+            )
+            return {
+                "wall_clock_total_tok_s": wall_tok_s,
+                "summed_stream_tok_s": self._summed_stream_tok_s,
+                "ttft_ms_p50": _percentile(self._ttft_ms, 50.0),
+                "ttft_ms_p99": _percentile(self._ttft_ms, 99.0),
+                "itl_ms_p50": _percentile(self._itl_ms, 50.0),
+                "itl_ms_p99": _percentile(self._itl_ms, 99.0),
+                "total_prompt_tokens": self._total_prompt_tokens,
+                "total_completion_tokens": self._total_completion_tokens,
+                "completed_requests": self._completed_requests,
+                "in_flight_requests": len(self._in_flight),
+                "spec_drafted_tokens": self._spec_drafted,
+                "spec_accepted_tokens": self._spec_accepted,
+                "spec_acceptance_rate": acc_rate,
+                "mean_verify_width": mean_w,
+            }
+
+    def to_prometheus(self, extra_gauges: dict[str, float] | None = None) -> str:
+        snap = self.snapshot()
+        lines = [
+            "# HELP mate_wall_clock_total_tok_s Aggregate wall-clock completion throughput (tok/s)",
+            "# TYPE mate_wall_clock_total_tok_s gauge",
+            f"mate_wall_clock_total_tok_s {snap['wall_clock_total_tok_s']:.6f}",
+            "# HELP mate_summed_stream_tok_s Sum of per-request stream throughputs (tok/s)",
+            "# TYPE mate_summed_stream_tok_s gauge",
+            f"mate_summed_stream_tok_s {snap['summed_stream_tok_s']:.6f}",
+            "# HELP mate_ttft_ms_p50 Median time to first token in milliseconds",
+            "# TYPE mate_ttft_ms_p50 gauge",
+            f"mate_ttft_ms_p50 {snap['ttft_ms_p50']:.6f}",
+            "# HELP mate_ttft_ms_p99 99th percentile time to first token in milliseconds",
+            "# TYPE mate_ttft_ms_p99 gauge",
+            f"mate_ttft_ms_p99 {snap['ttft_ms_p99']:.6f}",
+            "# HELP mate_itl_ms_p50 Median inter-token latency in milliseconds",
+            "# TYPE mate_itl_ms_p50 gauge",
+            f"mate_itl_ms_p50 {snap['itl_ms_p50']:.6f}",
+            "# HELP mate_itl_ms_p99 99th percentile inter-token latency in milliseconds",
+            "# TYPE mate_itl_ms_p99 gauge",
+            f"mate_itl_ms_p99 {snap['itl_ms_p99']:.6f}",
+            "# HELP mate_completed_requests_total Completed inference requests",
+            "# TYPE mate_completed_requests_total counter",
+            f"mate_completed_requests_total {snap['completed_requests']}",
+            "# HELP mate_in_flight_requests Currently in-flight requests",
+            "# TYPE mate_in_flight_requests gauge",
+            f"mate_in_flight_requests {snap['in_flight_requests']}",
+            "# HELP mate_completion_tokens_total Total emitted completion tokens",
+            "# TYPE mate_completion_tokens_total counter",
+            f"mate_completion_tokens_total {snap['total_completion_tokens']}",
+            "# HELP mate_spec_acceptance_rate Speculative token acceptance rate",
+            "# TYPE mate_spec_acceptance_rate gauge",
+            f"mate_spec_acceptance_rate {snap['spec_acceptance_rate']:.6f}",
+            "# HELP mate_mean_verify_width Mean speculative verification width per slot",
+            "# TYPE mate_mean_verify_width gauge",
+            f"mate_mean_verify_width {snap['mean_verify_width']:.6f}",
+        ]
+        if extra_gauges:
+            for k, v in sorted(extra_gauges.items()):
+                lines.append(f"{k} {float(v):.6f}")
+        return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# PDScope phase switcher + IsoMoE dual micro-batching hook
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class PDScopeDecision:
+    phase: str
+    layer_major_stream: bool
+    use_isomoe_microbatch: bool
+    prefill_tokens: int
+    decode_tokens: int
+    decode_slots: int
+
+
+class PDScopeController:
+    """Phase-aware prefill/decode mode selector (PDScope).
+
+    Switches cleanly between ``prefill_chunked`` (enabling layer-major weight
+    streaming for offloaded prefill) and ``decode_batched`` (enabling IsoMoE
+    dual micro-batching for B >= 16 MoE decode).
+    """
+
+    def __init__(
+        self,
+        *,
+        prefill_dominance_ratio: float = 2.0,
+        isomoe_min_batch: int = 16,
+    ) -> None:
+        self.prefill_dominance_ratio = max(0.1, float(prefill_dominance_ratio))
+        self.isomoe_min_batch = max(2, int(isomoe_min_batch))
+        self.prefill_steps: int = 0
+        self.decode_steps: int = 0
+        self.layer_major_steps: int = 0
+        self.isomoe_steps: int = 0
+        self.last_phase: str = "decode_batched"
+
+    def select_phase(
+        self,
+        prefill_tokens: int,
+        decode_tokens: int,
+        decode_slots: int,
+        *,
+        is_offloaded: bool = False,
+    ) -> PDScopeDecision:
+        p_tok = max(0, int(prefill_tokens))
+        d_tok = max(0, int(decode_tokens))
+        d_slots = max(0, int(decode_slots))
+
+        if p_tok > 0 and (d_tok == 0 or float(p_tok) >= self.prefill_dominance_ratio * float(d_tok)):
+            phase = "prefill_chunked"
+            layer_major = bool(is_offloaded)
+            use_isomoe = False
+            self.prefill_steps += 1
+            if layer_major:
+                self.layer_major_steps += 1
+        else:
+            phase = "decode_batched"
+            layer_major = False
+            use_isomoe = d_slots >= self.isomoe_min_batch
+            self.decode_steps += 1
+            if use_isomoe:
+                self.isomoe_steps += 1
+
+        self.last_phase = phase
+        return PDScopeDecision(
+            phase=phase,
+            layer_major_stream=layer_major,
+            use_isomoe_microbatch=use_isomoe,
+            prefill_tokens=p_tok,
+            decode_tokens=d_tok,
+            decode_slots=d_slots,
+        )
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "last_phase": self.last_phase,
+            "prefill_steps": self.prefill_steps,
+            "decode_steps": self.decode_steps,
+            "layer_major_steps": self.layer_major_steps,
+            "isomoe_steps": self.isomoe_steps,
+            "isomoe_min_batch": self.isomoe_min_batch,
+        }
+
+
+class IsoMoEMicroBatcher:
+    """Dual micro-batching partitioner for B >= 16 MoE decode interleaving."""
+
+    def __init__(self, min_batch_size: int = 16) -> None:
+        self.min_batch_size = max(2, int(min_batch_size))
+        self.dual_steps: int = 0
+        self.single_steps: int = 0
+
+    def split_dual_indices(
+        self,
+        n_items: int,
+        weights: Sequence[int] | None = None,
+    ) -> tuple[list[int], list[int]]:
+        """Partition [0 .. n_items - 1] into two balanced micro-batches."""
+        n = int(n_items)
+        if n <= 1:
+            return list(range(n)), []
+        if weights is None:
+            mid = (n + 1) // 2
+            return list(range(0, mid)), list(range(mid, n))
+
+        order = sorted(range(n), key=lambda i: (-int(weights[i]), i))
+        mb_a: list[int] = []
+        mb_b: list[int] = []
+        load_a = 0
+        load_b = 0
+        for idx in order:
+            w = max(1, int(weights[idx]))
+            if load_a <= load_b:
+                mb_a.append(idx)
+                load_a += w
+            else:
+                mb_b.append(idx)
+                load_b += w
+        mb_a.sort()
+        mb_b.sort()
+        return mb_a, mb_b
+
+    def execute(
+        self,
+        n_items: int,
+        exec_indices_fn: Callable[[list[int]], list[Any]],
+        *,
+        weights: Sequence[int] | None = None,
+        enable_dual: bool = True,
+        hook: Callable[[list[int], list[int], Callable[[list[int]], list[Any]]], tuple[list[Any], list[Any]]] | None = None,
+    ) -> list[Any]:
+        """Run single batch or dual micro-batches and restore outputs in exact original order."""
+        n = int(n_items)
+        if n == 0:
+            return []
+        if not enable_dual or n < self.min_batch_size:
+            self.single_steps += 1
+            return exec_indices_fn(list(range(n)))
+
+        idx_a, idx_b = self.split_dual_indices(n, weights=weights)
+        if not idx_b:
+            self.single_steps += 1
+            return exec_indices_fn(idx_a)
+
+        self.dual_steps += 1
+        if hook is not None:
+            out_a, out_b = hook(idx_a, idx_b, exec_indices_fn)
+        else:
+            out_a = exec_indices_fn(idx_a)
+            out_b = exec_indices_fn(idx_b)
+
+        merged: list[Any] = [None] * n
+        for pos_i, orig_idx in enumerate(idx_a):
+            merged[orig_idx] = out_a[pos_i]
+        for pos_i, orig_idx in enumerate(idx_b):
+            merged[orig_idx] = out_b[pos_i]
+        return merged
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "min_batch_size": self.min_batch_size,
+            "dual_steps": self.dual_steps,
+            "single_steps": self.single_steps,
+        }
+
+
+# ---------------------------------------------------------------------------
+# QE_MEMP-style Memory-Pressure Watchdog (vram <-> pinned_ram KV tier balancing)
+# ---------------------------------------------------------------------------
+
+
+def migrate_kv_cache_tier(kv_cache: Any, target_tier: str) -> bool:
+    """Move a SparseR4KVCache or tier-aware KV cache between 'vram' and 'pinned_ram'."""
+    tier = str(target_tier)
+    if tier not in ("vram", "pinned_ram"):
+        raise ValueError(f"target_tier must be 'vram' or 'pinned_ram', got {target_tier!r}")
+    if kv_cache is None:
+        return False
+
+    cur_tier = getattr(kv_cache, "kv_tier", None)
+    if cur_tier == tier:
+        return False
+
+    if hasattr(kv_cache, "set_kv_tier") and callable(kv_cache.set_kv_tier):
+        kv_cache.set_kv_tier(tier)
+        return True
+
+    # Direct tier migration for SparseR4KVCache / MLALatentFP4Cache pools.
+    pool_attrs = (
+        "k_pool_packed",
+        "k_pool_scales",
+        "v_pool_packed",
+        "v_pool_scales",
+        "c_pool_packed",
+        "c_pool_scales",
+        "k_pe_pool",
+    )
+    migrated_any = False
+    target_dev = torch.device("cpu") if tier == "pinned_ram" else torch.device(getattr(kv_cache, "device", "cpu"))
+    pin_mem = bool(tier == "pinned_ram" and torch.cuda.is_available())
+    for attr in pool_attrs:
+        tensors = getattr(kv_cache, attr, None)
+        if not isinstance(tensors, list) or not tensors:
+            continue
+        moved: list[torch.Tensor] = []
+        for t in tensors:
+            if tier == "pinned_ram":
+                t_cpu = t.detach().to(device="cpu").contiguous()
+                if pin_mem:
+                    t_cpu = t_cpu.pin_memory()
+                moved.append(t_cpu)
+            else:
+                moved.append(t.detach().to(device=target_dev, non_blocking=(target_dev.type == "cuda")).contiguous())
+        setattr(kv_cache, attr, moved)
+        migrated_any = True
+
+    if migrated_any:
+        kv_cache.kv_tier = tier
+        if tier == "pinned_ram" and hasattr(kv_cache, "_init_staging_slab"):
+            if getattr(kv_cache, "_stage_k_packed", None) is None and getattr(kv_cache, "_stage_c_packed", None) is None:
+                kv_cache._init_staging_slab(int(getattr(kv_cache, "max_staging_blocks", 64)))
+        if hasattr(kv_cache, "supports_cuda_graph"):
+            kv_cache.supports_cuda_graph = bool(
+                tier == "vram" and getattr(kv_cache, "device", torch.device("cpu")).type == "cuda"
+            )
+        return True
+    return False
+
+
+@dataclass(slots=True)
+class SlotTierState:
+    slot_id: int
+    kv_tier: str = "vram"
+    vram_bytes: int = 0
+    last_active_step: int = 0
+    is_idle: bool = False
+    kv_cache: Any = None
+
+
+class MemoryPressureWatchdog:
+    """QE_MEMP-style VRAM watchdog migrating cold/idle slots between 'vram' and 'pinned_ram'.
+
+    Monitors real CUDA VRAM headroom (or an injectable ``vram_probe_fn`` / tracked
+    slot footprint for deterministic 32 GB RTX 5090 and 22 GB Ada L4 enforcement),
+    automatically demotes cold/idle slots to ``kv_tier='pinned_ram'`` above
+    ``high_watermark``, throttles speculative draft width before OOM, and promotes
+    slots back to ``kv_tier='vram'`` when pressure recedes below ``low_watermark``.
+    """
+
+    def __init__(
+        self,
+        *,
+        total_vram_bytes: int | None = None,
+        base_vram_bytes: int = 0,
+        high_watermark: float = 0.85,
+        critical_watermark: float = 0.92,
+        low_watermark: float = 0.72,
+        high_pressure_width_cap: int = 2,
+        vram_probe_fn: Callable[[], tuple[int, int]] | None = None,
+        on_tier_change: Callable[[int, str, str], None] | None = None,
+    ) -> None:
+        if not (0.0 < float(low_watermark) < float(high_watermark) < float(critical_watermark) <= 1.0):
+            raise ValueError(
+                "watermarks must satisfy 0 < low_watermark < high_watermark < critical_watermark <= 1"
+            )
+        if total_vram_bytes is None:
+            if torch.cuda.is_available():
+                _, tot = torch.cuda.mem_get_info()
+                total_vram_bytes = int(tot)
+            else:
+                total_vram_bytes = 32 * (1024**3)
+        self.total_vram_bytes = max(1, int(total_vram_bytes))
+        self.base_vram_bytes = max(0, int(base_vram_bytes))
+        self.high_watermark = float(high_watermark)
+        self.critical_watermark = float(critical_watermark)
+        self.low_watermark = float(low_watermark)
+        self.high_pressure_width_cap = max(1, int(high_pressure_width_cap))
+        self._vram_probe_fn = vram_probe_fn
+        self._on_tier_change = on_tier_change
+
+        self._lock = threading.Lock()
+        self._slots: dict[int, SlotTierState] = {}
+        self.draft_width_cap: int | None = None
+        self.current_utilization: float = 0.0
+        self.current_used_bytes: int = 0
+        self.migrations_to_pinned_ram: int = 0
+        self.migrations_to_vram: int = 0
+        self.draft_throttle_events: int = 0
+        self.oom_preventions: int = 0
+
+    def register_slot(
+        self,
+        slot_id: int,
+        *,
+        vram_bytes: int = 0,
+        kv_tier: str = "vram",
+        kv_cache: Any = None,
+        step_index: int = 0,
+        is_idle: bool = False,
+    ) -> None:
+        if kv_tier not in ("vram", "pinned_ram"):
+            raise ValueError(f"kv_tier must be 'vram' or 'pinned_ram', got {kv_tier!r}")
+        with self._lock:
+            self._slots[int(slot_id)] = SlotTierState(
+                slot_id=int(slot_id),
+                kv_tier=kv_tier,
+                vram_bytes=max(0, int(vram_bytes)),
+                last_active_step=int(step_index),
+                is_idle=bool(is_idle),
+                kv_cache=kv_cache,
+            )
+
+    def update_slot(
+        self,
+        slot_id: int,
+        *,
+        vram_bytes: int | None = None,
+        step_index: int | None = None,
+        is_idle: bool | None = None,
+    ) -> None:
+        with self._lock:
+            rec = self._slots.get(int(slot_id))
+            if rec is None:
+                return
+            if vram_bytes is not None:
+                rec.vram_bytes = max(0, int(vram_bytes))
+            if step_index is not None:
+                rec.last_active_step = int(step_index)
+            if is_idle is not None:
+                rec.is_idle = bool(is_idle)
+
+    def unregister_slot(self, slot_id: int) -> None:
+        with self._lock:
+            self._slots.pop(int(slot_id), None)
+
+    def slot_tier(self, slot_id: int) -> str:
+        with self._lock:
+            rec = self._slots.get(int(slot_id))
+            return rec.kv_tier if rec is not None else "vram"
+
+    def _measure_vram(self) -> tuple[int, int]:
+        if self._vram_probe_fn is not None:
+            used, tot = self._vram_probe_fn()
+            return max(0, int(used)), max(1, int(tot))
+        if torch.cuda.is_available() and self.base_vram_bytes == 0 and not self._slots:
+            free_b, tot_b = torch.cuda.mem_get_info()
+            return max(0, int(tot_b) - int(free_b)), max(1, int(tot_b))
+        slot_vram = sum(s.vram_bytes for s in self._slots.values() if s.kv_tier == "vram")
+        return self.base_vram_bytes + slot_vram, self.total_vram_bytes
+
+    def _apply_slot_tier(self, rec: SlotTierState, new_tier: str) -> None:
+        old_tier = rec.kv_tier
+        if old_tier == new_tier:
+            return
+        if rec.kv_cache is not None:
+            migrate_kv_cache_tier(rec.kv_cache, new_tier)
+        rec.kv_tier = new_tier
+        if new_tier == "pinned_ram":
+            self.migrations_to_pinned_ram += 1
+        else:
+            self.migrations_to_vram += 1
+        if self._on_tier_change is not None:
+            self._on_tier_change(rec.slot_id, old_tier, new_tier)
+
+    def poll_and_adapt(self, step_index: int = 0) -> dict[str, Any]:
+        """Inspect VRAM pressure, migrate slots between vram/pinned_ram, and adjust draft width cap."""
+        del step_index
+        demoted: list[int] = []
+        promoted: list[int] = []
+        with self._lock:
+            used_b, tot_b = self._measure_vram()
+            self.total_vram_bytes = tot_b
+            util = float(used_b) / float(tot_b)
+
+            if util >= self.high_watermark:
+                # Prioritize idle slots first, then least-recently-active slots, then largest VRAM.
+                vram_candidates = sorted(
+                    (s for s in self._slots.values() if s.kv_tier == "vram"),
+                    key=lambda s: (0 if s.is_idle else 1, s.last_active_step, -s.vram_bytes, s.slot_id),
+                )
+                target_ratio = self.low_watermark + 0.5 * (self.high_watermark - self.low_watermark)
+                target_bytes = int(target_ratio * float(tot_b))
+                freed_this_poll = 0
+                for cand in vram_candidates:
+                    eff_used = max(0, used_b - freed_this_poll)
+                    if eff_used <= target_bytes:
+                        break
+                    self._apply_slot_tier(cand, "pinned_ram")
+                    demoted.append(cand.slot_id)
+                    freed_this_poll += cand.vram_bytes
+                    if self._vram_probe_fn is not None:
+                        used_b, tot_b = self._measure_vram()
+                        freed_this_poll = 0
+
+                if self._vram_probe_fn is None:
+                    used_b, tot_b = self._measure_vram()
+                else:
+                    used_b = max(0, used_b - freed_this_poll)
+                util = float(used_b) / float(tot_b)
+
+                if util >= self.critical_watermark:
+                    self.draft_width_cap = 1
+                    self.draft_throttle_events += 1
+                    self.oom_preventions += 1
+                elif util >= self.high_watermark:
+                    self.draft_width_cap = self.high_pressure_width_cap
+                    self.draft_throttle_events += 1
+                else:
+                    if demoted:
+                        self.oom_preventions += 1
+                    self.draft_width_cap = self.high_pressure_width_cap if demoted else None
+            elif util <= self.low_watermark:
+                self.draft_width_cap = None
+                # Promote hottest active pinned_ram slots back into VRAM while staying below high_watermark.
+                ram_candidates = sorted(
+                    (s for s in self._slots.values() if s.kv_tier == "pinned_ram"),
+                    key=lambda s: (0 if not s.is_idle else 1, -s.last_active_step, s.vram_bytes, s.slot_id),
+                )
+                max_bytes = int((self.high_watermark - 0.02) * float(tot_b))
+                added_this_poll = 0
+                for cand in ram_candidates:
+                    eff_used = used_b + added_this_poll
+                    if (eff_used + cand.vram_bytes) > max_bytes:
+                        continue
+                    self._apply_slot_tier(cand, "vram")
+                    promoted.append(cand.slot_id)
+                    added_this_poll += cand.vram_bytes
+                    if self._vram_probe_fn is not None:
+                        used_b, tot_b = self._measure_vram()
+                        added_this_poll = 0
+
+                if self._vram_probe_fn is None:
+                    used_b, tot_b = self._measure_vram()
+                else:
+                    used_b = used_b + added_this_poll
+                util = float(used_b) / float(tot_b)
+
+            self.current_used_bytes = used_b
+            self.current_utilization = util
+            return {
+                "used_bytes": used_b,
+                "total_bytes": tot_b,
+                "utilization": util,
+                "draft_width_cap": self.draft_width_cap,
+                "demoted_slots": demoted,
+                "promoted_slots": promoted,
+            }
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            vram_slots = sum(1 for s in self._slots.values() if s.kv_tier == "vram")
+            ram_slots = sum(1 for s in self._slots.values() if s.kv_tier == "pinned_ram")
+            return {
+                "total_vram_bytes": self.total_vram_bytes,
+                "current_used_bytes": self.current_used_bytes,
+                "current_utilization": self.current_utilization,
+                "high_watermark": self.high_watermark,
+                "critical_watermark": self.critical_watermark,
+                "low_watermark": self.low_watermark,
+                "draft_width_cap": self.draft_width_cap,
+                "vram_slots": vram_slots,
+                "pinned_ram_slots": ram_slots,
+                "migrations_to_pinned_ram": self.migrations_to_pinned_ram,
+                "migrations_to_vram": self.migrations_to_vram,
+                "draft_throttle_events": self.draft_throttle_events,
+                "oom_preventions": self.oom_preventions,
+            }
+
+
+# ---------------------------------------------------------------------------
+# ForeSpark Work-Conserving Joint Draft+Verify Continuous Batching Scheduler
+# ---------------------------------------------------------------------------
+
+
+class ForeSparkBatchScheduler(ContinuousBatchScheduler):
+    """ForeSpark B=64+ work-conserving joint chunked-prefill + ragged draft+verify scheduler.
+
+    Extends ContinuousBatchScheduler with:
+      - Work-conserving slot reuse across up to ``max_batch_size`` (64+) concurrent slots.
+      - Chunked prefill interleaved in the same ragged step as decode/verify (zero prefill stalls).
+      - EAGLE-4 dynamic width table (tree W=8..16 for B<=4, chain W=6/4/3 for B=5..16/17..64/65+,
+        automatic W=1 break-even fallback) + per-request ragged confidence-gated truncation.
+      - PDScope phase-aware prefill/decode selection and IsoMoE dual micro-batching for B >= 16.
+      - QE_MEMP-style MemoryPressureWatchdog for automatic vram <-> pinned_ram KV tier balancing.
+      - Dual batched telemetry (wall-clock total + summed stream tok/s, TTFT/ITL p50/p99).
+      - Zero-overhead structured output FSM logit masking (Mojo cpu_fsm_mask_logits + PyTorch fallback).
+    """
+
+    def __init__(
+        self,
+        *,
+        model: Any = None,
+        tokenizer: Any = None,
+        backend: Any | None = None,
+        make_kv_cache: Callable[[], Any] | None = None,
+        batch_step_fn: Callable[[list[_ActiveSlot], torch.Tensor], torch.Tensor] | None = None,
+        ragged_step_fn: Callable[[list[_ActiveSlot], list[list[int]], list[list[int]]], list[torch.Tensor]] | None = None,
+        draft_fn: Callable[[_ActiveSlot, int], tuple[Sequence[int], Sequence[float] | None]] | None = None,
+        max_batch_size: int = 64,
+        prefill_chunk_size: int = 256,
+        max_tokens_per_step: int = 2048,
+        enable_speculation: bool = True,
+        confidence_threshold: float = 0.50,
+        min_spec_width: int = 1,
+        eagle4_controller: Eagle4WidthController | None = None,
+        pdscope: PDScopeController | None = None,
+        isomoe: IsoMoEMicroBatcher | None = None,
+        isomoe_microbatch_hook: Callable[..., Any] | None = None,
+        is_offloaded: bool = False,
+        memory_watchdog: MemoryPressureWatchdog | None = None,
+        telemetry: BatchTelemetry | None = None,
+        slot_vram_bytes: int = 0,
+        prefix_cache: RadixPrefixCache | None = None,
+        basin: BasinAdmissionController | None = None,
+        auto_start: bool = True,
+    ) -> None:
+        super().__init__(
+            model=model,
+            tokenizer=tokenizer,
+            backend=backend,
+            make_kv_cache=make_kv_cache,
+            batch_step_fn=batch_step_fn,
+            max_batch_size=max_batch_size,
+            prefix_cache=prefix_cache,
+            basin=basin,
+            auto_start=auto_start,
+        )
+        self._ragged_step_fn = ragged_step_fn
+        self._draft_fn = draft_fn
+        self.prefill_chunk_size = max(1, int(prefill_chunk_size))
+        self.max_tokens_per_step = max(self.prefill_chunk_size, int(max_tokens_per_step))
+        self.enable_speculation = bool(enable_speculation)
+        self.confidence_threshold = float(confidence_threshold)
+        self.min_spec_width = max(1, int(min_spec_width))
+        self.eagle4 = eagle4_controller or Eagle4WidthController()
+        self.pdscope = pdscope or PDScopeController()
+        self.isomoe = isomoe or IsoMoEMicroBatcher(min_batch_size=self.pdscope.isomoe_min_batch)
+        self._isomoe_hook = isomoe_microbatch_hook
+        self.is_offloaded = bool(is_offloaded)
+        self.memory_watchdog = memory_watchdog or MemoryPressureWatchdog()
+        self.telemetry = telemetry or BatchTelemetry()
+        self._default_slot_vram_bytes = max(0, int(slot_vram_bytes))
+
+        self._free_slot_ids: list[int] = list(range(self.max_batch_size))
+        heapq.heapify(self._free_slot_ids)
+        self.slot_reuses: int = 0
+        self._allocated_once: set[int] = set()
+        self.chunked_prefill_steps: int = 0
+        self.mixed_prefill_decode_steps: int = 0
+        self.last_plan: Eagle4SpecPlan = Eagle4SpecPlan("greedy_m1", 1, 0, "init")
+        self.last_decision: PDScopeDecision = PDScopeDecision(
+            "decode_batched", False, False, 0, 0, 0
+        )
+
+    def _on_slot_submitted(self, slot: _ActiveSlot) -> None:
+        self.telemetry.on_request_submit(slot.req_id, len(slot.prompt_ids), now=slot.t_sent)
+
+    def _can_use_ragged_path(self) -> bool:
+        return bool(
+            self._ragged_step_fn is not None
+            or (self.backend is not None and hasattr(self.backend, "decode_batch_ragged"))
+        )
+
+    def _alloc_slot_id(self) -> int:
+        if self._free_slot_ids:
+            sid = heapq.heappop(self._free_slot_ids)
+            if sid in self._allocated_once:
+                self.slot_reuses += 1
+            else:
+                self._allocated_once.add(sid)
+            return sid
+        # Expand dynamically if max_batch_size > initial pool
+        sid = len(self._allocated_once)
+        self._allocated_once.add(sid)
+        return sid
+
+    def _release_slot_id(self, slot_id: int) -> None:
+        if slot_id >= 0:
+            heapq.heappush(self._free_slot_ids, int(slot_id))
+            self.memory_watchdog.unregister_slot(int(slot_id))
+            if self.backend is not None and hasattr(self.backend, "free_slot"):
+                try:
+                    self.backend.free_slot(int(slot_id))
+                except Exception:
+                    pass
+
+    def _admit_from_waiting(self) -> None:
+        single_stream_backend = (
+            self.backend is not None
+            and self._batch_step_fn is None
+            and not self._can_use_ragged_path()
+            and not hasattr(self.backend, "decode_batch")
+        )
+        effective_max_batch = 1 if single_stream_backend else self.max_batch_size
+
+        with self._lock:
+            n_try = len(self._waiting)
+            deferred_back: list[_ActiveSlot] = []
+            for _ in range(n_try):
+                if len(self._active) >= effective_max_batch:
+                    break
+                cand = self._waiting.popleft()
+                if cand.handle.is_cancelled:
+                    self.telemetry.on_request_complete(cand.req_id, completion_tokens=0)
+                    cand.handle._finish()
+                    continue
+
+                match = self.prefix_cache.match_prefix(
+                    cand.prompt_ids, cand.provenance, pin=False, record_stats=False
+                )
+                admitted = self.basin.try_admit(
+                    cand.req_id,
+                    prompt_tokens=len(cand.prompt_ids),
+                    max_new_tokens=cand.max_tokens,
+                    matched_prefix_tokens=match.matched_tokens,
+                )
+                if admitted:
+                    pinned = self.prefix_cache.match_prefix(
+                        cand.prompt_ids, cand.provenance, pin=True, record_stats=True
+                    )
+                    cand.matched_prefix_tokens = pinned.matched_tokens
+                    cand.pinned_leaf = pinned.leaf
+                    cand.t0 = time.perf_counter()
+                    cand.slot_id = self._alloc_slot_id()
+                    cand.last_active_step = self.total_steps
+                    self.memory_watchdog.register_slot(
+                        cand.slot_id,
+                        vram_bytes=self._default_slot_vram_bytes,
+                        kv_tier=cand.kv_tier,
+                        kv_cache=cand.kv_cache,
+                        step_index=self.total_steps,
+                        is_idle=False,
+                    )
+                    self._active.append(cand)
+                else:
+                    deferred_back.append(cand)
+
+            for cand in reversed(deferred_back):
+                self._waiting.appendleft(cand)
+
+    def _emit_token(self, slot: _ActiveSlot, next_id: int) -> bool:
+        prev_len = len(slot.generated_ids)
+        done = super()._emit_token(slot, next_id)
+        if len(slot.generated_ids) > prev_len:
+            self.telemetry.on_token_emitted(slot.req_id)
+            if slot.fsm is not None and hasattr(slot.fsm, "advance"):
+                slot.fsm.advance(next_id)
+        return done
+
+    def _finalize_slot(self, slot: _ActiveSlot, error: BaseException | None = None) -> None:
+        try:
+            self.telemetry.on_request_complete(
+                slot.req_id, completion_tokens=len(slot.generated_ids)
+            )
+            super()._finalize_slot(slot, error=error)
+        finally:
+            self._release_slot_id(slot.slot_id)
+            slot.slot_id = -1
+
+    def _sample_with_fsm(self, slot: _ActiveSlot, logits_1d: torch.Tensor) -> int:
+        l_use = logits_1d
+        if slot.fsm is not None and hasattr(slot.fsm, "allowed_bitset"):
+            bitset = slot.fsm.allowed_bitset(int(l_use.shape[-1]))
+            l_use = apply_fsm_logits_mask(l_use, bitset)
+        return _sample_next_token(l_use, slot.temperature, slot.top_p)
+
+    def _propose_for_slot(
+        self,
+        slot: _ActiveSlot,
+        plan: Eagle4SpecPlan,
+        active_slots: int,
+    ) -> list[int]:
+        if not self.enable_speculation or plan.max_verify_width <= 1:
+            return []
+        remaining_after_anchor = slot.max_tokens - len(slot.generated_ids) - 1
+        if remaining_after_anchor <= 0:
+            return []
+        max_draft = min(plan.max_draft_tokens, remaining_after_anchor)
+        if max_draft <= 0:
+            return []
+
+        if self._draft_fn is not None:
+            raw_drafts, raw_confs = self._draft_fn(slot, max_draft)
+            drafts = [int(t) for t in raw_drafts][:max_draft]
+            if not drafts:
+                return []
+            if raw_confs is None:
+                confs = [0.85] * len(drafts)
+            else:
+                confs = [float(c) for c in raw_confs][: len(drafts)]
+                if len(confs) < len(drafts):
+                    confs.extend([0.85] * (len(drafts) - len(confs)))
+        else:
+            history = slot.prompt_ids + slot.generated_ids
+            drafts = propose_suffix_draft(history, max_draft=max_draft)
+            if not drafts:
+                return []
+            confs = [0.90] * len(drafts)
+
+        keep_k = compute_ragged_draft_width(
+            confs,
+            active_slots=active_slots,
+            max_slots=self.max_batch_size,
+            base_verify_width=plan.max_verify_width,
+            confidence_threshold=self.confidence_threshold,
+            min_spec_width=self.min_spec_width,
+        )
+        return drafts[:keep_k]
+
+    def _verify_slot_logits(
+        self,
+        slot: _ActiveSlot,
+        logits_2d: torch.Tensor,
+        drafts: list[int],
+    ) -> tuple[int, int]:
+        """Losslessly verify draft tokens against [1 + K, V] target logits.
+
+        Returns ``(n_accepted, bonus_token_id)``.
+        """
+        k_draft = len(drafts)
+        vocab_size = int(logits_2d.shape[-1])
+        has_fsm = slot.fsm is not None and hasattr(slot.fsm, "allowed_bitset")
+        fsm_snap = slot.fsm.snapshot() if (has_fsm and hasattr(slot.fsm, "snapshot")) else None
+
+        n_accepted = 0
+        bonus_tok: int | None = None
+        greedy = slot.temperature <= 0.0
+
+        try:
+            for j in range(k_draft):
+                row = logits_2d[j]
+                if has_fsm:
+                    row = apply_fsm_logits_mask(row, slot.fsm.allowed_bitset(vocab_size))
+                if greedy:
+                    target_tok = int(torch.argmax(row, dim=-1).item())
+                    if target_tok == drafts[j]:
+                        n_accepted += 1
+                        if has_fsm and hasattr(slot.fsm, "advance"):
+                            slot.fsm.advance(drafts[j])
+                    else:
+                        bonus_tok = target_tok
+                        break
+                else:
+                    p_j = _logits_to_probs(row, slot.temperature, slot.top_p)
+                    r = float(torch.rand((), device=p_j.device).item())
+                    if r < float(p_j[drafts[j]].item()):
+                        n_accepted += 1
+                        if has_fsm and hasattr(slot.fsm, "advance"):
+                            slot.fsm.advance(drafts[j])
+                    else:
+                        residual = p_j.clone()
+                        residual[drafts[j]] = 0.0
+                        rem_sum = float(residual.sum().item())
+                        if rem_sum > 1e-12:
+                            residual = residual / rem_sum
+                            bonus_tok = int(torch.multinomial(residual, 1).item())
+                        else:
+                            bonus_tok = drafts[j]
+                        break
+
+            if bonus_tok is None:
+                row_last = logits_2d[k_draft]
+                if has_fsm:
+                    row_last = apply_fsm_logits_mask(row_last, slot.fsm.allowed_bitset(vocab_size))
+                bonus_tok = _sample_next_token(row_last, slot.temperature, slot.top_p)
+        finally:
+            if has_fsm and fsm_snap is not None and hasattr(slot.fsm, "restore"):
+                slot.fsm.restore(fsm_snap)
+
+        return n_accepted, int(bonus_tok)
+
+    def _exec_ragged_subset(
+        self,
+        slots: list[_ActiveSlot],
+        token_batches: list[list[int]],
+        pos_batches: list[list[int]],
+    ) -> list[torch.Tensor]:
+        if self._ragged_step_fn is not None:
+            with torch.no_grad():
+                return self._ragged_step_fn(slots, token_batches, pos_batches)
+        assert self.backend is not None and hasattr(self.backend, "decode_batch_ragged")
+        slot_ids = [s.slot_id for s in slots]
+        with torch.no_grad():
+            return self.backend.decode_batch_ragged(slot_ids, token_batches, pos_batches)
+
+    def step(self) -> int:
+        """Execute one ForeSpark work-conserving joint prefill + ragged verify/decode iteration."""
+        self.memory_watchdog.poll_and_adapt(step_index=self.total_steps)
+        if not self._can_use_ragged_path():
+            return super().step()
+
+        self._admit_from_waiting()
+        with self._lock:
+            active_snapshot = list(self._active)
+        if not active_snapshot:
+            return 0
+
+        self.total_steps += 1
+        self.peak_batch_size = max(self.peak_batch_size, len(active_snapshot))
+
+        finished: list[tuple[_ActiveSlot, BaseException | None]] = []
+        live_slots: list[_ActiveSlot] = []
+        for slot in active_snapshot:
+            if slot.handle.is_cancelled:
+                finished.append((slot, None))
+            else:
+                slot.kv_tier = self.memory_watchdog.slot_tier(slot.slot_id)
+                live_slots.append(slot)
+
+        if live_slots:
+            decode_slots = [s for s in live_slots if s.prefilled]
+            prefill_slots = [s for s in live_slots if not s.prefilled]
+            active_count = len(live_slots)
+
+            plan = self.eagle4.plan_for_batch(
+                max(1, len(decode_slots) if decode_slots else active_count),
+                pressure_width_cap=self.memory_watchdog.draft_width_cap,
+                step_index=self.total_steps,
+            )
+            self.last_plan = plan
+
+            step_slots: list[_ActiveSlot] = []
+            step_toks: list[list[int]] = []
+            step_pos: list[list[int]] = []
+            step_kinds: list[str] = []
+            step_drafts: list[list[int]] = []
+
+            token_budget = self.max_tokens_per_step
+            decode_tok_count = 0
+            prefill_tok_count = 0
+
+            # 1) Schedule all decode/verify slots first so decode ITL never stalls behind prefill.
+            for slot in decode_slots:
+                drafts = self._propose_for_slot(slot, plan, active_slots=active_count)
+                toks = [slot.last_token_id] + drafts
+                if len(toks) > token_budget and token_budget >= 1:
+                    drafts = drafts[: max(0, token_budget - 1)]
+                    toks = [slot.last_token_id] + drafts
+                pos_list = [slot.pos + j for j in range(len(toks))]
+                slot.last_verify_width = len(toks)
+                slot.verify_width_history.append(len(toks))
+                slot.last_active_step = self.total_steps
+                self.memory_watchdog.update_slot(slot.slot_id, step_index=self.total_steps, is_idle=False)
+
+                step_slots.append(slot)
+                step_toks.append(toks)
+                step_pos.append(pos_list)
+                step_kinds.append("verify" if drafts else "decode")
+                step_drafts.append(drafts)
+                decode_tok_count += len(toks)
+                token_budget = max(0, token_budget - len(toks))
+
+            # 2) Interleave chunked prefill slices in the exact same step (zero single-request stall).
+            for slot in prefill_slots:
+                rem = len(slot.prompt_ids) - slot.prefill_offset
+                if rem <= 0:
+                    slot.prefilled = True
+                    continue
+                if token_budget <= 0 and step_slots:
+                    break
+                take = min(rem, self.prefill_chunk_size, max(1, token_budget))
+                chunk = slot.prompt_ids[slot.prefill_offset : slot.prefill_offset + take]
+                pos_list = list(range(slot.prefill_offset, slot.prefill_offset + take))
+                slot.last_active_step = self.total_steps
+                self.memory_watchdog.update_slot(slot.slot_id, step_index=self.total_steps, is_idle=False)
+
+                step_slots.append(slot)
+                step_toks.append(chunk)
+                step_pos.append(pos_list)
+                step_kinds.append("prefill")
+                step_drafts.append([])
+                prefill_tok_count += take
+                token_budget = max(0, token_budget - take)
+
+            if prefill_tok_count > 0:
+                self.chunked_prefill_steps += 1
+                if decode_tok_count > 0:
+                    self.mixed_prefill_decode_steps += 1
+
+            decision = self.pdscope.select_phase(
+                prefill_tokens=prefill_tok_count,
+                decode_tokens=decode_tok_count,
+                decode_slots=len(decode_slots),
+                is_offloaded=self.is_offloaded,
+            )
+            self.last_decision = decision
+
+            if step_slots:
+                try:
+                    weights = [len(t) for t in step_toks]
+
+                    def _run_subset(indices: list[int]) -> list[torch.Tensor]:
+                        sub_s = [step_slots[i] for i in indices]
+                        sub_t = [step_toks[i] for i in indices]
+                        sub_p = [step_pos[i] for i in indices]
+                        return self._exec_ragged_subset(sub_s, sub_t, sub_p)
+
+                    logits_list = self.isomoe.execute(
+                        len(step_slots),
+                        _run_subset,
+                        weights=weights,
+                        enable_dual=decision.use_isomoe_microbatch,
+                        hook=self._isomoe_hook,
+                    )
+
+                    step_drafted_total = 0
+                    step_accepted_total = 0
+                    step_verify_widths: list[int] = []
+
+                    for i, slot in enumerate(step_slots):
+                        kind = step_kinds[i]
+                        lg_i = logits_list[i]
+                        if lg_i.ndim == 3:
+                            lg_i = lg_i[0]
+                        elif lg_i.ndim == 1:
+                            lg_i = lg_i.unsqueeze(0)
+
+                        if kind == "prefill":
+                            chunk_len = len(step_toks[i])
+                            slot.prefill_offset += chunk_len
+                            slot.pos = slot.prefill_offset
+                            if slot.prefill_offset >= len(slot.prompt_ids):
+                                slot.prefilled = True
+                                if self.backend is not None:
+                                    slot.kv_ratio = _backend_kv_ratio(self.backend)
+                                next_id = self._sample_with_fsm(slot, lg_i[-1])
+                                done = self._emit_token(slot, next_id)
+                                self.basin.on_step(slot.req_id, len(slot.generated_ids))
+                                if done:
+                                    finished.append((slot, None))
+                        elif kind == "decode":
+                            slot.pos += 1
+                            next_id = self._sample_with_fsm(slot, lg_i[-1])
+                            done = self._emit_token(slot, next_id)
+                            self.basin.on_step(slot.req_id, len(slot.generated_ids))
+                            step_verify_widths.append(1)
+                            if done:
+                                finished.append((slot, None))
+                        else:
+                            drafts = step_drafts[i]
+                            k_d = len(drafts)
+                            n_acc, bonus_tok = self._verify_slot_logits(slot, lg_i, drafts)
+                            new_seq_len = slot.pos + 1 + n_acc
+                            if self.backend is not None and hasattr(self.backend, "crop_slot"):
+                                self.backend.crop_slot(slot.slot_id, new_seq_len)
+                            slot.pos = new_seq_len
+
+                            step_drafted_total += k_d
+                            step_accepted_total += n_acc
+                            step_verify_widths.append(1 + k_d)
+
+                            emitted_seq = drafts[:n_acc] + [bonus_tok]
+                            done = False
+                            for tok in emitted_seq:
+                                done = self._emit_token(slot, tok)
+                                self.basin.on_step(slot.req_id, len(slot.generated_ids))
+                                if done:
+                                    break
+                            if done:
+                                finished.append((slot, None))
+
+                    if step_drafted_total > 0:
+                        self.eagle4.observe_verification(step_drafted_total, step_accepted_total)
+                    if step_verify_widths:
+                        self.telemetry.on_spec_step(
+                            step_drafted_total, step_accepted_total, step_verify_widths
+                        )
+                except BaseException as exc:
+                    for slot in step_slots:
+                        finished.append((slot, exc))
+
+        if finished:
+            finished_ids = {s.req_id for s, _ in finished}
+            with self._lock:
+                self._active = [s for s in self._active if s.req_id not in finished_ids]
+            for slot, err in finished:
+                self._finalize_slot(slot, error=err)
+
+        return len(active_snapshot)
+
+    def metrics_prometheus(self) -> str:
+        st = self.stats()
+        wd = st["memory_watchdog"]
+        extra = {
+            "mate_active_requests": float(st["active_requests"]),
+            "mate_waiting_requests": float(st["waiting_requests"]),
+            "mate_peak_batch_size": float(st["peak_batch_size"]),
+            "mate_vram_utilization": float(wd["current_utilization"]),
+            "mate_vram_slots": float(wd["vram_slots"]),
+            "mate_pinned_ram_slots": float(wd["pinned_ram_slots"]),
+            "mate_kv_migrations_to_pinned_ram_total": float(wd["migrations_to_pinned_ram"]),
+            "mate_kv_migrations_to_vram_total": float(wd["migrations_to_vram"]),
+        }
+        return self.telemetry.to_prometheus(extra_gauges=extra)
+
+    def stats(self) -> dict[str, Any]:
+        base = super().stats()
+        tel = self.telemetry.snapshot()
+        base.update(
+            {
+                "wall_clock_total_tok_s": tel["wall_clock_total_tok_s"],
+                "summed_stream_tok_s": tel["summed_stream_tok_s"],
+                "ttft_ms_p50": tel["ttft_ms_p50"],
+                "ttft_ms_p99": tel["ttft_ms_p99"],
+                "itl_ms_p50": tel["itl_ms_p50"],
+                "itl_ms_p99": tel["itl_ms_p99"],
+                "telemetry": tel,
+                "forespark": {
+                    "eagle4": self.eagle4.stats(),
+                    "last_topology": self.last_plan.topology,
+                    "last_base_width": self.last_plan.max_verify_width,
+                    "last_plan_reason": self.last_plan.reason,
+                    "prefill_chunk_size": self.prefill_chunk_size,
+                    "max_tokens_per_step": self.max_tokens_per_step,
+                    "chunked_prefill_steps": self.chunked_prefill_steps,
+                    "mixed_prefill_decode_steps": self.mixed_prefill_decode_steps,
+                    "slot_reuses": self.slot_reuses,
+                },
+                "pdscope": self.pdscope.stats(),
+                "isomoe": self.isomoe.stats(),
+                "memory_watchdog": self.memory_watchdog.stats(),
+            }
+        )
+        return base
+
+
 class MateEngine:
     """Production local inference engine with B=64 continuous batching, RR-Evict, Basin, and KV Provenance."""
 
@@ -1237,6 +2841,11 @@ class MateEngine:
         quant_bits: int = 4,
         kv_bits: int = 3,
         enable_continuous_batching: bool = True,
+        prefill_chunk_size: int = 256,
+        max_tokens_per_step: int = 2048,
+        enable_forespark_speculation: bool | None = None,
+        memory_watchdog: MemoryPressureWatchdog | None = None,
+        telemetry: BatchTelemetry | None = None,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -1275,12 +2884,26 @@ class MateEngine:
             max_active_sessions=max_batch_size,
             chunk_size=chunk_size,
         )
-        self.scheduler = ContinuousBatchScheduler(
+        self.telemetry = telemetry or BatchTelemetry()
+        self.memory_watchdog = memory_watchdog or MemoryPressureWatchdog()
+        self.pdscope = PDScopeController()
+        eff_spec = (
+            bool(enable_forespark_speculation)
+            if enable_forespark_speculation is not None
+            else (speculative is not None)
+        )
+        self.scheduler = ForeSparkBatchScheduler(
             model=model,
             tokenizer=tokenizer,
             backend=self.step_backend,
             make_kv_cache=self._make_kv_cache,
             max_batch_size=max_batch_size,
+            prefill_chunk_size=prefill_chunk_size,
+            max_tokens_per_step=max_tokens_per_step,
+            enable_speculation=eff_spec,
+            pdscope=self.pdscope,
+            memory_watchdog=self.memory_watchdog,
+            telemetry=self.telemetry,
             prefix_cache=self.prefix_cache,
             basin=self.basin,
             auto_start=True,
@@ -1413,6 +3036,7 @@ class MateEngine:
         tenant_id: str = "",
         adapter_id: str = "",
         session_id: str | None = None,
+        fsm: Any = None,
     ) -> Iterator[StreamChunk]:
         if isinstance(stop, str):
             stop_seqs = [stop] if stop else []
@@ -1481,6 +3105,7 @@ class MateEngine:
                 stop_seqs=stop_seqs,
                 provenance=prov,
                 session_id=session_id,
+                fsm=fsm,
             )
             try:
                 yield from req
@@ -1593,6 +3218,7 @@ class MateEngine:
         tenant_id: str = "",
         adapter_id: str = "",
         session_id: str | None = None,
+        fsm: Any = None,
     ) -> dict[str, Any]:
         parts: list[str] = []
         last: StreamChunk | None = None
@@ -1605,6 +3231,7 @@ class MateEngine:
             tenant_id=tenant_id,
             adapter_id=adapter_id,
             session_id=session_id,
+            fsm=fsm,
         ):
             if chunk.text:
                 parts.append(chunk.text)
@@ -1632,6 +3259,7 @@ class MateEngine:
         tenant_id: str = "",
         adapter_id: str = "",
         session_id: str | None = None,
+        fsm: Any = None,
     ) -> Iterator[StreamChunk]:
         prompt = self.format_chat(messages)
         yield from self.stream_generate(
@@ -1643,6 +3271,7 @@ class MateEngine:
             tenant_id=tenant_id,
             adapter_id=adapter_id,
             session_id=session_id,
+            fsm=fsm,
         )
 
     def chat(
@@ -1656,6 +3285,7 @@ class MateEngine:
         tenant_id: str = "",
         adapter_id: str = "",
         session_id: str | None = None,
+        fsm: Any = None,
     ) -> dict[str, Any]:
         prompt = self.format_chat(messages)
         return self.generate(
@@ -1667,10 +3297,16 @@ class MateEngine:
             tenant_id=tenant_id,
             adapter_id=adapter_id,
             session_id=session_id,
+            fsm=fsm,
         )
 
     def stats(self) -> dict[str, Any]:
         return self.scheduler.stats()
+
+    def metrics_prometheus(self) -> str:
+        if hasattr(self.scheduler, "metrics_prometheus"):
+            return self.scheduler.metrics_prometheus()
+        return self.telemetry.to_prometheus()
 
     def close(self) -> None:
         self.scheduler.stop()
@@ -1716,6 +3352,21 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self._send_cors_headers()
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_text(
+        self,
+        status: int,
+        text: str,
+        content_type: str = "text/plain; version=0.0.4; charset=utf-8",
+    ) -> None:
+        body = text.encode("utf-8")
+        self.send_response(status)
+        self._send_cors_headers()
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
         self.end_headers()
@@ -1770,6 +3421,9 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
         engine = self.server.engine
         if path == "/health":
             self._send_json(200, {"status": "ok", "model": engine.model_name, "backend": "mate"})
+            return
+        if path == "/metrics":
+            self._send_text(200, engine.metrics_prometheus())
             return
         if path == "/v1/stats":
             self._send_json(200, engine.stats())

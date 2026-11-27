@@ -1,14 +1,18 @@
-"""CUDA-Graph-safe hybrid single-stream decode runner for modern 2026 architectures.
+"""CUDA-Graph-safe hybrid single-stream decode runner for frontier 2026 architectures.
 
 Supports:
   1. Qwen3.5 / Qwen3.8 hybrid Gated DeltaNet + Gated Full Attention
-     (e.g., ``Qwen/Qwen3.8-27B``, ``Qwen/Qwen3.5-9B`` via ``Qwen3_5ForCausalLM``)
-     with fused ``mate_cuda_causal_conv1d_update`` + ``mate_cuda_gdn_decode_step``,
-     ``FusedTrellisProjection``, partial RoPE, and E8 v3 or FP16 full-attention KV.
-  2. Gemma 4 Unified hybrid Sliding + Global Attention
-     (e.g., ``google/gemma-4-12B-it`` via ``Gemma4UnifiedForCausalLM``)
-     with heterogeneous head dims (256 sliding / 512 global), ``k_eq_v``,
-     scale-less ``v_norm``, ``layer_scalar``, and ``final_logit_softcapping``.
+     (Qwen3.8-27B, Qwen3.5-9B) with fused causal_conv1d + GDN decode, TreeWY
+     single-pass tree verify, BF16-SR / H2-FP8 state precision, and screened LM-head.
+  2. Gemma 4 Unified hybrid Sliding + Global Attention with heterogeneous head dims,
+     k_eq_v, scale-less v_norm, layer_scalar, and final_logit_softcapping.
+  3. Inkling-2-Mini 48-visit looped MoE with Block Attention Residuals, 4x rank-64
+     strict non-FMA cross-pass controllers, no-RoPE d_rel relative bias, 4-tap
+     dynamic causal conv, SiTU MoE, and single-stream CUDA Graphs for M in {1,2,4,6,8}.
+  4. Qwen3.8-Flash-Next (GDN + QSA HyTopK sparse R4KV + HYPER_GR4 + MoE + NGQ2 PLE
+     + strictly-lossless 3-tier Doorbell offload).
+  5. Hy4-Flash & DeepSeek-V4.1 (HYPER_IHC4 / HYPER_MEGA_MHC + MLA IndexPool / CSA2
+     FP4 latent KV + LatentMoE + NGQ2 Engram prefetch).
 """
 from __future__ import annotations
 
@@ -17,13 +21,14 @@ import math
 import os
 import time
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from . import cuda_ext
+from ._hadamard import _fwht_torch_subspace
 from ._hf_utils import (
     _apply_partial_rope,
     _apply_partial_rope_single,
@@ -36,30 +41,104 @@ from ._hf_utils import (
 )
 from ._protocols import EngineStepBackend, SpeculatorProtocol
 from .cuda_ext._ops_gdn import (
+    GDN_STATE_BF16_SR,
+    GDN_STATE_FP32,
+    GDN_STATE_H2_FP8,
     conv1d_gdn_ab_decode_step_fwht_i8,
+    conv1d_ring_commit,
+    conv1d_ring_verify_rollback,
+    gdn_decode_step_h2fp8,
     gdn_replay_fold_h2_fp8,
     gdn_state_from_h2_fp8,
     gdn_state_to_h2_fp8,
     gdn_tree_verify_fwht_i8,
     gdn_tree_verify_ref,
+    gdn_treewy_commit,
+    gdn_treewy_verify,
     has_conv1d_gdn_ab_decode_step_fwht_i8,
     precompute_ab_rot_i8,
 )
+from .cuda_ext._ops_gemv import (
+    build_screened_head_index,
+    has_screened_head_ops,
+    screened_head_argmax_i8,
+    screened_head_topk_i8,
+)
+from .cuda_ext._ops_hyper import (
+    HYPER_GR4,
+    HYPER_IHC4,
+    HYPER_INKLING_CTRL,
+    HYPER_MEGA_MHC,
+    hyper_gr4,
+    hyper_ihc4,
+    hyper_mega_mhc,
+    inkling_block_attn_res,
+    inkling_ctrl,
+)
+from .cuda_ext._ops_kv import (
+    inkling_dyn_conv4,
+    r4kv_inkling_decode_attn,
+    r4kv_multiq_tree_verify,
+)
+from .cuda_ext._ops_moe import (
+    grouped_moe_trellis_i8,
+    latent_moe_trellis_i8,
+    moe_activation_mul,
+    moe_route_topk,
+)
+from .cuda_ext._ops_sparse_kv import (
+    CSA2_FULL,
+    CSA2_REINDEX,
+    CSA2_REUSE,
+)
+from .engram import EngramPrefetchEngine, PrefetchHandle
 from .fused_proj import FusedTrellisProjection
 from .linear import TrellisLinear, maybe_pack_fp16_tile_scales
+from .moe import TrellisMoEBlock
+from .offload_engine import DoorbellOffloadEngine
+from .sparse_kv import MLALatentFP4Cache, SparseR4KVCache
 from .static_kv import StaticE8KVCache, StaticFP16KVCache, StaticR4KVCache
+
+_CAPTURE_M_WIDTHS: tuple[int, ...] = (1, 2, 4, 6, 8)
+_INKLING_DEFAULT_QK_L2_CLIP: float = 22.627416997969522
 
 
 @dataclass
 class LoopExecutionConfig:
-    """Thin looped-transformer execution config (Inkling-2-Mini / Ouro / Huginn)."""
+    """Looped-transformer execution config (Inkling-2-Mini / Ouro / Huginn)."""
 
     loop_start: int = 0
     loop_end: int = 0
     num_loops: int = 1
+    gate_rank: int = 64
+    block_size: int = 6
     use_d_rel: bool = False
+    d_rel: int = 0
+    rel_extent: int = 1024
+    rel_l2_clip: float = 8.0
+    qk_l2_clip: float = 0.0
+    log_scale_n_floor: int = 0
+    log_scale_alpha: float = 0.0
+    no_rope: bool = False
     use_sconv: bool = False
+    use_dyn_conv4: bool = False
     residual_quant_loop_kv: bool = False
+
+    @property
+    def core_start(self) -> int:
+        return self.loop_start
+
+    @property
+    def core_end(self) -> int:
+        return self.loop_end
+
+    @property
+    def num_passes(self) -> int:
+        return self.num_loops
+
+    def total_visits(self, num_layers: int) -> int:
+        core_len = max(0, self.loop_end - self.loop_start)
+        return self.loop_start + core_len * self.num_loops + max(0, num_layers - self.loop_end)
 
     @classmethod
     def from_model_config(
@@ -74,29 +153,61 @@ class LoopExecutionConfig:
         if isinstance(raw, cls):
             return raw
         if isinstance(raw, dict):
-            num_loops = int(raw.get("num_loops", raw.get("loops", 1)))
+            num_loops = int(raw.get("num_passes", raw.get("num_loops", raw.get("loops", 1))))
             if num_loops <= 1:
                 return None
-            l_start = int(raw.get("loop_start", raw.get("start_layer", 0)))
-            l_end = int(raw.get("loop_end", raw.get("end_layer", num_layers)))
+            l_start = int(raw.get("core_start", raw.get("loop_start", raw.get("start_layer", 0))))
+            l_end = int(raw.get("core_end", raw.get("loop_end", raw.get("end_layer", num_layers))))
+            raw_d_rel = raw.get("d_rel", 0)
+            if isinstance(raw_d_rel, bool):
+                d_rel_dim = 0
+                use_d_rel = bool(raw.get("use_d_rel", raw_d_rel))
+            else:
+                d_rel_dim = int(raw_d_rel)
+                use_d_rel = bool(raw.get("use_d_rel", d_rel_dim > 0))
+            default_no_rope = d_rel_dim > 0
             return cls(
                 loop_start=max(0, min(l_start, num_layers)),
                 loop_end=max(l_start, min(l_end, num_layers)),
                 num_loops=num_loops,
-                use_d_rel=bool(raw.get("use_d_rel", raw.get("d_rel", False))),
+                gate_rank=int(raw.get("gate_rank", 64)),
+                block_size=int(raw.get("block_size", 6)),
+                use_d_rel=use_d_rel,
+                d_rel=d_rel_dim,
+                rel_extent=int(raw.get("rel_extent", 1024)),
+                rel_l2_clip=float(raw.get("rel_l2_clip", 8.0)),
+                qk_l2_clip=float(raw.get("qk_l2_clip", _INKLING_DEFAULT_QK_L2_CLIP if d_rel_dim > 0 else 0.0)),
+                log_scale_n_floor=int(raw.get("log_scale_n_floor", 8192 if d_rel_dim > 0 else 0)),
+                log_scale_alpha=float(raw.get("log_scale_alpha", 0.1 if d_rel_dim > 0 else 0.0)),
+                no_rope=bool(raw.get("no_rope", default_no_rope)),
                 use_sconv=bool(raw.get("use_sconv", raw.get("sconv", False))),
+                use_dyn_conv4=bool(raw.get("use_dyn_conv4", raw.get("dyn_conv4", False))),
                 residual_quant_loop_kv=bool(raw.get("residual_quant_loop_kv", False)),
             )
-        num_loops_attr = getattr(cfg, "num_loops", getattr(cfg, "num_recurrent_steps", 1))
+        num_loops_attr = getattr(
+            cfg, "num_passes", getattr(cfg, "num_loops", getattr(cfg, "num_recurrent_steps", 1))
+        )
         if isinstance(num_loops_attr, int) and num_loops_attr > 1:
-            l_start = int(getattr(cfg, "loop_start", 0))
-            l_end = int(getattr(cfg, "loop_end", num_layers))
+            l_start = int(getattr(cfg, "core_start", getattr(cfg, "loop_start", 0)))
+            l_end = int(getattr(cfg, "core_end", getattr(cfg, "loop_end", num_layers)))
+            d_rel_attr = getattr(cfg, "d_rel", 0)
+            d_rel_dim = 0 if isinstance(d_rel_attr, bool) else int(d_rel_attr)
             return cls(
                 loop_start=max(0, min(l_start, num_layers)),
                 loop_end=max(l_start, min(l_end, num_layers)),
                 num_loops=num_loops_attr,
-                use_d_rel=bool(getattr(cfg, "use_d_rel", False)),
+                gate_rank=int(getattr(cfg, "gate_rank", 64)),
+                block_size=int(getattr(cfg, "block_size", 6)),
+                use_d_rel=bool(getattr(cfg, "use_d_rel", d_rel_dim > 0)),
+                d_rel=d_rel_dim,
+                rel_extent=int(getattr(cfg, "rel_extent", 1024)),
+                rel_l2_clip=float(getattr(cfg, "rel_l2_clip", 8.0)),
+                qk_l2_clip=float(getattr(cfg, "qk_l2_clip", _INKLING_DEFAULT_QK_L2_CLIP if d_rel_dim > 0 else 0.0)),
+                log_scale_n_floor=int(getattr(cfg, "log_scale_n_floor", 8192 if d_rel_dim > 0 else 0)),
+                log_scale_alpha=float(getattr(cfg, "log_scale_alpha", 0.1 if d_rel_dim > 0 else 0.0)),
+                no_rope=bool(getattr(cfg, "no_rope", d_rel_dim > 0)),
                 use_sconv=bool(getattr(cfg, "use_sconv", False)),
+                use_dyn_conv4=bool(getattr(cfg, "use_dyn_conv4", False)),
                 residual_quant_loop_kv=bool(getattr(cfg, "residual_quant_loop_kv", False)),
             )
         return None
@@ -106,7 +217,6 @@ def _residual_quant_2b_delta(base_kv: torch.Tensor, cur_kv: torch.Tensor) -> tor
     """2-bit symmetric inter-loop ResidualQuant delta compression: base + Q2(cur - base)."""
     delta = (cur_kv - base_kv).to(torch.float32)
     scale = delta.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 1.5
-    # 4 symmetric levels {-1.5, -0.5, +0.5, +1.5}
     q = torch.round((delta / scale) - 0.5).clamp(-2.0, 1.0) + 0.5
     return (base_kv.to(torch.float32) + q * scale).to(cur_kv.dtype)
 
@@ -144,8 +254,15 @@ def _ancestor_mask_to_tree_info(
     return tree_mask, parent_idx, depths
 
 
+def _bool_tree_mask_to_bitmask(tree_mask: torch.Tensor) -> torch.Tensor:
+    """Pack a [M, M] boolean ancestor mask into a [M] int32 bitmask tensor."""
+    m = int(tree_mask.shape[0])
+    shifts = torch.arange(m, device=tree_mask.device, dtype=torch.int32).unsqueeze(0)
+    return (tree_mask.to(torch.int32) << shifts).sum(dim=-1).to(torch.int32).contiguous()
+
+
 def is_hybrid_supported_model(model: Any) -> bool:
-    """Return True for Qwen3.5/3.8 (GDN), Gemma4Unified, or Inkling-2-Mini looped models."""
+    """Return True for Qwen3.5/3.8, Gemma4Unified, Inkling-2-Mini, Hy4-Flash, or DeepSeek-V4.1."""
     if model is None:
         return False
     try:
@@ -156,15 +273,410 @@ def is_hybrid_supported_model(model: Any) -> bool:
     if not layers:
         return False
     mtype = str(getattr(cfg, "model_type", "")).lower()
-    if any(k in mtype for k in ("qwen3_5", "gemma4", "inkling", "ouro", "huginn")):
+    if any(
+        k in mtype
+        for k in (
+            "qwen3_5",
+            "qwen3_8",
+            "flash_next",
+            "gemma4",
+            "inkling",
+            "ouro",
+            "huginn",
+            "hy4",
+            "deepseek",
+        )
+    ):
         return True
     if getattr(cfg, "loop_config", None) is not None:
         return True
-    num_loops = getattr(cfg, "num_loops", 1)
+    num_loops = getattr(cfg, "num_passes", getattr(cfg, "num_loops", 1))
     if isinstance(num_loops, int) and num_loops > 1:
         return True
     first = layers[0]
-    return hasattr(first, "linear_attn") or hasattr(first, "layer_scalar") or hasattr(first, "sconv")
+    return any(
+        hasattr(first, attr)
+        for attr in (
+            "linear_attn",
+            "layer_scalar",
+            "sconv",
+            "attn_hyper",
+            "mlp_hyper",
+            "block_attn_res",
+            "cross_pass_ctrl",
+            "moe",
+        )
+    )
+
+
+def _apply_optional_proj(
+    x: torch.Tensor,
+    proj: Callable[[torch.Tensor], torch.Tensor] | nn.Module | torch.Tensor | None,
+) -> torch.Tensor:
+    if proj is None:
+        return x
+    if isinstance(proj, torch.Tensor):
+        w = proj.to(device=x.device, dtype=x.dtype)
+        return F.linear(x, w)
+    return proj(x)
+
+
+def _fwht_quantize_i8_cpu(
+    x: torch.Tensor,
+    signs_in: torch.Tensor,
+    padded_in: int,
+    subspace_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Signed FWHT + per-subspace symmetric INT8 quantization on CPU/GPU."""
+    orig_prefix = x.shape[:-1]
+    x_2d = x.to(torch.float32).reshape(-1, x.shape[-1])
+    m, d = int(x_2d.shape[0]), int(x_2d.shape[1])
+    pad = int(padded_in)
+    sub = int(subspace_dim)
+    if pad > d:
+        x_2d = F.pad(x_2d, (0, pad - d))
+    signs = signs_in.reshape(-1)[:pad].to(device=x.device, dtype=torch.float32)
+    x_rot = _fwht_torch_subspace(x_2d, signs, sub, inverse=False)
+    n_groups = pad // sub
+    xg = x_rot.reshape(m, n_groups, sub)
+    amax = xg.abs().amax(dim=-1, keepdim=True)
+    active = amax > 1e-8
+    scales = torch.where(active, amax / 127.0, torch.ones_like(amax))
+    inv = torch.where(active, 127.0 / amax.clamp(min=1e-8), torch.zeros_like(amax))
+    q = torch.round(xg * inv).clamp(-127.0, 127.0).to(torch.int8).reshape(*orig_prefix, pad)
+    return q.contiguous(), scales.squeeze(-1).reshape(*orig_prefix, n_groups).contiguous()
+
+
+@dataclass
+class _MoEBlockSpec:
+    layer_idx: int
+    raw_moe: nn.Module
+    router: nn.Module
+    num_experts: int
+    top_k: int
+    act_kind: int = 0
+    gate_cap: float = 4.0
+    up_cap: float = 25.0
+    routing_mode: int = 0
+    router_bias: torch.Tensor | None = None
+    route_scale: float = 1.0
+    renorm: bool = True
+    shared_expert: nn.Module | None = None
+    shared_expert_gate: nn.Module | None = None
+    latent_pre_proj: nn.Module | torch.Tensor | None = None
+    latent_post_proj: nn.Module | torch.Tensor | None = None
+    route_on_latent: bool = False
+    offload_engine: DoorbellOffloadEngine | None = None
+    offload_layer_id: int = 0
+    trellis_slabs: dict[str, Any] | None = None
+    slot_table: torch.Tensor | None = None
+    slot_bits: torch.Tensor | None = None
+    mixed_slot_table: bool = False
+    deterministic_psr: bool = True
+    routed_experts: Sequence[nn.Module] | None = None
+    input_signs_in: torch.Tensor | None = None
+
+
+@dataclass
+class _HyperResSpec:
+    mode: int
+    num_branches: int = 4
+    eps: float = 1e-6
+    weight_offset: float = 0.0
+    combine_after_update: bool = True
+    # HYPER_GR4
+    w_down: torch.Tensor | None = None
+    w_up: torch.Tensor | None = None
+    b_pre: torch.Tensor | None = None
+    b_post: torch.Tensor | None = None
+    b_res: torch.Tensor | None = None
+    alpha_scales: torch.Tensor | None = None
+    gate_act: int = 2
+    # HYPER_IHC4
+    phi_width: torch.Tensor | None = None
+    phi_pre: torch.Tensor | None = None
+    phi_post: torch.Tensor | None = None
+    b_width: torch.Tensor | None = None
+    sinkhorn_iters: int = 20
+    sinkhorn_eps: float = 1e-6
+    convex_pre: bool = True
+    # HYPER_MEGA_MHC
+    phi_all: torch.Tensor | None = None
+    phi_rms_weight: torch.Tensor | None = None
+    # HYPER_INKLING_CTRL (Block Attn Res + 4x rank-64 strict non-FMA controllers)
+    q_proj: torch.Tensor | None = None
+    key_norm_weight: torch.Tensor | None = None
+    attn_scale: float = 1.0
+    block_size: int = 6
+    w_f_down: torch.Tensor | None = None
+    w_f_up: torch.Tensor | None = None
+    w_g_down: torch.Tensor | None = None
+    w_g_up: torch.Tensor | None = None
+    b_f_down: torch.Tensor | None = None
+    b_f_up: torch.Tensor | None = None
+    b_g_down: torch.Tensor | None = None
+    b_g_up: torch.Tensor | None = None
+    gate_rank: int = 64
+
+
+def _resolve_hyper_mode(raw_mode: Any) -> int:
+    if isinstance(raw_mode, int):
+        return raw_mode
+    s = str(raw_mode).strip().lower()
+    mapping = {
+        "gr4": HYPER_GR4,
+        "hyper_gr4": HYPER_GR4,
+        "ihc4": HYPER_IHC4,
+        "hyper_ihc4": HYPER_IHC4,
+        "mega_mhc": HYPER_MEGA_MHC,
+        "hyper_mega_mhc": HYPER_MEGA_MHC,
+        "mhc": HYPER_MEGA_MHC,
+        "inkling": HYPER_INKLING_CTRL,
+        "inkling_ctrl": HYPER_INKLING_CTRL,
+        "hyper_inkling_ctrl": HYPER_INKLING_CTRL,
+    }
+    if s in mapping:
+        return mapping[s]
+    raise ValueError(f"unsupported hyper_res mode: {raw_mode!r}")
+
+
+def _to_dev_opt(t: Any, device: torch.device, dtype: torch.dtype | None = None) -> torch.Tensor | None:
+    if not isinstance(t, torch.Tensor):
+        return None
+    if dtype is None:
+        return t.detach().to(device=device).contiguous()
+    return t.detach().to(device=device, dtype=dtype).contiguous()
+
+
+def _parse_csa2_mode(val: Any) -> int:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return int(val)
+    if isinstance(val, str):
+        key = val.strip().lower()
+        mapping = {
+            "none": CSA2_FULL,
+            "dense": CSA2_FULL,
+            "full": CSA2_FULL,
+            "reindex": CSA2_REINDEX,
+            "hytopk": CSA2_REINDEX,
+            "indexpool": CSA2_REINDEX,
+            "csa2": CSA2_REINDEX,
+            "reuse": CSA2_REUSE,
+        }
+        if key in mapping:
+            return mapping[key]
+        return int(key)
+    return CSA2_REINDEX
+
+
+def _extract_hyper_spec(
+    mod: Any,
+    device: torch.device,
+    dtype: torch.dtype,
+    default_block_size: int = 6,
+    default_gate_rank: int = 64,
+) -> _HyperResSpec | None:
+    if mod is None:
+        return None
+    if isinstance(mod, _HyperResSpec):
+        return mod
+    raw_mode = getattr(mod, "mode", getattr(mod, "hyper_mode", None))
+    if raw_mode is None:
+        if hasattr(mod, "w_down") and hasattr(mod, "w_up"):
+            raw_mode = HYPER_GR4
+        elif hasattr(mod, "phi_width") and hasattr(mod, "phi_pre"):
+            raw_mode = HYPER_IHC4
+        elif hasattr(mod, "phi_all"):
+            raw_mode = HYPER_MEGA_MHC
+        elif hasattr(mod, "w_f_down") or hasattr(mod, "q_proj"):
+            raw_mode = HYPER_INKLING_CTRL
+        else:
+            return None
+    mode = _resolve_hyper_mode(raw_mode)
+    eps = float(getattr(mod, "eps", 1e-6))
+    w_off = float(getattr(mod, "weight_offset", 0.0))
+    combine_after = bool(getattr(mod, "combine_after_update", True))
+
+    if mode == HYPER_GR4:
+        b_pre = _to_dev_opt(getattr(mod, "b_pre", None), device)
+        n_br = int(getattr(mod, "num_branches", b_pre.numel() if b_pre is not None else 4))
+        return _HyperResSpec(
+            mode=HYPER_GR4,
+            num_branches=n_br,
+            eps=eps,
+            weight_offset=w_off,
+            combine_after_update=combine_after,
+            w_down=_to_dev_opt(getattr(mod, "w_down", None), device, dtype),
+            w_up=_to_dev_opt(getattr(mod, "w_up", None), device, dtype),
+            b_pre=_to_dev_opt(getattr(mod, "b_pre", None), device, torch.float32),
+            b_post=_to_dev_opt(getattr(mod, "b_post", None), device, torch.float32),
+            b_res=_to_dev_opt(getattr(mod, "b_res", None), device, torch.float32),
+            alpha_scales=_to_dev_opt(getattr(mod, "alpha_scales", None), device, torch.float32),
+            gate_act=int(getattr(mod, "gate_act", 2)),
+        )
+    if mode == HYPER_IHC4:
+        b_pre = _to_dev_opt(getattr(mod, "b_pre", None), device)
+        n_br = int(getattr(mod, "num_branches", b_pre.numel() if b_pre is not None else 4))
+        return _HyperResSpec(
+            mode=HYPER_IHC4,
+            num_branches=n_br,
+            eps=eps,
+            weight_offset=w_off,
+            combine_after_update=combine_after,
+            phi_width=_to_dev_opt(getattr(mod, "phi_width", None), device, dtype),
+            phi_pre=_to_dev_opt(getattr(mod, "phi_pre", None), device, dtype),
+            phi_post=_to_dev_opt(getattr(mod, "phi_post", None), device, dtype),
+            b_width=_to_dev_opt(getattr(mod, "b_width", None), device, torch.float32),
+            b_pre=_to_dev_opt(getattr(mod, "b_pre", None), device, torch.float32),
+            b_post=_to_dev_opt(getattr(mod, "b_post", None), device, torch.float32),
+            alpha_scales=_to_dev_opt(getattr(mod, "alpha_scales", None), device, torch.float32),
+            sinkhorn_iters=int(getattr(mod, "sinkhorn_iters", 20)),
+            sinkhorn_eps=float(getattr(mod, "sinkhorn_eps", 1e-6)),
+            convex_pre=bool(getattr(mod, "convex_pre", True)),
+        )
+    if mode == HYPER_MEGA_MHC:
+        b_pre = _to_dev_opt(getattr(mod, "b_pre", None), device)
+        n_br = int(getattr(mod, "num_branches", b_pre.numel() if b_pre is not None else 4))
+        return _HyperResSpec(
+            mode=HYPER_MEGA_MHC,
+            num_branches=n_br,
+            eps=eps,
+            weight_offset=w_off,
+            combine_after_update=combine_after,
+            phi_all=_to_dev_opt(getattr(mod, "phi_all", None), device, dtype),
+            b_pre=_to_dev_opt(getattr(mod, "b_pre", None), device, torch.float32),
+            b_post=_to_dev_opt(getattr(mod, "b_post", None), device, torch.float32),
+            b_res=_to_dev_opt(getattr(mod, "b_res", None), device, torch.float32),
+            alpha_scales=_to_dev_opt(getattr(mod, "alpha_scales", None), device, torch.float32),
+            phi_rms_weight=_to_dev_opt(getattr(mod, "phi_rms_weight", None), device, torch.float32),
+            sinkhorn_iters=int(getattr(mod, "sinkhorn_iters", 20)),
+            sinkhorn_eps=float(getattr(mod, "sinkhorn_eps", 1e-6)),
+        )
+    return _HyperResSpec(
+        mode=HYPER_INKLING_CTRL,
+        num_branches=1,
+        eps=eps,
+        weight_offset=w_off,
+        q_proj=_to_dev_opt(getattr(mod, "q_proj", None), device, torch.float32),
+        key_norm_weight=_to_dev_opt(getattr(mod, "key_norm_weight", None), device, torch.float32),
+        attn_scale=float(getattr(mod, "attn_scale", 1.0)),
+        block_size=int(getattr(mod, "block_size", default_block_size)),
+        w_f_down=_to_dev_opt(getattr(mod, "w_f_down", None), device, torch.float32),
+        w_f_up=_to_dev_opt(getattr(mod, "w_f_up", None), device, torch.float32),
+        w_g_down=_to_dev_opt(getattr(mod, "w_g_down", None), device, torch.float32),
+        w_g_up=_to_dev_opt(getattr(mod, "w_g_up", None), device, torch.float32),
+        b_f_down=_to_dev_opt(getattr(mod, "b_f_down", None), device, torch.float32),
+        b_f_up=_to_dev_opt(getattr(mod, "b_f_up", None), device, torch.float32),
+        b_g_down=_to_dev_opt(getattr(mod, "b_g_down", None), device, torch.float32),
+        b_g_up=_to_dev_opt(getattr(mod, "b_g_up", None), device, torch.float32),
+        gate_rank=int(getattr(mod, "gate_rank", default_gate_rank)),
+    )
+
+
+def _extract_moe_spec(
+    layer: Any,
+    layer_idx: int,
+    device: torch.device,
+    offload_engine: DoorbellOffloadEngine | None = None,
+) -> _MoEBlockSpec | None:
+    mlp = (
+        getattr(layer, "moe", None)
+        or getattr(layer, "block_sparse_moe", None)
+        or getattr(layer, "mlp", None)
+    )
+    if mlp is None:
+        return None
+    is_trellis_moe = isinstance(mlp, TrellisMoEBlock)
+    router = getattr(mlp, "router", None) or getattr(mlp, "gate", None)
+    experts = getattr(mlp, "routed_experts", None) or getattr(mlp, "experts", None)
+    has_slabs = getattr(mlp, "trellis_slabs", None) is not None
+    if not is_trellis_moe and (router is None or (experts is None and not has_slabs)):
+        return None
+    assert router is not None
+
+    num_experts = int(getattr(mlp, "num_experts", getattr(router, "out_features", len(experts) if experts else 0)))
+    top_k = int(getattr(mlp, "top_k", getattr(mlp, "num_experts_per_tok", 2)))
+
+    raw_act = getattr(mlp, "act_kind", None)
+    if raw_act is None:
+        act_name = str(getattr(mlp, "act_type", getattr(mlp, "hidden_act", "silu"))).strip().lower()
+        act_kind = {"silu": 0, "swiglu": 0, "gelu": 1, "geglu": 1, "situ": 2, "situ_clamp": 2, "situ_tanh": 3}.get(
+            act_name, 0
+        )
+    else:
+        act_kind = int(raw_act)
+
+    router_bias = getattr(mlp, "router_bias", getattr(mlp, "e_score_correction_bias", None))
+    if isinstance(router_bias, torch.Tensor):
+        router_bias = router_bias.detach().to(device=device, dtype=torch.float32).contiguous()
+    else:
+        router_bias = None
+
+    raw_rmode = getattr(mlp, "routing_mode", None)
+    if raw_rmode is None:
+        sfunc = str(getattr(mlp, "scoring_func", "")).strip().lower()
+        routing_mode = 1 if (sfunc == "sigmoid" or router_bias is not None) else 0
+    else:
+        routing_mode = int(raw_rmode)
+
+    slabs: dict[str, Any] | None = None
+    slot_table: torch.Tensor | None = None
+    slot_bits: torch.Tensor | None = None
+    input_signs_in: torch.Tensor | None = None
+    if is_trellis_moe:
+        cache = mlp._ensure_psr_cache(device)
+        if cache is not None and cache.slabs is not None:
+            slabs = cache.slabs
+            slot_table = cache.slot_table.to(device=device)
+            input_signs_in = slabs.get("input_signs_in")
+    elif has_slabs:
+        slabs = getattr(mlp, "trellis_slabs")
+        st = getattr(mlp, "slot_table", None)
+        if isinstance(st, torch.Tensor):
+            slot_table = st.to(device=device)
+        sb = getattr(mlp, "slot_bits", None)
+        if isinstance(sb, torch.Tensor):
+            slot_bits = sb.to(device=device)
+        inp_s = getattr(mlp, "input_signs_in", None)
+        if isinstance(inp_s, torch.Tensor):
+            input_signs_in = inp_s.to(device=device)
+        elif slabs is not None and "input_signs_in" in slabs:
+            input_signs_in = slabs["input_signs_in"].to(device=device)
+
+    eff_offload = getattr(mlp, "_offload_engine", getattr(mlp, "offload_engine", None))
+    eff_offload_lid = int(getattr(mlp, "_offload_layer_id", getattr(mlp, "offload_layer_id", layer_idx)))
+    if eff_offload is None and offload_engine is not None:
+        eff_offload = offload_engine
+        eff_offload_lid = int(layer_idx)
+
+    return _MoEBlockSpec(
+        layer_idx=int(layer_idx),
+        raw_moe=mlp,
+        router=router,
+        num_experts=num_experts,
+        top_k=top_k,
+        act_kind=act_kind,
+        gate_cap=float(getattr(mlp, "gate_cap", 4.0)),
+        up_cap=float(getattr(mlp, "up_cap", 25.0)),
+        routing_mode=routing_mode,
+        router_bias=router_bias,
+        route_scale=float(getattr(mlp, "route_scale", getattr(mlp, "routed_scaling_factor", 1.0))),
+        renorm=bool(getattr(mlp, "renorm", getattr(mlp, "norm_topk_prob", True))),
+        shared_expert=getattr(mlp, "shared_expert", getattr(mlp, "shared_experts", None)),
+        shared_expert_gate=getattr(mlp, "shared_expert_gate", None),
+        latent_pre_proj=getattr(mlp, "latent_pre_proj", None),
+        latent_post_proj=getattr(mlp, "latent_post_proj", None),
+        route_on_latent=bool(getattr(mlp, "route_on_latent", False)),
+        offload_engine=eff_offload,
+        offload_layer_id=eff_offload_lid,
+        trellis_slabs=slabs,
+        slot_table=slot_table,
+        slot_bits=slot_bits,
+        mixed_slot_table=bool(getattr(mlp, "mixed_slot_table", False)),
+        deterministic_psr=bool(getattr(mlp, "deterministic_psr", True)),
+        routed_experts=experts,
+        input_signs_in=input_signs_in,
+    )
 
 
 @dataclass
@@ -196,9 +708,9 @@ class _GDNLayerSpec:
     head_v_dim: int
     conv_dim: int
     conv_kernel_size: int
-    gate_proj: nn.Module
-    up_proj: nn.Module
-    down_proj: nn.Module
+    gate_proj: nn.Module | None
+    up_proj: nn.Module | None
+    down_proj: nn.Module | None
     gate_up_fused: FusedTrellisProjection | None
     act_fn: Any
     is_silu: bool
@@ -207,10 +719,13 @@ class _GDNLayerSpec:
     ab_w_rot_i8: torch.Tensor | None = None  # [num_v_heads, 2, hidden_size] int8
     ab_row_sc: torch.Tensor | None = None  # [num_v_heads, 2] float32
     ab_subspace_dim: int = 0
+    moe: _MoEBlockSpec | None = None
+    pre_attn_hyper: _HyperResSpec | None = None
+    post_attn_hyper: _HyperResSpec | None = None
 
 
 def _extract_scaleless_rmsnorm_eps(norm: nn.Module | None, head_dim: int, device: torch.device, dtype: torch.dtype) -> float | None:
-    """Detect weightless RMSNorm (e.g. Gemma 4 v_norm) and return eps."""
+    """Detect weightless RMSNorm (e.g. Gemma 4 / Inkling v_norm) and return eps."""
     if norm is None:
         return None
     if getattr(norm, "weight", None) is not None:
@@ -258,7 +773,7 @@ class _AttnLayerSpec:
     post_ffn_fast: tuple[torch.Tensor, float] | None
     has_gemma_norms: bool
     layer_scalar: torch.Tensor | None
-    q_proj: nn.Module
+    q_proj: nn.Module | None
     k_proj: nn.Module | None
     v_proj: nn.Module | None
     o_proj: nn.Module
@@ -278,11 +793,11 @@ class _AttnLayerSpec:
     has_attn_gate: bool  # Qwen3_5Attention: q_proj emits [q, gate]
     k_eq_v: bool  # Gemma4 global attention: v_proj is None, V = v_norm(k_raw)
     sliding_window: int | None
-    cos_cache: torch.Tensor
-    sin_cache: torch.Tensor
-    gate_proj: nn.Module
-    up_proj: nn.Module
-    down_proj: nn.Module
+    cos_cache: torch.Tensor | None
+    sin_cache: torch.Tensor | None
+    gate_proj: nn.Module | None
+    up_proj: nn.Module | None
+    down_proj: nn.Module | None
     gate_up_fused: FusedTrellisProjection | None
     act_fn: Any
     is_silu: bool
@@ -294,10 +809,59 @@ class _AttnLayerSpec:
     het_r4_slot: int = -1
     d_rel: Any = None
     sconv: nn.Module | None = None
+    # Inkling-2-Mini extensions
+    is_inkling_attn: bool = False
+    no_rope: bool = False
+    q_rel_proj: nn.Module | None = None
+    rel_table: torch.Tensor | None = None
+    d_rel_dim: int = 0
+    rel_extent: int = 1024
+    rel_l2_clip: float = 8.0
+    qk_l2_clip: float = 0.0
+    sink_logit: torch.Tensor | None = None
+    attn_gate_proj: nn.Module | None = None
+    log_scale_n_floor: int = 0
+    log_scale_alpha: float = 0.0
+    dyn_conv4_k_proj: nn.Module | None = None
+    dyn_conv4_v_proj: nn.Module | None = None
+    dyn_conv4_k_taps: torch.Tensor | None = None
+    dyn_conv4_v_taps: torch.Tensor | None = None
+    dyn_conv4_k_bias: torch.Tensor | None = None
+    dyn_conv4_v_bias: torch.Tensor | None = None
+    dyn_conv4_residual: bool = False
+    block_attn_res: _HyperResSpec | None = None
+    cross_pass_ctrl: _HyperResSpec | None = None
+    # Sparse QSA (Qwen3.8-Flash-Next)
+    is_sparse_qsa: bool = False
+    sparse_slot_idx: int = -1
+    q_idx_proj: nn.Module | None = None
+    k_idx_proj: nn.Module | None = None
+    idx_weights_proj: nn.Module | None = None
+    h_idx_q: int = 4
+    h_idx_k: int = 1
+    d_idx: int = 64
+    csa2_mode: int = CSA2_REINDEX
+    # MLA IndexPool / CSA2 FP4 Latent KV (Hy4-Flash / DeepSeek-V4.1)
+    is_mla: bool = False
+    mla_slot_idx: int = -1
+    mla_d_c: int = 0
+    mla_d_rope: int = 0
+    q_nope_proj: nn.Module | None = None
+    q_pe_proj: nn.Module | None = None
+    c_kv_proj: nn.Module | None = None
+    k_pe_proj: nn.Module | None = None
+    kv_a_norm: nn.Module | None = None
+    v_up_proj: nn.Module | None = None
+    mla_q_idx_proj: nn.Module | None = None
+    mla_q_pe_idx_proj: nn.Module | None = None
+    # Unified frontier FFN & Hyper-Residual
+    moe: _MoEBlockSpec | None = None
+    pre_attn_hyper: _HyperResSpec | None = None
+    post_attn_hyper: _HyperResSpec | None = None
 
 
 class HybridFastDecodeRunner:
-    """CUDA-Graph-accelerated runner for Qwen3.5/3.8, Gemma 4, and Inkling-2-Mini looped models."""
+    """Unified CUDA-Graph-accelerated runner for frontier hybrid, MoE, and looped architectures."""
 
     def __init__(
         self,
@@ -316,16 +880,29 @@ class HybridFastDecodeRunner:
         pin_embed_tokens: bool = False,
         loop_config: LoopExecutionConfig | dict[str, Any] | None = None,
         gdn_state_dtype: str = "auto",
+        max_batch_size: int = 1,
+        gdn_state_mode: str = "auto",
+        use_screened_head: bool | None = None,
+        screened_head_coarse_bits: int = 2,
+        engram_engine: EngramPrefetchEngine | None = None,
+        engram_layer_ids: Sequence[int] | None = None,
+        offload_engine: DoorbellOffloadEngine | None = None,
+        kv_tier: str = "vram",
+        sparse_page_size: int = 4,
+        sparse_top_k_blocks: int = 512,
+        sparse_n_sink_blocks: int = 4,
+        sparse_n_local_blocks: int = 32,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
         self.max_seq_len = int(max_seq_len)
+        self.max_batch_size = max(1, int(max_batch_size))
         self.kv_mode = kv_mode
         self.e8_rate = e8_rate
         self.r4_rate = r4_rate
+        self.kv_tier = kv_tier
         self.seed = int(seed)
         self.replay_window = max(1, int(replay_window))
-        self.gdn_state_fp8 = bool(gdn_state_fp8)
         self.pace_clip_alpha = float(pace_clip_alpha)
         self.pin_embed_tokens = bool(pin_embed_tokens)
 
@@ -343,26 +920,43 @@ class HybridFastDecodeRunner:
         self.device = embed_w.device if isinstance(embed_w, torch.Tensor) else next(model.parameters()).device
         self.dtype = embed_w.dtype if isinstance(embed_w, torch.Tensor) else torch.bfloat16
 
+        # Auto-select GDN state precision: H2-FP8 for B >= 16 or explicit FP8,
+        # BF16-SR for CUDA B < 16, FP32 on CPU default or explicit fp32.
+        mode_arg = str(gdn_state_mode).strip().lower()
         gdn_st_arg = str(gdn_state_dtype).strip().lower()
         if gdn_st_arg == "auto":
             gdn_st_env = os.environ.get("MATE_GDN_STATE_DTYPE", "").strip().lower()
             if gdn_st_env:
                 gdn_st_arg = gdn_st_env
-        if self.gdn_state_fp8:
+
+        if bool(gdn_state_fp8) or mode_arg in ("h2_fp8", "fp8", "2") or (
+            mode_arg == "auto" and self.max_batch_size >= 16
+        ):
+            self.gdn_state_fp8 = True
+            self._gdn_state_mode = GDN_STATE_H2_FP8
             self._gdn_state_dtype = torch.float32
-        elif gdn_st_arg in ("bf16", "bfloat16"):
+        elif mode_arg in ("bf16_sr", "bf16", "1") or gdn_st_arg in ("bf16", "bfloat16"):
+            self.gdn_state_fp8 = False
+            self._gdn_state_mode = GDN_STATE_BF16_SR
             self._gdn_state_dtype = torch.bfloat16
-        elif gdn_st_arg in ("fp32", "float32"):
+        elif mode_arg in ("fp32", "float32", "0") or gdn_st_arg in ("fp32", "float32"):
+            self.gdn_state_fp8 = False
+            self._gdn_state_mode = GDN_STATE_FP32
             self._gdn_state_dtype = torch.float32
         elif gdn_st_arg == "auto":
-            self._gdn_state_dtype = (
-                torch.bfloat16 if self.device.type == "cuda" else torch.float32
-            )
+            self.gdn_state_fp8 = False
+            if self.device.type == "cuda":
+                self._gdn_state_mode = GDN_STATE_BF16_SR
+                self._gdn_state_dtype = torch.bfloat16
+            else:
+                self._gdn_state_mode = GDN_STATE_FP32
+                self._gdn_state_dtype = torch.float32
         else:
             raise ValueError(
                 f"unsupported gdn_state_dtype={gdn_state_dtype!r} (expected 'auto', 'fp32', or 'bf16')"
             )
         self.gdn_state_dtype = self._gdn_state_dtype
+        self.gdn_state_mode = self._gdn_state_mode
 
         self._pinned_embed_weight: torch.Tensor | None = None
         self._pinned_embed_padding_idx: int | None = getattr(self._embed_tokens, "padding_idx", None)
@@ -393,6 +987,39 @@ class HybridFastDecodeRunner:
         self._final_logit_softcapping: float | None = float(fls) if fls is not None else None
         self._final_norm_params = _extract_rmsnorm_params(self._norm)
 
+        # Optional Bit-Exact Cauchy-Schwarz Screened LM-Head index.
+        self._screened_head_coarse_bits = int(screened_head_coarse_bits)
+        self._screened_head_index: dict[str, torch.Tensor | int] | None = None
+        want_screened = (
+            bool(use_screened_head)
+            if use_screened_head is not None
+            else (
+                isinstance(self._lm_head, TrellisLinear)
+                and int(self._lm_head.out_features) >= 131072
+            )
+        )
+        if (
+            want_screened
+            and isinstance(self._lm_head, TrellisLinear)
+            and self._lm_head.bias is None
+            and self._lm_head.bits in (2, 3, 4)
+            and self._lm_head.subspace_dim in (64, 128)
+        ):
+            lm_lin = self._lm_head
+            self._screened_head_index = build_screened_head_index(
+                lm_lin.packed,
+                lm_lin.tile_scales,
+                lm_lin.lut_f32,
+                int(lm_lin.out_features),
+                int(lm_lin.padded_in),
+                int(lm_lin.bits),
+                int(lm_lin.trellis_depth),
+                int(lm_lin.a0),
+                int(lm_lin.a1),
+                subspace_dim=int(lm_lin.subspace_dim),
+                coarse_bits=self._screened_head_coarse_bits,
+            )
+
         rotary_emb = getattr(backbone, "rotary_emb", None)
         layer_types = getattr(config, "layer_types", None)
         rope_by_key: dict[tuple[str | None, int], tuple[torch.Tensor, torch.Tensor]] = {}
@@ -411,20 +1038,88 @@ class HybridFastDecodeRunner:
         self._gdn_ckpt_seq_len: int = 0
         self._gdn_tape_len: int = 0
         self._sconv_states: dict[tuple[int, int], torch.Tensor] = {}
+        self._dyn_conv4_k_rings: dict[tuple[int, int], torch.Tensor] = {}
+        self._dyn_conv4_k_pos: dict[tuple[int, int], torch.Tensor] = {}
+        self._dyn_conv4_v_rings: dict[tuple[int, int], torch.Tensor] = {}
+        self._dyn_conv4_v_pos: dict[tuple[int, int], torch.Tensor] = {}
+        self._dyn_conv4_hist_cap: int = max(32, self.replay_window + 16)
+        self._dyn_conv4_k_hist: dict[tuple[int, int], torch.Tensor] = {}
+        self._dyn_conv4_v_hist: dict[tuple[int, int], torch.Tensor] = {}
         self._loop_base_k: dict[int, torch.Tensor] = {}
         self._loop_base_v: dict[int, torch.Tensor] = {}
+        self._loop_pass_mem: dict[int, torch.Tensor] = {}
 
-        # Track attention layer geometries to see if a uniform E8 cache applies (Qwen3.8)
-        # or heterogeneous per-layer FP16/sliding caches are needed (Gemma4).
+        # Pre-Layer-0 Engram / PLE prefetch engine wiring.
+        self._engram_engine: EngramPrefetchEngine | None = (
+            engram_engine
+            if engram_engine is not None
+            else (getattr(model, "engram_engine", None) or getattr(backbone, "engram_engine", None))
+        )
+        self._engram_layer_mods: dict[int, tuple[nn.Module | None, Any]] = {}
+        self._engram_token_history: list[int] = []
+        detected_engram_layers: list[int] = []
+
+        self._hyper_num_branches: int = 1
+        self._hyper_collapse: str = str(getattr(config, "hyper_collapse", "mean")).strip().lower()
+        self._has_inkling_block_res: bool = False
+        self._inkling_block_size: int = self.loop_config.block_size if self.loop_config is not None else 6
+
+        # Track dense attention, QSA sparse attention, and MLA latent geometries.
         attn_geoms: list[tuple[int, int, int | None]] = []
+        sparse_qsa_specs: list[_AttnLayerSpec] = []
+        mla_specs: list[_AttnLayerSpec] = []
+
+        lc_default_blk = self.loop_config.block_size if self.loop_config is not None else 6
+        lc_default_rank = self.loop_config.gate_rank if self.loop_config is not None else 64
 
         for idx, layer in enumerate(backbone.layers):
-            mlp = layer.mlp
+            eng_proj = getattr(layer, "engram_proj", getattr(layer, "ple_proj", None))
+            eng_gate = getattr(layer, "engram_gate", getattr(layer, "ple_gate", None))
+            if eng_proj is not None or eng_gate is not None or bool(getattr(layer, "use_engram", False)):
+                detected_engram_layers.append(idx)
+                self._engram_layer_mods[idx] = (eng_proj, eng_gate)
+
+            pre_h = _extract_hyper_spec(
+                getattr(layer, "attn_hyper", getattr(layer, "pre_attn_hyper", getattr(layer, "hyper_attn", None))),
+                self.device,
+                self.dtype,
+                default_block_size=lc_default_blk,
+                default_gate_rank=lc_default_rank,
+            )
+            post_h = _extract_hyper_spec(
+                getattr(layer, "mlp_hyper", getattr(layer, "post_attn_hyper", getattr(layer, "hyper_mlp", None))),
+                self.device,
+                self.dtype,
+                default_block_size=lc_default_blk,
+                default_gate_rank=lc_default_rank,
+            )
+            if pre_h is not None and pre_h.num_branches > 1:
+                self._hyper_num_branches = max(self._hyper_num_branches, pre_h.num_branches)
+            if post_h is not None and post_h.num_branches > 1:
+                self._hyper_num_branches = max(self._hyper_num_branches, post_h.num_branches)
+
+            moe_spec = _extract_moe_spec(layer, idx, self.device, offload_engine=offload_engine)
+            mlp = getattr(layer, "mlp", None)
             gu_fused: FusedTrellisProjection | None = None
-            if fuse_projections:
-                gu_sibs = (mlp.gate_proj, mlp.up_proj)
-                if FusedTrellisProjection.can_fuse(gu_sibs, require_shared_signs=True):
-                    gu_fused = FusedTrellisProjection.from_trellis_linears(gu_sibs)
+            gate_proj: nn.Module | None = None
+            up_proj: nn.Module | None = None
+            down_proj: nn.Module | None = None
+            act_fn: Any = F.silu
+            is_silu = True
+            is_gelu_tanh = False
+            down_is_trellis = False
+            if moe_spec is None and mlp is not None:
+                gate_proj = getattr(mlp, "gate_proj", None)
+                up_proj = getattr(mlp, "up_proj", None)
+                down_proj = getattr(mlp, "down_proj", None)
+                act_fn = getattr(mlp, "act_fn", F.silu)
+                is_silu = _is_silu_activation(act_fn)
+                is_gelu_tanh = _is_gelu_tanh_activation(act_fn)
+                down_is_trellis = isinstance(down_proj, TrellisLinear)
+                if fuse_projections and gate_proj is not None and up_proj is not None:
+                    gu_sibs = (gate_proj, up_proj)
+                    if FusedTrellisProjection.can_fuse(gu_sibs, require_shared_signs=True):
+                        gu_fused = FusedTrellisProjection.from_trellis_linears(gu_sibs)
 
             if hasattr(layer, "linear_attn"):
                 la = layer.linear_attn
@@ -433,14 +1128,11 @@ class HybridFastDecodeRunner:
                     sibs = (la.in_proj_qkv, la.in_proj_z)
                     if FusedTrellisProjection.can_fuse(sibs, require_shared_signs=True):
                         qkvz_fused = FusedTrellisProjection.from_trellis_linears(sibs)
-                # Fuse tiny BF16 in_proj_a + in_proj_b weights into [2*nv, H]
                 wa = la.in_proj_a.weight.detach().to(device=self.device, dtype=self.dtype)
                 wb = la.in_proj_b.weight.detach().to(device=self.device, dtype=self.dtype)
                 ab_w = torch.cat([wa, wb], dim=0).contiguous()
                 ab_out_buf = torch.empty((1, ab_w.shape[0]), dtype=self.dtype, device=self.device)
 
-                # Precompute orthogonal-FWHT-rotated per-row INT8 in_proj_ab [H_v, 2, H]
-                # so decode fuses in_proj_ab into GDN prologue idle warps using x_i8/x_sc.
                 ab_w_rot_i8: torch.Tensor | None = None
                 ab_row_sc: torch.Tensor | None = None
                 ab_subspace_dim: int = 0
@@ -533,90 +1225,78 @@ class HybridFastDecodeRunner:
                         head_v_dim=int(la.head_v_dim),
                         conv_dim=int(la.conv_dim),
                         conv_kernel_size=int(la.conv_kernel_size),
-                        gate_proj=mlp.gate_proj,
-                        up_proj=mlp.up_proj,
-                        down_proj=mlp.down_proj,
+                        gate_proj=gate_proj,
+                        up_proj=up_proj,
+                        down_proj=down_proj,
                         gate_up_fused=gu_fused,
-                        act_fn=mlp.act_fn,
-                        is_silu=_is_silu_activation(mlp.act_fn),
-                        down_is_trellis=isinstance(mlp.down_proj, TrellisLinear),
+                        act_fn=act_fn,
+                        is_silu=is_silu,
+                        down_is_trellis=down_is_trellis,
                         raw_linear_attn=la,
                         ab_w_rot_i8=ab_w_rot_i8,
                         ab_row_sc=ab_row_sc,
                         ab_subspace_dim=ab_subspace_dim,
+                        moe=moe_spec,
+                        pre_attn_hyper=pre_h,
+                        post_attn_hyper=post_h,
                     )
                 )
             else:
                 attn = layer.self_attn
-                head_dim = int(attn.head_dim)
-                q_out = int(attn.q_proj.out_features)
-                k_out = int(attn.k_proj.out_features)
-                num_kv_heads = k_out // head_dim
-                cfg_n_heads = int(getattr(config, "num_attention_heads", q_out // head_dim))
-                has_attn_gate = (q_out == cfg_n_heads * head_dim * 2)
-                num_heads = cfg_n_heads if has_attn_gate else (q_out // head_dim)
-                k_eq_v = getattr(attn, "v_proj", None) is None
-                sliding_window = getattr(attn, "sliding_window", None)
-                if sliding_window is not None:
-                    sliding_window = int(sliding_window)
+                ltype = (
+                    str(layer_types[idx])
+                    if isinstance(layer_types, (list, tuple)) and idx < len(layer_types)
+                    else None
+                )
+                ltype_low = (ltype or "").lower()
 
-                ltype = str(layer_types[idx]) if isinstance(layer_types, (list, tuple)) and idx < len(layer_types) else None
-                rkey = (ltype, head_dim)
-                if rkey not in rope_by_key:
-                    rope_by_key[rkey] = _precompute_rope_tables(
-                        rotary_emb,
-                        max_seq_len=self.max_seq_len,
-                        head_dim=head_dim,
-                        dtype=self.dtype,
-                        device=self.device,
-                        layer_type=ltype,
-                    )
-                cos_c, sin_c = rope_by_key[rkey]
-
-                qkv_fused: FusedTrellisProjection | None = None
-                if fuse_projections:
-                    if not k_eq_v and attn.k_proj is not None and attn.v_proj is not None:
-                        sibs = (attn.q_proj, attn.k_proj, attn.v_proj)
-                        if FusedTrellisProjection.can_fuse(sibs, require_shared_signs=True):
-                            qkv_fused = FusedTrellisProjection.from_trellis_linears(sibs)
-                    elif k_eq_v and attn.k_proj is not None:
-                        sibs = (attn.q_proj, attn.k_proj)
-                        if FusedTrellisProjection.can_fuse(sibs, require_shared_signs=True):
-                            qkv_fused = FusedTrellisProjection.from_trellis_linears(sibs)
+                is_mla = bool(
+                    getattr(attn, "is_mla", False)
+                    or hasattr(attn, "c_kv_proj")
+                    or ("mla" in ltype_low)
+                )
+                is_sparse_qsa = (not is_mla) and bool(
+                    getattr(attn, "is_sparse_qsa", False)
+                    or getattr(attn, "use_sparse_qsa", False)
+                    or hasattr(attn, "q_idx_proj")
+                    or ("qsa" in ltype_low)
+                    or (self.kv_mode == "sparse_r4kv")
+                )
 
                 pre_ffn = getattr(layer, "pre_feedforward_layernorm", None)
                 post_ffn = getattr(layer, "post_feedforward_layernorm", None)
                 has_gemma_norms = callable(pre_ffn) and callable(post_ffn)
                 ls = getattr(layer, "layer_scalar", None)
-                layer_scalar = ls.detach().to(device=self.device, dtype=self.dtype) if isinstance(ls, torch.Tensor) else None
-
-                kv_slot = len(attn_geoms)
-                attn_geoms.append((num_kv_heads, head_dim, sliding_window))
-
+                layer_scalar = (
+                    ls.detach().to(device=self.device, dtype=self.dtype)
+                    if isinstance(ls, torch.Tensor)
+                    else None
+                )
                 post_attn_p = _extract_rmsnorm_params(layer.post_attention_layernorm)
                 post_ffn_p = _extract_rmsnorm_params(post_ffn) if has_gemma_norms else None
-                q_np = _extract_rmsnorm_params(getattr(attn, "q_norm", None))
-                k_np = _extract_rmsnorm_params(getattr(attn, "k_norm", None))
-                v_n_eps = _extract_scaleless_rmsnorm_eps(
-                    getattr(attn, "v_norm", None), head_dim, self.device, self.dtype
-                )
                 o_is_trellis = isinstance(attn.o_proj, TrellisLinear)
-                skip_o_fwht = False
-                if (
-                    o_is_trellis
-                    and not has_attn_gate
-                    and head_dim in (64, 128)
-                    and attn.o_proj.subspace_dim == head_dim
-                    and attn.o_proj.padded_in == num_heads * head_dim
-                    and hasattr(attn.o_proj, "signs_in")
-                    and isinstance(attn.o_proj.signs_in, torch.Tensor)
-                ):
-                    skip_o_fwht = bool(torch.all(attn.o_proj.signs_in == 1).item())
 
-                self._specs.append(
-                    _AttnLayerSpec(
+                if is_mla:
+                    mla_d_c = int(getattr(attn, "d_c", getattr(attn, "kv_lora_rank", attn.c_kv_proj.out_features)))
+                    mla_d_rope = int(getattr(attn, "d_rope", getattr(attn, "qk_rope_head_dim", attn.k_pe_proj.out_features)))
+                    num_heads = int(getattr(attn, "num_heads", getattr(config, "num_attention_heads", 4)))
+                    head_dim = int(getattr(attn, "head_dim", mla_d_c))
+                    rkey = (ltype or "mla", mla_d_rope)
+                    if rkey not in rope_by_key:
+                        rope_by_key[rkey] = _precompute_rope_tables(
+                            rotary_emb,
+                            max_seq_len=self.max_seq_len,
+                            head_dim=mla_d_rope,
+                            dtype=self.dtype,
+                            device=self.device,
+                            layer_type=ltype,
+                        )
+                    cos_c, sin_c = rope_by_key[rkey]
+                    mla_slot = len(mla_specs)
+                    csa2_m = _parse_csa2_mode(getattr(attn, "csa2_mode", CSA2_REINDEX))
+                    sp_mla = _AttnLayerSpec(
                         layer_idx=idx,
-                        kv_slot_idx=kv_slot,
+                        kv_slot_idx=-1,
                         input_layernorm=layer.input_layernorm,
                         post_attention_layernorm=layer.post_attention_layernorm,
                         pre_feedforward_layernorm=pre_ffn if has_gemma_norms else None,
@@ -629,45 +1309,325 @@ class HybridFastDecodeRunner:
                         post_ffn_fast=_make_eff_rmsnorm_weight(post_ffn_p, self.dtype),
                         has_gemma_norms=has_gemma_norms,
                         layer_scalar=layer_scalar,
-                        q_proj=attn.q_proj,
-                        k_proj=getattr(attn, "k_proj", None),
-                        v_proj=getattr(attn, "v_proj", None),
+                        q_proj=None,
+                        k_proj=None,
+                        v_proj=None,
                         o_proj=attn.o_proj,
-                        qkv_fused=qkv_fused,
+                        qkv_fused=None,
                         q_norm=getattr(attn, "q_norm", None),
-                        k_norm=getattr(attn, "k_norm", None),
-                        v_norm=getattr(attn, "v_norm", None),
-                        q_norm_params=q_np,
-                        k_norm_params=k_np,
-                        q_norm_fast=_make_eff_rmsnorm_weight(q_np, self.dtype),
-                        k_norm_fast=_make_eff_rmsnorm_weight(k_np, self.dtype),
-                        v_norm_eps=v_n_eps,
+                        k_norm=None,
+                        v_norm=None,
+                        q_norm_params=None,
+                        k_norm_params=None,
+                        q_norm_fast=None,
+                        k_norm_fast=None,
+                        v_norm_eps=None,
                         num_heads=num_heads,
-                        num_kv_heads=num_kv_heads,
+                        num_kv_heads=1,
                         head_dim=head_dim,
-                        scaling=float(getattr(attn, "scaling", head_dim ** -0.5)),
-                        has_attn_gate=has_attn_gate,
-                        k_eq_v=k_eq_v,
-                        sliding_window=sliding_window,
+                        scaling=float(getattr(attn, "scaling", (mla_d_c + mla_d_rope) ** -0.5)),
+                        has_attn_gate=False,
+                        k_eq_v=False,
+                        sliding_window=None,
                         cos_cache=cos_c,
                         sin_cache=sin_c,
-                        gate_proj=mlp.gate_proj,
-                        up_proj=mlp.up_proj,
-                        down_proj=mlp.down_proj,
+                        gate_proj=gate_proj,
+                        up_proj=up_proj,
+                        down_proj=down_proj,
                         gate_up_fused=gu_fused,
-                        act_fn=mlp.act_fn,
-                        is_silu=_is_silu_activation(mlp.act_fn),
-                        is_gelu_tanh=_is_gelu_tanh_activation(mlp.act_fn),
-                        down_is_trellis=isinstance(mlp.down_proj, TrellisLinear),
+                        act_fn=act_fn,
+                        is_silu=is_silu,
+                        is_gelu_tanh=is_gelu_tanh,
+                        down_is_trellis=down_is_trellis,
                         o_is_trellis=o_is_trellis,
-                        skip_o_fwht=skip_o_fwht,
-                        d_rel=getattr(attn, "d_rel", getattr(attn, "rel_pos_bias", None)),
-                        sconv=getattr(layer, "sconv", None),
+                        attn_gate_proj=getattr(attn, "attn_gate_proj", None),
+                        csa2_mode=csa2_m,
+                        is_mla=True,
+                        mla_slot_idx=mla_slot,
+                        mla_d_c=mla_d_c,
+                        mla_d_rope=mla_d_rope,
+                        q_nope_proj=attn.q_nope_proj,
+                        q_pe_proj=attn.q_pe_proj,
+                        c_kv_proj=attn.c_kv_proj,
+                        k_pe_proj=attn.k_pe_proj,
+                        kv_a_norm=getattr(attn, "kv_a_norm", None),
+                        v_up_proj=getattr(attn, "v_up_proj", None),
+                        mla_q_idx_proj=getattr(attn, "q_idx_proj", getattr(attn, "mla_q_idx_proj", None)),
+                        mla_q_pe_idx_proj=getattr(attn, "q_pe_idx_proj", getattr(attn, "mla_q_pe_idx_proj", None)),
+                        moe=moe_spec,
+                        pre_attn_hyper=pre_h,
+                        post_attn_hyper=post_h,
+                    )
+                    mla_specs.append(sp_mla)
+                    self._specs.append(sp_mla)
+                    continue
+
+                head_dim = int(attn.head_dim)
+                q_out = int(attn.q_proj.out_features)
+                k_out = int(attn.k_proj.out_features)
+                num_kv_heads = k_out // head_dim
+                cfg_n_heads = int(getattr(config, "num_attention_heads", q_out // head_dim))
+                has_attn_gate = (q_out == cfg_n_heads * head_dim * 2)
+                num_heads = cfg_n_heads if has_attn_gate else (q_out // head_dim)
+                k_eq_v = getattr(attn, "v_proj", None) is None
+                sliding_window = getattr(attn, "sliding_window", None)
+                if sliding_window is not None:
+                    sliding_window = int(sliding_window)
+
+                # Inkling-2-Mini attention & controller detection
+                rel_table_raw = getattr(attn, "rel_table", getattr(attn, "rel_pos_table", None))
+                rel_table = (
+                    rel_table_raw.detach().to(device=self.device, dtype=torch.float32).contiguous()
+                    if isinstance(rel_table_raw, torch.Tensor)
+                    else None
+                )
+                q_rel_proj = getattr(attn, "q_rel_proj", None)
+                d_rel_dim = int(
+                    getattr(
+                        attn,
+                        "d_rel_dim",
+                        rel_table.shape[-1]
+                        if rel_table is not None
+                        else (self.loop_config.d_rel if self.loop_config is not None else 0),
                     )
                 )
+                sink_raw = getattr(attn, "sink_logit", None)
+                sink_logit = (
+                    sink_raw.detach().to(device=self.device, dtype=torch.float32).contiguous()
+                    if isinstance(sink_raw, torch.Tensor)
+                    else None
+                )
+                attn_gate_proj = getattr(attn, "attn_gate_proj", None)
+                lc_qk_clip = self.loop_config.qk_l2_clip if self.loop_config is not None else 0.0
+                qk_l2_clip = float(getattr(attn, "qk_l2_clip", lc_qk_clip))
+                rel_extent = int(
+                    getattr(
+                        attn,
+                        "rel_extent",
+                        self.loop_config.rel_extent if self.loop_config is not None else 1024,
+                    )
+                )
+                rel_l2_clip = float(
+                    getattr(
+                        attn,
+                        "rel_l2_clip",
+                        self.loop_config.rel_l2_clip if self.loop_config is not None else 8.0,
+                    )
+                )
+                log_scale_n_floor = int(
+                    getattr(
+                        attn,
+                        "log_scale_n_floor",
+                        self.loop_config.log_scale_n_floor if self.loop_config is not None else 0,
+                    )
+                )
+                log_scale_alpha = float(
+                    getattr(
+                        attn,
+                        "log_scale_alpha",
+                        self.loop_config.log_scale_alpha if self.loop_config is not None else 0.0,
+                    )
+                )
+                no_rope = bool(
+                    getattr(
+                        attn,
+                        "no_rope",
+                        (self.loop_config.no_rope if self.loop_config is not None else False)
+                        or (rel_table is not None),
+                    )
+                )
+                is_inkling_attn = bool(
+                    getattr(attn, "is_inkling_attn", False)
+                    or rel_table is not None
+                    or sink_logit is not None
+                    or qk_l2_clip > 0.0
+                    or no_rope
+                )
+
+                dyn_conv4_k_proj = getattr(attn, "dyn_conv4_k_proj", None)
+                dyn_conv4_v_proj = getattr(attn, "dyn_conv4_v_proj", None)
+                dyn_conv4_k_taps = _to_dev_opt(getattr(attn, "dyn_conv4_k_taps", None), self.device, torch.float32)
+                dyn_conv4_v_taps = _to_dev_opt(getattr(attn, "dyn_conv4_v_taps", None), self.device, torch.float32)
+                dyn_conv4_k_bias = _to_dev_opt(getattr(attn, "dyn_conv4_k_bias", None), self.device, torch.float32)
+                dyn_conv4_v_bias = _to_dev_opt(getattr(attn, "dyn_conv4_v_bias", None), self.device, torch.float32)
+                dyn_conv4_residual = bool(getattr(attn, "dyn_conv4_residual", False))
+
+                block_attn_res = _extract_hyper_spec(
+                    getattr(layer, "block_attn_res", None),
+                    self.device,
+                    self.dtype,
+                    default_block_size=lc_default_blk,
+                    default_gate_rank=lc_default_rank,
+                )
+                if block_attn_res is not None:
+                    self._has_inkling_block_res = True
+                    self._inkling_block_size = int(block_attn_res.block_size)
+                cross_pass_ctrl = _extract_hyper_spec(
+                    getattr(layer, "cross_pass_ctrl", getattr(layer, "inkling_ctrl", None)),
+                    self.device,
+                    self.dtype,
+                    default_block_size=lc_default_blk,
+                    default_gate_rank=lc_default_rank,
+                )
+
+                cos_c: torch.Tensor | None = None
+                sin_c: torch.Tensor | None = None
+                if not no_rope:
+                    rkey = (ltype, head_dim)
+                    if rkey not in rope_by_key:
+                        rope_by_key[rkey] = _precompute_rope_tables(
+                            rotary_emb,
+                            max_seq_len=self.max_seq_len,
+                            head_dim=head_dim,
+                            dtype=self.dtype,
+                            device=self.device,
+                            layer_type=ltype,
+                        )
+                    cos_c, sin_c = rope_by_key[rkey]
+
+                qkv_fused: FusedTrellisProjection | None = None
+                if fuse_projections:
+                    if not k_eq_v and attn.k_proj is not None and attn.v_proj is not None:
+                        sibs = (attn.q_proj, attn.k_proj, attn.v_proj)
+                        if FusedTrellisProjection.can_fuse(sibs, require_shared_signs=True):
+                            qkv_fused = FusedTrellisProjection.from_trellis_linears(sibs)
+                    elif k_eq_v and attn.k_proj is not None:
+                        sibs = (attn.q_proj, attn.k_proj)
+                        if FusedTrellisProjection.can_fuse(sibs, require_shared_signs=True):
+                            qkv_fused = FusedTrellisProjection.from_trellis_linears(sibs)
+
+                kv_slot = -1
+                sparse_slot = -1
+                if is_sparse_qsa:
+                    sparse_slot = len(sparse_qsa_specs)
+                else:
+                    kv_slot = len(attn_geoms)
+                    attn_geoms.append((num_kv_heads, head_dim, sliding_window))
+
+                q_np = _extract_rmsnorm_params(getattr(attn, "q_norm", None))
+                k_np = _extract_rmsnorm_params(getattr(attn, "k_norm", None))
+                v_n_eps = _extract_scaleless_rmsnorm_eps(
+                    getattr(attn, "v_norm", None), head_dim, self.device, self.dtype
+                )
+                if v_n_eps is None and bool(getattr(attn, "use_v_norm", False)):
+                    v_n_eps = float(getattr(attn, "v_norm_eps", 1e-6))
+
+                skip_o_fwht = False
+                if (
+                    o_is_trellis
+                    and not has_attn_gate
+                    and not is_inkling_attn
+                    and not is_sparse_qsa
+                    and head_dim in (64, 128)
+                    and attn.o_proj.subspace_dim == head_dim
+                    and attn.o_proj.padded_in == num_heads * head_dim
+                    and hasattr(attn.o_proj, "signs_in")
+                    and isinstance(attn.o_proj.signs_in, torch.Tensor)
+                ):
+                    skip_o_fwht = bool(torch.all(attn.o_proj.signs_in == 1).item())
+
+                h_idx_q = int(getattr(attn, "h_idx_q", 4))
+                h_idx_k = int(getattr(attn, "h_idx_k", 1))
+                d_idx = int(getattr(attn, "d_idx", min(64, head_dim)))
+                csa2_m = _parse_csa2_mode(getattr(attn, "csa2_mode", CSA2_REINDEX))
+
+                sp = _AttnLayerSpec(
+                    layer_idx=idx,
+                    kv_slot_idx=kv_slot,
+                    input_layernorm=layer.input_layernorm,
+                    post_attention_layernorm=layer.post_attention_layernorm,
+                    pre_feedforward_layernorm=pre_ffn if has_gemma_norms else None,
+                    post_feedforward_layernorm=post_ffn if has_gemma_norms else None,
+                    in_norm_params=_extract_rmsnorm_params(layer.input_layernorm),
+                    post_attn_norm_params=post_attn_p,
+                    pre_ffn_norm_params=_extract_rmsnorm_params(pre_ffn) if has_gemma_norms else None,
+                    post_ffn_norm_params=post_ffn_p,
+                    post_attn_fast=_make_eff_rmsnorm_weight(post_attn_p, self.dtype),
+                    post_ffn_fast=_make_eff_rmsnorm_weight(post_ffn_p, self.dtype),
+                    has_gemma_norms=has_gemma_norms,
+                    layer_scalar=layer_scalar,
+                    q_proj=attn.q_proj,
+                    k_proj=getattr(attn, "k_proj", None),
+                    v_proj=getattr(attn, "v_proj", None),
+                    o_proj=attn.o_proj,
+                    qkv_fused=qkv_fused,
+                    q_norm=getattr(attn, "q_norm", None),
+                    k_norm=getattr(attn, "k_norm", None),
+                    v_norm=getattr(attn, "v_norm", None),
+                    q_norm_params=q_np,
+                    k_norm_params=k_np,
+                    q_norm_fast=_make_eff_rmsnorm_weight(q_np, self.dtype),
+                    k_norm_fast=_make_eff_rmsnorm_weight(k_np, self.dtype),
+                    v_norm_eps=v_n_eps,
+                    num_heads=num_heads,
+                    num_kv_heads=num_kv_heads,
+                    head_dim=head_dim,
+                    scaling=float(getattr(attn, "scaling", head_dim ** -0.5)),
+                    has_attn_gate=has_attn_gate,
+                    k_eq_v=k_eq_v,
+                    sliding_window=sliding_window,
+                    cos_cache=cos_c,
+                    sin_cache=sin_c,
+                    gate_proj=gate_proj,
+                    up_proj=up_proj,
+                    down_proj=down_proj,
+                    gate_up_fused=gu_fused,
+                    act_fn=act_fn,
+                    is_silu=is_silu,
+                    is_gelu_tanh=is_gelu_tanh,
+                    down_is_trellis=down_is_trellis,
+                    o_is_trellis=o_is_trellis,
+                    skip_o_fwht=skip_o_fwht,
+                    d_rel=getattr(attn, "d_rel", getattr(attn, "rel_pos_bias", None)),
+                    sconv=getattr(layer, "sconv", None),
+                    is_inkling_attn=is_inkling_attn,
+                    no_rope=no_rope,
+                    q_rel_proj=q_rel_proj,
+                    rel_table=rel_table,
+                    d_rel_dim=d_rel_dim,
+                    rel_extent=rel_extent,
+                    rel_l2_clip=rel_l2_clip,
+                    qk_l2_clip=qk_l2_clip,
+                    sink_logit=sink_logit,
+                    attn_gate_proj=attn_gate_proj,
+                    log_scale_n_floor=log_scale_n_floor,
+                    log_scale_alpha=log_scale_alpha,
+                    dyn_conv4_k_proj=dyn_conv4_k_proj,
+                    dyn_conv4_v_proj=dyn_conv4_v_proj,
+                    dyn_conv4_k_taps=dyn_conv4_k_taps,
+                    dyn_conv4_v_taps=dyn_conv4_v_taps,
+                    dyn_conv4_k_bias=dyn_conv4_k_bias,
+                    dyn_conv4_v_bias=dyn_conv4_v_bias,
+                    dyn_conv4_residual=dyn_conv4_residual,
+                    block_attn_res=block_attn_res,
+                    cross_pass_ctrl=cross_pass_ctrl,
+                    is_sparse_qsa=is_sparse_qsa,
+                    sparse_slot_idx=sparse_slot,
+                    q_idx_proj=getattr(attn, "q_idx_proj", None),
+                    k_idx_proj=getattr(attn, "k_idx_proj", None),
+                    idx_weights_proj=getattr(attn, "idx_weights_proj", None),
+                    h_idx_q=h_idx_q,
+                    h_idx_k=h_idx_k,
+                    d_idx=d_idx,
+                    csa2_mode=csa2_m,
+                    moe=moe_spec,
+                    pre_attn_hyper=pre_h,
+                    post_attn_hyper=post_h,
+                )
+                if is_sparse_qsa:
+                    sparse_qsa_specs.append(sp)
+                self._specs.append(sp)
+
+        if engram_layer_ids is not None:
+            self._engram_layer_ids: set[int] = {int(i) for i in engram_layer_ids}
+        elif detected_engram_layers:
+            self._engram_layer_ids = set(detected_engram_layers)
+        elif self._engram_engine is not None and self._specs:
+            self._engram_layer_ids = {min(1, len(self._specs) - 1)}
+        else:
+            self._engram_layer_ids = set()
 
         # Build execution schedule: (spec_idx, loop_iter).
-        # Standard non-looped models execute [(0, 0), ..., (L-1, 0)].
         self._exec_schedule: list[tuple[int, int]] = []
         n_specs = len(self._specs)
         if self.loop_config is not None and self.loop_config.num_loops > 1:
@@ -683,28 +1643,90 @@ class HybridFastDecodeRunner:
             for i in range(n_specs):
                 self._exec_schedule.append((i, 0))
 
-        # Map each scheduled (attn_layer_idx, loop_iter) to a dedicated KV slot.
+        # Map each scheduled (attn_layer_idx, loop_iter) to a dedicated KV slot and conv ring.
         self._loop_kv_slot_map: dict[tuple[int, int], int] = {}
         scheduled_attn_geoms: list[tuple[int, int, int | None]] = []
         for s_idx, l_iter in self._exec_schedule:
             sp = self._specs[s_idx]
             if isinstance(sp, _AttnLayerSpec):
-                slot_id = len(scheduled_attn_geoms)
-                self._loop_kv_slot_map[(s_idx, l_iter)] = slot_id
-                scheduled_attn_geoms.append((sp.num_kv_heads, sp.head_dim, sp.sliding_window))
+                if not sp.is_sparse_qsa and not sp.is_mla:
+                    slot_id = len(scheduled_attn_geoms)
+                    self._loop_kv_slot_map[(s_idx, l_iter)] = slot_id
+                    scheduled_attn_geoms.append((sp.num_kv_heads, sp.head_dim, sp.sliding_window))
                 if sp.sconv is not None and isinstance(sp.sconv, nn.Conv1d):
                     sc_ch = int(sp.sconv.in_channels)
                     sc_k = int(sp.sconv.kernel_size[0])
                     self._sconv_states[(s_idx, l_iter)] = torch.zeros(
                         (1, sc_ch, sc_k), dtype=self.dtype, device=self.device
                     )
-        attn_geoms = scheduled_attn_geoms if scheduled_attn_geoms else attn_geoms
+                if sp.dyn_conv4_k_proj is not None or sp.dyn_conv4_k_taps is not None:
+                    self._dyn_conv4_k_rings[(s_idx, l_iter)] = torch.zeros(
+                        (1, sp.num_kv_heads, 4, sp.head_dim), dtype=self.dtype, device=self.device
+                    )
+                    self._dyn_conv4_k_pos[(s_idx, l_iter)] = torch.zeros(
+                        (1,), dtype=torch.int64, device=self.device
+                    )
+                    self._dyn_conv4_k_hist[(s_idx, l_iter)] = torch.zeros(
+                        (1, sp.num_kv_heads, self._dyn_conv4_hist_cap, sp.head_dim),
+                        dtype=self.dtype,
+                        device=self.device,
+                    )
+                if sp.dyn_conv4_v_proj is not None or sp.dyn_conv4_v_taps is not None:
+                    self._dyn_conv4_v_rings[(s_idx, l_iter)] = torch.zeros(
+                        (1, sp.num_kv_heads, 4, sp.head_dim), dtype=self.dtype, device=self.device
+                    )
+                    self._dyn_conv4_v_pos[(s_idx, l_iter)] = torch.zeros(
+                        (1,), dtype=torch.int64, device=self.device
+                    )
+                    self._dyn_conv4_v_hist[(s_idx, l_iter)] = torch.zeros(
+                        (1, sp.num_kv_heads, self._dyn_conv4_hist_cap, sp.head_dim),
+                        dtype=self.dtype,
+                        device=self.device,
+                    )
+        attn_geoms = scheduled_attn_geoms
 
-        # Allocate KV cache for attention layers.
-        # Uniform full-attention layers (e.g. Qwen3.8-27B's 16 full layers, D=256) use R4KV, E8 v3, or FP16.
-        # Heterogeneous sliding+global layers (e.g. Gemma4-12B, D=256 sliding + D=512 global)
-        # use grouped StaticR4KVCaches on CUDA when kv_mode == "r4kv" (with ring-buffer cap=sliding_window),
-        # or static per-layer FP16 caches otherwise.
+        # Allocate Sparse QSA R4KV cache and MLA FP4 latent KV cache if present.
+        self._sparse_r4_kv: SparseR4KVCache | None = None
+        if sparse_qsa_specs:
+            s0 = sparse_qsa_specs[0]
+            self._sparse_r4_kv = SparseR4KVCache(
+                num_layers=len(sparse_qsa_specs),
+                n_kv_heads=s0.num_kv_heads,
+                head_dim=s0.head_dim,
+                max_seq_len=self.max_seq_len,
+                rate=r4_rate,
+                page_size=int(sparse_page_size),
+                top_k_blocks=int(sparse_top_k_blocks),
+                n_sink_blocks=int(sparse_n_sink_blocks),
+                n_local_blocks=int(sparse_n_local_blocks),
+                h_idx_k=s0.h_idx_k,
+                d_idx=s0.d_idx,
+                max_batch_size=self.max_batch_size,
+                kv_tier=self.kv_tier,
+                device=self.device,
+                dtype=self.dtype,
+                layer_csa2_modes=[sp.csa2_mode for sp in sparse_qsa_specs],
+            )
+
+        self._mla_fp4_kv: MLALatentFP4Cache | None = None
+        if mla_specs:
+            m0 = mla_specs[0]
+            self._mla_fp4_kv = MLALatentFP4Cache(
+                num_layers=len(mla_specs),
+                d_c=m0.mla_d_c,
+                d_rope=m0.mla_d_rope,
+                max_seq_len=self.max_seq_len,
+                page_size=int(sparse_page_size),
+                top_k_blocks=int(sparse_top_k_blocks),
+                n_sink_blocks=int(sparse_n_sink_blocks),
+                n_local_blocks=int(sparse_n_local_blocks),
+                max_batch_size=self.max_batch_size,
+                kv_tier=self.kv_tier,
+                device=self.device,
+                layer_csa2_modes=[sp.csa2_mode for sp in mla_specs],
+            )
+
+        # Allocate dense/R4KV/E8 KV cache for standard & looped attention layers.
         self._uniform_kv: StaticR4KVCache | StaticE8KVCache | StaticFP16KVCache | None = None
         self._het_r4_caches: list[StaticR4KVCache] = []
         self._het_k_bufs: list[torch.Tensor] = []
@@ -713,10 +1735,10 @@ class HybridFastDecodeRunner:
         self._het_aranges: list[torch.Tensor] = []
 
         unique_geoms = set(attn_geoms)
-        is_looped = self.loop_config is not None and self.loop_config.num_loops > 1
+        has_inkling_any = any(isinstance(sp, _AttnLayerSpec) and sp.is_inkling_attn for sp in self._specs)
         if len(unique_geoms) == 1 and attn_geoms[0][2] is None:
             n_kvh, hd, _ = attn_geoms[0]
-            if kv_mode == "r4kv" and hd in (64, 128, 256, 512) and not is_looped:
+            if kv_mode == "r4kv" and hd in (64, 128, 256, 512):
                 self._uniform_kv = StaticR4KVCache(
                     num_layers=len(attn_geoms),
                     n_kv_heads=n_kvh,
@@ -726,7 +1748,7 @@ class HybridFastDecodeRunner:
                     device=self.device,
                     dtype=self.dtype,
                 )
-            elif kv_mode == "e8" and hd <= 256 and not is_looped:
+            elif kv_mode == "e8" and hd <= 256 and not has_inkling_any:
                 self._uniform_kv = StaticE8KVCache(
                     num_layers=len(attn_geoms),
                     n_kv_heads=n_kvh,
@@ -747,16 +1769,15 @@ class HybridFastDecodeRunner:
                 )
         elif (
             kv_mode == "r4kv"
-            and not is_looped
+            and not has_inkling_any
             and self.device.type == "cuda"
             and cuda_ext.is_available()
             and attn_geoms
             and all(hd in (64, 128, 256, 512) for _, hd, _ in attn_geoms)
         ):
-            # Group heterogeneous attention layers by (n_kv_heads, head_dim, cap)
             group_specs: dict[tuple[int, int, int], list[_AttnLayerSpec]] = {}
             for sp in self._specs:
-                if isinstance(sp, _AttnLayerSpec):
+                if isinstance(sp, _AttnLayerSpec) and not sp.is_sparse_qsa and not sp.is_mla:
                     cap = min(self.max_seq_len, sp.sliding_window) if sp.sliding_window is not None else self.max_seq_len
                     gkey = (sp.num_kv_heads, sp.head_dim, cap)
                     group_specs.setdefault(gkey, []).append(sp)
@@ -774,7 +1795,7 @@ class HybridFastDecodeRunner:
                 for local_idx, sp in enumerate(sps):
                     sp.het_r4_cache = cache
                     sp.het_r4_slot = local_idx
-        else:
+        elif attn_geoms:
             for n_kvh, hd, sw in attn_geoms:
                 cap = min(self.max_seq_len, sw) if sw is not None else self.max_seq_len
                 self._het_caps.append(cap)
@@ -795,7 +1816,13 @@ class HybridFastDecodeRunner:
             "skip_o_fwht"
             in inspect.signature(StaticR4KVCache.fused_qk_norm_rope_pack_and_attend).parameters
         )
-        self.use_cuda_graph = bool(use_cuda_graph and self.device.type == "cuda" and not is_looped)
+        self._has_mla_or_sparse_qsa = bool(
+            self._sparse_r4_kv is not None or self._mla_fp4_kv is not None
+        )
+        # Looped models (Inkling-2-Mini 48 visits) are unlocked for full single-stream CUDA Graphs.
+        self.use_cuda_graph = bool(
+            use_cuda_graph and self.device.type == "cuda" and not self._has_mla_or_sparse_qsa
+        )
 
         self._static_token_id = torch.zeros((1, 1), dtype=torch.long, device=self.device)
         self._static_pos = torch.zeros((1,), dtype=torch.long, device=self.device)
@@ -809,10 +1836,36 @@ class HybridFastDecodeRunner:
         self._greedy_graph_captured: bool = False
         self._greedy_next_token: torch.Tensor | None = None
         self._greedy_has_step_advance: bool = False
+        self._m_graphs: dict[int, Any] = {}
+        self._m_static_inputs: dict[int, dict[str, torch.Tensor]] = {}
+        self._m_static_logits: dict[int, torch.Tensor] = {}
 
     @property
     def cuda_graph_active(self) -> bool:
-        return bool(self._graph_captured or self._greedy_graph_captured)
+        return bool(self._graph_captured or self._greedy_graph_captured or bool(self._m_graphs))
+
+    @property
+    def captured_graph_widths(self) -> list[int]:
+        widths: set[int] = set(self._m_graphs.keys())
+        if self._graph_captured or self._greedy_graph_captured:
+            widths.add(1)
+        return sorted(widths)
+
+    def attach_offload_engine(
+        self,
+        engine: DoorbellOffloadEngine | None,
+        layer_ids: Sequence[int] | None = None,
+    ) -> None:
+        """Attach or detach a strictly-lossless 3-tier DoorbellOffloadEngine across MoE layers."""
+        target_ids = None if layer_ids is None else {int(i) for i in layer_ids}
+        moe_cursor = 0
+        for sp in self._specs:
+            if sp.moe is None:
+                continue
+            if target_ids is None or sp.layer_idx in target_ids:
+                sp.moe.offload_engine = engine
+                sp.moe.offload_layer_id = moe_cursor
+            moe_cursor += 1
 
     def reset_cache(self) -> None:
         self._seq_len = 0
@@ -822,6 +1875,10 @@ class HybridFastDecodeRunner:
             self._uniform_kv.reset()
         for c in self._het_r4_caches:
             c.reset()
+        if self._sparse_r4_kv is not None:
+            self._sparse_r4_kv.reset()
+        if self._mla_fp4_kv is not None:
+            self._mla_fp4_kv.reset()
         for t in self._gdn_conv_states.values():
             t.zero_()
         for t in self._gdn_ckpt_conv_states.values():
@@ -834,8 +1891,22 @@ class HybridFastDecodeRunner:
             t.fill_(1.0)
         for t in self._sconv_states.values():
             t.zero_()
+        for t in self._dyn_conv4_k_rings.values():
+            t.zero_()
+        for t in self._dyn_conv4_k_pos.values():
+            t.zero_()
+        for t in self._dyn_conv4_v_rings.values():
+            t.zero_()
+        for t in self._dyn_conv4_v_pos.values():
+            t.zero_()
+        for t in self._dyn_conv4_k_hist.values():
+            t.zero_()
+        for t in self._dyn_conv4_v_hist.values():
+            t.zero_()
         self._loop_base_k.clear()
         self._loop_base_v.clear()
+        self._loop_pass_mem.clear()
+        self._engram_token_history.clear()
 
     def reset(self) -> None:
         """EngineStepBackend.reset: reset KV caches, GDN checkpoints, and ReplaySSM tape."""
@@ -872,7 +1943,7 @@ class HybridFastDecodeRunner:
             if tape_len <= 0:
                 conv_lin = base_conv.clone()
             else:
-                raw_tail = self._gdn_tape_qkv_raw[idx][:, :tape_len, :].transpose(1, 2)  # [1, C, tape_len]
+                raw_tail = self._gdn_tape_qkv_raw[idx][:, :tape_len, :].transpose(1, 2)
                 if tape_len >= ksz:
                     conv_lin = raw_tail[:, :, -ksz:].contiguous()
                 else:
@@ -883,12 +1954,28 @@ class HybridFastDecodeRunner:
                     conv_lin = torch.roll(conv_lin, shifts=shift, dims=-1)
             self._gdn_conv_states[idx].copy_(conv_lin)
 
+    def _restore_dyn_conv4_rings(self, target_len: int) -> None:
+        """Restore per-visit 4-tap dynamic causal conv ring buffers to target_len."""
+        cap = self._dyn_conv4_hist_cap
+        for rings, poses, hists in (
+            (self._dyn_conv4_k_rings, self._dyn_conv4_k_pos, self._dyn_conv4_k_hist),
+            (self._dyn_conv4_v_rings, self._dyn_conv4_v_pos, self._dyn_conv4_v_hist),
+        ):
+            for key, ring in rings.items():
+                hist = hists[key]
+                ring.zero_()
+                for lag in range(1, 4):
+                    p = target_len - lag
+                    if p >= 0:
+                        ring[:, :, p & 3, :].copy_(hist[:, :, p % cap, :])
+                poses[key].fill_(target_len)
+
     def _fold_gdn_tape(self) -> None:
-        """Fold committed pending ReplaySSM tape into GDN checkpoints (FP8 or FP32)."""
+        """Fold committed pending ReplaySSM tape into GDN checkpoints via gdn_treewy_commit."""
         w_valid = int(self._gdn_tape_len)
         if w_valid <= 0:
             return
-        tape_len_t = torch.tensor([w_valid], dtype=torch.int32, device=self.device)
+        accept_path_t = torch.arange(w_valid, dtype=torch.int32, device=self.device).unsqueeze(0)
         for spec in self._specs:
             if not isinstance(spec, _GDNLayerSpec):
                 continue
@@ -897,41 +1984,38 @@ class HybridFastDecodeRunner:
             ta = self._gdn_tape_a[idx][:, :w_valid, :]
             tb = self._gdn_tape_b[idx][:, :w_valid, :]
             if self.gdn_state_fp8:
-                gdn_replay_fold_h2_fp8(
+                gdn_treewy_commit(
                     tqkv,
                     ta,
                     tb,
                     spec.A_log,
                     spec.dt_bias,
                     self._gdn_rec_states_fp8[idx],
-                    self._gdn_rec_scales[idx],
-                    tape_len_t,
+                    accept_path_t,
                     spec.num_k_heads,
                     spec.num_v_heads,
+                    spec.head_k_dim,
+                    spec.head_v_dim,
+                    state_row_scale_opt=self._gdn_rec_scales[idx],
+                    state_mode=GDN_STATE_H2_FP8,
                     pace_clip_alpha=self.pace_clip_alpha,
                 )
             else:
-                rec_st = self._gdn_rec_states[idx]
-                rec_f32 = rec_st.float() if rec_st.dtype != torch.float32 else rec_st
-                kd = spec.num_k_heads * spec.head_k_dim
-                vd = spec.num_v_heads * spec.head_v_dim
-                rep = spec.num_v_heads // spec.num_k_heads
-                neg_exp_alog = -spec.A_log.exp()
-                for t_i in range(w_valid):
-                    _, k_raw, v_raw = torch.split(tqkv[:, t_i, :].float(), [kd, kd, vd], dim=-1)
-                    k = k_raw.view(1, spec.num_k_heads, spec.head_k_dim).repeat_interleave(rep, dim=1)
-                    v = v_raw.view(1, spec.num_v_heads, spec.head_v_dim)
-                    k = k * torch.rsqrt((k * k).sum(dim=-1, keepdim=True) + 1e-6)
-                    decay = (neg_exp_alog * F.softplus(ta[:, t_i, :].float() + spec.dt_bias)).exp()[..., None, None]
-                    beta = torch.sigmoid(tb[:, t_i, :].float()).unsqueeze(-1)
-                    rec_f32.mul_(decay)
-                    kv_mem = (rec_f32 * k.unsqueeze(-1)).sum(dim=-2)
-                    delta = (v - kv_mem) * beta
-                    rec_f32.add_(k.unsqueeze(-1) * delta.unsqueeze(-2))
-                if rec_st.dtype != torch.float32:
-                    rec_st.copy_(rec_f32.to(rec_st.dtype))
+                gdn_treewy_commit(
+                    tqkv,
+                    ta,
+                    tb,
+                    spec.A_log,
+                    spec.dt_bias,
+                    self._gdn_rec_states[idx],
+                    accept_path_t,
+                    spec.num_k_heads,
+                    spec.num_v_heads,
+                    spec.head_k_dim,
+                    spec.head_v_dim,
+                    state_mode=self._gdn_state_mode,
+                )
 
-            # Advance conv checkpoint to match _gdn_ckpt_seq_len + w_valid (in linear order).
             ksz = spec.conv_kernel_size
             raw_tail = self._gdn_tape_qkv_raw[idx][:, :w_valid, :].transpose(1, 2)
             if w_valid >= ksz:
@@ -947,7 +2031,7 @@ class HybridFastDecodeRunner:
         self._restore_gdn_conv_from_ckpt(0)
 
     def crop(self, seq_len: int) -> None:
-        """EngineStepBackend.crop: O(1) ReplaySSM GDN rollback + KV cache crop."""
+        """EngineStepBackend.crop: O(1) ReplaySSM GDN rollback + KV/conv/Engram crop."""
         target = int(seq_len)
         if target < 0:
             target = max(0, self._seq_len + target)
@@ -960,14 +2044,22 @@ class HybridFastDecodeRunner:
             self._restore_gdn_conv_from_ckpt(self._gdn_tape_len)
             if self._gdn_tape_len >= self.replay_window:
                 self._fold_gdn_tape()
+        if self._dyn_conv4_k_rings or self._dyn_conv4_v_rings:
+            self._restore_dyn_conv4_rings(target)
         self._seq_len = target
         if self._uniform_kv is not None:
             self._uniform_kv.crop(target)
         for c in self._het_r4_caches:
             c.crop(min(target, c.max_seq_len))
+        if self._sparse_r4_kv is not None:
+            self._sparse_r4_kv.crop(target)
+        if self._mla_fp4_kv is not None:
+            self._mla_fp4_kv.crop(target)
+        if self._engram_token_history:
+            del self._engram_token_history[target:]
 
     def memory_stats(self) -> dict[str, Any]:
-        """EngineStepBackend.memory_stats: KV cache, GDN FP8/BF16/FP32 state, and pinned embed stats."""
+        """EngineStepBackend.memory_stats: KV cache, GDN FP8/BF16/FP32 state, and frontier stats."""
         if self._uniform_kv is not None:
             stats = dict(self._uniform_kv.memory_stats())
         elif self._het_r4_caches:
@@ -995,15 +2087,739 @@ class HybridFastDecodeRunner:
             gdn_bytes = sum(int(t.numel() * t.element_size()) for t in self._gdn_rec_states.values())
         stats["gdn_state_bytes"] = gdn_bytes
         stats["gdn_state_fp8"] = bool(self.gdn_state_fp8)
+        stats["gdn_state_mode"] = int(self._gdn_state_mode)
         stats["gdn_state_dtype"] = str(self._gdn_state_dtype)
         stats["gdn_tape_len"] = int(self._gdn_tape_len)
         stats["gdn_ckpt_seq_len"] = int(self._gdn_ckpt_seq_len)
         stats["embed_pinned"] = bool(self._pinned_embed_weight is not None)
         stats["embed_vram_saved_bytes"] = int(self._embed_vram_saved_bytes)
+        stats["screened_head_active"] = bool(self._screened_head_index is not None)
+        stats["captured_graph_widths"] = self.captured_graph_widths
+        stats["total_visits"] = len(self._exec_schedule)
+        stats["num_logical_visits"] = len(self._exec_schedule)
+        stats["hyper_num_branches"] = int(self._hyper_num_branches)
         if self.loop_config is not None:
             stats["num_loops"] = int(self.loop_config.num_loops)
             stats["residual_quant_loop_kv"] = bool(self.loop_config.residual_quant_loop_kv)
+        if self._sparse_r4_kv is not None:
+            sp_stats = self._sparse_r4_kv.memory_stats()
+            stats["sparse_r4_kv"] = sp_stats
+            stats["sparse_qsa"] = sp_stats
+        if self._mla_fp4_kv is not None:
+            mla_stats = self._mla_fp4_kv.memory_stats()
+            stats["mla_fp4_kv"] = mla_stats
+            stats["mla_fp4"] = mla_stats
+        if self._engram_engine is not None:
+            stats["engram"] = self._engram_engine.stats()
         return stats
+
+    def _launch_engram_prefetch(
+        self,
+        token_ids_1d: Sequence[int],
+        start_pos: int,
+    ) -> PrefetchHandle | None:
+        """Pre-Layer-0 non-blocking NGQ2 Engram/PLE prefetch overlapped with Layer 0 compute."""
+        if self._engram_engine is None or not token_ids_1d:
+            return None
+        ctx_len = max(0, int(self._engram_engine.max_order) - 1)
+        hist_end = min(int(start_pos), len(self._engram_token_history))
+        hist_start = max(0, hist_end - ctx_len)
+        prefix = self._engram_token_history[hist_start:hist_end]
+        window = prefix + [int(t) for t in token_ids_1d]
+        return self._engram_engine.prefetch_for_tokens(window, query_start=len(prefix))
+
+    def _record_engram_tokens(self, token_ids_1d: Sequence[int], start_pos: int) -> None:
+        if self._engram_engine is None:
+            return
+        pos = int(start_pos)
+        if pos < len(self._engram_token_history):
+            del self._engram_token_history[pos:]
+        self._engram_token_history.extend(int(t) for t in token_ids_1d)
+
+    def _apply_engram_at_layer(
+        self,
+        layer_idx: int,
+        hidden: torch.Tensor,
+        engram_handle: PrefetchHandle | None,
+        resolved_box: list[torch.Tensor | None],
+    ) -> torch.Tensor:
+        """Resolve prefetched Engram/PLE embedding at target layers and fuse into hidden."""
+        if (
+            self._engram_engine is None
+            or engram_handle is None
+            or layer_idx not in self._engram_layer_ids
+        ):
+            return hidden
+        if resolved_box[0] is None:
+            resolved_box[0] = self._engram_engine.resolve_prefetch(engram_handle)
+        emb = resolved_box[0].to(device=hidden.device, dtype=hidden.dtype)
+        if emb.ndim == 2:
+            emb = emb.unsqueeze(0)
+        proj, gate = self._engram_layer_mods.get(layer_idx, (None, None))
+        if proj is not None:
+            emb = proj(emb)
+        if gate is not None:
+            if callable(gate):
+                try:
+                    delta = gate(hidden, emb)
+                except TypeError:
+                    delta = torch.sigmoid(gate(hidden)) * emb
+            else:
+                delta = emb
+        else:
+            delta = emb
+        return hidden + delta.to(dtype=hidden.dtype)
+
+    def _apply_hyper_res(
+        self,
+        h_spec: _HyperResSpec,
+        h_state: torch.Tensor,
+        sublayer_out: torch.Tensor | None,
+        norm_mod: nn.Module,
+        norm_params: tuple[torch.Tensor, float, float] | None,
+        signs_in: torch.Tensor | None = None,
+        padded_in: int = 0,
+        subspace_dim: int = 128,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Dispatch single-launch HYPER_GR4 / HYPER_IHC4 / HYPER_MEGA_MHC update + RMSNorm."""
+        if norm_params is not None:
+            nw, eps, w_off = norm_params
+        else:
+            raw_w = getattr(norm_mod, "weight", None)
+            nw = (
+                raw_w.detach().to(device=h_state.device, dtype=h_state.dtype)
+                if isinstance(raw_w, torch.Tensor)
+                else torch.ones((h_state.shape[-1],), dtype=h_state.dtype, device=h_state.device)
+            )
+            eps = float(getattr(norm_mod, "variance_epsilon", getattr(norm_mod, "eps", h_spec.eps)))
+            w_off = h_spec.weight_offset
+
+        if h_spec.mode == HYPER_GR4:
+            assert h_spec.w_down is not None and h_spec.w_up is not None
+            assert h_spec.b_pre is not None and h_spec.b_post is not None and h_spec.b_res is not None
+            assert h_spec.alpha_scales is not None
+            return hyper_gr4(
+                h_state,
+                h_spec.w_down,
+                h_spec.w_up,
+                h_spec.b_pre,
+                h_spec.b_post,
+                h_spec.b_res,
+                h_spec.alpha_scales,
+                nw,
+                sublayer_out=sublayer_out,
+                signs_in=signs_in,
+                eps=eps,
+                weight_offset=w_off,
+                padded_in=padded_in,
+                subspace_dim=subspace_dim,
+                gate_act=h_spec.gate_act,
+                combine_after_update=h_spec.combine_after_update,
+            )
+        if h_spec.mode == HYPER_IHC4:
+            assert h_spec.phi_width is not None and h_spec.phi_pre is not None and h_spec.phi_post is not None
+            assert h_spec.b_width is not None and h_spec.b_pre is not None and h_spec.b_post is not None
+            assert h_spec.alpha_scales is not None
+            return hyper_ihc4(
+                h_state,
+                h_spec.phi_width,
+                h_spec.phi_pre,
+                h_spec.phi_post,
+                h_spec.b_width,
+                h_spec.b_pre,
+                h_spec.b_post,
+                h_spec.alpha_scales,
+                nw,
+                sublayer_out=sublayer_out,
+                signs_in=signs_in,
+                eps=eps,
+                weight_offset=w_off,
+                sinkhorn_iters=h_spec.sinkhorn_iters,
+                sinkhorn_eps=h_spec.sinkhorn_eps,
+                convex_pre=h_spec.convex_pre,
+                padded_in=padded_in,
+                subspace_dim=subspace_dim,
+                combine_after_update=h_spec.combine_after_update,
+            )
+        if h_spec.mode == HYPER_MEGA_MHC:
+            assert h_spec.phi_all is not None
+            assert h_spec.b_pre is not None and h_spec.b_post is not None and h_spec.b_res is not None
+            assert h_spec.alpha_scales is not None
+            return hyper_mega_mhc(
+                h_state,
+                h_spec.phi_all,
+                h_spec.b_pre,
+                h_spec.b_post,
+                h_spec.b_res,
+                h_spec.alpha_scales,
+                nw,
+                sublayer_out=sublayer_out,
+                phi_rms_weight=h_spec.phi_rms_weight,
+                signs_in=signs_in,
+                eps=eps,
+                weight_offset=w_off,
+                sinkhorn_iters=h_spec.sinkhorn_iters,
+                sinkhorn_eps=h_spec.sinkhorn_eps,
+                padded_in=padded_in,
+                subspace_dim=subspace_dim,
+                combine_after_update=h_spec.combine_after_update,
+            )
+        raise ValueError(f"unexpected multi-branch hyper mode: {h_spec.mode}")
+
+    def _run_moe_block(
+        self,
+        moe_spec: _MoEBlockSpec,
+        h_mlp: torch.Tensor,
+        x_rot_i8: torch.Tensor | None = None,
+        x_scales: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Execute MoE block: Doorbell offload, Grouped T2TC/DP4A, LatentMoE, or PSR dense fallback."""
+        orig_shape = h_mlp.shape
+        x_2d = h_mlp.reshape(-1, orig_shape[-1])
+        x_lat = _apply_optional_proj(x_2d, moe_spec.latent_pre_proj)
+        route_in = x_lat if moe_spec.route_on_latent else x_2d
+        router_logits = moe_spec.router(route_in)
+        topk_ids, topk_weights = moe_route_topk(
+            router_logits,
+            moe_spec.top_k,
+            routing_mode=moe_spec.routing_mode,
+            router_bias=moe_spec.router_bias,
+            route_scale=moe_spec.route_scale,
+            renorm=moe_spec.renorm,
+        )
+
+        # Path 1: Strictly-lossless 3-tier Doorbell offload (0.000e+00 diff vs resident PSR).
+        if moe_spec.offload_engine is not None:
+            shared_in = moe_spec.shared_expert if (
+                moe_spec.latent_pre_proj is None and moe_spec.shared_expert_gate is None
+            ) else None
+            y_2d = moe_spec.offload_engine.forward_layer(
+                moe_spec.offload_layer_id,
+                x_lat,
+                topk_ids,
+                topk_weights,
+                shared_expert=shared_in,
+            )
+            y_2d = _apply_optional_proj(y_2d, moe_spec.latent_post_proj)
+            if moe_spec.shared_expert is not None and shared_in is None:
+                sh_out = moe_spec.shared_expert(x_2d).to(torch.float32)
+                if moe_spec.shared_expert_gate is not None:
+                    sh_out = sh_out * torch.sigmoid(moe_spec.shared_expert_gate(x_2d).to(torch.float32))
+                y_2d = (y_2d.to(torch.float32) + sh_out).to(dtype=h_mlp.dtype)
+            return y_2d.to(dtype=h_mlp.dtype).reshape(orig_shape)
+
+        # Path 2: Resident TrellisMoEBlock on CPU with deterministic PSR (bit-exact vs Doorbell).
+        if (
+            isinstance(moe_spec.raw_moe, TrellisMoEBlock)
+            and not (x_2d.is_cuda and cuda_ext.is_available())
+            and moe_spec.act_kind == 0
+            and moe_spec.latent_pre_proj is None
+            and moe_spec.latent_post_proj is None
+            and moe_spec.shared_expert_gate is None
+            and moe_spec.deterministic_psr
+        ):
+            y_2d = moe_spec.raw_moe.forward_hybrid_psr(
+                x_2d, topk_ids=topk_ids, topk_weights=topk_weights
+            )
+            return y_2d.to(dtype=h_mlp.dtype).reshape(orig_shape)
+
+        # Path 3: Grouped / Latent CPTC-TQIR Trellis MoE slabs (CUDA fast path + CPU reference).
+        if moe_spec.trellis_slabs is not None and moe_spec.slot_table is not None:
+            slabs = moe_spec.trellis_slabs
+            sub_dim = int(slabs["subspace_dim"])
+            inp_signs = moe_spec.input_signs_in
+            if inp_signs is None:
+                inp_signs = slabs.get("input_signs_in")
+            if moe_spec.latent_pre_proj is not None or moe_spec.latent_post_proj is not None:
+                assert inp_signs is not None
+                y_2d = latent_moe_trellis_i8(
+                    x_2d,
+                    inp_signs,
+                    moe_spec.slot_table,
+                    slabs["gate_up_packed"],
+                    slabs["gate_up_scales"],
+                    slabs["down_packed"],
+                    slabs["down_scales"],
+                    slabs["down_signs_in"],
+                    slabs["lut_f32"],
+                    int(slabs["hidden_size"]),
+                    int(slabs["inter_size"]),
+                    sub_dim,
+                    int(slabs["bits"]),
+                    int(slabs["trellis_depth"]),
+                    int(slabs["a0"]),
+                    int(slabs["a1"]),
+                    topk_ids=topk_ids,
+                    topk_weights=topk_weights,
+                    latent_pre_proj=moe_spec.latent_pre_proj,
+                    latent_post_proj=moe_spec.latent_post_proj,
+                    slot_bits=moe_spec.slot_bits,
+                    act_kind=moe_spec.act_kind,
+                    gate_cap=moe_spec.gate_cap,
+                    up_cap=moe_spec.up_cap,
+                    out_dtype=h_mlp.dtype,
+                    deterministic_psr=moe_spec.deterministic_psr,
+                    mixed_slot_table=moe_spec.mixed_slot_table,
+                )
+            else:
+                if x_rot_i8 is None or x_scales is None:
+                    assert inp_signs is not None
+                    x_rot_i8, x_scales = _fwht_quantize_i8_cpu(
+                        x_2d, inp_signs, int(slabs["padded_in"]), sub_dim
+                    )
+                y_2d = grouped_moe_trellis_i8(
+                    x_rot_i8,
+                    x_scales,
+                    topk_ids,
+                    topk_weights,
+                    moe_spec.slot_table,
+                    slabs["gate_up_packed"],
+                    slabs["gate_up_scales"],
+                    slabs["down_packed"],
+                    slabs["down_scales"],
+                    slabs["down_signs_in"],
+                    slabs["lut_f32"],
+                    int(slabs["hidden_size"]),
+                    int(slabs["inter_size"]),
+                    sub_dim,
+                    int(slabs["bits"]),
+                    int(slabs["trellis_depth"]),
+                    int(slabs["a0"]),
+                    int(slabs["a1"]),
+                    slot_bits=moe_spec.slot_bits,
+                    act_kind=moe_spec.act_kind,
+                    gate_cap=moe_spec.gate_cap,
+                    up_cap=moe_spec.up_cap,
+                    out_dtype=h_mlp.dtype,
+                    deterministic_psr=moe_spec.deterministic_psr,
+                    mixed_slot_table=moe_spec.mixed_slot_table,
+                )
+            if moe_spec.shared_expert is not None:
+                sh_out = moe_spec.shared_expert(x_2d).to(torch.float32)
+                if moe_spec.shared_expert_gate is not None:
+                    sh_out = sh_out * torch.sigmoid(moe_spec.shared_expert_gate(x_2d).to(torch.float32))
+                y_2d = (y_2d.to(torch.float32) + sh_out).to(dtype=h_mlp.dtype)
+            return y_2d.reshape(orig_shape)
+
+        # Path 4: Generic PyTorch experts with deterministic PSR ascending logical expert_id merge.
+        experts = moe_spec.routed_experts
+        if experts is None:
+            return moe_spec.raw_moe(h_mlp)
+        batch_m = int(x_lat.shape[0])
+        out_dim = int(x_lat.shape[-1])
+        ids_cpu = topk_ids.detach().cpu().tolist()
+        w_cpu = topk_weights.detach().cpu().to(torch.float32).tolist()
+        y_acc = torch.zeros((batch_m, out_dim), dtype=torch.float32, device=x_lat.device)
+        for m in range(batch_m):
+            pairs = [
+                (int(ids_cpu[m][k_i]), k_i)
+                for k_i in range(len(ids_cpu[m]))
+                if 0 <= int(ids_cpu[m][k_i]) < moe_spec.num_experts
+            ]
+            if moe_spec.deterministic_psr:
+                pairs.sort(key=lambda item: (item[0], item[1]))
+            x_tok = x_lat[m : m + 1]
+            acc = torch.zeros((out_dim,), dtype=torch.float32, device=x_lat.device)
+            for eid, k_i in pairs:
+                exp = experts[eid]
+                if hasattr(exp, "gate_proj") and hasattr(exp, "up_proj") and hasattr(exp, "down_proj"):
+                    g_v = exp.gate_proj(x_tok)
+                    u_v = exp.up_proj(x_tok)
+                    act_v = moe_activation_mul(
+                        g_v,
+                        u_v,
+                        act_kind=moe_spec.act_kind,
+                        gate_cap=moe_spec.gate_cap,
+                        up_cap=moe_spec.up_cap,
+                    ).to(dtype=x_tok.dtype)
+                    y_e = exp.down_proj(act_v).to(torch.float32)[0]
+                else:
+                    y_e = exp(x_tok).to(torch.float32)[0]
+                acc = acc + y_e * float(w_cpu[m][k_i])
+            y_acc[m] = acc
+        y_2d = _apply_optional_proj(y_acc.to(dtype=h_mlp.dtype), moe_spec.latent_post_proj)
+        if moe_spec.shared_expert is not None:
+            sh_out = moe_spec.shared_expert(x_2d).to(torch.float32)
+            if moe_spec.shared_expert_gate is not None:
+                sh_out = sh_out * torch.sigmoid(moe_spec.shared_expert_gate(x_2d).to(torch.float32))
+            y_2d = (y_2d.to(torch.float32) + sh_out).to(dtype=h_mlp.dtype)
+        return y_2d.to(dtype=h_mlp.dtype).reshape(orig_shape)
+
+    def _run_inkling_dyn_conv4(
+        self,
+        spec: _AttnLayerSpec,
+        loop_iter: int,
+        h_src: torch.Tensor,
+        x_kv: torch.Tensor,
+        *,
+        is_v: bool,
+        start_pos: int | None,
+        update_cache: bool,
+    ) -> torch.Tensor:
+        """Apply per-visit Inkling 4-tap dynamic causal conv to K or V [1, H_kv, M, D]."""
+        key = (spec.layer_idx, loop_iter)
+        if is_v:
+            proj = spec.dyn_conv4_v_proj
+            static_taps = spec.dyn_conv4_v_taps
+            bias = spec.dyn_conv4_v_bias
+            ring = self._dyn_conv4_v_rings.get(key)
+            rpos = self._dyn_conv4_v_pos.get(key)
+            hist = self._dyn_conv4_v_hist.get(key)
+        else:
+            proj = spec.dyn_conv4_k_proj
+            static_taps = spec.dyn_conv4_k_taps
+            bias = spec.dyn_conv4_k_bias
+            ring = self._dyn_conv4_k_rings.get(key)
+            rpos = self._dyn_conv4_k_pos.get(key)
+            hist = self._dyn_conv4_k_hist.get(key)
+        if ring is None or rpos is None:
+            return x_kv
+        m = int(x_kv.shape[2])
+        if proj is not None:
+            taps = proj(h_src).view(1, m, spec.num_kv_heads, 4).transpose(1, 2).contiguous()
+        elif static_taps is not None:
+            taps = static_taps
+        else:
+            return x_kv
+        if update_cache and hist is not None and start_pos is not None:
+            cap = self._dyn_conv4_hist_cap
+            for t_i in range(m):
+                hist[:, :, (int(start_pos) + t_i) % cap, :].copy_(x_kv[:, :, t_i, :])
+        res = x_kv if spec.dyn_conv4_residual else None
+        return inkling_dyn_conv4(
+            x_kv,
+            ring,
+            taps,
+            rpos,
+            residual=res,
+            bias=bias,
+            update_ring=update_cache,
+            advance_ring_pos=update_cache,
+        )
+
+    def _run_inkling_attend(
+        self,
+        spec: _AttnLayerSpec,
+        slot_idx: int,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        q_rel: torch.Tensor | None,
+        attn_gate_bhsd: torch.Tensor | None,
+        start_pos: int | None,
+        pos_vec: torch.Tensor,
+        seq_len_t: torch.Tensor | None,
+        tree_mask: torch.Tensor | None,
+        update_cache: bool,
+    ) -> torch.Tensor:
+        """Execute Inkling-2-Mini no-RoPE rel-bias attention (M=1 CUDA Graph or M=1..16 verify)."""
+        m = int(q.shape[2])
+        v_eps = float(spec.v_norm_eps or 0.0)
+        sw = int(spec.sliding_window or 0)
+
+        # Write K, V to visit's static KV slot when update_cache=True.
+        k_cache: torch.Tensor
+        v_cache: torch.Tensor
+        k_scales: torch.Tensor | None = None
+        v_scales: torch.Tensor | None = None
+        k_bits = 0
+        v_bits = 0
+
+        if isinstance(self._uniform_kv, StaticR4KVCache):
+            if update_cache:
+                if m == 1 and seq_len_t is not None and start_pos is None:
+                    self._uniform_kv.write_m_graph(slot_idx, k, v, pos_vec)
+                else:
+                    assert start_pos is not None
+                    self._uniform_kv.write_range(slot_idx, k, v, int(start_pos))
+            k_cache = self._uniform_kv.k_packed[slot_idx]
+            k_scales = self._uniform_kv.k_scales[slot_idx]
+            v_cache = self._uniform_kv.v_packed[slot_idx]
+            v_scales = self._uniform_kv.v_scales[slot_idx]
+            k_bits = int(self._uniform_kv.k_bits)
+            v_bits = int(self._uniform_kv.v_bits)
+        elif isinstance(self._uniform_kv, StaticFP16KVCache):
+            if update_cache:
+                if m == 1 and seq_len_t is not None and start_pos is None:
+                    self._uniform_kv.write_m_graph(slot_idx, k, v, pos_vec)
+                else:
+                    assert start_pos is not None
+                    self._uniform_kv.write_range(slot_idx, k, v, int(start_pos))
+            k_cache = self._uniform_kv.k_bufs[slot_idx]
+            v_cache = self._uniform_kv.v_bufs[slot_idx]
+        else:
+            k_buf = self._het_k_bufs[slot_idx]
+            v_buf = self._het_v_bufs[slot_idx]
+            cap = self._het_caps[slot_idx]
+            if update_cache:
+                if m == 1 and start_pos is None:
+                    slot_pos = (pos_vec % cap) if spec.sliding_window is not None else pos_vec
+                    idx_exp = slot_pos.view(1, 1, 1, 1).expand(1, spec.num_kv_heads, 1, spec.head_dim)
+                    k_buf.scatter_(2, idx_exp, k)
+                    v_buf.scatter_(2, idx_exp, v)
+                else:
+                    assert start_pos is not None
+                    s0 = int(start_pos)
+                    s1 = s0 + m
+                    if spec.sliding_window is not None:
+                        w_pos = torch.arange(s0, s1, device=self.device) % cap
+                        idx_exp = w_pos.view(1, 1, m, 1).expand(1, spec.num_kv_heads, m, spec.head_dim)
+                        k_buf.scatter_(2, idx_exp, k)
+                        v_buf.scatter_(2, idx_exp, v)
+                    else:
+                        k_buf[:, :, s0:s1, :].copy_(k)
+                        v_buf[:, :, s0:s1, :].copy_(v)
+            k_cache = k_buf
+            v_cache = v_buf
+
+        # Causal chain M=1 (graph-safe) or M=2..16 (bit-exact match with sequential M=1).
+        if tree_mask is None and update_cache:
+            if m == 1:
+                eff_seq = seq_len_t if seq_len_t is not None else (pos_vec + 1)
+                return r4kv_inkling_decode_attn(
+                    q,
+                    k_cache,
+                    v_cache,
+                    eff_seq,
+                    spec.scaling,
+                    k_scales=k_scales,
+                    v_scales=v_scales,
+                    k_bits=k_bits,
+                    v_bits=v_bits,
+                    q_is_rotated=False,
+                    q_rel=q_rel,
+                    rel_table=spec.rel_table,
+                    rel_extent=spec.rel_extent,
+                    rel_l2_clip=spec.rel_l2_clip,
+                    qk_l2_clip=spec.qk_l2_clip,
+                    v_norm_eps=v_eps,
+                    sink_logit=spec.sink_logit,
+                    attn_gate=attn_gate_bhsd,
+                    log_scale_n_floor=spec.log_scale_n_floor,
+                    log_scale_alpha=spec.log_scale_alpha,
+                    sliding_window=sw,
+                    q_pos=pos_vec,
+                ).to(q.dtype)
+            outs_m: list[torch.Tensor] = []
+            for t_i in range(m):
+                q_t = q[:, :, t_i : t_i + 1, :]
+                qr_t = q_rel[:, :, t_i : t_i + 1, :] if q_rel is not None else None
+                ag_t = attn_gate_bhsd[:, :, t_i : t_i + 1, :] if attn_gate_bhsd is not None else None
+                qp_t = pos_vec[t_i : t_i + 1]
+                sl_t = (qp_t + 1) if start_pos is None else (int(start_pos) + t_i + 1)
+                o_t = r4kv_inkling_decode_attn(
+                    q_t,
+                    k_cache,
+                    v_cache,
+                    sl_t,
+                    spec.scaling,
+                    k_scales=k_scales,
+                    v_scales=v_scales,
+                    k_bits=k_bits,
+                    v_bits=v_bits,
+                    q_is_rotated=False,
+                    q_rel=qr_t,
+                    rel_table=spec.rel_table,
+                    rel_extent=spec.rel_extent,
+                    rel_l2_clip=spec.rel_l2_clip,
+                    qk_l2_clip=spec.qk_l2_clip,
+                    v_norm_eps=v_eps,
+                    sink_logit=spec.sink_logit,
+                    attn_gate=ag_t,
+                    log_scale_n_floor=spec.log_scale_n_floor,
+                    log_scale_alpha=spec.log_scale_alpha,
+                    sliding_window=sw,
+                    q_pos=qp_t,
+                )
+                outs_m.append(o_t)
+            return torch.cat(outs_m, dim=2).to(q.dtype)
+
+        # Read-only or branching tree-mask Inkling attention fallback.
+        s0_i = int(start_pos) if start_pos is not None else int(pos_vec[0].item())
+        if isinstance(self._uniform_kv, StaticR4KVCache) and s0_i > 0:
+            k_pre = self._uniform_kv._unpack_prefix(k_cache, k_scales, s0_i, k_bits).to(torch.float32)  # type: ignore[arg-type]
+            v_pre = self._uniform_kv._unpack_prefix(v_cache, v_scales, s0_i, v_bits).to(torch.float32)  # type: ignore[arg-type]
+        elif s0_i > 0:
+            k_pre = k_cache[:, :, :s0_i, :].to(torch.float32)
+            v_pre = v_cache[:, :, :s0_i, :].to(torch.float32)
+        else:
+            k_pre = k[:, :, :0, :].to(torch.float32)
+            v_pre = v[:, :, :0, :].to(torch.float32)
+
+        k_all = torch.cat([k_pre, k.to(torch.float32)], dim=2)
+        v_all = torch.cat([v_pre, v.to(torch.float32)], dim=2)
+        qf = q.to(torch.float32)
+        if spec.qk_l2_clip > 0.0:
+            qf = qf * torch.clamp(spec.qk_l2_clip / torch.sqrt((qf * qf).sum(dim=-1, keepdim=True) + 1e-12), max=1.0)
+            k_all = k_all * torch.clamp(spec.qk_l2_clip / torch.sqrt((k_all * k_all).sum(dim=-1, keepdim=True) + 1e-12), max=1.0)
+        if v_eps > 0.0:
+            v_all = v_all * torch.rsqrt((v_all * v_all).mean(dim=-1, keepdim=True) + v_eps)
+
+        gqa = spec.num_heads // spec.num_kv_heads
+        if gqa > 1:
+            k_all = k_all.repeat_interleave(gqa, dim=1)
+            v_all = v_all.repeat_interleave(gqa, dim=1)
+
+        s1_i = s0_i + m
+        k_pos_all = torch.cat([torch.arange(s0_i, device=self.device), pos_vec], dim=0) if s0_i > 0 else pos_vec
+        if tree_mask is not None:
+            pre_m = torch.ones((m, s0_i), dtype=torch.bool, device=self.device)
+            full_m = torch.cat([pre_m, tree_mask], dim=1) if s0_i > 0 else tree_mask
+        else:
+            full_m = torch.arange(s1_i, device=self.device).unsqueeze(0) <= pos_vec.unsqueeze(1)
+        if sw > 0:
+            full_m = full_m & (k_pos_all.unsqueeze(0) > pos_vec.unsqueeze(1) - sw)
+
+        scores = torch.matmul(qf, k_all.transpose(-2, -1)) * float(spec.scaling)
+        if q_rel is not None and spec.rel_table is not None:
+            qr = q_rel.to(torch.float32)
+            if spec.rel_l2_clip > 0.0:
+                qr = qr * torch.clamp(spec.rel_l2_clip / torch.sqrt((qr * qr).sum(dim=-1, keepdim=True) + 1e-12), max=1.0)
+            rt = spec.rel_table.to(torch.float32)
+            eff_ext = min(spec.rel_extent, int(rt.shape[-2]))
+            dist = (pos_vec.unsqueeze(-1) - k_pos_all.unsqueeze(-2)).clamp(0, eff_ext - 1)
+            r_src = rt[0] if (rt.ndim == 3 and rt.shape[0] == 1) else rt
+            if r_src.ndim == 2:
+                r_vec = r_src[dist]
+                if spec.rel_l2_clip > 0.0:
+                    r_vec = r_vec * torch.clamp(spec.rel_l2_clip / torch.sqrt((r_vec * r_vec).sum(dim=-1, keepdim=True) + 1e-12), max=1.0)
+                rel_b = torch.einsum("bhmd,mld->bhml", qr, r_vec)
+            else:
+                r_heads = r_src if r_src.shape[0] == spec.num_heads else r_src.repeat_interleave(gqa, dim=0)
+                r_vec = r_heads[:, dist, :]
+                if spec.rel_l2_clip > 0.0:
+                    r_vec = r_vec * torch.clamp(spec.rel_l2_clip / torch.sqrt((r_vec * r_vec).sum(dim=-1, keepdim=True) + 1e-12), max=1.0)
+                rel_b = torch.einsum("bhmd,hmld->bhml", qr, r_vec)
+            scores = scores + rel_b * float(spec.scaling)
+
+        scores = scores.masked_fill(~full_m.view(1, 1, m, s1_i), float("-inf"))
+        if spec.sink_logit is not None:
+            s_vec = spec.sink_logit.to(torch.float32).reshape(-1)[: spec.num_heads].view(1, spec.num_heads, 1, 1)
+            m_all = torch.maximum(scores.amax(dim=-1, keepdim=True), s_vec)
+            exp_r = torch.exp(scores - m_all)
+            exp_s = torch.exp(s_vec - m_all)
+            w = exp_r / (exp_r.sum(dim=-1, keepdim=True) + exp_s).clamp(min=1e-12)
+        else:
+            w = F.softmax(scores, dim=-1, dtype=torch.float32)
+        out = torch.matmul(w, v_all)
+        if attn_gate_bhsd is not None:
+            out = out * torch.sigmoid(attn_gate_bhsd.to(torch.float32))
+        return out.to(q.dtype)
+
+    def _run_sparse_qsa_attend(
+        self,
+        spec: _AttnLayerSpec,
+        h_norm: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        attn_gate_bhsd: torch.Tensor | None,
+        start_pos: int,
+        pos_vec: torch.Tensor,
+        update_cache: bool,
+    ) -> torch.Tensor:
+        """Execute QSA HyTopK block-sparse R4KV attention via SparseR4KVCache."""
+        assert self._sparse_r4_kv is not None
+        m = int(q.shape[2])
+        k_idx: torch.Tensor | None = None
+        if spec.k_idx_proj is not None:
+            k_idx = spec.k_idx_proj(h_norm).view(1, m, spec.h_idx_k, spec.d_idx)
+        q_idx: torch.Tensor | None = None
+        if spec.q_idx_proj is not None:
+            q_idx = spec.q_idx_proj(h_norm).view(1, m, spec.h_idx_q, spec.d_idx)
+        else:
+            qf = q.to(torch.float32).permute(0, 2, 1, 3)  # [1, M, H_q, D]
+            if spec.num_heads >= spec.h_idx_q and (spec.num_heads % spec.h_idx_q) == 0:
+                qf = qf.reshape(1, m, spec.h_idx_q, spec.num_heads // spec.h_idx_q, spec.head_dim).mean(dim=3)
+            else:
+                qf = qf.mean(dim=2, keepdim=True).expand(1, m, spec.h_idx_q, spec.head_dim)
+            q_idx = qf[..., : spec.d_idx] if spec.head_dim >= spec.d_idx else F.pad(qf, (0, spec.d_idx - spec.head_dim))
+        idx_w: torch.Tensor | None = None
+        if spec.idx_weights_proj is not None:
+            idx_w = spec.idx_weights_proj(h_norm).view(1, m, spec.h_idx_q)
+
+        if update_cache:
+            self._sparse_r4_kv.write_range(
+                spec.sparse_slot_idx, k, v, start_pos=int(start_pos), k_idx=k_idx
+            )
+        q_pos_t = pos_vec.to(dtype=torch.int32).unsqueeze(0)
+        return self._sparse_r4_kv.attend_sparse(
+            layer_idx=spec.sparse_slot_idx,
+            q=q,
+            q_idx=q_idx,
+            scaling=spec.scaling,
+            q_pos=q_pos_t,
+            attn_gate=attn_gate_bhsd,
+            idx_weights=idx_w,
+        ).to(q.dtype)
+
+    def _run_mla_layer(
+        self,
+        spec: _AttnLayerSpec,
+        h_norm: torch.Tensor,
+        start_pos: int,
+        pos_vec: torch.Tensor,
+        update_cache: bool,
+    ) -> torch.Tensor:
+        """Execute Hy4-Flash / DeepSeek-V4.1 MLA IndexPool / CSA2 FP4 latent attention."""
+        assert self._mla_fp4_kv is not None
+        assert spec.q_nope_proj is not None and spec.q_pe_proj is not None
+        assert spec.c_kv_proj is not None and spec.k_pe_proj is not None
+        m = int(h_norm.shape[1])
+
+        q_nope = spec.q_nope_proj(h_norm).view(1, m, spec.num_heads, spec.mla_d_c).transpose(1, 2)
+        q_pe = spec.q_pe_proj(h_norm).view(1, m, spec.num_heads, spec.mla_d_rope).transpose(1, 2)
+        c_kv = spec.c_kv_proj(h_norm)
+        if spec.kv_a_norm is not None:
+            c_kv = spec.kv_a_norm(c_kv)
+        k_pe = spec.k_pe_proj(h_norm)
+
+        if spec.cos_cache is not None and spec.sin_cache is not None:
+            cos = spec.cos_cache.index_select(0, pos_vec).view(1, 1, m, -1)
+            sin = spec.sin_cache.index_select(0, pos_vec).view(1, 1, m, -1)
+            k_pe_4d = k_pe.view(1, 1, m, spec.mla_d_rope)
+            q_pe, k_pe_4d = _apply_partial_rope(q_pe, k_pe_4d, cos, sin)
+            k_pe = k_pe_4d[:, 0, :, :]
+
+        if update_cache:
+            self._mla_fp4_kv.write_range(spec.mla_slot_idx, c_kv, k_pe, start_pos=int(start_pos))
+
+        if spec.mla_q_idx_proj is not None:
+            q_idx = spec.mla_q_idx_proj(h_norm).view(1, m, -1, self._mla_fp4_kv.d_pool)
+        else:
+            q_idx = q_nope.transpose(1, 2)
+        q_pe_idx = (
+            spec.mla_q_pe_idx_proj(h_norm).view(1, m, -1, spec.mla_d_rope)
+            if spec.mla_q_pe_idx_proj is not None
+            else None
+        )
+        attn_gate = (
+            spec.attn_gate_proj(h_norm).view(1, m, spec.num_heads, spec.mla_d_c).transpose(1, 2)
+            if spec.attn_gate_proj is not None
+            else None
+        )
+        q_pos_t = pos_vec.to(dtype=torch.int32).unsqueeze(0)
+        attn_out = self._mla_fp4_kv.attend(
+            layer_idx=spec.mla_slot_idx,
+            q_nope=q_nope,
+            q_pe=q_pe,
+            scaling=spec.scaling,
+            q_idx=q_idx,
+            q_pe_idx=q_pe_idx,
+            q_pos=q_pos_t,
+            attn_gate=attn_gate,
+        ).to(h_norm.dtype)
+        # attn_out: [1, H_q, M, D_c] -> optional v_up_proj -> o_proj
+        attn_flat = attn_out.transpose(1, 2)  # [1, M, H_q, D_c]
+        if spec.v_up_proj is not None:
+            v_in_dim = getattr(spec.v_up_proj, "in_features", None)
+            if v_in_dim == spec.mla_d_c:
+                attn_flat = spec.v_up_proj(attn_flat).reshape(1, m, -1)
+            else:
+                attn_flat = spec.v_up_proj(attn_flat.reshape(1, m, -1))
+        else:
+            attn_flat = attn_flat.reshape(1, m, -1)
+        return spec.o_proj(attn_flat)
 
     def _apply_sconv(
         self,
@@ -1019,7 +2835,7 @@ class HybridFastDecodeRunner:
         if st is None:
             return hidden
         ksz = int(st.shape[-1])
-        x_t = hidden.transpose(1, 2)  # [1, H, M]
+        x_t = hidden.transpose(1, 2)
         combined = torch.cat([st[:, :, 1:], x_t], dim=-1)
         if update_state:
             if combined.shape[-1] >= ksz:
@@ -1054,10 +2870,8 @@ class HybridFastDecodeRunner:
         if isinstance(d_rel, torch.Tensor):
             w = d_rel.to(device=device, dtype=dtype)
             if w.ndim == 1 and w.numel() == spec.num_heads:
-                # Per-head linear relative decay slope (ALiBi/d_rel style): -slope * dist
                 return (-w.view(1, spec.num_heads, 1, 1) * dist.to(dtype).view(1, 1, *dist.shape))
             if w.ndim == 2:
-                # Lookup table [H_q, max_dist]
                 clamped = dist.clamp(max=w.shape[-1] - 1)
                 return w[:, clamped].unsqueeze(0)
         return None
@@ -1065,6 +2879,7 @@ class HybridFastDecodeRunner:
     def _spec_uses_fused_conv_gdn(self, spec: _GDNLayerSpec) -> bool:
         return (
             self._use_cuda_fusions
+            and not self.gdn_state_fp8
             and spec.out_is_trellis
             and isinstance(spec.out_proj, TrellisLinear)
             and spec.head_k_dim == 128
@@ -1096,11 +2911,49 @@ class HybridFastDecodeRunner:
         residual: torch.Tensor,
         use_fusions: bool,
         defer_gemma_post: bool = False,
+        h_mlp_override: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Run post-attention residual + norm + MLP; returns (hidden, pending_mlp_out)."""
+        """Run post-attention residual + norm + dense MLP or MoE; returns (hidden, pending_mlp_out)."""
+        if h_mlp_override is not None:
+            if spec.moe is not None:
+                return residual, self._run_moe_block(spec.moe, h_mlp_override)
+            if spec.gate_up_fused is not None and spec.gate_up_fused.shared_signs:
+                g_o, u_o = spec.gate_up_fused(h_mlp_override)
+                assert spec.down_proj is not None
+                return residual, spec.down_proj(spec.act_fn(g_o) * u_o)
+            assert spec.gate_proj is not None and spec.up_proj is not None and spec.down_proj is not None
+            return residual, spec.down_proj(spec.act_fn(spec.gate_proj(h_mlp_override)) * spec.up_proj(h_mlp_override))
+
+        if spec.moe is not None:
+            if isinstance(spec, _AttnLayerSpec) and spec.has_gemma_norms:
+                assert spec.pre_feedforward_layernorm is not None
+                assert spec.post_feedforward_layernorm is not None
+                if spec.post_attn_fast is not None:
+                    pw, peps = spec.post_attn_fast
+                    attn_out = F.rms_norm(attn_out, (pw.shape[0],), pw, peps)
+                else:
+                    attn_out = spec.post_attention_layernorm(attn_out)
+                res2 = residual + attn_out
+                h_mlp = spec.pre_feedforward_layernorm(res2)
+                mlp_out = self._run_moe_block(spec.moe, h_mlp)
+                if spec.post_ffn_fast is not None:
+                    fw, feps = spec.post_ffn_fast
+                    mlp_out = F.rms_norm(mlp_out, (fw.shape[0],), fw, feps)
+                else:
+                    mlp_out = spec.post_feedforward_layernorm(mlp_out)
+                hidden = res2 + mlp_out
+                if spec.layer_scalar is not None:
+                    hidden = hidden * spec.layer_scalar
+                return hidden, None
+            hidden = residual + attn_out
+            h_mlp = spec.post_attention_layernorm(hidden)
+            mlp_out = self._run_moe_block(spec.moe, h_mlp)
+            return hidden, mlp_out
+
         if isinstance(spec, _AttnLayerSpec) and spec.has_gemma_norms:
             assert spec.pre_feedforward_layernorm is not None
             assert spec.post_feedforward_layernorm is not None
+            assert spec.down_proj is not None
             if (
                 use_fusions
                 and spec.gate_up_fused is not None
@@ -1161,6 +3014,7 @@ class HybridFastDecodeRunner:
                     g_o, u_o = spec.gate_up_fused(h_mlp)
                     mlp_out = spec.down_proj(spec.act_fn(g_o) * u_o)
                 else:
+                    assert spec.gate_proj is not None and spec.up_proj is not None
                     mlp_out = spec.down_proj(spec.act_fn(spec.gate_proj(h_mlp)) * spec.up_proj(h_mlp))
             if defer_gemma_post and use_fusions and spec.post_ffn_norm_params is not None:
                 return res2, mlp_out
@@ -1174,6 +3028,7 @@ class HybridFastDecodeRunner:
                 hidden = hidden * spec.layer_scalar
             return hidden, None
 
+        assert spec.down_proj is not None
         if (
             use_fusions
             and spec.gate_up_fused is not None
@@ -1245,8 +3100,178 @@ class HybridFastDecodeRunner:
             g_o, u_o = spec.gate_up_fused(h_mlp)
             mlp_out = spec.down_proj(spec.act_fn(g_o) * u_o)
         else:
+            assert spec.gate_proj is not None and spec.up_proj is not None
             mlp_out = spec.down_proj(spec.act_fn(spec.gate_proj(h_mlp)) * spec.up_proj(h_mlp))
         return hidden, mlp_out
+
+    def _apply_engram_to_state(
+        self,
+        layer_idx: int,
+        hidden: torch.Tensor,
+        h_state: torch.Tensor | None,
+        engram_handle: PrefetchHandle | None,
+        resolved_box: list[torch.Tensor | None],
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Apply resolved Engram/PLE residual into hidden [1, M, D] and optional multi-branch h_state."""
+        if (
+            self._engram_engine is None
+            or engram_handle is None
+            or layer_idx not in self._engram_layer_ids
+        ):
+            return hidden, h_state
+        if h_state is not None:
+            ref = h_state.mean(dim=2)
+            updated = self._apply_engram_at_layer(layer_idx, ref, engram_handle, resolved_box)
+            delta = updated - ref
+            h_state = h_state + delta.unsqueeze(2)
+            return updated, h_state
+        return self._apply_engram_at_layer(layer_idx, hidden, engram_handle, resolved_box), None
+
+    def _run_inkling_ctrl_step(
+        self,
+        spec: _AttnLayerSpec,
+        hidden: torch.Tensor,
+        pass_mem: dict[int, torch.Tensor],
+        completed_blocks: list[torch.Tensor],
+        block_count: int,
+        loop_iter: int,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+    ]:
+        """Run Inkling block attention residual and rank-64 cross-pass controllers (passes 2+)."""
+        if spec.block_attn_res is not None and completed_blocks:
+            br = spec.block_attn_res
+            assert br.q_proj is not None
+            hist_list = completed_blocks + ([hidden] if block_count > 0 else [])
+            depth_hist = torch.stack(hist_list, dim=2)  # [1, M, K_hist, D]
+            h_res, _, _, _ = inkling_block_attn_res(
+                depth_hist,
+                br.q_proj,
+                key_norm_weight=br.key_norm_weight,
+                out_norm_weight=None,
+                attn_scale=br.attn_scale,
+                eps=br.eps,
+                weight_offset=br.weight_offset,
+            )
+            hidden = h_res
+
+        if loop_iter >= 1 and spec.cross_pass_ctrl is not None:
+            ctrl = spec.cross_pass_ctrl
+            assert ctrl.w_f_down is not None and ctrl.w_f_up is not None
+            assert ctrl.w_g_down is not None and ctrl.w_g_up is not None
+            m_prev = pass_mem.get(spec.layer_idx, hidden)
+            m_tok, d = int(hidden.shape[1]), int(hidden.shape[2])
+            y_ctrl, _, _, _ = inkling_ctrl(
+                m_prev.reshape(m_tok, d),
+                ctrl.w_f_down,
+                ctrl.w_f_up,
+                ctrl.w_g_down,
+                ctrl.w_g_up,
+                x_in=hidden.reshape(m_tok, d),
+                b_f_down=ctrl.b_f_down,
+                b_f_up=ctrl.b_f_up,
+                b_g_down=ctrl.b_g_down,
+                b_g_up=ctrl.b_g_up,
+                eps=ctrl.eps,
+                weight_offset=ctrl.weight_offset,
+            )
+            y_ctrl = y_ctrl.reshape(1, m_tok, -1, d)
+            nc = int(y_ctrl.shape[2])
+            y_q = y_ctrl[:, :, 0, :]
+            y_k = y_ctrl[:, :, 1, :] if nc >= 2 else y_q
+            y_v = y_ctrl[:, :, 2, :] if nc >= 3 else y_k
+            y_mlp = y_ctrl[:, :, 3, :] if nc >= 4 else None
+            return hidden, y_q, y_k, y_v, y_mlp
+
+        return hidden, None, None, None, None
+
+    def _greedy_screened_argmax(
+        self,
+        lm_i8: torch.Tensor,
+        lm_sc: torch.Tensor,
+        *,
+        next_token_out: torch.Tensor | None = None,
+        advance_token_id: torch.Tensor | None = None,
+        advance_pos: torch.Tensor | None = None,
+        advance_seq_len: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Execute Bit-Exact Cauchy-Schwarz Screened LM-Head argmax on pre-quantized INT8 activations."""
+        assert isinstance(self._lm_head, TrellisLinear)
+        assert self._screened_head_index is not None
+        lm_lin = self._lm_head
+        idx = self._screened_head_index
+        out_buf = next_token_out.view(-1) if next_token_out is not None else None
+        toks = screened_head_argmax_i8(
+            lm_i8,
+            lm_sc,
+            lm_lin.packed,
+            lm_lin.tile_scales,
+            lm_lin.lut_f32,
+            idx["coarse_packed"],  # type: ignore[arg-type]
+            idx["coarse_scales"],  # type: ignore[arg-type]
+            idx["err_norms"],  # type: ignore[arg-type]
+            lm_lin.out_features,
+            lm_lin.padded_in,
+            lm_lin.bits,
+            lm_lin.trellis_depth,
+            lm_lin.a0,
+            lm_lin.a1,
+            subspace_dim=lm_lin.subspace_dim,
+            coarse_bits=int(idx["coarse_bits"]),
+            final_logit_softcapping=float(self._final_logit_softcapping or 0.0),
+            next_token_out=out_buf,
+            token_id_opt=advance_token_id,
+            pos_opt=advance_pos,
+            seq_len_opt=advance_seq_len,
+            max_seq_len=self.max_seq_len,
+        )
+        return toks.reshape(())
+
+    def _save_mutable_states(self) -> dict[str, Any]:
+        """Snapshot all mutable recurrent/conv/ring states before CUDA Graph warmup/capture."""
+        return {
+            "gdn_conv": {k: v.clone() for k, v in self._gdn_conv_states.items()},
+            "gdn_rec": {k: v.clone() for k, v in self._gdn_rec_states.items()},
+            "gdn_rec_fp8": {k: v.clone() for k, v in self._gdn_rec_states_fp8.items()},
+            "gdn_rec_sc": {k: v.clone() for k, v in self._gdn_rec_scales.items()},
+            "sconv": {k: v.clone() for k, v in self._sconv_states.items()},
+            "dyn_k_ring": {k: v.clone() for k, v in self._dyn_conv4_k_rings.items()},
+            "dyn_k_pos": {k: v.clone() for k, v in self._dyn_conv4_k_pos.items()},
+            "dyn_v_ring": {k: v.clone() for k, v in self._dyn_conv4_v_rings.items()},
+            "dyn_v_pos": {k: v.clone() for k, v in self._dyn_conv4_v_pos.items()},
+            "seq_len": self._seq_len,
+        }
+
+    def _restore_mutable_states(self, saved: dict[str, Any]) -> None:
+        """Restore mutable recurrent/conv/ring states cleanly after CUDA Graph capture."""
+        for k, v in saved["gdn_conv"].items():
+            self._gdn_conv_states[k].copy_(v)
+        for k, v in saved["gdn_rec"].items():
+            self._gdn_rec_states[k].copy_(v)
+        for k, v in saved["gdn_rec_fp8"].items():
+            self._gdn_rec_states_fp8[k].copy_(v)
+        for k, v in saved["gdn_rec_sc"].items():
+            self._gdn_rec_scales[k].copy_(v)
+        for k, v in saved["sconv"].items():
+            self._sconv_states[k].copy_(v)
+        for k, v in saved["dyn_k_ring"].items():
+            self._dyn_conv4_k_rings[k].copy_(v)
+        for k, v in saved["dyn_k_pos"].items():
+            self._dyn_conv4_k_pos[k].copy_(v)
+        for k, v in saved["dyn_v_ring"].items():
+            self._dyn_conv4_v_rings[k].copy_(v)
+        for k, v in saved["dyn_v_pos"].items():
+            self._dyn_conv4_v_pos[k].copy_(v)
+        saved_seq = int(saved["seq_len"])
+        self._seq_len = saved_seq
+        if self._uniform_kv is not None:
+            self._uniform_kv.seq_len = saved_seq
+        for c in self._het_r4_caches:
+            c.seq_len = min(saved_seq, c.max_seq_len)
 
     def _decode_step_m1_body(
         self,
@@ -1259,11 +3284,23 @@ class HybridFastDecodeRunner:
         advance_pos: torch.Tensor | None = None,
         advance_seq_len: torch.Tensor | None = None,
         next_token_out: torch.Tensor | None = None,
+        engram_handle: PrefetchHandle | None = None,
+        start_pos_int: int | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
         use_fusions = self._use_cuda_fusions
         hidden = hidden_override if hidden_override is not None else self._lookup_embed(token_id_2d)
+        h_state: torch.Tensor | None = (
+            hidden.unsqueeze(2).expand(1, 1, self._hyper_num_branches, hidden.shape[-1]).contiguous()
+            if self._hyper_num_branches > 1
+            else None
+        )
+        pending_hyper_sub: torch.Tensor | None = None
         pending_mlp_out: torch.Tensor | None = None
         pending_gemma: tuple[torch.Tensor, tuple[torch.Tensor, float, float], torch.Tensor | None] | None = None
+        completed_blocks: list[torch.Tensor] = [hidden] if self._has_inkling_block_res else []
+        block_count = 0
+        pass_mem: dict[int, torch.Tensor] = {}
+        resolved_engram: list[torch.Tensor | None] = [None]
 
         def _flush_pending_gemma(h: torch.Tensor) -> torch.Tensor:
             nonlocal pending_gemma
@@ -1277,15 +3314,63 @@ class HybridFastDecodeRunner:
             pending_gemma = None
             return h_new
 
-        for spec in self._specs:
+        for spec_idx, loop_iter in self._exec_schedule:
+            spec = self._specs[spec_idx]
+
+            if (
+                engram_handle is not None
+                and loop_iter == 0
+                and spec.layer_idx in self._engram_layer_ids
+            ):
+                hidden = _flush_pending_gemma(hidden)
+                if pending_mlp_out is not None:
+                    hidden = hidden + pending_mlp_out
+                    pending_mlp_out = None
+                if h_state is not None and pending_hyper_sub is not None:
+                    h_state = h_state + pending_hyper_sub.unsqueeze(2)
+                    pending_hyper_sub = None
+                hidden, h_state = self._apply_engram_to_state(
+                    spec.layer_idx, hidden, h_state, engram_handle, resolved_engram
+                )
+
             if isinstance(spec, _GDNLayerSpec):
                 hidden = _flush_pending_gemma(hidden)
-                use_fused_ab = self._spec_uses_fused_conv_gdn_ab(spec, hidden.dtype)
+                use_hyper_pre = h_state is not None and spec.pre_attn_hyper is not None
+                use_fused_ab = (
+                    not use_hyper_pre
+                    and not self.gdn_state_fp8
+                    and self._spec_uses_fused_conv_gdn_ab(spec, hidden.dtype)
+                )
                 x_i8_ab: torch.Tensor | None = None
                 x_sc_ab: torch.Tensor | None = None
                 h_norm: torch.Tensor | None = None
+
                 # 1) Residual + Input RMSNorm + in_proj_qkv + in_proj_z + (optional) in_proj_a/b
-                if (
+                if use_hyper_pre:
+                    assert h_state is not None and spec.pre_attn_hyper is not None
+                    if pending_mlp_out is not None:
+                        pending_hyper_sub = (
+                            pending_mlp_out
+                            if pending_hyper_sub is None
+                            else (pending_hyper_sub + pending_mlp_out)
+                        )
+                        pending_mlp_out = None
+                    h_state, h_norm, _, _ = self._apply_hyper_res(
+                        spec.pre_attn_hyper,
+                        h_state,
+                        sublayer_out=pending_hyper_sub,
+                        norm_mod=spec.input_layernorm,
+                        norm_params=spec.in_norm_params,
+                    )
+                    pending_hyper_sub = None
+                    residual = h_state.mean(dim=2)
+                    hidden = residual
+                    if spec.qkvz_fused is not None and spec.qkvz_fused.shared_signs:
+                        qkv_lin, z_lin = spec.qkvz_fused(h_norm)
+                    else:
+                        qkv_lin = spec.in_proj_qkv(h_norm)
+                        z_lin = spec.in_proj_z(h_norm)
+                elif (
                     use_fusions
                     and spec.qkvz_fused is not None
                     and spec.qkvz_fused.shared_signs
@@ -1396,7 +3481,42 @@ class HybridFastDecodeRunner:
                 # 2) Causal conv1d update + SiLU + Gated DeltaNet recurrent step + RMSNormGated
                 conv_st = self._gdn_conv_states[spec.layer_idx]
                 rec_st = self._gdn_rec_states[spec.layer_idx]
-                if use_fusions:
+                if self.gdn_state_fp8:
+                    assert a_t is not None and b_t is not None
+                    if use_fusions:
+                        qkv_conv = cuda_ext.causal_conv1d_update(
+                            qkv_lin.view(1, spec.conv_dim),
+                            conv_st,
+                            spec.conv_weight,
+                            spec.conv_bias,
+                            True,
+                        )
+                    else:
+                        conv_st[:, :, :-1].copy_(conv_st[:, :, 1:].clone())
+                        conv_st[:, :, -1].copy_(qkv_lin.view(1, spec.conv_dim))
+                        cv = (conv_st.float() * spec.conv_weight.float().unsqueeze(0)).sum(dim=-1)
+                        if spec.conv_bias is not None:
+                            cv = cv + spec.conv_bias.float().unsqueeze(0)
+                        qkv_conv = F.silu(cv).to(hidden.dtype)
+                    gdn_out = gdn_decode_step_h2fp8(
+                        qkv_conv,
+                        z_lin.view(1, -1),
+                        a_t,
+                        b_t,
+                        spec.A_log,
+                        spec.dt_bias,
+                        spec.gdn_norm_weight,
+                        self._gdn_rec_states_fp8[spec.layer_idx],
+                        self._gdn_rec_scales[spec.layer_idx],
+                        spec.num_k_heads,
+                        spec.num_v_heads,
+                        spec.head_k_dim,
+                        spec.head_v_dim,
+                        norm_eps=spec.gdn_norm_eps,
+                        pace_clip_alpha=self.pace_clip_alpha,
+                    )
+                    attn_out = spec.out_proj(gdn_out.unsqueeze(1))
+                elif use_fusions:
                     if use_fused_ab:
                         assert isinstance(spec.out_proj, TrellisLinear)
                         assert x_i8_ab is not None and x_sc_ab is not None
@@ -1511,7 +3631,6 @@ class HybridFastDecodeRunner:
                             )
                             attn_out = spec.out_proj(gdn_out.unsqueeze(1))
                 else:
-                    # Pure PyTorch fallback for CPU tests
                     assert a_t is not None and b_t is not None
                     conv_st[:, :, :-1].copy_(conv_st[:, :, 1:].clone())
                     conv_st[:, :, -1].copy_(qkv_lin.view(1, spec.conv_dim))
@@ -1542,174 +3661,581 @@ class HybridFastDecodeRunner:
                     gdn_out = out.reshape(1, -1).to(hidden.dtype)
                     attn_out = spec.out_proj(gdn_out.unsqueeze(1))
 
-                hidden, pending_mlp_out = self._run_mlp(spec, attn_out, residual, use_fusions)
-            else:
-                # Full or Sliding Attention layer
-                if (
-                    use_fusions
-                    and spec.qkv_fused is not None
-                    and spec.qkv_fused.shared_signs
-                    and spec.in_norm_params is not None
-                ):
-                    nw, n_eps, n_off = spec.in_norm_params
-                    if spec.qkv_fused.uses_dp4a_i8(hidden.dtype):
-                        if pending_gemma is not None:
-                            p_out, (pw, peps, poff), p_sc = pending_gemma
-                            x_i8, x_sc, hidden = cuda_ext.gemma_postnorm_res_rmsnorm_fwht_i8(
-                                p_out,
-                                hidden,
-                                pw,
-                                peps,
-                                poff,
-                                p_sc,
-                                nw,
-                                n_eps,
-                                n_off,
-                                spec.qkv_fused.signs_in,
-                                padded_in=spec.qkv_fused.padded_in,
-                                subspace_dim=spec.qkv_fused.subspace_dim,
-                            )
-                            pending_gemma = None
-                        elif pending_mlp_out is not None:
-                            x_i8, x_sc, hidden = cuda_ext.residual_rmsnorm_fwht_i8(
-                                pending_mlp_out,
-                                hidden,
-                                nw,
-                                spec.qkv_fused.signs_in,
-                                eps=n_eps,
-                                padded_in=spec.qkv_fused.padded_in,
-                                subspace_dim=spec.qkv_fused.subspace_dim,
-                                weight_offset=n_off,
-                            )
-                            pending_mlp_out = None
-                        else:
-                            x_i8, x_sc, _ = cuda_ext.residual_rmsnorm_fwht_i8(
-                                hidden,
-                                None,
-                                nw,
-                                spec.qkv_fused.signs_in,
-                                eps=n_eps,
-                                padded_in=spec.qkv_fused.padded_in,
-                                subspace_dim=spec.qkv_fused.subspace_dim,
-                                weight_offset=n_off,
-                            )
-                        residual = hidden
-                        outs = spec.qkv_fused.forward_from_rotated_i8(x_i8, x_sc, out_dtype=hidden.dtype)
-                    else:
-                        hidden = _flush_pending_gemma(hidden)
-                        if pending_mlp_out is not None:
-                            x_rot, hidden = cuda_ext.residual_rmsnorm_fwht(
-                                pending_mlp_out,
-                                hidden,
-                                nw,
-                                spec.qkv_fused.signs_in,
-                                eps=n_eps,
-                                padded_in=spec.qkv_fused.padded_in,
-                                subspace_dim=spec.qkv_fused.subspace_dim,
-                                weight_offset=n_off,
-                            )
-                            pending_mlp_out = None
-                        else:
-                            x_rot, _ = cuda_ext.residual_rmsnorm_fwht(
-                                hidden,
-                                None,
-                                nw,
-                                spec.qkv_fused.signs_in,
-                                eps=n_eps,
-                                padded_in=spec.qkv_fused.padded_in,
-                                subspace_dim=spec.qkv_fused.subspace_dim,
-                                weight_offset=n_off,
-                            )
-                        residual = hidden
-                        outs = spec.qkv_fused.forward_from_rotated(x_rot, out_dtype=hidden.dtype)
-                    if spec.k_eq_v:
-                        q_lin, k_lin = outs
-                        v_lin = None
-                    else:
-                        q_lin, k_lin, v_lin = outs
+                if h_state is not None and spec.post_attn_hyper is not None:
+                    h_state, h_mlp, _, _ = self._apply_hyper_res(
+                        spec.post_attn_hyper,
+                        h_state,
+                        sublayer_out=attn_out,
+                        norm_mod=spec.post_attention_layernorm,
+                        norm_params=spec.post_attn_norm_params,
+                    )
+                    _, pending_hyper_sub = self._run_mlp(
+                        spec, attn_out, residual, use_fusions=False, h_mlp_override=h_mlp
+                    )
+                    hidden = h_state.mean(dim=2)
+                    pending_mlp_out = None
                 else:
+                    hidden, pending_mlp_out = self._run_mlp(spec, attn_out, residual, use_fusions)
+                    if h_state is not None:
+                        if pending_mlp_out is not None:
+                            h_state = h_state + (attn_out + pending_mlp_out).unsqueeze(2)
+                            hidden = hidden + pending_mlp_out
+                            pending_mlp_out = None
+                        else:
+                            h_state = hidden.unsqueeze(2).expand_as(h_state).contiguous()
+            else:
+                slot_idx = self._loop_kv_slot_map.get((spec_idx, loop_iter), spec.kv_slot_idx)
+                is_frontier_attn = bool(
+                    (h_state is not None and spec.pre_attn_hyper is not None)
+                    or spec.block_attn_res is not None
+                    or (loop_iter >= 1 and spec.cross_pass_ctrl is not None)
+                    or spec.sconv is not None
+                    or spec.d_rel is not None
+                    or (self.loop_config is not None and self.loop_config.residual_quant_loop_kv)
+                    or spec.is_mla
+                    or spec.is_sparse_qsa
+                    or spec.is_inkling_attn
+                    or spec.attn_gate_proj is not None
+                    or spec.no_rope
+                )
+
+                if is_frontier_attn:
                     hidden = _flush_pending_gemma(hidden)
                     if pending_mlp_out is not None:
-                        hidden = hidden + pending_mlp_out
+                        if h_state is not None:
+                            pending_hyper_sub = (
+                                pending_mlp_out
+                                if pending_hyper_sub is None
+                                else (pending_hyper_sub + pending_mlp_out)
+                            )
+                        else:
+                            hidden = hidden + pending_mlp_out
                         pending_mlp_out = None
-                    residual = hidden
-                    h_norm = spec.input_layernorm(hidden)
-                    if spec.qkv_fused is not None and spec.qkv_fused.shared_signs:
-                        outs = spec.qkv_fused(h_norm)
+
+                    y_q: torch.Tensor | None = None
+                    y_k: torch.Tensor | None = None
+                    y_v: torch.Tensor | None = None
+                    y_mlp: torch.Tensor | None = None
+                    h_norm_f: torch.Tensor | None = None
+
+                    if h_state is not None and spec.pre_attn_hyper is not None:
+                        h_state, h_norm_f, _, _ = self._apply_hyper_res(
+                            spec.pre_attn_hyper,
+                            h_state,
+                            sublayer_out=pending_hyper_sub,
+                            norm_mod=spec.input_layernorm,
+                            norm_params=spec.in_norm_params,
+                        )
+                        pending_hyper_sub = None
+                        residual = h_state.mean(dim=2)
+                        hidden = residual
+                    else:
+                        hidden, y_q, y_k, y_v, y_mlp = self._run_inkling_ctrl_step(
+                            spec, hidden, pass_mem, completed_blocks, block_count, loop_iter
+                        )
+                        if spec.sconv is not None:
+                            hidden = self._apply_sconv(spec, loop_iter, hidden, update_state=True)
+                        residual = hidden
+                        if y_q is None:
+                            h_norm_f = spec.input_layernorm(hidden)
+
+                    if spec.is_mla:
+                        assert h_norm_f is not None
+                        cur_p = start_pos_int if start_pos_int is not None else int(pos_t.item())
+                        o_out = self._run_mla_layer(
+                            spec, h_norm_f, start_pos=cur_p, pos_vec=pos_t, update_cache=True
+                        )
+                    else:
+                        if y_q is not None:
+                            assert y_k is not None and y_v is not None
+                            assert spec.q_proj is not None and spec.k_proj is not None
+                            h_q = spec.input_layernorm(y_q)
+                            h_k = spec.input_layernorm(y_k)
+                            h_v = spec.input_layernorm(y_v)
+                            q_lin = spec.q_proj(h_q)
+                            k_lin = spec.k_proj(h_k)
+                            v_lin = spec.v_proj(h_v) if spec.v_proj is not None else None
+                            h_aux = h_q
+                        else:
+                            assert h_norm_f is not None
+                            if spec.qkv_fused is not None and spec.qkv_fused.shared_signs:
+                                outs = spec.qkv_fused(h_norm_f)
+                                if spec.k_eq_v:
+                                    q_lin, k_lin = outs
+                                    v_lin = None
+                                else:
+                                    q_lin, k_lin, v_lin = outs
+                            else:
+                                assert spec.q_proj is not None and spec.k_proj is not None
+                                q_lin = spec.q_proj(h_norm_f)
+                                k_lin = spec.k_proj(h_norm_f)
+                                v_lin = spec.v_proj(h_norm_f) if spec.v_proj is not None else None
+                            h_aux = h_norm_f
+
+                        attn_gate_bhsd: torch.Tensor | None = None
+                        if spec.has_attn_gate:
+                            q_lin_4d = q_lin.view(1, 1, spec.num_heads, spec.head_dim * 2)
+                            q_lin = q_lin_4d[..., : spec.head_dim]
+                            attn_gate_bhsd = q_lin_4d[..., spec.head_dim :].transpose(1, 2)
+                        else:
+                            q_lin = q_lin.view(1, 1, spec.num_heads, spec.head_dim)
+                            if spec.attn_gate_proj is not None:
+                                attn_gate_bhsd = (
+                                    spec.attn_gate_proj(h_aux)
+                                    .view(1, 1, spec.num_heads, spec.head_dim)
+                                    .transpose(1, 2)
+                                )
+                        k_raw = k_lin.view(1, 1, spec.num_kv_heads, spec.head_dim)
+                        v_raw = k_raw if v_lin is None else v_lin.view(1, 1, spec.num_kv_heads, spec.head_dim)
+
+                        q = spec.q_norm(q_lin) if spec.q_norm is not None else q_lin
+                        k = spec.k_norm(k_raw) if spec.k_norm is not None else k_raw
+                        if spec.is_inkling_attn:
+                            v = v_raw
+                        elif spec.v_norm_eps is not None:
+                            v = F.rms_norm(v_raw, (spec.head_dim,), None, spec.v_norm_eps)
+                        else:
+                            v = spec.v_norm(v_raw) if spec.v_norm is not None else v_raw
+                        q = q.transpose(1, 2)
+                        k = k.transpose(1, 2)
+                        v = v.transpose(1, 2)
+
+                        if spec.is_inkling_attn:
+                            k = self._run_inkling_dyn_conv4(
+                                spec, loop_iter, h_aux, k, is_v=False, start_pos=start_pos_int, update_cache=True
+                            )
+                            v = self._run_inkling_dyn_conv4(
+                                spec, loop_iter, h_aux, v, is_v=True, start_pos=start_pos_int, update_cache=True
+                            )
+                            if not spec.no_rope and spec.cos_cache is not None and spec.sin_cache is not None:
+                                cos = spec.cos_cache.index_select(0, pos_t).view(1, 1, 1, -1)
+                                sin = spec.sin_cache.index_select(0, pos_t).view(1, 1, 1, -1)
+                                q, k = _apply_partial_rope(q, k, cos, sin)
+                            q_rel = (
+                                spec.q_rel_proj(h_aux).view(1, 1, spec.num_heads, -1).transpose(1, 2)
+                                if spec.q_rel_proj is not None
+                                else None
+                            )
+                            attn_out = self._run_inkling_attend(
+                                spec,
+                                slot_idx,
+                                q,
+                                k,
+                                v,
+                                q_rel,
+                                attn_gate_bhsd,
+                                start_pos=None,
+                                pos_vec=pos_t,
+                                seq_len_t=seq_len_t,
+                                tree_mask=None,
+                                update_cache=True,
+                            )
+                            attn_flat = attn_out.transpose(1, 2).reshape(1, 1, spec.num_heads * spec.head_dim)
+                            o_out = spec.o_proj(attn_flat)
+                        elif spec.is_sparse_qsa:
+                            if not spec.no_rope and spec.cos_cache is not None and spec.sin_cache is not None:
+                                cos = spec.cos_cache.index_select(0, pos_t).view(1, 1, 1, -1)
+                                sin = spec.sin_cache.index_select(0, pos_t).view(1, 1, 1, -1)
+                                q, k = _apply_partial_rope(q, k, cos, sin)
+                            cur_p = start_pos_int if start_pos_int is not None else int(pos_t.item())
+                            attn_out = self._run_sparse_qsa_attend(
+                                spec, h_aux, q, k, v, attn_gate_bhsd, start_pos=cur_p, pos_vec=pos_t, update_cache=True
+                            )
+                            attn_flat = attn_out.transpose(1, 2).reshape(1, 1, spec.num_heads * spec.head_dim)
+                            o_out = spec.o_proj(attn_flat)
+                        else:
+                            if not spec.no_rope and spec.cos_cache is not None and spec.sin_cache is not None:
+                                cos = spec.cos_cache.index_select(0, pos_t).view(1, 1, 1, -1)
+                                sin = spec.sin_cache.index_select(0, pos_t).view(1, 1, 1, -1)
+                                q, k = _apply_partial_rope(q, k, cos, sin)
+                            if (
+                                self.loop_config is not None
+                                and self.loop_config.residual_quant_loop_kv
+                                and self.loop_config.loop_start <= spec.layer_idx < self.loop_config.loop_end
+                            ):
+                                if loop_iter == 0:
+                                    self._loop_base_k[spec.layer_idx] = k.detach()
+                                    self._loop_base_v[spec.layer_idx] = v.detach()
+                                else:
+                                    bk = self._loop_base_k.get(spec.layer_idx)
+                                    bv = self._loop_base_v.get(spec.layer_idx)
+                                    if bk is not None and bk.shape == k.shape:
+                                        k = _residual_quant_2b_delta(bk, k)
+                                    if bv is not None and bv.shape == v.shape:
+                                        v = _residual_quant_2b_delta(bv, v)
+                            if self._uniform_kv is not None:
+                                self._uniform_kv.write_m_graph(slot_idx, k, v, pos_t)
+                                if spec.d_rel is not None and isinstance(self._uniform_kv, StaticFP16KVCache):
+                                    k_buf = self._uniform_kv.k_bufs[slot_idx]
+                                    v_buf = self._uniform_kv.v_bufs[slot_idx]
+                                    cap = self._uniform_kv.max_seq_len
+                                    k_pos = torch.arange(cap, device=self.device, dtype=torch.long)
+                                    valid = (k_pos.unsqueeze(0) < seq_len_t.unsqueeze(1)).view(1, 1, 1, cap)
+                                    rel_b = self._compute_d_rel_bias(spec, pos_t, k_pos, q.device, q.dtype)
+                                    assert rel_b is not None
+                                    add_m = torch.zeros(
+                                        (1, rel_b.shape[1], 1, cap), dtype=q.dtype, device=q.device
+                                    ).masked_fill(~valid, float("-inf")) + rel_b
+                                    gqa = spec.num_heads // spec.num_kv_heads
+                                    attn_out = F.scaled_dot_product_attention(
+                                        q, k_buf, v_buf, attn_mask=add_m, scale=spec.scaling, enable_gqa=(gqa > 1)
+                                    )
+                                else:
+                                    attn_out = self._uniform_kv.attend_m_graph(
+                                        slot_idx, q, pos_t, seq_len_t=seq_len_t, scaling=spec.scaling
+                                    )
+                            elif spec.het_r4_cache is not None:
+                                write_pos = (
+                                    (pos_t % spec.het_r4_cache.max_seq_len)
+                                    if spec.sliding_window is not None
+                                    else pos_t
+                                )
+                                spec.het_r4_cache.write_m_graph(spec.het_r4_slot, k, v, write_pos)
+                                attn_out = spec.het_r4_cache.attend_m_graph(
+                                    spec.het_r4_slot, q, pos_t, seq_len_t=seq_len_t, scaling=spec.scaling
+                                )
+                            else:
+                                k_buf = self._het_k_bufs[slot_idx]
+                                v_buf = self._het_v_bufs[slot_idx]
+                                cap = self._het_caps[slot_idx]
+                                slot_pos = (pos_t % cap) if spec.sliding_window is not None else pos_t
+                                idx_exp = slot_pos.view(1, 1, 1, 1).expand(1, spec.num_kv_heads, 1, spec.head_dim)
+                                k_buf.scatter_(2, idx_exp, k)
+                                v_buf.scatter_(2, idx_exp, v)
+                                arange_c = self._het_aranges[slot_idx]
+                                mask = (arange_c.unsqueeze(0) < seq_len_t.unsqueeze(1)).view(1, 1, 1, cap)
+                                gqa = spec.num_heads // spec.num_kv_heads
+                                if spec.d_rel is not None:
+                                    rel_b = self._compute_d_rel_bias(spec, pos_t, arange_c, q.device, q.dtype)
+                                    assert rel_b is not None
+                                    add_m = torch.zeros(
+                                        (1, rel_b.shape[1], 1, cap), dtype=q.dtype, device=q.device
+                                    ).masked_fill(~mask, float("-inf")) + rel_b
+                                    attn_out = F.scaled_dot_product_attention(
+                                        q, k_buf, v_buf, attn_mask=add_m, scale=spec.scaling, enable_gqa=(gqa > 1)
+                                    )
+                                else:
+                                    attn_out = F.scaled_dot_product_attention(
+                                        q, k_buf, v_buf, attn_mask=mask, scale=spec.scaling, enable_gqa=(gqa > 1)
+                                    )
+                            attn_flat = attn_out.transpose(1, 2).reshape(1, 1, spec.num_heads * spec.head_dim)
+                            if attn_gate_bhsd is not None:
+                                attn_flat = attn_flat * torch.sigmoid(
+                                    attn_gate_bhsd.transpose(1, 2).reshape(1, 1, spec.num_heads * spec.head_dim)
+                                )
+                            o_out = spec.o_proj(attn_flat)
+
+                    if h_state is not None and spec.post_attn_hyper is not None:
+                        h_state, h_mlp, _, _ = self._apply_hyper_res(
+                            spec.post_attn_hyper,
+                            h_state,
+                            sublayer_out=o_out,
+                            norm_mod=spec.post_attention_layernorm,
+                            norm_params=spec.post_attn_norm_params,
+                        )
+                        _, pending_hyper_sub = self._run_mlp(
+                            spec, o_out, residual, use_fusions=False, h_mlp_override=h_mlp
+                        )
+                        hidden = h_state.mean(dim=2)
+                        pending_mlp_out = None
+                    elif y_mlp is not None:
+                        res2 = residual + o_out
+                        h_mlp_in = spec.post_attention_layernorm(y_mlp + o_out)
+                        _, mlp_out = self._run_mlp(
+                            spec, o_out, res2, use_fusions=False, h_mlp_override=h_mlp_in
+                        )
+                        hidden = (res2 + mlp_out) if mlp_out is not None else res2
+                        pending_mlp_out = None
+                    else:
+                        hidden, pending_mlp_out = self._run_mlp(spec, o_out, residual, use_fusions)
+                        if pending_mlp_out is not None and (
+                            self._has_inkling_block_res
+                            or spec.cross_pass_ctrl is not None
+                            or self.loop_config is not None
+                        ):
+                            hidden = hidden + pending_mlp_out
+                            pending_mlp_out = None
+                        if h_state is not None:
+                            if pending_mlp_out is not None:
+                                h_state = h_state + (o_out + pending_mlp_out).unsqueeze(2)
+                                hidden = hidden + pending_mlp_out
+                                pending_mlp_out = None
+                            else:
+                                h_state = hidden.unsqueeze(2).expand_as(h_state).contiguous()
+                else:
+                    # Standard Full or Sliding Attention layer (fast fused CUDA path preserved verbatim)
+                    if (
+                        use_fusions
+                        and spec.qkv_fused is not None
+                        and spec.qkv_fused.shared_signs
+                        and spec.in_norm_params is not None
+                    ):
+                        nw, n_eps, n_off = spec.in_norm_params
+                        if spec.qkv_fused.uses_dp4a_i8(hidden.dtype):
+                            if pending_gemma is not None:
+                                p_out, (pw, peps, poff), p_sc = pending_gemma
+                                x_i8, x_sc, hidden = cuda_ext.gemma_postnorm_res_rmsnorm_fwht_i8(
+                                    p_out,
+                                    hidden,
+                                    pw,
+                                    peps,
+                                    poff,
+                                    p_sc,
+                                    nw,
+                                    n_eps,
+                                    n_off,
+                                    spec.qkv_fused.signs_in,
+                                    padded_in=spec.qkv_fused.padded_in,
+                                    subspace_dim=spec.qkv_fused.subspace_dim,
+                                )
+                                pending_gemma = None
+                            elif pending_mlp_out is not None:
+                                x_i8, x_sc, hidden = cuda_ext.residual_rmsnorm_fwht_i8(
+                                    pending_mlp_out,
+                                    hidden,
+                                    nw,
+                                    spec.qkv_fused.signs_in,
+                                    eps=n_eps,
+                                    padded_in=spec.qkv_fused.padded_in,
+                                    subspace_dim=spec.qkv_fused.subspace_dim,
+                                    weight_offset=n_off,
+                                )
+                                pending_mlp_out = None
+                            else:
+                                x_i8, x_sc, _ = cuda_ext.residual_rmsnorm_fwht_i8(
+                                    hidden,
+                                    None,
+                                    nw,
+                                    spec.qkv_fused.signs_in,
+                                    eps=n_eps,
+                                    padded_in=spec.qkv_fused.padded_in,
+                                    subspace_dim=spec.qkv_fused.subspace_dim,
+                                    weight_offset=n_off,
+                                )
+                            residual = hidden
+                            outs = spec.qkv_fused.forward_from_rotated_i8(x_i8, x_sc, out_dtype=hidden.dtype)
+                        else:
+                            hidden = _flush_pending_gemma(hidden)
+                            if pending_mlp_out is not None:
+                                x_rot, hidden = cuda_ext.residual_rmsnorm_fwht(
+                                    pending_mlp_out,
+                                    hidden,
+                                    nw,
+                                    spec.qkv_fused.signs_in,
+                                    eps=n_eps,
+                                    padded_in=spec.qkv_fused.padded_in,
+                                    subspace_dim=spec.qkv_fused.subspace_dim,
+                                    weight_offset=n_off,
+                                )
+                                pending_mlp_out = None
+                            else:
+                                x_rot, _ = cuda_ext.residual_rmsnorm_fwht(
+                                    hidden,
+                                    None,
+                                    nw,
+                                    spec.qkv_fused.signs_in,
+                                    eps=n_eps,
+                                    padded_in=spec.qkv_fused.padded_in,
+                                    subspace_dim=spec.qkv_fused.subspace_dim,
+                                    weight_offset=n_off,
+                                )
+                            residual = hidden
+                            outs = spec.qkv_fused.forward_from_rotated(x_rot, out_dtype=hidden.dtype)
                         if spec.k_eq_v:
                             q_lin, k_lin = outs
                             v_lin = None
                         else:
                             q_lin, k_lin, v_lin = outs
                     else:
-                        q_lin = spec.q_proj(h_norm)
-                        assert spec.k_proj is not None
-                        k_lin = spec.k_proj(h_norm)
-                        v_lin = spec.v_proj(h_norm) if spec.v_proj is not None else None
+                        hidden = _flush_pending_gemma(hidden)
+                        if pending_mlp_out is not None:
+                            hidden = hidden + pending_mlp_out
+                            pending_mlp_out = None
+                        residual = hidden
+                        h_norm = spec.input_layernorm(hidden)
+                        if spec.qkv_fused is not None and spec.qkv_fused.shared_signs:
+                            outs = spec.qkv_fused(h_norm)
+                            if spec.k_eq_v:
+                                q_lin, k_lin = outs
+                                v_lin = None
+                            else:
+                                q_lin, k_lin, v_lin = outs
+                        else:
+                            assert spec.q_proj is not None and spec.k_proj is not None
+                            q_lin = spec.q_proj(h_norm)
+                            k_lin = spec.k_proj(h_norm)
+                            v_lin = spec.v_proj(h_norm) if spec.v_proj is not None else None
 
-                attn_gate: torch.Tensor | None = None
-                if spec.has_attn_gate:
-                    q_lin_4d = q_lin.view(1, 1, spec.num_heads, spec.head_dim * 2)
-                    q_lin = q_lin_4d[..., : spec.head_dim]
-                    attn_gate = q_lin_4d[:, 0, :, spec.head_dim :]
-                else:
-                    q_lin = q_lin.view(1, 1, spec.num_heads, spec.head_dim)
+                    attn_gate: torch.Tensor | None = None
+                    if spec.has_attn_gate:
+                        q_lin_4d = q_lin.view(1, 1, spec.num_heads, spec.head_dim * 2)
+                        q_lin = q_lin_4d[..., : spec.head_dim]
+                        attn_gate = q_lin_4d[:, 0, :, spec.head_dim :]
+                    else:
+                        q_lin = q_lin.view(1, 1, spec.num_heads, spec.head_dim)
 
-                k_raw = k_lin.view(1, 1, spec.num_kv_heads, spec.head_dim)
-                v_raw = k_raw if v_lin is None else v_lin.view(1, 1, spec.num_kv_heads, spec.head_dim)
+                    k_raw = k_lin.view(1, 1, spec.num_kv_heads, spec.head_dim)
+                    v_raw = k_raw if v_lin is None else v_lin.view(1, 1, spec.num_kv_heads, spec.head_dim)
 
-                r4_cache: StaticR4KVCache | None = None
-                r4_slot = -1
-                if isinstance(self._uniform_kv, StaticR4KVCache):
-                    r4_cache = self._uniform_kv
-                    r4_slot = spec.kv_slot_idx
-                elif spec.het_r4_cache is not None:
-                    r4_cache = spec.het_r4_cache
-                    r4_slot = spec.het_r4_slot
+                    r4_cache: StaticR4KVCache | None = None
+                    r4_slot = -1
+                    if isinstance(self._uniform_kv, StaticR4KVCache):
+                        r4_cache = self._uniform_kv
+                        r4_slot = slot_idx
+                    elif spec.het_r4_cache is not None:
+                        r4_cache = spec.het_r4_cache
+                        r4_slot = spec.het_r4_slot
 
-                can_fused_r4 = (
-                    r4_cache is not None
-                    and use_fusions
-                    and spec.cos_cache.shape[-1] <= spec.head_dim
-                    and (spec.cos_cache.shape[-1] % 2 == 0)
-                    and (spec.q_norm is None or spec.q_norm_params is not None)
-                    and (spec.k_norm is None or spec.k_norm_params is not None)
-                    and (
-                        spec.q_norm_params is None
-                        or spec.k_norm_params is None
-                        or (
-                            spec.q_norm_params[1] == spec.k_norm_params[1]
-                            and spec.q_norm_params[2] == spec.k_norm_params[2]
+                    can_fused_r4 = (
+                        r4_cache is not None
+                        and use_fusions
+                        and spec.cos_cache is not None
+                        and spec.sin_cache is not None
+                        and spec.cos_cache.shape[-1] <= spec.head_dim
+                        and (spec.cos_cache.shape[-1] % 2 == 0)
+                        and (spec.q_norm is None or spec.q_norm_params is not None)
+                        and (spec.k_norm is None or spec.k_norm_params is not None)
+                        and (
+                            spec.q_norm_params is None
+                            or spec.k_norm_params is None
+                            or (
+                                spec.q_norm_params[1] == spec.k_norm_params[1]
+                                and spec.q_norm_params[2] == spec.k_norm_params[2]
+                            )
                         )
                     )
-                )
-                o_out: torch.Tensor | None = None
-                if can_fused_r4:
-                    assert r4_cache is not None
-                    v_eps = 0.0
-                    if spec.v_norm_eps is not None:
-                        v_in = v_raw
-                        v_eps = float(spec.v_norm_eps)
-                    elif spec.v_norm is not None:
-                        v_in = spec.v_norm(v_raw)
-                    else:
-                        v_in = v_raw
+                    o_out = None
+                    if can_fused_r4:
+                        assert r4_cache is not None and spec.cos_cache is not None and spec.sin_cache is not None
+                        v_eps = 0.0
+                        if spec.v_norm_eps is not None:
+                            v_in = v_raw
+                            v_eps = float(spec.v_norm_eps)
+                        elif spec.v_norm is not None:
+                            v_in = spec.v_norm(v_raw)
+                        else:
+                            v_in = v_raw
 
-                    can_fuse_o_i8 = (
-                        spec.o_is_trellis
-                        and isinstance(spec.o_proj, TrellisLinear)
-                        and spec.o_proj.uses_dp4a_i8(hidden.dtype)
-                        and spec.o_proj.padded_in == spec.num_heads * spec.head_dim
-                        and spec.o_proj.subspace_dim in (64, 128)
-                        and r4_cache.padded_dim == spec.head_dim
-                        and spec.head_dim in (64, 128, 256, 512)
-                    )
-                    if can_fuse_o_i8:
-                        o_lin = spec.o_proj
-                        assert isinstance(o_lin, TrellisLinear)
-                        use_skip_o_fwht = spec.skip_o_fwht and (attn_gate is None)
-                        if self._r4_fused_has_skip_o_fwht:
-                            o_i8, o_sc = r4_cache.fused_qk_norm_rope_pack_and_attend(
+                        can_fuse_o_i8 = (
+                            spec.o_is_trellis
+                            and isinstance(spec.o_proj, TrellisLinear)
+                            and spec.o_proj.uses_dp4a_i8(hidden.dtype)
+                            and spec.o_proj.padded_in == spec.num_heads * spec.head_dim
+                            and spec.o_proj.subspace_dim in (64, 128)
+                            and r4_cache.padded_dim == spec.head_dim
+                            and spec.head_dim in (64, 128, 256, 512)
+                        )
+                        if can_fuse_o_i8:
+                            o_lin = spec.o_proj
+                            assert isinstance(o_lin, TrellisLinear)
+                            use_skip_o_fwht = spec.skip_o_fwht and (attn_gate is None)
+                            if self._r4_fused_has_skip_o_fwht:
+                                o_i8, o_sc = r4_cache.fused_qk_norm_rope_pack_and_attend(
+                                    r4_slot,
+                                    q_lin,
+                                    k_raw,
+                                    v_in,
+                                    spec.q_norm_params,
+                                    spec.k_norm_params,
+                                    spec.cos_cache,
+                                    spec.sin_cache,
+                                    pos_t,
+                                    seq_len_t,
+                                    scaling=spec.scaling,
+                                    o_signs=o_lin.signs_in,
+                                    o_quant_i8=True,
+                                    o_subspace_dim=o_lin.subspace_dim,
+                                    v_norm_eps=v_eps,
+                                    attn_gate=attn_gate,
+                                    skip_o_fwht=use_skip_o_fwht,
+                                )
+                            elif use_skip_o_fwht:
+                                q_nw = spec.q_norm_params[0] if spec.q_norm_params is not None else None
+                                k_nw = spec.k_norm_params[0] if spec.k_norm_params is not None else None
+                                n_eps = (
+                                    spec.q_norm_params[1]
+                                    if spec.q_norm_params is not None
+                                    else (spec.k_norm_params[1] if spec.k_norm_params is not None else 1e-6)
+                                )
+                                w_off = (
+                                    spec.q_norm_params[2]
+                                    if spec.q_norm_params is not None
+                                    else (spec.k_norm_params[2] if spec.k_norm_params is not None else 0.0)
+                                )
+                                q_rot_4d = cuda_ext.qk_norm_rope_r4_pack(
+                                    q_lin.contiguous(),
+                                    k_raw.contiguous(),
+                                    v_in.contiguous(),
+                                    q_nw,
+                                    k_nw,
+                                    spec.cos_cache,
+                                    spec.sin_cache,
+                                    pos_t,
+                                    r4_cache.k_packed[r4_slot],
+                                    r4_cache.k_scales[r4_slot],
+                                    r4_cache.v_packed[r4_slot],
+                                    r4_cache.v_scales[r4_slot],
+                                    r4_cache.k_bits,
+                                    r4_cache.v_bits,
+                                    norm_eps=n_eps,
+                                    weight_offset=w_off,
+                                    rotate_q=True,
+                                    v_norm_eps=float(v_eps),
+                                )
+                                max_splits, p_out, p_m, p_l = r4_cache._ensure_scratch(spec.num_heads)
+                                n_groups = (spec.num_heads * r4_cache.padded_dim) // int(o_lin.subspace_dim)
+                                o_i8 = torch.empty(
+                                    (1, 1, spec.num_heads * r4_cache.padded_dim),
+                                    dtype=torch.int8,
+                                    device=self.device,
+                                )
+                                o_sc = torch.empty(
+                                    (1, 1, n_groups), dtype=torch.float32, device=self.device
+                                )
+                                cuda_ext.r4kv_decode_attn(
+                                    q_rot_4d[:, :, 0, :].contiguous(),
+                                    r4_cache.k_packed[r4_slot],
+                                    r4_cache.k_scales[r4_slot],
+                                    r4_cache.v_packed[r4_slot],
+                                    r4_cache.v_scales[r4_slot],
+                                    seq_len_t,
+                                    r4_cache.k_bits,
+                                    r4_cache.v_bits,
+                                    float(spec.scaling),
+                                    q_is_rotated=True,
+                                    partial_out=p_out,
+                                    partial_m=p_m,
+                                    partial_l=p_l,
+                                    seq_len_hint=r4_cache.max_seq_len,
+                                    max_splits=max_splits,
+                                    o_signs=o_lin.signs_in,
+                                    out_i8=o_i8,
+                                    out_sc=o_sc,
+                                    attn_gate=None,
+                                    skip_o_fwht=True,
+                                )
+                            else:
+                                o_i8, o_sc = r4_cache.fused_qk_norm_rope_pack_and_attend(
+                                    r4_slot,
+                                    q_lin,
+                                    k_raw,
+                                    v_in,
+                                    spec.q_norm_params,
+                                    spec.k_norm_params,
+                                    spec.cos_cache,
+                                    spec.sin_cache,
+                                    pos_t,
+                                    seq_len_t,
+                                    scaling=spec.scaling,
+                                    o_signs=o_lin.signs_in,
+                                    o_quant_i8=True,
+                                    o_subspace_dim=o_lin.subspace_dim,
+                                    v_norm_eps=v_eps,
+                                    attn_gate=attn_gate,
+                                )
+                            o_out = o_lin.forward_from_rotated_i8(o_i8, o_sc, out_dtype=hidden.dtype)
+                        else:
+                            attn_out = r4_cache.fused_qk_norm_rope_pack_and_attend(
                                 r4_slot,
                                 q_lin,
                                 k_raw,
@@ -1721,196 +4247,117 @@ class HybridFastDecodeRunner:
                                 pos_t,
                                 seq_len_t,
                                 scaling=spec.scaling,
-                                o_signs=o_lin.signs_in,
-                                o_quant_i8=True,
-                                o_subspace_dim=o_lin.subspace_dim,
                                 v_norm_eps=v_eps,
-                                attn_gate=attn_gate,
-                                skip_o_fwht=use_skip_o_fwht,
                             )
-                        elif use_skip_o_fwht:
-                            q_nw = spec.q_norm_params[0] if spec.q_norm_params is not None else None
-                            k_nw = spec.k_norm_params[0] if spec.k_norm_params is not None else None
-                            n_eps = (
-                                spec.q_norm_params[1]
-                                if spec.q_norm_params is not None
-                                else (spec.k_norm_params[1] if spec.k_norm_params is not None else 1e-6)
-                            )
-                            w_off = (
-                                spec.q_norm_params[2]
-                                if spec.q_norm_params is not None
-                                else (spec.k_norm_params[2] if spec.k_norm_params is not None else 0.0)
-                            )
-                            q_rot_4d = cuda_ext.qk_norm_rope_r4_pack(
-                                q_lin.contiguous(),
-                                k_raw.contiguous(),
-                                v_in.contiguous(),
-                                q_nw,
-                                k_nw,
-                                spec.cos_cache,
-                                spec.sin_cache,
+                            assert isinstance(attn_out, torch.Tensor)
+                    else:
+                        if spec.q_norm_fast is not None:
+                            qw, qeps = spec.q_norm_fast
+                            q = F.rms_norm(q_lin, (spec.head_dim,), qw, qeps)
+                        else:
+                            q = spec.q_norm(q_lin) if spec.q_norm is not None else q_lin
+                        if spec.k_norm_fast is not None:
+                            kw, keps = spec.k_norm_fast
+                            k = F.rms_norm(k_raw, (spec.head_dim,), kw, keps)
+                        else:
+                            k = spec.k_norm(k_raw) if spec.k_norm is not None else k_raw
+                        if spec.v_norm_eps is not None:
+                            v = F.rms_norm(v_raw, (spec.head_dim,), None, spec.v_norm_eps)
+                        else:
+                            v = spec.v_norm(v_raw) if spec.v_norm is not None else v_raw
+
+                        q = q.transpose(1, 2)
+                        k = k.transpose(1, 2)
+                        v = v.transpose(1, 2)
+
+                        if spec.cos_cache is not None and spec.sin_cache is not None:
+                            cos = spec.cos_cache.index_select(0, pos_t).view(1, 1, 1, -1)
+                            sin = spec.sin_cache.index_select(0, pos_t).view(1, 1, 1, -1)
+                            q, k = _apply_partial_rope(q, k, cos, sin)
+
+                        if self._uniform_kv is not None:
+                            self._uniform_kv.write_m_graph(slot_idx, k, v, pos_t)
+                            attn_out = self._uniform_kv.attend_m_graph(
+                                slot_idx,
+                                q,
                                 pos_t,
-                                r4_cache.k_packed[r4_slot],
-                                r4_cache.k_scales[r4_slot],
-                                r4_cache.v_packed[r4_slot],
-                                r4_cache.v_scales[r4_slot],
-                                r4_cache.k_bits,
-                                r4_cache.v_bits,
-                                norm_eps=n_eps,
-                                weight_offset=w_off,
-                                rotate_q=True,
-                                v_norm_eps=float(v_eps),
+                                seq_len_t=seq_len_t,
+                                scaling=spec.scaling,
                             )
-                            max_splits, p_out, p_m, p_l = r4_cache._ensure_scratch(spec.num_heads)
-                            n_groups = (spec.num_heads * r4_cache.padded_dim) // int(o_lin.subspace_dim)
-                            o_i8 = torch.empty(
-                                (1, 1, spec.num_heads * r4_cache.padded_dim),
-                                dtype=torch.int8,
-                                device=self.device,
+                        elif spec.het_r4_cache is not None:
+                            write_pos = (
+                                (pos_t % spec.het_r4_cache.max_seq_len)
+                                if spec.sliding_window is not None
+                                else pos_t
                             )
-                            o_sc = torch.empty(
-                                (1, 1, n_groups), dtype=torch.float32, device=self.device
-                            )
-                            cuda_ext.r4kv_decode_attn(
-                                q_rot_4d[:, :, 0, :].contiguous(),
-                                r4_cache.k_packed[r4_slot],
-                                r4_cache.k_scales[r4_slot],
-                                r4_cache.v_packed[r4_slot],
-                                r4_cache.v_scales[r4_slot],
-                                seq_len_t,
-                                r4_cache.k_bits,
-                                r4_cache.v_bits,
-                                float(spec.scaling),
-                                q_is_rotated=True,
-                                partial_out=p_out,
-                                partial_m=p_m,
-                                partial_l=p_l,
-                                seq_len_hint=r4_cache.max_seq_len,
-                                max_splits=max_splits,
-                                o_signs=o_lin.signs_in,
-                                out_i8=o_i8,
-                                out_sc=o_sc,
-                                attn_gate=None,
-                                skip_o_fwht=True,
+                            spec.het_r4_cache.write_m_graph(spec.het_r4_slot, k, v, write_pos)
+                            attn_out = spec.het_r4_cache.attend_m_graph(
+                                spec.het_r4_slot,
+                                q,
+                                pos_t,
+                                seq_len_t=seq_len_t,
+                                scaling=spec.scaling,
                             )
                         else:
-                            o_i8, o_sc = r4_cache.fused_qk_norm_rope_pack_and_attend(
-                                r4_slot,
-                                q_lin,
-                                k_raw,
-                                v_in,
-                                spec.q_norm_params,
-                                spec.k_norm_params,
-                                spec.cos_cache,
-                                spec.sin_cache,
-                                pos_t,
-                                seq_len_t,
-                                scaling=spec.scaling,
-                                o_signs=o_lin.signs_in,
-                                o_quant_i8=True,
-                                o_subspace_dim=o_lin.subspace_dim,
-                                v_norm_eps=v_eps,
-                                attn_gate=attn_gate,
+                            k_buf = self._het_k_bufs[slot_idx]
+                            v_buf = self._het_v_bufs[slot_idx]
+                            cap = self._het_caps[slot_idx]
+                            slot_pos = (pos_t % cap) if spec.sliding_window is not None else pos_t
+                            idx_exp = slot_pos.view(1, 1, 1, 1).expand(1, spec.num_kv_heads, 1, spec.head_dim)
+                            k_buf.scatter_(2, idx_exp, k)
+                            v_buf.scatter_(2, idx_exp, v)
+
+                            arange_c = self._het_aranges[slot_idx]
+                            valid = arange_c.unsqueeze(0) < seq_len_t.unsqueeze(1)
+                            mask = valid.view(1, 1, 1, cap)
+                            gqa = spec.num_heads // spec.num_kv_heads
+                            attn_out = F.scaled_dot_product_attention(
+                                q, k_buf, v_buf, attn_mask=mask, scale=spec.scaling, enable_gqa=(gqa > 1)
                             )
-                        o_out = o_lin.forward_from_rotated_i8(o_i8, o_sc, out_dtype=hidden.dtype)
-                    else:
-                        attn_out = r4_cache.fused_qk_norm_rope_pack_and_attend(
-                            r4_slot,
-                            q_lin,
-                            k_raw,
-                            v_in,
-                            spec.q_norm_params,
-                            spec.k_norm_params,
-                            spec.cos_cache,
-                            spec.sin_cache,
-                            pos_t,
-                            seq_len_t,
-                            scaling=spec.scaling,
-                            v_norm_eps=v_eps,
-                        )
-                        assert isinstance(attn_out, torch.Tensor)
-                else:
-                    if spec.q_norm_fast is not None:
-                        qw, qeps = spec.q_norm_fast
-                        q = F.rms_norm(q_lin, (spec.head_dim,), qw, qeps)
-                    else:
-                        q = spec.q_norm(q_lin) if spec.q_norm is not None else q_lin
-                    if spec.k_norm_fast is not None:
-                        kw, keps = spec.k_norm_fast
-                        k = F.rms_norm(k_raw, (spec.head_dim,), kw, keps)
-                    else:
-                        k = spec.k_norm(k_raw) if spec.k_norm is not None else k_raw
-                    if spec.v_norm_eps is not None:
-                        v = F.rms_norm(v_raw, (spec.head_dim,), None, spec.v_norm_eps)
-                    else:
-                        v = spec.v_norm(v_raw) if spec.v_norm is not None else v_raw
 
-                    q = q.transpose(1, 2)  # [1, H_q, 1, D]
-                    k = k.transpose(1, 2)  # [1, H_kv, 1, D]
-                    v = v.transpose(1, 2)
-
-                    cos = spec.cos_cache.index_select(0, pos_t).view(1, 1, 1, -1)
-                    sin = spec.sin_cache.index_select(0, pos_t).view(1, 1, 1, -1)
-                    q, k = _apply_partial_rope(q, k, cos, sin)
-
-                    if self._uniform_kv is not None:
-                        write_pos = pos_t
-                        self._uniform_kv.write_m_graph(spec.kv_slot_idx, k, v, write_pos)
-                        attn_out = self._uniform_kv.attend_m_graph(
-                            spec.kv_slot_idx,
-                            q,
-                            pos_t,
-                            seq_len_t=seq_len_t,
-                            scaling=spec.scaling,
+                    if o_out is None:
+                        attn_flat = attn_out.transpose(1, 2).reshape(1, 1, spec.num_heads * spec.head_dim)
+                        if attn_gate is not None:
+                            attn_flat = attn_flat * torch.sigmoid(
+                                attn_gate.reshape(1, 1, spec.num_heads * spec.head_dim)
+                            )
+                        o_out = spec.o_proj(attn_flat)
+                    if spec.has_gemma_norms and use_fusions and spec.post_ffn_norm_params is not None:
+                        hidden, mlp_out_g = self._run_mlp(
+                            spec, o_out, residual, use_fusions, defer_gemma_post=True
                         )
-                    elif spec.het_r4_cache is not None:
-                        write_pos = (
-                            (pos_t % spec.het_r4_cache.max_seq_len)
-                            if spec.sliding_window is not None
-                            else pos_t
-                        )
-                        spec.het_r4_cache.write_m_graph(spec.het_r4_slot, k, v, write_pos)
-                        attn_out = spec.het_r4_cache.attend_m_graph(
-                            spec.het_r4_slot,
-                            q,
-                            pos_t,
-                            seq_len_t=seq_len_t,
-                            scaling=spec.scaling,
-                        )
+                        assert mlp_out_g is not None
+                        pending_gemma = (mlp_out_g, spec.post_ffn_norm_params, spec.layer_scalar)
+                        pending_mlp_out = None
                     else:
-                        k_buf = self._het_k_bufs[spec.kv_slot_idx]
-                        v_buf = self._het_v_bufs[spec.kv_slot_idx]
-                        cap = self._het_caps[spec.kv_slot_idx]
-                        slot_pos = (pos_t % cap) if spec.sliding_window is not None else pos_t
-                        idx_exp = slot_pos.view(1, 1, 1, 1).expand(1, spec.num_kv_heads, 1, spec.head_dim)
-                        k_buf.scatter_(2, idx_exp, k)
-                        v_buf.scatter_(2, idx_exp, v)
+                        hidden, pending_mlp_out = self._run_mlp(spec, o_out, residual, use_fusions)
+                        if pending_mlp_out is not None and (
+                            self._has_inkling_block_res
+                            or spec.cross_pass_ctrl is not None
+                            or self.loop_config is not None
+                        ):
+                            hidden = hidden + pending_mlp_out
+                            pending_mlp_out = None
 
-                        # Graph-safe masked SDPA over static cap buffer (zero-copy GQA!)
-                        arange_c = self._het_aranges[spec.kv_slot_idx]
-                        valid = arange_c.unsqueeze(0) < seq_len_t.unsqueeze(1)
-                        mask = valid.view(1, 1, 1, cap)
-                        gqa = spec.num_heads // spec.num_kv_heads
-                        attn_out = F.scaled_dot_product_attention(
-                            q, k_buf, v_buf, attn_mask=mask, scale=spec.scaling, enable_gqa=(gqa > 1)
-                        )
-
-                if o_out is None:
-                    attn_flat = attn_out.transpose(1, 2).reshape(1, 1, spec.num_heads * spec.head_dim)
-                    if attn_gate is not None:
-                        attn_flat = attn_flat * torch.sigmoid(
-                            attn_gate.reshape(1, 1, spec.num_heads * spec.head_dim)
-                        )
-                    o_out = spec.o_proj(attn_flat)
-                if spec.has_gemma_norms and use_fusions and spec.post_ffn_norm_params is not None:
-                    hidden, mlp_out_g = self._run_mlp(
-                        spec, o_out, residual, use_fusions, defer_gemma_post=True
-                    )
-                    assert mlp_out_g is not None
-                    pending_gemma = (mlp_out_g, spec.post_ffn_norm_params, spec.layer_scalar)
+            # Inkling cross-pass memory & block attention residual bookkeeping.
+            if self.loop_config is not None and self.loop_config.core_start <= spec.layer_idx < self.loop_config.core_end:
+                if pending_mlp_out is not None:
+                    hidden = hidden + pending_mlp_out
                     pending_mlp_out = None
-                else:
-                    hidden, pending_mlp_out = self._run_mlp(spec, o_out, residual, use_fusions)
+                pass_mem[spec.layer_idx] = hidden
+            if self._has_inkling_block_res:
+                if pending_mlp_out is not None:
+                    hidden = hidden + pending_mlp_out
+                    pending_mlp_out = None
+                block_count += 1
+                if self._inkling_block_size > 0 and (block_count % self._inkling_block_size) == 0:
+                    completed_blocks.append(hidden)
+
+        if h_state is not None:
+            if pending_hyper_sub is not None:
+                h_state = h_state + pending_hyper_sub.unsqueeze(2)
+                pending_hyper_sub = None
+            hidden = h_state.mean(dim=2)
 
         if (
             use_fusions
@@ -1948,6 +4395,23 @@ class HybridFastDecodeRunner:
                         subspace_dim=lm_lin.subspace_dim,
                         weight_offset=n_off,
                     )
+                if (
+                    greedy_argmax_only
+                    and self._screened_head_index is not None
+                    and lm_lin.bias is None
+                    and lm_lin.bits in (2, 3, 4)
+                    and lm_lin.trellis_depth <= 10
+                    and lm_lin.subspace_dim in (64, 128)
+                ):
+                    next_tok = self._greedy_screened_argmax(
+                        lm_i8,
+                        lm_sc,
+                        next_token_out=next_token_out,
+                        advance_token_id=advance_token_id,
+                        advance_pos=advance_pos,
+                        advance_seq_len=advance_seq_len,
+                    )
+                    return None, next_tok
                 if (
                     greedy_argmax_only
                     and lm_lin.bias is None
@@ -1996,6 +4460,25 @@ class HybridFastDecodeRunner:
             if pending_mlp_out is not None:
                 hidden = hidden + pending_mlp_out
             hidden = self._norm(hidden)
+            if (
+                greedy_argmax_only
+                and self._screened_head_index is not None
+                and isinstance(self._lm_head, TrellisLinear)
+                and self._lm_head.bias is None
+            ):
+                lm_lin = self._lm_head
+                lm_i8, lm_sc = _fwht_quantize_i8_cpu(
+                    hidden.reshape(1, -1), lm_lin.signs_in, lm_lin.padded_in, lm_lin.subspace_dim
+                )
+                next_tok = self._greedy_screened_argmax(
+                    lm_i8,
+                    lm_sc,
+                    next_token_out=next_token_out,
+                    advance_token_id=advance_token_id,
+                    advance_pos=advance_pos,
+                    advance_seq_len=advance_seq_len,
+                )
+                return None, next_tok
             logits = self._lm_head(hidden).squeeze(1)
         if self._final_logit_softcapping is not None:
             cap_v = self._final_logit_softcapping
@@ -2013,13 +4496,17 @@ class HybridFastDecodeRunner:
         ):
             return False
         lm_lin = self._lm_head
+        has_argmax_kernel = bool(
+            (self._screened_head_index is not None and cuda_ext.has_screened_head_ops())
+            or cuda_ext.has_trellis_gemv_v3_i8_argmax_preq()
+        )
         return bool(
             lm_lin.uses_dp4a_i8(self.dtype)
             and lm_lin.bias is None
             and lm_lin.bits in (2, 3, 4)
             and lm_lin.trellis_depth <= 10
             and lm_lin.subspace_dim in (64, 128)
-            and cuda_ext.has_trellis_gemv_v3_i8_argmax_preq()
+            and has_argmax_kernel
         )
 
     def _run_attn_range_layer(
@@ -2032,262 +4519,462 @@ class HybridFastDecodeRunner:
         pos_vec: torch.Tensor,
         tree_mask: torch.Tensor | None = None,
         update_cache: bool = True,
-    ) -> torch.Tensor:
-        """Run one attention + MLP block over [1, M, H] (supports causal, sliding, tree_mask, d_rel, sconv, ResidualQuant)."""
+        h_state: torch.Tensor | None = None,
+        pending_hyper_sub: torch.Tensor | None = None,
+        y_q: torch.Tensor | None = None,
+        y_k: torch.Tensor | None = None,
+        y_v: torch.Tensor | None = None,
+        y_mlp: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Run one attention + MLP/MoE block over [1, M, H] across all frontier attention variants."""
         m = int(hidden.shape[1])
         s0 = int(start_pos)
         s1 = s0 + m
-        if spec.sconv is not None:
-            hidden = self._apply_sconv(spec, loop_iter, hidden, update_state=update_cache)
-        residual = hidden
-        h_norm = spec.input_layernorm(hidden)
 
-        if spec.qkv_fused is not None and spec.qkv_fused.shared_signs:
-            outs = spec.qkv_fused(h_norm)
-            if spec.k_eq_v:
-                q_lin, k_lin = outs
-                v_lin = None
-            else:
-                q_lin, k_lin, v_lin = outs
+        h_norm: torch.Tensor | None = None
+        if h_state is not None and spec.pre_attn_hyper is not None:
+            h_state, h_norm, _, _ = self._apply_hyper_res(
+                spec.pre_attn_hyper,
+                h_state,
+                sublayer_out=pending_hyper_sub,
+                norm_mod=spec.input_layernorm,
+                norm_params=spec.in_norm_params,
+            )
+            pending_hyper_sub = None
+            residual = h_state.mean(dim=2)
+            hidden = residual
         else:
-            q_lin = spec.q_proj(h_norm)
-            assert spec.k_proj is not None
-            k_lin = spec.k_proj(h_norm)
-            v_lin = spec.v_proj(h_norm) if spec.v_proj is not None else None
+            if spec.sconv is not None:
+                hidden = self._apply_sconv(spec, loop_iter, hidden, update_state=update_cache)
+            residual = hidden
+            if y_q is None:
+                h_norm = spec.input_layernorm(hidden)
 
-        attn_gate: torch.Tensor | None = None
-        if spec.has_attn_gate:
-            q_lin, attn_gate = torch.chunk(
-                q_lin.view(1, m, spec.num_heads, spec.head_dim * 2), 2, dim=-1
+        if spec.is_mla:
+            assert h_norm is not None
+            o_out = self._run_mla_layer(
+                spec, h_norm, start_pos=s0, pos_vec=pos_vec, update_cache=update_cache
             )
-            attn_gate = attn_gate.reshape(1, m, spec.num_heads * spec.head_dim)
         else:
-            q_lin = q_lin.view(1, m, spec.num_heads, spec.head_dim)
-        k_raw = k_lin.view(1, m, spec.num_kv_heads, spec.head_dim)
-        v_raw = k_raw if v_lin is None else v_lin.view(1, m, spec.num_kv_heads, spec.head_dim)
-
-        q = spec.q_norm(q_lin) if spec.q_norm is not None else q_lin
-        k = spec.k_norm(k_raw) if spec.k_norm is not None else k_raw
-        v = spec.v_norm(v_raw) if spec.v_norm is not None else v_raw
-        q = q.transpose(1, 2)
-        k = k.transpose(1, 2)
-        v = v.transpose(1, 2)
-
-        cos = spec.cos_cache.index_select(0, pos_vec).view(1, 1, m, -1)
-        sin = spec.sin_cache.index_select(0, pos_vec).view(1, 1, m, -1)
-        q, k = _apply_partial_rope(q, k, cos, sin)
-
-        # Inkling-2-Mini ResidualQuant inter-loop 2-bit KV delta hook.
-        if (
-            self.loop_config is not None
-            and self.loop_config.residual_quant_loop_kv
-            and self.loop_config.loop_start <= spec.layer_idx < self.loop_config.loop_end
-        ):
-            if loop_iter == 0:
-                self._loop_base_k[spec.layer_idx] = k.detach()
-                self._loop_base_v[spec.layer_idx] = v.detach()
+            if y_q is not None:
+                assert y_k is not None and y_v is not None
+                assert spec.q_proj is not None and spec.k_proj is not None
+                h_q = spec.input_layernorm(y_q)
+                h_k = spec.input_layernorm(y_k)
+                h_v = spec.input_layernorm(y_v)
+                q_lin = spec.q_proj(h_q)
+                k_lin = spec.k_proj(h_k)
+                v_lin = spec.v_proj(h_v) if spec.v_proj is not None else None
+                h_aux = h_q
             else:
-                bk = self._loop_base_k.get(spec.layer_idx)
-                bv = self._loop_base_v.get(spec.layer_idx)
-                if bk is not None and bk.shape == k.shape:
-                    k = _residual_quant_2b_delta(bk, k)
-                if bv is not None and bv.shape == v.shape:
-                    v = _residual_quant_2b_delta(bv, v)
-
-        use_d_rel = spec.d_rel is not None and (
-            self.loop_config is None or self.loop_config.use_d_rel or True
-        )
-
-        def _sdpa_with_mask_and_bias(
-            q_in: torch.Tensor,
-            k_in: torch.Tensor,
-            v_in: torch.Tensor,
-            bool_mask: torch.Tensor,
-            q_positions: torch.Tensor,
-            k_positions: torch.Tensor,
-        ) -> torch.Tensor:
-            gqa = spec.num_heads // spec.num_kv_heads
-            rel_bias = (
-                self._compute_d_rel_bias(spec, q_positions, k_positions, q_in.device, q_in.dtype)
-                if use_d_rel
-                else None
-            )
-            if rel_bias is not None:
-                add_mask = torch.zeros(
-                    (1, rel_bias.shape[1], bool_mask.shape[-2], bool_mask.shape[-1]),
-                    dtype=q_in.dtype,
-                    device=q_in.device,
-                )
-                add_mask = add_mask.masked_fill(~bool_mask, float("-inf")) + rel_bias
-                return F.scaled_dot_product_attention(
-                    q_in, k_in, v_in, attn_mask=add_mask, scale=spec.scaling, enable_gqa=(gqa > 1)
-                )
-            return F.scaled_dot_product_attention(
-                q_in, k_in, v_in, attn_mask=bool_mask, scale=spec.scaling, enable_gqa=(gqa > 1)
-            )
-
-        if self._uniform_kv is not None:
-            if update_cache:
-                self._uniform_kv.write_range(slot_idx, k, v, s0)
-            if tree_mask is None and not use_d_rel and update_cache:
-                attn_out = self._uniform_kv.attend_range(
-                    slot_idx, q, start_pos=s0, scaling=spec.scaling
-                )
-            else:
-                if isinstance(self._uniform_kv, StaticFP16KVCache):
-                    k_pre = self._uniform_kv.k_bufs[slot_idx][:, :, :s0, :].to(q.dtype)
-                    v_pre = self._uniform_kv.v_bufs[slot_idx][:, :, :s0, :].to(q.dtype)
-                elif isinstance(self._uniform_kv, StaticR4KVCache):
-                    k_pre = self._uniform_kv._unpack_prefix(
-                        self._uniform_kv.k_packed[slot_idx],
-                        self._uniform_kv.k_scales[slot_idx],
-                        s0,
-                        self._uniform_kv.k_bits,
-                    ).to(q.dtype)
-                    v_pre = self._uniform_kv._unpack_prefix(
-                        self._uniform_kv.v_packed[slot_idx],
-                        self._uniform_kv.v_scales[slot_idx],
-                        s0,
-                        self._uniform_kv.v_bits,
-                    ).to(q.dtype)
-                else:
-                    if s0 > 0:
-                        k_pre, v_pre = self._uniform_kv._layers[slot_idx].get_kv()
-                        k_pre = k_pre[:, :, :s0, : spec.head_dim].to(q.dtype)
-                        v_pre = v_pre[:, :, :s0, : spec.head_dim].to(q.dtype)
+                assert h_norm is not None
+                if spec.qkv_fused is not None and spec.qkv_fused.shared_signs:
+                    outs = spec.qkv_fused(h_norm)
+                    if spec.k_eq_v:
+                        q_lin, k_lin = outs
+                        v_lin = None
                     else:
-                        k_pre = k[:, :, :0, :]
-                        v_pre = v[:, :, :0, :]
-                k_cat = torch.cat([k_pre, k], dim=2) if s0 > 0 else k
-                v_cat = torch.cat([v_pre, v], dim=2) if s0 > 0 else v
-                if tree_mask is not None:
-                    pre_m = torch.ones((m, s0), dtype=torch.bool, device=self.device)
-                    full_m = torch.cat([pre_m, tree_mask], dim=1) if s0 > 0 else tree_mask
+                        q_lin, k_lin, v_lin = outs
                 else:
-                    k_pos_lin = torch.arange(s1, device=self.device)
-                    full_m = k_pos_lin.unsqueeze(0) <= pos_vec.unsqueeze(1)
-                k_positions = (
-                    torch.cat([torch.arange(s0, device=self.device), pos_vec], dim=0)
-                    if s0 > 0
-                    else pos_vec
+                    assert spec.q_proj is not None and spec.k_proj is not None
+                    q_lin = spec.q_proj(h_norm)
+                    k_lin = spec.k_proj(h_norm)
+                    v_lin = spec.v_proj(h_norm) if spec.v_proj is not None else None
+                h_aux = h_norm
+
+            attn_gate: torch.Tensor | None = None
+            attn_gate_bhsd: torch.Tensor | None = None
+            if spec.has_attn_gate:
+                q_lin, ag_4d = torch.chunk(
+                    q_lin.view(1, m, spec.num_heads, spec.head_dim * 2), 2, dim=-1
                 )
-                attn_out = _sdpa_with_mask_and_bias(
-                    q, k_cat, v_cat, full_m.view(1, 1, m, s1), pos_vec, k_positions
-                )
-        elif spec.het_r4_cache is not None:
-            if spec.sliding_window is not None:
-                sw = spec.sliding_window
-                cap = spec.het_r4_cache.max_seq_len
-                prev_cnt = min(s0, sw - 1)
-                if prev_cnt > 0:
-                    prev_pos = torch.arange(s0 - prev_cnt, s0, device=self.device)
-                    prev_slots = prev_pos % cap
-                    k_prev, v_prev = spec.het_r4_cache.unpack_slots(spec.het_r4_slot, prev_slots)
-                    k_cat = torch.cat([k_prev.to(q.dtype), k], dim=2)
-                    v_cat = torch.cat([v_prev.to(q.dtype), v], dim=2)
-                    k_pos = torch.cat([prev_pos, pos_vec], dim=0)
-                else:
-                    k_cat, v_cat = k, v
-                    k_pos = pos_vec
-                if tree_mask is not None:
-                    pre_ok = (k_pos[:prev_cnt].view(1, -1) > pos_vec.view(m, 1) - sw) if prev_cnt > 0 else torch.empty((m, 0), dtype=torch.bool, device=self.device)
-                    tree_ok = tree_mask & (pos_vec.view(1, m) > pos_vec.view(m, 1) - sw)
-                    mask = torch.cat([pre_ok, tree_ok], dim=1).view(1, 1, m, -1)
-                else:
-                    q_pos = pos_vec.view(m, 1)
-                    mask = ((k_pos.view(1, -1) <= q_pos) & (k_pos.view(1, -1) > q_pos - sw)).view(1, 1, m, -1)
-                attn_out = _sdpa_with_mask_and_bias(q, k_cat, v_cat, mask, pos_vec, k_pos)
-                if update_cache:
-                    spec.het_r4_cache.write_range_sliding(spec.het_r4_slot, k, v, s0)
+                attn_gate = ag_4d.reshape(1, m, spec.num_heads * spec.head_dim)
+                attn_gate_bhsd = ag_4d.transpose(1, 2)
             else:
-                if update_cache:
-                    spec.het_r4_cache.write_range(spec.het_r4_slot, k, v, s0)
-                if tree_mask is None and not use_d_rel and update_cache:
-                    attn_out = spec.het_r4_cache.attend_range(
-                        spec.het_r4_slot, q, start_pos=s0, scaling=spec.scaling
+                q_lin = q_lin.view(1, m, spec.num_heads, spec.head_dim)
+                if spec.attn_gate_proj is not None:
+                    ag_4d = spec.attn_gate_proj(h_aux).view(1, m, spec.num_heads, spec.head_dim)
+                    attn_gate = ag_4d.reshape(1, m, spec.num_heads * spec.head_dim)
+                    attn_gate_bhsd = ag_4d.transpose(1, 2)
+
+            k_raw = k_lin.view(1, m, spec.num_kv_heads, spec.head_dim)
+            v_raw = k_raw if v_lin is None else v_lin.view(1, m, spec.num_kv_heads, spec.head_dim)
+
+            q = spec.q_norm(q_lin) if spec.q_norm is not None else q_lin
+            k = spec.k_norm(k_raw) if spec.k_norm is not None else k_raw
+            if spec.is_inkling_attn:
+                v = v_raw
+            elif spec.v_norm_eps is not None:
+                v = F.rms_norm(v_raw, (spec.head_dim,), None, spec.v_norm_eps)
+            else:
+                v = spec.v_norm(v_raw) if spec.v_norm is not None else v_raw
+            q = q.transpose(1, 2)
+            k = k.transpose(1, 2)
+            v = v.transpose(1, 2)
+
+            if spec.is_inkling_attn:
+                k = self._run_inkling_dyn_conv4(
+                    spec, loop_iter, h_aux, k, is_v=False, start_pos=s0, update_cache=update_cache
+                )
+                v = self._run_inkling_dyn_conv4(
+                    spec, loop_iter, h_aux, v, is_v=True, start_pos=s0, update_cache=update_cache
+                )
+                if not spec.no_rope and spec.cos_cache is not None and spec.sin_cache is not None:
+                    cos = spec.cos_cache.index_select(0, pos_vec).view(1, 1, m, -1)
+                    sin = spec.sin_cache.index_select(0, pos_vec).view(1, 1, m, -1)
+                    q, k = _apply_partial_rope(q, k, cos, sin)
+                q_rel = (
+                    spec.q_rel_proj(h_aux).view(1, m, spec.num_heads, -1).transpose(1, 2)
+                    if spec.q_rel_proj is not None
+                    else None
+                )
+                attn_out = self._run_inkling_attend(
+                    spec,
+                    slot_idx,
+                    q,
+                    k,
+                    v,
+                    q_rel,
+                    attn_gate_bhsd,
+                    start_pos=s0,
+                    pos_vec=pos_vec,
+                    seq_len_t=None,
+                    tree_mask=tree_mask,
+                    update_cache=update_cache,
+                )
+                attn_flat = attn_out.transpose(1, 2).reshape(1, m, spec.num_heads * spec.head_dim)
+                o_out = spec.o_proj(attn_flat)
+            elif spec.is_sparse_qsa:
+                if not spec.no_rope and spec.cos_cache is not None and spec.sin_cache is not None:
+                    cos = spec.cos_cache.index_select(0, pos_vec).view(1, 1, m, -1)
+                    sin = spec.sin_cache.index_select(0, pos_vec).view(1, 1, m, -1)
+                    q, k = _apply_partial_rope(q, k, cos, sin)
+                attn_out = self._run_sparse_qsa_attend(
+                    spec,
+                    h_aux,
+                    q,
+                    k,
+                    v,
+                    attn_gate_bhsd,
+                    start_pos=s0,
+                    pos_vec=pos_vec,
+                    update_cache=update_cache,
+                )
+                attn_flat = attn_out.transpose(1, 2).reshape(1, m, spec.num_heads * spec.head_dim)
+                o_out = spec.o_proj(attn_flat)
+            else:
+                if not spec.no_rope and spec.cos_cache is not None and spec.sin_cache is not None:
+                    cos = spec.cos_cache.index_select(0, pos_vec).view(1, 1, m, -1)
+                    sin = spec.sin_cache.index_select(0, pos_vec).view(1, 1, m, -1)
+                    q, k = _apply_partial_rope(q, k, cos, sin)
+
+                if (
+                    self.loop_config is not None
+                    and self.loop_config.residual_quant_loop_kv
+                    and self.loop_config.loop_start <= spec.layer_idx < self.loop_config.loop_end
+                ):
+                    if loop_iter == 0:
+                        self._loop_base_k[spec.layer_idx] = k.detach()
+                        self._loop_base_v[spec.layer_idx] = v.detach()
+                    else:
+                        bk = self._loop_base_k.get(spec.layer_idx)
+                        bv = self._loop_base_v.get(spec.layer_idx)
+                        if bk is not None and bk.shape == k.shape:
+                            k = _residual_quant_2b_delta(bk, k)
+                        if bv is not None and bv.shape == v.shape:
+                            v = _residual_quant_2b_delta(bv, v)
+
+                use_d_rel = spec.d_rel is not None
+
+                def _sdpa_with_mask_and_bias(
+                    q_in: torch.Tensor,
+                    k_in: torch.Tensor,
+                    v_in: torch.Tensor,
+                    bool_mask: torch.Tensor,
+                    q_positions: torch.Tensor,
+                    k_positions: torch.Tensor,
+                ) -> torch.Tensor:
+                    gqa = spec.num_heads // spec.num_kv_heads
+                    rel_bias = (
+                        self._compute_d_rel_bias(spec, q_positions, k_positions, q_in.device, q_in.dtype)
+                        if use_d_rel
+                        else None
                     )
-                else:
-                    k_pre = spec.het_r4_cache._unpack_prefix(
-                        spec.het_r4_cache.k_packed[spec.het_r4_slot],
-                        spec.het_r4_cache.k_scales[spec.het_r4_slot],
-                        s0,
-                        spec.het_r4_cache.k_bits,
-                    ).to(q.dtype)
-                    v_pre = spec.het_r4_cache._unpack_prefix(
-                        spec.het_r4_cache.v_packed[spec.het_r4_slot],
-                        spec.het_r4_cache.v_scales[spec.het_r4_slot],
-                        s0,
-                        spec.het_r4_cache.v_bits,
-                    ).to(q.dtype)
-                    k_cat = torch.cat([k_pre, k], dim=2) if s0 > 0 else k
-                    v_cat = torch.cat([v_pre, v], dim=2) if s0 > 0 else v
-                    if tree_mask is not None:
-                        pre_m = torch.ones((m, s0), dtype=torch.bool, device=self.device)
-                        full_m = torch.cat([pre_m, tree_mask], dim=1) if s0 > 0 else tree_mask
-                    else:
-                        full_m = torch.arange(s1, device=self.device).unsqueeze(0) <= pos_vec.unsqueeze(1)
-                    k_pos = torch.cat([torch.arange(s0, device=self.device), pos_vec], dim=0) if s0 > 0 else pos_vec
-                    attn_out = _sdpa_with_mask_and_bias(q, k_cat, v_cat, full_m.view(1, 1, m, s1), pos_vec, k_pos)
-        else:
-            k_buf = self._het_k_bufs[slot_idx]
-            v_buf = self._het_v_bufs[slot_idx]
-            cap = self._het_caps[slot_idx]
-            if spec.sliding_window is not None:
-                sw = spec.sliding_window
-                prev_cnt = min(s0, sw - 1)
-                if prev_cnt > 0:
-                    prev_pos = torch.arange(s0 - prev_cnt, s0, device=self.device)
-                    prev_slots = prev_pos % cap
-                    k_prev = k_buf.index_select(2, prev_slots)
-                    v_prev = v_buf.index_select(2, prev_slots)
-                    k_cat = torch.cat([k_prev, k], dim=2)
-                    v_cat = torch.cat([v_prev, v], dim=2)
-                    k_pos = torch.cat([prev_pos, pos_vec], dim=0)
-                else:
-                    k_cat, v_cat = k, v
-                    k_pos = pos_vec
-                if tree_mask is not None:
-                    pre_ok = (k_pos[:prev_cnt].view(1, -1) > pos_vec.view(m, 1) - sw) if prev_cnt > 0 else torch.empty((m, 0), dtype=torch.bool, device=self.device)
-                    tree_ok = tree_mask & (pos_vec.view(1, m) > pos_vec.view(m, 1) - sw)
-                    mask = torch.cat([pre_ok, tree_ok], dim=1).view(1, 1, m, -1)
-                else:
-                    q_pos = pos_vec.view(m, 1)
-                    mask = ((k_pos.view(1, -1) <= q_pos) & (k_pos.view(1, -1) > q_pos - sw)).view(1, 1, m, -1)
-                attn_out = _sdpa_with_mask_and_bias(q, k_cat, v_cat, mask, pos_vec, k_pos)
-                if update_cache:
-                    take = min(m, cap)
-                    w_pos = torch.arange(s1 - take, s1, device=self.device) % cap
-                    idx_exp = w_pos.view(1, 1, take, 1).expand(1, spec.num_kv_heads, take, spec.head_dim)
-                    k_buf.scatter_(2, idx_exp, k[:, :, -take:, :])
-                    v_buf.scatter_(2, idx_exp, v[:, :, -take:, :])
-            else:
-                if update_cache:
-                    k_buf[:, :, s0:s1, :].copy_(k)
-                    v_buf[:, :, s0:s1, :].copy_(v)
-                    k_sl = k_buf[:, :, :s1, :]
-                    v_sl = v_buf[:, :, :s1, :]
-                else:
-                    k_sl = torch.cat([k_buf[:, :, :s0, :], k], dim=2) if s0 > 0 else k
-                    v_sl = torch.cat([v_buf[:, :, :s0, :], v], dim=2) if s0 > 0 else v
-                if tree_mask is not None:
-                    pre_m = torch.ones((m, s0), dtype=torch.bool, device=self.device)
-                    full_m = torch.cat([pre_m, tree_mask], dim=1) if s0 > 0 else tree_mask
-                else:
-                    full_m = torch.arange(s1, device=self.device).unsqueeze(0) <= pos_vec.unsqueeze(1)
-                k_pos = torch.cat([torch.arange(s0, device=self.device), pos_vec], dim=0) if s0 > 0 else pos_vec
-                attn_out = _sdpa_with_mask_and_bias(q, k_sl, v_sl, full_m.view(1, 1, m, s1), pos_vec, k_pos)
+                    if rel_bias is not None:
+                        add_mask = torch.zeros(
+                            (1, rel_bias.shape[1], bool_mask.shape[-2], bool_mask.shape[-1]),
+                            dtype=q_in.dtype,
+                            device=q_in.device,
+                        )
+                        add_mask = add_mask.masked_fill(~bool_mask, float("-inf")) + rel_bias
+                        return F.scaled_dot_product_attention(
+                            q_in, k_in, v_in, attn_mask=add_mask, scale=spec.scaling, enable_gqa=(gqa > 1)
+                        )
+                    return F.scaled_dot_product_attention(
+                        q_in, k_in, v_in, attn_mask=bool_mask, scale=spec.scaling, enable_gqa=(gqa > 1)
+                    )
 
-        attn_flat = attn_out.transpose(1, 2).reshape(1, m, spec.num_heads * spec.head_dim)
-        if attn_gate is not None:
-            attn_flat = attn_flat * torch.sigmoid(attn_gate)
-        o_out = spec.o_proj(attn_flat)
+                if self._uniform_kv is not None:
+                    if update_cache:
+                        self._uniform_kv.write_range(slot_idx, k, v, s0)
+                    if (
+                        isinstance(self._uniform_kv, StaticR4KVCache)
+                        and not use_d_rel
+                        and 2 <= m <= 16
+                        and spec.head_dim == self._uniform_kv.padded_dim
+                    ):
+                        bitmask_t = (
+                            _bool_tree_mask_to_bitmask(tree_mask)
+                            if tree_mask is not None
+                            else None
+                        )
+                        attn_out = r4kv_multiq_tree_verify(
+                            q,
+                            self._uniform_kv.k_packed[slot_idx],
+                            self._uniform_kv.k_scales[slot_idx],
+                            self._uniform_kv.v_packed[slot_idx],
+                            self._uniform_kv.v_scales[slot_idx],
+                            prefix_len=s0,
+                            k_bits=self._uniform_kv.k_bits,
+                            v_bits=self._uniform_kv.v_bits,
+                            attn_scale=spec.scaling,
+                            q_is_rotated=False,
+                            tree_mask=bitmask_t,
+                            k_tree=None if update_cache else k,
+                            v_tree=None if update_cache else v,
+                        ).to(q.dtype)
+                    elif tree_mask is None and not use_d_rel and update_cache:
+                        attn_out = self._uniform_kv.attend_range(
+                            slot_idx, q, start_pos=s0, scaling=spec.scaling
+                        )
+                    else:
+                        if isinstance(self._uniform_kv, StaticFP16KVCache):
+                            k_pre = self._uniform_kv.k_bufs[slot_idx][:, :, :s0, :].to(q.dtype)
+                            v_pre = self._uniform_kv.v_bufs[slot_idx][:, :, :s0, :].to(q.dtype)
+                        elif isinstance(self._uniform_kv, StaticR4KVCache):
+                            k_pre = self._uniform_kv._unpack_prefix(
+                                self._uniform_kv.k_packed[slot_idx],
+                                self._uniform_kv.k_scales[slot_idx],
+                                s0,
+                                self._uniform_kv.k_bits,
+                            ).to(q.dtype)
+                            v_pre = self._uniform_kv._unpack_prefix(
+                                self._uniform_kv.v_packed[slot_idx],
+                                self._uniform_kv.v_scales[slot_idx],
+                                s0,
+                                self._uniform_kv.v_bits,
+                            ).to(q.dtype)
+                        else:
+                            if s0 > 0:
+                                k_pre, v_pre = self._uniform_kv._layers[slot_idx].get_kv()
+                                k_pre = k_pre[:, :, :s0, : spec.head_dim].to(q.dtype)
+                                v_pre = v_pre[:, :, :s0, : spec.head_dim].to(q.dtype)
+                            else:
+                                k_pre = k[:, :, :0, :]
+                                v_pre = v[:, :, :0, :]
+                        k_cat = torch.cat([k_pre, k], dim=2) if s0 > 0 else k
+                        v_cat = torch.cat([v_pre, v], dim=2) if s0 > 0 else v
+                        if tree_mask is not None:
+                            pre_m = torch.ones((m, s0), dtype=torch.bool, device=self.device)
+                            full_m = torch.cat([pre_m, tree_mask], dim=1) if s0 > 0 else tree_mask
+                        else:
+                            k_pos_lin = torch.arange(s1, device=self.device)
+                            full_m = k_pos_lin.unsqueeze(0) <= pos_vec.unsqueeze(1)
+                        k_positions = (
+                            torch.cat([torch.arange(s0, device=self.device), pos_vec], dim=0)
+                            if s0 > 0
+                            else pos_vec
+                        )
+                        attn_out = _sdpa_with_mask_and_bias(
+                            q, k_cat, v_cat, full_m.view(1, 1, m, s1), pos_vec, k_positions
+                        )
+                elif spec.het_r4_cache is not None:
+                    if spec.sliding_window is not None:
+                        sw = spec.sliding_window
+                        cap = spec.het_r4_cache.max_seq_len
+                        prev_cnt = min(s0, sw - 1)
+                        if prev_cnt > 0:
+                            prev_pos = torch.arange(s0 - prev_cnt, s0, device=self.device)
+                            prev_slots = prev_pos % cap
+                            k_prev, v_prev = spec.het_r4_cache.unpack_slots(spec.het_r4_slot, prev_slots)
+                            k_cat = torch.cat([k_prev.to(q.dtype), k], dim=2)
+                            v_cat = torch.cat([v_prev.to(q.dtype), v], dim=2)
+                            k_pos = torch.cat([prev_pos, pos_vec], dim=0)
+                        else:
+                            k_cat, v_cat = k, v
+                            k_pos = pos_vec
+                        if tree_mask is not None:
+                            pre_ok = (
+                                (k_pos[:prev_cnt].view(1, -1) > pos_vec.view(m, 1) - sw)
+                                if prev_cnt > 0
+                                else torch.empty((m, 0), dtype=torch.bool, device=self.device)
+                            )
+                            tree_ok = tree_mask & (pos_vec.view(1, m) > pos_vec.view(m, 1) - sw)
+                            mask = torch.cat([pre_ok, tree_ok], dim=1).view(1, 1, m, -1)
+                        else:
+                            q_pos = pos_vec.view(m, 1)
+                            mask = (
+                                (k_pos.view(1, -1) <= q_pos) & (k_pos.view(1, -1) > q_pos - sw)
+                            ).view(1, 1, m, -1)
+                        attn_out = _sdpa_with_mask_and_bias(q, k_cat, v_cat, mask, pos_vec, k_pos)
+                        if update_cache:
+                            spec.het_r4_cache.write_range_sliding(spec.het_r4_slot, k, v, s0)
+                    else:
+                        if update_cache:
+                            spec.het_r4_cache.write_range(spec.het_r4_slot, k, v, s0)
+                        if not use_d_rel and 2 <= m <= 16 and spec.head_dim == spec.het_r4_cache.padded_dim:
+                            bitmask_t = (
+                                _bool_tree_mask_to_bitmask(tree_mask)
+                                if tree_mask is not None
+                                else None
+                            )
+                            attn_out = r4kv_multiq_tree_verify(
+                                q,
+                                spec.het_r4_cache.k_packed[spec.het_r4_slot],
+                                spec.het_r4_cache.k_scales[spec.het_r4_slot],
+                                spec.het_r4_cache.v_packed[spec.het_r4_slot],
+                                spec.het_r4_cache.v_scales[spec.het_r4_slot],
+                                prefix_len=s0,
+                                k_bits=spec.het_r4_cache.k_bits,
+                                v_bits=spec.het_r4_cache.v_bits,
+                                attn_scale=spec.scaling,
+                                q_is_rotated=False,
+                                tree_mask=bitmask_t,
+                                k_tree=None if update_cache else k,
+                                v_tree=None if update_cache else v,
+                            ).to(q.dtype)
+                        elif tree_mask is None and not use_d_rel and update_cache:
+                            attn_out = spec.het_r4_cache.attend_range(
+                                spec.het_r4_slot, q, start_pos=s0, scaling=spec.scaling
+                            )
+                        else:
+                            k_pre = spec.het_r4_cache._unpack_prefix(
+                                spec.het_r4_cache.k_packed[spec.het_r4_slot],
+                                spec.het_r4_cache.k_scales[spec.het_r4_slot],
+                                s0,
+                                spec.het_r4_cache.k_bits,
+                            ).to(q.dtype)
+                            v_pre = spec.het_r4_cache._unpack_prefix(
+                                spec.het_r4_cache.v_packed[spec.het_r4_slot],
+                                spec.het_r4_cache.v_scales[spec.het_r4_slot],
+                                s0,
+                                spec.het_r4_cache.v_bits,
+                            ).to(q.dtype)
+                            k_cat = torch.cat([k_pre, k], dim=2) if s0 > 0 else k
+                            v_cat = torch.cat([v_pre, v], dim=2) if s0 > 0 else v
+                            if tree_mask is not None:
+                                pre_m = torch.ones((m, s0), dtype=torch.bool, device=self.device)
+                                full_m = torch.cat([pre_m, tree_mask], dim=1) if s0 > 0 else tree_mask
+                            else:
+                                full_m = torch.arange(s1, device=self.device).unsqueeze(0) <= pos_vec.unsqueeze(1)
+                            k_pos = (
+                                torch.cat([torch.arange(s0, device=self.device), pos_vec], dim=0)
+                                if s0 > 0
+                                else pos_vec
+                            )
+                            attn_out = _sdpa_with_mask_and_bias(
+                                q, k_cat, v_cat, full_m.view(1, 1, m, s1), pos_vec, k_pos
+                            )
+                else:
+                    k_buf = self._het_k_bufs[slot_idx]
+                    v_buf = self._het_v_bufs[slot_idx]
+                    cap = self._het_caps[slot_idx]
+                    if spec.sliding_window is not None:
+                        sw = spec.sliding_window
+                        prev_cnt = min(s0, sw - 1)
+                        if prev_cnt > 0:
+                            prev_pos = torch.arange(s0 - prev_cnt, s0, device=self.device)
+                            prev_slots = prev_pos % cap
+                            k_prev = k_buf.index_select(2, prev_slots)
+                            v_prev = v_buf.index_select(2, prev_slots)
+                            k_cat = torch.cat([k_prev, k], dim=2)
+                            v_cat = torch.cat([v_prev, v], dim=2)
+                            k_pos = torch.cat([prev_pos, pos_vec], dim=0)
+                        else:
+                            k_cat, v_cat = k, v
+                            k_pos = pos_vec
+                        if tree_mask is not None:
+                            pre_ok = (
+                                (k_pos[:prev_cnt].view(1, -1) > pos_vec.view(m, 1) - sw)
+                                if prev_cnt > 0
+                                else torch.empty((m, 0), dtype=torch.bool, device=self.device)
+                            )
+                            tree_ok = tree_mask & (pos_vec.view(1, m) > pos_vec.view(m, 1) - sw)
+                            mask = torch.cat([pre_ok, tree_ok], dim=1).view(1, 1, m, -1)
+                        else:
+                            q_pos = pos_vec.view(m, 1)
+                            mask = (
+                                (k_pos.view(1, -1) <= q_pos) & (k_pos.view(1, -1) > q_pos - sw)
+                            ).view(1, 1, m, -1)
+                        attn_out = _sdpa_with_mask_and_bias(q, k_cat, v_cat, mask, pos_vec, k_pos)
+                        if update_cache:
+                            take = min(m, cap)
+                            w_pos = torch.arange(s1 - take, s1, device=self.device) % cap
+                            idx_exp = w_pos.view(1, 1, take, 1).expand(1, spec.num_kv_heads, take, spec.head_dim)
+                            k_buf.scatter_(2, idx_exp, k[:, :, -take:, :])
+                            v_buf.scatter_(2, idx_exp, v[:, :, -take:, :])
+                    else:
+                        if update_cache:
+                            k_buf[:, :, s0:s1, :].copy_(k)
+                            v_buf[:, :, s0:s1, :].copy_(v)
+                            k_sl = k_buf[:, :, :s1, :]
+                            v_sl = v_buf[:, :, :s1, :]
+                        else:
+                            k_sl = torch.cat([k_buf[:, :, :s0, :], k], dim=2) if s0 > 0 else k
+                            v_sl = torch.cat([v_buf[:, :, :s0, :], v], dim=2) if s0 > 0 else v
+                        if tree_mask is not None:
+                            pre_m = torch.ones((m, s0), dtype=torch.bool, device=self.device)
+                            full_m = torch.cat([pre_m, tree_mask], dim=1) if s0 > 0 else tree_mask
+                        else:
+                            full_m = torch.arange(s1, device=self.device).unsqueeze(0) <= pos_vec.unsqueeze(1)
+                        k_pos = (
+                            torch.cat([torch.arange(s0, device=self.device), pos_vec], dim=0)
+                            if s0 > 0
+                            else pos_vec
+                        )
+                        attn_out = _sdpa_with_mask_and_bias(
+                            q, k_sl, v_sl, full_m.view(1, 1, m, s1), pos_vec, k_pos
+                        )
+
+                attn_flat = attn_out.transpose(1, 2).reshape(1, m, spec.num_heads * spec.head_dim)
+                if attn_gate is not None:
+                    attn_flat = attn_flat * torch.sigmoid(attn_gate)
+                o_out = spec.o_proj(attn_flat)
+
+        if h_state is not None and spec.post_attn_hyper is not None:
+            h_state, h_mlp, _, _ = self._apply_hyper_res(
+                spec.post_attn_hyper,
+                h_state,
+                sublayer_out=o_out,
+                norm_mod=spec.post_attention_layernorm,
+                norm_params=spec.post_attn_norm_params,
+            )
+            _, pend_h = self._run_mlp(
+                spec, o_out, residual, use_fusions=False, h_mlp_override=h_mlp
+            )
+            return h_state.mean(dim=2), h_state, pend_h
+
+        if y_mlp is not None:
+            res2 = residual + o_out
+            h_mlp_in = spec.post_attention_layernorm(y_mlp + o_out)
+            _, mlp_out = self._run_mlp(
+                spec, o_out, res2, use_fusions=False, h_mlp_override=h_mlp_in
+            )
+            hidden = (res2 + mlp_out) if mlp_out is not None else res2
+            return hidden, h_state, pending_hyper_sub
+
         hidden, pend = self._run_mlp(spec, o_out, residual, use_fusions=False)
         if pend is not None:
             hidden = hidden + pend
-        return hidden
+        if h_state is not None:
+            if pend is not None:
+                h_state = h_state + (o_out + pend).unsqueeze(2)
+            else:
+                h_state = hidden.unsqueeze(2).expand_as(h_state).contiguous()
+        return hidden, h_state, pending_hyper_sub
 
     def prefill(self, input_ids: torch.Tensor, chunk_size: int = 512) -> torch.Tensor:
-        """Chunked prefill populating GDN recurrent/conv checkpoints and KV caches cleanly."""
+        """Chunked prefill populating GDN recurrent/conv checkpoints, KV caches, and Engram history."""
         self.reset_cache()
         ids = input_ids.to(device=self.device, dtype=torch.long)
         if ids.ndim == 1:
@@ -2296,20 +4983,60 @@ class HybridFastDecodeRunner:
         if seq_len == 0:
             raise ValueError("input_ids must be non-empty")
 
+        all_ids_cpu = [int(t) for t in ids[0].detach().cpu().tolist()]
         last_logits: torch.Tensor | None = None
         with torch.no_grad():
             for s0 in range(0, seq_len, chunk_size):
                 s1 = min(seq_len, s0 + chunk_size)
                 chunk = ids[:, s0:s1]
+                chunk_ids_list = all_ids_cpu[s0:s1]
+                engram_handle = self._launch_engram_prefetch(chunk_ids_list, start_pos=s0)
+                resolved_engram: list[torch.Tensor | None] = [None]
                 m = s1 - s0
                 pos_vec = torch.arange(s0, s1, dtype=torch.long, device=self.device)
                 hidden = self._lookup_embed(chunk)
+                h_state: torch.Tensor | None = (
+                    hidden.unsqueeze(2)
+                    .expand(1, m, self._hyper_num_branches, hidden.shape[-1])
+                    .contiguous()
+                    if self._hyper_num_branches > 1
+                    else None
+                )
+                pending_hyper_sub: torch.Tensor | None = None
+                completed_blocks: list[torch.Tensor] = [hidden] if self._has_inkling_block_res else []
+                block_count = 0
+                pass_mem: dict[int, torch.Tensor] = {}
 
                 for spec_idx, loop_iter in self._exec_schedule:
                     spec = self._specs[spec_idx]
+
+                    if (
+                        engram_handle is not None
+                        and loop_iter == 0
+                        and spec.layer_idx in self._engram_layer_ids
+                    ):
+                        if h_state is not None and pending_hyper_sub is not None:
+                            h_state = h_state + pending_hyper_sub.unsqueeze(2)
+                            pending_hyper_sub = None
+                        hidden, h_state = self._apply_engram_to_state(
+                            spec.layer_idx, hidden, h_state, engram_handle, resolved_engram
+                        )
+
                     if isinstance(spec, _GDNLayerSpec):
-                        residual = hidden
-                        h_norm = spec.input_layernorm(hidden)
+                        if h_state is not None and spec.pre_attn_hyper is not None:
+                            h_state, h_norm, _, _ = self._apply_hyper_res(
+                                spec.pre_attn_hyper,
+                                h_state,
+                                sublayer_out=pending_hyper_sub,
+                                norm_mod=spec.input_layernorm,
+                                norm_params=spec.in_norm_params,
+                            )
+                            pending_hyper_sub = None
+                            residual = h_state.mean(dim=2)
+                            hidden = residual
+                        else:
+                            residual = hidden
+                            h_norm = spec.input_layernorm(hidden)
                         if spec.qkvz_fused is not None and spec.qkvz_fused.shared_signs:
                             qkv_lin, z_lin = spec.qkvz_fused(h_norm)
                         else:
@@ -2319,23 +5046,22 @@ class HybridFastDecodeRunner:
                         a_t = ab[:, :, : spec.num_v_heads]
                         b_t = ab[:, :, spec.num_v_heads :]
 
-                        # Update causal conv1d over chunk
                         conv_st = self._gdn_conv_states[spec.layer_idx]
-                        qkv_t = qkv_lin.transpose(1, 2)  # [1, C, m]
+                        qkv_t = qkv_lin.transpose(1, 2)
                         ksz = spec.conv_kernel_size
-                        combined = torch.cat([conv_st[:, :, 1:], qkv_t], dim=-1)  # [1, C, ksz-1+m]
+                        combined = torch.cat([conv_st[:, :, 1:], qkv_t], dim=-1)
                         if combined.shape[-1] >= ksz:
                             conv_st.copy_(combined[:, :, -ksz:])
                         else:
                             conv_st.zero_()
-                            conv_st[:, :, -combined.shape[-1]:].copy_(combined)
+                            conv_st[:, :, -combined.shape[-1] :].copy_(combined)
                         conv_out = F.conv1d(
                             combined,
                             spec.conv_weight.unsqueeze(1),
                             bias=spec.conv_bias,
                             groups=spec.conv_dim,
                         )
-                        qkv_conv = F.silu(conv_out).transpose(1, 2)  # [1, m, C]
+                        qkv_conv = F.silu(conv_out).transpose(1, 2)
 
                         rec_st = self._gdn_rec_states[spec.layer_idx]
                         if self._use_cuda_fusions:
@@ -2360,7 +5086,11 @@ class HybridFastDecodeRunner:
                             rep = spec.num_v_heads // spec.num_k_heads
                             rec_f32 = rec_st.float() if rec_st.dtype != torch.float32 else rec_st
                             for t_i in range(m):
-                                q, k, v = torch.split(qkv_conv[:, t_i, :].float(), [kd, kd, spec.num_v_heads * spec.head_v_dim], dim=-1)
+                                q, k, v = torch.split(
+                                    qkv_conv[:, t_i, :].float(),
+                                    [kd, kd, spec.num_v_heads * spec.head_v_dim],
+                                    dim=-1,
+                                )
                                 q = q.view(1, spec.num_k_heads, spec.head_k_dim).repeat_interleave(rep, dim=1)
                                 k = k.view(1, spec.num_k_heads, spec.head_k_dim).repeat_interleave(rep, dim=1)
                                 v = v.view(1, spec.num_v_heads, spec.head_v_dim)
@@ -2374,19 +5104,44 @@ class HybridFastDecodeRunner:
                                 rec_f32.add_(k.unsqueeze(-1) * delta.unsqueeze(-2))
                                 out = (rec_f32 * q.unsqueeze(-1)).sum(dim=-2)
                                 out = out * torch.rsqrt((out * out).mean(dim=-1, keepdim=True) + spec.gdn_norm_eps)
-                                out = out * spec.gdn_norm_weight.float() * F.silu(z_lin[:, t_i, :].float().view(1, spec.num_v_heads, spec.head_v_dim))
+                                out = out * spec.gdn_norm_weight.float() * F.silu(
+                                    z_lin[:, t_i, :].float().view(1, spec.num_v_heads, spec.head_v_dim)
+                                )
                                 outs.append(out.reshape(1, -1).to(hidden.dtype))
                             if rec_st.dtype != torch.float32:
                                 rec_st.copy_(rec_f32.to(rec_st.dtype))
                             gdn_out = torch.stack(outs, dim=1)
 
                         attn_out = spec.out_proj(gdn_out)
-                        hidden, pend = self._run_mlp(spec, attn_out, residual, use_fusions=False)
-                        if pend is not None:
-                            hidden = hidden + pend
+                        if h_state is not None and spec.post_attn_hyper is not None:
+                            h_state, h_mlp, _, _ = self._apply_hyper_res(
+                                spec.post_attn_hyper,
+                                h_state,
+                                sublayer_out=attn_out,
+                                norm_mod=spec.post_attention_layernorm,
+                                norm_params=spec.post_attn_norm_params,
+                            )
+                            _, pending_hyper_sub = self._run_mlp(
+                                spec, attn_out, residual, use_fusions=False, h_mlp_override=h_mlp
+                            )
+                            hidden = h_state.mean(dim=2)
+                        else:
+                            hidden, pend = self._run_mlp(spec, attn_out, residual, use_fusions=False)
+                            if pend is not None:
+                                hidden = hidden + pend
+                            if h_state is not None:
+                                if pend is not None:
+                                    h_state = h_state + (attn_out + pend).unsqueeze(2)
+                                else:
+                                    h_state = hidden.unsqueeze(2).expand_as(h_state).contiguous()
                     else:
                         slot_idx = self._loop_kv_slot_map.get((spec_idx, loop_iter), spec.kv_slot_idx)
-                        hidden = self._run_attn_range_layer(
+                        y_q = y_k = y_v = y_mlp = None
+                        if h_state is None or spec.pre_attn_hyper is None:
+                            hidden, y_q, y_k, y_v, y_mlp = self._run_inkling_ctrl_step(
+                                spec, hidden, pass_mem, completed_blocks, block_count, loop_iter
+                            )
+                        hidden, h_state, pending_hyper_sub = self._run_attn_range_layer(
                             spec,
                             slot_idx,
                             loop_iter,
@@ -2395,9 +5150,29 @@ class HybridFastDecodeRunner:
                             pos_vec=pos_vec,
                             tree_mask=None,
                             update_cache=True,
+                            h_state=h_state,
+                            pending_hyper_sub=pending_hyper_sub,
+                            y_q=y_q,
+                            y_k=y_k,
+                            y_v=y_v,
+                            y_mlp=y_mlp,
                         )
 
+                    if self.loop_config is not None and self.loop_config.core_start <= spec.layer_idx < self.loop_config.core_end:
+                        pass_mem[spec.layer_idx] = hidden
+                    if self._has_inkling_block_res:
+                        block_count += 1
+                        if self._inkling_block_size > 0 and (block_count % self._inkling_block_size) == 0:
+                            completed_blocks.append(hidden)
+
+                self._record_engram_tokens(chunk_ids_list, start_pos=s0)
+
                 if s1 == seq_len:
+                    if h_state is not None:
+                        if pending_hyper_sub is not None:
+                            h_state = h_state + pending_hyper_sub.unsqueeze(2)
+                            pending_hyper_sub = None
+                        hidden = h_state.mean(dim=2)
                     last_h = self._norm(hidden[:, -1:, :])
                     logits = self._lm_head(last_h).squeeze(1)
                     if self._final_logit_softcapping is not None:
@@ -2405,7 +5180,6 @@ class HybridFastDecodeRunner:
                         logits = torch.tanh(logits / cap_v) * cap_v
                     last_logits = logits
 
-        # Snapshot ReplaySSM checkpoints (conv_state in linear order, rec_state FP32 or H2-FP8).
         for spec in self._specs:
             if isinstance(spec, _GDNLayerSpec):
                 idx = spec.layer_idx
@@ -2439,7 +5213,7 @@ class HybridFastDecodeRunner:
         start_pos: int,
         ancestor_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """EngineStepBackend.verify_tokens: M=1..16 chain or tree verify with O(1) ReplaySSM rollback."""
+        """EngineStepBackend.verify_tokens: M=1..16 chain/tree verify via TreeWY GDN + MultiQ R4KV."""
         ids = token_ids.to(device=self.device, dtype=torch.long)
         if ids.ndim == 1:
             ids = ids.unsqueeze(0)
@@ -2450,6 +5224,25 @@ class HybridFastDecodeRunner:
         s1 = s0 + m
         if s0 < 0 or s1 > self.max_seq_len:
             raise ValueError(f"verify range [{s0}:{s1}] exceeds max_seq_len={self.max_seq_len}")
+
+        if (
+            ancestor_mask is None
+            and m in self._m_graphs
+            and self._engram_engine is None
+            and not self._gdn_rec_states
+            and not self._has_mla_or_sparse_qsa
+        ):
+            st_in = self._m_static_inputs[m]
+            st_in["token_ids"].copy_(ids)
+            st_in["pos_vec"].copy_(torch.arange(s0, s1, dtype=torch.long, device=self.device))
+            st_in["seq_len_vec"].copy_(torch.arange(s0 + 1, s1 + 1, dtype=torch.long, device=self.device))
+            self._m_graphs[m].replay()
+            self._seq_len = s1
+            if self._uniform_kv is not None:
+                self._uniform_kv.seq_len = s1
+            for c in self._het_r4_caches:
+                c.seq_len = min(s1, c.max_seq_len)
+            return self._m_static_logits[m].clone()
 
         if self._gdn_rec_states:
             if s0 < self._gdn_ckpt_seq_len:
@@ -2464,22 +5257,62 @@ class HybridFastDecodeRunner:
         else:
             tape_prefix = 0
 
+        ids_list = [int(t) for t in ids[0].detach().cpu().tolist()] if self._engram_engine is not None else []
+        engram_handle = self._launch_engram_prefetch(ids_list, start_pos=s0)
+        resolved_engram: list[torch.Tensor | None] = [None]
+
         tree_mask_full, parent_idx_t, depths = _ancestor_mask_to_tree_info(
             ancestor_mask, m, self.device
         )
         pos_vec = (s0 + depths).clamp(max=self.max_seq_len - 1)
         tree_mask_arg = tree_mask_full if ancestor_mask is not None else None
-        parents_list = [int(p) for p in parent_idx_t.detach().cpu().tolist()]
         tape_len_t = torch.tensor([tape_prefix], dtype=torch.int32, device=self.device)
 
         with torch.no_grad():
             hidden = self._lookup_embed(ids)
+            h_state: torch.Tensor | None = (
+                hidden.unsqueeze(2)
+                .expand(1, m, self._hyper_num_branches, hidden.shape[-1])
+                .contiguous()
+                if self._hyper_num_branches > 1
+                else None
+            )
+            pending_hyper_sub: torch.Tensor | None = None
+            completed_blocks: list[torch.Tensor] = [hidden] if self._has_inkling_block_res else []
+            block_count = 0
+            pass_mem: dict[int, torch.Tensor] = {}
+
             for spec_idx, loop_iter in self._exec_schedule:
                 spec = self._specs[spec_idx]
+
+                if (
+                    engram_handle is not None
+                    and loop_iter == 0
+                    and spec.layer_idx in self._engram_layer_ids
+                ):
+                    if h_state is not None and pending_hyper_sub is not None:
+                        h_state = h_state + pending_hyper_sub.unsqueeze(2)
+                        pending_hyper_sub = None
+                    hidden, h_state = self._apply_engram_to_state(
+                        spec.layer_idx, hidden, h_state, engram_handle, resolved_engram
+                    )
+
                 if isinstance(spec, _GDNLayerSpec):
                     idx = spec.layer_idx
-                    residual = hidden
-                    h_norm = spec.input_layernorm(hidden)
+                    if h_state is not None and spec.pre_attn_hyper is not None:
+                        h_state, h_norm, _, _ = self._apply_hyper_res(
+                            spec.pre_attn_hyper,
+                            h_state,
+                            sublayer_out=pending_hyper_sub,
+                            norm_mod=spec.input_layernorm,
+                            norm_params=spec.in_norm_params,
+                        )
+                        pending_hyper_sub = None
+                        residual = h_state.mean(dim=2)
+                        hidden = residual
+                    else:
+                        residual = hidden
+                        h_norm = spec.input_layernorm(hidden)
                     if spec.qkvz_fused is not None and spec.qkvz_fused.shared_signs:
                         qkv_lin, z_lin = spec.qkvz_fused(h_norm)
                     else:
@@ -2491,7 +5324,7 @@ class HybridFastDecodeRunner:
 
                     # Build exact pre-tree causal conv1d history at start_pos (length K - 1).
                     ksz = spec.conv_kernel_size
-                    base_conv = self._gdn_ckpt_conv_states[idx]  # [1, C, K]
+                    base_conv = self._gdn_ckpt_conv_states[idx]
                     if tape_prefix > 0:
                         raw_pre = self._gdn_tape_qkv_raw[idx][:, :tape_prefix, :].transpose(1, 2)
                         if tape_prefix >= ksz:
@@ -2500,42 +5333,27 @@ class HybridFastDecodeRunner:
                             hist_conv = torch.cat([base_conv[:, :, tape_prefix:], raw_pre], dim=-1)
                     else:
                         hist_conv = base_conv
-                    hist_tail = hist_conv[:, :, 1:]  # [1, C, K - 1]
+                    hist_tail = hist_conv[:, :, 1:]
 
-                    # Compute causal conv1d + SiLU along each tree node's parent chain.
-                    if ancestor_mask is None:
-                        combined = torch.cat([hist_tail, qkv_lin.transpose(1, 2)], dim=-1)
-                        conv_out = F.conv1d(
-                            combined,
-                            spec.conv_weight.unsqueeze(1),
+                    if ksz >= 2:
+                        ring_pos_t = torch.tensor([ksz - 1], dtype=torch.int32, device=self.device)
+                        qkv_conv = conv1d_ring_verify_rollback(
+                            qkv_lin.contiguous(),
+                            hist_tail.contiguous(),
+                            ring_pos_t,
+                            spec.conv_weight,
                             bias=spec.conv_bias,
-                            groups=spec.conv_dim,
+                            parent_idx_opt=parent_idx_t if ancestor_mask is not None else None,
+                            dilation=1,
+                            apply_silu=True,
                         )
-                        qkv_conv = F.silu(conv_out).transpose(1, 2)  # [1, M, C]
                     else:
-                        conv_rows: list[torch.Tensor] = []
-                        w_f = spec.conv_weight.float()  # [C, K]
-                        b_f = spec.conv_bias.float() if spec.conv_bias is not None else None
-                        for node_i in range(m):
-                            chain: list[int] = []
-                            cur = node_i
-                            while cur >= 0 and len(chain) < ksz:
-                                chain.append(cur)
-                                cur = parents_list[cur]
-                            chain.reverse()
-                            need_hist = ksz - len(chain)
-                            parts: list[torch.Tensor] = []
-                            if need_hist > 0:
-                                parts.append(hist_tail[:, :, -need_hist:])
-                            parts.append(qkv_lin[:, chain, :].transpose(1, 2))
-                            win = torch.cat(parts, dim=-1)  # [1, C, K]
-                            cv = (win.float() * w_f.unsqueeze(0)).sum(dim=-1)
-                            if b_f is not None:
-                                cv = cv + b_f.unsqueeze(0)
-                            conv_rows.append(F.silu(cv).to(hidden.dtype))
-                        qkv_conv = torch.stack(conv_rows, dim=1)  # [1, M, C]
+                        cv = qkv_lin.float() * spec.conv_weight.float().reshape(1, 1, -1)
+                        if spec.conv_bias is not None:
+                            cv = cv + spec.conv_bias.float().reshape(1, 1, -1)
+                        qkv_conv = F.silu(cv).to(hidden.dtype)
 
-                    # Read-only ReplaySSM tree-verify forward (NEVER writes to state checkpoint!).
+                    # Read-only Single-Pass TreeWY GDN verification (checkpoint untouched).
                     state_ckpt = (
                         self._gdn_rec_states_fp8[idx]
                         if self.gdn_state_fp8
@@ -2546,80 +5364,65 @@ class HybridFastDecodeRunner:
                     ta = self._gdn_tape_a[idx]
                     tb = self._gdn_tape_b[idx]
 
-                    can_cuda_tree_i8 = (
-                        self._use_cuda_fusions
-                        and spec.out_is_trellis
-                        and isinstance(spec.out_proj, TrellisLinear)
-                        and spec.head_k_dim == 128
-                        and spec.head_v_dim == 128
-                        and spec.out_proj.padded_in == spec.num_v_heads * 128
-                        and spec.out_proj.subspace_dim in (64, 128)
-                        and spec.out_proj.uses_dp4a_i8(hidden.dtype)
+                    gdn_out = gdn_treewy_verify(
+                        qkv_conv.contiguous(),
+                        z_lin.contiguous(),
+                        a_t.contiguous(),
+                        b_t.contiguous(),
+                        spec.A_log,
+                        spec.dt_bias,
+                        spec.gdn_norm_weight,
+                        state_ckpt,
+                        parent_idx_t=parent_idx_t,
+                        num_k_heads=spec.num_k_heads,
+                        num_v_heads=spec.num_v_heads,
+                        head_k_dim=spec.head_k_dim,
+                        head_v_dim=spec.head_v_dim,
+                        state_row_scale_opt=state_sc,
+                        tape_qkv_opt=tqkv if tape_prefix > 0 else None,
+                        tape_a_opt=ta if tape_prefix > 0 else None,
+                        tape_b_opt=tb if tape_prefix > 0 else None,
+                        tape_len_t_opt=tape_len_t if tape_prefix > 0 else None,
+                        state_mode=self._gdn_state_mode,
+                        norm_eps=spec.gdn_norm_eps,
+                        pace_clip_alpha=self.pace_clip_alpha,
                     )
-                    if can_cuda_tree_i8:
-                        assert isinstance(spec.out_proj, TrellisLinear)
-                        gdn_i8, gdn_sc = gdn_tree_verify_fwht_i8(
-                            qkv_conv,
-                            z_lin,
-                            a_t,
-                            b_t,
-                            spec.A_log,
-                            spec.dt_bias,
-                            spec.gdn_norm_weight,
-                            state_ckpt,
-                            state_sc,
-                            tqkv,
-                            ta,
-                            tb,
-                            tape_len_t,
-                            parent_idx_t,
-                            spec.out_proj.signs_in,
-                            spec.num_k_heads,
-                            spec.num_v_heads,
-                            spec.out_proj.subspace_dim,
-                            spec.gdn_norm_eps,
-                        )
-                        attn_out = spec.out_proj.forward_from_rotated_i8(
-                            gdn_i8, gdn_sc, out_dtype=hidden.dtype
-                        )
-                    else:
-                        gdn_out = gdn_tree_verify_ref(
-                            qkv_conv,
-                            z_lin,
-                            a_t,
-                            b_t,
-                            spec.A_log,
-                            spec.dt_bias,
-                            spec.gdn_norm_weight,
-                            state_ckpt,
-                            state_sc,
-                            tqkv,
-                            ta,
-                            tb,
-                            tape_len_t,
-                            parent_idx_t,
-                            None,
-                            spec.num_k_heads,
-                            spec.num_v_heads,
-                            128,
-                            spec.gdn_norm_eps,
-                            return_float=True,
-                        )
-                        assert isinstance(gdn_out, torch.Tensor)
-                        attn_out = spec.out_proj(gdn_out)
+                    attn_out = spec.out_proj(gdn_out)
 
-                    # Stage verified tokens in pending ReplaySSM tape (checkpoint untouched).
                     self._gdn_tape_qkv_raw[idx][:, tape_prefix : tape_prefix + m, :].copy_(qkv_lin)
                     self._gdn_tape_qkv[idx][:, tape_prefix : tape_prefix + m, :].copy_(qkv_conv)
                     self._gdn_tape_a[idx][:, tape_prefix : tape_prefix + m, :].copy_(a_t)
                     self._gdn_tape_b[idx][:, tape_prefix : tape_prefix + m, :].copy_(b_t)
 
-                    hidden, pend = self._run_mlp(spec, attn_out, residual, use_fusions=False)
-                    if pend is not None:
-                        hidden = hidden + pend
+                    if h_state is not None and spec.post_attn_hyper is not None:
+                        h_state, h_mlp, _, _ = self._apply_hyper_res(
+                            spec.post_attn_hyper,
+                            h_state,
+                            sublayer_out=attn_out,
+                            norm_mod=spec.post_attention_layernorm,
+                            norm_params=spec.post_attn_norm_params,
+                        )
+                        _, pending_hyper_sub = self._run_mlp(
+                            spec, attn_out, residual, use_fusions=False, h_mlp_override=h_mlp
+                        )
+                        hidden = h_state.mean(dim=2)
+                    else:
+                        hidden, pend = self._run_mlp(spec, attn_out, residual, use_fusions=False)
+                        if pend is not None:
+                            hidden = hidden + pend
+                        if h_state is not None:
+                            if pend is not None:
+                                h_state = h_state + (attn_out + pend).unsqueeze(2)
+                            else:
+                                h_state = hidden.unsqueeze(2).expand_as(h_state).contiguous()
                 else:
                     slot_idx = self._loop_kv_slot_map.get((spec_idx, loop_iter), spec.kv_slot_idx)
-                    hidden = self._run_attn_range_layer(
+                    y_q = y_k = y_v = y_mlp = None
+                    if h_state is None or spec.pre_attn_hyper is None:
+                        hidden, y_q, y_k, y_v, y_mlp = self._run_inkling_ctrl_step(
+                            spec, hidden, pass_mem, completed_blocks, block_count, loop_iter
+                        )
+                    hidden, h_state, pending_hyper_sub = self._run_attn_range_layer(
                         spec,
                         slot_idx,
                         loop_iter,
@@ -2628,7 +5431,26 @@ class HybridFastDecodeRunner:
                         pos_vec=pos_vec,
                         tree_mask=tree_mask_arg,
                         update_cache=True,
+                        h_state=h_state,
+                        pending_hyper_sub=pending_hyper_sub,
+                        y_q=y_q,
+                        y_k=y_k,
+                        y_v=y_v,
+                        y_mlp=y_mlp,
                     )
+
+                if self.loop_config is not None and self.loop_config.core_start <= spec.layer_idx < self.loop_config.core_end:
+                    pass_mem[spec.layer_idx] = hidden
+                if self._has_inkling_block_res:
+                    block_count += 1
+                    if self._inkling_block_size > 0 and (block_count % self._inkling_block_size) == 0:
+                        completed_blocks.append(hidden)
+
+            if h_state is not None:
+                if pending_hyper_sub is not None:
+                    h_state = h_state + pending_hyper_sub.unsqueeze(2)
+                    pending_hyper_sub = None
+                hidden = h_state.mean(dim=2)
 
             hidden = self._norm(hidden)
             logits = self._lm_head(hidden)
@@ -2636,6 +5458,7 @@ class HybridFastDecodeRunner:
                 cap_v = self._final_logit_softcapping
                 logits = torch.tanh(logits / cap_v) * cap_v
 
+        self._record_engram_tokens(ids_list, start_pos=s0)
         self._seq_len = s1
         if self._gdn_rec_states:
             self._gdn_tape_len = tape_prefix + m
@@ -2660,13 +5483,19 @@ class HybridFastDecodeRunner:
         max_loop = max(1, int(n_loops))
         with torch.no_grad():
             hidden = self._lookup_embed(ids)
+            completed_blocks: list[torch.Tensor] = [hidden] if self._has_inkling_block_res else []
+            block_count = 0
+            pass_mem: dict[int, torch.Tensor] = {}
             for spec_idx, loop_iter in self._exec_schedule:
                 if loop_iter >= max_loop:
                     continue
                 spec = self._specs[spec_idx]
                 if isinstance(spec, _AttnLayerSpec):
                     slot_idx = self._loop_kv_slot_map.get((spec_idx, loop_iter), spec.kv_slot_idx)
-                    hidden = self._run_attn_range_layer(
+                    hidden, y_q, y_k, y_v, y_mlp = self._run_inkling_ctrl_step(
+                        spec, hidden, pass_mem, completed_blocks, block_count, loop_iter
+                    )
+                    hidden, _, _ = self._run_attn_range_layer(
                         spec,
                         slot_idx,
                         loop_iter,
@@ -2675,7 +5504,17 @@ class HybridFastDecodeRunner:
                         pos_vec=pos_vec,
                         tree_mask=None,
                         update_cache=False,
+                        y_q=y_q,
+                        y_k=y_k,
+                        y_v=y_v,
+                        y_mlp=y_mlp,
                     )
+                    if self.loop_config is not None and self.loop_config.core_start <= spec.layer_idx < self.loop_config.core_end:
+                        pass_mem[spec.layer_idx] = hidden
+                    if self._has_inkling_block_res:
+                        block_count += 1
+                        if self._inkling_block_size > 0 and (block_count % self._inkling_block_size) == 0:
+                            completed_blocks.append(hidden)
             hidden = self._norm(hidden)
             logits = self._lm_head(hidden)
             if self._final_logit_softcapping is not None:
@@ -2687,15 +5526,11 @@ class HybridFastDecodeRunner:
         """EngineStepBackend.decode_one: execute a single M=1 decode step and return [1, V] logits."""
         pos_i = int(pos)
         tok_id = int(token_ids.item()) if isinstance(token_ids, torch.Tensor) else int(token_ids)
-        if self.loop_config is not None or self.gdn_state_fp8:
-            tok_2d = torch.tensor([[tok_id]], dtype=torch.long, device=self.device)
-            logits_3d = self.verify_tokens(tok_2d, start_pos=pos_i)
-            if self._gdn_rec_states and self._gdn_tape_len >= self.replay_window:
-                self._fold_gdn_tape()
-            return logits_3d[:, 0, :]
 
         if self._gdn_tape_len > 0:
             self._fold_gdn_tape()
+
+        engram_handle = self._launch_engram_prefetch([tok_id], start_pos=pos_i)
 
         self._static_token_id.fill_(tok_id)
         self._static_pos.fill_(pos_i)
@@ -2703,9 +5538,10 @@ class HybridFastDecodeRunner:
         if self._pinned_embed_weight is not None:
             self._stage_pinned_embed_m1(tok_id)
 
-        if self.use_cuda_graph and not self._graph_captured:
+        can_replay_m1 = bool(self.use_cuda_graph and self._engram_engine is None)
+        if can_replay_m1 and not self._graph_captured:
             self._capture_graph()
-        if self._graph_captured and self._graph is not None and self._static_logits is not None:
+        if can_replay_m1 and self._graph_captured and self._graph is not None and self._static_logits is not None:
             self._graph.replay()
             logits = self._static_logits
         else:
@@ -2715,8 +5551,11 @@ class HybridFastDecodeRunner:
                     self._static_pos,
                     self._static_seq_len,
                     hidden_override=self._static_embed_buf if self._pinned_embed_weight is not None else None,
+                    engram_handle=engram_handle,
+                    start_pos_int=pos_i,
                 )
 
+        self._record_engram_tokens([tok_id], start_pos=pos_i)
         self._seq_len = pos_i + 1
         self._gdn_ckpt_seq_len = self._seq_len
         for spec in self._specs:
@@ -2732,15 +5571,282 @@ class HybridFastDecodeRunner:
             self._uniform_kv.seq_len = self._seq_len
         for c in self._het_r4_caches:
             c.seq_len = min(self._seq_len, c.max_seq_len)
+        assert logits is not None
+        return logits
+
+    def decode_one_greedy(self, token_ids: torch.Tensor | int, pos: int) -> int:
+        """Execute a single M=1 greedy step using Screened LM-Head argmax when available."""
+        pos_i = int(pos)
+        tok_id = int(token_ids.item()) if isinstance(token_ids, torch.Tensor) else int(token_ids)
+        if self._gdn_tape_len > 0:
+            self._fold_gdn_tape()
+
+        engram_handle = self._launch_engram_prefetch([tok_id], start_pos=pos_i)
+        self._static_token_id.fill_(tok_id)
+        self._static_pos.fill_(pos_i)
+        self._static_seq_len.fill_(pos_i + 1)
+        if self._pinned_embed_weight is not None:
+            self._stage_pinned_embed_m1(tok_id)
+
+        with torch.no_grad():
+            _, nxt = self._decode_step_m1_body(
+                self._static_token_id,
+                self._static_pos,
+                self._static_seq_len,
+                hidden_override=self._static_embed_buf if self._pinned_embed_weight is not None else None,
+                greedy_argmax_only=True,
+                engram_handle=engram_handle,
+                start_pos_int=pos_i,
+            )
+
+        self._record_engram_tokens([tok_id], start_pos=pos_i)
+        self._seq_len = pos_i + 1
+        self._gdn_ckpt_seq_len = self._seq_len
+        for spec in self._specs:
+            if isinstance(spec, _GDNLayerSpec):
+                idx = spec.layer_idx
+                conv_lin = self._gdn_conv_states[idx]
+                if self._spec_uses_fused_conv_gdn(spec):
+                    shift = self._seq_len % spec.conv_kernel_size
+                    if shift != 0:
+                        conv_lin = torch.roll(conv_lin, shifts=-shift, dims=-1)
+                self._gdn_ckpt_conv_states[idx].copy_(conv_lin)
+        if self._uniform_kv is not None:
+            self._uniform_kv.seq_len = self._seq_len
+        for c in self._het_r4_caches:
+            c.seq_len = min(self._seq_len, c.max_seq_len)
+        return int(nxt.item())
+
+    def _decode_step_multi_body(
+        self,
+        token_ids_2d: torch.Tensor,
+        pos_vec: torch.Tensor,
+        seq_len_vec: torch.Tensor,
+    ) -> torch.Tensor:
+        """Graph-safe multi-token chain forward pass (M in {2, 4, 6, 8}) for single-stream CUDA Graphs."""
+        m = int(token_ids_2d.shape[1])
+        hidden = self._lookup_embed(token_ids_2d)
+        h_state: torch.Tensor | None = (
+            hidden.unsqueeze(2)
+            .expand(1, m, self._hyper_num_branches, hidden.shape[-1])
+            .contiguous()
+            if self._hyper_num_branches > 1
+            else None
+        )
+        pending_hyper_sub: torch.Tensor | None = None
+        completed_blocks: list[torch.Tensor] = [hidden] if self._has_inkling_block_res else []
+        block_count = 0
+        pass_mem: dict[int, torch.Tensor] = {}
+
+        for spec_idx, loop_iter in self._exec_schedule:
+            spec = self._specs[spec_idx]
+            if not isinstance(spec, _AttnLayerSpec):
+                raise RuntimeError("_decode_step_multi_body supports attention/looped models only")
+            slot_idx = self._loop_kv_slot_map.get((spec_idx, loop_iter), spec.kv_slot_idx)
+            y_q = y_k = y_v = y_mlp = None
+            h_norm: torch.Tensor | None = None
+            if h_state is not None and spec.pre_attn_hyper is not None:
+                h_state, h_norm, _, _ = self._apply_hyper_res(
+                    spec.pre_attn_hyper,
+                    h_state,
+                    sublayer_out=pending_hyper_sub,
+                    norm_mod=spec.input_layernorm,
+                    norm_params=spec.in_norm_params,
+                )
+                pending_hyper_sub = None
+                residual = h_state.mean(dim=2)
+                hidden = residual
+            else:
+                hidden, y_q, y_k, y_v, y_mlp = self._run_inkling_ctrl_step(
+                    spec, hidden, pass_mem, completed_blocks, block_count, loop_iter
+                )
+                if spec.sconv is not None:
+                    hidden = self._apply_sconv(spec, loop_iter, hidden, update_state=True)
+                residual = hidden
+                if y_q is None:
+                    h_norm = spec.input_layernorm(hidden)
+
+            if y_q is not None:
+                assert y_k is not None and y_v is not None
+                assert spec.q_proj is not None and spec.k_proj is not None
+                h_q = spec.input_layernorm(y_q)
+                h_k = spec.input_layernorm(y_k)
+                h_v = spec.input_layernorm(y_v)
+                q_lin = spec.q_proj(h_q)
+                k_lin = spec.k_proj(h_k)
+                v_lin = spec.v_proj(h_v) if spec.v_proj is not None else None
+                h_aux = h_q
+            else:
+                assert h_norm is not None
+                if spec.qkv_fused is not None and spec.qkv_fused.shared_signs:
+                    outs = spec.qkv_fused(h_norm)
+                    if spec.k_eq_v:
+                        q_lin, k_lin = outs
+                        v_lin = None
+                    else:
+                        q_lin, k_lin, v_lin = outs
+                else:
+                    assert spec.q_proj is not None and spec.k_proj is not None
+                    q_lin = spec.q_proj(h_norm)
+                    k_lin = spec.k_proj(h_norm)
+                    v_lin = spec.v_proj(h_norm) if spec.v_proj is not None else None
+                h_aux = h_norm
+
+            attn_gate_bhsd: torch.Tensor | None = None
+            if spec.has_attn_gate:
+                q_lin, ag_4d = torch.chunk(
+                    q_lin.view(1, m, spec.num_heads, spec.head_dim * 2), 2, dim=-1
+                )
+                attn_gate_bhsd = ag_4d.transpose(1, 2)
+            else:
+                q_lin = q_lin.view(1, m, spec.num_heads, spec.head_dim)
+                if spec.attn_gate_proj is not None:
+                    attn_gate_bhsd = (
+                        spec.attn_gate_proj(h_aux)
+                        .view(1, m, spec.num_heads, spec.head_dim)
+                        .transpose(1, 2)
+                    )
+            k_raw = k_lin.view(1, m, spec.num_kv_heads, spec.head_dim)
+            v_raw = k_raw if v_lin is None else v_lin.view(1, m, spec.num_kv_heads, spec.head_dim)
+
+            q = spec.q_norm(q_lin) if spec.q_norm is not None else q_lin
+            k = spec.k_norm(k_raw) if spec.k_norm is not None else k_raw
+            if spec.is_inkling_attn:
+                v = v_raw
+            elif spec.v_norm_eps is not None:
+                v = F.rms_norm(v_raw, (spec.head_dim,), None, spec.v_norm_eps)
+            else:
+                v = spec.v_norm(v_raw) if spec.v_norm is not None else v_raw
+            q = q.transpose(1, 2)
+            k = k.transpose(1, 2)
+            v = v.transpose(1, 2)
+
+            if spec.is_inkling_attn:
+                k = self._run_inkling_dyn_conv4(
+                    spec, loop_iter, h_aux, k, is_v=False, start_pos=None, update_cache=True
+                )
+                v = self._run_inkling_dyn_conv4(
+                    spec, loop_iter, h_aux, v, is_v=True, start_pos=None, update_cache=True
+                )
+                if not spec.no_rope and spec.cos_cache is not None and spec.sin_cache is not None:
+                    cos = spec.cos_cache.index_select(0, pos_vec).view(1, 1, m, -1)
+                    sin = spec.sin_cache.index_select(0, pos_vec).view(1, 1, m, -1)
+                    q, k = _apply_partial_rope(q, k, cos, sin)
+                q_rel = (
+                    spec.q_rel_proj(h_aux).view(1, m, spec.num_heads, -1).transpose(1, 2)
+                    if spec.q_rel_proj is not None
+                    else None
+                )
+                outs_m: list[torch.Tensor] = []
+                for t_i in range(m):
+                    pt = pos_vec[t_i : t_i + 1]
+                    st = seq_len_vec[t_i : t_i + 1]
+                    o_t = self._run_inkling_attend(
+                        spec,
+                        slot_idx,
+                        q[:, :, t_i : t_i + 1, :],
+                        k[:, :, t_i : t_i + 1, :],
+                        v[:, :, t_i : t_i + 1, :],
+                        q_rel[:, :, t_i : t_i + 1, :] if q_rel is not None else None,
+                        attn_gate_bhsd[:, :, t_i : t_i + 1, :] if attn_gate_bhsd is not None else None,
+                        start_pos=None,
+                        pos_vec=pt,
+                        seq_len_t=st,
+                        tree_mask=None,
+                        update_cache=True,
+                    )
+                    outs_m.append(o_t)
+                attn_out = torch.cat(outs_m, dim=2)
+                o_out = spec.o_proj(attn_out.transpose(1, 2).reshape(1, m, spec.num_heads * spec.head_dim))
+            else:
+                if not spec.no_rope and spec.cos_cache is not None and spec.sin_cache is not None:
+                    cos = spec.cos_cache.index_select(0, pos_vec).view(1, 1, m, -1)
+                    sin = spec.sin_cache.index_select(0, pos_vec).view(1, 1, m, -1)
+                    q, k = _apply_partial_rope(q, k, cos, sin)
+                if self._uniform_kv is not None:
+                    self._uniform_kv.write_m_graph(slot_idx, k, v, pos_vec)
+                    attn_out = self._uniform_kv.attend_m_graph(
+                        slot_idx, q, pos_vec, seq_len_t=seq_len_vec[-1:], scaling=spec.scaling
+                    )
+                elif spec.het_r4_cache is not None:
+                    w_pos = (
+                        (pos_vec % spec.het_r4_cache.max_seq_len)
+                        if spec.sliding_window is not None
+                        else pos_vec
+                    )
+                    spec.het_r4_cache.write_m_graph(spec.het_r4_slot, k, v, w_pos)
+                    attn_out = spec.het_r4_cache.attend_m_graph(
+                        spec.het_r4_slot, q, pos_vec, seq_len_t=seq_len_vec[-1:], scaling=spec.scaling
+                    )
+                else:
+                    k_buf = self._het_k_bufs[slot_idx]
+                    v_buf = self._het_v_bufs[slot_idx]
+                    cap = self._het_caps[slot_idx]
+                    s_pos = (pos_vec % cap) if spec.sliding_window is not None else pos_vec
+                    idx_exp = s_pos.view(1, 1, m, 1).expand(1, spec.num_kv_heads, m, spec.head_dim)
+                    k_buf.scatter_(2, idx_exp, k)
+                    v_buf.scatter_(2, idx_exp, v)
+                    arange_c = self._het_aranges[slot_idx]
+                    mask = (arange_c.unsqueeze(0) <= pos_vec.unsqueeze(1)).view(1, 1, m, cap)
+                    gqa = spec.num_heads // spec.num_kv_heads
+                    attn_out = F.scaled_dot_product_attention(
+                        q, k_buf, v_buf, attn_mask=mask, scale=spec.scaling, enable_gqa=(gqa > 1)
+                    )
+                attn_flat = attn_out.transpose(1, 2).reshape(1, m, spec.num_heads * spec.head_dim)
+                if attn_gate_bhsd is not None:
+                    attn_flat = attn_flat * torch.sigmoid(
+                        attn_gate_bhsd.transpose(1, 2).reshape(1, m, spec.num_heads * spec.head_dim)
+                    )
+                o_out = spec.o_proj(attn_flat)
+
+            if h_state is not None and spec.post_attn_hyper is not None:
+                h_state, h_mlp, _, _ = self._apply_hyper_res(
+                    spec.post_attn_hyper,
+                    h_state,
+                    sublayer_out=o_out,
+                    norm_mod=spec.post_attention_layernorm,
+                    norm_params=spec.post_attn_norm_params,
+                )
+                _, pending_hyper_sub = self._run_mlp(
+                    spec, o_out, residual, use_fusions=False, h_mlp_override=h_mlp
+                )
+                hidden = h_state.mean(dim=2)
+            elif y_mlp is not None:
+                res2 = residual + o_out
+                h_mlp_in = spec.post_attention_layernorm(y_mlp + o_out)
+                _, mlp_out = self._run_mlp(
+                    spec, o_out, res2, use_fusions=False, h_mlp_override=h_mlp_in
+                )
+                hidden = (res2 + mlp_out) if mlp_out is not None else res2
+            else:
+                hidden, pend = self._run_mlp(spec, o_out, residual, use_fusions=False)
+                if pend is not None:
+                    hidden = hidden + pend
+
+            if self.loop_config is not None and self.loop_config.core_start <= spec.layer_idx < self.loop_config.core_end:
+                pass_mem[spec.layer_idx] = hidden
+            if self._has_inkling_block_res:
+                block_count += 1
+                if self._inkling_block_size > 0 and (block_count % self._inkling_block_size) == 0:
+                    completed_blocks.append(hidden)
+
+        if h_state is not None:
+            if pending_hyper_sub is not None:
+                h_state = h_state + pending_hyper_sub.unsqueeze(2)
+            hidden = h_state.mean(dim=2)
+
+        hidden = self._norm(hidden)
+        logits = self._lm_head(hidden)
+        if self._final_logit_softcapping is not None:
+            cap_v = self._final_logit_softcapping
+            logits = torch.tanh(logits / cap_v) * cap_v
         return logits
 
     def _capture_graph(self) -> None:
         if self._graph_captured or not self.use_cuda_graph:
             return
-        # Save states across warmup/capture so capture leaves cache untouched.
-        saved_conv = {k: v.clone() for k, v in self._gdn_conv_states.items()}
-        saved_rec = {k: v.clone() for k, v in self._gdn_rec_states.items()}
-        saved_seq = self._seq_len
+        saved = self._save_mutable_states()
+        saved_seq = int(saved["seq_len"])
         use_pinned = self._pinned_embed_weight is not None and self._static_embed_buf is not None
         use_step_advance = bool(
             self.device.type == "cuda" and cuda_ext.is_available() and not use_pinned
@@ -2803,27 +5909,16 @@ class HybridFastDecodeRunner:
         self._graph = g
         self._graph_captured = True
         self._graph_has_step_advance = use_step_advance
-
-        # Restore states cleanly
-        for k, v in saved_conv.items():
-            self._gdn_conv_states[k].copy_(v)
-        for k, v in saved_rec.items():
-            self._gdn_rec_states[k].copy_(v)
-        self._seq_len = saved_seq
-        if self._uniform_kv is not None:
-            self._uniform_kv.seq_len = saved_seq
-        for c in self._het_r4_caches:
-            c.seq_len = min(saved_seq, c.max_seq_len)
+        self._restore_mutable_states(saved)
 
     def _capture_greedy_graph(self) -> None:
         if self._greedy_graph_captured or not self.use_cuda_graph:
             return
-        saved_conv = {k: v.clone() for k, v in self._gdn_conv_states.items()}
-        saved_rec = {k: v.clone() for k, v in self._gdn_rec_states.items()}
-        saved_seq = self._seq_len
+        saved = self._save_mutable_states()
+        saved_seq = int(saved["seq_len"])
         cap_pos = min(max(saved_seq, 0), self.max_seq_len - 1)
         cap_seq = min(max(saved_seq + 1, 1), self.max_seq_len)
-        next_out = torch.zeros((), dtype=torch.long, device=self.device)
+        next_out = torch.zeros((1,), dtype=torch.long, device=self.device)
 
         self._static_token_id.fill_(1)
         self._static_pos.fill_(cap_pos)
@@ -2870,16 +5965,55 @@ class HybridFastDecodeRunner:
         self._greedy_graph = g
         self._greedy_graph_captured = True
         self._greedy_has_step_advance = True
+        self._restore_mutable_states(saved)
 
-        for k, v in saved_conv.items():
-            self._gdn_conv_states[k].copy_(v)
-        for k, v in saved_rec.items():
-            self._gdn_rec_states[k].copy_(v)
-        self._seq_len = saved_seq
-        if self._uniform_kv is not None:
-            self._uniform_kv.seq_len = saved_seq
-        for c in self._het_r4_caches:
-            c.seq_len = min(saved_seq, c.max_seq_len)
+    def _capture_m_graph(self, m: int) -> None:
+        m_i = int(m)
+        if m_i == 1:
+            self._capture_graph()
+            return
+        if m_i in self._m_graphs or not self.use_cuda_graph or self._gdn_rec_states:
+            return
+        if m_i not in (2, 4, 6, 8) or m_i >= self.max_seq_len:
+            return
+        saved = self._save_mutable_states()
+        saved_seq = int(saved["seq_len"])
+        cap_s0 = min(max(saved_seq, 0), max(0, self.max_seq_len - m_i))
+
+        tok_in = torch.ones((1, m_i), dtype=torch.long, device=self.device)
+        pos_in = torch.arange(cap_s0, cap_s0 + m_i, dtype=torch.long, device=self.device)
+        seq_in = torch.arange(cap_s0 + 1, cap_s0 + m_i + 1, dtype=torch.long, device=self.device)
+
+        s = torch.cuda.Stream(device=self.device)
+        s.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(s):
+            for _ in range(2):
+                with torch.no_grad():
+                    self._decode_step_multi_body(tok_in, pos_in, seq_in)
+        torch.cuda.current_stream(self.device).wait_stream(s)
+
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            with torch.no_grad():
+                logits_out = self._decode_step_multi_body(tok_in, pos_in, seq_in)
+        torch.cuda.synchronize(self.device)
+
+        self._m_graphs[m_i] = g
+        self._m_static_inputs[m_i] = {
+            "token_ids": tok_in,
+            "pos_vec": pos_in,
+            "seq_len_vec": seq_in,
+        }
+        self._m_static_logits[m_i] = logits_out
+        self._restore_mutable_states(saved)
+
+    def capture_cuda_graphs(self, widths: Sequence[int] = (1, 2, 4, 6, 8)) -> list[int]:
+        """Capture single-stream CUDA Graphs for widths M in {1, 2, 4, 6, 8} (including 48-visit Inkling)."""
+        if not self.use_cuda_graph:
+            return self.captured_graph_widths
+        for w in widths:
+            self._capture_m_graph(int(w))
+        return self.captured_graph_widths
 
     def generate(
         self,
@@ -2916,16 +6050,20 @@ class HybridFastDecodeRunner:
                 "decode_tok_per_sec": 0.0,
                 "prefill_sec": t_prefill - t0,
                 "cuda_graph_active": self.cuda_graph_active,
+                "screened_head_active": self._screened_head_index is not None,
+                "captured_graph_widths": self.captured_graph_widths,
             }
 
         use_fast_graph = (
             speculator is None
-            and self.loop_config is None
-            and not self.gdn_state_fp8
+            and self._engram_engine is None
             and self._pinned_embed_weight is None
         )
         use_greedy_graph = bool(
-            use_fast_graph and self.use_cuda_graph and self._can_use_fused_greedy_argmax()
+            use_fast_graph
+            and float(temperature) == 0.0
+            and self.use_cuda_graph
+            and self._can_use_fused_greedy_argmax()
         )
         if use_greedy_graph:
             if not self._greedy_graph_captured:
@@ -2975,7 +6113,6 @@ class HybridFastDecodeRunner:
             (use_greedy_graph and self._greedy_graph_captured and self._greedy_next_token is not None)
             or (self._graph_captured and self._static_next_token is not None)
         ):
-            # 1-step async pipelined greedy CUDA-Graph loop (zero per-step sync bubble!)
             if use_greedy_graph and self._greedy_graph_captured and self._greedy_next_token is not None:
                 active_graph = self._greedy_graph
                 active_next_tok = self._greedy_next_token
@@ -3020,6 +6157,13 @@ class HybridFastDecodeRunner:
                     evs[nxt_slot].record()
                 evs[cur_slot].synchronize()
                 generated.append(int(pin_bufs[cur_slot].item()))
+        elif float(temperature) == 0.0 and self._screened_head_index is not None:
+            cur_tok = first_tok
+            for _ in range(max_new_tokens - 1):
+                if self._seq_len >= self.max_seq_len:
+                    break
+                cur_tok = self.decode_one_greedy(cur_tok, self._seq_len)
+                generated.append(cur_tok)
         else:
             cur_tok = first_tok
             for _ in range(max_new_tokens - 1):
@@ -3042,4 +6186,6 @@ class HybridFastDecodeRunner:
             "decode_tok_per_sec": dec_tps,
             "prefill_sec": t_prefill - t0,
             "cuda_graph_active": self.cuda_graph_active,
+            "screened_head_active": self._screened_head_index is not None,
+            "captured_graph_widths": self.captured_graph_widths,
         }

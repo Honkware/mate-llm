@@ -1,7 +1,7 @@
 """SIMD CPU decode kernels: R4KV 4-bit multi-token attention, SuffixSpeculator, RMSNorm, argmax, HRQ decode."""
 from std.ffi import _Global, external_call
-from std.math import exp, round, sqrt
-from std.memory import Allocation, Layout, Pointer, alloc, dealloc, stack_allocation
+from std.math import exp, log, round, sqrt
+from std.memory import Allocation, Layout, Pointer, alloc, bitcast, dealloc, stack_allocation
 from std.sys.info import size_of
 from hadamard import fwht_block_inplace
 from runtime import (
@@ -15,14 +15,25 @@ from runtime import (
     r4_quantize_pack_4b,
 )
 from hrq_cpu import (
+    HRQ_ACT_GELU,
+    HRQ_ACT_SILU,
+    HRQ_ACT_SITU,
+    HRQ_ACT_SITU_TANH,
     HrqScratch,
+    _gelu_tanh_8,
     _hrq_group_bytes,
+    _tanh_8,
     hrq_dispatch_prepped,
     hrq_fused_res_rmsnorm_prep,
     hrq_fused_swiglu_prep_pool,
     hrq_get_pool_ptr,
     hrq_get_scratch_ptr,
     hrq_prep_activations_pool,
+)
+from engram_cpu import (
+    _bf16_to_f32,
+    _f32_to_bf16_rne,
+    engram_gather_decode_f32,
 )
 
 
@@ -2724,4 +2735,3141 @@ def cpu_forward_layers_hrq_m_impl(
             )
 
     return Int32(0)
+
+
+# ============================================================================
+# Frontier Pure-CPU Decode Primitives: Inkling, GDN, Grouped MoE & Whole-Model
+# ============================================================================
+
+comptime FRONTIER_MIXER_ATTN: Int32 = 0
+comptime FRONTIER_MIXER_INKLING: Int32 = 1
+comptime FRONTIER_MIXER_GDN: Int32 = 2
+comptime FRONTIER_MIXER_QSA: Int32 = 3
+
+comptime FRONTIER_FFN_DENSE: Int32 = 0
+comptime FRONTIER_FFN_MOE: Int32 = 1
+
+comptime FRONTIER_RES_STANDARD: Int32 = 0
+comptime FRONTIER_RES_INKLING_LOOP: Int32 = 1
+comptime FRONTIER_RES_HYPER_GR4: Int32 = 2
+
+comptime FRONTIER_DESC_STRIDE: Int = 64
+comptime FRONTIER_F32_STRIDE: Int = 10
+
+comptime _INK_MAX_DIM = 512
+comptime _INK_MAX_REL_DIM = 32
+comptime _INK_MAX_M = 8
+
+
+@always_inline
+def _tanh_scalar(x: Float32) -> Float32:
+    var ax = -x if x < Float32(0.0) else x
+    var e = exp(Float32(-2.0) * ax)
+    var th = (Float32(1.0) - e) / (Float32(1.0) + e)
+    return -th if x < Float32(0.0) else th
+
+
+@always_inline
+def _gelu_tanh_scalar(x: Float32) -> Float32:
+    var z = Float32(0.7978845608028654) * (x + Float32(0.044715) * x * x * x)
+    return Float32(0.5) * x * (Float32(1.0) + _tanh_scalar(z))
+
+
+@always_inline
+def _dot_f32_simd[o_a: Origin, o_b: Origin](
+    a: Pointer[Float32, o_a],
+    b: Pointer[Float32, o_b],
+    n: Int,
+) -> Float32:
+    var acc0 = SIMD[DType.float32, 8](0.0)
+    var acc1 = SIMD[DType.float32, 8](0.0)
+    var acc2 = SIMD[DType.float32, 8](0.0)
+    var acc3 = SIMD[DType.float32, 8](0.0)
+    var i = 0
+    while i + 32 <= n:
+        acc0 += a.unsafe_load[width=8](i) * b.unsafe_load[width=8](i)
+        acc1 += a.unsafe_load[width=8](i + 8) * b.unsafe_load[width=8](i + 8)
+        acc2 += a.unsafe_load[width=8](i + 16) * b.unsafe_load[width=8](i + 16)
+        acc3 += a.unsafe_load[width=8](i + 24) * b.unsafe_load[width=8](i + 24)
+        i += 32
+    while i + 8 <= n:
+        acc0 += a.unsafe_load[width=8](i) * b.unsafe_load[width=8](i)
+        i += 8
+    var total = ((acc0 + acc1) + (acc2 + acc3)).reduce_add()
+    while i < n:
+        total += a.unsafe_load(i) * b.unsafe_load(i)
+        i += 1
+    return total
+
+
+@always_inline
+def _l2_clip_inplace[m_v: MutOrigin](
+    v: Pointer[Float32, m_v],
+    dim: Int,
+    clip_val: Float32,
+):
+    if clip_val <= Float32(0.0):
+        return
+    var acc = SIMD[DType.float32, 8](0.0)
+    var d = 0
+    while d + 8 <= dim:
+        var x = v.unsafe_load[width=8](d)
+        acc += x * x
+        d += 8
+    var ss = acc.reduce_add()
+    while d < dim:
+        var x = v.unsafe_load(d)
+        ss += x * x
+        d += 1
+    var norm = sqrt(ss + Float32(1e-12))
+    if norm > clip_val:
+        var sc = clip_val / norm
+        var vsc = SIMD[DType.float32, 8](sc)
+        d = 0
+        while d + 8 <= dim:
+            v.unsafe_store[width=8](d, v.unsafe_load[width=8](d) * vsc)
+            d += 8
+        while d < dim:
+            v.unsafe_store(d, v.unsafe_load(d) * sc)
+            d += 1
+
+
+@always_inline
+def _scaleless_rmsnorm_inplace[m_v: MutOrigin](
+    v: Pointer[Float32, m_v],
+    dim: Int,
+    eps: Float32,
+):
+    if eps <= Float32(0.0) or dim <= 0:
+        return
+    var acc = SIMD[DType.float32, 8](0.0)
+    var d = 0
+    while d + 8 <= dim:
+        var x = v.unsafe_load[width=8](d)
+        acc += x * x
+        d += 8
+    var ss = acc.reduce_add()
+    while d < dim:
+        var x = v.unsafe_load(d)
+        ss += x * x
+        d += 1
+    var rstd = Float32(1.0) / sqrt(ss / Float32(dim) + eps)
+    var vr = SIMD[DType.float32, 8](rstd)
+    d = 0
+    while d + 8 <= dim:
+        v.unsafe_store[width=8](d, v.unsafe_load[width=8](d) * vr)
+        d += 8
+    while d < dim:
+        v.unsafe_store(d, v.unsafe_load(d) * rstd)
+        d += 1
+
+
+@always_inline
+def _apply_act_mul_row[o_g: Origin, o_u: Origin, m_y: MutOrigin](
+    gate: Pointer[Float32, o_g],
+    up: Pointer[Float32, o_u],
+    dst: Pointer[Float32, m_y],
+    inter: Int,
+    act_kind: Int32,
+    gate_cap: Float32,
+    up_cap: Float32,
+):
+    var v_one = SIMD[DType.float32, 8](1.0)
+    var gcap = gate_cap if gate_cap > Float32(0.0) else Float32(4.0)
+    var ucap = up_cap if up_cap > Float32(0.0) else Float32(25.0)
+    var v_gcap = SIMD[DType.float32, 8](gcap)
+    var v_ucap = SIMD[DType.float32, 8](ucap)
+    var v_inv_gcap = SIMD[DType.float32, 8](Float32(1.0) / gcap)
+    var v_inv_ucap = SIMD[DType.float32, 8](Float32(1.0) / ucap)
+    var i = 0
+    if act_kind == HRQ_ACT_SILU:
+        while i + 8 <= inter:
+            var gv = gate.unsafe_load[width=8](i)
+            var uv = up.unsafe_load[width=8](i)
+            dst.unsafe_store[width=8](i, gv * (v_one / (v_one + exp(-gv))) * uv)
+            i += 8
+        while i < inter:
+            var gv = gate.unsafe_load(i)
+            var uv = up.unsafe_load(i)
+            dst.unsafe_store(i, gv * (Float32(1.0) / (Float32(1.0) + exp(-gv))) * uv)
+            i += 1
+    elif act_kind == HRQ_ACT_GELU:
+        while i + 8 <= inter:
+            var gv = gate.unsafe_load[width=8](i)
+            var uv = up.unsafe_load[width=8](i)
+            dst.unsafe_store[width=8](i, _gelu_tanh_8(gv) * uv)
+            i += 8
+        while i < inter:
+            var gv = gate.unsafe_load(i)
+            var uv = up.unsafe_load(i)
+            dst.unsafe_store(i, _gelu_tanh_scalar(gv) * uv)
+            i += 1
+    elif act_kind == HRQ_ACT_SITU:
+        while i + 8 <= inter:
+            var gv = gate.unsafe_load[width=8](i).clamp(-v_gcap, v_gcap)
+            var uv = up.unsafe_load[width=8](i).clamp(-v_ucap, v_ucap)
+            dst.unsafe_store[width=8](i, gv * (v_one / (v_one + exp(-gv))) * uv)
+            i += 8
+        while i < inter:
+            var gv = gate.unsafe_load(i)
+            if gv > gcap:
+                gv = gcap
+            elif gv < -gcap:
+                gv = -gcap
+            var uv = up.unsafe_load(i)
+            if uv > ucap:
+                uv = ucap
+            elif uv < -ucap:
+                uv = -ucap
+            dst.unsafe_store(i, gv * (Float32(1.0) / (Float32(1.0) + exp(-gv))) * uv)
+            i += 1
+    else:
+        while i + 8 <= inter:
+            var gv = v_gcap * _tanh_8(gate.unsafe_load[width=8](i) * v_inv_gcap)
+            var uv = v_ucap * _tanh_8(up.unsafe_load[width=8](i) * v_inv_ucap)
+            dst.unsafe_store[width=8](i, gv * (v_one / (v_one + exp(-gv))) * uv)
+            i += 8
+        while i < inter:
+            var gv = gcap * _tanh_scalar(gate.unsafe_load(i) / gcap)
+            var uv = ucap * _tanh_scalar(up.unsafe_load(i) / ucap)
+            dst.unsafe_store(i, gv * (Float32(1.0) / (Float32(1.0) + exp(-gv))) * uv)
+            i += 1
+
+
+@fieldwise_init
+struct _Fp32MatMulRowsTask(ParallelRangeTask):
+    var x_addr: Int
+    var w_addr: Int
+    var y_addr: Int
+    var m_tokens: Int
+    var out_n: Int
+    var in_k: Int
+
+    def run(self, row_start: Int, row_end: Int):
+        var x = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=self.x_addr)
+        var w = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=self.w_addr)
+        var y = Pointer[Float32, MutAnyOrigin](unsafe_from_address=self.y_addr)
+        var m = self.m_tokens
+        var k = self.in_k
+        var n = self.out_n
+
+        # Stream each weight row once across all M tokens sharing it.
+        if m == 1:
+            for r in range(row_start, row_end):
+                y.unsafe_store(r, _dot_f32_simd(x, w.unsafe_offset(r * k), k))
+            return
+
+        for r in range(row_start, row_end):
+            var wr = w.unsafe_offset(r * k)
+            var mt = 0
+            while mt + 4 <= m:
+                var x0 = x.unsafe_offset((mt + 0) * k)
+                var x1 = x.unsafe_offset((mt + 1) * k)
+                var x2 = x.unsafe_offset((mt + 2) * k)
+                var x3 = x.unsafe_offset((mt + 3) * k)
+                var a0 = SIMD[DType.float32, 8](0.0)
+                var a1 = SIMD[DType.float32, 8](0.0)
+                var a2 = SIMD[DType.float32, 8](0.0)
+                var a3 = SIMD[DType.float32, 8](0.0)
+                var i = 0
+                while i + 8 <= k:
+                    var wv = wr.unsafe_load[width=8](i)
+                    a0 += x0.unsafe_load[width=8](i) * wv
+                    a1 += x1.unsafe_load[width=8](i) * wv
+                    a2 += x2.unsafe_load[width=8](i) * wv
+                    a3 += x3.unsafe_load[width=8](i) * wv
+                    i += 8
+                var s0 = a0.reduce_add()
+                var s1 = a1.reduce_add()
+                var s2 = a2.reduce_add()
+                var s3 = a3.reduce_add()
+                while i < k:
+                    var wv = wr.unsafe_load(i)
+                    s0 += x0.unsafe_load(i) * wv
+                    s1 += x1.unsafe_load(i) * wv
+                    s2 += x2.unsafe_load(i) * wv
+                    s3 += x3.unsafe_load(i) * wv
+                    i += 1
+                y.unsafe_store((mt + 0) * n + r, s0)
+                y.unsafe_store((mt + 1) * n + r, s1)
+                y.unsafe_store((mt + 2) * n + r, s2)
+                y.unsafe_store((mt + 3) * n + r, s3)
+                mt += 4
+            while mt < m:
+                var xm = x.unsafe_offset(mt * k)
+                y.unsafe_store(mt * n + r, _dot_f32_simd(xm, wr, k))
+                mt += 1
+
+
+def _fp32_linear_m(
+    x_addr: Int,
+    w_addr: Int,
+    y_addr: Int,
+    m_tokens: Int,
+    out_n: Int,
+    in_k: Int,
+    pool_ptr: Int,
+    eff_t: Int,
+):
+    var task = _Fp32MatMulRowsTask(x_addr, w_addr, y_addr, m_tokens, out_n, in_k)
+    if pool_ptr != 0 and eff_t > 1 and out_n >= 32:
+        var pool = Pointer[CpuThreadPool, MutAnyOrigin](unsafe_from_address=pool_ptr)
+        pool[].parallel_for_steal(out_n, 16, task, max_threads=eff_t, min_items=32)
+    else:
+        task.run(0, out_n)
+
+
+def _frontier_linear_m(
+    fmt: Int32,
+    x_f32: Pointer[Float32, ImmutAnyOrigin],
+    w_addr: Int,
+    sc_addr: Int,
+    sg_addr: Int,
+    y_out: Pointer[Float32, MutAnyOrigin],
+    m_tokens: Int,
+    out_n: Int,
+    in_k: Int,
+    pool_ptr: Int,
+    eff_t: Int,
+) -> Int32:
+    if fmt == Int32(0):
+        _fp32_linear_m(Int(x_f32), w_addr, Int(y_out), m_tokens, out_n, in_k, pool_ptr, eff_t)
+        return Int32(0)
+    if _hrq_group_bytes(fmt) < 0 or (in_k & 127) != 0:
+        return Int32(-3)
+    var ng = in_k >> 7
+    var sc_ptr_addr = hrq_get_scratch_ptr(ng, 4 if m_tokens >= 4 else (2 if m_tokens >= 2 else 1))
+    if sc_ptr_addr == 0:
+        return Int32(-4)
+    var scratch = Pointer[HrqScratch, MutAnyOrigin](unsafe_from_address=sc_ptr_addr)
+    _hrq_linear_from_f32(
+        fmt,
+        x_f32,
+        Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=w_addr),
+        Pointer[UInt16, ImmutAnyOrigin](unsafe_from_address=sc_addr),
+        sg_addr,
+        y_out,
+        m_tokens,
+        out_n,
+        in_k,
+        True,
+        scratch,
+        pool_ptr,
+        eff_t,
+    )
+    return Int32(0)
+
+
+# ============================================================================
+# 1. Inkling-2-Mini 4-Tap Dynamic Causal Convolution Ring Update
+# ============================================================================
+
+def cpu_inkling_dyn_conv4_impl(
+    x_in: Pointer[Float32, ImmutAnyOrigin],
+    ring_buf: Pointer[Float32, MutAnyOrigin],
+    taps: Pointer[Float32, ImmutAnyOrigin],
+    ring_pos: Pointer[Int64, MutAnyOrigin],
+    residual_addr: Int,
+    bias_addr: Int,
+    out_f32: Pointer[Float32, MutAnyOrigin],
+    m_tokens_i32: Int32,
+    n_heads_i32: Int32,
+    head_dim_i32: Int32,
+    tap_mode_i32: Int32,
+    update_ring_i32: Int32,
+    advance_ring_pos_i32: Int32,
+) -> Int32:
+    """SIMD 4-tap dynamic causal conv over [M, H, D] with ring_buf [H, 4, D].
+
+    tap_mode:
+      0 = dyn_head    [M, H, 4]
+      1 = static_head [H, 4]
+      2 = static_ch   [H, D, 4]
+      3 = dyn_ch      [M, H, D, 4]
+    """
+    var m_tokens = Int(m_tokens_i32)
+    var n_heads = Int(n_heads_i32)
+    var head_dim = Int(head_dim_i32)
+    var tap_mode = Int(tap_mode_i32)
+    if m_tokens <= 0 or n_heads <= 0 or head_dim <= 0 or tap_mode < 0 or tap_mode > 3:
+        return Int32(-1)
+    if Int(x_in) == 0 or Int(ring_buf) == 0 or Int(taps) == 0 or Int(ring_pos) == 0 or Int(out_f32) == 0:
+        return Int32(-2)
+
+    var pos0 = ring_pos.unsafe_load(0)
+    var do_update = update_ring_i32 != Int32(0)
+    var has_res = residual_addr != 0
+    var has_bias = bias_addr != 0
+    var res_ptr = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=residual_addr)
+    var bias_ptr = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=bias_addr)
+
+    var local_ring_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=4 * head_dim))
+    var local_ring = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(local_ring_alloc.unsafe_ptr()))
+
+    for h in range(n_heads):
+        var head_ring = ring_buf.unsafe_offset(h * 4 * head_dim)
+        var active_ring = head_ring
+        if not do_update:
+            var k = 0
+            var tot = 4 * head_dim
+            while k + 8 <= tot:
+                local_ring.unsafe_store[width=8](k, head_ring.unsafe_load[width=8](k))
+                k += 8
+            while k < tot:
+                local_ring.unsafe_store(k, head_ring.unsafe_load(k))
+                k += 1
+            active_ring = local_ring
+
+        var b_row = bias_ptr.unsafe_offset(h * head_dim)
+
+        for mt in range(m_tokens):
+            var p = pos0 + Int64(mt)
+            var s0 = Int((p + Int64(1)) & Int64(3))
+            var s1 = Int((p + Int64(2)) & Int64(3))
+            var s2 = Int((p + Int64(3)) & Int64(3))
+            var s_cur = Int(p & Int64(3))
+
+            var r0 = active_ring.unsafe_offset(s0 * head_dim)
+            var r1 = active_ring.unsafe_offset(s1 * head_dim)
+            var r2 = active_ring.unsafe_offset(s2 * head_dim)
+            var r_cur = active_ring.unsafe_offset(s_cur * head_dim)
+
+            var x_row = x_in.unsafe_offset((mt * n_heads + h) * head_dim)
+            var y_row = out_f32.unsafe_offset((mt * n_heads + h) * head_dim)
+            var res_row = res_ptr.unsafe_offset((mt * n_heads + h) * head_dim)
+
+            if tap_mode == 0 or tap_mode == 1:
+                var t_off = (mt * n_heads + h) * 4 if tap_mode == 0 else h * 4
+                var w0 = taps.unsafe_load(t_off + 0)
+                var w1 = taps.unsafe_load(t_off + 1)
+                var w2 = taps.unsafe_load(t_off + 2)
+                var w3 = taps.unsafe_load(t_off + 3)
+                var vw0 = SIMD[DType.float32, 8](w0)
+                var vw1 = SIMD[DType.float32, 8](w1)
+                var vw2 = SIMD[DType.float32, 8](w2)
+                var vw3 = SIMD[DType.float32, 8](w3)
+
+                var d = 0
+                while d + 8 <= head_dim:
+                    var xv = x_row.unsafe_load[width=8](d)
+                    var acc = (
+                        r0.unsafe_load[width=8](d) * vw0
+                        + r1.unsafe_load[width=8](d) * vw1
+                        + r2.unsafe_load[width=8](d) * vw2
+                        + xv * vw3
+                    )
+                    if has_bias:
+                        acc += b_row.unsafe_load[width=8](d)
+                    if has_res:
+                        acc += res_row.unsafe_load[width=8](d)
+                    y_row.unsafe_store[width=8](d, acc)
+                    r_cur.unsafe_store[width=8](d, xv)
+                    d += 8
+                while d < head_dim:
+                    var xv = x_row.unsafe_load(d)
+                    var acc = (
+                        r0.unsafe_load(d) * w0
+                        + r1.unsafe_load(d) * w1
+                        + r2.unsafe_load(d) * w2
+                        + xv * w3
+                    )
+                    if has_bias:
+                        acc += b_row.unsafe_load(d)
+                    if has_res:
+                        acc += res_row.unsafe_load(d)
+                    y_row.unsafe_store(d, acc)
+                    r_cur.unsafe_store(d, xv)
+                    d += 1
+            else:
+                var t_base = (
+                    (mt * n_heads + h) * head_dim * 4 if tap_mode == 3 else h * head_dim * 4
+                )
+                for d in range(head_dim):
+                    var toff = t_base + d * 4
+                    var xv = x_row.unsafe_load(d)
+                    var acc = (
+                        r0.unsafe_load(d) * taps.unsafe_load(toff + 0)
+                        + r1.unsafe_load(d) * taps.unsafe_load(toff + 1)
+                        + r2.unsafe_load(d) * taps.unsafe_load(toff + 2)
+                        + xv * taps.unsafe_load(toff + 3)
+                    )
+                    if has_bias:
+                        acc += b_row.unsafe_load(d)
+                    if has_res:
+                        acc += res_row.unsafe_load(d)
+                    y_row.unsafe_store(d, acc)
+                    r_cur.unsafe_store(d, xv)
+
+    if do_update and advance_ring_pos_i32 != Int32(0):
+        ring_pos.unsafe_store(0, pos0 + Int64(m_tokens))
+
+    dealloc(local_ring_alloc^)
+    return Int32(0)
+
+
+# ============================================================================
+# 2. Inkling-2-Mini Pure-CPU SIMD Attention (M=1..8)
+# ============================================================================
+
+@always_inline
+def _kv_load_slot_f32[m_dst: MutOrigin](
+    cache_addr: Int,
+    scales_addr: Int,
+    kv_slot: Int,
+    head_dim: Int,
+    padded_dim: Int,
+    kv_mode: Int,
+    dst: Pointer[Float32, m_dst],
+):
+    if kv_mode == 0:
+        var src = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=cache_addr).unsafe_offset(
+            kv_slot * head_dim
+        )
+        var d = 0
+        while d + 8 <= head_dim:
+            dst.unsafe_store[width=8](d, src.unsafe_load[width=8](d))
+            d += 8
+        while d < head_dim:
+            dst.unsafe_store(d, src.unsafe_load(d))
+            d += 1
+    elif kv_mode == 1:
+        var src = Pointer[Float16, ImmutAnyOrigin](unsafe_from_address=cache_addr).unsafe_offset(
+            kv_slot * head_dim
+        )
+        var d = 0
+        while d + 8 <= head_dim:
+            dst.unsafe_store[width=8](d, src.unsafe_load[width=8](d).cast[DType.float32]())
+            d += 8
+        while d < head_dim:
+            dst.unsafe_store(d, src.unsafe_load(d).cast[DType.float32]())
+            d += 1
+    elif kv_mode == 2:
+        var src = Pointer[UInt16, ImmutAnyOrigin](unsafe_from_address=cache_addr).unsafe_offset(
+            kv_slot * head_dim
+        )
+        var d = 0
+        while d + 8 <= head_dim:
+            dst.unsafe_store[width=8](d, _bf16_to_f32[8](src.unsafe_load[width=8](d)))
+            d += 8
+        while d < head_dim:
+            var v = SIMD[DType.uint16, 1](src.unsafe_load(d))
+            dst.unsafe_store(d, _bf16_to_f32[1](v)[0])
+            d += 1
+    else:
+        # 4-bit R4KV packed [slot, padded_dim // 2] + FP16 scales [slot, padded_dim // 32].
+        var bpt = padded_dim >> 1
+        var n_groups = padded_dim >> 5
+        var packed = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=cache_addr).unsafe_offset(
+            kv_slot * bpt
+        )
+        var scales = Pointer[Float16, ImmutAnyOrigin](unsafe_from_address=scales_addr).unsafe_offset(
+            kv_slot * n_groups
+        )
+        comptime MASK_LO = SIMD[DType.uint8, 8](0x0F)
+        comptime BIAS_8 = SIMD[DType.int32, 8](8)
+        for g in range(n_groups):
+            var sc = SIMD[DType.float32, 8](scales.unsafe_load(g).cast[DType.float32]())
+            var p_off = g << 4
+            var d_off = g << 5
+            for half_i in range(2):
+                var raw = packed.unsafe_load[width=8](p_off + half_i * 8)
+                var ev = ((raw & MASK_LO).cast[DType.int32]() - BIAS_8).cast[DType.float32]() * sc
+                var od = ((raw >> UInt8(4)).cast[DType.int32]() - BIAS_8).cast[DType.float32]() * sc
+                var out0 = SIMD[DType.float32, 8](ev[0], od[0], ev[1], od[1], ev[2], od[2], ev[3], od[3])
+                var out1 = SIMD[DType.float32, 8](ev[4], od[4], ev[5], od[5], ev[6], od[6], ev[7], od[7])
+                dst.unsafe_store[width=8](d_off + half_i * 16 + 0, out0)
+                dst.unsafe_store[width=8](d_off + half_i * 16 + 8, out1)
+        fwht_block_inplace(dst, padded_dim)
+
+
+@always_inline
+def _kv_store_slot_f32[o_src: Origin](
+    src: Pointer[Float32, o_src],
+    cache_addr: Int,
+    scales_addr: Int,
+    kv_slot: Int,
+    head_dim: Int,
+    padded_dim: Int,
+    kv_mode: Int,
+):
+    if kv_mode == 0:
+        var dst = Pointer[Float32, MutAnyOrigin](unsafe_from_address=cache_addr).unsafe_offset(
+            kv_slot * head_dim
+        )
+        var d = 0
+        while d + 8 <= head_dim:
+            dst.unsafe_store[width=8](d, src.unsafe_load[width=8](d))
+            d += 8
+        while d < head_dim:
+            dst.unsafe_store(d, src.unsafe_load(d))
+            d += 1
+    elif kv_mode == 1:
+        var dst = Pointer[Float16, MutAnyOrigin](unsafe_from_address=cache_addr).unsafe_offset(
+            kv_slot * head_dim
+        )
+        var d = 0
+        while d + 8 <= head_dim:
+            dst.unsafe_store[width=8](d, src.unsafe_load[width=8](d).cast[DType.float16]())
+            d += 8
+        while d < head_dim:
+            dst.unsafe_store(d, src.unsafe_load(d).cast[DType.float16]())
+            d += 1
+    elif kv_mode == 2:
+        var dst = Pointer[UInt16, MutAnyOrigin](unsafe_from_address=cache_addr).unsafe_offset(
+            kv_slot * head_dim
+        )
+        var d = 0
+        while d + 8 <= head_dim:
+            dst.unsafe_store[width=8](d, _f32_to_bf16_rne[8](src.unsafe_load[width=8](d)))
+            d += 8
+        while d < head_dim:
+            var v = SIMD[DType.float32, 1](src.unsafe_load(d))
+            dst.unsafe_store(d, _f32_to_bf16_rne[1](v)[0])
+            d += 1
+    else:
+        var tmp = stack_allocation[_INK_MAX_DIM, Float32]()
+        var d = 0
+        while d < head_dim:
+            tmp.unsafe_store(d, src.unsafe_load(d))
+            d += 1
+        while d < padded_dim:
+            tmp.unsafe_store(d, Float32(0.0))
+            d += 1
+        fwht_block_inplace(tmp, padded_dim)
+        var bpt = padded_dim >> 1
+        var n_groups = padded_dim >> 5
+        var tmp_immut = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(tmp))
+        r4_quantize_pack_4b[DType.float16](
+            tmp_immut,
+            Pointer[UInt8, MutAnyOrigin](unsafe_from_address=cache_addr).unsafe_offset(kv_slot * bpt),
+            Pointer[Float16, MutAnyOrigin](unsafe_from_address=scales_addr).unsafe_offset(kv_slot * n_groups),
+            padded_dim,
+        )
+
+
+@fieldwise_init
+struct _InklingAttnTask(ParallelRangeTask):
+    var q_addr: Int
+    var k_cache_addr: Int
+    var k_scales_addr: Int
+    var v_cache_addr: Int
+    var v_scales_addr: Int
+    var q_rel_addr: Int
+    var rel_table_addr: Int
+    var sink_logit_addr: Int
+    var attn_gate_addr: Int
+    var out_addr: Int
+    var m_tokens: Int
+    var h_q: Int
+    var h_kv: Int
+    var head_dim: Int
+    var padded_dim: Int
+    var d_rel: Int
+    var pos_start: Int
+    var max_seq: Int
+    var sliding_window: Int
+    var rel_extent: Int
+    var rel_heads: Int
+    var kv_mode: Int
+    var attn_scale: Float32
+    var rel_scale: Float32
+    var qk_l2_clip: Float32
+    var rel_l2_clip: Float32
+    var v_norm_eps: Float32
+    var log_scale_n_floor: Int
+    var log_scale_alpha: Float32
+
+    def run(self, qh_start: Int, qh_end: Int):
+        var q_ptr = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=self.q_addr)
+        var out_ptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=self.out_addr)
+        var has_rel = self.q_rel_addr != 0 and self.rel_table_addr != 0 and self.d_rel > 0 and self.rel_extent > 0
+        var has_sink = self.sink_logit_addr != 0
+        var has_gate = self.attn_gate_addr != 0
+        var q_rel_ptr = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=self.q_rel_addr)
+        var rel_tbl_ptr = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=self.rel_table_addr)
+        var sink_ptr = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=self.sink_logit_addr)
+        var gate_ptr = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=self.attn_gate_addr)
+
+        var gqa = self.h_q // self.h_kv
+        var d_dim = self.head_dim
+        var m = self.m_tokens
+
+        var q_buf_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=m * d_dim))
+        var acc_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=m * d_dim))
+        var q_rel_buf = stack_allocation[_INK_MAX_M * _INK_MAX_REL_DIM, Float32]()
+        var rv_buf = stack_allocation[_INK_MAX_REL_DIM, Float32]()
+        var k_buf = stack_allocation[_INK_MAX_DIM, Float32]()
+        var v_buf = stack_allocation[_INK_MAX_DIM, Float32]()
+        var m_max = stack_allocation[_INK_MAX_M, Float32]()
+        var l_sum = stack_allocation[_INK_MAX_M, Float32]()
+        var seen = stack_allocation[_INK_MAX_M, UInt8]()
+        var eff_scales = stack_allocation[_INK_MAX_M, Float32]()
+        var eff_rel_scales = stack_allocation[_INK_MAX_M, Float32]()
+        var t_mins = stack_allocation[_INK_MAX_M, Int]()
+
+        var q_buf = q_buf_alloc.unsafe_ptr()
+        var acc_buf = acc_alloc.unsafe_ptr()
+
+        var t_global_min = self.pos_start + m
+        for mt in range(m):
+            var seq_len_t = self.pos_start + mt + 1
+            var t_min = 0
+            if self.sliding_window > 0 and seq_len_t > self.sliding_window:
+                t_min = seq_len_t - self.sliding_window
+            t_mins.unsafe_store(mt, t_min)
+            if t_min < t_global_min:
+                t_global_min = t_min
+
+            var es = self.attn_scale
+            if (
+                self.log_scale_alpha != Float32(0.0)
+                and self.log_scale_n_floor > 0
+                and seq_len_t > self.log_scale_n_floor
+            ):
+                es = self.attn_scale * (
+                    Float32(1.0)
+                    + self.log_scale_alpha * log(Float32(seq_len_t) / Float32(self.log_scale_n_floor))
+                )
+            eff_scales.unsafe_store(mt, es)
+            eff_rel_scales.unsafe_store(mt, self.rel_scale if self.rel_scale >= Float32(0.0) else es)
+
+        var t_global_end = self.pos_start + m
+
+        for qh in range(qh_start, qh_end):
+            var kvh = qh // gqa
+            var kv_base = kvh * self.max_seq
+            var rel_head_off = 0
+            if has_rel:
+                if self.rel_heads == self.h_q:
+                    rel_head_off = qh * self.rel_extent * self.d_rel
+                elif self.rel_heads == self.h_kv and self.rel_heads > 1:
+                    rel_head_off = kvh * self.rel_extent * self.d_rel
+
+            for mt in range(m):
+                var q_src = q_ptr.unsafe_offset((mt * self.h_q + qh) * d_dim)
+                var q_dst = q_buf.unsafe_offset(mt * d_dim)
+                var a_dst = acc_buf.unsafe_offset(mt * d_dim)
+                var d = 0
+                while d + 8 <= d_dim:
+                    q_dst.unsafe_store[width=8](d, q_src.unsafe_load[width=8](d))
+                    a_dst.unsafe_store[width=8](d, SIMD[DType.float32, 8](0.0))
+                    d += 8
+                while d < d_dim:
+                    q_dst.unsafe_store(d, q_src.unsafe_load(d))
+                    a_dst.unsafe_store(d, Float32(0.0))
+                    d += 1
+                _l2_clip_inplace(q_dst, d_dim, self.qk_l2_clip)
+
+                if has_rel:
+                    var qr_src = q_rel_ptr.unsafe_offset((mt * self.h_q + qh) * self.d_rel)
+                    var qr_dst = q_rel_buf.unsafe_offset(mt * self.d_rel)
+                    for rd in range(self.d_rel):
+                        qr_dst.unsafe_store(rd, qr_src.unsafe_load(rd))
+                    _l2_clip_inplace(qr_dst, self.d_rel, self.rel_l2_clip)
+
+                if has_sink:
+                    m_max.unsafe_store(mt, sink_ptr.unsafe_load(qh))
+                    l_sum.unsafe_store(mt, Float32(1.0))
+                    seen.unsafe_store(mt, UInt8(1))
+                else:
+                    m_max.unsafe_store(mt, Float32(-1e30))
+                    l_sum.unsafe_store(mt, Float32(0.0))
+                    seen.unsafe_store(mt, UInt8(0))
+
+            for t in range(t_global_min, t_global_end):
+                var slot_pos = t if t < self.max_seq else (t % self.max_seq)
+                var kv_slot = kv_base + slot_pos
+
+                _kv_load_slot_f32(
+                    self.k_cache_addr, self.k_scales_addr, kv_slot, d_dim, self.padded_dim, self.kv_mode, k_buf
+                )
+                _kv_load_slot_f32(
+                    self.v_cache_addr, self.v_scales_addr, kv_slot, d_dim, self.padded_dim, self.kv_mode, v_buf
+                )
+                _l2_clip_inplace(k_buf, d_dim, self.qk_l2_clip)
+                _scaleless_rmsnorm_inplace(v_buf, d_dim, self.v_norm_eps)
+
+                for mt in range(m):
+                    var q_pos = self.pos_start + mt
+                    if t < t_mins.unsafe_load(mt) or t > q_pos:
+                        continue
+                    var dot = _dot_f32_simd(q_buf.unsafe_offset(mt * d_dim), k_buf, d_dim)
+                    var score = dot * eff_scales.unsafe_load(mt)
+
+                    if has_rel:
+                        var dist = q_pos - t
+                        if dist < 0:
+                            dist = 0
+                        elif dist >= self.rel_extent:
+                            dist = self.rel_extent - 1
+                        var r_src = rel_tbl_ptr.unsafe_offset(rel_head_off + dist * self.d_rel)
+                        for rd in range(self.d_rel):
+                            rv_buf.unsafe_store(rd, r_src.unsafe_load(rd))
+                        _l2_clip_inplace(rv_buf, self.d_rel, self.rel_l2_clip)
+                        var rdot = _dot_f32_simd(q_rel_buf.unsafe_offset(mt * self.d_rel), rv_buf, self.d_rel)
+                        score += rdot * eff_rel_scales.unsafe_load(mt)
+
+                    var m_cur = m_max.unsafe_load(mt)
+                    var l_cur = l_sum.unsafe_load(mt)
+                    var is_first = seen.unsafe_load(mt) == UInt8(0)
+                    var a_row = acc_buf.unsafe_offset(mt * d_dim)
+
+                    if is_first or score > m_cur:
+                        var alpha = Float32(0.0) if is_first else exp(m_cur - score)
+                        m_max.unsafe_store(mt, score)
+                        l_sum.unsafe_store(mt, l_cur * alpha + Float32(1.0))
+                        seen.unsafe_store(mt, UInt8(1))
+                        var va = SIMD[DType.float32, 8](alpha)
+                        var d = 0
+                        while d + 8 <= d_dim:
+                            a_row.unsafe_store[width=8](
+                                d, a_row.unsafe_load[width=8](d) * va + v_buf.unsafe_load[width=8](d)
+                            )
+                            d += 8
+                        while d < d_dim:
+                            a_row.unsafe_store(d, a_row.unsafe_load(d) * alpha + v_buf.unsafe_load(d))
+                            d += 1
+                    else:
+                        var w = exp(score - m_cur)
+                        l_sum.unsafe_store(mt, l_cur + w)
+                        var vw = SIMD[DType.float32, 8](w)
+                        var d = 0
+                        while d + 8 <= d_dim:
+                            a_row.unsafe_store[width=8](
+                                d, a_row.unsafe_load[width=8](d) + v_buf.unsafe_load[width=8](d) * vw
+                            )
+                            d += 8
+                        while d < d_dim:
+                            a_row.unsafe_store(d, a_row.unsafe_load(d) + v_buf.unsafe_load(d) * w)
+                            d += 1
+
+            for mt in range(m):
+                var l_val = l_sum.unsafe_load(mt)
+                var inv_l = Float32(1.0) / (l_val if l_val > Float32(1e-12) else Float32(1e-12))
+                var vi = SIMD[DType.float32, 8](inv_l)
+                var v_one = SIMD[DType.float32, 8](1.0)
+                var a_row = acc_buf.unsafe_offset(mt * d_dim)
+                var y_row = out_ptr.unsafe_offset((mt * self.h_q + qh) * d_dim)
+                if has_gate:
+                    var g_row = gate_ptr.unsafe_offset((mt * self.h_q + qh) * d_dim)
+                    var d = 0
+                    while d + 8 <= d_dim:
+                        var gv = g_row.unsafe_load[width=8](d)
+                        var sig = v_one / (v_one + exp(-gv))
+                        y_row.unsafe_store[width=8](d, a_row.unsafe_load[width=8](d) * vi * sig)
+                        d += 8
+                    while d < d_dim:
+                        var gv = g_row.unsafe_load(d)
+                        var sig = Float32(1.0) / (Float32(1.0) + exp(-gv))
+                        y_row.unsafe_store(d, a_row.unsafe_load(d) * inv_l * sig)
+                        d += 1
+                else:
+                    var d = 0
+                    while d + 8 <= d_dim:
+                        y_row.unsafe_store[width=8](d, a_row.unsafe_load[width=8](d) * vi)
+                        d += 8
+                    while d < d_dim:
+                        y_row.unsafe_store(d, a_row.unsafe_load(d) * inv_l)
+                        d += 1
+
+        dealloc(acc_alloc^)
+        dealloc(q_buf_alloc^)
+
+
+def cpu_inkling_attn_m_impl(
+    q_in: Pointer[Float32, ImmutAnyOrigin],
+    k_cache_addr: Int,
+    k_scales_addr: Int,
+    v_cache_addr: Int,
+    v_scales_addr: Int,
+    q_rel_addr: Int,
+    rel_table_addr: Int,
+    sink_logit_addr: Int,
+    attn_gate_addr: Int,
+    out_f32: Pointer[Float32, MutAnyOrigin],
+    m_tokens_i32: Int32,
+    h_q_i32: Int32,
+    h_kv_i32: Int32,
+    head_dim_i32: Int32,
+    d_rel_i32: Int32,
+    pos_start_i32: Int32,
+    max_seq_i32: Int32,
+    sliding_window_i32: Int32,
+    rel_extent_i32: Int32,
+    rel_heads_i32: Int32,
+    kv_mode_i32: Int32,
+    attn_scale: Float32,
+    rel_scale: Float32,
+    qk_l2_clip: Float32,
+    rel_l2_clip: Float32,
+    v_norm_eps: Float32,
+    log_scale_n_floor_i32: Int32,
+    log_scale_alpha: Float32,
+    n_threads_i32: Int32,
+) -> Int32:
+    """Pure-CPU SIMD Inkling-2-Mini attention (M=1..8) with rel-bias, L2 clips, V-norm, sink, gate, and log scaling."""
+    var m_tokens = Int(m_tokens_i32)
+    var h_q = Int(h_q_i32)
+    var h_kv = Int(h_kv_i32)
+    var head_dim = Int(head_dim_i32)
+    var d_rel = Int(d_rel_i32)
+    var pos_start = Int(pos_start_i32)
+    var max_seq = Int(max_seq_i32)
+    var kv_mode = Int(kv_mode_i32)
+
+    if (
+        m_tokens <= 0
+        or m_tokens > _INK_MAX_M
+        or h_q <= 0
+        or h_kv <= 0
+        or (h_q % h_kv) != 0
+        or head_dim <= 0
+        or head_dim > _INK_MAX_DIM
+        or d_rel < 0
+        or d_rel > _INK_MAX_REL_DIM
+        or pos_start < 0
+        or max_seq <= 0
+    ):
+        return Int32(-1)
+    if Int(q_in) == 0 or k_cache_addr == 0 or v_cache_addr == 0 or Int(out_f32) == 0:
+        return Int32(-2)
+    if kv_mode == 4 and (k_scales_addr == 0 or v_scales_addr == 0):
+        return Int32(-2)
+
+    var padded_dim = _next_pow2_min64(head_dim)
+    if padded_dim > _INK_MAX_DIM:
+        return Int32(-1)
+    var eff_attn_scale = attn_scale if attn_scale > Float32(0.0) else (Float32(1.0) / sqrt(Float32(head_dim)))
+
+    var task = _InklingAttnTask(
+        Int(q_in),
+        k_cache_addr,
+        k_scales_addr,
+        v_cache_addr,
+        v_scales_addr,
+        q_rel_addr,
+        rel_table_addr,
+        sink_logit_addr,
+        attn_gate_addr,
+        Int(out_f32),
+        m_tokens,
+        h_q,
+        h_kv,
+        head_dim,
+        padded_dim,
+        d_rel,
+        pos_start,
+        max_seq,
+        Int(sliding_window_i32),
+        Int(rel_extent_i32),
+        Int(rel_heads_i32),
+        kv_mode,
+        eff_attn_scale,
+        rel_scale,
+        qk_l2_clip,
+        rel_l2_clip,
+        v_norm_eps,
+        Int(log_scale_n_floor_i32),
+        log_scale_alpha,
+    )
+
+    var eff_t = Int(n_threads_i32) if Int(n_threads_i32) > 0 else default_num_threads()
+    var pool_ptr = hrq_get_pool_ptr(eff_t) if eff_t > 1 else 0
+    if pool_ptr != 0 and eff_t > 1 and h_q >= 2:
+        var pool = Pointer[CpuThreadPool, MutAnyOrigin](unsafe_from_address=pool_ptr)
+        pool[].parallel_for_steal(h_q, 1, task, max_threads=eff_t, min_items=2)
+    else:
+        task.run(0, h_q)
+
+    return Int32(0)
+
+
+# ============================================================================
+# 3. Inkling-2-Mini 6-Layer Block Attention Residual + Rank-64 Cross-Pass Controller
+# ============================================================================
+
+def cpu_inkling_loop_ctrl_impl(
+    x_in_addr: Int,
+    depth_hist_addr: Int,
+    q_proj_addr: Int,
+    key_norm_w_addr: Int,
+    m_in_addr: Int,
+    w_f_down_addr: Int,
+    w_f_up_addr: Int,
+    w_g_down_addr: Int,
+    w_g_up_addr: Int,
+    b_f_down_addr: Int,
+    b_f_up_addr: Int,
+    b_g_down_addr: Int,
+    b_g_up_addr: Int,
+    out_norm_w_addr: Int,
+    x_eff_out_addr: Int,
+    y_ctrl_out_addr: Int,
+    y_norm_out_addr: Int,
+    m_tokens_i32: Int32,
+    k_hist_i32: Int32,
+    n_ctrl_i32: Int32,
+    rank_r_i32: Int32,
+    hidden_dim_i32: Int32,
+    concat_xm_i32: Int32,
+    attn_scale: Float32,
+    rms_eps: Float32,
+) -> Int32:
+    """Exact FP32 6-layer Block Attention Residual and rank-R cross-pass controllers."""
+    var m_tokens = Int(m_tokens_i32)
+    var k_hist = Int(k_hist_i32)
+    var n_ctrl = Int(n_ctrl_i32)
+    var rank_r = Int(rank_r_i32)
+    var d = Int(hidden_dim_i32)
+    var concat_xm = concat_xm_i32 != Int32(0)
+
+    if m_tokens <= 0 or d <= 0 or k_hist < 0 or n_ctrl < 0 or rank_r < 0:
+        return Int32(-1)
+    var use_hist = depth_hist_addr != 0 and k_hist > 0 and q_proj_addr != 0
+    if not use_hist and x_in_addr == 0:
+        return Int32(-2)
+    if n_ctrl > 0:
+        if (
+            m_in_addr == 0
+            or w_f_down_addr == 0
+            or w_f_up_addr == 0
+            or w_g_down_addr == 0
+            or w_g_up_addr == 0
+            or y_ctrl_out_addr == 0
+            or rank_r <= 0
+        ):
+            return Int32(-2)
+
+    var x_eff_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=m_tokens * d))
+    var x_eff = x_eff_alloc.unsafe_ptr()
+
+    # Stage A: 6-layer Block Attention Residual or direct x_in copy.
+    if use_hist:
+        var hist_ptr = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=depth_hist_addr)
+        var q_ptr = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=q_proj_addr)
+        var has_knw = key_norm_w_addr != 0
+        var knw_ptr = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=key_norm_w_addr)
+        var scale = attn_scale if attn_scale > Float32(0.0) else (Float32(1.0) / sqrt(Float32(d)))
+        var inv_d = Float32(1.0) / Float32(d)
+
+        var logits_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=k_hist))
+        var logits = logits_alloc.unsafe_ptr()
+
+        for m in range(m_tokens):
+            var max_l = Float32(-1e30)
+            for k in range(k_hist):
+                var h_row = hist_ptr.unsafe_offset((m * k_hist + k) * d)
+                var ss_v = SIMD[DType.float32, 8](0.0)
+                var i = 0
+                while i + 8 <= d:
+                    var xv = h_row.unsafe_load[width=8](i)
+                    ss_v += xv * xv
+                    i += 8
+                var ss = ss_v.reduce_add()
+                while i < d:
+                    var xv = h_row.unsafe_load(i)
+                    ss += xv * xv
+                    i += 1
+                var rstd = Float32(1.0) / sqrt(ss * inv_d + rms_eps)
+
+                var dot_v = SIMD[DType.float32, 8](0.0)
+                var vr = SIMD[DType.float32, 8](rstd)
+                i = 0
+                if has_knw:
+                    while i + 8 <= d:
+                        var kn = h_row.unsafe_load[width=8](i) * vr * knw_ptr.unsafe_load[width=8](i)
+                        dot_v += kn * q_ptr.unsafe_load[width=8](i)
+                        i += 8
+                    var dot = dot_v.reduce_add()
+                    while i < d:
+                        dot += h_row.unsafe_load(i) * rstd * knw_ptr.unsafe_load(i) * q_ptr.unsafe_load(i)
+                        i += 1
+                    var sc = dot * scale
+                    logits.unsafe_store(k, sc)
+                    if sc > max_l:
+                        max_l = sc
+                else:
+                    while i + 8 <= d:
+                        var kn = h_row.unsafe_load[width=8](i) * vr
+                        dot_v += kn * q_ptr.unsafe_load[width=8](i)
+                        i += 8
+                    var dot = dot_v.reduce_add()
+                    while i < d:
+                        dot += h_row.unsafe_load(i) * rstd * q_ptr.unsafe_load(i)
+                        i += 1
+                    var sc = dot * scale
+                    logits.unsafe_store(k, sc)
+                    if sc > max_l:
+                        max_l = sc
+
+            var sum_e = Float32(0.0)
+            for k in range(k_hist):
+                var e = exp(logits.unsafe_load(k) - max_l)
+                logits.unsafe_store(k, e)
+                sum_e += e
+            var inv_e = Float32(1.0) / (sum_e if sum_e > Float32(1e-12) else Float32(1e-12))
+
+            var dst = x_eff.unsafe_offset(m * d)
+            var i = 0
+            while i + 8 <= d:
+                dst.unsafe_store[width=8](i, SIMD[DType.float32, 8](0.0))
+                i += 8
+            while i < d:
+                dst.unsafe_store(i, Float32(0.0))
+                i += 1
+
+            for k in range(k_hist):
+                var wk = logits.unsafe_load(k) * inv_e
+                var vwk = SIMD[DType.float32, 8](wk)
+                var h_row = hist_ptr.unsafe_offset((m * k_hist + k) * d)
+                i = 0
+                while i + 8 <= d:
+                    dst.unsafe_store[width=8](
+                        i, dst.unsafe_load[width=8](i) + h_row.unsafe_load[width=8](i) * vwk
+                    )
+                    i += 8
+                while i < d:
+                    dst.unsafe_store(i, dst.unsafe_load(i) + h_row.unsafe_load(i) * wk)
+                    i += 1
+
+        dealloc(logits_alloc^)
+    else:
+        var x_src = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=x_in_addr)
+        var tot = m_tokens * d
+        var i = 0
+        while i + 8 <= tot:
+            x_eff.unsafe_store[width=8](i, x_src.unsafe_load[width=8](i))
+            i += 8
+        while i < tot:
+            x_eff.unsafe_store(i, x_src.unsafe_load(i))
+            i += 1
+
+    if x_eff_out_addr != 0:
+        var x_eff_out = Pointer[Float32, MutAnyOrigin](unsafe_from_address=x_eff_out_addr)
+        var tot = m_tokens * d
+        var i = 0
+        while i + 8 <= tot:
+            x_eff_out.unsafe_store[width=8](i, x_eff.unsafe_load[width=8](i))
+            i += 8
+        while i < tot:
+            x_eff_out.unsafe_store(i, x_eff.unsafe_load(i))
+            i += 1
+
+    # Stage B: Rank-R cross-pass controllers in exact FP32.
+    if n_ctrl > 0:
+        var d_in = 2 * d if concat_xm else d
+        var m_ptr = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=m_in_addr)
+        var wfd = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=w_f_down_addr)
+        var wfu = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=w_f_up_addr)
+        var wgd = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=w_g_down_addr)
+        var wgu = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=w_g_up_addr)
+        var y_ctrl = Pointer[Float32, MutAnyOrigin](unsafe_from_address=y_ctrl_out_addr)
+
+        var inp_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=d_in))
+        var uf_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=rank_r))
+        var ug_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=rank_r))
+        var f_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=d))
+        var g_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=d))
+        var inp_buf = inp_alloc.unsafe_ptr()
+        var uf_buf = uf_alloc.unsafe_ptr()
+        var ug_buf = ug_alloc.unsafe_ptr()
+        var f_buf = f_alloc.unsafe_ptr()
+        var g_buf = g_alloc.unsafe_ptr()
+
+        for m in range(m_tokens):
+            var xm = x_eff.unsafe_offset(m * d)
+            for c in range(n_ctrl):
+                var mm = m_ptr.unsafe_offset((m * n_ctrl + c) * d)
+                var i = 0
+                while i + 8 <= d:
+                    inp_buf.unsafe_store[width=8](i, xm.unsafe_load[width=8](i))
+                    i += 8
+                while i < d:
+                    inp_buf.unsafe_store(i, xm.unsafe_load(i))
+                    i += 1
+                if concat_xm:
+                    i = 0
+                    while i + 8 <= d:
+                        inp_buf.unsafe_store[width=8](d + i, mm.unsafe_load[width=8](i))
+                        i += 8
+                    while i < d:
+                        inp_buf.unsafe_store(d + i, mm.unsafe_load(i))
+                        i += 1
+
+                var wfd_c = wfd.unsafe_offset(c * rank_r * d_in)
+                var wgd_c = wgd.unsafe_offset(c * rank_r * d_in)
+                var wfu_c = wfu.unsafe_offset(c * rank_r * d)
+                var wgu_c = wgu.unsafe_offset(c * rank_r * d)
+
+                for r in range(rank_r):
+                    var s_f = _dot_f32_simd(inp_buf, wfd_c.unsafe_offset(r * d_in), d_in)
+                    var s_g = _dot_f32_simd(inp_buf, wgd_c.unsafe_offset(r * d_in), d_in)
+                    if b_f_down_addr != 0:
+                        s_f += Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=b_f_down_addr).unsafe_load(
+                            c * rank_r + r
+                        )
+                    if b_g_down_addr != 0:
+                        s_g += Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=b_g_down_addr).unsafe_load(
+                            c * rank_r + r
+                        )
+                    uf_buf.unsafe_store(r, s_f)
+                    ug_buf.unsafe_store(r, s_g)
+
+                # Initialize f_buf and g_buf with biases (or 0).
+                if b_f_up_addr != 0:
+                    var bfu_c = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=b_f_up_addr).unsafe_offset(c * d)
+                    i = 0
+                    while i + 8 <= d:
+                        f_buf.unsafe_store[width=8](i, bfu_c.unsafe_load[width=8](i))
+                        i += 8
+                    while i < d:
+                        f_buf.unsafe_store(i, bfu_c.unsafe_load(i))
+                        i += 1
+                else:
+                    i = 0
+                    while i + 8 <= d:
+                        f_buf.unsafe_store[width=8](i, SIMD[DType.float32, 8](0.0))
+                        i += 8
+                    while i < d:
+                        f_buf.unsafe_store(i, Float32(0.0))
+                        i += 1
+
+                if b_g_up_addr != 0:
+                    var bgu_c = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=b_g_up_addr).unsafe_offset(c * d)
+                    i = 0
+                    while i + 8 <= d:
+                        g_buf.unsafe_store[width=8](i, bgu_c.unsafe_load[width=8](i))
+                        i += 8
+                    while i < d:
+                        g_buf.unsafe_store(i, bgu_c.unsafe_load(i))
+                        i += 1
+                else:
+                    i = 0
+                    while i + 8 <= d:
+                        g_buf.unsafe_store[width=8](i, SIMD[DType.float32, 8](0.0))
+                        i += 8
+                    while i < d:
+                        g_buf.unsafe_store(i, Float32(0.0))
+                        i += 1
+
+                for r in range(rank_r):
+                    var ufv = SIMD[DType.float32, 8](uf_buf.unsafe_load(r))
+                    var ugv = SIMD[DType.float32, 8](ug_buf.unsafe_load(r))
+                    var ufs = uf_buf.unsafe_load(r)
+                    var ugs = ug_buf.unsafe_load(r)
+                    var wf_r = wfu_c.unsafe_offset(r * d)
+                    var wg_r = wgu_c.unsafe_offset(r * d)
+                    i = 0
+                    while i + 8 <= d:
+                        f_buf.unsafe_store[width=8](
+                            i, f_buf.unsafe_load[width=8](i) + ufv * wf_r.unsafe_load[width=8](i)
+                        )
+                        g_buf.unsafe_store[width=8](
+                            i, g_buf.unsafe_load[width=8](i) + ugv * wg_r.unsafe_load[width=8](i)
+                        )
+                        i += 8
+                    while i < d:
+                        f_buf.unsafe_store(i, f_buf.unsafe_load(i) + ufs * wf_r.unsafe_load(i))
+                        g_buf.unsafe_store(i, g_buf.unsafe_load(i) + ugs * wg_r.unsafe_load(i))
+                        i += 1
+
+                # Recurrence: (1 - tanh(f)) * x_eff + tanh(g) * m_in in exact FP32.
+                var y_row = y_ctrl.unsafe_offset((m * n_ctrl + c) * d)
+                var v_one = SIMD[DType.float32, 8](1.0)
+                i = 0
+                while i + 8 <= d:
+                    var tf = _tanh_8(f_buf.unsafe_load[width=8](i))
+                    var tg = _tanh_8(g_buf.unsafe_load[width=8](i))
+                    var tx = (v_one - tf) * xm.unsafe_load[width=8](i)
+                    var tm = tg * mm.unsafe_load[width=8](i)
+                    y_row.unsafe_store[width=8](i, tx + tm)
+                    i += 8
+                while i < d:
+                    var tf = _tanh_scalar(f_buf.unsafe_load(i))
+                    var tg = _tanh_scalar(g_buf.unsafe_load(i))
+                    var tx = (Float32(1.0) - tf) * xm.unsafe_load(i)
+                    var tm = tg * mm.unsafe_load(i)
+                    y_row.unsafe_store(i, tx + tm)
+                    i += 1
+
+                if out_norm_w_addr != 0 and y_norm_out_addr != 0:
+                    var nw_c = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=out_norm_w_addr).unsafe_offset(c * d)
+                    var yn_row = Pointer[Float32, MutAnyOrigin](unsafe_from_address=y_norm_out_addr).unsafe_offset(
+                        (m * n_ctrl + c) * d
+                    )
+                    cpu_rmsnorm_f32_fast(
+                        Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(y_row)),
+                        nw_c,
+                        yn_row,
+                        1,
+                        d,
+                        rms_eps,
+                        Float32(0.0),
+                    )
+
+        dealloc(g_alloc^)
+        dealloc(f_alloc^)
+        dealloc(ug_alloc^)
+        dealloc(uf_alloc^)
+        dealloc(inp_alloc^)
+    elif out_norm_w_addr != 0 and y_norm_out_addr != 0:
+        cpu_rmsnorm_f32_fast(
+            Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(x_eff)),
+            Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=out_norm_w_addr),
+            Pointer[Float32, MutAnyOrigin](unsafe_from_address=y_norm_out_addr),
+            m_tokens,
+            d,
+            rms_eps,
+            Float32(0.0),
+        )
+
+    dealloc(x_eff_alloc^)
+    return Int32(0)
+
+
+# ============================================================================
+# 4. Pure-CPU SIMD Gated DeltaNet (GDN) Decode/Verify Step (M=1..8)
+# ============================================================================
+
+@fieldwise_init
+struct _GdnHeadsTask(ParallelRangeTask):
+    var qkv_addr: Int
+    var z_addr: Int
+    var a_addr: Int
+    var b_addr: Int
+    var a_log_addr: Int
+    var dt_bias_addr: Int
+    var norm_w_addr: Int
+    var state_addr: Int
+    var out_addr: Int
+    var m_tokens: Int
+    var num_k_heads: Int
+    var num_v_heads: Int
+    var head_k_dim: Int
+    var head_v_dim: Int
+    var state_is_bf16: Bool
+    var update_state: Bool
+    var norm_eps: Float32
+
+    def run(self, hv_start: Int, hv_end: Int):
+        var qkv_ptr = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=self.qkv_addr)
+        var z_ptr = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=self.z_addr)
+        var a_ptr = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=self.a_addr)
+        var b_ptr = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=self.b_addr)
+        var a_log_ptr = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=self.a_log_addr)
+        var dt_bias_ptr = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=self.dt_bias_addr)
+        var norm_w_ptr = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=self.norm_w_addr)
+        var out_ptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=self.out_addr)
+
+        var dk = self.head_k_dim
+        var dv = self.head_v_dim
+        var key_dim = self.num_k_heads * dk
+        var val_dim = self.num_v_heads * dv
+        var qkv_dim = 2 * key_dim + val_dim
+        var rep = self.num_v_heads // self.num_k_heads
+        var q_inv_sqrt = Float32(1.0) / sqrt(Float32(dk))
+        var inv_dv = Float32(1.0) / Float32(dv)
+        var s_elems = dk * dv
+
+        var s_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=s_elems))
+        var q_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=dk))
+        var k_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=dk))
+        var kv_mem_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=dv))
+        var delta_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=dv))
+        var o_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=dv))
+
+        var s_buf = s_alloc.unsafe_ptr()
+        var q_vec = q_alloc.unsafe_ptr()
+        var k_vec = k_alloc.unsafe_ptr()
+        var kv_mem = kv_mem_alloc.unsafe_ptr()
+        var delta = delta_alloc.unsafe_ptr()
+        var o_vec = o_alloc.unsafe_ptr()
+
+        for hv in range(hv_start, hv_end):
+            var hk = hv // rep
+            var neg_exp_a = -exp(a_log_ptr.unsafe_load(hv))
+            var dt_b = dt_bias_ptr.unsafe_load(hv)
+
+            # Load recurrent state S[hv, dk, dv] into L1/L2 FP32 buffer.
+            if self.state_is_bf16:
+                var st_u16 = Pointer[UInt16, ImmutAnyOrigin](unsafe_from_address=self.state_addr).unsafe_offset(
+                    hv * s_elems
+                )
+                var idx = 0
+                while idx + 8 <= s_elems:
+                    s_buf.unsafe_store[width=8](idx, _bf16_to_f32[8](st_u16.unsafe_load[width=8](idx)))
+                    idx += 8
+                while idx < s_elems:
+                    var v = SIMD[DType.uint16, 1](st_u16.unsafe_load(idx))
+                    s_buf.unsafe_store(idx, _bf16_to_f32[1](v)[0])
+                    idx += 1
+            else:
+                var st_f32 = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=self.state_addr).unsafe_offset(
+                    hv * s_elems
+                )
+                var idx = 0
+                while idx + 8 <= s_elems:
+                    s_buf.unsafe_store[width=8](idx, st_f32.unsafe_load[width=8](idx))
+                    idx += 8
+                while idx < s_elems:
+                    s_buf.unsafe_store(idx, st_f32.unsafe_load(idx))
+                    idx += 1
+
+            for mt in range(self.m_tokens):
+                var qkv_row = qkv_ptr.unsafe_offset(mt * qkv_dim)
+                var q_src = qkv_row.unsafe_offset(hk * dk)
+                var k_src = qkv_row.unsafe_offset(key_dim + hk * dk)
+                var v_src = qkv_row.unsafe_offset(2 * key_dim + hv * dv)
+                var z_src = z_ptr.unsafe_offset(mt * val_dim + hv * dv)
+
+                # L2 normalize q (with dk^-0.5) and k.
+                var qss_v = SIMD[DType.float32, 8](0.0)
+                var kss_v = SIMD[DType.float32, 8](0.0)
+                var i = 0
+                while i + 8 <= dk:
+                    var qv = q_src.unsafe_load[width=8](i)
+                    var kv = k_src.unsafe_load[width=8](i)
+                    qss_v += qv * qv
+                    kss_v += kv * kv
+                    i += 8
+                var qss = qss_v.reduce_add()
+                var kss = kss_v.reduce_add()
+                while i < dk:
+                    var qv = q_src.unsafe_load(i)
+                    var kv = k_src.unsafe_load(i)
+                    qss += qv * qv
+                    kss += kv * kv
+                    i += 1
+                var q_sc = q_inv_sqrt / sqrt(qss + Float32(1e-6))
+                var k_sc = Float32(1.0) / sqrt(kss + Float32(1e-6))
+                var vq_sc = SIMD[DType.float32, 8](q_sc)
+                var vk_sc = SIMD[DType.float32, 8](k_sc)
+                i = 0
+                while i + 8 <= dk:
+                    q_vec.unsafe_store[width=8](i, q_src.unsafe_load[width=8](i) * vq_sc)
+                    k_vec.unsafe_store[width=8](i, k_src.unsafe_load[width=8](i) * vk_sc)
+                    i += 8
+                while i < dk:
+                    q_vec.unsafe_store(i, q_src.unsafe_load(i) * q_sc)
+                    k_vec.unsafe_store(i, k_src.unsafe_load(i) * k_sc)
+                    i += 1
+
+                var x_a = a_ptr.unsafe_load(mt * self.num_v_heads + hv) + dt_b
+                var sp = x_a if x_a > Float32(20.0) else log(Float32(1.0) + exp(x_a))
+                var decay = exp(neg_exp_a * sp)
+                var b_val = b_ptr.unsafe_load(mt * self.num_v_heads + hv)
+                var beta = Float32(1.0) / (Float32(1.0) + exp(-b_val))
+
+                # Zero kv_mem and o_vec.
+                var j = 0
+                while j + 8 <= dv:
+                    kv_mem.unsafe_store[width=8](j, SIMD[DType.float32, 8](0.0))
+                    o_vec.unsafe_store[width=8](j, SIMD[DType.float32, 8](0.0))
+                    j += 8
+                while j < dv:
+                    kv_mem.unsafe_store(j, Float32(0.0))
+                    o_vec.unsafe_store(j, Float32(0.0))
+                    j += 1
+
+                # Pass 1: S *= decay and kv_mem = S^T @ k.
+                var v_dec = SIMD[DType.float32, 8](decay)
+                for row in range(dk):
+                    var s_row = s_buf.unsafe_offset(row * dv)
+                    var kr = k_vec.unsafe_load(row)
+                    var vkr = SIMD[DType.float32, 8](kr)
+                    j = 0
+                    while j + 8 <= dv:
+                        var sv = s_row.unsafe_load[width=8](j) * v_dec
+                        s_row.unsafe_store[width=8](j, sv)
+                        kv_mem.unsafe_store[width=8](j, kv_mem.unsafe_load[width=8](j) + sv * vkr)
+                        j += 8
+                    while j < dv:
+                        var sv = s_row.unsafe_load(j) * decay
+                        s_row.unsafe_store(j, sv)
+                        kv_mem.unsafe_store(j, kv_mem.unsafe_load(j) + sv * kr)
+                        j += 1
+
+                # delta = (v - kv_mem) * beta.
+                var v_beta = SIMD[DType.float32, 8](beta)
+                j = 0
+                while j + 8 <= dv:
+                    delta.unsafe_store[width=8](
+                        j, (v_src.unsafe_load[width=8](j) - kv_mem.unsafe_load[width=8](j)) * v_beta
+                    )
+                    j += 8
+                while j < dv:
+                    delta.unsafe_store(j, (v_src.unsafe_load(j) - kv_mem.unsafe_load(j)) * beta)
+                    j += 1
+
+                # Pass 2: S += k outer delta; o = S^T @ q (with BF16 RNE rounding if state_is_bf16).
+                for row in range(dk):
+                    var s_row = s_buf.unsafe_offset(row * dv)
+                    var kr = k_vec.unsafe_load(row)
+                    var qr = q_vec.unsafe_load(row)
+                    var vkr = SIMD[DType.float32, 8](kr)
+                    var vqr = SIMD[DType.float32, 8](qr)
+                    j = 0
+                    while j + 8 <= dv:
+                        var sn = s_row.unsafe_load[width=8](j) + vkr * delta.unsafe_load[width=8](j)
+                        if self.state_is_bf16:
+                            sn = _bf16_to_f32[8](_f32_to_bf16_rne[8](sn))
+                        s_row.unsafe_store[width=8](j, sn)
+                        o_vec.unsafe_store[width=8](j, o_vec.unsafe_load[width=8](j) + sn * vqr)
+                        j += 8
+                    while j < dv:
+                        var sn = s_row.unsafe_load(j) + kr * delta.unsafe_load(j)
+                        if self.state_is_bf16:
+                            var tmp1 = SIMD[DType.float32, 1](sn)
+                            sn = _bf16_to_f32[1](_f32_to_bf16_rne[1](tmp1))[0]
+                        s_row.unsafe_store(j, sn)
+                        o_vec.unsafe_store(j, o_vec.unsafe_load(j) + sn * qr)
+                        j += 1
+
+                # Gated RMSNorm: rms(o) * norm_w * silu(z).
+                var oss_v = SIMD[DType.float32, 8](0.0)
+                j = 0
+                while j + 8 <= dv:
+                    var ov = o_vec.unsafe_load[width=8](j)
+                    oss_v += ov * ov
+                    j += 8
+                var oss = oss_v.reduce_add()
+                while j < dv:
+                    var ov = o_vec.unsafe_load(j)
+                    oss += ov * ov
+                    j += 1
+                var rstd = Float32(1.0) / sqrt(oss * inv_dv + self.norm_eps)
+                var vr = SIMD[DType.float32, 8](rstd)
+                var v_one = SIMD[DType.float32, 8](1.0)
+                var y_row = out_ptr.unsafe_offset(mt * val_dim + hv * dv)
+                j = 0
+                while j + 8 <= dv:
+                    var zv = z_src.unsafe_load[width=8](j)
+                    var z_silu = zv * (v_one / (v_one + exp(-zv)))
+                    y_row.unsafe_store[width=8](
+                        j, o_vec.unsafe_load[width=8](j) * vr * norm_w_ptr.unsafe_load[width=8](j) * z_silu
+                    )
+                    j += 8
+                while j < dv:
+                    var zv = z_src.unsafe_load(j)
+                    var z_silu = zv * (Float32(1.0) / (Float32(1.0) + exp(-zv)))
+                    y_row.unsafe_store(j, o_vec.unsafe_load(j) * rstd * norm_w_ptr.unsafe_load(j) * z_silu)
+                    j += 1
+
+            # Store updated recurrent state back if requested.
+            if self.update_state:
+                if self.state_is_bf16:
+                    var st_u16 = Pointer[UInt16, MutAnyOrigin](unsafe_from_address=self.state_addr).unsafe_offset(
+                        hv * s_elems
+                    )
+                    var idx = 0
+                    while idx + 8 <= s_elems:
+                        st_u16.unsafe_store[width=8](idx, _f32_to_bf16_rne[8](s_buf.unsafe_load[width=8](idx)))
+                        idx += 8
+                    while idx < s_elems:
+                        var v = SIMD[DType.float32, 1](s_buf.unsafe_load(idx))
+                        st_u16.unsafe_store(idx, _f32_to_bf16_rne[1](v)[0])
+                        idx += 1
+                else:
+                    var st_f32 = Pointer[Float32, MutAnyOrigin](unsafe_from_address=self.state_addr).unsafe_offset(
+                        hv * s_elems
+                    )
+                    var idx = 0
+                    while idx + 8 <= s_elems:
+                        st_f32.unsafe_store[width=8](idx, s_buf.unsafe_load[width=8](idx))
+                        idx += 8
+                    while idx < s_elems:
+                        st_f32.unsafe_store(idx, s_buf.unsafe_load(idx))
+                        idx += 1
+
+        dealloc(o_alloc^)
+        dealloc(delta_alloc^)
+        dealloc(kv_mem_alloc^)
+        dealloc(k_alloc^)
+        dealloc(q_alloc^)
+        dealloc(s_alloc^)
+
+
+def cpu_gdn_step_m_impl(
+    qkv_in: Pointer[Float32, ImmutAnyOrigin],
+    z_in: Pointer[Float32, ImmutAnyOrigin],
+    a_in: Pointer[Float32, ImmutAnyOrigin],
+    b_in: Pointer[Float32, ImmutAnyOrigin],
+    a_log: Pointer[Float32, ImmutAnyOrigin],
+    dt_bias: Pointer[Float32, ImmutAnyOrigin],
+    norm_w: Pointer[Float32, ImmutAnyOrigin],
+    state_addr: Int,
+    conv_state_addr: Int,
+    conv_w_addr: Int,
+    conv_b_addr: Int,
+    out_f32: Pointer[Float32, MutAnyOrigin],
+    m_tokens_i32: Int32,
+    num_k_heads_i32: Int32,
+    num_v_heads_i32: Int32,
+    head_k_dim_i32: Int32,
+    head_v_dim_i32: Int32,
+    conv_kernel_i32: Int32,
+    conv_apply_silu_i32: Int32,
+    state_is_bf16_i32: Int32,
+    update_state_i32: Int32,
+    norm_eps: Float32,
+    n_threads_i32: Int32,
+) -> Int32:
+    """Pure-CPU SIMD Gated DeltaNet decode/verify (M=1..8) with BF16/FP32 state, causal conv1d, and gated RMSNorm."""
+    var m_tokens = Int(m_tokens_i32)
+    var num_k = Int(num_k_heads_i32)
+    var num_v = Int(num_v_heads_i32)
+    var dk = Int(head_k_dim_i32)
+    var dv = Int(head_v_dim_i32)
+    var conv_k = Int(conv_kernel_i32)
+    if (
+        m_tokens <= 0
+        or m_tokens > _INK_MAX_M
+        or num_k <= 0
+        or num_v <= 0
+        or (num_v % num_k) != 0
+        or dk <= 0
+        or dv <= 0
+        or conv_k < 0
+    ):
+        return Int32(-1)
+    if (
+        Int(qkv_in) == 0
+        or Int(z_in) == 0
+        or Int(a_in) == 0
+        or Int(b_in) == 0
+        or Int(a_log) == 0
+        or Int(dt_bias) == 0
+        or Int(norm_w) == 0
+        or state_addr == 0
+        or Int(out_f32) == 0
+    ):
+        return Int32(-2)
+
+    var qkv_dim = 2 * num_k * dk + num_v * dv
+    var do_update = update_state_i32 != Int32(0)
+    var do_conv = conv_w_addr != 0 and conv_k > 0
+    var qkv_eff_addr = Int(qkv_in)
+
+    var conv_out_alloc = alloc(
+        Layout[Float32, alignment=ALIGN_64](count=(m_tokens * qkv_dim) if do_conv else 1)
+    )
+    if do_conv:
+        var conv_out = conv_out_alloc.unsafe_ptr()
+        var conv_w = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=conv_w_addr)
+        var has_cb = conv_b_addr != 0
+        var conv_b = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=conv_b_addr)
+        var has_cs = conv_state_addr != 0 and conv_k > 1
+        var conv_st = Pointer[Float32, MutAnyOrigin](unsafe_from_address=conv_state_addr)
+        var hist_len = conv_k - 1
+        var do_silu = conv_apply_silu_i32 != Int32(0)
+
+        var win = stack_allocation[16, Float32]()
+        if hist_len > 15:
+            dealloc(conv_out_alloc^)
+            return Int32(-1)
+
+        for c in range(qkv_dim):
+            for j in range(hist_len):
+                win.unsafe_store(j, conv_st.unsafe_load(c * hist_len + j) if has_cs else Float32(0.0))
+            var w_row = conv_w.unsafe_offset(c * conv_k)
+            var b_val = conv_b.unsafe_load(c) if has_cb else Float32(0.0)
+
+            for mt in range(m_tokens):
+                var x_cur = qkv_in.unsafe_load(mt * qkv_dim + c)
+                var val = b_val
+                for j in range(hist_len):
+                    val += win.unsafe_load(j) * w_row.unsafe_load(j)
+                val += x_cur * w_row.unsafe_load(hist_len)
+                if hist_len > 0:
+                    for j in range(hist_len - 1):
+                        win.unsafe_store(j, win.unsafe_load(j + 1))
+                    win.unsafe_store(hist_len - 1, x_cur)
+                if do_silu:
+                    val = val / (Float32(1.0) + exp(-val))
+                conv_out.unsafe_store(mt * qkv_dim + c, val)
+
+            if do_update and has_cs:
+                for j in range(hist_len):
+                    conv_st.unsafe_store(c * hist_len + j, win.unsafe_load(j))
+
+        qkv_eff_addr = Int(conv_out)
+
+    var task = _GdnHeadsTask(
+        qkv_eff_addr,
+        Int(z_in),
+        Int(a_in),
+        Int(b_in),
+        Int(a_log),
+        Int(dt_bias),
+        Int(norm_w),
+        state_addr,
+        Int(out_f32),
+        m_tokens,
+        num_k,
+        num_v,
+        dk,
+        dv,
+        state_is_bf16_i32 != Int32(0),
+        do_update,
+        norm_eps,
+    )
+
+    var eff_t = Int(n_threads_i32) if Int(n_threads_i32) > 0 else default_num_threads()
+    var pool_ptr = hrq_get_pool_ptr(eff_t) if eff_t > 1 else 0
+    if pool_ptr != 0 and eff_t > 1 and num_v >= 2:
+        var pool = Pointer[CpuThreadPool, MutAnyOrigin](unsafe_from_address=pool_ptr)
+        pool[].parallel_for_steal(num_v, 1, task, max_threads=eff_t, min_items=2)
+    else:
+        task.run(0, num_v)
+
+    dealloc(conv_out_alloc^)
+    return Int32(0)
+
+
+# ============================================================================
+# 5. Pure-CPU SIMD Router + Grouped Expert-Centric Decode-Once MoE FFN (M=1..8)
+# ============================================================================
+
+def cpu_moe_route_and_ffn_m_impl(
+    x_in: Pointer[Float32, ImmutAnyOrigin],
+    router_logits_addr: Int,
+    router_w_addr: Int,
+    router_bias_addr: Int,
+    gate_up_ptrs_addr: Int,
+    gate_up_sc_addr: Int,
+    down_ptrs_addr: Int,
+    down_sc_addr: Int,
+    signs_in_addr: Int,
+    down_signs_addr: Int,
+    shared_gu_ptr_addr: Int,
+    shared_gu_sc_addr: Int,
+    shared_down_ptr_addr: Int,
+    shared_down_sc_addr: Int,
+    shared_signs_in_addr: Int,
+    shared_down_signs_addr: Int,
+    shared_gate_w_addr: Int,
+    out_f32: Pointer[Float32, MutAnyOrigin],
+    topk_ids_out_addr: Int,
+    topk_w_out_addr: Int,
+    m_tokens_i32: Int32,
+    hidden_size_i32: Int32,
+    inter_size_i32: Int32,
+    shared_inter_size_i32: Int32,
+    n_experts_i32: Int32,
+    top_k_i32: Int32,
+    routing_mode_i32: Int32,
+    renorm_i32: Int32,
+    route_scale: Float32,
+    hrq_fmt_i32: Int32,
+    act_kind_i32: Int32,
+    gate_cap: Float32,
+    up_cap: Float32,
+    n_threads_i32: Int32,
+) -> Int32:
+    """SIMD router (softmax or sigmoid+bias+route_scale) + grouped decode-once MoE FFN with PSR ascending-ID sum."""
+    var m_tokens = Int(m_tokens_i32)
+    var h = Int(hidden_size_i32)
+    var inter = Int(inter_size_i32)
+    var sh_inter = Int(shared_inter_size_i32)
+    var n_exp = Int(n_experts_i32)
+    var top_k = Int(top_k_i32)
+    var routing_mode = Int(routing_mode_i32)
+    var do_renorm = renorm_i32 != Int32(0)
+
+    if (
+        m_tokens <= 0
+        or m_tokens > _INK_MAX_M
+        or h <= 0
+        or inter <= 0
+        or n_exp <= 0
+        or top_k <= 0
+        or top_k > n_exp
+        or routing_mode < 0
+        or routing_mode > 1
+    ):
+        return Int32(-1)
+    if (
+        Int(x_in) == 0
+        or gate_up_ptrs_addr == 0
+        or down_ptrs_addr == 0
+        or Int(out_f32) == 0
+        or (router_logits_addr == 0 and router_w_addr == 0)
+    ):
+        return Int32(-2)
+    if hrq_fmt_i32 != Int32(0):
+        if _hrq_group_bytes(hrq_fmt_i32) < 0 or (h & 127) != 0 or (inter & 127) != 0:
+            return Int32(-3)
+        if gate_up_sc_addr == 0 or down_sc_addr == 0:
+            return Int32(-2)
+
+    var eff_t = Int(n_threads_i32) if Int(n_threads_i32) > 0 else default_num_threads()
+    var pool_ptr = hrq_get_pool_ptr(eff_t) if eff_t > 1 else 0
+
+    # 1. Obtain router logits [M, E].
+    var logits_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=m_tokens * n_exp))
+    var logits_buf = logits_alloc.unsafe_ptr()
+    if router_logits_addr != 0:
+        var src = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=router_logits_addr)
+        var tot = m_tokens * n_exp
+        var i = 0
+        while i + 8 <= tot:
+            logits_buf.unsafe_store[width=8](i, src.unsafe_load[width=8](i))
+            i += 8
+        while i < tot:
+            logits_buf.unsafe_store(i, src.unsafe_load(i))
+            i += 1
+    else:
+        _fp32_linear_m(Int(x_in), router_w_addr, Int(logits_buf), m_tokens, n_exp, h, pool_ptr, eff_t)
+
+    # 2. SIMD top-K routing (softmax or sigmoid+bias+route_scale).
+    var total_jobs = m_tokens * top_k
+    var topk_ids_alloc = alloc(Layout[Int32, alignment=ALIGN_64](count=total_jobs))
+    var topk_w_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=total_jobs))
+    var sel_scores_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=n_exp))
+    var sig_scores_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=n_exp))
+    var used_alloc = alloc(Layout[UInt8, alignment=ALIGN_64](count=n_exp))
+
+    var topk_ids = topk_ids_alloc.unsafe_ptr()
+    var topk_w = topk_w_alloc.unsafe_ptr()
+    var sel_scores = sel_scores_alloc.unsafe_ptr()
+    var sig_scores = sig_scores_alloc.unsafe_ptr()
+    var used = used_alloc.unsafe_ptr()
+
+    var has_rbias = router_bias_addr != 0
+    var rbias = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=router_bias_addr)
+
+    for m in range(m_tokens):
+        var l_row = logits_buf.unsafe_offset(m * n_exp)
+        var id_row = topk_ids.unsafe_offset(m * top_k)
+        var w_row = topk_w.unsafe_offset(m * top_k)
+
+        for e in range(n_exp):
+            used.unsafe_store(e, UInt8(0))
+
+        if routing_mode == 0:
+            for e in range(n_exp):
+                sel_scores.unsafe_store(e, l_row.unsafe_load(e))
+        else:
+            var v_one = SIMD[DType.float32, 8](1.0)
+            var e = 0
+            while e + 8 <= n_exp:
+                var lv = l_row.unsafe_load[width=8](e)
+                var sv = v_one / (v_one + exp(-lv))
+                sig_scores.unsafe_store[width=8](e, sv)
+                if has_rbias:
+                    sel_scores.unsafe_store[width=8](e, sv + rbias.unsafe_load[width=8](e))
+                else:
+                    sel_scores.unsafe_store[width=8](e, sv)
+                e += 8
+            while e < n_exp:
+                var lv = l_row.unsafe_load(e)
+                var sv = Float32(1.0) / (Float32(1.0) + exp(-lv))
+                sig_scores.unsafe_store(e, sv)
+                sel_scores.unsafe_store(e, sv + (rbias.unsafe_load(e) if has_rbias else Float32(0.0)))
+                e += 1
+
+        # Deterministic top-K selection with smallest-ID tie breaking.
+        for k in range(top_k):
+            var best_e = -1
+            var best_v = Float32(-1e30)
+            for e in range(n_exp):
+                if used.unsafe_load(e) == UInt8(0):
+                    var v = sel_scores.unsafe_load(e)
+                    if best_e < 0 or v > best_v:
+                        best_v = v
+                        best_e = e
+            used.unsafe_store(best_e, UInt8(1))
+            id_row.unsafe_store(k, Int32(best_e))
+
+        if routing_mode == 0:
+            if do_renorm:
+                var max_v = l_row.unsafe_load(Int(id_row.unsafe_load(0)))
+                for k in range(1, top_k):
+                    var v = l_row.unsafe_load(Int(id_row.unsafe_load(k)))
+                    if v > max_v:
+                        max_v = v
+                var sum_e = Float32(0.0)
+                for k in range(top_k):
+                    var ev = exp(l_row.unsafe_load(Int(id_row.unsafe_load(k))) - max_v)
+                    w_row.unsafe_store(k, ev)
+                    sum_e += ev
+                var inv_s = route_scale / (sum_e if sum_e > Float32(1e-12) else Float32(1e-12))
+                for k in range(top_k):
+                    w_row.unsafe_store(k, w_row.unsafe_load(k) * inv_s)
+            else:
+                var max_v = l_row.unsafe_load(0)
+                for e in range(1, n_exp):
+                    var v = l_row.unsafe_load(e)
+                    if v > max_v:
+                        max_v = v
+                var sum_e = Float32(0.0)
+                for e in range(n_exp):
+                    sum_e += exp(l_row.unsafe_load(e) - max_v)
+                var inv_s = route_scale / (sum_e if sum_e > Float32(1e-12) else Float32(1e-12))
+                for k in range(top_k):
+                    var eid = Int(id_row.unsafe_load(k))
+                    w_row.unsafe_store(k, exp(l_row.unsafe_load(eid) - max_v) * inv_s)
+        else:
+            var sum_g = Float32(0.0)
+            for k in range(top_k):
+                var eid = Int(id_row.unsafe_load(k))
+                var g = sig_scores.unsafe_load(eid)
+                w_row.unsafe_store(k, g)
+                sum_g += g
+            var mult = (
+                route_scale / (sum_g if sum_g > Float32(1e-12) else Float32(1e-12))
+                if do_renorm
+                else route_scale
+            )
+            for k in range(top_k):
+                w_row.unsafe_store(k, w_row.unsafe_load(k) * mult)
+
+    if topk_ids_out_addr != 0:
+        var dst_ids = Pointer[Int32, MutAnyOrigin](unsafe_from_address=topk_ids_out_addr)
+        for i in range(total_jobs):
+            dst_ids.unsafe_store(i, topk_ids.unsafe_load(i))
+    if topk_w_out_addr != 0:
+        var dst_w = Pointer[Float32, MutAnyOrigin](unsafe_from_address=topk_w_out_addr)
+        for i in range(total_jobs):
+            dst_w.unsafe_store(i, topk_w.unsafe_load(i))
+
+    # 3. Counting sort jobs by expert_id in ascending order for decode-once + deterministic PSR sum.
+    var counts_alloc = alloc(Layout[Int32, alignment=ALIGN_64](count=n_exp))
+    var offsets_alloc = alloc(Layout[Int32, alignment=ALIGN_64](count=n_exp + 1))
+    var cursor_alloc = alloc(Layout[Int32, alignment=ALIGN_64](count=n_exp))
+    var grp_toks_alloc = alloc(Layout[Int32, alignment=ALIGN_64](count=total_jobs))
+    var grp_w_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=total_jobs))
+
+    var counts = counts_alloc.unsafe_ptr()
+    var offsets = offsets_alloc.unsafe_ptr()
+    var cursors = cursor_alloc.unsafe_ptr()
+    var grp_toks = grp_toks_alloc.unsafe_ptr()
+    var grp_w = grp_w_alloc.unsafe_ptr()
+
+    for e in range(n_exp):
+        counts.unsafe_store(e, Int32(0))
+    for m in range(m_tokens):
+        for k in range(top_k):
+            var eid = Int(topk_ids.unsafe_load(m * top_k + k))
+            counts.unsafe_store(eid, counts.unsafe_load(eid) + Int32(1))
+
+    var run_off = Int32(0)
+    for e in range(n_exp):
+        offsets.unsafe_store(e, run_off)
+        cursors.unsafe_store(e, run_off)
+        run_off += counts.unsafe_load(e)
+    offsets.unsafe_store(n_exp, run_off)
+
+    for m in range(m_tokens):
+        for k in range(top_k):
+            var idx = m * top_k + k
+            var eid = Int(topk_ids.unsafe_load(idx))
+            var dst_pos = Int(cursors.unsafe_load(eid))
+            cursors.unsafe_store(eid, Int32(dst_pos + 1))
+            grp_toks.unsafe_store(dst_pos, Int32(m))
+            grp_w.unsafe_store(dst_pos, topk_w.unsafe_load(idx))
+
+    # Zero output buffer [M, H].
+    var out_tot = m_tokens * h
+    var zi = 0
+    while zi + 8 <= out_tot:
+        out_f32.unsafe_store[width=8](zi, SIMD[DType.float32, 8](0.0))
+        zi += 8
+    while zi < out_tot:
+        out_f32.unsafe_store(zi, Float32(0.0))
+        zi += 1
+
+    # 4. Stream each active expert ONCE across all m_e tokens routed to it (ascending eid order).
+    var max_grp = m_tokens if m_tokens >= 1 else 1
+    var x_grp_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=max_grp * h))
+    var gu_grp_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=max_grp * 2 * inter))
+    var mid_grp_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=max_grp * inter))
+    var dn_grp_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=max_grp * h))
+
+    var x_grp = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(x_grp_alloc.unsafe_ptr()))
+    var gu_grp = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(gu_grp_alloc.unsafe_ptr()))
+    var mid_grp = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(mid_grp_alloc.unsafe_ptr()))
+    var dn_grp = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(dn_grp_alloc.unsafe_ptr()))
+
+    var gu_ptrs = Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=gate_up_ptrs_addr)
+    var dn_ptrs = Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=down_ptrs_addr)
+    var gu_scs = Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=gate_up_sc_addr)
+    var dn_scs = Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=down_sc_addr)
+
+    for eid in range(n_exp):
+        var lo = Int(offsets.unsafe_load(eid))
+        var hi = Int(offsets.unsafe_load(eid + 1))
+        var m_e = hi - lo
+        if m_e <= 0:
+            continue
+
+        # Process expert in batches of at most m_tokens (always <= max_grp since top-K per token is distinct).
+        var off_j = 0
+        while off_j < m_e:
+            var chunk = m_e - off_j
+            if chunk > max_grp:
+                chunk = max_grp
+
+            for j in range(chunk):
+                var tok = Int(grp_toks.unsafe_load(lo + off_j + j))
+                var src = x_in.unsafe_offset(tok * h)
+                var dst = x_grp.unsafe_offset(j * h)
+                var d = 0
+                while d + 8 <= h:
+                    dst.unsafe_store[width=8](d, src.unsafe_load[width=8](d))
+                    d += 8
+                while d < h:
+                    dst.unsafe_store(d, src.unsafe_load(d))
+                    d += 1
+
+            var gu_w_addr = Int(gu_ptrs.unsafe_load(eid))
+            var gu_s_addr = Int(gu_scs.unsafe_load(eid)) if gate_up_sc_addr != 0 else 0
+            var dn_w_addr = Int(dn_ptrs.unsafe_load(eid))
+            var dn_s_addr = Int(dn_scs.unsafe_load(eid)) if down_sc_addr != 0 else 0
+
+            var rc1 = _frontier_linear_m(
+                hrq_fmt_i32,
+                Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(x_grp)),
+                gu_w_addr,
+                gu_s_addr,
+                signs_in_addr,
+                gu_grp,
+                chunk,
+                2 * inter,
+                h,
+                pool_ptr,
+                eff_t,
+            )
+            if rc1 != Int32(0):
+                dealloc(dn_grp_alloc^)
+                dealloc(mid_grp_alloc^)
+                dealloc(gu_grp_alloc^)
+                dealloc(x_grp_alloc^)
+                dealloc(grp_w_alloc^)
+                dealloc(grp_toks_alloc^)
+                dealloc(cursor_alloc^)
+                dealloc(offsets_alloc^)
+                dealloc(counts_alloc^)
+                dealloc(used_alloc^)
+                dealloc(sig_scores_alloc^)
+                dealloc(sel_scores_alloc^)
+                dealloc(topk_w_alloc^)
+                dealloc(topk_ids_alloc^)
+                dealloc(logits_alloc^)
+                return rc1
+
+            for j in range(chunk):
+                var g_row = gu_grp.unsafe_offset(j * 2 * inter)
+                var u_row = gu_grp.unsafe_offset(j * 2 * inter + inter)
+                _apply_act_mul_row(
+                    g_row, u_row, mid_grp.unsafe_offset(j * inter), inter, act_kind_i32, gate_cap, up_cap
+                )
+
+            var rc2 = _frontier_linear_m(
+                hrq_fmt_i32,
+                Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(mid_grp)),
+                dn_w_addr,
+                dn_s_addr,
+                down_signs_addr,
+                dn_grp,
+                chunk,
+                h,
+                inter,
+                pool_ptr,
+                eff_t,
+            )
+            if rc2 != Int32(0):
+                dealloc(dn_grp_alloc^)
+                dealloc(mid_grp_alloc^)
+                dealloc(gu_grp_alloc^)
+                dealloc(x_grp_alloc^)
+                dealloc(grp_w_alloc^)
+                dealloc(grp_toks_alloc^)
+                dealloc(cursor_alloc^)
+                dealloc(offsets_alloc^)
+                dealloc(counts_alloc^)
+                dealloc(used_alloc^)
+                dealloc(sig_scores_alloc^)
+                dealloc(sel_scores_alloc^)
+                dealloc(topk_w_alloc^)
+                dealloc(topk_ids_alloc^)
+                dealloc(logits_alloc^)
+                return rc2
+
+            # Deterministic PSR accumulation in strictly ascending eid order.
+            for j in range(chunk):
+                var tok = Int(grp_toks.unsafe_load(lo + off_j + j))
+                var wt = grp_w.unsafe_load(lo + off_j + j)
+                var vw = SIMD[DType.float32, 8](wt)
+                var dst = out_f32.unsafe_offset(tok * h)
+                var src = dn_grp.unsafe_offset(j * h)
+                var d = 0
+                while d + 8 <= h:
+                    dst.unsafe_store[width=8](d, dst.unsafe_load[width=8](d) + src.unsafe_load[width=8](d) * vw)
+                    d += 8
+                while d < h:
+                    dst.unsafe_store(d, dst.unsafe_load(d) + src.unsafe_load(d) * wt)
+                    d += 1
+
+            off_j += chunk
+
+    # 5. Optional Shared Expert (with optional sigmoid scalar gate).
+    if shared_gu_ptr_addr != 0 and shared_down_ptr_addr != 0 and sh_inter > 0:
+        var sh_gu_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=m_tokens * 2 * sh_inter))
+        var sh_mid_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=m_tokens * sh_inter))
+        var sh_dn_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=m_tokens * h))
+        var sh_gu = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(sh_gu_alloc.unsafe_ptr()))
+        var sh_mid = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(sh_mid_alloc.unsafe_ptr()))
+        var sh_dn = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(sh_dn_alloc.unsafe_ptr()))
+
+        _ = _frontier_linear_m(
+            hrq_fmt_i32,
+            x_in,
+            shared_gu_ptr_addr,
+            shared_gu_sc_addr,
+            shared_signs_in_addr,
+            sh_gu,
+            m_tokens,
+            2 * sh_inter,
+            h,
+            pool_ptr,
+            eff_t,
+        )
+        for m in range(m_tokens):
+            _apply_act_mul_row(
+                sh_gu.unsafe_offset(m * 2 * sh_inter),
+                sh_gu.unsafe_offset(m * 2 * sh_inter + sh_inter),
+                sh_mid.unsafe_offset(m * sh_inter),
+                sh_inter,
+                act_kind_i32,
+                gate_cap,
+                up_cap,
+            )
+        _ = _frontier_linear_m(
+            hrq_fmt_i32,
+            Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(sh_mid)),
+            shared_down_ptr_addr,
+            shared_down_sc_addr,
+            shared_down_signs_addr,
+            sh_dn,
+            m_tokens,
+            h,
+            sh_inter,
+            pool_ptr,
+            eff_t,
+        )
+        for m in range(m_tokens):
+            var sg = Float32(1.0)
+            if shared_gate_w_addr != 0:
+                var gw = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=shared_gate_w_addr)
+                var dot = _dot_f32_simd(x_in.unsafe_offset(m * h), gw, h)
+                sg = Float32(1.0) / (Float32(1.0) + exp(-dot))
+            var vsg = SIMD[DType.float32, 8](sg)
+            var dst = out_f32.unsafe_offset(m * h)
+            var src = sh_dn.unsafe_offset(m * h)
+            var d = 0
+            while d + 8 <= h:
+                dst.unsafe_store[width=8](d, dst.unsafe_load[width=8](d) + src.unsafe_load[width=8](d) * vsg)
+                d += 8
+            while d < h:
+                dst.unsafe_store(d, dst.unsafe_load(d) + src.unsafe_load(d) * sg)
+                d += 1
+
+        dealloc(sh_dn_alloc^)
+        dealloc(sh_mid_alloc^)
+        dealloc(sh_gu_alloc^)
+
+    dealloc(dn_grp_alloc^)
+    dealloc(mid_grp_alloc^)
+    dealloc(gu_grp_alloc^)
+    dealloc(x_grp_alloc^)
+    dealloc(grp_w_alloc^)
+    dealloc(grp_toks_alloc^)
+    dealloc(cursor_alloc^)
+    dealloc(offsets_alloc^)
+    dealloc(counts_alloc^)
+    dealloc(used_alloc^)
+    dealloc(sig_scores_alloc^)
+    dealloc(sel_scores_alloc^)
+    dealloc(topk_w_alloc^)
+    dealloc(topk_ids_alloc^)
+    dealloc(logits_alloc^)
+    return Int32(0)
+
+
+# ============================================================================
+# 6. Single-Call Whole-Model Frontier Layer Schedule Executor (M=1..8)
+# ============================================================================
+
+def _cpu_qsa_sparse_attn_m(
+    q_in: Pointer[Float32, ImmutAnyOrigin],
+    k_cache_addr: Int,
+    k_scales_addr: Int,
+    v_cache_addr: Int,
+    v_scales_addr: Int,
+    summary_k_addr: Int,
+    out_f32: Pointer[Float32, MutAnyOrigin],
+    m_tokens: Int,
+    h_q: Int,
+    h_kv: Int,
+    head_dim: Int,
+    pos_start: Int,
+    max_seq: Int,
+    page_size: Int,
+    top_k_blocks: Int,
+    n_sink_blocks: Int,
+    n_local_blocks: Int,
+    kv_mode: Int,
+    attn_scale: Float32,
+):
+    """Causal block-sparse QSA attention (page_size=4, sink + local + top-K summary blocks)."""
+    var gqa = h_q // h_kv
+    var eff_ps = page_size if page_size >= 1 else 4
+    var padded_dim = _next_pow2_min64(head_dim)
+    var k_buf = stack_allocation[_INK_MAX_DIM, Float32]()
+    var v_buf = stack_allocation[_INK_MAX_DIM, Float32]()
+    var max_blocks = (max_seq + eff_ps - 1) // eff_ps
+    var has_sum = summary_k_addr != 0
+    var sum_k = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=summary_k_addr)
+
+    var blk_scores_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=max_blocks if max_blocks > 0 else 1))
+    var blk_sel_alloc = alloc(Layout[UInt8, alignment=ALIGN_64](count=max_blocks if max_blocks > 0 else 1))
+    var blk_scores = blk_scores_alloc.unsafe_ptr()
+    var blk_sel = blk_sel_alloc.unsafe_ptr()
+    var acc_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=head_dim))
+    var acc = acc_alloc.unsafe_ptr()
+
+    for mt in range(m_tokens):
+        var q_pos = pos_start + mt
+        var seq_len_t = q_pos + 1
+        var n_blks = (seq_len_t + eff_ps - 1) // eff_ps
+
+        for qh in range(h_q):
+            var kvh = qh // gqa
+            var kv_base = kvh * max_seq
+            var q_row = q_in.unsafe_offset((mt * h_q + qh) * head_dim)
+
+            var use_sparse = top_k_blocks > 0 and n_blks > top_k_blocks
+            if use_sparse:
+                for b in range(n_blks):
+                    blk_sel.unsafe_store(b, UInt8(0))
+                var chosen = 0
+                var sink_end = n_sink_blocks if n_sink_blocks < n_blks else n_blks
+                for b in range(sink_end):
+                    blk_sel.unsafe_store(b, UInt8(1))
+                    chosen += 1
+                var loc_start = n_blks - n_local_blocks
+                if loc_start < 0:
+                    loc_start = 0
+                for b in range(loc_start, n_blks):
+                    if blk_sel.unsafe_load(b) == UInt8(0):
+                        blk_sel.unsafe_store(b, UInt8(1))
+                        chosen += 1
+
+                if chosen < top_k_blocks:
+                    for b in range(n_blks):
+                        if blk_sel.unsafe_load(b) == UInt8(0):
+                            if has_sum:
+                                var sk = sum_k.unsafe_offset((kvh * max_blocks + b) * head_dim)
+                                blk_scores.unsafe_store(b, _dot_f32_simd(q_row, sk, head_dim))
+                            else:
+                                # Fallback summary: score against block's first token key.
+                                var t0 = b * eff_ps
+                                _kv_load_slot_f32(
+                                    k_cache_addr, k_scales_addr, kv_base + (t0 % max_seq),
+                                    head_dim, padded_dim, kv_mode, k_buf,
+                                )
+                                blk_scores.unsafe_store(b, _dot_f32_simd(q_row, k_buf, head_dim))
+
+                    while chosen < top_k_blocks:
+                        var best_b = -1
+                        var best_s = Float32(-1e30)
+                        for b in range(n_blks):
+                            if blk_sel.unsafe_load(b) == UInt8(0):
+                                var s = blk_scores.unsafe_load(b)
+                                if best_b < 0 or s > best_s:
+                                    best_s = s
+                                    best_b = b
+                        if best_b < 0:
+                            break
+                        blk_sel.unsafe_store(best_b, UInt8(1))
+                        chosen += 1
+
+            var d = 0
+            while d + 8 <= head_dim:
+                acc.unsafe_store[width=8](d, SIMD[DType.float32, 8](0.0))
+                d += 8
+            while d < head_dim:
+                acc.unsafe_store(d, Float32(0.0))
+                d += 1
+            var m_max = Float32(-1e30)
+            var l_sum = Float32(0.0)
+            var seen = False
+
+            for b in range(n_blks):
+                if use_sparse and blk_sel.unsafe_load(b) == UInt8(0):
+                    continue
+                var t_start = b * eff_ps
+                var t_end = t_start + eff_ps
+                if t_end > seq_len_t:
+                    t_end = seq_len_t
+                for t in range(t_start, t_end):
+                    var kv_slot = kv_base + (t if t < max_seq else (t % max_seq))
+                    _kv_load_slot_f32(
+                        k_cache_addr, k_scales_addr, kv_slot, head_dim, padded_dim, kv_mode, k_buf
+                    )
+                    _kv_load_slot_f32(
+                        v_cache_addr, v_scales_addr, kv_slot, head_dim, padded_dim, kv_mode, v_buf
+                    )
+                    var score = _dot_f32_simd(q_row, k_buf, head_dim) * attn_scale
+                    if (not seen) or score > m_max:
+                        var alpha = Float32(0.0) if (not seen) else exp(m_max - score)
+                        m_max = score
+                        l_sum = l_sum * alpha + Float32(1.0)
+                        seen = True
+                        var va = SIMD[DType.float32, 8](alpha)
+                        d = 0
+                        while d + 8 <= head_dim:
+                            acc.unsafe_store[width=8](
+                                d, acc.unsafe_load[width=8](d) * va + v_buf.unsafe_load[width=8](d)
+                            )
+                            d += 8
+                        while d < head_dim:
+                            acc.unsafe_store(d, acc.unsafe_load(d) * alpha + v_buf.unsafe_load(d))
+                            d += 1
+                    else:
+                        var w = exp(score - m_max)
+                        l_sum += w
+                        var vw = SIMD[DType.float32, 8](w)
+                        d = 0
+                        while d + 8 <= head_dim:
+                            acc.unsafe_store[width=8](
+                                d, acc.unsafe_load[width=8](d) + v_buf.unsafe_load[width=8](d) * vw
+                            )
+                            d += 8
+                        while d < head_dim:
+                            acc.unsafe_store(d, acc.unsafe_load(d) + v_buf.unsafe_load(d) * w)
+                            d += 1
+
+            var inv_l = Float32(1.0) / (l_sum if l_sum > Float32(1e-12) else Float32(1e-12))
+            var vi = SIMD[DType.float32, 8](inv_l)
+            var y_row = out_f32.unsafe_offset((mt * h_q + qh) * head_dim)
+            d = 0
+            while d + 8 <= head_dim:
+                y_row.unsafe_store[width=8](d, acc.unsafe_load[width=8](d) * vi)
+                d += 8
+            while d < head_dim:
+                y_row.unsafe_store(d, acc.unsafe_load(d) * inv_l)
+                d += 1
+
+    dealloc(acc_alloc^)
+    dealloc(blk_sel_alloc^)
+    dealloc(blk_scores_alloc^)
+
+
+def cpu_forward_frontier_layers_m_impl(
+    x_in_out: Pointer[Float32, MutAnyOrigin],
+    token_ids_addr: Int,
+    layer_descs: Pointer[Int64, ImmutAnyOrigin],
+    layer_f32_params: Pointer[Float32, ImmutAnyOrigin],
+    global_cfg: Pointer[Int64, ImmutAnyOrigin],
+    global_f32: Pointer[Float32, ImmutAnyOrigin],
+    logits_out_addr: Int,
+) -> Int32:
+    """Single-C-ABI-call whole-model frontier forward loop (Attn|Inkling|GDN|QSA + Dense|MoE + LoopCtrl + Engram)."""
+    if Int(x_in_out) == 0 or Int(layer_descs) == 0 or Int(layer_f32_params) == 0 or Int(global_cfg) == 0 or Int(global_f32) == 0:
+        return Int32(-2)
+
+    var m_tokens = Int(global_cfg.unsafe_load(0))
+    var n_steps = Int(global_cfg.unsafe_load(1))
+    var h = Int(global_cfg.unsafe_load(2))
+    var pos_start = Int(global_cfg.unsafe_load(3))
+    var max_seq = Int(global_cfg.unsafe_load(4))
+    var n_threads = Int(global_cfg.unsafe_load(5))
+    var final_norm_w_addr = Int(global_cfg.unsafe_load(6))
+    var lm_fmt = Int32(global_cfg.unsafe_load(7))
+    var lm_vocab = Int(global_cfg.unsafe_load(8))
+    var lm_packed_addr = Int(global_cfg.unsafe_load(9))
+    var lm_scales_addr = Int(global_cfg.unsafe_load(10))
+    var lm_signs_addr = Int(global_cfg.unsafe_load(11))
+    var last_only = Int(global_cfg.unsafe_load(12)) != 0
+
+    var engram_fmt = Int32(global_cfg.unsafe_load(13))
+    var engram_table_addr = Int(global_cfg.unsafe_load(14))
+    var engram_fd = Int32(global_cfg.unsafe_load(15))
+    var engram_data_offset = global_cfg.unsafe_load(16)
+    var engram_num_rows = global_cfg.unsafe_load(17)
+    var engram_row_dim = Int(global_cfg.unsafe_load(18))
+    var engram_row_stride = global_cfg.unsafe_load(19)
+    var engram_tile_len = Int32(global_cfg.unsafe_load(20))
+    var engram_trellis_depth = Int32(global_cfg.unsafe_load(21))
+    var engram_a0_a1 = Int(global_cfg.unsafe_load(22))
+    var engram_lut_addr = Int(global_cfg.unsafe_load(23))
+
+    var rms_eps = global_f32.unsafe_load(0)
+    var softcap = global_f32.unsafe_load(1)
+    var engram_scale = global_f32.unsafe_load(2)
+    if engram_scale == Float32(0.0):
+        engram_scale = Float32(1.0)
+
+    if m_tokens <= 0 or m_tokens > _INK_MAX_M or h <= 0 or n_steps < 0 or max_seq <= 0:
+        return Int32(-1)
+
+    var eff_t = n_threads if n_threads > 0 else default_num_threads()
+    var pool_ptr = hrq_get_pool_ptr(eff_t) if eff_t > 1 else 0
+
+    # Optional pre-Layer-0 NGQ2/Q8/Q4/Q5K/BF16 Engram/PLE gather.
+    var has_engram = engram_fmt > Int32(0) and token_ids_addr != 0 and engram_row_dim == h
+    var engram_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=(m_tokens * h) if has_engram else 1))
+    var engram_buf = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(engram_alloc.unsafe_ptr()))
+    if has_engram:
+        var a0 = Int32(engram_a0_a1 & 0xFFFF)
+        var a1 = Int32((engram_a0_a1 >> 16) & 0xFFFF)
+        var erc = engram_gather_decode_f32(
+            engram_fmt,
+            engram_table_addr,
+            engram_fd,
+            engram_data_offset,
+            Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=token_ids_addr),
+            Int32(m_tokens),
+            engram_num_rows,
+            Int32(engram_row_dim),
+            engram_row_stride,
+            engram_tile_len,
+            engram_trellis_depth,
+            a0,
+            a1,
+            Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=engram_lut_addr),
+            engram_buf,
+        )
+        if erc != Int32(0):
+            dealloc(engram_alloc^)
+            return erc
+
+        # Check if any layer uses gated per-layer Engram; otherwise fold pre-Layer-0 immediately.
+        var any_layer_engram = False
+        for s in range(n_steps):
+            if layer_descs.unsafe_load(s * FRONTIER_DESC_STRIDE + 61) != Int64(0):
+                any_layer_engram = True
+                break
+        if not any_layer_engram:
+            var v_es = SIMD[DType.float32, 8](engram_scale)
+            var tot = m_tokens * h
+            var i = 0
+            while i + 8 <= tot:
+                x_in_out.unsafe_store[width=8](
+                    i, x_in_out.unsafe_load[width=8](i) + engram_buf.unsafe_load[width=8](i) * v_es
+                )
+                i += 8
+            while i < tot:
+                x_in_out.unsafe_store(i, x_in_out.unsafe_load(i) + engram_buf.unsafe_load(i) * engram_scale)
+                i += 1
+
+    # Allocate reusable scratch buffers sized to the largest step in the schedule.
+    var max_qkv = h * 4
+    var max_attn = h * 2
+    var max_inter = h * 4
+    for s in range(n_steps):
+        var d_off = s * FRONTIER_DESC_STRIDE
+        var h_q = Int(layer_descs.unsafe_load(d_off + 6))
+        var h_kv = Int(layer_descs.unsafe_load(d_off + 7))
+        var hd = Int(layer_descs.unsafe_load(d_off + 8))
+        var aux = Int(layer_descs.unsafe_load(d_off + 9))
+        var inter = Int(layer_descs.unsafe_load(d_off + 40))
+        var q_d = h_q * hd
+        var m_k = Int32(layer_descs.unsafe_load(d_off + 0))
+        var kv_d = h_kv * (aux if m_k == FRONTIER_MIXER_GDN else hd)
+        var qkv_d = (2 * q_d + kv_d) if m_k == FRONTIER_MIXER_GDN else (q_d + 2 * kv_d)
+        if qkv_d > max_qkv:
+            max_qkv = qkv_d
+        if q_d > max_attn:
+            max_attn = q_d
+        if kv_d > max_attn:
+            max_attn = kv_d
+        if h_q * aux > max_attn:
+            max_attn = h_q * aux
+        if 2 * h_kv > max_attn:
+            max_attn = 2 * h_kv
+        if inter > max_inter:
+            max_inter = inter
+
+    var x_norm_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=m_tokens * h))
+    var res_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=m_tokens * h))
+    var qkv_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=m_tokens * max_qkv))
+    var aux_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=m_tokens * max_attn))
+    var aux2_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=m_tokens * max_attn))
+    var attn_out_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=m_tokens * max_attn))
+    var gu_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=m_tokens * 2 * max_inter))
+    var mid_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=m_tokens * max_inter))
+    var tmp1_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=m_tokens * max_attn))
+    var tmp2_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=m_tokens * max_attn))
+
+    var x_norm = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(x_norm_alloc.unsafe_ptr()))
+    var res_buf = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(res_alloc.unsafe_ptr()))
+    var qkv_buf = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(qkv_alloc.unsafe_ptr()))
+    var aux_buf = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(aux_alloc.unsafe_ptr()))
+    var aux2_buf = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(aux2_alloc.unsafe_ptr()))
+    var attn_out = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(attn_out_alloc.unsafe_ptr()))
+    var gu_buf = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(gu_alloc.unsafe_ptr()))
+    var mid_buf = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(mid_alloc.unsafe_ptr()))
+    var tmp1_buf = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(tmp1_alloc.unsafe_ptr()))
+    var tmp2_buf = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(tmp2_alloc.unsafe_ptr()))
+
+    var status = Int32(0)
+
+    for s in range(n_steps):
+        var d_off = s * FRONTIER_DESC_STRIDE
+        var f_off = s * FRONTIER_F32_STRIDE
+
+        var mixer_kind = Int32(layer_descs.unsafe_load(d_off + 0))
+        var ffn_kind = Int32(layer_descs.unsafe_load(d_off + 1))
+        var res_kind = Int32(layer_descs.unsafe_load(d_off + 2))
+        var lin_fmt = Int32(layer_descs.unsafe_load(d_off + 3))
+        var in_norm_w = Int(layer_descs.unsafe_load(d_off + 4))
+        var post_norm_w = Int(layer_descs.unsafe_load(d_off + 5))
+        var h_q = Int(layer_descs.unsafe_load(d_off + 6))
+        var h_kv = Int(layer_descs.unsafe_load(d_off + 7))
+        var hd = Int(layer_descs.unsafe_load(d_off + 8))
+        var aux_dim = Int(layer_descs.unsafe_load(d_off + 9))
+        var sw_or_k = Int(layer_descs.unsafe_load(d_off + 10))
+        var kv_mode = Int(layer_descs.unsafe_load(d_off + 11))
+
+        var qkv_w = Int(layer_descs.unsafe_load(d_off + 12))
+        var qkv_sc = Int(layer_descs.unsafe_load(d_off + 13))
+        var qkv_sg = Int(layer_descs.unsafe_load(d_off + 14))
+        var k_w = Int(layer_descs.unsafe_load(d_off + 15))
+        var k_sc = Int(layer_descs.unsafe_load(d_off + 16))
+        var k_sg = Int(layer_descs.unsafe_load(d_off + 17))
+        var v_w = Int(layer_descs.unsafe_load(d_off + 18))
+        var v_sc = Int(layer_descs.unsafe_load(d_off + 19))
+        var v_sg = Int(layer_descs.unsafe_load(d_off + 20))
+        var o_w = Int(layer_descs.unsafe_load(d_off + 21))
+        var o_sc = Int(layer_descs.unsafe_load(d_off + 22))
+        var o_sg = Int(layer_descs.unsafe_load(d_off + 23))
+
+        var k_cache = Int(layer_descs.unsafe_load(d_off + 24))
+        var k_cache_sc = Int(layer_descs.unsafe_load(d_off + 25))
+        var v_cache = Int(layer_descs.unsafe_load(d_off + 26))
+        var v_cache_sc = Int(layer_descs.unsafe_load(d_off + 27))
+        var q_norm_w = Int(layer_descs.unsafe_load(d_off + 28))
+        var k_norm_w = Int(layer_descs.unsafe_load(d_off + 29))
+        var cos_or_rel = Int(layer_descs.unsafe_load(d_off + 30))
+        var sin_or_sink = Int(layer_descs.unsafe_load(d_off + 31))
+        var q_rel_w = Int(layer_descs.unsafe_load(d_off + 32))
+        var gate_w = Int(layer_descs.unsafe_load(d_off + 33))
+        var conv_ring = Int(layer_descs.unsafe_load(d_off + 34))
+        var conv_taps = Int(layer_descs.unsafe_load(d_off + 35))
+        var conv_pos = Int(layer_descs.unsafe_load(d_off + 36))
+        var rel_ext_or_ps = Int(layer_descs.unsafe_load(d_off + 37))
+        var rel_h_or_sinkb = Int(layer_descs.unsafe_load(d_off + 38))
+        var nfloor_or_locb = Int(layer_descs.unsafe_load(d_off + 39))
+
+        var ffn_inter = Int(layer_descs.unsafe_load(d_off + 40))
+        var ffn_sh_inter = Int(layer_descs.unsafe_load(d_off + 41))
+        var ffn_n_exp = Int(layer_descs.unsafe_load(d_off + 42))
+        var ffn_top_k = Int(layer_descs.unsafe_load(d_off + 43))
+        var ffn_rmode = Int32(layer_descs.unsafe_load(d_off + 44))
+        var ffn_renorm = Int32(layer_descs.unsafe_load(d_off + 45))
+        var ffn_act = Int32(layer_descs.unsafe_load(d_off + 46))
+        var ffn_rw = Int(layer_descs.unsafe_load(d_off + 47))
+        var ffn_rb = Int(layer_descs.unsafe_load(d_off + 48))
+        var ffn_gu_w = Int(layer_descs.unsafe_load(d_off + 49))
+        var ffn_gu_sc = Int(layer_descs.unsafe_load(d_off + 50))
+        var ffn_gu_sg = Int(layer_descs.unsafe_load(d_off + 51))
+        var ffn_dn_w = Int(layer_descs.unsafe_load(d_off + 52))
+        var ffn_dn_sc = Int(layer_descs.unsafe_load(d_off + 53))
+        var ffn_dn_sg = Int(layer_descs.unsafe_load(d_off + 54))
+        var ffn_sgu_w = Int(layer_descs.unsafe_load(d_off + 55))
+        var ffn_sgu_sc = Int(layer_descs.unsafe_load(d_off + 56))
+        var ffn_sdn_w = Int(layer_descs.unsafe_load(d_off + 57))
+        var ffn_sdn_sc = Int(layer_descs.unsafe_load(d_off + 58))
+        var ffn_sgate_w = Int(layer_descs.unsafe_load(d_off + 59))
+        var loop_ctrl_addr = Int(layer_descs.unsafe_load(d_off + 60))
+        var engram_gate_addr = Int(layer_descs.unsafe_load(d_off + 61))
+        var flags = Int(layer_descs.unsafe_load(d_off + 62))
+        var update_cache = (flags & 1) == 0
+
+        var attn_scale = layer_f32_params.unsafe_load(f_off + 0)
+        var rel_scale = layer_f32_params.unsafe_load(f_off + 1)
+        var qk_clip = layer_f32_params.unsafe_load(f_off + 2)
+        var rel_clip = layer_f32_params.unsafe_load(f_off + 3)
+        var v_norm_eps = layer_f32_params.unsafe_load(f_off + 4)
+        var log_alpha = layer_f32_params.unsafe_load(f_off + 5)
+        var route_scale = layer_f32_params.unsafe_load(f_off + 6)
+        var g_cap = layer_f32_params.unsafe_load(f_off + 7)
+        var u_cap = layer_f32_params.unsafe_load(f_off + 8)
+        var step_eps = layer_f32_params.unsafe_load(f_off + 9)
+        if step_eps <= Float32(0.0):
+            step_eps = rms_eps
+
+        # Optional per-layer gated Engram/PLE residual injection.
+        if has_engram and engram_gate_addr != 0:
+            var eg_w = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=engram_gate_addr)
+            for m in range(m_tokens):
+                var xm = x_in_out.unsafe_offset(m * h)
+                var em = engram_buf.unsafe_offset(m * h)
+                var g_val = Float32(1.0) / (Float32(1.0) + exp(-_dot_f32_simd(xm, eg_w, h))) * engram_scale
+                var vg = SIMD[DType.float32, 8](g_val)
+                var d = 0
+                while d + 8 <= h:
+                    xm.unsafe_store[width=8](d, xm.unsafe_load[width=8](d) + em.unsafe_load[width=8](d) * vg)
+                    d += 8
+                while d < h:
+                    xm.unsafe_store(d, xm.unsafe_load(d) + em.unsafe_load(d) * g_val)
+                    d += 1
+
+        # Optional Inkling BlockRes / Rank-64 LoopCtrl pre-step transform.
+        if res_kind == FRONTIER_RES_INKLING_LOOP and loop_ctrl_addr != 0:
+            var lc = Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=loop_ctrl_addr)
+            var lc_rc = cpu_inkling_loop_ctrl_impl(
+                Int(x_in_out),
+                Int(lc.unsafe_load(0)),
+                Int(lc.unsafe_load(1)),
+                Int(lc.unsafe_load(2)),
+                Int(lc.unsafe_load(3)),
+                Int(lc.unsafe_load(4)),
+                Int(lc.unsafe_load(5)),
+                Int(lc.unsafe_load(6)),
+                Int(lc.unsafe_load(7)),
+                Int(lc.unsafe_load(8)),
+                Int(lc.unsafe_load(9)),
+                Int(lc.unsafe_load(10)),
+                Int(lc.unsafe_load(11)),
+                0,
+                Int(x_in_out),
+                Int(lc.unsafe_load(12)),
+                0,
+                Int32(m_tokens),
+                Int32(lc.unsafe_load(13)),
+                Int32(lc.unsafe_load(14)),
+                Int32(lc.unsafe_load(15)),
+                Int32(h),
+                Int32(lc.unsafe_load(16)),
+                Float32(0.0),
+                step_eps,
+            )
+            if lc_rc != Int32(0):
+                status = lc_rc
+                break
+
+        # 1. Input RMSNorm -> x_norm.
+        if in_norm_w != 0:
+            cpu_rmsnorm_f32_fast(
+                Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(x_in_out)),
+                Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=in_norm_w),
+                x_norm,
+                m_tokens,
+                h,
+                step_eps,
+                Float32(0.0),
+            )
+        else:
+            var tot = m_tokens * h
+            for i in range(tot):
+                x_norm.unsafe_store(i, x_in_out.unsafe_load(i))
+
+        var x_norm_immut = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(x_norm))
+        var padded_hd = _next_pow2_min64(hd)
+
+        # 2. Mixer step -> attn_out -> o_proj -> res_buf.
+        if mixer_kind == FRONTIER_MIXER_GDN:
+            var dk = hd
+            var dv = aux_dim if aux_dim > 0 else hd
+            var key_dim = h_q * dk
+            var val_dim = h_kv * dv
+            var qkv_dim = 2 * key_dim + val_dim
+
+            # QKV projection -> qkv_buf, Z projection -> aux_buf, AB projection -> aux2_buf.
+            status = _frontier_linear_m(
+                lin_fmt, x_norm_immut, qkv_w, qkv_sc, qkv_sg, qkv_buf, m_tokens, qkv_dim, h, pool_ptr, eff_t
+            )
+            if status != Int32(0):
+                break
+            status = _frontier_linear_m(
+                lin_fmt, x_norm_immut, k_w, k_sc, k_sg, aux_buf, m_tokens, val_dim, h, pool_ptr, eff_t
+            )
+            if status != Int32(0):
+                break
+            status = _frontier_linear_m(
+                Int32(0), x_norm_immut, v_w, 0, 0, aux2_buf, m_tokens, 2 * h_kv, h, pool_ptr, eff_t
+            )
+            if status != Int32(0):
+                break
+
+            # Split aux2_buf [M, 2 * H_kv] into contiguous a_buf (tmp1_buf) and b_buf (tmp2_buf).
+            for mt in range(m_tokens):
+                for hv in range(h_kv):
+                    tmp1_buf.unsafe_store(mt * h_kv + hv, aux2_buf.unsafe_load(mt * 2 * h_kv + hv))
+                    tmp2_buf.unsafe_store(mt * h_kv + hv, aux2_buf.unsafe_load(mt * 2 * h_kv + h_kv + hv))
+
+            status = cpu_gdn_step_m_impl(
+                Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(qkv_buf)),
+                Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(aux_buf)),
+                Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(tmp1_buf)),
+                Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(tmp2_buf)),
+                Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=q_norm_w),
+                Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=k_norm_w),
+                Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=cos_or_rel),
+                k_cache,
+                k_cache_sc,
+                v_cache,
+                v_cache_sc,
+                attn_out,
+                Int32(m_tokens),
+                Int32(h_q),
+                Int32(h_kv),
+                Int32(dk),
+                Int32(dv),
+                Int32(sw_or_k),
+                Int32(rel_ext_or_ps),
+                Int32(kv_mode),
+                Int32(1) if update_cache else Int32(0),
+                step_eps,
+                Int32(eff_t),
+            )
+            if status != Int32(0):
+                break
+
+            status = _frontier_linear_m(
+                lin_fmt,
+                Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(attn_out)),
+                o_w,
+                o_sc,
+                o_sg,
+                res_buf,
+                m_tokens,
+                h,
+                val_dim,
+                pool_ptr,
+                eff_t,
+            )
+            if status != Int32(0):
+                break
+        else:
+            var q_dim = h_q * hd
+            var kv_dim = h_kv * hd
+            var qkv_dim = q_dim + 2 * kv_dim
+
+            # Support fused QKV (k_w == 0) or split Q/K/V (Inkling passes 2-3).
+            if k_w == 0 or v_w == 0:
+                status = _frontier_linear_m(
+                    lin_fmt, x_norm_immut, qkv_w, qkv_sc, qkv_sg, qkv_buf, m_tokens, qkv_dim, h, pool_ptr, eff_t
+                )
+                if status != Int32(0):
+                    break
+                # Separate Q [M, q_dim], K [M, kv_dim], V [M, kv_dim] into contiguous slices.
+                for mt in range(m_tokens):
+                    var src_q = qkv_buf.unsafe_offset(mt * qkv_dim)
+                    var dst_q = aux_buf.unsafe_offset(mt * q_dim)
+                    for i in range(q_dim):
+                        dst_q.unsafe_store(i, src_q.unsafe_load(i))
+            else:
+                status = _frontier_linear_m(
+                    lin_fmt, x_norm_immut, qkv_w, qkv_sc, qkv_sg, aux_buf, m_tokens, q_dim, h, pool_ptr, eff_t
+                )
+                if status != Int32(0):
+                    break
+                status = _frontier_linear_m(
+                    lin_fmt, x_norm_immut, k_w, k_sc, k_sg, tmp1_buf, m_tokens, kv_dim, h, pool_ptr, eff_t
+                )
+                if status == Int32(0):
+                    status = _frontier_linear_m(
+                        lin_fmt, x_norm_immut, v_w, v_sc, v_sg, tmp2_buf, m_tokens, kv_dim, h, pool_ptr, eff_t
+                    )
+                if status == Int32(0):
+                    for mt in range(m_tokens):
+                        var k_src = tmp1_buf.unsafe_offset(mt * kv_dim)
+                        var v_src = tmp2_buf.unsafe_offset(mt * kv_dim)
+                        var k_dst = qkv_buf.unsafe_offset(mt * qkv_dim + q_dim)
+                        var v_dst = qkv_buf.unsafe_offset(mt * qkv_dim + q_dim + kv_dim)
+                        for i in range(kv_dim):
+                            k_dst.unsafe_store(i, k_src.unsafe_load(i))
+                            v_dst.unsafe_store(i, v_src.unsafe_load(i))
+                if status != Int32(0):
+                    break
+
+            # Optional Q/K RMSNorm + RoPE (for standard Attn and QSA-Sparse, skipped for no-RoPE Inkling).
+            var has_qn = q_norm_w != 0
+            var has_kn = k_norm_w != 0
+            var apply_rope = (mixer_kind == FRONTIER_MIXER_ATTN or mixer_kind == FRONTIER_MIXER_QSA) and (
+                cos_or_rel != 0 and sin_or_sink != 0
+            )
+            var half_hd = hd >> 1
+
+            for mt in range(m_tokens):
+                var tok_pos = pos_start + mt
+                var slot_pos = tok_pos if tok_pos < max_seq else (tok_pos % max_seq)
+                var q_tok = aux_buf.unsafe_offset(mt * q_dim)
+                for qh in range(h_q):
+                    var qh_p = q_tok.unsafe_offset(qh * hd)
+                    if has_qn:
+                        _hrq_head_rmsnorm_inplace(
+                            qh_p, Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=q_norm_w), hd, step_eps
+                        )
+                    if apply_rope:
+                        _hrq_half_rope_inplace(
+                            qh_p,
+                            Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=cos_or_rel).unsafe_offset(
+                                slot_pos * half_hd
+                            ),
+                            Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=sin_or_sink).unsafe_offset(
+                                slot_pos * half_hd
+                            ),
+                            hd,
+                        )
+
+                var k_tok = qkv_buf.unsafe_offset(mt * qkv_dim + q_dim)
+                var v_tok = qkv_buf.unsafe_offset(mt * qkv_dim + q_dim + kv_dim)
+                for kvh in range(h_kv):
+                    var kh_p = k_tok.unsafe_offset(kvh * hd)
+                    if has_kn:
+                        _hrq_head_rmsnorm_inplace(
+                            kh_p, Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=k_norm_w), hd, step_eps
+                        )
+                    if apply_rope:
+                        _hrq_half_rope_inplace(
+                            kh_p,
+                            Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=cos_or_rel).unsafe_offset(
+                                slot_pos * half_hd
+                            ),
+                            Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=sin_or_sink).unsafe_offset(
+                                slot_pos * half_hd
+                            ),
+                            hd,
+                        )
+
+            # Optional 4-tap dynamic causal conv on K before KV store (Inkling mode).
+            if mixer_kind == FRONTIER_MIXER_INKLING and conv_ring != 0 and conv_taps != 0 and conv_pos != 0:
+                for mt in range(m_tokens):
+                    var src_k = qkv_buf.unsafe_offset(mt * qkv_dim + q_dim)
+                    var dst_k = tmp1_buf.unsafe_offset(mt * kv_dim)
+                    for i in range(kv_dim):
+                        dst_k.unsafe_store(i, src_k.unsafe_load(i))
+                status = cpu_inkling_dyn_conv4_impl(
+                    Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(tmp1_buf)),
+                    Pointer[Float32, MutAnyOrigin](unsafe_from_address=conv_ring),
+                    Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=conv_taps),
+                    Pointer[Int64, MutAnyOrigin](unsafe_from_address=conv_pos),
+                    0,
+                    0,
+                    tmp2_buf,
+                    Int32(m_tokens),
+                    Int32(h_kv),
+                    Int32(hd),
+                    Int32(1),
+                    Int32(1) if update_cache else Int32(0),
+                    Int32(1) if update_cache else Int32(0),
+                )
+                if status == Int32(0):
+                    for mt in range(m_tokens):
+                        var src_k = tmp2_buf.unsafe_offset(mt * kv_dim)
+                        var dst_k = qkv_buf.unsafe_offset(mt * qkv_dim + q_dim)
+                        for i in range(kv_dim):
+                            dst_k.unsafe_store(i, src_k.unsafe_load(i))
+                if status != Int32(0):
+                    break
+
+            # Write K and V into KV cache slots.
+            for mt in range(m_tokens):
+                var tok_pos = pos_start + mt
+                var slot_pos = tok_pos if tok_pos < max_seq else (tok_pos % max_seq)
+                var k_tok = qkv_buf.unsafe_offset(mt * qkv_dim + q_dim)
+                var v_tok = qkv_buf.unsafe_offset(mt * qkv_dim + q_dim + kv_dim)
+                for kvh in range(h_kv):
+                    var kv_slot = kvh * max_seq + slot_pos
+                    _kv_store_slot_f32(
+                        k_tok.unsafe_offset(kvh * hd), k_cache, k_cache_sc, kv_slot, hd, padded_hd, kv_mode
+                    )
+                    _kv_store_slot_f32(
+                        v_tok.unsafe_offset(kvh * hd), v_cache, v_cache_sc, kv_slot, hd, padded_hd, kv_mode
+                    )
+
+            # Dispatch attention kernel.
+            var eff_as = attn_scale if attn_scale > Float32(0.0) else (Float32(1.0) / sqrt(Float32(hd)))
+            if mixer_kind == FRONTIER_MIXER_INKLING:
+                var q_rel_addr_eff = 0
+                var gate_addr_eff = 0
+                if q_rel_w != 0 and aux_dim > 0:
+                    _fp32_linear_m(
+                        Int(x_norm), q_rel_w, Int(tmp1_buf), m_tokens, h_q * aux_dim, h, pool_ptr, eff_t
+                    )
+                    q_rel_addr_eff = Int(tmp1_buf)
+                if gate_w != 0:
+                    _fp32_linear_m(Int(x_norm), gate_w, Int(aux2_buf), m_tokens, q_dim, h, pool_ptr, eff_t)
+                    gate_addr_eff = Int(aux2_buf)
+
+                status = cpu_inkling_attn_m_impl(
+                    Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(aux_buf)),
+                    k_cache,
+                    k_cache_sc,
+                    v_cache,
+                    v_cache_sc,
+                    q_rel_addr_eff,
+                    cos_or_rel,
+                    sin_or_sink,
+                    gate_addr_eff,
+                    attn_out,
+                    Int32(m_tokens),
+                    Int32(h_q),
+                    Int32(h_kv),
+                    Int32(hd),
+                    Int32(aux_dim),
+                    Int32(pos_start),
+                    Int32(max_seq),
+                    Int32(sw_or_k),
+                    Int32(rel_ext_or_ps),
+                    Int32(rel_h_or_sinkb),
+                    Int32(kv_mode),
+                    eff_as,
+                    rel_scale,
+                    qk_clip,
+                    rel_clip,
+                    v_norm_eps,
+                    Int32(nfloor_or_locb),
+                    log_alpha,
+                    Int32(eff_t),
+                )
+                if status != Int32(0):
+                    break
+            elif mixer_kind == FRONTIER_MIXER_QSA:
+                _cpu_qsa_sparse_attn_m(
+                    Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(aux_buf)),
+                    k_cache,
+                    k_cache_sc,
+                    v_cache,
+                    v_cache_sc,
+                    q_rel_w,
+                    attn_out,
+                    m_tokens,
+                    h_q,
+                    h_kv,
+                    hd,
+                    pos_start,
+                    max_seq,
+                    rel_ext_or_ps,
+                    sw_or_k,
+                    rel_h_or_sinkb,
+                    nfloor_or_locb,
+                    kv_mode,
+                    eff_as,
+                )
+            else:
+                # Standard GQA causal attention via Inkling kernel with Inkling-specific features disabled.
+                status = cpu_inkling_attn_m_impl(
+                    Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(aux_buf)),
+                    k_cache,
+                    k_cache_sc,
+                    v_cache,
+                    v_cache_sc,
+                    0,
+                    0,
+                    0,
+                    0,
+                    attn_out,
+                    Int32(m_tokens),
+                    Int32(h_q),
+                    Int32(h_kv),
+                    Int32(hd),
+                    Int32(0),
+                    Int32(pos_start),
+                    Int32(max_seq),
+                    Int32(sw_or_k),
+                    Int32(0),
+                    Int32(0),
+                    Int32(kv_mode),
+                    eff_as,
+                    Float32(-1.0),
+                    Float32(0.0),
+                    Float32(0.0),
+                    Float32(0.0),
+                    Int32(0),
+                    Float32(0.0),
+                    Int32(eff_t),
+                )
+                if status != Int32(0):
+                    break
+
+            status = _frontier_linear_m(
+                lin_fmt,
+                Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(attn_out)),
+                o_w,
+                o_sc,
+                o_sg,
+                res_buf,
+                m_tokens,
+                h,
+                q_dim,
+                pool_ptr,
+                eff_t,
+            )
+            if status != Int32(0):
+                break
+
+        # 3. Residual add: x_in_out += res_buf.
+        var tot = m_tokens * h
+        var ri = 0
+        while ri + 8 <= tot:
+            x_in_out.unsafe_store[width=8](
+                ri, x_in_out.unsafe_load[width=8](ri) + res_buf.unsafe_load[width=8](ri)
+            )
+            ri += 8
+        while ri < tot:
+            x_in_out.unsafe_store(ri, x_in_out.unsafe_load(ri) + res_buf.unsafe_load(ri))
+            ri += 1
+
+        # 4. Post-attention RMSNorm -> x_norm.
+        if post_norm_w != 0:
+            cpu_rmsnorm_f32_fast(
+                Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(x_in_out)),
+                Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=post_norm_w),
+                x_norm,
+                m_tokens,
+                h,
+                step_eps,
+                Float32(0.0),
+            )
+        else:
+            for i in range(tot):
+                x_norm.unsafe_store(i, x_in_out.unsafe_load(i))
+
+        # 5. FFN step (Dense MLP or Grouped MoE) -> res_buf.
+        if ffn_kind == FRONTIER_FFN_MOE:
+            status = cpu_moe_route_and_ffn_m_impl(
+                x_norm_immut,
+                0,
+                ffn_rw,
+                ffn_rb,
+                ffn_gu_w,
+                ffn_gu_sc,
+                ffn_dn_w,
+                ffn_dn_sc,
+                ffn_gu_sg,
+                ffn_dn_sg,
+                ffn_sgu_w,
+                ffn_sgu_sc,
+                ffn_sdn_w,
+                ffn_sdn_sc,
+                ffn_gu_sg,
+                ffn_dn_sg,
+                ffn_sgate_w,
+                res_buf,
+                0,
+                0,
+                Int32(m_tokens),
+                Int32(h),
+                Int32(ffn_inter),
+                Int32(ffn_sh_inter),
+                Int32(ffn_n_exp),
+                Int32(ffn_top_k),
+                ffn_rmode,
+                ffn_renorm,
+                route_scale if route_scale != Float32(0.0) else Float32(1.0),
+                lin_fmt,
+                ffn_act,
+                g_cap,
+                u_cap,
+                Int32(eff_t),
+            )
+            if status != Int32(0):
+                break
+        else:
+            status = _frontier_linear_m(
+                lin_fmt, x_norm_immut, ffn_gu_w, ffn_gu_sc, ffn_gu_sg, gu_buf, m_tokens, 2 * ffn_inter, h, pool_ptr, eff_t
+            )
+            if status != Int32(0):
+                break
+            for m in range(m_tokens):
+                _apply_act_mul_row(
+                    gu_buf.unsafe_offset(m * 2 * ffn_inter),
+                    gu_buf.unsafe_offset(m * 2 * ffn_inter + ffn_inter),
+                    mid_buf.unsafe_offset(m * ffn_inter),
+                    ffn_inter,
+                    ffn_act,
+                    g_cap,
+                    u_cap,
+                )
+            status = _frontier_linear_m(
+                lin_fmt,
+                Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(mid_buf)),
+                ffn_dn_w,
+                ffn_dn_sc,
+                ffn_dn_sg,
+                res_buf,
+                m_tokens,
+                h,
+                ffn_inter,
+                pool_ptr,
+                eff_t,
+            )
+            if status != Int32(0):
+                break
+
+        # 6. Residual add: x_in_out += res_buf.
+        ri = 0
+        while ri + 8 <= tot:
+            x_in_out.unsafe_store[width=8](
+                ri, x_in_out.unsafe_load[width=8](ri) + res_buf.unsafe_load[width=8](ri)
+            )
+            ri += 8
+        while ri < tot:
+            x_in_out.unsafe_store(ri, x_in_out.unsafe_load(ri) + res_buf.unsafe_load(ri))
+            ri += 1
+
+    # Final RMSNorm + lm_head + optional logit softcap.
+    if status == Int32(0):
+        if final_norm_w_addr != 0:
+            cpu_rmsnorm_f32_fast(
+                Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(x_in_out)),
+                Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=final_norm_w_addr),
+                x_in_out,
+                m_tokens,
+                h,
+                rms_eps,
+                Float32(0.0),
+            )
+
+        if lm_fmt >= Int32(0) and lm_vocab > 0 and logits_out_addr != 0 and lm_packed_addr != 0:
+            var out_rows = 1 if last_only else m_tokens
+            var x_lm = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(x_in_out)).unsafe_offset(
+                (m_tokens - 1) * h if last_only else 0
+            )
+            var logits_m = Pointer[Float32, MutAnyOrigin](unsafe_from_address=logits_out_addr)
+            status = _frontier_linear_m(
+                lm_fmt,
+                x_lm,
+                lm_packed_addr,
+                lm_scales_addr,
+                lm_signs_addr,
+                logits_m,
+                out_rows,
+                lm_vocab,
+                h,
+                pool_ptr,
+                eff_t,
+            )
+            if status == Int32(0) and softcap > Float32(0.0):
+                var v_cap = SIMD[DType.float32, 8](softcap)
+                var v_inv = SIMD[DType.float32, 8](Float32(1.0) / softcap)
+                var n_log = out_rows * lm_vocab
+                var i = 0
+                while i + 8 <= n_log:
+                    logits_m.unsafe_store[width=8](i, v_cap * _tanh_8(logits_m.unsafe_load[width=8](i) * v_inv))
+                    i += 8
+                while i < n_log:
+                    logits_m.unsafe_store(i, softcap * _tanh_scalar(logits_m.unsafe_load(i) / softcap))
+                    i += 1
+
+    dealloc(tmp2_alloc^)
+    dealloc(tmp1_alloc^)
+    dealloc(mid_alloc^)
+    dealloc(gu_alloc^)
+    dealloc(attn_out_alloc^)
+    dealloc(aux2_alloc^)
+    dealloc(aux_alloc^)
+    dealloc(qkv_alloc^)
+    dealloc(res_alloc^)
+    dealloc(x_norm_alloc^)
+    dealloc(engram_alloc^)
+    return status
+
 

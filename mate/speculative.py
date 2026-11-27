@@ -8,7 +8,8 @@ from __future__ import annotations
 from array import array
 from collections import deque
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import heapq
 import json
 import math
 import threading
@@ -149,9 +150,18 @@ def _get_cache_max_len(kv_cache: Any) -> int | None:
 def _crop_kv_cache(kv_cache: Any, target_len: int) -> Any:
     if kv_cache is None:
         return None
+    cur_len = _get_cache_seq_len(kv_cache)
     crop_fn = getattr(kv_cache, "crop", None)
     if callable(crop_fn):
-        crop_fn(target_len)
+        if cur_len > 0 and target_len >= cur_len:
+            return kv_cache
+        try:
+            crop_fn(target_len)
+        except ValueError:
+            if cur_len > target_len:
+                crop_fn(-(cur_len - target_len))
+            else:
+                raise
         return kv_cache
     if isinstance(kv_cache, tuple):
         return tuple(
@@ -1881,22 +1891,31 @@ class FeatureSink(nn.Module):
 
 
 class DynamicDepthwiseConv2Tap(nn.Module):
-    """Block-local causal 2-tap dynamic depthwise convolution for DFlash 2.
+    """Block-local causal 2-tap grouped dynamic depthwise convolution for DFlash 2.
 
     Computes Conv_k(x)_t = k_{t,0} * x_t + k_{t,1} * x_{t-1}, where position 0 reads the
-    anchor/last verified state and (k_{t,0}, k_{t,1}) are predicted linearly from x_t.
+    anchor/last verified state and (k_{t,0}, k_{t,1}) are predicted linearly per channel
+    group (group_size=16 for DFlash2 checkpoints, group_size=1 for per-channel depthwise).
     """
 
-    def __init__(self, hidden_size: int) -> None:
+    def __init__(self, hidden_size: int, group_size: int = 1) -> None:
         super().__init__()
         if hidden_size < 1:
             raise ValueError(f"hidden_size must be >= 1, got {hidden_size}")
+        if group_size < 1:
+            raise ValueError(f"group_size must be >= 1, got {group_size}")
+        if hidden_size % group_size != 0:
+            raise ValueError(
+                f"hidden_size ({hidden_size}) must be divisible by group_size ({group_size})"
+            )
         self.hidden_size = int(hidden_size)
-        self.gate_proj = nn.Linear(self.hidden_size, self.hidden_size * 2, bias=True)
+        self.group_size = int(group_size)
+        self.num_groups = self.hidden_size // self.group_size
+        self.gate_proj = nn.Linear(self.hidden_size, self.num_groups * 2, bias=True)
         with torch.no_grad():
             nn.init.normal_(self.gate_proj.weight, mean=0.0, std=0.02)
-            self.gate_proj.bias[: self.hidden_size].fill_(1.0)
-            self.gate_proj.bias[self.hidden_size :].zero_()
+            self.gate_proj.bias[: self.num_groups].fill_(1.0)
+            self.gate_proj.bias[self.num_groups :].zero_()
 
     def forward(
         self,
@@ -1929,16 +1948,115 @@ class DynamicDepthwiseConv2Tap(nn.Module):
         else:
             x_prev = torch.cat([prev0, inp[:, :-1, :]], dim=1)
 
-        out = k0 * inp + k1 * x_prev
+        if self.group_size == 1:
+            out = k0 * inp + k1 * x_prev
+        else:
+            ng = self.num_groups
+            gs = self.group_size
+            inp_g = inp.view(b, t, ng, gs)
+            prev_g = x_prev.view(b, t, ng, gs)
+            out = (k0.unsqueeze(-1) * inp_g + k1.unsqueeze(-1) * prev_g).reshape(b, t, h)
         return out.squeeze(0) if unbatched else out
 
 
+@dataclass(slots=True)
+class SpeculativeTree:
+    """Topological multi-branch speculative verify tree with causal ancestor masks."""
+
+    token_ids: list[int]
+    parent_indices: list[int]
+    depths: list[int]
+    scores: list[float]
+    children: list[list[int]]
+    ancestor_mask: torch.Tensor
+    strict_ancestor_mask: torch.Tensor
+    node_dists: list[_DraftDistribution | None] = field(default_factory=list)
+
+    @property
+    def num_nodes(self) -> int:
+        return len(self.token_ids)
+
+    @property
+    def num_draft_nodes(self) -> int:
+        return max(0, len(self.token_ids) - 1)
+
+    @property
+    def max_depth(self) -> int:
+        return max(self.depths) if self.depths else 0
+
+    def parent_tensor(self, device: torch.device | None = None) -> torch.Tensor:
+        return torch.tensor(self.parent_indices, dtype=torch.int32, device=device)
+
+    def token_tensor(self, device: torch.device | None = None) -> torch.Tensor:
+        return torch.tensor([self.token_ids], dtype=torch.long, device=device)
+
+    def path_to_node(self, node_idx: int) -> list[int]:
+        path: list[int] = []
+        cur = int(node_idx)
+        while cur >= 0:
+            path.append(cur)
+            cur = self.parent_indices[cur]
+        path.reverse()
+        return path
+
+    @classmethod
+    def from_chain(
+        cls,
+        anchor_tok: int,
+        draft_tokens: Sequence[int],
+        draft_dists: Sequence[_DraftDistribution | None] | None = None,
+        device: torch.device | None = None,
+    ) -> SpeculativeTree:
+        toks = [int(anchor_tok)] + [int(t) for t in draft_tokens]
+        n = len(toks)
+        parents = [-1] + list(range(n - 1))
+        depths = list(range(n))
+        scores = [0.0] * n
+        children: list[list[int]] = [[i + 1] if i + 1 < n else [] for i in range(n)]
+        anc, sanc = _build_tree_ancestor_masks(parents, device=device)
+        dists: list[_DraftDistribution | None] = [None]
+        if draft_dists is not None:
+            dists.extend(list(draft_dists))
+        else:
+            dists.extend([None] * (n - 1))
+        return cls(
+            token_ids=toks,
+            parent_indices=parents,
+            depths=depths,
+            scores=scores,
+            children=children,
+            ancestor_mask=anc,
+            strict_ancestor_mask=sanc,
+            node_dists=dists,
+        )
+
+
+def _build_tree_ancestor_masks(
+    parent_indices: Sequence[int],
+    device: torch.device | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build [N, N] inclusive and strict boolean ancestor masks for a topological tree."""
+    n = len(parent_indices)
+    anc = torch.zeros((n, n), dtype=torch.bool, device=device)
+    sanc = torch.zeros((n, n), dtype=torch.bool, device=device)
+    for i in range(n):
+        anc[i, i] = True
+        p = int(parent_indices[i])
+        while p >= 0:
+            anc[i, p] = True
+            sanc[i, p] = True
+            p = int(parent_indices[p])
+    return anc, sanc
+
+
 class BilinearPathSelector(nn.Module):
-    """Low-rank top-K pairwise transition scorer and DP/greedy path selector for DFlash 2.
+    """Low-rank top-K pairwise transition scorer, DP/Markov sampler, and subtree extractor.
 
     Scores candidate token pairs in parallel over [L - 1, K, K]:
       S_t(a, b) = U_t(b) + <A(a) * H(h_t), B(b)>
-    and runs an exact DP (or greedy) walk over the [K, K] tables to pick a coherent sequence.
+    Supports exact Viterbi DP, exact Markov sequential sampling over top-K candidates
+    (returning exact proposal probabilities q_d for lossless T > 0 verification), and
+    zero-extra-FLOP Top-K candidate subtree extraction.
     """
 
     def __init__(
@@ -2014,6 +2132,26 @@ class BilinearPathSelector(nn.Module):
         pair_scores = top_unary[1:].unsqueeze(1) + bilinear
         return top_ids, top_unary, pair_scores
 
+    def _compute_init_scores(
+        self,
+        top_ids: torch.Tensor,
+        top_unary: torch.Tensor,
+        hidden_states: torch.Tensor,
+        anchor_id: int | None,
+    ) -> torch.Tensor:
+        hs = hidden_states[0] if hidden_states.ndim == 3 else hidden_states
+        init_scores = top_unary[0]
+        if anchor_id is not None and 0 <= int(anchor_id) < self.vocab_size:
+            dev = self.proj_a.weight.device
+            a0 = self.proj_a(torch.tensor([int(anchor_id)], dtype=torch.long, device=dev)).to(torch.float32)
+            h0 = self.proj_h(hs[:1].to(device=self.proj_h.weight.device, dtype=self.proj_h.weight.dtype)).to(
+                device=dev, dtype=torch.float32
+            )
+            b0 = self.proj_b(top_ids[0].to(device=dev)).to(torch.float32)
+            anc_bonus = torch.matmul(a0 * h0, b0.transpose(-1, -2)).squeeze(0).to(device=init_scores.device)
+            init_scores = init_scores + anc_bonus
+        return init_scores
+
     def select(
         self,
         logits: torch.Tensor,
@@ -2038,17 +2176,7 @@ class BilinearPathSelector(nn.Module):
             empty_ids = torch.empty((0,), dtype=torch.long, device=top_ids.device)
             return empty_ids, pair_scores, torch.zeros((), dtype=torch.float32, device=top_ids.device)
 
-        hs = hidden_states[0] if hidden_states.ndim == 3 else hidden_states
-        init_scores = top_unary[0]  # [K]
-        if anchor_id is not None and 0 <= int(anchor_id) < self.vocab_size:
-            dev = self.proj_a.weight.device
-            a0 = self.proj_a(torch.tensor([int(anchor_id)], dtype=torch.long, device=dev)).to(torch.float32)  # [1, r]
-            h0 = self.proj_h(hs[:1].to(device=self.proj_h.weight.device, dtype=self.proj_h.weight.dtype)).to(
-                device=dev, dtype=torch.float32
-            )  # [1, r]
-            b0 = self.proj_b(top_ids[0].to(device=dev)).to(torch.float32)  # [K, r]
-            anc_bonus = torch.matmul(a0 * h0, b0.transpose(-1, -2)).squeeze(0).to(device=init_scores.device)
-            init_scores = init_scores + anc_bonus
+        init_scores = self._compute_init_scores(top_ids, top_unary, hidden_states, anchor_id)
 
         if seq_len == 1:
             best_idx = torch.argmax(init_scores)
@@ -2066,7 +2194,6 @@ class BilinearPathSelector(nn.Module):
                 chosen.append(top_ids[t + 1, cur_k])
             return torch.stack(chosen, dim=0), pair_scores, total
 
-        # Exact Viterbi DP over [L - 1, K, K] transition tables.
         dp = init_scores  # [K]
         backptrs: list[torch.Tensor] = []
         for t in range(seq_len - 1):
@@ -2087,6 +2214,188 @@ class BilinearPathSelector(nn.Module):
         pos_t = torch.arange(seq_len, device=top_ids.device, dtype=torch.long)
         selected_ids = top_ids[pos_t, idx_t]
         return selected_ids, pair_scores, best_score
+
+    def sample_markov(
+        self,
+        logits: torch.Tensor,
+        hidden_states: torch.Tensor,
+        *,
+        anchor_id: int | None = None,
+        candidate_vocab_ids: torch.Tensor | None = None,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        rng: torch.Generator | None = None,
+    ) -> tuple[list[int], torch.Tensor, torch.Tensor, list[float], list[float]]:
+        """Exact sequential Markov sampling over the top-K candidate tables.
+
+        At step 0, samples y_0 from q_0 = softmax(init_scores / T) over top_ids[0].
+        At step t >= 1, samples y_t from q_t(. | y_{t-1}) = softmax(pair_scores[t-1, idx_{t-1}] / T)
+        over top_ids[t]. Returns:
+          (sampled_ids, step_q_probs [L, K], top_ids [L, K], chosen_q_probs, step_confidences).
+        """
+        top_ids, top_unary, pair_scores = self.score_transitions(
+            logits, hidden_states, candidate_vocab_ids=candidate_vocab_ids
+        )
+        seq_len, k = int(top_ids.shape[0]), int(top_ids.shape[1])
+        if seq_len == 0:
+            empty_q = torch.empty((0, k), dtype=torch.float32, device=top_ids.device)
+            return [], empty_q, top_ids, [], []
+
+        init_scores = self._compute_init_scores(top_ids, top_unary, hidden_states, anchor_id)
+        sampled_ids: list[int] = []
+        step_q_rows: list[torch.Tensor] = []
+        chosen_q: list[float] = []
+        confidences: list[float] = []
+
+        temp = float(temperature)
+        if temp <= 0.0:
+            cur_k = int(torch.argmax(init_scores).item())
+            q0 = F.softmax(init_scores, dim=-1)
+            for t in range(seq_len):
+                if t == 0:
+                    q_row = q0
+                    idx_t = cur_k
+                else:
+                    row = pair_scores[t - 1, cur_k]
+                    q_row = F.softmax(row, dim=-1)
+                    idx_t = int(torch.argmax(row).item())
+                    cur_k = idx_t
+                sampled_ids.append(int(top_ids[t, idx_t].item()))
+                step_q_rows.append(q_row)
+                chosen_q.append(1.0)
+                confidences.append(float(q_row[idx_t].item()))
+            return sampled_ids, torch.stack(step_q_rows, dim=0), top_ids, chosen_q, confidences
+
+        cur_k = 0
+        for t in range(seq_len):
+            scores_t = init_scores if t == 0 else pair_scores[t - 1, cur_k]
+            q_row = _logits_to_probs(scores_t, temperature=temp, top_p=top_p)
+            idx_t = _sample_from_probs(q_row, rng=rng)
+            cur_k = idx_t
+            tid = int(top_ids[t, idx_t].item())
+            sampled_ids.append(tid)
+            step_q_rows.append(q_row)
+            chosen_q.append(float(q_row[idx_t].item()))
+            confidences.append(float(q_row.max().item()))
+
+        return sampled_ids, torch.stack(step_q_rows, dim=0), top_ids, chosen_q, confidences
+
+    def extract_candidate_subtree(
+        self,
+        logits: torch.Tensor,
+        hidden_states: torch.Tensor,
+        *,
+        anchor_id: int,
+        candidate_vocab_ids: torch.Tensor | None = None,
+        max_nodes: int = 8,
+        branch_factor: int = 2,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+    ) -> SpeculativeTree:
+        """Build a multi-branch speculative verify tree from already-computed bilinear scores.
+
+        Uses zero extra drafter forward passes. Every parent's children carry distinct token IDs
+        and nodes are emitted in topological order (parent_indices[i] < i).
+        """
+        top_ids, top_unary, pair_scores = self.score_transitions(
+            logits, hidden_states, candidate_vocab_ids=candidate_vocab_ids
+        )
+        seq_len, k = int(top_ids.shape[0]), int(top_ids.shape[1])
+        node_cap = max(1, int(max_nodes))
+        bf = max(1, min(int(branch_factor), k))
+        dev = top_ids.device
+
+        token_ids: list[int] = [int(anchor_id)]
+        parent_indices: list[int] = [-1]
+        depths: list[int] = [0]
+        scores: list[float] = [0.0]
+        children: list[list[int]] = [[]]
+        node_dists: list[_DraftDistribution | None] = [None]
+
+        if seq_len == 0 or node_cap <= 1:
+            anc, sanc = _build_tree_ancestor_masks(parent_indices, device=dev)
+            return SpeculativeTree(
+                token_ids=token_ids,
+                parent_indices=parent_indices,
+                depths=depths,
+                scores=scores,
+                children=children,
+                ancestor_mask=anc,
+                strict_ancestor_mask=sanc,
+                node_dists=node_dists,
+            )
+
+        init_scores = self._compute_init_scores(top_ids, top_unary, hidden_states, anchor_id)
+        init_scores_cpu = init_scores.detach().cpu().tolist()
+        top_ids_cpu = top_ids.detach().cpu().tolist()
+        pair_scores_cpu = pair_scores.detach().cpu().tolist() if seq_len > 1 else []
+
+        # Heap items: (-cum_score, tie_breaker, parent_node, depth, cand_k_idx, tok_id)
+        frontier: list[tuple[float, int, int, int, int, int]] = []
+        tie = 0
+        order0 = sorted(range(k), key=lambda j: init_scores_cpu[j], reverse=True)
+        seen_root: set[int] = set()
+        pushed0 = 0
+        for j in order0:
+            tid = int(top_ids_cpu[0][j])
+            if tid in seen_root:
+                continue
+            seen_root.add(tid)
+            heapq.heappush(frontier, (-float(init_scores_cpu[j]), tie, 0, 1, j, tid))
+            tie += 1
+            pushed0 += 1
+            if pushed0 >= bf:
+                break
+
+        sibling_seen: dict[int, set[int]] = {0: set()}
+
+        while frontier and len(token_ids) < node_cap:
+            neg_sc, _, parent_node, depth, cand_k, tid = heapq.heappop(frontier)
+            ps = sibling_seen.setdefault(parent_node, set())
+            if tid in ps:
+                continue
+            ps.add(tid)
+
+            node_idx = len(token_ids)
+            cum_sc = -neg_sc
+            token_ids.append(tid)
+            parent_indices.append(parent_node)
+            depths.append(depth)
+            scores.append(cum_sc)
+            children.append([])
+            children[parent_node].append(node_idx)
+            # Deterministic subtree candidate -> point mass yields exact maximal lossless tree verify.
+            node_dists.append(_DraftDistribution(token_id=tid, prob_of_token=1.0, is_point_mass=True))
+
+            if depth < seq_len and len(token_ids) < node_cap:
+                row = pair_scores_cpu[depth - 1][cand_k]
+                order_next = sorted(range(k), key=lambda j: row[j], reverse=True)
+                seen_ch: set[int] = set()
+                pushed = 0
+                for j in order_next:
+                    nxt_tid = int(top_ids_cpu[depth][j])
+                    if nxt_tid in seen_ch:
+                        continue
+                    seen_ch.add(nxt_tid)
+                    nxt_score = cum_sc + float(row[j])
+                    heapq.heappush(frontier, (-nxt_score, tie, node_idx, depth + 1, j, nxt_tid))
+                    tie += 1
+                    pushed += 1
+                    if pushed >= bf:
+                        break
+
+        _ = (temperature, top_p)
+        anc, sanc = _build_tree_ancestor_masks(parent_indices, device=dev)
+        return SpeculativeTree(
+            token_ids=token_ids,
+            parent_indices=parent_indices,
+            depths=depths,
+            scores=scores,
+            children=children,
+            ancestor_mask=anc,
+            strict_ancestor_mask=sanc,
+            node_dists=node_dists,
+        )
 
     def forward(
         self,
@@ -2116,7 +2425,8 @@ class DFlash2Config:
     num_attention_heads: int = 8
     num_key_value_heads: int | None = None
     intermediate_size: int | None = None
-    block_size: int = 4  # B in {2, 4, 8}; defaults to 4 for quantized targets
+    block_size: int = 4  # B in {2, 4, 6, 8, 16}; defaults to 4 for quantized targets
+    conv_group_size: int = 16
     target_layer_ids: tuple[int, ...] = (0, -1)
     window_size: int = 2048
     bilinear_rank: int = 256
@@ -2133,8 +2443,10 @@ class DFlash2Config:
             raise ValueError(f"vocab_size must be >= 1, got {self.vocab_size}")
         if self.num_layers < 1:
             raise ValueError(f"num_layers must be >= 1, got {self.num_layers}")
-        if self.block_size not in (2, 4, 8):
-            raise ValueError(f"block_size must be in (2, 4, 8), got {self.block_size}")
+        if self.block_size not in (2, 4, 6, 8, 16):
+            raise ValueError(f"block_size must be in (2, 4, 6, 8, 16), got {self.block_size}")
+        if self.conv_group_size < 1:
+            raise ValueError(f"conv_group_size must be >= 1, got {self.conv_group_size}")
         if self.hidden_size % self.num_attention_heads != 0:
             raise ValueError(
                 f"hidden_size ({self.hidden_size}) must be divisible by num_attention_heads ({self.num_attention_heads})"
@@ -2157,9 +2469,15 @@ class DFlash2Config:
     def resolved_intermediate_size(self) -> int:
         return self.hidden_size * 2 if self.intermediate_size is None else self.intermediate_size
 
+    @property
+    def resolved_conv_group_size(self) -> int:
+        if self.hidden_size % self.conv_group_size == 0:
+            return self.conv_group_size
+        return math.gcd(self.hidden_size, self.conv_group_size)
+
 
 class DFlash2DraftBlock(nn.Module):
-    """Lightweight DFlash 2 block with 2-tap dynamic depthwise convs and sliding-window context KV."""
+    """Lightweight DFlash 2 block with grouped 2-tap dynamic convs and sliding-window context KV."""
 
     def __init__(self, config: DFlash2Config) -> None:
         super().__init__()
@@ -2168,15 +2486,17 @@ class DFlash2DraftBlock(nn.Module):
         n_kv = config.resolved_kv_heads
         head_dim = h // n_heads
         inter = config.resolved_intermediate_size
+        conv_gs = config.resolved_conv_group_size
 
         self.hidden_size = h
         self.num_heads = n_heads
         self.num_kv_heads = n_kv
         self.head_dim = head_dim
+        self.conv_group_size = conv_gs
         self.rms_eps = float(config.rms_eps)
         self.qwen35_norm = bool(config.qwen35_norm)
 
-        self.conv_pre_attn = DynamicDepthwiseConv2Tap(h)
+        self.conv_pre_attn = DynamicDepthwiseConv2Tap(h, group_size=conv_gs)
         norm_init = torch.zeros(h) if config.qwen35_norm else torch.ones(h)
         self.input_norm_weight = nn.Parameter(norm_init.clone())
 
@@ -2184,14 +2504,14 @@ class DFlash2DraftBlock(nn.Module):
         self.k_proj = nn.Linear(h, n_kv * head_dim, bias=False)
         self.v_proj = nn.Linear(h, n_kv * head_dim, bias=False)
         self.o_proj = nn.Linear(n_heads * head_dim, h, bias=False)
-        self.conv_post_attn = DynamicDepthwiseConv2Tap(h)
+        self.conv_post_attn = DynamicDepthwiseConv2Tap(h, group_size=conv_gs)
 
         self.post_attn_norm_weight = nn.Parameter(norm_init.clone())
-        self.conv_pre_mlp = DynamicDepthwiseConv2Tap(h)
+        self.conv_pre_mlp = DynamicDepthwiseConv2Tap(h, group_size=conv_gs)
         self.gate_proj = nn.Linear(h, inter, bias=False)
         self.up_proj = nn.Linear(h, inter, bias=False)
         self.down_proj = nn.Linear(inter, h, bias=False)
-        self.conv_post_mlp = DynamicDepthwiseConv2Tap(h)
+        self.conv_post_mlp = DynamicDepthwiseConv2Tap(h, group_size=conv_gs)
 
         self.kv_ring = _SlidingWindowKVRing(window_size=config.window_size)
 
@@ -2393,13 +2713,6 @@ class DFlash2Drafter(nn.Module):
         strict: bool = False,
     ) -> DFlash2Drafter:
         """Construct a DFlash2Drafter and load weights from a state_dict."""
-        drafter = cls.from_random_init(
-            config,
-            model=model,
-            embed_tokens=embed_tokens,
-            lm_head=lm_head,
-            fr_spec_head=fr_spec_head,
-        )
         cleaned: dict[str, torch.Tensor] = {}
         for raw_k, v in state_dict.items():
             k = raw_k
@@ -2408,6 +2721,42 @@ class DFlash2Drafter(nn.Module):
                     k = k[len(prefix) :]
                     break
             cleaned[k] = v
+
+        eff_cfg = config
+        conv_w = cleaned.get("blocks.0.conv_pre_attn.gate_proj.weight")
+        if isinstance(conv_w, torch.Tensor) and conv_w.ndim == 2:
+            out_dim = int(conv_w.shape[0])
+            if out_dim >= 2 and out_dim % 2 == 0:
+                n_groups = out_dim // 2
+                if n_groups > 0 and config.hidden_size % n_groups == 0:
+                    inferred_gs = config.hidden_size // n_groups
+                    if inferred_gs != config.resolved_conv_group_size:
+                        eff_cfg = DFlash2Config(
+                            hidden_size=config.hidden_size,
+                            vocab_size=config.vocab_size,
+                            num_layers=config.num_layers,
+                            num_attention_heads=config.num_attention_heads,
+                            num_key_value_heads=config.num_key_value_heads,
+                            intermediate_size=config.intermediate_size,
+                            block_size=config.block_size,
+                            conv_group_size=inferred_gs,
+                            target_layer_ids=config.target_layer_ids,
+                            window_size=config.window_size,
+                            bilinear_rank=config.bilinear_rank,
+                            bilinear_top_k=config.bilinear_top_k,
+                            mask_token_id=config.mask_token_id,
+                            rms_eps=config.rms_eps,
+                            qwen35_norm=config.qwen35_norm,
+                            valid_vocab_size=config.valid_vocab_size,
+                        )
+
+        drafter = cls.from_random_init(
+            eff_cfg,
+            model=model,
+            embed_tokens=embed_tokens,
+            lm_head=lm_head,
+            fr_spec_head=fr_spec_head,
+        )
         drafter.load_state_dict(cleaned, strict=strict)
         return drafter.eval()
 
@@ -2515,6 +2864,148 @@ class DFlash2Drafter(nn.Module):
         logits, top_ids = self._project_logits(draft_h)
         return draft_h, logits, top_ids
 
+    def propose_markov(
+        self,
+        anchor_tok: int,
+        target_features: Any = None,
+        k: int | None = None,
+        *,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        conf_threshold: float = 0.0,
+        min_drafts: int = 1,
+        rng: torch.Generator | None = None,
+    ) -> tuple[list[int], list[_DraftDistribution], list[float]]:
+        """Run ONE parallel block forward pass + exact top-K Markov sequential sampling.
+
+        Returns (draft_ids, draft_dists, confidences) where each _DraftDistribution carries
+        the exact conditional proposal probabilities q_d(. | y_{<t}) over the top-K candidates
+        so T > 0 Leviathan/Chen rejection sampling is 100% lossless.
+        """
+        if target_features is not None:
+            self.ingest_target_features(target_features)
+
+        draft_k = (self.config.block_size - 1) if k is None else int(k)
+        if draft_k <= 0:
+            self._last_proposed_k = 0
+            return [], [], []
+
+        with torch.no_grad():
+            draft_h, logits, top_ids = self._forward_block(anchor_tok, draft_k)
+            if self.path_selector is not None:
+                draft_ids, step_q, step_cands, chosen_q, confs = self.path_selector.sample_markov(
+                    logits,
+                    draft_h,
+                    anchor_id=int(anchor_tok),
+                    candidate_vocab_ids=top_ids,
+                    temperature=temperature,
+                    top_p=top_p,
+                    rng=rng,
+                )
+                dists: list[_DraftDistribution] = []
+                for i, tid in enumerate(draft_ids):
+                    if temperature <= 0.0:
+                        dists.append(_DraftDistribution(token_id=tid, prob_of_token=1.0, is_point_mass=True))
+                    else:
+                        dists.append(
+                            _DraftDistribution(
+                                token_id=tid,
+                                prob_of_token=float(chosen_q[i]),
+                                sub_probs=step_q[i],
+                                top_token_ids=step_cands[i],
+                            )
+                        )
+            else:
+                draft_ids = []
+                dists = []
+                confs = []
+                for i in range(draft_k):
+                    if temperature <= 0.0:
+                        p_row = F.softmax(logits[i].to(dtype=torch.float32), dim=-1)
+                        local_idx = int(torch.argmax(p_row).item())
+                        tid = int(top_ids[local_idx].item()) if top_ids is not None else local_idx
+                        draft_ids.append(tid)
+                        dists.append(_DraftDistribution(token_id=tid, prob_of_token=1.0, is_point_mass=True))
+                        confs.append(float(p_row[local_idx].item()))
+                    else:
+                        p_row = _logits_to_probs(logits[i], temperature=temperature, top_p=top_p)
+                        local_idx = _sample_from_probs(p_row, rng=rng)
+                        tid = int(top_ids[local_idx].item()) if top_ids is not None else local_idx
+                        draft_ids.append(tid)
+                        if self.fr_spec_head is not None:
+                            dists.append(
+                                _DraftDistribution(
+                                    token_id=tid,
+                                    prob_of_token=float(p_row[local_idx].item()),
+                                    sub_probs=p_row,
+                                    top_token_ids=self.fr_spec_head.top_token_ids,
+                                    fr_spec_head=self.fr_spec_head,
+                                )
+                            )
+                        else:
+                            dists.append(
+                                _DraftDistribution(
+                                    token_id=tid,
+                                    prob_of_token=float(p_row[tid].item()),
+                                    full_probs=p_row,
+                                )
+                            )
+                        confs.append(float(p_row.max().item()))
+
+        if conf_threshold > 0.0 and draft_ids:
+            keep_n = truncate_by_confidence(
+                draft_ids, confs, conf_threshold=conf_threshold, min_drafts=min_drafts
+            )
+            draft_ids = draft_ids[:keep_n]
+            dists = dists[:keep_n]
+            confs = confs[:keep_n]
+
+        self._last_proposed_k = len(draft_ids)
+        return draft_ids, dists, confs
+
+    def propose_tree(
+        self,
+        anchor_tok: int,
+        target_features: Any = None,
+        k: int | None = None,
+        *,
+        max_nodes: int = 8,
+        branch_factor: int = 2,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+    ) -> SpeculativeTree:
+        """Build a Top-K candidate verify tree from ONE parallel pass with zero extra drafter FLOPs."""
+        if target_features is not None:
+            self.ingest_target_features(target_features)
+
+        draft_k = (self.config.block_size - 1) if k is None else int(k)
+        dev = self.final_norm_weight.device
+        if draft_k <= 0 or max_nodes <= 1:
+            self._last_proposed_k = 0
+            return SpeculativeTree.from_chain(anchor_tok, [], device=dev)
+
+        with torch.no_grad():
+            draft_h, logits, top_ids = self._forward_block(anchor_tok, draft_k)
+            if self.path_selector is not None:
+                tree = self.path_selector.extract_candidate_subtree(
+                    logits,
+                    draft_h,
+                    anchor_id=int(anchor_tok),
+                    candidate_vocab_ids=top_ids,
+                    max_nodes=max_nodes,
+                    branch_factor=branch_factor,
+                    temperature=temperature,
+                    top_p=top_p,
+                )
+            else:
+                idx = torch.argmax(logits.to(dtype=torch.float32), dim=-1)
+                mapped = top_ids[idx] if top_ids is not None else idx
+                toks = [int(t) for t in mapped.tolist()][: max(0, max_nodes - 1)]
+                tree = SpeculativeTree.from_chain(anchor_tok, toks, device=dev)
+
+        self._last_proposed_k = tree.num_draft_nodes
+        return tree
+
     def propose(
         self,
         anchor_tok: int,
@@ -2531,9 +3022,9 @@ class DFlash2Drafter(nn.Module):
             self.ingest_target_features(target_features)
 
         draft_k = (self.config.block_size - 1) if k is None else int(k)
+        v_out = self.fr_spec_head.shortlist_size if self.fr_spec_head is not None else self.config.vocab_size
         if draft_k <= 0:
             self._last_proposed_k = 0
-            v_out = self.fr_spec_head.shortlist_size if self.fr_spec_head is not None else self.config.vocab_size
             return [], torch.empty((0, v_out), dtype=torch.float32, device=self.final_norm_weight.device)
 
         with torch.no_grad():
@@ -2554,6 +3045,27 @@ class DFlash2Drafter(nn.Module):
                     idx = torch.argmax(logits.to(dtype=torch.float32), dim=-1)
                     mapped = top_ids[idx] if top_ids is not None else idx
                     draft_ids = [int(t) for t in mapped.tolist()]
+            elif use_path_selector and self.path_selector is not None:
+                draft_ids, step_q, step_cands, _, _ = self.path_selector.sample_markov(
+                    logits,
+                    draft_h,
+                    anchor_id=int(anchor_tok),
+                    candidate_vocab_ids=top_ids,
+                    temperature=temperature,
+                    top_p=top_p,
+                    rng=rng,
+                )
+                draft_probs = torch.zeros((draft_k, v_out), dtype=torch.float32, device=logits.device)
+                for i in range(draft_k):
+                    if self.fr_spec_head is not None:
+                        sub_idx = self.fr_spec_head._full_to_sub.to(device=logits.device)[
+                            step_cands[i].clamp(0, self.fr_spec_head.full_vocab_size - 1)
+                        ]
+                        valid = sub_idx >= 0
+                        if bool(valid.any().item()):
+                            draft_probs[i].index_copy_(0, sub_idx[valid], step_q[i][valid])
+                    else:
+                        draft_probs[i].index_copy_(0, step_cands[i], step_q[i])
             else:
                 prob_rows = [
                     _logits_to_probs(logits[i], temperature=temperature, top_p=top_p) for i in range(draft_k)
@@ -2579,6 +3091,17 @@ class DFlash2Drafter(nn.Module):
         rng: torch.Generator | None = None,
     ) -> tuple[list[int], list[_DraftDistribution]]:
         """Propose draft tokens with _DraftDistribution objects for SpeculativeDecoder."""
+        if temperature > 0.0 and use_path_selector and self.path_selector is not None:
+            draft_ids, dists, _ = self.propose_markov(
+                anchor_tok=last_token_id,
+                target_features=target_features,
+                k=k,
+                temperature=temperature,
+                top_p=top_p,
+                rng=rng,
+            )
+            return draft_ids, dists
+
         draft_ids, draft_probs = self.propose(
             anchor_tok=last_token_id,
             target_features=target_features,
@@ -2588,7 +3111,7 @@ class DFlash2Drafter(nn.Module):
             use_path_selector=use_path_selector,
             rng=rng,
         )
-        dists: list[_DraftDistribution] = []
+        dists = []
         for i, tid in enumerate(draft_ids):
             if temperature <= 0.0:
                 dists.append(_DraftDistribution(token_id=tid, prob_of_token=1.0, is_point_mass=True))
@@ -5135,27 +5658,2929 @@ class SpeculativeEngineDriver:
         }
 
 
+# ---------------------------------------------------------------------------
+# Wave C2: Lossless Speculator Trifecta, Exact Verifiers, Rollback Hooks,
+# Adaptive-M Controller, and 3-Tier UnifiedSpeculatorRouter
+# ---------------------------------------------------------------------------
+
+
+def truncate_by_confidence(
+    draft_tokens: Sequence[int],
+    confidences: Sequence[float],
+    *,
+    conf_threshold: float = 0.0,
+    min_drafts: int = 1,
+    max_drafts: int | None = None,
+) -> int:
+    """Return confident draft prefix length where prod(conf_i) >= conf_threshold.
+
+    Truncation only shortens the speculative draft length and never alters verification
+    acceptance criteria, preserving exact target output distributions.
+    """
+    n = len(draft_tokens)
+    if n == 0:
+        return 0
+    cap = n if max_drafts is None else min(n, max(0, int(max_drafts)))
+    if cap == 0:
+        return 0
+    thresh = float(conf_threshold)
+    if thresh <= 0.0:
+        return cap
+    min_k = min(cap, max(0, int(min_drafts)))
+    prod = 1.0
+    keep = 0
+    for i in range(cap):
+        c = float(confidences[i]) if i < len(confidences) else 1.0
+        c = min(1.0, max(0.0, c))
+        prod *= c
+        if prod >= thresh or (i + 1) <= min_k:
+            keep = i + 1
+        else:
+            break
+    return max(min_k, keep)
+
+
+@dataclass(slots=True)
+class LosslessVerifyResult:
+    """Result of strictly lossless chain or tree speculative verification."""
+
+    accepted_tokens: list[int]
+    next_token: int
+    accepted_path_indices: list[int]
+    n_accepted: int
+    emitted_tokens: list[int]
+
+
+def lossless_verify_chain(
+    target_logits: torch.Tensor,
+    draft_tokens: Sequence[int],
+    draft_dists: Sequence[_DraftDistribution | None] | None = None,
+    *,
+    temperature: float = 0.0,
+    top_p: float = 1.0,
+    valid_vocab_size: int | None = None,
+    rng: torch.Generator | None = None,
+) -> LosslessVerifyResult:
+    """Strictly lossless chain verification for greedy (T=0) and stochastic (T>0) decoding.
+
+    target_logits has shape [k + 1, V] (or [1, k + 1, V]). Position i verifies draft_tokens[i],
+    and position k supplies the bonus token when all k draft tokens are accepted.
+    """
+    logits = target_logits[0] if target_logits.ndim == 3 else target_logits
+    if logits.ndim != 2:
+        raise ValueError(f"target_logits must be 2D or 3D, got shape {tuple(target_logits.shape)}")
+
+    k = len(draft_tokens)
+    if int(logits.shape[0]) < k + 1:
+        raise ValueError(f"target_logits length ({int(logits.shape[0])}) must be >= k + 1 ({k + 1})")
+
+    vocab_size = int(logits.shape[-1])
+    accepted: list[int] = []
+    path_indices: list[int] = [0]
+
+    for i in range(k):
+        d_tok = int(draft_tokens[i])
+        logits_i = logits[i]
+        if temperature <= 0.0:
+            masked_i = _mask_padding_logits(logits_i, valid_vocab_size)
+            target_tok = int(torch.argmax(masked_i.detach().to(torch.float32)).item())
+            if d_tok == target_tok:
+                accepted.append(d_tok)
+                path_indices.append(i + 1)
+                continue
+            emitted = [*accepted, target_tok]
+            return LosslessVerifyResult(
+                accepted_tokens=accepted,
+                next_token=target_tok,
+                accepted_path_indices=path_indices,
+                n_accepted=len(accepted),
+                emitted_tokens=emitted,
+            )
+
+        p = _logits_to_probs(logits_i, temperature, top_p, valid_vocab_size=valid_vocab_size)
+        dist = (
+            draft_dists[i]
+            if (draft_dists is not None and i < len(draft_dists) and draft_dists[i] is not None)
+            else _DraftDistribution(token_id=d_tok, prob_of_token=1.0, is_point_mass=True)
+        )
+        p_d = float(p[d_tok].item()) if 0 <= d_tok < vocab_size else 0.0
+        q_d = float(dist.prob_of(d_tok))
+        accept_prob = min(1.0, p_d / q_d) if q_d > 0.0 else 0.0
+        r = float(torch.rand((), generator=rng).item())
+
+        if r < accept_prob:
+            accepted.append(d_tok)
+            path_indices.append(i + 1)
+            continue
+
+        q_full = dist.to_full_probs(vocab_size, device=p.device)
+        residual = torch.clamp(p - q_full, min=0.0)
+        rsum = float(residual.sum().item())
+        if rsum > 1e-12:
+            correction = _sample_from_probs(residual / rsum, rng=rng)
+        else:
+            correction = _sample_from_probs(p, rng=rng)
+        emitted = [*accepted, correction]
+        return LosslessVerifyResult(
+            accepted_tokens=accepted,
+            next_token=correction,
+            accepted_path_indices=path_indices,
+            n_accepted=len(accepted),
+            emitted_tokens=emitted,
+        )
+
+    bonus = _sample_with_generator(
+        logits[k],
+        temperature=temperature,
+        top_p=top_p,
+        valid_vocab_size=valid_vocab_size,
+        rng=rng,
+    )
+    emitted = [*accepted, bonus]
+    return LosslessVerifyResult(
+        accepted_tokens=accepted,
+        next_token=bonus,
+        accepted_path_indices=path_indices,
+        n_accepted=len(accepted),
+        emitted_tokens=emitted,
+    )
+
+
+def lossless_verify_tree(
+    target_logits: torch.Tensor,
+    tree: SpeculativeTree,
+    *,
+    temperature: float = 0.0,
+    top_p: float = 1.0,
+    valid_vocab_size: int | None = None,
+    rng: torch.Generator | None = None,
+) -> LosslessVerifyResult:
+    """Strictly lossless multi-branch speculative tree verifier (greedy T=0 and exact T>0).
+
+    target_logits has shape [N, V] (or [1, N, V]) where N == tree.num_nodes and node 0
+    is the anchor token. At every depth, stochastic verification applies sequential exact
+    residual updates across sibling branches so marginal output probabilities equal the
+    target distribution p identically for every token in the vocabulary.
+    """
+    logits = target_logits[0] if target_logits.ndim == 3 else target_logits
+    if logits.ndim != 2:
+        raise ValueError(f"target_logits must be 2D or 3D, got shape {tuple(target_logits.shape)}")
+    if int(logits.shape[0]) < tree.num_nodes:
+        raise ValueError(
+            f"target_logits nodes ({int(logits.shape[0])}) must be >= tree.num_nodes ({tree.num_nodes})"
+        )
+
+    vocab_size = int(logits.shape[-1])
+    cur_node = 0
+    accepted: list[int] = []
+    path_indices: list[int] = [0]
+
+    while True:
+        children = tree.children[cur_node] if cur_node < len(tree.children) else []
+        logits_u = logits[cur_node]
+
+        if temperature <= 0.0:
+            masked_u = _mask_padding_logits(logits_u, valid_vocab_size)
+            target_tok = int(torch.argmax(masked_u.detach().to(torch.float32)).item())
+            matched_child = -1
+            for child_idx in children:
+                if int(tree.token_ids[child_idx]) == target_tok:
+                    matched_child = int(child_idx)
+                    break
+            if matched_child >= 0:
+                accepted.append(target_tok)
+                path_indices.append(matched_child)
+                cur_node = matched_child
+                continue
+            emitted = [*accepted, target_tok]
+            return LosslessVerifyResult(
+                accepted_tokens=accepted,
+                next_token=target_tok,
+                accepted_path_indices=path_indices,
+                n_accepted=len(accepted),
+                emitted_tokens=emitted,
+            )
+
+        p_rem = _logits_to_probs(logits_u, temperature, top_p, valid_vocab_size=valid_vocab_size)
+        if not children:
+            bonus = _sample_from_probs(p_rem, rng=rng)
+            emitted = [*accepted, bonus]
+            return LosslessVerifyResult(
+                accepted_tokens=accepted,
+                next_token=bonus,
+                accepted_path_indices=path_indices,
+                n_accepted=len(accepted),
+                emitted_tokens=emitted,
+            )
+
+        accepted_child = -1
+        for child_idx in children:
+            c_tok = int(tree.token_ids[child_idx])
+            c_dist = (
+                tree.node_dists[child_idx]
+                if (child_idx < len(tree.node_dists) and tree.node_dists[child_idx] is not None)
+                else _DraftDistribution(token_id=c_tok, prob_of_token=1.0, is_point_mass=True)
+            )
+            p_c = float(p_rem[c_tok].item()) if 0 <= c_tok < vocab_size else 0.0
+            q_c = float(c_dist.prob_of(c_tok))
+            accept_prob = min(1.0, p_c / q_c) if q_c > 0.0 else 0.0
+            r = float(torch.rand((), generator=rng).item())
+
+            if r < accept_prob:
+                accepted_child = int(child_idx)
+                break
+
+            q_full = c_dist.to_full_probs(vocab_size, device=p_rem.device)
+            residual = torch.clamp(p_rem - q_full, min=0.0)
+            rsum = float(residual.sum().item())
+            if rsum > 1e-12:
+                p_rem = residual / rsum
+            else:
+                break
+
+        if accepted_child >= 0:
+            tok = int(tree.token_ids[accepted_child])
+            accepted.append(tok)
+            path_indices.append(accepted_child)
+            cur_node = accepted_child
+            continue
+
+        correction = _sample_from_probs(p_rem, rng=rng)
+        emitted = [*accepted, correction]
+        return LosslessVerifyResult(
+            accepted_tokens=accepted,
+            next_token=correction,
+            accepted_path_indices=path_indices,
+            n_accepted=len(accepted),
+            emitted_tokens=emitted,
+        )
+
+
+def _lazy_gdn_ops():
+    from .cuda_ext._ops_gdn import (
+        conv1d_ring_commit,
+        conv1d_ring_verify_rollback,
+        gdn_treewy_commit,
+    )
+
+    return conv1d_ring_verify_rollback, conv1d_ring_commit, gdn_treewy_commit
+
+
+class SpeculativeRollbackManager:
+    """O(1) rollback coordinator for KV caches, ReplaySSM GDN states, and PLE dilated conv1d rings."""
+
+    def __init__(
+        self,
+        *,
+        kv_crop_fn: Callable[[int], None] | None = None,
+        ssm_snapshot_fn: Callable[[], Any] | None = None,
+        ssm_rollback_fn: Callable[[Any, list[int]], None] | None = None,
+    ) -> None:
+        self.kv_crop_fn = kv_crop_fn
+        self.ssm_snapshot_fn = ssm_snapshot_fn
+        self.ssm_rollback_fn = ssm_rollback_fn
+        self._conv1d_rings: list[tuple[torch.Tensor, torch.Tensor, int]] = []
+        self._gdn_states: list[dict[str, Any]] = []
+        self._last_ssm_snapshot: Any = None
+        self._last_conv1d_positions: list[torch.Tensor] = []
+
+    def register_conv1d_ring(
+        self,
+        ring_state: torch.Tensor,
+        ring_pos_t: torch.Tensor,
+        dilation: int = 1,
+    ) -> int:
+        """Register a PLE/GDN dilated conv1d ring buffer for O(1) verify/commit rollback."""
+        idx = len(self._conv1d_rings)
+        self._conv1d_rings.append((ring_state, ring_pos_t, int(dilation)))
+        return idx
+
+    def register_gdn_state(
+        self,
+        state: torch.Tensor,
+        *,
+        A_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        num_k_heads: int,
+        num_v_heads: int,
+        head_k_dim: int,
+        head_v_dim: int,
+        state_row_scale: torch.Tensor | None = None,
+        state_mode: int = -1,
+        pace_clip_alpha: float = 0.0,
+    ) -> int:
+        """Register a GDN/ReplaySSM recurrent state for O(1) TreeWY path commit or rollback."""
+        idx = len(self._gdn_states)
+        self._gdn_states.append(
+            {
+                "state": state,
+                "state_row_scale": state_row_scale,
+                "A_log": A_log,
+                "dt_bias": dt_bias,
+                "num_k_heads": int(num_k_heads),
+                "num_v_heads": int(num_v_heads),
+                "head_k_dim": int(head_k_dim),
+                "head_v_dim": int(head_v_dim),
+                "state_mode": int(state_mode),
+                "pace_clip_alpha": float(pace_clip_alpha),
+            }
+        )
+        return idx
+
+    def snapshot(self) -> dict[str, Any]:
+        """Capture O(1) state checkpoint before speculative verification."""
+        self._last_ssm_snapshot = self.ssm_snapshot_fn() if self.ssm_snapshot_fn is not None else None
+        self._last_conv1d_positions = [pos_t.detach().clone() for _, pos_t, _ in self._conv1d_rings]
+        return {
+            "ssm": self._last_ssm_snapshot,
+            "conv1d_pos": [p.clone() for p in self._last_conv1d_positions],
+        }
+
+    def verify_conv1d_ring(
+        self,
+        ring_idx: int,
+        x_spec: torch.Tensor,
+        weight: torch.Tensor,
+        *,
+        bias: torch.Tensor | None = None,
+        parent_idx_opt: torch.Tensor | None = None,
+        apply_silu: bool = True,
+    ) -> torch.Tensor:
+        """Speculatively evaluate a registered dilated conv1d ring without mutating ring state."""
+        conv1d_verify, _, _ = _lazy_gdn_ops()
+        ring_state, ring_pos_t, dilation = self._conv1d_rings[ring_idx]
+        return conv1d_verify(
+            x_spec,
+            ring_state,
+            ring_pos_t,
+            weight,
+            bias=bias,
+            parent_idx_opt=parent_idx_opt,
+            accept_len_opt=None,
+            accept_path_opt=None,
+            dilation=dilation,
+            apply_silu=apply_silu,
+        )
+
+    def commit_conv1d_ring(
+        self,
+        ring_idx: int,
+        x_spec: torch.Tensor,
+        accepted_path_indices: Sequence[int],
+    ) -> None:
+        """Selectively commit only accepted path tokens to a registered dilated conv1d ring in O(1)."""
+        _, conv1d_commit, _ = _lazy_gdn_ops()
+        ring_state, ring_pos_t, _ = self._conv1d_rings[ring_idx]
+        bs = int(x_spec.shape[0])
+        acc_len = len(accepted_path_indices)
+        acc_len_t = torch.full((bs,), acc_len, dtype=torch.int32, device=ring_pos_t.device)
+        path_t = torch.tensor(list(accepted_path_indices), dtype=torch.int32, device=ring_pos_t.device)
+        conv1d_commit(x_spec, ring_state, ring_pos_t, acc_len_t, accept_path_opt=path_t)
+
+    def commit_gdn_path(
+        self,
+        gdn_idx: int,
+        qkv_tree: torch.Tensor,
+        a_tree: torch.Tensor,
+        b_tree: torch.Tensor,
+        accepted_path_indices: Sequence[int],
+    ) -> None:
+        """Commit accepted tree/chain path directly to a registered GDN state in O(1) memory."""
+        _, _, gdn_commit = _lazy_gdn_ops()
+        meta = self._gdn_states[gdn_idx]
+        state = meta["state"]
+        bs = int(state.shape[0])
+        path_row = torch.tensor(list(accepted_path_indices), dtype=torch.int32, device=state.device)
+        path_t = path_row.unsqueeze(0).expand(bs, -1).contiguous()
+        gdn_commit(
+            qkv_tree,
+            a_tree,
+            b_tree,
+            meta["A_log"],
+            meta["dt_bias"],
+            state,
+            path_t,
+            meta["num_k_heads"],
+            meta["num_v_heads"],
+            meta["head_k_dim"],
+            meta["head_v_dim"],
+            state_row_scale_opt=meta["state_row_scale"],
+            state_mode=meta["state_mode"],
+            pace_clip_alpha=meta["pace_clip_alpha"],
+        )
+
+    def rollback_to_snapshot(self, snapshot: dict[str, Any] | None = None) -> None:
+        """Restore O(1) conv1d ring positions and optional SSM snapshot."""
+        snap = snapshot if snapshot is not None else {
+            "ssm": self._last_ssm_snapshot,
+            "conv1d_pos": self._last_conv1d_positions,
+        }
+        saved_pos = snap.get("conv1d_pos", [])
+        for idx, (_, pos_t, _) in enumerate(self._conv1d_rings):
+            if idx < len(saved_pos):
+                pos_t.copy_(saved_pos[idx].to(device=pos_t.device, dtype=pos_t.dtype))
+        if self.ssm_rollback_fn is not None and snap.get("ssm") is not None:
+            self.ssm_rollback_fn(snap["ssm"], [])
+
+    def on_verify(
+        self,
+        target_kv_len: int,
+        accepted_path_indices: Sequence[int],
+        *,
+        conv1d_specs: Sequence[torch.Tensor] | None = None,
+        gdn_tree_inputs: Sequence[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
+        snapshot: dict[str, Any] | None = None,
+    ) -> None:
+        """Apply unified O(1) commit/rollback across KV cache, conv1d rings, and ReplaySSM states."""
+        if self.kv_crop_fn is not None:
+            self.kv_crop_fn(int(target_kv_len))
+
+        if conv1d_specs is not None:
+            for idx, x_spec in enumerate(conv1d_specs):
+                if idx < len(self._conv1d_rings):
+                    self.commit_conv1d_ring(idx, x_spec, accepted_path_indices)
+
+        if gdn_tree_inputs is not None:
+            for idx, (qkv_t, a_t, b_t) in enumerate(gdn_tree_inputs):
+                if idx < len(self._gdn_states):
+                    self.commit_gdn_path(idx, qkv_t, a_t, b_t, accepted_path_indices)
+        elif self.ssm_rollback_fn is not None:
+            ssm_snap = snapshot.get("ssm") if snapshot is not None else self._last_ssm_snapshot
+            if ssm_snap is not None:
+                self.ssm_rollback_fn(ssm_snap, list(accepted_path_indices))
+
+
+def _apply_rope_half_split(
+    x: torch.Tensor,
+    start_pos: int,
+    rope_theta: float = 10000.0,
+) -> torch.Tensor:
+    """Apply standard half-split RoPE to [B, H, S, D] tensor starting at start_pos."""
+    d = int(x.shape[-1])
+    if d < 2 or (d % 2) != 0:
+        return x
+    s = int(x.shape[-2])
+    half = d // 2
+    dev = x.device
+    inv_freq = 1.0 / (float(rope_theta) ** (torch.arange(0, d, 2, device=dev, dtype=torch.float32) / float(d)))
+    pos = torch.arange(int(start_pos), int(start_pos) + s, device=dev, dtype=torch.float32)
+    freqs = torch.outer(pos, inv_freq)
+    cos = freqs.cos().view(1, 1, s, half)
+    sin = freqs.sin().view(1, 1, s, half)
+    xf = x.to(torch.float32)
+    x1 = xf[..., :half]
+    x2 = xf[..., half:]
+    out = torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
+    return out.to(dtype=x.dtype)
+
+
+# ---------------------------------------------------------------------------
+# DSparkDrafter (Inkling-2-Mini 3-Layer RoPE Dense + Rank-256 Markov Head)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class DSparkConfig:
+    """Configuration for DSparkDrafter (3L RoPE dense + rnn_hidden rank-256 Markov head)."""
+
+    hidden_size: int
+    vocab_size: int
+    num_layers: int = 3
+    num_attention_heads: int = 8
+    num_key_value_heads: int | None = None
+    intermediate_size: int | None = None
+    local_layer_indices: tuple[int, ...] = (0, 2)
+    full_layer_indices: tuple[int, ...] = (1,)
+    local_window_size: int = 1024
+    full_window_size: int = 4096
+    rope_theta: float = 10000.0
+    block_size: int = 8
+    markov_rank: int = 256
+    tap_visit_indices: tuple[int, ...] = (5, 23, 41, 48)
+    confidence_threshold: float = 0.0
+    min_drafts: int = 1
+    rms_eps: float = 1e-6
+    valid_vocab_size: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.hidden_size < 1:
+            raise ValueError(f"hidden_size must be >= 1, got {self.hidden_size}")
+        if self.vocab_size < 1:
+            raise ValueError(f"vocab_size must be >= 1, got {self.vocab_size}")
+        if self.num_layers < 1:
+            raise ValueError(f"num_layers must be >= 1, got {self.num_layers}")
+        if self.hidden_size % self.num_attention_heads != 0:
+            raise ValueError(
+                f"hidden_size ({self.hidden_size}) must be divisible by num_attention_heads ({self.num_attention_heads})"
+            )
+        kv_h = self.num_attention_heads if self.num_key_value_heads is None else self.num_key_value_heads
+        if kv_h < 1 or self.num_attention_heads % kv_h != 0:
+            raise ValueError(
+                f"num_attention_heads ({self.num_attention_heads}) must be divisible by num_key_value_heads ({kv_h})"
+            )
+        if self.markov_rank < 1:
+            raise ValueError(f"markov_rank must be >= 1, got {self.markov_rank}")
+        if not self.tap_visit_indices:
+            raise ValueError("tap_visit_indices must be non-empty")
+
+    @property
+    def resolved_kv_heads(self) -> int:
+        return self.num_attention_heads if self.num_key_value_heads is None else self.num_key_value_heads
+
+    @property
+    def resolved_intermediate_size(self) -> int:
+        return self.hidden_size * 4 if self.intermediate_size is None else self.intermediate_size
+
+
+class _DSparkRoPELayer(nn.Module):
+    """Single RoPE dense transformer layer for DSparkDrafter with O(1) KV ring rollback."""
+
+    def __init__(self, config: DSparkConfig, layer_idx: int) -> None:
+        super().__init__()
+        h = config.hidden_size
+        n_heads = config.num_attention_heads
+        n_kv = config.resolved_kv_heads
+        head_dim = h // n_heads
+        inter = config.resolved_intermediate_size
+        is_local = layer_idx in config.local_layer_indices and layer_idx not in config.full_layer_indices
+        win = config.local_window_size if is_local else config.full_window_size
+
+        self.layer_idx = int(layer_idx)
+        self.is_local = bool(is_local)
+        self.hidden_size = h
+        self.num_heads = n_heads
+        self.num_kv_heads = n_kv
+        self.head_dim = head_dim
+        self.rope_theta = float(config.rope_theta)
+        self.rms_eps = float(config.rms_eps)
+
+        self.attn_norm_weight = nn.Parameter(torch.ones(h))
+        self.q_proj = nn.Linear(h, n_heads * head_dim, bias=False)
+        self.k_proj = nn.Linear(h, n_kv * head_dim, bias=False)
+        self.v_proj = nn.Linear(h, n_kv * head_dim, bias=False)
+        self.o_proj = nn.Linear(n_heads * head_dim, h, bias=False)
+
+        self.mlp_norm_weight = nn.Parameter(torch.ones(h))
+        self.gate_proj = nn.Linear(h, inter, bias=False)
+        self.up_proj = nn.Linear(h, inter, bias=False)
+        self.down_proj = nn.Linear(inter, h, bias=False)
+
+        self.kv_ring = _SlidingWindowKVRing(window_size=win)
+
+    @property
+    def seq_len(self) -> int:
+        return self.kv_ring.seq_len
+
+    def crop(self, new_len: int) -> None:
+        self.kv_ring.crop(new_len)
+
+    def reset(self) -> None:
+        self.kv_ring.reset()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, s, _ = x.shape
+        start_pos = self.kv_ring.seq_len
+
+        h_norm = _rms_norm(x, self.attn_norm_weight, eps=self.rms_eps)
+        inp = h_norm.to(dtype=self.q_proj.weight.dtype)
+
+        q = self.q_proj(inp).view(b, s, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(inp).view(b, s, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(inp).view(b, s, self.num_kv_heads, self.head_dim).transpose(1, 2)
+
+        q = _apply_rope_half_split(q, start_pos=start_pos, rope_theta=self.rope_theta)
+        k = _apply_rope_half_split(k, start_pos=start_pos, rope_theta=self.rope_theta)
+
+        k_all, v_all = self.kv_ring.update(k.detach(), v.detach())
+        kv_len = int(k_all.shape[2])
+        if self.num_heads != self.num_kv_heads:
+            rep = self.num_heads // self.num_kv_heads
+            k_att = k_all.repeat_interleave(rep, dim=1)
+            v_att = v_all.repeat_interleave(rep, dim=1)
+        else:
+            k_att, v_att = k_all, v_all
+
+        if s == 1:
+            attn_out = F.scaled_dot_product_attention(q, k_att, v_att, is_causal=False)
+        else:
+            q_pos = torch.arange(s, device=q.device) + max(0, kv_len - s)
+            k_pos = torch.arange(kv_len, device=q.device)
+            causal_mask = k_pos.unsqueeze(0) <= q_pos.unsqueeze(1)
+            attn_out = F.scaled_dot_product_attention(q, k_att, v_att, attn_mask=causal_mask)
+
+        merged = attn_out.transpose(1, 2).contiguous().view(b, s, self.num_heads * self.head_dim)
+        x = x + self.o_proj(merged).to(dtype=x.dtype)
+
+        m_norm = _rms_norm(x, self.mlp_norm_weight, eps=self.rms_eps)
+        m_inp = m_norm.to(dtype=self.gate_proj.weight.dtype)
+        x = x + self.down_proj(F.silu(self.gate_proj(m_inp)) * self.up_proj(m_inp)).to(dtype=x.dtype)
+        return x
+
+
+class _DSparkMarkovHead(nn.Module):
+    """Rank-256 recurrent Markov head (rnn_hidden) refining DSpark draft hidden states."""
+
+    def __init__(self, hidden_size: int, rank: int = 256) -> None:
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.rank = int(rank)
+        self.h_in_proj = nn.Linear(self.hidden_size, self.rank, bias=False)
+        self.tok_in_proj = nn.Linear(self.hidden_size, self.rank, bias=False)
+        self.gate_proj = nn.Linear(self.rank * 2, self.rank, bias=True)
+        self.cand_proj = nn.Linear(self.rank * 2, self.rank, bias=True)
+        self.out_proj = nn.Linear(self.rank, self.hidden_size, bias=False)
+        with torch.no_grad():
+            nn.init.normal_(self.out_proj.weight, mean=0.0, std=0.02)
+            self.gate_proj.bias.fill_(-1.0)
+
+    def step(
+        self,
+        h_vec: torch.Tensor,
+        tok_emb: torch.Tensor,
+        rnn_hidden: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Update rank-256 rnn_hidden and return (refined_hidden, next_rnn_hidden)."""
+        w_dtype = self.h_in_proj.weight.dtype
+        dev = self.h_in_proj.weight.device
+        h_in = h_vec.to(device=dev, dtype=w_dtype)
+        e_in = tok_emb.to(device=dev, dtype=w_dtype)
+        u = self.h_in_proj(h_in) + self.tok_in_proj(e_in)
+        if rnn_hidden is None:
+            r_prev = torch.zeros_like(u)
+        else:
+            r_prev = rnn_hidden.to(device=dev, dtype=w_dtype)
+        cat_ur = torch.cat([u, r_prev], dim=-1)
+        z = torch.sigmoid(self.gate_proj(cat_ur))
+        cand = torch.tanh(self.cand_proj(cat_ur))
+        r_next = (1.0 - z) * r_prev + z * cand
+        delta = self.out_proj(r_next).to(device=h_vec.device, dtype=h_vec.dtype)
+        return h_vec + delta, r_next.detach()
+
+
+class DSparkDrafter(nn.Module):
+    """Inkling-2-Mini / DeepSeek DSpark lossless drafter.
+
+    3-layer RoPE dense transformer (local=[0,2], full=[1]) + rank-256 rnn_hidden Markov head
+    tapping logical visits [5, 23, 41, 48], with exact T > 0 proposal distributions,
+    per-draft confidence scores for confidence-gated truncation, and O(1) rollback.
+    """
+
+    def __init__(
+        self,
+        config: DSparkConfig,
+        *,
+        embed_tokens: nn.Module | torch.Tensor,
+        lm_head: nn.Module | torch.Tensor | None = None,
+        fr_spec_head: FRSpecVocabHead | None = None,
+    ) -> None:
+        super().__init__()
+        if lm_head is None and fr_spec_head is None:
+            raise ValueError("DSparkDrafter requires lm_head or fr_spec_head")
+
+        self.config = config
+        object.__setattr__(self, "_shared_embed_tokens", embed_tokens)
+        object.__setattr__(self, "_shared_lm_head", lm_head)
+        object.__setattr__(self, "_shared_fr_spec_head", fr_spec_head)
+
+        h = config.hidden_size
+        n_taps = len(config.tap_visit_indices)
+        self.tap_proj = nn.Linear(n_taps * h, h, bias=False)
+        self.tap_norm_weight = nn.Parameter(torch.ones(h))
+        self.eh_proj = nn.Linear(h * 2, h, bias=False)
+        self.enorm_weight = nn.Parameter(torch.ones(h))
+        self.hnorm_weight = nn.Parameter(torch.ones(h))
+
+        self.layers = nn.ModuleList([_DSparkRoPELayer(config, i) for i in range(config.num_layers)])
+        self.markov_head = _DSparkMarkovHead(h, rank=config.markov_rank)
+        self.final_norm_weight = nn.Parameter(torch.ones(h))
+
+        self._rnn_hidden: torch.Tensor | None = None
+        self._step_rnn_snapshots: list[torch.Tensor | None] = []
+        self._last_tap_hidden: torch.Tensor | None = None
+        self._committed_kv_len: int = 0
+        self._pre_draft_kv_len: int = 0
+        self._last_proposed_k: int = 0
+        self.total_proposed: int = 0
+        self.total_accepted: int = 0
+        self.steps: int = 0
+
+    @property
+    def embed_tokens(self) -> nn.Module | torch.Tensor:
+        return object.__getattribute__(self, "_shared_embed_tokens")
+
+    @property
+    def lm_head(self) -> nn.Module | torch.Tensor | None:
+        return object.__getattribute__(self, "_shared_lm_head")
+
+    @property
+    def fr_spec_head(self) -> FRSpecVocabHead | None:
+        return object.__getattribute__(self, "_shared_fr_spec_head")
+
+    @property
+    def kv_seq_len(self) -> int:
+        return self.layers[0].seq_len if len(self.layers) > 0 else 0
+
+    @property
+    def rnn_hidden(self) -> torch.Tensor | None:
+        return self._rnn_hidden
+
+    @classmethod
+    def from_random_init(
+        cls,
+        config: DSparkConfig,
+        *,
+        model: Any = None,
+        embed_tokens: nn.Module | torch.Tensor | None = None,
+        lm_head: nn.Module | torch.Tensor | None = None,
+        fr_spec_head: FRSpecVocabHead | None = None,
+        seed: int | None = None,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> DSparkDrafter:
+        if model is not None:
+            if embed_tokens is None:
+                embed_tokens = _detect_embed_tokens(model)
+            if lm_head is None and fr_spec_head is None:
+                lm_head = _detect_lm_head(model)
+        if embed_tokens is None:
+            embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+        if lm_head is None and fr_spec_head is None:
+            lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+
+        if seed is not None:
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(int(seed))
+                drafter = cls(config, embed_tokens=embed_tokens, lm_head=lm_head, fr_spec_head=fr_spec_head)
+        else:
+            drafter = cls(config, embed_tokens=embed_tokens, lm_head=lm_head, fr_spec_head=fr_spec_head)
+
+        if device is not None or dtype is not None:
+            drafter = drafter.to(device=device, dtype=dtype)
+        return drafter.eval()
+
+    @classmethod
+    def from_state_dict(
+        cls,
+        state_dict: Mapping[str, torch.Tensor],
+        config: DSparkConfig,
+        *,
+        model: Any = None,
+        embed_tokens: nn.Module | torch.Tensor | None = None,
+        lm_head: nn.Module | torch.Tensor | None = None,
+        fr_spec_head: FRSpecVocabHead | None = None,
+        strict: bool = False,
+    ) -> DSparkDrafter:
+        drafter = cls.from_random_init(
+            config,
+            model=model,
+            embed_tokens=embed_tokens,
+            lm_head=lm_head,
+            fr_spec_head=fr_spec_head,
+        )
+        cleaned: dict[str, torch.Tensor] = {}
+        for raw_k, v in state_dict.items():
+            k = raw_k
+            for prefix in ("dspark.", "mtp.", "drafter.", "model.mtp."):
+                if k.startswith(prefix):
+                    k = k[len(prefix) :]
+                    break
+            cleaned[k] = v
+        drafter.load_state_dict(cleaned, strict=strict)
+        return drafter.eval()
+
+    def reset(self) -> None:
+        for layer in self.layers:
+            layer.reset()
+        self._rnn_hidden = None
+        self._step_rnn_snapshots = []
+        self._last_tap_hidden = None
+        self._committed_kv_len = 0
+        self._pre_draft_kv_len = 0
+        self._last_proposed_k = 0
+
+    def crop(self, new_len: int) -> None:
+        target = max(0, int(new_len))
+        for layer in self.layers:
+            layer.crop(target)
+        self._committed_kv_len = min(self._committed_kv_len, target)
+        if target == 0:
+            self._rnn_hidden = None
+
+    def extract_visit_taps(self, target_visits: Any) -> torch.Tensor:
+        """Tap logical visits [5, 23, 41, 48] (or fallback indices) and fuse into [B, S, H]."""
+        if hasattr(target_visits, "hidden_states") and getattr(target_visits, "hidden_states") is not None:
+            target_visits = target_visits.hidden_states
+
+        h = self.config.hidden_size
+        n_taps = len(self.config.tap_visit_indices)
+        expected_in = n_taps * h
+
+        if isinstance(target_visits, torch.Tensor):
+            t = target_visits
+            if t.ndim == 1:
+                t = t.view(1, 1, -1)
+            elif t.ndim == 2:
+                t = t.unsqueeze(0)
+            if int(t.shape[-1]) == expected_in:
+                cat_h = t
+            elif int(t.shape[-1]) == h:
+                cat_h = t.repeat(1, 1, n_taps)
+            else:
+                raise ValueError(
+                    f"DSpark target_visits last dim {int(t.shape[-1])} incompatible with hidden_size {h}"
+                )
+        elif isinstance(target_visits, Mapping):
+            avail_keys = sorted(int(k) for k in target_visits.keys())
+            if not avail_keys:
+                raise ValueError("DSpark target_visits mapping is empty")
+            taps: list[torch.Tensor] = []
+            for vid in self.config.tap_visit_indices:
+                if vid in target_visits:
+                    v_t = target_visits[vid]
+                elif (vid - 1) in target_visits:
+                    v_t = target_visits[vid - 1]
+                else:
+                    nearest = min(avail_keys, key=lambda k: abs(k - vid))
+                    v_t = target_visits[nearest]
+                taps.append(v_t.unsqueeze(0) if v_t.ndim == 2 else v_t)
+            cat_h = torch.cat(taps, dim=-1)
+        elif isinstance(target_visits, (tuple, list)):
+            n_avail = len(target_visits)
+            if n_avail == 0:
+                raise ValueError("DSpark target_visits sequence is empty")
+            taps = []
+            for vid in self.config.tap_visit_indices:
+                if vid < n_avail:
+                    idx = vid
+                elif vid - 1 < n_avail:
+                    idx = vid - 1
+                else:
+                    # Proportionally map visit indices [5, 23, 41, 48] into shorter test models.
+                    idx = min(n_avail - 1, max(0, int(round((vid / max(1, max(self.config.tap_visit_indices))) * (n_avail - 1)))))
+                v_t = target_visits[idx]
+                taps.append(v_t.unsqueeze(0) if v_t.ndim == 2 else v_t)
+            cat_h = torch.cat(taps, dim=-1)
+        else:
+            raise TypeError(f"unsupported target_visits type: {type(target_visits).__name__}")
+
+        w = self.tap_proj.weight
+        proj = self.tap_proj(cat_h.to(device=w.device, dtype=w.dtype))
+        return _rms_norm(proj, self.tap_norm_weight, eps=self.config.rms_eps).detach()
+
+    def ingest_target_visits(self, target_visits: Any) -> torch.Tensor:
+        """Fuse tapped logical visits and store the latest verified context hidden vector."""
+        with torch.no_grad():
+            fused = self.extract_visit_taps(target_visits)
+        self._last_tap_hidden = fused[:, -1:, :].detach()
+        return fused
+
+    def _embed_token(self, token_id: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        emb = self.embed_tokens
+        if isinstance(emb, torch.Tensor):
+            ids = torch.tensor([[int(token_id)]], dtype=torch.long, device=emb.device)
+            out = F.embedding(ids, emb)
+        else:
+            emb_dev = _infer_model_device(emb)
+            ids = torch.tensor([[int(token_id)]], dtype=torch.long, device=emb_dev)
+            out = emb(ids)
+        return out.to(device=device, dtype=dtype)
+
+    def _project_logits(self, h_vec: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if self.fr_spec_head is not None:
+            return self.fr_spec_head.draft_logits(h_vec)
+        head = self.lm_head
+        assert head is not None
+        if isinstance(head, torch.Tensor):
+            w = head.to(device=h_vec.device)
+            logits = F.linear(h_vec.to(dtype=w.dtype), w)
+        else:
+            head_dev = _infer_model_device(head)
+            w = getattr(head, "weight", None)
+            inp = h_vec.to(device=head_dev, dtype=w.dtype if isinstance(w, torch.Tensor) else h_vec.dtype)
+            logits = head(inp).to(device=h_vec.device)
+        return _mask_padding_logits(logits, self.config.valid_vocab_size), None
+
+    def on_accept(self, n_accepted: int) -> int:
+        """Commit n_accepted draft steps and roll back rejected KV + rnn_hidden state in O(1)."""
+        n_acc = max(0, int(n_accepted))
+        self.steps += 1
+        self.total_accepted += n_acc
+        self.total_proposed += max(self._last_proposed_k, n_acc)
+
+        new_kv_len = self._pre_draft_kv_len + n_acc
+        for layer in self.layers:
+            layer.crop(new_kv_len)
+        self._committed_kv_len = new_kv_len
+
+        if self._step_rnn_snapshots:
+            snap_idx = min(n_acc, len(self._step_rnn_snapshots) - 1)
+            snap = self._step_rnn_snapshots[snap_idx]
+            self._rnn_hidden = snap.clone() if snap is not None else None
+        self._step_rnn_snapshots = []
+        return self.kv_seq_len
+
+    def propose_with_dists(
+        self,
+        last_token_id: int,
+        target_visits: Any = None,
+        k: int | None = None,
+        *,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        conf_threshold: float | None = None,
+        min_drafts: int | None = None,
+        rng: torch.Generator | None = None,
+    ) -> tuple[list[int], list[_DraftDistribution], list[float]]:
+        """Autoregressively propose up to k tokens with exact q_d and per-draft confidences."""
+        if target_visits is not None:
+            self.ingest_target_visits(target_visits)
+
+        draft_k = (self.config.block_size - 1) if k is None else int(k)
+        if draft_k <= 0:
+            self._last_proposed_k = 0
+            return [], [], []
+
+        # Ensure any unconfirmed speculative draft KV entries are rolled back before drafting.
+        if self.kv_seq_len != self._committed_kv_len:
+            for layer in self.layers:
+                layer.crop(self._committed_kv_len)
+
+        dev = self.final_norm_weight.device
+        dtype = self.final_norm_weight.dtype
+        cur_tok = int(last_token_id)
+        cur_h = (
+            self._last_tap_hidden.to(device=dev, dtype=dtype)
+            if self._last_tap_hidden is not None
+            else self._embed_token(cur_tok, device=dev, dtype=dtype)
+        )
+        self._pre_draft_kv_len = self._committed_kv_len
+        rnn_state = self._rnn_hidden.clone() if self._rnn_hidden is not None else None
+        self._step_rnn_snapshots = [rnn_state.clone() if rnn_state is not None else None]
+
+        eff_thresh = self.config.confidence_threshold if conf_threshold is None else float(conf_threshold)
+        eff_min = self.config.min_drafts if min_drafts is None else max(1, int(min_drafts))
+
+        draft_ids: list[int] = []
+        dists: list[_DraftDistribution] = []
+        confidences: list[float] = []
+        cum_conf = 1.0
+
+        with torch.no_grad():
+            for _ in range(draft_k):
+                tok_emb = self._embed_token(cur_tok, device=dev, dtype=dtype)
+                e_norm = _rms_norm(tok_emb, self.enorm_weight, eps=self.config.rms_eps)
+                h_norm = _rms_norm(cur_h, self.hnorm_weight, eps=self.config.rms_eps)
+                fused = self.eh_proj(torch.cat([e_norm, h_norm], dim=-1).to(dtype=self.eh_proj.weight.dtype)).to(dtype=dtype)
+
+                x = fused
+                for layer in self.layers:
+                    x = layer(x)
+
+                x_refined, rnn_state = self.markov_head.step(x, tok_emb, rnn_state)
+                self._step_rnn_snapshots.append(rnn_state.clone() if rnn_state is not None else None)
+                h_out = _rms_norm(x_refined, self.final_norm_weight, eps=self.config.rms_eps)
+                vec_h = h_out[0, -1, :]
+
+                logits, top_ids = self._project_logits(vec_h)
+                if temperature <= 0.0:
+                    probs = F.softmax(logits.to(dtype=torch.float32), dim=-1)
+                    local_idx = int(torch.argmax(probs).item())
+                    next_tok = int(top_ids[local_idx].item()) if top_ids is not None else local_idx
+                    conf = float(probs[local_idx].item())
+                    dist = _DraftDistribution(token_id=next_tok, prob_of_token=1.0, is_point_mass=True)
+                else:
+                    probs = _logits_to_probs(logits, temperature=temperature, top_p=top_p)
+                    local_idx = _sample_from_probs(probs, rng=rng)
+                    next_tok = int(top_ids[local_idx].item()) if top_ids is not None else local_idx
+                    conf = float(probs.max().item())
+                    if self.fr_spec_head is not None:
+                        q_prob = float(self.fr_spec_head.shortlist_prob(probs, next_tok))
+                        dist = _DraftDistribution(
+                            token_id=next_tok,
+                            prob_of_token=q_prob,
+                            sub_probs=probs,
+                            top_token_ids=self.fr_spec_head.top_token_ids,
+                            fr_spec_head=self.fr_spec_head,
+                        )
+                    else:
+                        dist = _DraftDistribution(
+                            token_id=next_tok,
+                            prob_of_token=float(probs[next_tok].item()),
+                            full_probs=probs,
+                        )
+
+                draft_ids.append(next_tok)
+                dists.append(dist)
+                confidences.append(conf)
+                cur_tok = next_tok
+                cur_h = x_refined
+
+                cum_conf *= conf
+                if eff_thresh > 0.0 and len(draft_ids) >= eff_min and cum_conf < eff_thresh:
+                    break
+
+        self._last_proposed_k = len(draft_ids)
+        return draft_ids, dists, confidences
+
+    def propose(
+        self,
+        anchor_tok: int,
+        target_visits: Any = None,
+        k: int | None = None,
+        *,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        conf_threshold: float | None = None,
+        min_drafts: int | None = None,
+        rng: torch.Generator | None = None,
+    ) -> tuple[list[int], list[float]]:
+        """Propose draft tokens and per-step confidences."""
+        ids, _, confs = self.propose_with_dists(
+            last_token_id=anchor_tok,
+            target_visits=target_visits,
+            k=k,
+            temperature=temperature,
+            top_p=top_p,
+            conf_threshold=conf_threshold,
+            min_drafts=min_drafts,
+            rng=rng,
+        )
+        return ids, confs
+
+
+# ---------------------------------------------------------------------------
+# DSpineB16Drafter (Block-16 Parallel Drafter with Dynamic Prefix / Tree)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class DSpineB16Config:
+    """Configuration for DSpineB16Drafter (block-16 parallel drafter with spine highway)."""
+
+    hidden_size: int
+    vocab_size: int
+    num_layers: int = 4
+    num_attention_heads: int = 8
+    num_key_value_heads: int | None = None
+    intermediate_size: int | None = None
+    block_size: int = 16
+    conv_group_size: int = 16
+    target_layer_ids: tuple[int, ...] = (0, -1)
+    window_size: int = 2048
+    bilinear_rank: int = 256
+    bilinear_top_k: int = 16
+    confidence_threshold: float = 0.0
+    min_drafts: int = 1
+    rms_eps: float = 1e-6
+    qwen35_norm: bool = False
+    valid_vocab_size: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.hidden_size < 1:
+            raise ValueError(f"hidden_size must be >= 1, got {self.hidden_size}")
+        if self.vocab_size < 1:
+            raise ValueError(f"vocab_size must be >= 1, got {self.vocab_size}")
+        if self.num_layers < 1:
+            raise ValueError(f"num_layers must be >= 1, got {self.num_layers}")
+        if not (2 <= self.block_size <= 16):
+            raise ValueError(f"block_size must be in [2, 16], got {self.block_size}")
+        if self.conv_group_size < 1:
+            raise ValueError(f"conv_group_size must be >= 1, got {self.conv_group_size}")
+
+    def to_dflash2_config(self) -> DFlash2Config:
+        valid_b = self.block_size if self.block_size in (2, 4, 6, 8, 16) else 16
+        return DFlash2Config(
+            hidden_size=self.hidden_size,
+            vocab_size=self.vocab_size,
+            num_layers=self.num_layers,
+            num_attention_heads=self.num_attention_heads,
+            num_key_value_heads=self.num_key_value_heads,
+            intermediate_size=self.intermediate_size,
+            block_size=valid_b,
+            conv_group_size=self.conv_group_size,
+            target_layer_ids=self.target_layer_ids,
+            window_size=self.window_size,
+            bilinear_rank=self.bilinear_rank,
+            bilinear_top_k=self.bilinear_top_k,
+            rms_eps=self.rms_eps,
+            qwen35_norm=self.qwen35_norm,
+            valid_vocab_size=self.valid_vocab_size,
+        )
+
+
+class DSpineB16Drafter(nn.Module):
+    """Block-16 parallel spine-conditioned drafter with dynamic prefix & tree extraction.
+
+    Adds learned per-slot spine positional embeddings and a gated cross-layer spine
+    residual highway over grouped 2-tap dynamic-conv parallel blocks, supporting up to
+    15 parallel draft tokens per pass with dynamic confidence prefix truncation and
+    zero-extra-FLOP multi-branch tree extraction.
+    """
+
+    def __init__(
+        self,
+        config: DSpineB16Config,
+        *,
+        embed_tokens: nn.Module | torch.Tensor,
+        lm_head: nn.Module | torch.Tensor | None = None,
+        fr_spec_head: FRSpecVocabHead | None = None,
+    ) -> None:
+        super().__init__()
+        if lm_head is None and fr_spec_head is None:
+            raise ValueError("DSpineB16Drafter requires lm_head or fr_spec_head")
+
+        self.config = config
+        d2_cfg = config.to_dflash2_config()
+        object.__setattr__(self, "_shared_embed_tokens", embed_tokens)
+        object.__setattr__(self, "_shared_lm_head", lm_head)
+        object.__setattr__(self, "_shared_fr_spec_head", fr_spec_head)
+
+        h = config.hidden_size
+        self.feature_sink = FeatureSink(
+            hidden_size=h,
+            target_layer_ids=config.target_layer_ids,
+            window_size=config.window_size,
+            rms_eps=config.rms_eps,
+            qwen35_norm=config.qwen35_norm,
+        )
+        self.blocks = nn.ModuleList([DFlash2DraftBlock(d2_cfg) for _ in range(config.num_layers)])
+        self.spine_pos_embed = nn.Parameter(torch.zeros(1, config.block_size, h))
+        self.spine_gates = nn.Parameter(torch.full((config.num_layers, 1, 1, h), 0.1))
+        self.mask_embedding = nn.Parameter(torch.zeros(1, 1, h))
+        norm_init = torch.zeros(h) if config.qwen35_norm else torch.ones(h)
+        self.final_norm_weight = nn.Parameter(norm_init)
+        self.path_selector = BilinearPathSelector(
+            vocab_size=config.vocab_size,
+            hidden_size=h,
+            rank=config.bilinear_rank,
+            top_k=config.bilinear_top_k,
+        )
+
+        self._pre_ingest_len: int = 0
+        self._last_ingest_len: int = 0
+        self._last_proposed_k: int = 0
+        self.total_proposed: int = 0
+        self.total_accepted: int = 0
+        self.steps: int = 0
+
+    @property
+    def embed_tokens(self) -> nn.Module | torch.Tensor:
+        return object.__getattribute__(self, "_shared_embed_tokens")
+
+    @property
+    def lm_head(self) -> nn.Module | torch.Tensor | None:
+        return object.__getattribute__(self, "_shared_lm_head")
+
+    @property
+    def fr_spec_head(self) -> FRSpecVocabHead | None:
+        return object.__getattribute__(self, "_shared_fr_spec_head")
+
+    @property
+    def seq_len(self) -> int:
+        return self.feature_sink.seq_len
+
+    @classmethod
+    def from_random_init(
+        cls,
+        config: DSpineB16Config,
+        *,
+        model: Any = None,
+        embed_tokens: nn.Module | torch.Tensor | None = None,
+        lm_head: nn.Module | torch.Tensor | None = None,
+        fr_spec_head: FRSpecVocabHead | None = None,
+        seed: int | None = None,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> DSpineB16Drafter:
+        if model is not None:
+            if embed_tokens is None:
+                embed_tokens = _detect_embed_tokens(model)
+            if lm_head is None and fr_spec_head is None:
+                lm_head = _detect_lm_head(model)
+        if embed_tokens is None:
+            embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+        if lm_head is None and fr_spec_head is None:
+            lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+
+        if seed is not None:
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(int(seed))
+                drafter = cls(config, embed_tokens=embed_tokens, lm_head=lm_head, fr_spec_head=fr_spec_head)
+                with torch.no_grad():
+                    nn.init.normal_(drafter.spine_pos_embed, mean=0.0, std=0.02)
+                    nn.init.normal_(drafter.mask_embedding, mean=0.0, std=0.02)
+        else:
+            drafter = cls(config, embed_tokens=embed_tokens, lm_head=lm_head, fr_spec_head=fr_spec_head)
+            with torch.no_grad():
+                nn.init.normal_(drafter.spine_pos_embed, mean=0.0, std=0.02)
+                nn.init.normal_(drafter.mask_embedding, mean=0.0, std=0.02)
+
+        if device is not None or dtype is not None:
+            drafter = drafter.to(device=device, dtype=dtype)
+        return drafter.eval()
+
+    @classmethod
+    def from_state_dict(
+        cls,
+        state_dict: Mapping[str, torch.Tensor],
+        config: DSpineB16Config,
+        *,
+        model: Any = None,
+        embed_tokens: nn.Module | torch.Tensor | None = None,
+        lm_head: nn.Module | torch.Tensor | None = None,
+        fr_spec_head: FRSpecVocabHead | None = None,
+        strict: bool = False,
+    ) -> DSpineB16Drafter:
+        drafter = cls.from_random_init(
+            config,
+            model=model,
+            embed_tokens=embed_tokens,
+            lm_head=lm_head,
+            fr_spec_head=fr_spec_head,
+        )
+        cleaned: dict[str, torch.Tensor] = {}
+        for raw_k, v in state_dict.items():
+            k = raw_k
+            for prefix in ("dspine.", "dspine_b16.", "drafter."):
+                if k.startswith(prefix):
+                    k = k[len(prefix) :]
+                    break
+            cleaned[k] = v
+        drafter.load_state_dict(cleaned, strict=strict)
+        return drafter.eval()
+
+    def reset(self) -> None:
+        self.feature_sink.reset()
+        for block in self.blocks:
+            block.reset()
+        self._pre_ingest_len = 0
+        self._last_ingest_len = 0
+        self._last_proposed_k = 0
+
+    def crop(self, new_len: int) -> None:
+        self.feature_sink.crop(new_len)
+        for block in self.blocks:
+            block.crop(new_len)
+
+    def ingest_target_features(self, target_features: Any) -> torch.Tensor:
+        self._pre_ingest_len = self.feature_sink.seq_len
+        with torch.no_grad():
+            h_ctx = self.feature_sink.update(target_features)
+            for block in self.blocks:
+                block.update_context_kv(h_ctx)
+        self._last_ingest_len = int(h_ctx.shape[1])
+        return h_ctx
+
+    def on_accept(self, n_accepted: int, *, total_verified: int | None = None) -> int:
+        n_acc = max(0, int(n_accepted))
+        self.steps += 1
+        self.total_accepted += n_acc
+        self.total_proposed += max(self._last_proposed_k, n_acc)
+        if total_verified is not None:
+            drop = int(total_verified) - (1 + n_acc)
+            if drop > 0:
+                self.crop(max(0, self.seq_len - drop))
+        elif self._last_ingest_len > 1 + n_acc:
+            self.crop(self._pre_ingest_len + 1 + n_acc)
+        self._last_ingest_len = 0
+        return self.seq_len
+
+    def _embed_anchor(self, anchor_tok: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        emb = self.embed_tokens
+        if isinstance(emb, torch.Tensor):
+            ids = torch.tensor([[int(anchor_tok)]], dtype=torch.long, device=emb.device)
+            out = F.embedding(ids, emb)
+        else:
+            emb_dev = _infer_model_device(emb)
+            ids = torch.tensor([[int(anchor_tok)]], dtype=torch.long, device=emb_dev)
+            out = emb(ids)
+        return out.to(device=device, dtype=dtype)
+
+    def _project_logits(self, draft_h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if self.fr_spec_head is not None:
+            return self.fr_spec_head.draft_logits(draft_h)
+        head = self.lm_head
+        assert head is not None
+        if isinstance(head, torch.Tensor):
+            w = head.to(device=draft_h.device)
+            logits = F.linear(draft_h.to(dtype=w.dtype), w)
+        else:
+            head_dev = _infer_model_device(head)
+            w = getattr(head, "weight", None)
+            inp = draft_h.to(device=head_dev, dtype=w.dtype if isinstance(w, torch.Tensor) else draft_h.dtype)
+            logits = head(inp).to(device=draft_h.device)
+        return _mask_padding_logits(logits, self.config.valid_vocab_size), None
+
+    def _forward_spine(self, anchor_tok: int, draft_k: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        dev = self.final_norm_weight.device
+        dtype = self.final_norm_weight.dtype
+        anc_emb = self._embed_anchor(anchor_tok, device=dev, dtype=dtype)
+        masks = self.mask_embedding.to(device=dev, dtype=dtype).expand(1, draft_k, -1)
+        x0 = torch.cat([anc_emb, masks], dim=1)
+        slot_len = min(int(x0.shape[1]), int(self.spine_pos_embed.shape[1]))
+        spine_base = x0.clone()
+        spine_base[:, :slot_len, :] = spine_base[:, :slot_len, :] + self.spine_pos_embed[:, :slot_len, :].to(
+            device=dev, dtype=dtype
+        )
+
+        x = spine_base
+        anchor_state = self.feature_sink.last_state()
+        for layer_idx, block in enumerate(self.blocks):
+            x = block(x, anchor_state=anchor_state)
+            gate = torch.tanh(self.spine_gates[layer_idx]).to(device=dev, dtype=dtype)
+            x = x + gate * spine_base
+
+        h_out = _rms_norm(x, self.final_norm_weight, eps=self.config.rms_eps, qwen35_norm=self.config.qwen35_norm)
+        draft_h = h_out[0, 1:, :]
+        logits, top_ids = self._project_logits(draft_h)
+        return draft_h, logits, top_ids
+
+    def propose_with_dists(
+        self,
+        last_token_id: int,
+        target_features: Any = None,
+        k: int | None = None,
+        *,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        conf_threshold: float | None = None,
+        min_drafts: int | None = None,
+        rng: torch.Generator | None = None,
+    ) -> tuple[list[int], list[_DraftDistribution], list[float]]:
+        """Run one block-16 parallel pass with dynamic confidence prefix and exact q_d."""
+        if target_features is not None:
+            self.ingest_target_features(target_features)
+
+        draft_k = (self.config.block_size - 1) if k is None else min(int(k), self.config.block_size - 1)
+        if draft_k <= 0:
+            self._last_proposed_k = 0
+            return [], [], []
+
+        with torch.no_grad():
+            draft_h, logits, top_ids = self._forward_spine(last_token_id, draft_k)
+            if temperature <= 0.0:
+                sel_ids, _, _ = self.path_selector.select(
+                    logits,
+                    draft_h,
+                    anchor_id=int(last_token_id),
+                    candidate_vocab_ids=top_ids,
+                    mode="dp",
+                )
+                draft_ids = [int(t) for t in sel_ids.tolist()]
+                probs = F.softmax(logits.to(dtype=torch.float32), dim=-1)
+                confs = [float(probs[i].max().item()) for i in range(draft_k)]
+                dists = [_DraftDistribution(token_id=tid, prob_of_token=1.0, is_point_mass=True) for tid in draft_ids]
+            else:
+                draft_ids, step_q, step_cands, chosen_q, confs = self.path_selector.sample_markov(
+                    logits,
+                    draft_h,
+                    anchor_id=int(last_token_id),
+                    candidate_vocab_ids=top_ids,
+                    temperature=temperature,
+                    top_p=top_p,
+                    rng=rng,
+                )
+                dists = [
+                    _DraftDistribution(
+                        token_id=tid,
+                        prob_of_token=float(chosen_q[i]),
+                        sub_probs=step_q[i],
+                        top_token_ids=step_cands[i],
+                    )
+                    for i, tid in enumerate(draft_ids)
+                ]
+
+        eff_thresh = self.config.confidence_threshold if conf_threshold is None else float(conf_threshold)
+        eff_min = self.config.min_drafts if min_drafts is None else max(1, int(min_drafts))
+        if eff_thresh > 0.0 and draft_ids:
+            keep = truncate_by_confidence(draft_ids, confs, conf_threshold=eff_thresh, min_drafts=eff_min)
+            draft_ids = draft_ids[:keep]
+            dists = dists[:keep]
+            confs = confs[:keep]
+
+        self._last_proposed_k = len(draft_ids)
+        return draft_ids, dists, confs
+
+    def propose(
+        self,
+        anchor_tok: int,
+        target_features: Any = None,
+        k: int | None = None,
+        *,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        conf_threshold: float | None = None,
+        min_drafts: int | None = None,
+        rng: torch.Generator | None = None,
+    ) -> tuple[list[int], list[float]]:
+        ids, _, confs = self.propose_with_dists(
+            last_token_id=anchor_tok,
+            target_features=target_features,
+            k=k,
+            temperature=temperature,
+            top_p=top_p,
+            conf_threshold=conf_threshold,
+            min_drafts=min_drafts,
+            rng=rng,
+        )
+        return ids, confs
+
+    def propose_tree(
+        self,
+        anchor_tok: int,
+        target_features: Any = None,
+        k: int | None = None,
+        *,
+        max_nodes: int = 16,
+        branch_factor: int = 2,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+    ) -> SpeculativeTree:
+        """Extract a dynamic multi-branch verify tree from one block-16 forward pass."""
+        if target_features is not None:
+            self.ingest_target_features(target_features)
+        draft_k = (self.config.block_size - 1) if k is None else min(int(k), self.config.block_size - 1)
+        dev = self.final_norm_weight.device
+        if draft_k <= 0 or max_nodes <= 1:
+            self._last_proposed_k = 0
+            return SpeculativeTree.from_chain(anchor_tok, [], device=dev)
+
+        with torch.no_grad():
+            draft_h, logits, top_ids = self._forward_spine(anchor_tok, draft_k)
+            tree = self.path_selector.extract_candidate_subtree(
+                logits,
+                draft_h,
+                anchor_id=int(anchor_tok),
+                candidate_vocab_ids=top_ids,
+                max_nodes=max_nodes,
+                branch_factor=branch_factor,
+                temperature=temperature,
+                top_p=top_p,
+            )
+        self._last_proposed_k = tree.num_draft_nodes
+        return tree
+
+
+# ---------------------------------------------------------------------------
+# DFly2Drafter (Hy4-Flash 5-Layer KV + Index-Share Drafter)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class DFly2Config:
+    """Configuration for DFly2Drafter (5-layer KV + sparse Index-Share drafter)."""
+
+    hidden_size: int
+    vocab_size: int
+    num_layers: int = 5
+    num_attention_heads: int = 8
+    num_key_value_heads: int | None = None
+    intermediate_size: int | None = None
+    block_size: int = 6
+    page_size: int = 4
+    top_k_blocks: int = 512
+    window_size: int = 2048
+    confidence_threshold: float = 0.0
+    min_drafts: int = 1
+    rms_eps: float = 1e-6
+    valid_vocab_size: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.hidden_size < 1:
+            raise ValueError(f"hidden_size must be >= 1, got {self.hidden_size}")
+        if self.vocab_size < 1:
+            raise ValueError(f"vocab_size must be >= 1, got {self.vocab_size}")
+        if self.num_layers < 1:
+            raise ValueError(f"num_layers must be >= 1, got {self.num_layers}")
+        if self.page_size < 1:
+            raise ValueError(f"page_size must be >= 1, got {self.page_size}")
+        if self.hidden_size % self.num_attention_heads != 0:
+            raise ValueError(
+                f"hidden_size ({self.hidden_size}) must be divisible by num_attention_heads ({self.num_attention_heads})"
+            )
+        kv_h = self.num_attention_heads if self.num_key_value_heads is None else self.num_key_value_heads
+        if kv_h < 1 or self.num_attention_heads % kv_h != 0:
+            raise ValueError(
+                f"num_attention_heads ({self.num_attention_heads}) must be divisible by num_key_value_heads ({kv_h})"
+            )
+
+    @property
+    def resolved_kv_heads(self) -> int:
+        return self.num_attention_heads if self.num_key_value_heads is None else self.num_key_value_heads
+
+    @property
+    def resolved_intermediate_size(self) -> int:
+        return self.hidden_size * 2 if self.intermediate_size is None else self.intermediate_size
+
+
+class _DFly2SharedLayer(nn.Module):
+    """DFly2 layer reusing target sparse block indices (IndexPool/QSA) with O(1) KV rollback."""
+
+    def __init__(self, config: DFly2Config) -> None:
+        super().__init__()
+        h = config.hidden_size
+        n_heads = config.num_attention_heads
+        n_kv = config.resolved_kv_heads
+        head_dim = h // n_heads
+        inter = config.resolved_intermediate_size
+
+        self.hidden_size = h
+        self.num_heads = n_heads
+        self.num_kv_heads = n_kv
+        self.head_dim = head_dim
+        self.page_size = int(config.page_size)
+        self.top_k_blocks = int(config.top_k_blocks)
+        self.rms_eps = float(config.rms_eps)
+
+        self.attn_norm_weight = nn.Parameter(torch.ones(h))
+        self.q_proj = nn.Linear(h, n_heads * head_dim, bias=False)
+        self.k_proj = nn.Linear(h, n_kv * head_dim, bias=False)
+        self.v_proj = nn.Linear(h, n_kv * head_dim, bias=False)
+        self.o_proj = nn.Linear(n_heads * head_dim, h, bias=False)
+
+        self.mlp_norm_weight = nn.Parameter(torch.ones(h))
+        self.gate_proj = nn.Linear(h, inter, bias=False)
+        self.up_proj = nn.Linear(h, inter, bias=False)
+        self.down_proj = nn.Linear(inter, h, bias=False)
+
+        self.kv_ring = _SlidingWindowKVRing(window_size=config.window_size)
+
+    @property
+    def seq_len(self) -> int:
+        return self.kv_ring.seq_len
+
+    def crop(self, new_len: int) -> None:
+        self.kv_ring.crop(new_len)
+
+    def reset(self) -> None:
+        self.kv_ring.reset()
+
+    def _gather_sparse_kv(
+        self,
+        k_all: torch.Tensor,
+        v_all: torch.Tensor,
+        block_indices: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        kv_len = int(k_all.shape[2])
+        if block_indices is None or block_indices.numel() == 0 or kv_len <= self.page_size:
+            return k_all, v_all
+
+        blk = block_indices.reshape(-1).to(device=k_all.device, dtype=torch.long)
+        if blk.numel() > self.top_k_blocks:
+            blk = blk[: self.top_k_blocks]
+        offsets = torch.arange(self.page_size, device=k_all.device, dtype=torch.long)
+        pos = (blk.unsqueeze(1) * self.page_size + offsets.unsqueeze(0)).reshape(-1)
+        pos = pos[(pos >= 0) & (pos < kv_len)]
+        # Always retain the trailing local page so newly appended draft tokens stay visible.
+        local_tail = torch.arange(max(0, kv_len - self.page_size), kv_len, device=k_all.device, dtype=torch.long)
+        pos = torch.unique(torch.cat([pos, local_tail], dim=0), sorted=True)
+        if pos.numel() == 0:
+            return k_all, v_all
+        return k_all.index_select(2, pos), v_all.index_select(2, pos)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        block_indices: torch.Tensor | None = None,
+        shared_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        b, s, _ = x.shape
+        h_norm = _rms_norm(x, self.attn_norm_weight, eps=self.rms_eps)
+        inp = h_norm.to(dtype=self.q_proj.weight.dtype)
+
+        q = self.q_proj(inp).view(b, s, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(inp).view(b, s, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(inp).view(b, s, self.num_kv_heads, self.head_dim).transpose(1, 2)
+
+        k_local, v_local = self.kv_ring.update(k.detach(), v.detach())
+        if shared_kv is not None:
+            k_sh, v_sh = shared_kv
+            k_all = torch.cat([k_sh.to(device=k.device, dtype=k.dtype), k], dim=2)
+            v_all = torch.cat([v_sh.to(device=v.device, dtype=v.dtype), v], dim=2)
+        else:
+            k_all, v_all = k_local, v_local
+
+        k_sel, v_sel = self._gather_sparse_kv(k_all, v_all, block_indices)
+        if self.num_heads != self.num_kv_heads:
+            rep = self.num_heads // self.num_kv_heads
+            k_att = k_sel.repeat_interleave(rep, dim=1)
+            v_att = v_sel.repeat_interleave(rep, dim=1)
+        else:
+            k_att, v_att = k_sel, v_sel
+
+        attn_out = F.scaled_dot_product_attention(q, k_att, v_att, is_causal=False)
+        merged = attn_out.transpose(1, 2).contiguous().view(b, s, self.num_heads * self.head_dim)
+        x = x + self.o_proj(merged).to(dtype=x.dtype)
+
+        m_norm = _rms_norm(x, self.mlp_norm_weight, eps=self.rms_eps)
+        m_inp = m_norm.to(dtype=self.gate_proj.weight.dtype)
+        x = x + self.down_proj(F.silu(self.gate_proj(m_inp)) * self.up_proj(m_inp)).to(dtype=x.dtype)
+        return x
+
+
+class DFly2Drafter(nn.Module):
+    """Hy4-Flash 5-layer KV + sparse Index-Share lossless drafter with O(1) rollback."""
+
+    def __init__(
+        self,
+        config: DFly2Config,
+        *,
+        embed_tokens: nn.Module | torch.Tensor,
+        lm_head: nn.Module | torch.Tensor | None = None,
+        fr_spec_head: FRSpecVocabHead | None = None,
+    ) -> None:
+        super().__init__()
+        if lm_head is None and fr_spec_head is None:
+            raise ValueError("DFly2Drafter requires lm_head or fr_spec_head")
+
+        self.config = config
+        object.__setattr__(self, "_shared_embed_tokens", embed_tokens)
+        object.__setattr__(self, "_shared_lm_head", lm_head)
+        object.__setattr__(self, "_shared_fr_spec_head", fr_spec_head)
+
+        h = config.hidden_size
+        self.enorm_weight = nn.Parameter(torch.ones(h))
+        self.hnorm_weight = nn.Parameter(torch.ones(h))
+        self.eh_proj = nn.Linear(h * 2, h, bias=False)
+        self.layers = nn.ModuleList([_DFly2SharedLayer(config) for _ in range(config.num_layers)])
+        self.final_norm_weight = nn.Parameter(torch.ones(h))
+
+        self._last_target_hidden: torch.Tensor | None = None
+        self._target_block_indices: torch.Tensor | None = None
+        self._shared_target_kv: list[tuple[torch.Tensor, torch.Tensor] | None] | None = None
+        self._committed_kv_len: int = 0
+        self._pre_draft_kv_len: int = 0
+        self._last_proposed_k: int = 0
+        self.total_proposed: int = 0
+        self.total_accepted: int = 0
+        self.steps: int = 0
+
+    @property
+    def embed_tokens(self) -> nn.Module | torch.Tensor:
+        return object.__getattribute__(self, "_shared_embed_tokens")
+
+    @property
+    def lm_head(self) -> nn.Module | torch.Tensor | None:
+        return object.__getattribute__(self, "_shared_lm_head")
+
+    @property
+    def fr_spec_head(self) -> FRSpecVocabHead | None:
+        return object.__getattribute__(self, "_shared_fr_spec_head")
+
+    @property
+    def kv_seq_len(self) -> int:
+        return self.layers[0].seq_len if len(self.layers) > 0 else 0
+
+    @property
+    def target_block_indices(self) -> torch.Tensor | None:
+        return self._target_block_indices
+
+    @classmethod
+    def from_random_init(
+        cls,
+        config: DFly2Config,
+        *,
+        model: Any = None,
+        embed_tokens: nn.Module | torch.Tensor | None = None,
+        lm_head: nn.Module | torch.Tensor | None = None,
+        fr_spec_head: FRSpecVocabHead | None = None,
+        seed: int | None = None,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> DFly2Drafter:
+        if model is not None:
+            if embed_tokens is None:
+                embed_tokens = _detect_embed_tokens(model)
+            if lm_head is None and fr_spec_head is None:
+                lm_head = _detect_lm_head(model)
+        if embed_tokens is None:
+            embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+        if lm_head is None and fr_spec_head is None:
+            lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+
+        if seed is not None:
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(int(seed))
+                drafter = cls(config, embed_tokens=embed_tokens, lm_head=lm_head, fr_spec_head=fr_spec_head)
+        else:
+            drafter = cls(config, embed_tokens=embed_tokens, lm_head=lm_head, fr_spec_head=fr_spec_head)
+
+        if device is not None or dtype is not None:
+            drafter = drafter.to(device=device, dtype=dtype)
+        return drafter.eval()
+
+    @classmethod
+    def from_state_dict(
+        cls,
+        state_dict: Mapping[str, torch.Tensor],
+        config: DFly2Config,
+        *,
+        model: Any = None,
+        embed_tokens: nn.Module | torch.Tensor | None = None,
+        lm_head: nn.Module | torch.Tensor | None = None,
+        fr_spec_head: FRSpecVocabHead | None = None,
+        strict: bool = False,
+    ) -> DFly2Drafter:
+        drafter = cls.from_random_init(
+            config,
+            model=model,
+            embed_tokens=embed_tokens,
+            lm_head=lm_head,
+            fr_spec_head=fr_spec_head,
+        )
+        cleaned: dict[str, torch.Tensor] = {}
+        for raw_k, v in state_dict.items():
+            k = raw_k
+            for prefix in ("dfly2.", "drafter."):
+                if k.startswith(prefix):
+                    k = k[len(prefix) :]
+                    break
+            cleaned[k] = v
+        drafter.load_state_dict(cleaned, strict=strict)
+        return drafter.eval()
+
+    def reset(self) -> None:
+        for layer in self.layers:
+            layer.reset()
+        self._last_target_hidden = None
+        self._target_block_indices = None
+        self._shared_target_kv = None
+        self._committed_kv_len = 0
+        self._pre_draft_kv_len = 0
+        self._last_proposed_k = 0
+
+    def crop(self, new_len: int) -> None:
+        """O(1) rollback of KV rings and sparse target block indices."""
+        target = max(0, int(new_len))
+        for layer in self.layers:
+            layer.crop(target)
+        self._committed_kv_len = min(self._committed_kv_len, target)
+        if self._target_block_indices is not None:
+            max_blk = (target + self.config.page_size - 1) // self.config.page_size
+            if max_blk <= 0:
+                self._target_block_indices = self._target_block_indices[:0]
+            else:
+                flat = self._target_block_indices.reshape(-1)
+                self._target_block_indices = flat[flat < max_blk]
+
+    def ingest_target_state(
+        self,
+        target_hidden: torch.Tensor | None = None,
+        *,
+        target_block_indices: torch.Tensor | Sequence[int] | None = None,
+        target_kv: Sequence[tuple[torch.Tensor, torch.Tensor] | None] | None = None,
+    ) -> None:
+        """Ingest target hidden state, sparse block indices (IndexPool), and optional shared KV."""
+        if target_hidden is not None:
+            h = target_hidden.detach()
+            if h.ndim == 1:
+                h = h.view(1, 1, -1)
+            elif h.ndim == 2:
+                h = h[-1:].unsqueeze(0)
+            elif h.ndim == 3 and int(h.shape[1]) > 1:
+                h = h[:, -1:, :]
+            self._last_target_hidden = h
+        if target_block_indices is not None:
+            if isinstance(target_block_indices, torch.Tensor):
+                self._target_block_indices = target_block_indices.detach().to(dtype=torch.long).reshape(-1)
+            else:
+                self._target_block_indices = torch.tensor(list(target_block_indices), dtype=torch.long)
+        if target_kv is not None:
+            self._shared_target_kv = list(target_kv)
+
+    def on_accept(self, n_accepted: int) -> int:
+        n_acc = max(0, int(n_accepted))
+        self.steps += 1
+        self.total_accepted += n_acc
+        self.total_proposed += max(self._last_proposed_k, n_acc)
+        new_kv_len = self._pre_draft_kv_len + n_acc
+        self.crop(new_kv_len)
+        self._committed_kv_len = new_kv_len
+        return self.kv_seq_len
+
+    def _embed_token(self, token_id: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        emb = self.embed_tokens
+        if isinstance(emb, torch.Tensor):
+            ids = torch.tensor([[int(token_id)]], dtype=torch.long, device=emb.device)
+            out = F.embedding(ids, emb)
+        else:
+            emb_dev = _infer_model_device(emb)
+            ids = torch.tensor([[int(token_id)]], dtype=torch.long, device=emb_dev)
+            out = emb(ids)
+        return out.to(device=device, dtype=dtype)
+
+    def _project_logits(self, h_vec: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if self.fr_spec_head is not None:
+            return self.fr_spec_head.draft_logits(h_vec)
+        head = self.lm_head
+        assert head is not None
+        if isinstance(head, torch.Tensor):
+            w = head.to(device=h_vec.device)
+            logits = F.linear(h_vec.to(dtype=w.dtype), w)
+        else:
+            head_dev = _infer_model_device(head)
+            w = getattr(head, "weight", None)
+            inp = h_vec.to(device=head_dev, dtype=w.dtype if isinstance(w, torch.Tensor) else h_vec.dtype)
+            logits = head(inp).to(device=h_vec.device)
+        return _mask_padding_logits(logits, self.config.valid_vocab_size), None
+
+    def propose_with_dists(
+        self,
+        last_token_id: int,
+        target_hidden: torch.Tensor | None = None,
+        k: int | None = None,
+        *,
+        target_block_indices: torch.Tensor | Sequence[int] | None = None,
+        target_kv: Sequence[tuple[torch.Tensor, torch.Tensor] | None] | None = None,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        conf_threshold: float | None = None,
+        min_drafts: int | None = None,
+        rng: torch.Generator | None = None,
+    ) -> tuple[list[int], list[_DraftDistribution], list[float]]:
+        """Autoregressively draft up to k tokens reusing target sparse block indices & KV."""
+        if target_hidden is not None or target_block_indices is not None or target_kv is not None:
+            self.ingest_target_state(
+                target_hidden, target_block_indices=target_block_indices, target_kv=target_kv
+            )
+
+        draft_k = (self.config.block_size - 1) if k is None else int(k)
+        if draft_k <= 0:
+            self._last_proposed_k = 0
+            return [], [], []
+
+        if self.kv_seq_len != self._committed_kv_len:
+            for layer in self.layers:
+                layer.crop(self._committed_kv_len)
+
+        dev = self.final_norm_weight.device
+        dtype = self.final_norm_weight.dtype
+        cur_tok = int(last_token_id)
+        cur_h = (
+            self._last_target_hidden.to(device=dev, dtype=dtype)
+            if self._last_target_hidden is not None
+            else self._embed_token(cur_tok, device=dev, dtype=dtype)
+        )
+        self._pre_draft_kv_len = self._committed_kv_len
+
+        eff_thresh = self.config.confidence_threshold if conf_threshold is None else float(conf_threshold)
+        eff_min = self.config.min_drafts if min_drafts is None else max(1, int(min_drafts))
+
+        draft_ids: list[int] = []
+        dists: list[_DraftDistribution] = []
+        confidences: list[float] = []
+        cum_conf = 1.0
+
+        with torch.no_grad():
+            for _ in range(draft_k):
+                tok_emb = self._embed_token(cur_tok, device=dev, dtype=dtype)
+                e_norm = _rms_norm(tok_emb, self.enorm_weight, eps=self.config.rms_eps)
+                h_norm = _rms_norm(cur_h, self.hnorm_weight, eps=self.config.rms_eps)
+                x = self.eh_proj(torch.cat([e_norm, h_norm], dim=-1).to(dtype=self.eh_proj.weight.dtype)).to(dtype=dtype)
+
+                for l_idx, layer in enumerate(self.layers):
+                    sh_kv = (
+                        self._shared_target_kv[l_idx]
+                        if (self._shared_target_kv is not None and l_idx < len(self._shared_target_kv))
+                        else None
+                    )
+                    x = layer(x, block_indices=self._target_block_indices, shared_kv=sh_kv)
+
+                h_out = _rms_norm(x, self.final_norm_weight, eps=self.config.rms_eps)
+                vec_h = h_out[0, -1, :]
+                logits, top_ids = self._project_logits(vec_h)
+
+                if temperature <= 0.0:
+                    probs = F.softmax(logits.to(dtype=torch.float32), dim=-1)
+                    local_idx = int(torch.argmax(probs).item())
+                    next_tok = int(top_ids[local_idx].item()) if top_ids is not None else local_idx
+                    conf = float(probs[local_idx].item())
+                    dist = _DraftDistribution(token_id=next_tok, prob_of_token=1.0, is_point_mass=True)
+                else:
+                    probs = _logits_to_probs(logits, temperature=temperature, top_p=top_p)
+                    local_idx = _sample_from_probs(probs, rng=rng)
+                    next_tok = int(top_ids[local_idx].item()) if top_ids is not None else local_idx
+                    conf = float(probs.max().item())
+                    if self.fr_spec_head is not None:
+                        q_prob = float(self.fr_spec_head.shortlist_prob(probs, next_tok))
+                        dist = _DraftDistribution(
+                            token_id=next_tok,
+                            prob_of_token=q_prob,
+                            sub_probs=probs,
+                            top_token_ids=self.fr_spec_head.top_token_ids,
+                            fr_spec_head=self.fr_spec_head,
+                        )
+                    else:
+                        dist = _DraftDistribution(
+                            token_id=next_tok,
+                            prob_of_token=float(probs[next_tok].item()),
+                            full_probs=probs,
+                        )
+
+                draft_ids.append(next_tok)
+                dists.append(dist)
+                confidences.append(conf)
+                cur_tok = next_tok
+                cur_h = x
+
+                cum_conf *= conf
+                if eff_thresh > 0.0 and len(draft_ids) >= eff_min and cum_conf < eff_thresh:
+                    break
+
+        self._last_proposed_k = len(draft_ids)
+        return draft_ids, dists, confidences
+
+    def propose(
+        self,
+        anchor_tok: int,
+        target_hidden: torch.Tensor | None = None,
+        k: int | None = None,
+        *,
+        target_block_indices: torch.Tensor | Sequence[int] | None = None,
+        target_kv: Sequence[tuple[torch.Tensor, torch.Tensor] | None] | None = None,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        conf_threshold: float | None = None,
+        min_drafts: int | None = None,
+        rng: torch.Generator | None = None,
+    ) -> tuple[list[int], list[float]]:
+        ids, _, confs = self.propose_with_dists(
+            last_token_id=anchor_tok,
+            target_hidden=target_hidden,
+            k=k,
+            target_block_indices=target_block_indices,
+            target_kv=target_kv,
+            temperature=temperature,
+            top_p=top_p,
+            conf_threshold=conf_threshold,
+            min_drafts=min_drafts,
+            rng=rng,
+        )
+        return ids, confs
+
+
+# ---------------------------------------------------------------------------
+# Cohere Temporal-Overlap Adaptive M Controller (M in {1, 2, 4, 6, 8, 16})
+# ---------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class AdaptiveMBudgetConfig:
+    """Configuration for Cohere temporal-overlap adaptive verify-width M budgeting."""
+
+    allowed_m: tuple[int, ...] = (1, 2, 4, 6, 8, 16)
+    ema_decay: float = 0.80
+    init_accept_rate: float = 0.65
+    # MoE routing & Cohere temporal overlap parameters (set num_experts=1 for dense models).
+    num_experts: int = 1
+    top_k_experts: int = 1
+    moe_weight_frac: float = 0.45
+    temporal_overlap: float = 0.55
+    overlap_decay: float = 0.60
+    dense_m_slope: float = 0.03
+    # Batch-slot pressure caps for ForeSpark integration.
+    max_slots: int = 64
+    high_pressure_ratio: float = 0.75
+    mid_pressure_ratio: float = 0.25
+    # Confidence-gated draft truncation.
+    conf_threshold: float = 0.0
+    min_drafts: int = 1
+
+    def __post_init__(self) -> None:
+        clean = tuple(sorted(set(int(m) for m in self.allowed_m) | {1}))
+        if any(m < 1 for m in clean):
+            raise ValueError(f"all allowed_m entries must be >= 1, got {self.allowed_m}")
+        self.allowed_m = clean
+        if not (0.0 < self.ema_decay < 1.0):
+            raise ValueError(f"ema_decay must be in (0, 1), got {self.ema_decay}")
+        if not (0.0 <= self.init_accept_rate <= 1.0):
+            raise ValueError(f"init_accept_rate must be in [0, 1], got {self.init_accept_rate}")
+        if self.num_experts < 1 or self.top_k_experts < 1:
+            raise ValueError("num_experts and top_k_experts must be >= 1")
+
+
+class AdaptiveMBudgetController:
+    """Cohere temporal-overlap adaptive M in {1, 2, 4, 6, 8, 16} verify-width controller.
+
+    Balances expected emitted tokens E[tau(M)] against MoE unique-expert read amplification
+    (avoiding the M=8 51.2-expert blowup on Inkling-2-Mini while capturing the M=4 sweet spot)
+    and optional ForeSpark batch-slot pressure active_slots / max_slots.
+    """
+
+    def __init__(self, config: AdaptiveMBudgetConfig | None = None) -> None:
+        self.config = config or AdaptiveMBudgetConfig()
+        self.ema_accept_rate: float = float(self.config.init_accept_rate)
+        self.ema_tau: float = 1.0
+        self.observations: int = 0
+        self._ema_unique_experts: dict[int, float] = {}
+
+    def reset(self) -> None:
+        self.ema_accept_rate = float(self.config.init_accept_rate)
+        self.ema_tau = 1.0
+        self.observations = 0
+        self._ema_unique_experts.clear()
+
+    def estimated_unique_experts(self, m: int) -> float:
+        """Estimate unique routed experts read for verify width M using temporal overlap."""
+        m_i = max(1, int(m))
+        cfg = self.config
+        if cfg.num_experts <= 1:
+            return 1.0
+        if m_i in self._ema_unique_experts:
+            return self._ema_unique_experts[m_i]
+        u = float(min(cfg.top_k_experts, cfg.num_experts))
+        for step in range(1, m_i):
+            overlap = cfg.temporal_overlap * (cfg.overlap_decay ** (step - 1))
+            p_unseen = max(0.0, 1.0 - (u / float(cfg.num_experts)))
+            u = min(float(cfg.num_experts), u + float(cfg.top_k_experts) * (1.0 - overlap) * p_unseen)
+        return u
+
+    def relative_step_cost(self, m: int) -> float:
+        """Normalized verify step latency relative to M=1 (1.0)."""
+        m_i = max(1, int(m))
+        cfg = self.config
+        dense_part = 1.0 + cfg.dense_m_slope * float(m_i - 1)
+        if cfg.num_experts <= 1:
+            return dense_part
+        uniq = self.estimated_unique_experts(m_i)
+        moe_ratio = uniq / max(1.0, float(cfg.top_k_experts))
+        return (1.0 - cfg.moe_weight_frac) * dense_part + cfg.moe_weight_frac * moe_ratio
+
+    def expected_tau(
+        self,
+        m: int,
+        *,
+        draft_confidences: Sequence[float] | None = None,
+    ) -> float:
+        """Expected emitted tokens E[tau(M)] = 1 + sum_{j=1}^{M-1} prod_{i<=j} p_i."""
+        m_i = max(1, int(m))
+        if m_i <= 1:
+            return 1.0
+        p_ema = min(0.995, max(0.0, self.ema_accept_rate))
+        total = 1.0
+        surv = 1.0
+        for j in range(m_i - 1):
+            if draft_confidences is not None and j < len(draft_confidences):
+                c_j = min(1.0, max(0.0, float(draft_confidences[j])))
+                p_j = 0.5 * p_ema + 0.5 * c_j
+            else:
+                p_j = p_ema
+            surv *= p_j
+            total += surv
+        return total
+
+    def slot_pressure_cap(self, active_slots: int = 1, max_slots: int | None = None) -> int:
+        """Cap M based on ForeSpark batch-slot utilization active_slots / max_slots."""
+        slots = max(1, int(active_slots))
+        cap_slots = max(1, int(self.config.max_slots if max_slots is None else max_slots))
+        pressure = float(slots) / float(cap_slots)
+        if slots >= 384 or pressure >= 0.90:
+            return 2
+        if slots >= 16 or pressure >= self.config.high_pressure_ratio:
+            return 4
+        if slots > 4 or pressure >= self.config.mid_pressure_ratio:
+            return 6
+        return max(self.config.allowed_m)
+
+    def select_m(
+        self,
+        *,
+        max_m: int | None = None,
+        active_slots: int = 1,
+        max_slots: int | None = None,
+        draft_confidences: Sequence[float] | None = None,
+        suffix_hit: bool = False,
+    ) -> int:
+        """Select optimal verify width M in allowed_m maximizing E[tau(M)] / relative_step_cost(M)."""
+        pressure_cap = self.slot_pressure_cap(active_slots=active_slots, max_slots=max_slots)
+        eff_max = pressure_cap if max_m is None else min(int(max_m), pressure_cap)
+
+        best_m = 1
+        best_score = 1.0
+        for m in self.config.allowed_m:
+            if m > eff_max:
+                continue
+            if m == 1:
+                continue
+            if suffix_hit:
+                # Near-certain suffix copy chains have high continuation survival.
+                p_suf = max(self.ema_accept_rate, 0.92)
+                tau = 1.0 + sum(p_suf ** (j + 1) for j in range(m - 1))
+            else:
+                tau = self.expected_tau(m, draft_confidences=draft_confidences)
+            score = tau / max(1e-6, self.relative_step_cost(m))
+            if score > best_score:
+                best_score = score
+                best_m = m
+        return best_m
+
+    def apply_confidence_gate(
+        self,
+        draft_tokens: Sequence[int],
+        confidences: Sequence[float],
+        *,
+        conf_threshold: float | None = None,
+        min_drafts: int | None = None,
+    ) -> int:
+        thresh = self.config.conf_threshold if conf_threshold is None else float(conf_threshold)
+        min_d = self.config.min_drafts if min_drafts is None else int(min_drafts)
+        return truncate_by_confidence(
+            draft_tokens,
+            confidences,
+            conf_threshold=thresh,
+            min_drafts=min_d,
+        )
+
+    def observe(
+        self,
+        k_drafted: int,
+        n_accepted: int,
+        *,
+        unique_experts_observed: int | None = None,
+    ) -> None:
+        """Update EMA acceptance rate and optional observed MoE unique-expert count."""
+        k = max(0, int(k_drafted))
+        acc = max(0, min(k, int(n_accepted)))
+        if k == 0:
+            return
+        self.observations += 1
+        decay = self.config.ema_decay
+        # Exact geometric MLE update per observed draft positions (up to first rejection).
+        reached = min(k, acc + 1)
+        step_rate = float(acc) / float(max(1, reached))
+        self.ema_accept_rate = decay * self.ema_accept_rate + (1.0 - decay) * step_rate
+        self.ema_tau = decay * self.ema_tau + (1.0 - decay) * float(acc)
+        if unique_experts_observed is not None and unique_experts_observed > 0:
+            m_obs = k + 1
+            prev = self._ema_unique_experts.get(m_obs, float(unique_experts_observed))
+            self._ema_unique_experts[m_obs] = decay * prev + (1.0 - decay) * float(unique_experts_observed)
+
+
+# ---------------------------------------------------------------------------
+# Tier 1 Mojo Suffix Helper & 3-Tier UnifiedSpeculatorRouter
+# ---------------------------------------------------------------------------
+
+
+def _try_mojo_suffix_propose(history: Sequence[int], max_draft: int) -> tuple[list[int], int] | None:
+    """Invoke zero-GIL Mojo mate_cpu_suffix_propose when available; returns (draft, match_len) or None."""
+    if max_draft <= 0 or len(history) < 2:
+        return None
+    try:
+        import numpy as np
+        from ._bridge import cpu_suffix_propose
+    except Exception:
+        return None
+
+    try:
+        arr = np.asarray(history, dtype=np.int32)
+        out = cpu_suffix_propose(arr, max_draft=int(max_draft))
+    except Exception:
+        return None
+    if out.size == 0:
+        return [], 0
+    draft = [int(t) for t in out.tolist()]
+    # Measure exact matched suffix length for confidence gating.
+    n = len(history)
+    max_probe = min(32, n - 1)
+    best_match = 0
+    for ml in range(max_probe, 0, -1):
+        suffix = history[n - ml :]
+        limit = n - ml
+        found = False
+        for start in range(limit - 1, -1, -1):
+            if start + ml < n and history[start : start + ml] == suffix and int(history[start + ml]) == draft[0]:
+                found = True
+                break
+        if found:
+            best_match = ml
+            break
+    return draft, max(1, best_match)
+
+
+@dataclass(slots=True)
+class UnifiedSpeculatorRouterConfig:
+    """Configuration for 3-tier zero-loss UnifiedSpeculatorRouter."""
+
+    use_mojo_suffix: bool = True
+    suffix_min_match_len: int = 2
+    suffix_max_ngram: int = 32
+    suffix_alpha: float = 1.5
+    suffix_confidence_threshold: float = 0.60
+    suffix_session_memory: bool = True
+    use_tree_verify: bool = False
+    tree_branch_factor: int = 2
+    max_verify_len: int = 16
+    conf_threshold: float = 0.0
+    min_drafts: int = 1
+    valid_vocab_size: int | None = None
+
+
+@dataclass(slots=True)
+class RoutedProposal:
+    """Draft proposal emitted by UnifiedSpeculatorRouter."""
+
+    tier: int
+    source: str
+    draft_tokens: list[int]
+    draft_dists: list[_DraftDistribution]
+    confidences: list[float]
+    verify_m: int
+    neural_bypassed: bool = False
+    tree: SpeculativeTree | None = None
+
+
+class UnifiedSpeculatorRouter:
+    """3-tier strictly lossless speculative router with Cohere adaptive M budgeting.
+
+    Tier 1 (<20 us): Zero-GIL Mojo cpu_suffix_propose (with SuffixSpeculator fallback).
+    Tier 2: Parallel block drafter (DFlash2Drafter or DSpineB16Drafter) with optional
+            zero-extra-FLOP Top-K candidate subtree extraction & exact Markov top-16 q_d.
+    Tier 3: Autoregressive / Markov drafter (DSparkDrafter, DFly2Drafter, NativeMTPDrafter).
+    """
+
+    def __init__(
+        self,
+        *,
+        config: UnifiedSpeculatorRouterConfig | None = None,
+        suffix_speculator: SuffixSpeculator | None = None,
+        block_drafter: DFlash2Drafter | DSpineB16Drafter | None = None,
+        ar_drafter: DSparkDrafter | DFly2Drafter | NativeMTPDrafter | None = None,
+        budget_controller: AdaptiveMBudgetController | None = None,
+        rollback_manager: SpeculativeRollbackManager | None = None,
+    ) -> None:
+        self.config = config or UnifiedSpeculatorRouterConfig()
+        self.suffix_speculator = suffix_speculator or SuffixSpeculator(
+            min_match_len=self.config.suffix_min_match_len,
+            max_ngram=self.config.suffix_max_ngram,
+            max_verify_len=max(2, self.config.max_verify_len),
+            enable_session_memory=self.config.suffix_session_memory,
+        )
+        self.block_drafter = block_drafter
+        self.ar_drafter = ar_drafter
+        self.budget_controller = budget_controller or AdaptiveMBudgetController()
+        self.rollback_manager = rollback_manager
+
+        self._history: list[int] = []
+        self._last_hidden: torch.Tensor | None = None
+        self._last_tier: int = 0
+        self._last_source: str = "none"
+        self._last_k: int = 0
+        self.tier_counts: dict[int, int] = {1: 0, 2: 0, 3: 0}
+        self.neural_bypass_count: int = 0
+        self.mojo_suffix_hits: int = 0
+        self.total_drafted: int = 0
+        self.total_accepted: int = 0
+
+    def reset(self) -> None:
+        self._history = []
+        self._last_hidden = None
+        self._last_tier = 0
+        self._last_source = "none"
+        self._last_k = 0
+        self.suffix_speculator.reset_request(commit_to_session=False)
+        if self.block_drafter is not None:
+            self.block_drafter.reset()
+        if self.ar_drafter is not None and hasattr(self.ar_drafter, "reset"):
+            self.ar_drafter.reset()
+        self.budget_controller.reset()
+
+    def observe_tokens(
+        self,
+        token_ids: Sequence[int],
+        hidden: torch.Tensor | None = None,
+        *,
+        target_features: Any = None,
+        target_visits: Any = None,
+        target_block_indices: torch.Tensor | Sequence[int] | None = None,
+    ) -> None:
+        ids = [int(t) for t in token_ids]
+        if ids:
+            self._history.extend(ids)
+            self.suffix_speculator.update(ids)
+        if hidden is not None:
+            self._last_hidden = hidden
+        if target_features is not None and self.block_drafter is not None:
+            self.block_drafter.ingest_target_features(target_features)
+        if target_visits is not None and isinstance(self.ar_drafter, DSparkDrafter):
+            self.ar_drafter.ingest_target_visits(target_visits)
+        elif target_features is not None and isinstance(self.ar_drafter, DSparkDrafter):
+            self.ar_drafter.ingest_target_visits(target_features)
+        if isinstance(self.ar_drafter, DFly2Drafter) and (
+            hidden is not None or target_block_indices is not None
+        ):
+            self.ar_drafter.ingest_target_state(hidden, target_block_indices=target_block_indices)
+
+    def _tier1_suffix_propose(self, max_draft: int) -> tuple[list[int], float, str]:
+        if max_draft <= 0 or len(self._history) < self.config.suffix_min_match_len:
+            return [], 0.0, "none"
+
+        if self.config.use_mojo_suffix:
+            mojo_res = _try_mojo_suffix_propose(self._history, max_draft=max_draft)
+            if mojo_res is not None:
+                draft, match_len = mojo_res
+                if draft and match_len >= self.config.suffix_min_match_len:
+                    conf = 1.0 - math.exp(-float(match_len) / 2.5)
+                    self.mojo_suffix_hits += 1
+                    return draft, conf, "suffix_mojo"
+
+        py_draft = self.suffix_speculator.propose(
+            self._history,
+            max_draft=max_draft,
+            alpha=self.config.suffix_alpha,
+        )
+        if py_draft:
+            est_match = max(self.config.suffix_min_match_len, int(round(len(py_draft) / max(0.5, self.config.suffix_alpha))))
+            conf = 1.0 - math.exp(-float(est_match) / 2.5)
+            return py_draft, conf, "suffix_py"
+        return [], 0.0, "none"
+
+    def propose_route(
+        self,
+        last_token: int,
+        *,
+        max_k: int | None = None,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        active_slots: int = 1,
+        max_slots: int | None = None,
+        hidden: torch.Tensor | None = None,
+        target_features: Any = None,
+        target_visits: Any = None,
+        target_block_indices: torch.Tensor | Sequence[int] | None = None,
+        use_tree: bool | None = None,
+        rng: torch.Generator | None = None,
+    ) -> RoutedProposal:
+        """Select optimal verify width M and route across Tiers 1 -> 2 -> 3."""
+        if hidden is not None:
+            self._last_hidden = hidden
+        if target_features is not None and self.block_drafter is not None:
+            self.block_drafter.ingest_target_features(target_features)
+        if target_visits is not None and isinstance(self.ar_drafter, DSparkDrafter):
+            self.ar_drafter.ingest_target_visits(target_visits)
+        if isinstance(self.ar_drafter, DFly2Drafter) and (
+            hidden is not None or target_block_indices is not None
+        ):
+            self.ar_drafter.ingest_target_state(hidden, target_block_indices=target_block_indices)
+
+        max_m_cap = self.config.max_verify_len if max_k is None else min(self.config.max_verify_len, int(max_k) + 1)
+        if max_m_cap <= 1:
+            self._last_tier = 0
+            self._last_source = "none"
+            self._last_k = 0
+            return RoutedProposal(
+                tier=0,
+                source="none",
+                draft_tokens=[],
+                draft_dists=[],
+                confidences=[],
+                verify_m=1,
+            )
+
+        # Tier 1: Zero-GIL Mojo suffix (bypasses neural drafters when confidence >= threshold).
+        suf_m = self.budget_controller.select_m(
+            max_m=max_m_cap,
+            active_slots=active_slots,
+            max_slots=max_slots,
+            suffix_hit=True,
+        )
+        suf_k = max(0, suf_m - 1)
+        has_neural = (self.block_drafter is not None) or (self.ar_drafter is not None)
+        if suf_k > 0:
+            suf_draft, suf_conf, suf_src = self._tier1_suffix_propose(max_draft=suf_k)
+            if suf_draft and (suf_conf >= self.config.suffix_confidence_threshold or not has_neural):
+                dists = [_DraftDistribution(token_id=t, prob_of_token=1.0, is_point_mass=True) for t in suf_draft]
+                confs = [suf_conf] * len(suf_draft)
+                self._last_tier = 1
+                self._last_source = suf_src
+                self._last_k = len(suf_draft)
+                self.tier_counts[1] += 1
+                if has_neural:
+                    self.neural_bypass_count += 1
+                return RoutedProposal(
+                    tier=1,
+                    source=suf_src,
+                    draft_tokens=suf_draft,
+                    draft_dists=dists,
+                    confidences=confs,
+                    verify_m=len(suf_draft) + 1,
+                    neural_bypassed=True,
+                )
+
+        target_m = self.budget_controller.select_m(
+            max_m=max_m_cap,
+            active_slots=active_slots,
+            max_slots=max_slots,
+            suffix_hit=False,
+        )
+        k_budget = max(0, target_m - 1)
+        if k_budget <= 0:
+            self._last_tier = 0
+            self._last_source = "m1_fallback"
+            self._last_k = 0
+            return RoutedProposal(
+                tier=0,
+                source="m1_fallback",
+                draft_tokens=[],
+                draft_dists=[],
+                confidences=[],
+                verify_m=1,
+            )
+
+        want_tree = (self.config.use_tree_verify if use_tree is None else bool(use_tree)) and (active_slots <= 4)
+
+        # Tier 2: Parallel block drafter (DFlash2 / DSpine-b16).
+        if self.block_drafter is not None:
+            blk_cap = min(k_budget, max(1, self.block_drafter.config.block_size - 1))
+            src_name = "dspine_b16" if isinstance(self.block_drafter, DSpineB16Drafter) else "dflash2"
+            if want_tree:
+                tree = self.block_drafter.propose_tree(
+                    anchor_tok=int(last_token),
+                    k=blk_cap,
+                    max_nodes=target_m,
+                    branch_factor=self.config.tree_branch_factor,
+                    temperature=temperature,
+                    top_p=top_p,
+                )
+                if tree.num_draft_nodes > 0:
+                    self._last_tier = 2
+                    self._last_source = f"{src_name}_tree"
+                    self._last_k = tree.num_draft_nodes
+                    self.tier_counts[2] += 1
+                    return RoutedProposal(
+                        tier=2,
+                        source=f"{src_name}_tree",
+                        draft_tokens=list(tree.token_ids[1:]),
+                        draft_dists=[
+                            d if d is not None else _DraftDistribution(t, 1.0, is_point_mass=True)
+                            for t, d in zip(tree.token_ids[1:], tree.node_dists[1:])
+                        ],
+                        confidences=[1.0] * tree.num_draft_nodes,
+                        verify_m=tree.num_nodes,
+                        tree=tree,
+                    )
+            else:
+                if isinstance(self.block_drafter, DSpineB16Drafter):
+                    d_ids, d_dists, d_confs = self.block_drafter.propose_with_dists(
+                        last_token_id=int(last_token),
+                        k=blk_cap,
+                        temperature=temperature,
+                        top_p=top_p,
+                        conf_threshold=self.config.conf_threshold,
+                        min_drafts=self.config.min_drafts,
+                        rng=rng,
+                    )
+                else:
+                    if temperature > 0.0:
+                        d_ids, d_dists, d_confs = self.block_drafter.propose_markov(
+                            anchor_tok=int(last_token),
+                            k=blk_cap,
+                            temperature=temperature,
+                            top_p=top_p,
+                            conf_threshold=self.config.conf_threshold,
+                            min_drafts=self.config.min_drafts,
+                            rng=rng,
+                        )
+                    else:
+                        d_ids, d_dists = self.block_drafter.propose_with_dists(
+                            last_token_id=int(last_token),
+                            k=blk_cap,
+                            temperature=0.0,
+                            top_p=top_p,
+                            rng=rng,
+                        )
+                        d_confs = [1.0] * len(d_ids)
+
+                if self.config.conf_threshold > 0.0 and d_ids:
+                    keep_n = self.budget_controller.apply_confidence_gate(
+                        d_ids, d_confs, conf_threshold=self.config.conf_threshold, min_drafts=self.config.min_drafts
+                    )
+                    d_ids = d_ids[:keep_n]
+                    d_dists = d_dists[:keep_n]
+                    d_confs = d_confs[:keep_n]
+
+                if d_ids:
+                    self._last_tier = 2
+                    self._last_source = src_name
+                    self._last_k = len(d_ids)
+                    self.tier_counts[2] += 1
+                    return RoutedProposal(
+                        tier=2,
+                        source=src_name,
+                        draft_tokens=d_ids,
+                        draft_dists=d_dists,
+                        confidences=d_confs,
+                        verify_m=len(d_ids) + 1,
+                    )
+
+        # Tier 3: Autoregressive / Markov drafter (DSpark / DFly2 / NativeMTP).
+        if self.ar_drafter is not None:
+            if isinstance(self.ar_drafter, DSparkDrafter):
+                ar_cap = min(k_budget, max(1, self.ar_drafter.config.block_size - 1))
+                d_ids, d_dists, d_confs = self.ar_drafter.propose_with_dists(
+                    last_token_id=int(last_token),
+                    k=ar_cap,
+                    temperature=temperature,
+                    top_p=top_p,
+                    conf_threshold=self.config.conf_threshold,
+                    min_drafts=self.config.min_drafts,
+                    rng=rng,
+                )
+                src_name = "dspark"
+            elif isinstance(self.ar_drafter, DFly2Drafter):
+                ar_cap = min(k_budget, max(1, self.ar_drafter.config.block_size - 1))
+                d_ids, d_dists, d_confs = self.ar_drafter.propose_with_dists(
+                    last_token_id=int(last_token),
+                    k=ar_cap,
+                    temperature=temperature,
+                    top_p=top_p,
+                    conf_threshold=self.config.conf_threshold,
+                    min_drafts=self.config.min_drafts,
+                    rng=rng,
+                )
+                src_name = "dfly2"
+            else:
+                if self._last_hidden is None:
+                    d_ids, d_dists, d_confs = [], [], []
+                else:
+                    d_ids, d_dists = self.ar_drafter.propose_with_dists(
+                        last_token_id=int(last_token),
+                        last_hidden=self._last_hidden,
+                        k=k_budget,
+                        temperature=temperature,
+                        top_p=top_p,
+                        rng=rng,
+                    )
+                    d_confs = [float(d.prob_of_token) for d in d_dists]
+                src_name = "mtp"
+
+            if d_ids:
+                self._last_tier = 3
+                self._last_source = src_name
+                self._last_k = len(d_ids)
+                self.tier_counts[3] += 1
+                return RoutedProposal(
+                    tier=3,
+                    source=src_name,
+                    draft_tokens=d_ids,
+                    draft_dists=d_dists,
+                    confidences=d_confs,
+                    verify_m=len(d_ids) + 1,
+                )
+
+        self._last_tier = 0
+        self._last_source = "none"
+        self._last_k = 0
+        return RoutedProposal(
+            tier=0,
+            source="none",
+            draft_tokens=[],
+            draft_dists=[],
+            confidences=[],
+            verify_m=1,
+        )
+
+    def propose(
+        self,
+        last_token: int,
+        max_k: int,
+        hidden: torch.Tensor | None = None,
+        dice_seed: int | None = None,
+    ) -> tuple[list[int], dict[str, Any]]:
+        """SpeculatorProtocol-compliant propose() adapter."""
+        del dice_seed
+        res = self.propose_route(last_token=last_token, max_k=max_k, hidden=hidden, use_tree=False)
+        return res.draft_tokens, {
+            "tier": res.tier,
+            "source": res.source,
+            "verify_m": res.verify_m,
+            "neural_bypassed": res.neural_bypassed,
+            "confidences": res.confidences,
+            "dists": res.draft_dists,
+        }
+
+    def on_verify(
+        self,
+        accepted_count: int,
+        new_seq_len: int,
+        *,
+        unique_experts_observed: int | None = None,
+    ) -> None:
+        """Update budget controller and roll back drafter states in O(1)."""
+        n_acc = max(0, int(accepted_count))
+        self.total_drafted += self._last_k
+        self.total_accepted += n_acc
+        self.budget_controller.observe(
+            self._last_k,
+            n_acc,
+            unique_experts_observed=unique_experts_observed,
+        )
+        if self._last_tier == 2 and self.block_drafter is not None:
+            self.block_drafter.on_accept(n_acc)
+        elif self._last_tier == 3 and self.ar_drafter is not None:
+            if isinstance(self.ar_drafter, (DSparkDrafter, DFly2Drafter)):
+                self.ar_drafter.on_accept(n_acc)
+            elif hasattr(self.ar_drafter, "crop"):
+                self.ar_drafter.crop(new_seq_len)
+
+    def verify_and_update(
+        self,
+        proposal: RoutedProposal,
+        target_logits: torch.Tensor,
+        *,
+        target_kv_len_before: int = 0,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        rng: torch.Generator | None = None,
+        unique_experts_observed: int | None = None,
+        conv1d_specs: Sequence[torch.Tensor] | None = None,
+        gdn_tree_inputs: Sequence[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
+        rollback_snapshot: dict[str, Any] | None = None,
+    ) -> LosslessVerifyResult:
+        """Run exact lossless chain/tree verification, update controller, and trigger O(1) rollback."""
+        if proposal.tree is not None:
+            ver = lossless_verify_tree(
+                target_logits,
+                proposal.tree,
+                temperature=temperature,
+                top_p=top_p,
+                valid_vocab_size=self.config.valid_vocab_size,
+                rng=rng,
+            )
+        else:
+            ver = lossless_verify_chain(
+                target_logits,
+                proposal.draft_tokens,
+                proposal.draft_dists,
+                temperature=temperature,
+                top_p=top_p,
+                valid_vocab_size=self.config.valid_vocab_size,
+                rng=rng,
+            )
+
+        new_seq_len = int(target_kv_len_before) + 1 + ver.n_accepted
+        self.on_verify(ver.n_accepted, new_seq_len, unique_experts_observed=unique_experts_observed)
+        if self.rollback_manager is not None:
+            self.rollback_manager.on_verify(
+                target_kv_len=new_seq_len,
+                accepted_path_indices=ver.accepted_path_indices,
+                conv1d_specs=conv1d_specs,
+                gdn_tree_inputs=gdn_tree_inputs,
+                snapshot=rollback_snapshot,
+            )
+        return ver
+
+    def generate_with_model(
+        self,
+        model: Any,
+        prompt_ids: Sequence[int] | torch.Tensor,
+        *,
+        max_new_tokens: int = 128,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        use_tree: bool | None = None,
+        seed: int | None = None,
+    ) -> dict[str, Any]:
+        """End-to-end strictly lossless generation over a causal LM (supports chain & tree verify)."""
+        device = _infer_model_device(model)
+        if isinstance(prompt_ids, torch.Tensor):
+            inp = prompt_ids.to(device=device, dtype=torch.long)
+            if inp.ndim == 1:
+                inp = inp.unsqueeze(0)
+        else:
+            inp = torch.tensor([list(prompt_ids)], dtype=torch.long, device=device)
+
+        prompt_list = [int(t) for t in inp[0].detach().cpu().tolist()]
+        rng = torch.Generator().manual_seed(int(seed)) if seed is not None else None
+        need_hidden = (self.block_drafter is not None) or (self.ar_drafter is not None)
+
+        self.reset()
+        self.observe_tokens(prompt_list)
+
+        with torch.no_grad():
+            out = _spec_forward_step(model, inp, None, output_hidden_states=need_hidden)
+
+        past_kv = _extract_past_kv(out)
+        if need_hidden:
+            h_states = getattr(out, "hidden_states", None)
+            last_h = _extract_last_hidden(out)
+            self.observe_tokens(
+                [],
+                hidden=last_h[:, -1:, :] if last_h is not None else None,
+                target_features=h_states if h_states is not None else last_h,
+                target_visits=h_states if h_states is not None else last_h,
+            )
+
+        first_tok = _sample_with_generator(
+            out.logits[0, -1, :],
+            temperature=temperature,
+            top_p=top_p,
+            valid_vocab_size=self.config.valid_vocab_size,
+            rng=rng,
+        )
+        generated: list[int] = [first_tok]
+        self.observe_tokens([first_tok])
+        pending_tok = first_tok
+        verify_steps = 0
+        m1_steps = 0
+
+        def _compact_kv_to_path(kv: Any, kv_before: int, path_indices: Sequence[int]) -> Any:
+            if kv is None:
+                return None
+            # Fast O(1) path when accepted indices are contiguous [0, 1, ..., L-1].
+            if list(path_indices) == list(range(len(path_indices))):
+                return _crop_kv_cache(kv, kv_before + len(path_indices))
+            keep_idx = list(range(kv_before)) + [kv_before + int(i) for i in path_indices]
+            idx_t = torch.tensor(keep_idx, dtype=torch.long, device=device)
+            if isinstance(kv, tuple):
+                return tuple(
+                    (layer[0].index_select(-2, idx_t), layer[1].index_select(-2, idx_t))
+                    for layer in kv
+                )
+            # DynamicCache (transformers >= 4.45) supports layers list or key_cache/value_cache.
+            layers_attr = getattr(kv, "layers", None)
+            if isinstance(layers_attr, list) and layers_attr and hasattr(layers_attr[0], "keys"):
+                for lyr in layers_attr:
+                    lyr.keys = lyr.keys.index_select(-2, idx_t)
+                    lyr.values = lyr.values.index_select(-2, idx_t)
+                return kv
+            k_cache = getattr(kv, "key_cache", None)
+            v_cache = getattr(kv, "value_cache", None)
+            if isinstance(k_cache, list) and isinstance(v_cache, list):
+                for idx_l in range(len(k_cache)):
+                    k_cache[idx_l] = k_cache[idx_l].index_select(-2, idx_t)
+                    v_cache[idx_l] = v_cache[idx_l].index_select(-2, idx_t)
+                return kv
+            return _crop_kv_cache(kv, kv_before + len(path_indices))
+
+        while len(generated) < max_new_tokens:
+            remaining = max_new_tokens - len(generated)
+            kv_before = _get_cache_seq_len(past_kv)
+            prop = self.propose_route(
+                last_token=pending_tok,
+                max_k=max(0, remaining - 1),
+                temperature=temperature,
+                top_p=top_p,
+                use_tree=use_tree,
+                rng=rng,
+            )
+
+            if not prop.draft_tokens:
+                step_ids = torch.tensor([[pending_tok]], dtype=torch.long, device=device)
+                with torch.no_grad():
+                    out = _spec_forward_step(model, step_ids, past_kv, output_hidden_states=need_hidden)
+                past_kv = _extract_past_kv(out) if _extract_past_kv(out) is not None else past_kv
+                m1_steps += 1
+                nxt = _sample_with_generator(
+                    out.logits[0, -1, :],
+                    temperature=temperature,
+                    top_p=top_p,
+                    valid_vocab_size=self.config.valid_vocab_size,
+                    rng=rng,
+                )
+                generated.append(nxt)
+                h_states = getattr(out, "hidden_states", None)
+                last_h = _extract_last_hidden(out)
+                self.observe_tokens(
+                    [nxt],
+                    hidden=last_h[:, -1:, :] if last_h is not None else None,
+                    target_features=h_states if h_states is not None else last_h,
+                    target_visits=h_states if h_states is not None else last_h,
+                )
+                pending_tok = nxt
+                continue
+
+            verify_steps += 1
+            if prop.tree is not None:
+                tree = prop.tree
+                n_nodes = tree.num_nodes
+                v_ids = tree.token_tensor(device=device)
+                pos_ids = torch.tensor(
+                    [[kv_before + d for d in tree.depths]], dtype=torch.long, device=device
+                )
+                mask = torch.full(
+                    (1, 1, n_nodes, kv_before + n_nodes),
+                    torch.finfo(torch.float32).min,
+                    dtype=torch.float32,
+                    device=device,
+                )
+                if kv_before > 0:
+                    mask[:, :, :, :kv_before] = 0.0
+                anc = tree.ancestor_mask.to(device=device)
+                mask[:, :, :, kv_before:] = torch.where(
+                    anc.view(1, 1, n_nodes, n_nodes),
+                    torch.zeros((1, 1, n_nodes, n_nodes), dtype=torch.float32, device=device),
+                    mask[:, :, :, kv_before:],
+                )
+                tree_target = model.forward if hasattr(model, "forward") else model
+                tree_params, _ = _get_callable_signature_info(tree_target)
+                tree_cache_kw = _resolve_cache_kwarg(tree_params, model)
+                with torch.no_grad():
+                    out = model(
+                        input_ids=v_ids,
+                        attention_mask=mask,
+                        position_ids=pos_ids,
+                        **{tree_cache_kw: past_kv},
+                        use_cache=True,
+                        output_hidden_states=need_hidden,
+                    )
+                past_kv = _extract_past_kv(out) if _extract_past_kv(out) is not None else past_kv
+                v_logits = out.logits[0, -n_nodes:, :]
+            else:
+                v_ids = torch.tensor([[pending_tok, *prop.draft_tokens]], dtype=torch.long, device=device)
+                with torch.no_grad():
+                    out = _spec_forward_step(model, v_ids, past_kv, output_hidden_states=need_hidden)
+                past_kv = _extract_past_kv(out) if _extract_past_kv(out) is not None else past_kv
+                v_logits = out.logits[0, -(len(prop.draft_tokens) + 1) :, :]
+
+            ver = self.verify_and_update(
+                prop,
+                v_logits,
+                target_kv_len_before=kv_before,
+                temperature=temperature,
+                top_p=top_p,
+                rng=rng,
+            )
+
+            past_kv = _compact_kv_to_path(past_kv, kv_before, ver.accepted_path_indices)
+            emitted = ver.emitted_tokens[:remaining]
+            generated.extend(emitted)
+
+            if need_hidden:
+                h_states = getattr(out, "hidden_states", None)
+                last_h = _extract_last_hidden(out)
+                path_t = torch.tensor(ver.accepted_path_indices, dtype=torch.long, device=device)
+                if h_states is not None:
+                    kept_hs = tuple(h.index_select(1, path_t) for h in h_states)
+                    last_vec = kept_hs[-1][:, -1:, :]
+                elif last_h is not None:
+                    kept_hs = last_h.index_select(1, path_t)
+                    last_vec = kept_hs[:, -1:, :]
+                else:
+                    kept_hs = None
+                    last_vec = None
+                self.observe_tokens(
+                    emitted,
+                    hidden=last_vec,
+                    target_features=kept_hs,
+                    target_visits=kept_hs,
+                )
+                if self.block_drafter is not None and self.block_drafter.seq_len > kv_before + len(ver.accepted_path_indices):
+                    self.block_drafter.crop(kv_before + len(ver.accepted_path_indices))
+            else:
+                self.observe_tokens(emitted)
+
+            pending_tok = ver.next_token
+
+        return {
+            "token_ids": generated[:max_new_tokens],
+            "verify_steps": verify_steps,
+            "m1_steps": m1_steps,
+            "tier_counts": dict(self.tier_counts),
+            "neural_bypass_count": self.neural_bypass_count,
+            "total_drafted": self.total_drafted,
+            "total_accepted": self.total_accepted,
+        }
+
+
 __all__ = [
+    "AdaptiveMBudgetConfig",
+    "AdaptiveMBudgetController",
     "BilinearPathSelector",
     "CopyLoopSpeculator",
     "DFlash2Config",
     "DFlash2DraftBlock",
     "DFlash2Drafter",
+    "DFly2Config",
+    "DFly2Drafter",
     "DICESampler",
     "DSparkBucketScheduler",
+    "DSparkConfig",
+    "DSparkDrafter",
+    "DSpineB16Config",
+    "DSpineB16Drafter",
     "DynamicDepthwiseConv2Tap",
     "FRSpecVocabHead",
     "FeatureSink",
     "GaaDGrammarDrafter",
+    "LosslessVerifyResult",
     "NativeMTPDrafter",
+    "RoutedProposal",
     "SpeculativeChunk",
     "SpeculativeConfig",
     "SpeculativeDecoder",
     "SpeculativeEngineDriver",
+    "SpeculativeRollbackManager",
     "SpeculativeStats",
+    "SpeculativeTree",
     "SuffixProtocolSpeculator",
     "SuffixSpeculator",
+    "UnifiedSpeculatorRouter",
+    "UnifiedSpeculatorRouterConfig",
+    "lossless_verify_chain",
+    "lossless_verify_tree",
     "profile_sps",
+    "truncate_by_confidence",
     "verify_greedy_vectorized",
     "verify_rejection_vectorized",
 ]

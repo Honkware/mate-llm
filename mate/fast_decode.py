@@ -20,6 +20,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import cuda_ext
+from ._hadamard import _fwht_torch_subspace
 from ._hf_utils import (
     _apply_rope,
     _extract_rmsnorm_params,
@@ -31,9 +32,11 @@ from ._hf_utils import (
 )
 from ._protocols import EngineStepBackend, SpeculatorProtocol
 from ._sampling import _is_eos, _logits_to_probs, _sample_next_token
+from ._trellis_dispatch import quantize_rotated_group_i8
 from .fused_proj import FusedTrellisProjection
 from .linear import TrellisLinear, maybe_pack_fp16_tile_scales
 from .static_kv import (
+    PagedR4KVCache,
     StaticE8KVCache,
     StaticFP16KVCache,
     StaticKVarNKVCache,
@@ -342,9 +345,14 @@ class FastDecodeRunner:
         fuse_projections: bool = True,
         seed: int = 0,
         pin_embed_tokens: bool = False,
+        use_screened_head: bool | str = "auto",
+        screened_head_min_vocab: int = 131072,
+        screened_head_coarse_bits: int = 2,
     ) -> None:
         if max_seq_len < 1:
             raise ValueError(f"max_seq_len must be positive, got {max_seq_len}")
+        if kv_mode == "r4":
+            kv_mode = "r4kv"
         if kv_mode not in ("e8", "fp16", "kvarn", "r4kv"):
             raise ValueError(f"kv_mode must be 'e8', 'fp16', 'kvarn', or 'r4kv', got {kv_mode!r}")
         if not is_supported_model(model):
@@ -352,6 +360,14 @@ class FastDecodeRunner:
                 f"model of type {type(model).__name__} is not supported by FastDecodeRunner "
                 "(expected standard decoder stack with model.embed_tokens, model.layers, "
                 "model.norm, rotary_emb, and lm_head)"
+            )
+        if not isinstance(use_screened_head, bool) and use_screened_head != "auto":
+            raise ValueError(
+                f"use_screened_head must be bool or 'auto', got {use_screened_head!r}"
+            )
+        if int(screened_head_coarse_bits) not in (1, 2):
+            raise ValueError(
+                f"screened_head_coarse_bits must be 1 or 2, got {screened_head_coarse_bits}"
             )
 
         self.model = model
@@ -365,6 +381,9 @@ class FastDecodeRunner:
         self.r4_rate = r4_rate
         self.seed = int(seed)
         self.pin_embed_tokens = bool(pin_embed_tokens)
+        self._screened_head_mode = use_screened_head
+        self._screened_head_min_vocab = int(screened_head_min_vocab)
+        self._screened_head_coarse_bits = int(screened_head_coarse_bits)
 
         backbone = model.model
         self._embed_tokens: nn.Module = backbone.embed_tokens
@@ -635,6 +654,50 @@ class FastDecodeRunner:
         self._verify_static_logits: dict[int, torch.Tensor] = {}
         self._verify_arange: dict[int, torch.Tensor] = {}
 
+        self._use_screened_head: bool = False
+        self._screened_head_index: dict[str, torch.Tensor | int] | None = None
+        if self._is_screened_head_eligible():
+            if self._screened_head_mode is True or (
+                self._screened_head_mode == "auto"
+                and int(self._lm_head.out_features) >= self._screened_head_min_vocab
+            ):
+                lm_lin = self._lm_head
+                assert isinstance(lm_lin, TrellisLinear)
+                self._screened_head_index = cuda_ext.build_screened_head_index(
+                    lm_lin.packed,
+                    lm_lin.tile_scales,
+                    lm_lin.lut_f32,
+                    lm_lin.out_features,
+                    lm_lin.padded_in,
+                    lm_lin.bits,
+                    lm_lin.trellis_depth,
+                    lm_lin.a0,
+                    lm_lin.a1,
+                    subspace_dim=lm_lin.subspace_dim,
+                    coarse_bits=self._screened_head_coarse_bits,
+                )
+                self._use_screened_head = True
+
+        self._ragged_paged_kv: PagedR4KVCache | None = None
+        self._ragged_fp16_k: dict[int, list[torch.Tensor]] = {}
+        self._ragged_fp16_v: dict[int, list[torch.Tensor]] = {}
+        self._ragged_slot_lens: dict[int, int] = {}
+
+    def _is_screened_head_eligible(self) -> bool:
+        if not isinstance(self._lm_head, TrellisLinear):
+            return False
+        lm_lin = self._lm_head
+        return bool(
+            lm_lin.bias is None
+            and lm_lin.bits in (2, 3, 4)
+            and lm_lin.trellis_depth <= 10
+            and lm_lin.subspace_dim in (64, 128)
+        )
+
+    @property
+    def screened_head_active(self) -> bool:
+        return bool(self._use_screened_head and self._screened_head_index is not None)
+
     @property
     def cuda_graph_active(self) -> bool:
         return bool(self._graph_captured or self._greedy_graph_captured)
@@ -656,6 +719,7 @@ class FastDecodeRunner:
         stats = dict(self.kv_cache.memory_stats())
         stats["embed_pinned"] = bool(self._pinned_embed_weight is not None)
         stats["embed_vram_saved_bytes"] = int(self._embed_vram_saved_bytes)
+        stats["screened_head_active"] = self.screened_head_active
         return stats
 
     def _lookup_embed(self, token_ids_2d: torch.Tensor) -> torch.Tensor:
@@ -1253,28 +1317,59 @@ class FastDecodeRunner:
                     and lm_lin.bits in (2, 3, 4)
                     and lm_lin.trellis_depth <= 10
                     and lm_lin.subspace_dim in (64, 128)
-                    and cuda_ext.has_trellis_gemv_v3_i8_argmax_preq()
                 ):
-                    next_token = cuda_ext.trellis_gemv_v3_i8_argmax_preq(
-                        lm_i8,
-                        lm_sc,
-                        lm_lin.packed,
-                        lm_lin.tile_scales,
-                        lm_lin.lut_f32,
-                        lm_lin.out_features,
-                        lm_lin.padded_in,
-                        lm_lin.bits,
-                        lm_lin.trellis_depth,
-                        lm_lin.a0,
-                        lm_lin.a1,
-                        lm_lin.subspace_dim,
-                        next_token_out=next_token_out,
-                        token_id_opt=advance_token_id,
-                        pos_opt=advance_pos,
-                        seq_len_opt=advance_seq_len,
-                        max_seq_len=self.max_seq_len,
-                    )
-                    return None, next_token
+                    if (
+                        self._use_screened_head
+                        and self._screened_head_index is not None
+                        and cuda_ext.has_screened_head_ops()
+                    ):
+                        sh_idx = self._screened_head_index
+                        next_token = cuda_ext.screened_head_argmax_i8(
+                            lm_i8,
+                            lm_sc,
+                            lm_lin.packed,
+                            lm_lin.tile_scales,
+                            lm_lin.lut_f32,
+                            sh_idx["coarse_packed"],
+                            sh_idx["coarse_scales"],
+                            sh_idx["err_norms"],
+                            lm_lin.out_features,
+                            lm_lin.padded_in,
+                            lm_lin.bits,
+                            lm_lin.trellis_depth,
+                            lm_lin.a0,
+                            lm_lin.a1,
+                            subspace_dim=lm_lin.subspace_dim,
+                            coarse_bits=int(sh_idx["coarse_bits"]),
+                            final_logit_softcapping=float(self._final_logit_softcapping or 0.0),
+                            next_token_out=next_token_out,
+                            token_id_opt=advance_token_id,
+                            pos_opt=advance_pos,
+                            seq_len_opt=advance_seq_len,
+                            max_seq_len=self.max_seq_len,
+                        )
+                        return None, next_token
+                    if cuda_ext.has_trellis_gemv_v3_i8_argmax_preq():
+                        next_token = cuda_ext.trellis_gemv_v3_i8_argmax_preq(
+                            lm_i8,
+                            lm_sc,
+                            lm_lin.packed,
+                            lm_lin.tile_scales,
+                            lm_lin.lut_f32,
+                            lm_lin.out_features,
+                            lm_lin.padded_in,
+                            lm_lin.bits,
+                            lm_lin.trellis_depth,
+                            lm_lin.a0,
+                            lm_lin.a1,
+                            lm_lin.subspace_dim,
+                            next_token_out=next_token_out,
+                            token_id_opt=advance_token_id,
+                            pos_opt=advance_pos,
+                            seq_len_opt=advance_seq_len,
+                            max_seq_len=self.max_seq_len,
+                        )
+                        return None, next_token
                 logits = lm_lin.forward_from_rotated_i8(lm_i8, lm_sc, out_dtype=hidden.dtype)
             else:
                 if pending_mlp_out is not None:
@@ -1304,6 +1399,21 @@ class FastDecodeRunner:
             if pending_mlp_out is not None:
                 hidden = hidden + pending_mlp_out
             hidden = self._norm(hidden)
+            if (
+                greedy_argmax_only
+                and m_tok == 1
+                and self._use_screened_head
+                and self._screened_head_index is not None
+                and isinstance(self._lm_head, TrellisLinear)
+            ):
+                next_token = self._screened_head_argmax_from_normed(
+                    hidden[:, 0, :],
+                    next_token_out=next_token_out,
+                    token_id_opt=advance_token_id,
+                    pos_opt=advance_pos,
+                    seq_len_opt=advance_seq_len,
+                )
+                return None, next_token
             logits = self._lm_head(hidden)
         if self._final_logit_softcapping is not None:
             cap = self._final_logit_softcapping
@@ -1315,6 +1425,52 @@ class FastDecodeRunner:
         next_tokens = torch.argmax(logits[0], dim=-1)
         return logits, next_tokens
 
+    def _screened_head_argmax_from_normed(
+        self,
+        normed_2d: torch.Tensor,
+        *,
+        next_token_out: torch.Tensor | None = None,
+        token_id_opt: torch.Tensor | None = None,
+        pos_opt: torch.Tensor | None = None,
+        seq_len_opt: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        lm_lin = self._lm_head
+        assert isinstance(lm_lin, TrellisLinear)
+        assert self._screened_head_index is not None
+        sh_idx = self._screened_head_index
+        h_f32 = normed_2d.reshape(-1, lm_lin.in_features).to(torch.float32)
+        if lm_lin.padded_in > lm_lin.in_features:
+            h_f32 = F.pad(h_f32, (0, lm_lin.padded_in - lm_lin.in_features))
+        if h_f32.is_cuda and cuda_ext.is_available():
+            x_rot = cuda_ext.signed_fwht(h_f32.contiguous(), lm_lin.signs_in, lm_lin.subspace_dim, False)
+        else:
+            x_rot = _fwht_torch_subspace(h_f32.contiguous(), lm_lin.signs_in, lm_lin.subspace_dim, inverse=False)
+        x_i8, x_sc = quantize_rotated_group_i8(x_rot, subspace_dim=lm_lin.subspace_dim)
+        return cuda_ext.screened_head_argmax_i8(
+            x_i8,
+            x_sc,
+            lm_lin.packed,
+            lm_lin.tile_scales,
+            lm_lin.lut_f32,
+            sh_idx["coarse_packed"],
+            sh_idx["coarse_scales"],
+            sh_idx["err_norms"],
+            lm_lin.out_features,
+            lm_lin.padded_in,
+            lm_lin.bits,
+            lm_lin.trellis_depth,
+            lm_lin.a0,
+            lm_lin.a1,
+            subspace_dim=lm_lin.subspace_dim,
+            coarse_bits=int(sh_idx["coarse_bits"]),
+            final_logit_softcapping=float(self._final_logit_softcapping or 0.0),
+            next_token_out=next_token_out,
+            token_id_opt=token_id_opt,
+            pos_opt=pos_opt,
+            seq_len_opt=seq_len_opt,
+            max_seq_len=self.max_seq_len,
+        )
+
     def _can_use_fused_greedy_argmax(self) -> bool:
         if not (
             self._use_cuda_v2_fusions
@@ -1324,13 +1480,21 @@ class FastDecodeRunner:
         ):
             return False
         lm_lin = self._lm_head
+        has_head_op = bool(
+            (
+                self._use_screened_head
+                and self._screened_head_index is not None
+                and cuda_ext.has_screened_head_ops()
+            )
+            or cuda_ext.has_trellis_gemv_v3_i8_argmax_preq()
+        )
         return bool(
             lm_lin.uses_dp4a_i8(self.dtype)
             and lm_lin.bias is None
             and lm_lin.bits in (2, 3, 4)
             and lm_lin.trellis_depth <= 10
             and lm_lin.subspace_dim in (64, 128)
-            and cuda_ext.has_trellis_gemv_v3_i8_argmax_preq()
+            and has_head_op
         )
 
     def _forward_m1_step_body(
@@ -1593,6 +1757,49 @@ class FastDecodeRunner:
         logits, _ = self.decode_step_m1(token_ids, int(pos))
         return logits
 
+    def decode_step_m1_greedy(
+        self,
+        token_id: torch.Tensor | int,
+        pos: int,
+    ) -> torch.Tensor:
+        """Run a single M=1 greedy argmax step (uses screened LM-head when active), returning [1]."""
+        pos_i = int(pos)
+        if pos_i < 0 or pos_i >= self.max_seq_len:
+            raise ValueError(
+                f"decode position {pos_i} out of bounds for max_seq_len={self.max_seq_len}"
+            )
+        self._load_static_token_id(token_id)
+        if self._pinned_embed_weight is not None:
+            self._stage_pinned_embed_m1(token_id)
+        if (
+            self.use_cuda_graph
+            and self._pinned_embed_weight is None
+            and self._can_use_fused_greedy_argmax()
+        ):
+            if not self._greedy_graph_captured:
+                self._capture_m1_greedy_graph(pos_i)
+            self._static_pos.fill_(pos_i)
+            self._static_seq_len.fill_(pos_i + 1)
+            assert self._greedy_graph is not None and self._greedy_next_token is not None
+            self._greedy_graph.replay()
+            self.kv_cache.seq_len = pos_i + 1
+            return self._greedy_next_token
+
+        self._static_pos.fill_(pos_i)
+        self._static_seq_len.fill_(pos_i + 1)
+        with torch.no_grad():
+            _, next_tok = self._forward_m_step_body(
+                self._static_token_id,
+                self._static_pos,
+                self._static_pos,
+                self._static_seq_len,
+                m_tok=1,
+                hidden_override=self._static_embed_buf if self._pinned_embed_weight is not None else None,
+                greedy_argmax_only=True,
+            )
+        self.kv_cache.seq_len = pos_i + 1
+        return next_tok
+
     def _normalize_ids_2d(self, token_ids: torch.Tensor | Sequence[int]) -> torch.Tensor:
         if isinstance(token_ids, torch.Tensor):
             t = token_ids
@@ -1826,6 +2033,459 @@ class FastDecodeRunner:
             last_only=False,
             ancestor_mask=ancestor_mask,
         )
+
+    def _project_batched_linear(
+        self,
+        mod: nn.Module,
+        x: torch.Tensor,
+        *,
+        fp4_act_mode: int = 0,
+    ) -> torch.Tensor:
+        if (
+            x.device.type == "cuda"
+            and isinstance(mod, TrellisLinear)
+            and mod.subspace_dim in (64, 128)
+            and 8 <= mod.trellis_depth <= 16
+            and 1 <= mod.bits <= 6
+            and cuda_ext.is_available()
+        ):
+            orig_shape = x.shape
+            x2d = x.reshape(-1, mod.in_features)
+            if int(x2d.shape[0]) >= 2:
+                if mod.padded_in > mod.in_features:
+                    x_in = F.pad(x2d, (0, mod.padded_in - mod.in_features)).contiguous()
+                else:
+                    x_in = x2d.contiguous()
+                x_rot = cuda_ext.signed_fwht(x_in, mod.signs_in, mod.subspace_dim, False)
+                x_i8, x_sc = quantize_rotated_group_i8(x_rot, subspace_dim=mod.subspace_dim)
+                y = cuda_ext.trellis_gemm_t2tc(
+                    x_i8,
+                    x_sc,
+                    mod.packed,
+                    mod.tile_scales,
+                    mod.lut_f32,
+                    mod.out_features,
+                    mod.padded_in,
+                    mod.bits,
+                    mod.trellis_depth,
+                    mod.a0,
+                    mod.a1,
+                    subspace_dim=mod.subspace_dim,
+                    out_dtype=x.dtype,
+                    fp4_act_mode=int(fp4_act_mode),
+                )
+                out = y.reshape(*orig_shape[:-1], mod.out_features)
+                if mod.bias is not None:
+                    out = out + mod.bias.to(out.dtype)
+                return out
+        return mod(x)
+
+    def _project_batched_fused(
+        self,
+        fused: FusedTrellisProjection,
+        x: torch.Tensor,
+        *,
+        fp4_act_mode: int = 0,
+    ) -> tuple[torch.Tensor, ...]:
+        if fused.shared_signs and fused.fused_linear is not None:
+            y = self._project_batched_linear(
+                fused.fused_linear, x, fp4_act_mode=fp4_act_mode
+            )
+            return fused._split_output(y)
+        return fused(x)
+
+    def _ensure_ragged_paged_kv(self, min_slots: int) -> PagedR4KVCache:
+        need = max(64, int(min_slots))
+        if self._ragged_paged_kv is None or self._ragged_paged_kv.max_batch_size < need:
+            self._ragged_paged_kv = PagedR4KVCache(
+                num_layers=self.num_layers,
+                n_kv_heads=self.n_kv_heads,
+                head_dim=self.head_dim,
+                max_seq_len=self.max_seq_len,
+                rate=self.r4_rate,
+                page_size=16,
+                max_batch_size=need,
+                device=self.device,
+                dtype=self.dtype,
+            )
+        return self._ragged_paged_kv
+
+    def _ensure_ragged_fp16_slot(self, slot_id: int) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+        sid = int(slot_id)
+        if sid not in self._ragged_fp16_k:
+            self._ragged_fp16_k[sid] = [
+                torch.zeros(
+                    (1, self.n_kv_heads, self.max_seq_len, self.head_dim),
+                    dtype=self.dtype,
+                    device=self.device,
+                )
+                for _ in range(self.num_layers)
+            ]
+            self._ragged_fp16_v[sid] = [
+                torch.zeros(
+                    (1, self.n_kv_heads, self.max_seq_len, self.head_dim),
+                    dtype=self.dtype,
+                    device=self.device,
+                )
+                for _ in range(self.num_layers)
+            ]
+        return self._ragged_fp16_k[sid], self._ragged_fp16_v[sid]
+
+    def crop_slot(self, slot_id: int, new_len: int) -> None:
+        """Roll back KV cache length for a specific multi-slot request."""
+        sid = int(slot_id)
+        cur = self._ragged_slot_lens.get(sid, 0)
+        target = max(0, cur - abs(int(new_len))) if int(new_len) < 0 else max(0, min(cur, int(new_len)))
+        self._ragged_slot_lens[sid] = target
+        if self._ragged_paged_kv is not None and 0 <= sid < self._ragged_paged_kv.max_batch_size:
+            self._ragged_paged_kv.crop(target, seq_id=sid)
+
+    def free_slot(self, slot_id: int) -> None:
+        """Release all KV state associated with a completed multi-slot request."""
+        sid = int(slot_id)
+        self._ragged_slot_lens.pop(sid, None)
+        self._ragged_fp16_k.pop(sid, None)
+        self._ragged_fp16_v.pop(sid, None)
+        if self._ragged_paged_kv is not None and 0 <= sid < self._ragged_paged_kv.max_batch_size:
+            self._ragged_paged_kv.free_sequence(sid)
+
+    def reset_slots(self) -> None:
+        """Clear all multi-slot ragged decode KV buffers."""
+        self._ragged_slot_lens.clear()
+        self._ragged_fp16_k.clear()
+        self._ragged_fp16_v.clear()
+        if self._ragged_paged_kv is not None:
+            self._ragged_paged_kv.reset()
+
+    def decode_batch_ragged(
+        self,
+        slot_ids: Sequence[int],
+        token_batches: Sequence[Sequence[int] | torch.Tensor],
+        pos_batches: Sequence[Sequence[int] | torch.Tensor] | None = None,
+        *,
+        fp4_act_mode: int = 0,
+        use_paged_r4kv: bool | None = None,
+        ancestor_masks: Sequence[torch.Tensor | None] | None = None,
+    ) -> list[torch.Tensor]:
+        """Execute a ragged B=1..64 multi-request step through batched T2TC + Paged R4KV.
+
+        Each request i in ``slot_ids`` supplies ``m_i >= 1`` tokens (prefill chunk,
+        M=1 decode, or speculative verify chain/tree). All ``M_total = sum(m_i)``
+        tokens are projected in single batched GEMMs (``trellis_gemm_t2tc`` with
+        ``fp4_act_mode=0`` auto Two-Term FP4 on sm_120a) with per-slot Paged R4KV
+        (or per-slot FP16 KV when ``kv_mode=='fp16'`` and ``use_paged_r4kv`` is False).
+
+        Returns a list of ``B`` logit tensors with shapes ``[m_i, V]``.
+        """
+        n_req = len(slot_ids)
+        if n_req != len(token_batches):
+            raise ValueError(
+                f"slot_ids length ({n_req}) != token_batches length ({len(token_batches)})"
+            )
+        if pos_batches is not None and len(pos_batches) != n_req:
+            raise ValueError(
+                f"pos_batches length ({len(pos_batches)}) != slot_ids length ({n_req})"
+            )
+        if ancestor_masks is not None and len(ancestor_masks) != n_req:
+            raise ValueError(
+                f"ancestor_masks length ({len(ancestor_masks)}) != slot_ids length ({n_req})"
+            )
+        if n_req == 0:
+            return []
+
+        sids: list[int] = []
+        flat_ids: list[int] = []
+        flat_rope_pos: list[int] = []
+        write_pos_per_req: list[list[int]] = []
+        spans: list[tuple[int, int]] = []
+        tree_masks: list[torch.Tensor | None] = []
+        end_pos_per_req: list[int] = []
+
+        cursor = 0
+        for i in range(n_req):
+            sid = int(slot_ids[i])
+            if sid < 0:
+                raise ValueError(f"slot_id must be non-negative, got {sid}")
+            raw_toks = token_batches[i]
+            if isinstance(raw_toks, torch.Tensor):
+                toks_i = [int(t) for t in raw_toks.reshape(-1).detach().cpu().tolist()]
+            else:
+                toks_i = [int(t) for t in raw_toks]
+            m_i = len(toks_i)
+            if m_i < 1:
+                raise ValueError(f"request {i} (slot {sid}) has empty token batch")
+
+            if pos_batches is None:
+                base_pos = self._ragged_slot_lens.get(sid, 0)
+                pos_i = list(range(base_pos, base_pos + m_i))
+            else:
+                raw_pos = pos_batches[i]
+                if isinstance(raw_pos, torch.Tensor):
+                    pos_i = [int(p) for p in raw_pos.reshape(-1).detach().cpu().tolist()]
+                else:
+                    pos_i = [int(p) for p in raw_pos]
+                if len(pos_i) != m_i:
+                    raise ValueError(
+                        f"request {i} pos_batches length ({len(pos_i)}) != token count ({m_i})"
+                    )
+
+            amask = ancestor_masks[i] if ancestor_masks is not None else None
+            if amask is not None:
+                tmask = _ancestor_mask_to_bool_2d(amask, m_i, self.device)
+                start_p = pos_i[0]
+                write_p = list(range(start_p, start_p + m_i))
+                depths = (tmask.to(torch.long).sum(dim=-1) - 1).clamp_min(0)
+                rope_p = [min(self.max_seq_len - 1, start_p + int(d)) for d in depths.tolist()]
+            else:
+                tmask = None
+                write_p = pos_i
+                rope_p = pos_i
+
+            end_p = max(write_p) + 1
+            if min(write_p) < 0 or end_p > self.max_seq_len:
+                raise ValueError(
+                    f"slot {sid} positions {write_p} exceed max_seq_len={self.max_seq_len}"
+                )
+
+            sids.append(sid)
+            flat_ids.extend(toks_i)
+            flat_rope_pos.extend(rope_p)
+            write_pos_per_req.append(write_p)
+            spans.append((cursor, cursor + m_i))
+            tree_masks.append(tmask)
+            end_pos_per_req.append(max(self._ragged_slot_lens.get(sid, 0), end_p))
+            cursor += m_i
+
+        m_total = cursor
+        use_paged = (self.kv_mode != "fp16") if use_paged_r4kv is None else bool(use_paged_r4kv)
+        paged_kv: PagedR4KVCache | None = None
+        if use_paged:
+            paged_kv = self._ensure_ragged_paged_kv(max(sids) + 1)
+
+        all_m1 = all((e - s) == 1 for s, e in spans)
+        any_tree = any(tm is not None for tm in tree_masks)
+
+        ids_2d = torch.tensor([flat_ids], dtype=torch.long, device=self.device)
+        rope_pos_t = torch.tensor(flat_rope_pos, dtype=torch.long, device=self.device)
+        write_pos_ts = [
+            torch.tensor(wp, dtype=torch.long, device=self.device) for wp in write_pos_per_req
+        ]
+
+        with torch.no_grad():
+            hidden = self._lookup_embed(ids_2d)
+
+            for idx, layer in enumerate(self._layers):
+                residual = hidden
+                h = layer.input_layernorm(hidden)
+
+                if layer.qkv_fused is not None and layer.qkv_fused.shared_signs:
+                    q_lin, k_lin, v_lin = self._project_batched_fused(
+                        layer.qkv_fused, h, fp4_act_mode=fp4_act_mode
+                    )
+                    q = q_lin.view(1, m_total, layer.num_heads, layer.head_dim)
+                    k = k_lin.view(1, m_total, layer.num_kv_heads, layer.head_dim)
+                    v = v_lin.view(1, m_total, layer.num_kv_heads, layer.head_dim)
+                else:
+                    q = self._project_batched_linear(
+                        layer.q_proj, h, fp4_act_mode=fp4_act_mode
+                    ).view(1, m_total, layer.num_heads, layer.head_dim)
+                    k = self._project_batched_linear(
+                        layer.k_proj, h, fp4_act_mode=fp4_act_mode
+                    ).view(1, m_total, layer.num_kv_heads, layer.head_dim)
+                    v = self._project_batched_linear(
+                        layer.v_proj, h, fp4_act_mode=fp4_act_mode
+                    ).view(1, m_total, layer.num_kv_heads, layer.head_dim)
+
+                if layer.q_norm is not None:
+                    q = layer.q_norm(q)
+                if layer.k_norm is not None:
+                    k = layer.k_norm(k)
+
+                q = q.transpose(1, 2)  # [1, H_q, M_total, D]
+                k = k.transpose(1, 2)  # [1, H_kv, M_total, D]
+                v = v.transpose(1, 2)  # [1, H_kv, M_total, D]
+
+                cos = layer.cos_cache.index_select(0, rope_pos_t).view(
+                    1, 1, m_total, layer.head_dim
+                )
+                sin = layer.sin_cache.index_select(0, rope_pos_t).view(
+                    1, 1, m_total, layer.head_dim
+                )
+                q, k = _apply_rope(q, k, cos, sin)
+
+                if (
+                    use_paged
+                    and paged_kv is not None
+                    and all_m1
+                    and not any_tree
+                    and layer.sliding_window is None
+                    and layer.attn_softcap is None
+                ):
+                    for i, sid in enumerate(sids):
+                        s0, s1 = spans[i]
+                        slots_i = paged_kv.slot_mapping_for_positions(sid, write_pos_per_req[i])
+                        k_tok = k[0, :, s0:s1, :].transpose(0, 1).contiguous()
+                        v_tok = v[0, :, s0:s1, :].transpose(0, 1).contiguous()
+                        paged_kv.write_tokens(idx, k_tok, v_tok, slots_i, pos_t=write_pos_ts[i])
+                    sid_idx_t = torch.tensor(sids, dtype=torch.long, device=self.device)
+                    bt_b = paged_kv.block_table.index_select(0, sid_idx_t)
+                    sl_b = torch.tensor(end_pos_per_req, dtype=torch.int32, device=self.device)
+                    q_b = q[0].transpose(0, 1).contiguous()  # [B, H_q, D]
+                    attn_b = paged_kv.decode_attend(
+                        idx, q_b, scaling=layer.scaling, seq_lens=sl_b, block_table=bt_b
+                    )  # [B, H_q, D]
+                    attn_flat = attn_b.reshape(1, m_total, layer.attn_out_dim)
+                else:
+                    attn_chunks: list[torch.Tensor] = []
+                    gqa = layer.num_heads // layer.num_kv_heads
+                    for i, sid in enumerate(sids):
+                        s0, s1 = spans[i]
+                        m_i = s1 - s0
+                        q_i = q[:, :, s0:s1, :]
+                        k_i = k[:, :, s0:s1, :]
+                        v_i = v[:, :, s0:s1, :]
+                        end_i = end_pos_per_req[i]
+                        wp_i = write_pos_per_req[i]
+
+                        if use_paged and paged_kv is not None:
+                            slots_i = paged_kv.slot_mapping_for_positions(sid, wp_i)
+                            k_tok = k_i[0].transpose(0, 1).contiguous()
+                            v_tok = v_i[0].transpose(0, 1).contiguous()
+                            paged_kv.write_tokens(idx, k_tok, v_tok, slots_i, pos_t=write_pos_ts[i])
+                            k_full, v_full = paged_kv.reconstruct_sequence_kv(
+                                idx, seq_id=sid, length=end_i, restore_carrier=True
+                            )
+                            k_full = k_full.to(dtype=q_i.dtype)
+                            v_full = v_full.to(dtype=q_i.dtype)
+                        else:
+                            k_bufs, v_bufs = self._ensure_ragged_fp16_slot(sid)
+                            k_bufs[idx].index_copy_(2, write_pos_ts[i], k_i.to(dtype=self.dtype))
+                            v_bufs[idx].index_copy_(2, write_pos_ts[i], v_i.to(dtype=self.dtype))
+                            k_full = k_bufs[idx][:, :, :end_i, :].to(dtype=q_i.dtype)
+                            v_full = v_bufs[idx][:, :, :end_i, :].to(dtype=q_i.dtype)
+
+                        tmask = tree_masks[i]
+                        if tmask is not None:
+                            start_p = wp_i[0]
+                            pre_mask = torch.ones((m_i, start_p), dtype=torch.bool, device=self.device)
+                            full_mask = torch.cat([pre_mask, tmask], dim=1) if start_p > 0 else tmask
+                            if full_mask.shape[1] < end_i:
+                                tail = torch.zeros(
+                                    (m_i, end_i - int(full_mask.shape[1])),
+                                    dtype=torch.bool,
+                                    device=self.device,
+                                )
+                                full_mask = torch.cat([full_mask, tail], dim=1)
+                            if layer.attn_softcap is not None:
+                                k_exp = k_full.repeat_interleave(gqa, dim=1) if gqa > 1 else k_full
+                                v_exp = v_full.repeat_interleave(gqa, dim=1) if gqa > 1 else v_full
+                                sc = torch.matmul(q_i.float(), k_exp.float().transpose(-2, -1)) * float(layer.scaling)
+                                sc = torch.tanh(sc / float(layer.attn_softcap)) * float(layer.attn_softcap)
+                                sc = sc.masked_fill(~full_mask.view(1, 1, m_i, end_i), float("-inf"))
+                                a_i = torch.matmul(torch.softmax(sc, dim=-1).to(v_exp.dtype), v_exp)
+                            else:
+                                a_i = F.scaled_dot_product_attention(
+                                    q_i,
+                                    k_full,
+                                    v_full,
+                                    attn_mask=full_mask.view(1, 1, m_i, end_i),
+                                    scale=float(layer.scaling),
+                                    enable_gqa=(gqa > 1),
+                                )
+                        else:
+                            is_contig = (
+                                wp_i[-1] - wp_i[0] + 1 == m_i
+                                and all(wp_i[j] == wp_i[0] + j for j in range(m_i))
+                                and (wp_i[-1] + 1 == end_i)
+                            )
+                            if is_contig:
+                                a_i = _sdpa_attend_range(
+                                    q_i,
+                                    k_full,
+                                    v_full,
+                                    start_pos=wp_i[0],
+                                    scaling=layer.scaling,
+                                    sliding_window=layer.sliding_window,
+                                    softcap=layer.attn_softcap,
+                                )
+                            else:
+                                k_pos = torch.arange(end_i, device=self.device).unsqueeze(0)
+                                q_pos_col = write_pos_ts[i].unsqueeze(1)
+                                mask = k_pos <= q_pos_col
+                                if layer.sliding_window is not None:
+                                    mask = mask & (k_pos > (q_pos_col - layer.sliding_window))
+                                a_i = F.scaled_dot_product_attention(
+                                    q_i,
+                                    k_full,
+                                    v_full,
+                                    attn_mask=mask.view(1, 1, m_i, end_i),
+                                    scale=float(layer.scaling),
+                                    enable_gqa=(gqa > 1),
+                                )
+                        attn_chunks.append(a_i.transpose(1, 2).reshape(1, m_i, layer.attn_out_dim))
+                    attn_flat = torch.cat(attn_chunks, dim=1)
+
+                attn_out = self._project_batched_linear(
+                    layer.o_proj, attn_flat, fp4_act_mode=fp4_act_mode
+                )
+
+                if layer.has_gemma_norms:
+                    attn_out = layer.post_attention_layernorm(attn_out)
+                    hidden = residual + attn_out
+                    residual = hidden
+                    assert layer.pre_feedforward_layernorm is not None
+                    assert layer.post_feedforward_layernorm is not None
+                    h_mlp = layer.pre_feedforward_layernorm(hidden)
+                    if layer.gate_up_fused is not None and layer.gate_up_fused.shared_signs:
+                        gate_o, up_o = self._project_batched_fused(
+                            layer.gate_up_fused, h_mlp, fp4_act_mode=fp4_act_mode
+                        )
+                    else:
+                        gate_o = self._project_batched_linear(
+                            layer.gate_proj, h_mlp, fp4_act_mode=fp4_act_mode
+                        )
+                        up_o = self._project_batched_linear(
+                            layer.up_proj, h_mlp, fp4_act_mode=fp4_act_mode
+                        )
+                    mlp_out = self._project_batched_linear(
+                        layer.down_proj, layer.act_fn(gate_o) * up_o, fp4_act_mode=fp4_act_mode
+                    )
+                    mlp_out = layer.post_feedforward_layernorm(mlp_out)
+                    hidden = residual + mlp_out
+                else:
+                    hidden = residual + attn_out
+                    residual = hidden
+                    h_mlp = layer.post_attention_layernorm(hidden)
+                    if layer.gate_up_fused is not None and layer.gate_up_fused.shared_signs:
+                        gate_o, up_o = self._project_batched_fused(
+                            layer.gate_up_fused, h_mlp, fp4_act_mode=fp4_act_mode
+                        )
+                    else:
+                        gate_o = self._project_batched_linear(
+                            layer.gate_proj, h_mlp, fp4_act_mode=fp4_act_mode
+                        )
+                        up_o = self._project_batched_linear(
+                            layer.up_proj, h_mlp, fp4_act_mode=fp4_act_mode
+                        )
+                    mlp_out = self._project_batched_linear(
+                        layer.down_proj, layer.act_fn(gate_o) * up_o, fp4_act_mode=fp4_act_mode
+                    )
+                    hidden = residual + mlp_out
+
+            hidden = self._norm(hidden)
+            logits_flat = self._project_batched_linear(
+                self._lm_head, hidden, fp4_act_mode=fp4_act_mode
+            )[0]
+            if self._final_logit_softcapping is not None:
+                cap = self._final_logit_softcapping
+                logits_flat = torch.tanh(logits_flat / cap) * cap
+
+        for i, sid in enumerate(sids):
+            self._ragged_slot_lens[sid] = end_pos_per_req[i]
+            if use_paged and paged_kv is not None:
+                paged_kv.seq_lens[sid] = end_pos_per_req[i]
+
+        return [logits_flat[s0:s1] for s0, s1 in spans]
 
     def _prepare_prompt_ids(
         self, prompt_or_ids: str | torch.Tensor | Sequence[int]

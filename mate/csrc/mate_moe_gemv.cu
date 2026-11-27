@@ -2305,7 +2305,7 @@ static void dispatch_m1_dp4a_one(
     const float* lut_ptr = lut_c.data_ptr<float>();
 
     if ((BITS == 2 || BITS == 3) && trellis_depth <= 10) {
-        auto pair_tbl = moe_get_pair_lut_u16(lut_c, BITS, trellis_depth, a0, a1, stream);
+        torch::Tensor pair_tbl = moe_get_pair_lut_u16(lut_c, BITS, trellis_depth, a0, a1, stream);
         const uint16_t* pair_ptr = reinterpret_cast<const uint16_t*>(pair_tbl.data_ptr<int16_t>());
         const size_t smem_bytes =
             (static_cast<size_t>(1) << (trellis_depth + BITS)) * sizeof(uint16_t);
@@ -2318,7 +2318,7 @@ static void dispatch_m1_dp4a_one(
             padded_in, n_groups, trellis_depth, a0, a1, packed_slot_stride,
             scale_slot_stride, x_sc_f16, w_sc_f16);
     } else if (trellis_depth <= 12) {
-        auto state_tbl = moe_get_state_lut_u8(lut_c, trellis_depth, a0, a1, stream);
+        torch::Tensor state_tbl = moe_get_state_lut_u8(lut_c, trellis_depth, a0, a1, stream);
         const uint8_t* state_ptr = state_tbl.data_ptr<uint8_t>();
         const size_t smem_bytes = static_cast<size_t>(1) << trellis_depth;
         moe_launch_pdl(
