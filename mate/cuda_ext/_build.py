@@ -7,6 +7,8 @@ under ``~/.cache/mate_cuda_ext``).
 from __future__ import annotations
 
 import hashlib
+import importlib.util
+import json
 import os
 import shutil
 from pathlib import Path
@@ -154,49 +156,131 @@ def _extra_cuda_cflags() -> list[str]:
     return flags
 
 
-def _cache_build_dir() -> Path:
-    hasher = hashlib.sha256()
-    for p in (
-        _CSRC_PATH,
-        _CSRC_PATH.parent / "mate_gemv_v2.cuh",
-        _CSRC_PATH.parent / "mate_gemv_v3.cuh",
-        _CSRC_PATH.parent / "mate_gemv_v3.cu",
-        _CSRC_PATH.parent / "mate_t2tc.cu",
-        _CSRC_PATH.parent / "mate_kv_v2.cuh",
-        _CSRC_PATH.parent / "mate_e8_v3.cuh",
-        _CSRC_PATH.parent / "mate_e8_v3.cu",
-        _CSRC_PATH.parent / "mate_gdn.cuh",
-        _CSRC_PATH.parent / "mate_gdn.cu",
-        _CSRC_PATH.parent / "mate_r4kv.cuh",
-        _CSRC_PATH.parent / "mate_r4kv.cu",
-        _CSRC_PATH.parent / "mate_moe_gemv.cuh",
-        _CSRC_PATH.parent / "mate_moe_gemv.cu",
-        _CSRC_PATH.parent / "mate_screened_head.cuh",
-        _CSRC_PATH.parent / "mate_screened_head.cu",
-        _CSRC_PATH.parent / "mate_hyper_res.cuh",
-        _CSRC_PATH.parent / "mate_hyper_res.cu",
-        _CSRC_PATH.parent / "mate_sparse_r4kv.cuh",
-        _CSRC_PATH.parent / "mate_sparse_r4kv.cu",
-        _CSRC_PATH.parent / "mate_doorbell_moe.cuh",
-        _CSRC_PATH.parent / "mate_doorbell_moe.cu",
-    ):
+_CUDA_TRACKED_FILES: tuple[str, ...] = (
+    "mate_cuda_kernels.cu",
+    "mate_gemv_v2.cuh",
+    "mate_gemv_v3.cuh",
+    "mate_gemv_v3.cu",
+    "mate_t2tc.cu",
+    "mate_kv_v2.cuh",
+    "mate_e8_v3.cuh",
+    "mate_e8_v3.cu",
+    "mate_gdn.cuh",
+    "mate_gdn.cu",
+    "mate_r4kv.cuh",
+    "mate_r4kv.cu",
+    "mate_moe_gemv.cuh",
+    "mate_moe_gemv.cu",
+    "mate_screened_head.cuh",
+    "mate_screened_head.cu",
+    "mate_hyper_res.cuh",
+    "mate_hyper_res.cu",
+    "mate_sparse_r4kv.cuh",
+    "mate_sparse_r4kv.cu",
+    "mate_doorbell_moe.cuh",
+    "mate_doorbell_moe.cu",
+)
+
+
+def _cuda_build_fingerprint(cuda_flags: list[str] | None = None) -> dict[str, str]:
+    flags = _extra_cuda_cflags() if cuda_flags is None else list(cuda_flags)
+    src_hasher = hashlib.sha256()
+    csrc_dir = _CSRC_PATH.parent
+    for fname in _CUDA_TRACKED_FILES:
+        p = csrc_dir / fname
         if p.is_file():
-            hasher.update(p.name.encode("ascii"))
-            hasher.update(p.read_bytes())
-    cuda_flags = _extra_cuda_cflags()
-    hasher.update(" ".join(cuda_flags).encode("ascii"))
-    src_hash = hasher.hexdigest()[:16]
+            src_hasher.update(fname.encode("ascii"))
+            src_hasher.update(p.read_bytes())
+    flags_str = " ".join(flags)
+    src_hasher.update(flags_str.encode("ascii"))
+    flags_hash = hashlib.sha256(flags_str.encode("ascii")).hexdigest()[:8]
     cuda_ver = str(torch.version.cuda or "nocuda").replace(".", "_")
     torch_ver = str(torch.__version__).split("+")[0].replace(".", "_")
     arch_tag = "auto"
     if torch.cuda.is_available():
         major, minor = torch.cuda.get_device_capability()
-        suffix = "a" if "-DMATE_ARCH_SM120A=1" in cuda_flags else ""
+        suffix = "a" if "-DMATE_ARCH_SM120A=1" in flags else ""
         arch_tag = f"sm{major}{minor}{suffix}"
+    return {
+        "src_hash": src_hasher.hexdigest()[:16],
+        "flags_hash": flags_hash,
+        "torch": torch_ver,
+        "cuda": cuda_ver,
+        "arch": arch_tag,
+    }
+
+
+def _default_max_jobs() -> int:
+    cpus = os.cpu_count() or 4
+    mem_cap = cpus
+    try:
+        with open("/proc/meminfo", encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    kb = int(line.split()[1])
+                    mem_gb = kb // (1024 * 1024)
+                    # Reserve ~4 GB per parallel nvcc process to avoid OOM on large .cu units.
+                    mem_cap = max(2, mem_gb // 4)
+                    break
+    except OSError:
+        mem_cap = min(4, cpus)
+    return max(2, min(11, cpus, mem_cap))
+
+
+def _cache_build_dir() -> Path:
+    fp = _cuda_build_fingerprint()
     base = Path(os.environ.get("MATE_CUDA_EXT_CACHE", str(_DEFAULT_CACHE_DIR)))
-    build_dir = base / f"mate_cuda_{src_hash}_t{torch_ver}_cu{cuda_ver}_{arch_tag}"
+    # Keep a stable per-(torch, cuda, arch, flags) build dir so ninja reuses unchanged .o files.
+    build_dir = base / f"mate_cuda_t{fp['torch']}_cu{fp['cuda']}_{fp['arch']}_{fp['flags_hash']}"
     build_dir.mkdir(parents=True, exist_ok=True)
     return build_dir
+
+
+def _load_so_module(so_path: Path) -> Any:
+    spec = importlib.util.spec_from_file_location("mate_cuda_ext_native", str(so_path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"could not create import spec for {so_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _meta_matches(meta_path: Path, fp: dict[str, str]) -> bool:
+    if not meta_path.is_file():
+        return False
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return all(meta.get(k) == fp[k] for k in ("src_hash", "flags_hash", "torch", "cuda", "arch"))
+
+
+def _try_load_prebuilt(build_dir: Path, fp: dict[str, str]) -> Any | None:
+    if os.environ.get("MATE_CUDA_FORCE_REBUILD", "").strip() == "1":
+        return None
+
+    env_so = os.environ.get("MATE_CUDA_EXT_PREBUILT", "").strip()
+    if env_so:
+        so_path = Path(env_so)
+        if so_path.is_file():
+            meta_cand = so_path.with_suffix(".meta.json")
+            if not meta_cand.is_file():
+                meta_cand = so_path.parent / "mate_cuda_meta.json"
+            strict = os.environ.get("MATE_CUDA_EXT_PREBUILT_STRICT", "1").strip() != "0"
+            if (not strict) or _meta_matches(meta_cand, fp):
+                try:
+                    return _load_so_module(so_path)
+                except Exception:
+                    pass
+
+    cached_so = build_dir / "mate_cuda_ext_native.so"
+    cached_meta = build_dir / "mate_cuda_meta.json"
+    if cached_so.is_file() and _meta_matches(cached_meta, fp):
+        try:
+            return _load_so_module(cached_so)
+        except Exception:
+            return None
+    return None
 
 
 def get_cuda_ext() -> Any:
@@ -211,14 +295,21 @@ def get_cuda_ext() -> Any:
             "mate CUDA extension unavailable (requires CUDA GPU, PyTorch CUDA build, and nvcc)"
         )
 
+    cuda_flags = _extra_cuda_cflags()
+    fp = _cuda_build_fingerprint(cuda_flags)
+    build_dir = _cache_build_dir()
+
+    prebuilt = _try_load_prebuilt(build_dir, fp)
+    if prebuilt is not None:
+        _EXT_MOD = prebuilt
+        return _EXT_MOD
+
     from torch.utils.cpp_extension import load
 
-    build_dir = _cache_build_dir()
     verbose = os.environ.get("MATE_CUDA_EXT_VERBOSE", "").strip() == "1"
-    cuda_flags = _extra_cuda_cflags()
     if "MAX_JOBS" not in os.environ:
         env_jobs = os.environ.get("MATE_CUDA_MAX_JOBS", "").strip()
-        os.environ["MAX_JOBS"] = env_jobs if env_jobs else "2"
+        os.environ["MAX_JOBS"] = env_jobs if env_jobs else str(_default_max_jobs())
     try:
         _EXT_MOD = load(
             name="mate_cuda_ext_native",
@@ -241,6 +332,12 @@ def get_cuda_ext() -> Any:
             extra_cuda_cflags=cuda_flags,
             verbose=verbose,
         )
+        try:
+            (build_dir / "mate_cuda_meta.json").write_text(
+                json.dumps(fp, indent=2), encoding="utf-8"
+            )
+        except OSError:
+            pass
     except Exception as exc:
         _EXT_BUILD_FAILED = True
         _LAST_ERROR = exc

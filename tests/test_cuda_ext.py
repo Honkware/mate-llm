@@ -195,6 +195,40 @@ def test_custom_ops_registered_and_fake_tensor_tracing() -> None:
         assert res is None
 
 
+def test_cuda_build_cache_and_prebuilt_guard(tmp_path, monkeypatch) -> None:
+    import json
+    from mate.cuda_ext import _build
+
+    jobs = _build._default_max_jobs()
+    assert 2 <= jobs <= 11
+
+    monkeypatch.setenv("MATE_CUDA_EXT_CACHE", str(tmp_path))
+    monkeypatch.delenv("MATE_CUDA_FORCE_REBUILD", raising=False)
+    monkeypatch.delenv("MATE_CUDA_EXT_PREBUILT", raising=False)
+
+    fp = _build._cuda_build_fingerprint()
+    assert len(fp["src_hash"]) == 16
+    assert len(fp["flags_hash"]) == 8
+
+    bdir = _build._cache_build_dir()
+    assert bdir.is_dir()
+    assert fp["flags_hash"] in bdir.name
+
+    fake_so = bdir / "mate_cuda_ext_native.so"
+    fake_meta = bdir / "mate_cuda_meta.json"
+    fake_so.write_bytes(b"not-an-elf")
+    bad_fp = dict(fp)
+    bad_fp["src_hash"] = "0" * 16
+    fake_meta.write_text(json.dumps(bad_fp), encoding="utf-8")
+    assert _build._meta_matches(fake_meta, fp) is False
+    assert _build._try_load_prebuilt(bdir, fp) is None
+
+    fake_meta.write_text(json.dumps(fp), encoding="utf-8")
+    assert _build._meta_matches(fake_meta, fp) is True
+    # Invalid binary falls back cleanly to None instead of crashing.
+    assert _build._try_load_prebuilt(bdir, fp) is None
+
+
 # Full CUDA parity + CUDAGraph tests (skipped cleanly when CUDA/nvcc absent)
 
 _CUDA_SKIP = pytest.mark.skipif(
