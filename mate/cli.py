@@ -167,6 +167,8 @@ def _cmd_serve(args: argparse.Namespace) -> None:
         dtype=args.dtype,
         kv_backend=args.kv_backend,
         e8_rate=args.e8_rate,
+        draft_model=args.draft_model,
+        draft_bits=args.draft_bits,
     )
 
 
@@ -188,6 +190,8 @@ def _cmd_chat(args: argparse.Namespace) -> None:
         max_seq_len=args.max_seq_len,
         kv_backend=args.kv_backend,
         e8_rate=args.e8_rate,
+        draft_model=args.draft_model,
+        draft_bits=args.draft_bits,
     )
     run_interactive_chat(
         engine,
@@ -197,7 +201,7 @@ def _cmd_chat(args: argparse.Namespace) -> None:
     )
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="mate",
         description="MATE (Memory-Aligned Trellis Engine): CPTC-TQIR trellis quantization, serving, and Trellis-QLoRA CLI.",
@@ -241,6 +245,8 @@ def main() -> None:
     p_srv.add_argument("--no-isoquant-kv", action="store_true", help="Disable compressed KV cache")
     p_srv.add_argument("--device", default=None)
     p_srv.add_argument("--dtype", default="auto")
+    p_srv.add_argument("--draft-model", default=None, help="Optional HF draft model ID or local path for speculative decoding")
+    p_srv.add_argument("--draft-bits", type=int, default=None, help="Optional trellis bitwidth for quantizing the draft model")
     p_srv.set_defaults(func=_cmd_serve)
 
     p_chat = sub.add_parser("chat", help="Start an interactive terminal chat session")
@@ -256,9 +262,15 @@ def main() -> None:
     p_chat.add_argument("--no-isoquant-kv", action="store_true", help="Disable compressed KV cache")
     p_chat.add_argument("--device", default=None)
     p_chat.add_argument("--dtype", default="auto")
+    p_chat.add_argument("--draft-model", default=None, help="Optional HF draft model ID or local path for speculative decoding")
+    p_chat.add_argument("--draft-bits", type=int, default=None, help="Optional trellis bitwidth for quantizing the draft model")
     p_chat.set_defaults(func=_cmd_chat)
+    return p
 
-    args = p.parse_args()
+
+def main(argv: list[str] | None = None) -> None:
+    p = build_parser()
+    args = p.parse_args(argv)
     args.func(args)
 
 

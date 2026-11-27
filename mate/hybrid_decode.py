@@ -894,6 +894,8 @@ class HybridFastDecodeRunner:
         sparse_top_k_blocks: int = 512,
         sparse_n_sink_blocks: int = 4,
         sparse_n_local_blocks: int = 32,
+        draft_model: str | Any | None = None,
+        draft_bits: int | None = None,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -1841,6 +1843,22 @@ class HybridFastDecodeRunner:
         self._m_graphs: dict[int, Any] = {}
         self._m_static_inputs: dict[int, dict[str, torch.Tensor]] = {}
         self._m_static_logits: dict[int, torch.Tensor] = {}
+        self._custom_tap_layer_ids: tuple[int, ...] | None = None
+        self.draft_model = draft_model
+        self.draft_bits = draft_bits
+        self._draft_router: Any = None
+        if draft_model is not None:
+            from .chat_drafters import load_draft_model_router
+
+            self._draft_router = load_draft_model_router(
+                draft_model,
+                self,
+                draft_bits=draft_bits,
+                max_seq_len=self.max_seq_len,
+            )
+            tap_ids = getattr(self._draft_router, "target_layer_ids", None)
+            if tap_ids is not None:
+                self.set_tap_layers(tap_ids)
 
     @property
     def cuda_graph_active(self) -> bool:
@@ -2148,10 +2166,22 @@ class HybridFastDecodeRunner:
                 self._engram_token_history = base_hist + kept_tail
         self.crop(s0 + n_keep)
 
+    def set_tap_layers(self, layer_ids: Sequence[int] | None) -> None:
+        if layer_ids is None:
+            self._custom_tap_layer_ids = None
+        else:
+            self._custom_tap_layer_ids = tuple(int(i) for i in layer_ids)
+
     def _resolve_tap_layers(self, num_taps: int = 5) -> set[int]:
         n_l = len(self._exec_schedule)
         if n_l <= 0:
             return set()
+        if self._custom_tap_layer_ids:
+            resolved: set[int] = set()
+            for lid in self._custom_tap_layer_ids:
+                idx = (lid % n_l) if lid < 0 else min(n_l - 1, lid)
+                resolved.add(idx)
+            return resolved
         if n_l <= num_taps:
             return set(range(n_l))
         return {int(round(i * (n_l - 1) / float(max(1, num_taps - 1)))) for i in range(num_taps)}
@@ -6205,18 +6235,22 @@ class HybridFastDecodeRunner:
         speculative: str | SpeculatorProtocol | None = None,
     ) -> dict[str, Any]:
         active_spec: Any = speculator
+        if active_spec is None and speculative is None and self._draft_router is not None:
+            active_spec = self._draft_router
         if active_spec is None and speculative is not None:
             if isinstance(speculative, SpeculatorProtocol) or hasattr(speculative, "propose_route"):
                 active_spec = speculative
             elif speculative in ("auto", "router"):
-                from .speculative import UnifiedSpeculatorRouter, UnifiedSpeculatorRouterConfig
+                if self._draft_router is not None:
+                    active_spec = self._draft_router
+                else:
+                    from .speculative import _make_default_auto_router
 
-                active_spec = UnifiedSpeculatorRouter(
-                    config=UnifiedSpeculatorRouterConfig(
+                    active_spec = _make_default_auto_router(
                         max_verify_len=min(16, max(2, int(max_draft_tokens) + 1)),
-                        use_tree_verify=True,
+                        model=self.model,
+                        device=self.device,
                     )
-                )
             elif speculative == "suffix":
                 from .speculative import UnifiedSpeculatorRouter, UnifiedSpeculatorRouterConfig
 
@@ -6235,7 +6269,18 @@ class HybridFastDecodeRunner:
             and hasattr(active_spec, "propose_route")
             and hasattr(active_spec, "verify_and_update")
         )
-        need_hidden_tap = bool(is_routed_spec and getattr(active_spec, "needs_hidden_states", False))
+        need_hidden_tap = bool(
+            is_routed_spec
+            and getattr(
+                active_spec,
+                "needs_hidden_tap",
+                getattr(active_spec, "needs_hidden_states", False),
+            )
+        )
+        if need_hidden_tap:
+            tap_ids = getattr(active_spec, "target_layer_ids", None)
+            if tap_ids is not None:
+                self.set_tap_layers(tap_ids)
 
         if isinstance(prompt_or_ids, str):
             assert self.tokenizer is not None

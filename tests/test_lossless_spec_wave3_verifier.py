@@ -738,3 +738,239 @@ def test_tabletune_k0_tier25_self_spec_and_offload_prefetch_hooks() -> None:
     assert ver.n_accepted == 2
     assert ver.emitted_tokens == [7, 8, 9]
     assert obj_ss.accepted_hist == [2]
+
+
+def test_default_use_token_recycling_hardware_gating(monkeypatch) -> None:
+    """High-SM CUDA GPUs (>= 100 SMs) disable token recycling in auto mode; smaller GPUs keep it."""
+    from types import SimpleNamespace
+
+    from mate.speculative import _default_use_token_recycling_for_device, _make_default_auto_router
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev=0: SimpleNamespace(multi_processor_count=188),
+    )
+    assert _default_use_token_recycling_for_device("cuda:0") is False
+    assert _default_use_token_recycling_for_device(None) is False
+    assert _default_use_token_recycling_for_device("cpu") is True
+
+    r_high = _make_default_auto_router(max_verify_len=8, device="cuda:0")
+    assert r_high.config.use_token_recycling is False
+    assert r_high.token_recycler is None
+
+    r_override = _make_default_auto_router(max_verify_len=8, device="cuda:0", use_token_recycling=True)
+    assert r_override.config.use_token_recycling is True
+    assert r_override.token_recycler is not None
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev=0: SimpleNamespace(multi_processor_count=58),
+    )
+    assert _default_use_token_recycling_for_device("cuda:0") is True
+    r_l4 = _make_default_auto_router(max_verify_len=8, device="cuda:0")
+    assert r_l4.config.use_token_recycling is True
+    assert r_l4.token_recycler is not None
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev=0: SimpleNamespace(multi_processor_count=100),
+    )
+    assert _default_use_token_recycling_for_device(0) is False
+
+
+def test_router_duck_typed_tier2_block_and_tier3_ar_drafters() -> None:
+    """UnifiedSpeculatorRouter supports duck-typed Tier 2 block drafters and Tier 3 AR drafters."""
+
+    class _DuckBlockDrafter:
+        needs_hidden_tap = True
+        target_layer_ids = (1, 9, 17, 25, 33)
+        block_size = 16
+
+        def __init__(self) -> None:
+            self.observed: list[tuple[list[int], bool, bool]] = []
+            self.cropped_lens: list[int] = []
+            self.reset_calls: int = 0
+            self.propose_calls: int = 0
+
+        def observe_tokens(self, tokens, *, target_features=None, hidden=None) -> None:
+            self.observed.append((list(tokens), target_features is not None, hidden is not None))
+
+        def propose(self, last_token: int, max_k: int = 15, temperature: float = 0.0, top_p: float = 1.0):
+            del temperature, top_p
+            self.propose_calls += 1
+            toks = [int(last_token) + i + 1 for i in range(max_k)]
+            dists = [_DraftDistribution(t, 1.0, is_point_mass=True) for t in toks]
+            return toks, dists, [0.95] * len(toks)
+
+        def crop(self, new_len: int) -> None:
+            self.cropped_lens.append(int(new_len))
+
+        def reset(self) -> None:
+            self.reset_calls += 1
+
+    blk = _DuckBlockDrafter()
+    router_blk = UnifiedSpeculatorRouter(
+        config=UnifiedSpeculatorRouterConfig(
+            use_mojo_suffix=False,
+            use_sam_suffix=True,
+            use_token_recycling=False,
+            max_verify_len=16,
+            use_tree_verify=False,
+        ),
+        block_drafter=blk,
+        budget_controller=AdaptiveMBudgetController(
+            AdaptiveMBudgetConfig(allowed_m=(1, 2, 4, 8, 16), init_accept_rate=0.95)
+        ),
+    )
+    assert router_blk.needs_hidden_tap is True
+    assert router_blk.needs_hidden_states is True
+    assert router_blk.target_layer_ids == (1, 9, 17, 25, 33)
+
+    dummy_h = torch.zeros((1, 1, 8))
+    router_blk.observe_tokens([10, 11, 12], hidden=dummy_h, target_features=(dummy_h,))
+    assert len(blk.observed) == 1
+    assert blk.observed[0] == ([10, 11, 12], True, True)
+
+    prop_blk = router_blk.propose_route(last_token=12, max_k=15, temperature=0.0, top_p=1.0)
+    assert prop_blk.tier == 2
+    assert len(prop_blk.draft_tokens) == 15
+    assert prop_blk.verify_m == 16
+    assert blk.propose_calls == 1
+
+    # Verify with first 3 drafts accepted -> accepted_path_indices has length 4 -> crop to 20 + 4 = 24.
+    logits_blk = torch.zeros((16, 64), dtype=torch.float32)
+    logits_blk[0, prop_blk.draft_tokens[0]] = 5.0
+    logits_blk[1, prop_blk.draft_tokens[1]] = 5.0
+    logits_blk[2, prop_blk.draft_tokens[2]] = 5.0
+    logits_blk[3, 60] = 5.0
+    ver_blk = router_blk.verify_and_update(
+        prop_blk,
+        logits_blk,
+        target_kv_len_before=20,
+        temperature=0.0,
+        anchor_token=12,
+    )
+    assert ver_blk.n_accepted == 3
+    assert blk.cropped_lens == [24]
+
+    # Exact repeated suffix hit in Tier 1 bypasses Tier 2 neural block drafter.
+    router_blk.observe_tokens([40, 41, 42, 43, 44, 40, 41, 42])
+    prop_t1 = router_blk.propose_route(last_token=42, max_k=8)
+    assert prop_t1.tier == 1
+    assert prop_t1.neural_bypassed is True
+    assert prop_t1.draft_tokens[:2] == [43, 44]
+    assert blk.propose_calls == 1
+
+    router_blk.reset_request()
+    assert blk.reset_calls == 1
+
+    class _DuckSmallModelDrafter:
+        needs_hidden_tap = False
+        target_layer_ids = None
+
+        def __init__(self) -> None:
+            self.observed: list[list[int]] = []
+            self.rollbacks: list[int] = []
+            self.reset_calls: int = 0
+
+        def observe_tokens(self, tokens) -> None:
+            self.observed.append(list(tokens))
+
+        def propose(self, last_token: int, max_k: int = 5, temperature: float = 0.0, top_p: float = 1.0):
+            del temperature, top_p
+            toks = [int(last_token) + 10 + i for i in range(min(4, max_k))]
+            dists = [_DraftDistribution(t, 1.0, is_point_mass=True) for t in toks]
+            return toks, dists, [0.9] * len(toks)
+
+        def rollback(self, new_len: int) -> None:
+            self.rollbacks.append(int(new_len))
+
+        def reset(self) -> None:
+            self.reset_calls += 1
+
+    sm = _DuckSmallModelDrafter()
+    router_sm = UnifiedSpeculatorRouter(
+        config=UnifiedSpeculatorRouterConfig(
+            use_mojo_suffix=False,
+            use_sam_suffix=False,
+            use_token_recycling=False,
+            suffix_min_match_len=99,
+            suffix_max_ngram=99,
+            max_verify_len=8,
+        ),
+        ar_drafter=sm,
+        budget_controller=AdaptiveMBudgetController(AdaptiveMBudgetConfig(init_accept_rate=0.90)),
+    )
+    assert router_sm.needs_hidden_tap is False
+    assert router_sm.needs_hidden_states is False
+    assert router_sm.target_layer_ids is None
+
+    router_sm.observe_tokens([1, 2, 3])
+    assert sm.observed == [[1, 2, 3]]
+
+    prop_sm = router_sm.propose_route(last_token=3, max_k=5)
+    assert prop_sm.tier == 3
+    assert prop_sm.draft_tokens == [13, 14, 15, 16]
+
+    logits_sm = torch.zeros((5, 32), dtype=torch.float32)
+    logits_sm[0, 13] = 5.0
+    logits_sm[1, 14] = 5.0
+    logits_sm[2, 29] = 5.0
+    ver_sm = router_sm.verify_and_update(
+        prop_sm,
+        logits_sm,
+        target_kv_len_before=10,
+        temperature=0.0,
+        anchor_token=3,
+    )
+    assert ver_sm.n_accepted == 2
+    assert sm.rollbacks == [13]
+
+    router_sm.reset_request()
+    assert sm.reset_calls == 1
+
+
+def test_cli_parser_accepts_draft_model_and_draft_bits() -> None:
+    """CLI parser accepts --draft-model and --draft-bits on serve and chat subcommands."""
+    from mate.cli import build_parser
+
+    parser = build_parser()
+
+    srv_args = parser.parse_args(
+        [
+            "serve",
+            "Qwen/Qwen3-4B",
+            "--draft-model",
+            "z-lab/Qwen3-4B-DFlash-b16",
+            "--draft-bits",
+            "4",
+        ]
+    )
+    assert srv_args.cmd == "serve"
+    assert srv_args.draft_model == "z-lab/Qwen3-4B-DFlash-b16"
+    assert srv_args.draft_bits == 4
+
+    chat_args = parser.parse_args(
+        [
+            "chat",
+            "Qwen/Qwen3-4B",
+            "--draft-model",
+            "Qwen/Qwen3-0.6B",
+            "--draft-bits",
+            "3",
+        ]
+    )
+    assert chat_args.cmd == "chat"
+    assert chat_args.draft_model == "Qwen/Qwen3-0.6B"
+    assert chat_args.draft_bits == 3
+
+    default_args = parser.parse_args(["serve", "Qwen/Qwen3-4B"])
+    assert default_args.draft_model is None
+    assert default_args.draft_bits is None
+

@@ -9799,8 +9799,8 @@ class UnifiedSpeculatorRouter:
         sam_speculator: SAMSpeculator | None = None,
         agspec_index: AgSpecIndex | None = None,
         token_recycler: TokenRecyclingSpeculator | None = None,
-        block_drafter: DFlash2Drafter | DSpineB16Drafter | None = None,
-        ar_drafter: DSparkDrafter | DFly2Drafter | NativeMTPDrafter | None = None,
+        block_drafter: DFlash2Drafter | DSpineB16Drafter | Any | None = None,
+        ar_drafter: DSparkDrafter | DFly2Drafter | NativeMTPDrafter | Any | None = None,
         self_spec_drafter: Any | None = None,
         budget_controller: AdaptiveMBudgetController | None = None,
         rollback_manager: SpeculativeRollbackManager | None = None,
@@ -9859,11 +9859,53 @@ class UnifiedSpeculatorRouter:
         self._async_thread: threading.Thread | None = None
         self._async_cached: tuple[int, list[int], float, str] | None = None
 
+    @staticmethod
+    def _extract_drafter_layer_ids(drafter: Any) -> tuple[int, ...] | None:
+        if drafter is None:
+            return None
+        lids = getattr(drafter, "target_layer_ids", None)
+        if lids is None:
+            cfg = getattr(drafter, "config", None)
+            lids = getattr(cfg, "target_layer_ids", None) if cfg is not None else None
+        if lids:
+            return tuple(int(i) for i in lids)
+        return None
+
+    @classmethod
+    def _drafter_needs_hidden_tap(cls, drafter: Any) -> bool:
+        if drafter is None:
+            return False
+        explicit = getattr(drafter, "needs_hidden_tap", None)
+        if explicit is not None:
+            return bool(explicit)
+        if isinstance(
+            drafter,
+            (DFlash2Drafter, DSpineB16Drafter, DSparkDrafter, DFly2Drafter, NativeMTPDrafter),
+        ):
+            return True
+        return cls._extract_drafter_layer_ids(drafter) is not None
+
+    @property
+    def target_layer_ids(self) -> tuple[int, ...] | None:
+        for drafter in (self.block_drafter, self.ar_drafter, getattr(self, "chat_drafter", None)):
+            lids = self._extract_drafter_layer_ids(drafter)
+            if lids is not None:
+                return lids
+        return None
+
+    @property
+    def needs_hidden_tap(self) -> bool:
+        return (
+            self._drafter_needs_hidden_tap(self.block_drafter)
+            or self._drafter_needs_hidden_tap(self.ar_drafter)
+            or self._drafter_needs_hidden_tap(getattr(self, "chat_drafter", None))
+        )
+
     @property
     def needs_hidden_states(self) -> bool:
-        return (self.block_drafter is not None) or (self.ar_drafter is not None)
+        return self.needs_hidden_tap
 
-    def reset(self) -> None:
+    def reset_request(self, commit_to_session: bool = False) -> None:
         self._join_async_tier1()
         self._async_cached = None
         self._history = []
@@ -9871,20 +9913,23 @@ class UnifiedSpeculatorRouter:
         self._last_tier = 0
         self._last_source = "none"
         self._last_k = 0
-        self.suffix_speculator.reset_request(commit_to_session=False)
+        self.suffix_speculator.reset_request(commit_to_session=commit_to_session)
         if self.agspec_index is not None:
             self.agspec_index.reset_request()
         elif self.sam_speculator is not None:
             self.sam_speculator.reset_request(clear_static=False)
         if self.token_recycler is not None:
             self.token_recycler.reset()
-        if self.block_drafter is not None:
+        if self.block_drafter is not None and callable(getattr(self.block_drafter, "reset", None)):
             self.block_drafter.reset()
-        if self.ar_drafter is not None and hasattr(self.ar_drafter, "reset"):
+        if self.ar_drafter is not None and callable(getattr(self.ar_drafter, "reset", None)):
             self.ar_drafter.reset()
-        if self.self_spec_drafter is not None and hasattr(self.self_spec_drafter, "reset"):
+        if self.self_spec_drafter is not None and callable(getattr(self.self_spec_drafter, "reset", None)):
             self.self_spec_drafter.reset()
         self.budget_controller.reset()
+
+    def reset(self) -> None:
+        self.reset_request(commit_to_session=False)
 
     def _join_async_tier1(self) -> None:
         thr = self._async_thread
@@ -9909,6 +9954,34 @@ class UnifiedSpeculatorRouter:
         self._async_thread = t
         t.start()
 
+    @staticmethod
+    def _forward_observe_to_drafter(
+        drafter: Any,
+        token_ids: Sequence[int],
+        hidden: torch.Tensor | None,
+        target_features: Any,
+    ) -> None:
+        if drafter is None:
+            return
+        obs_fn = getattr(drafter, "observe_tokens", None)
+        if callable(obs_fn):
+            param_names, has_var_kw = _get_callable_signature_info(obs_fn)
+            kw: dict[str, Any] = {}
+            if has_var_kw or "target_features" in param_names:
+                kw["target_features"] = target_features
+            if has_var_kw or "hidden" in param_names:
+                kw["hidden"] = hidden
+            has_payload = bool(token_ids) or (
+                target_features is not None and "target_features" in kw
+            ) or (hidden is not None and "hidden" in kw)
+            if has_payload:
+                obs_fn(token_ids, **kw)
+            return
+        if target_features is not None:
+            ingest_fn = getattr(drafter, "ingest_target_features", None)
+            if callable(ingest_fn):
+                ingest_fn(target_features)
+
     def observe_tokens(
         self,
         token_ids: Sequence[int],
@@ -9928,16 +10001,18 @@ class UnifiedSpeculatorRouter:
                 self.sam_speculator.observe_tokens(ids)
         if hidden is not None:
             self._last_hidden = hidden
-        if target_features is not None and self.block_drafter is not None:
-            self.block_drafter.ingest_target_features(target_features)
-        if target_visits is not None and isinstance(self.ar_drafter, DSparkDrafter):
-            self.ar_drafter.ingest_target_visits(target_visits)
-        elif target_features is not None and isinstance(self.ar_drafter, DSparkDrafter):
-            self.ar_drafter.ingest_target_visits(target_features)
-        if isinstance(self.ar_drafter, DFly2Drafter) and (
-            hidden is not None or target_block_indices is not None
-        ):
-            self.ar_drafter.ingest_target_state(hidden, target_block_indices=target_block_indices)
+        if self.block_drafter is not None:
+            self._forward_observe_to_drafter(self.block_drafter, ids, hidden, target_features)
+        if isinstance(self.ar_drafter, DSparkDrafter):
+            if target_visits is not None:
+                self.ar_drafter.ingest_target_visits(target_visits)
+            elif target_features is not None:
+                self.ar_drafter.ingest_target_visits(target_features)
+        elif isinstance(self.ar_drafter, DFly2Drafter):
+            if hidden is not None or target_block_indices is not None:
+                self.ar_drafter.ingest_target_state(hidden, target_block_indices=target_block_indices)
+        elif self.ar_drafter is not None:
+            self._forward_observe_to_drafter(self.ar_drafter, ids, hidden, target_features)
 
     def observe_logits(
         self,
@@ -10292,6 +10367,109 @@ class UnifiedSpeculatorRouter:
             eff_prefetch(proposal.draft_tokens)
         return proposal
 
+    def _invoke_duck_drafter(
+        self,
+        drafter: Any,
+        *,
+        last_token: int,
+        k_cap: int,
+        temperature: float,
+        top_p: float,
+        rng: torch.Generator | None,
+    ) -> tuple[list[int], list[_DraftDistribution], list[float]]:
+        fn = getattr(drafter, "propose", None)
+        if not callable(fn):
+            fn = getattr(drafter, "propose_with_dists", None)
+        if not callable(fn) or k_cap <= 0:
+            return [], [], []
+
+        param_names, has_var_kw = _get_callable_signature_info(fn)
+        kw: dict[str, Any] = {}
+        pass_pos_tok = False
+        if "last_token" in param_names:
+            kw["last_token"] = int(last_token)
+        elif "last_token_id" in param_names:
+            kw["last_token_id"] = int(last_token)
+        elif "anchor_tok" in param_names:
+            kw["anchor_tok"] = int(last_token)
+        else:
+            pass_pos_tok = True
+
+        if "max_k" in param_names:
+            kw["max_k"] = int(k_cap)
+        elif "k" in param_names:
+            kw["k"] = int(k_cap)
+        elif "max_draft" in param_names:
+            kw["max_draft"] = int(k_cap)
+        elif has_var_kw:
+            kw["max_k"] = int(k_cap)
+
+        if "temperature" in param_names or has_var_kw:
+            kw["temperature"] = float(temperature)
+        if "top_p" in param_names or has_var_kw:
+            kw["top_p"] = float(top_p)
+        if "rng" in param_names:
+            kw["rng"] = rng
+        if "hidden" in param_names and self._last_hidden is not None:
+            kw["hidden"] = self._last_hidden
+        elif "last_hidden" in param_names and self._last_hidden is not None:
+            kw["last_hidden"] = self._last_hidden
+
+        res = fn(int(last_token), **kw) if pass_pos_tok else fn(**kw)
+        if res is None:
+            return [], [], []
+
+        raw_ids: Any
+        raw_dists: Any = None
+        raw_confs: Any = None
+        if isinstance(res, tuple):
+            if len(res) >= 3:
+                raw_ids, raw_dists, raw_confs = res[0], res[1], res[2]
+            elif len(res) == 2:
+                raw_ids, raw_dists = res[0], res[1]
+            elif len(res) == 1:
+                raw_ids = res[0]
+            else:
+                raw_ids = []
+        else:
+            raw_ids = res
+
+        ids = [int(t) for t in raw_ids][:k_cap] if raw_ids else []
+        if not ids:
+            return [], [], []
+
+        dists: list[_DraftDistribution] = []
+        if isinstance(raw_dists, torch.Tensor) and raw_dists.ndim == 2:
+            for idx, tid in enumerate(ids):
+                if idx < int(raw_dists.shape[0]):
+                    row = raw_dists[idx]
+                    p_tok = float(row[tid].item()) if 0 <= tid < int(row.shape[0]) else 0.0
+                    dists.append(_DraftDistribution(token_id=tid, prob_of_token=p_tok, full_probs=row))
+                else:
+                    dists.append(_DraftDistribution(token_id=tid, prob_of_token=1.0, is_point_mass=True))
+        elif raw_dists is not None and isinstance(raw_dists, Sequence) and not isinstance(raw_dists, (str, bytes)):
+            for tid, d in zip(ids, list(raw_dists)[: len(ids)]):
+                if isinstance(d, _DraftDistribution):
+                    dists.append(d)
+                elif isinstance(d, torch.Tensor):
+                    p_tok = float(d[tid].item()) if d.ndim == 1 and 0 <= tid < int(d.shape[0]) else 0.0
+                    dists.append(_DraftDistribution(token_id=tid, prob_of_token=p_tok, full_probs=d))
+                else:
+                    dists.append(_DraftDistribution(token_id=tid, prob_of_token=1.0, is_point_mass=True))
+            while len(dists) < len(ids):
+                dists.append(_DraftDistribution(token_id=ids[len(dists)], prob_of_token=1.0, is_point_mass=True))
+        else:
+            dists = [_DraftDistribution(token_id=tid, prob_of_token=1.0, is_point_mass=True) for tid in ids]
+
+        if raw_confs is not None and isinstance(raw_confs, Sequence) and not isinstance(raw_confs, (str, bytes)):
+            confs = [float(c) for c in list(raw_confs)[: len(ids)]]
+            while len(confs) < len(ids):
+                confs.append(float(dists[len(confs)].prob_of_token))
+        else:
+            confs = [float(d.prob_of_token) if not d.is_point_mass else 1.0 for d in dists]
+
+        return ids, dists, confs
+
     def propose_route(
         self,
         last_token: int,
@@ -10315,13 +10493,19 @@ class UnifiedSpeculatorRouter:
         if hidden is not None:
             self._last_hidden = hidden
         if target_features is not None and self.block_drafter is not None:
-            self.block_drafter.ingest_target_features(target_features)
+            self._forward_observe_to_drafter(self.block_drafter, (), hidden, target_features)
         if target_visits is not None and isinstance(self.ar_drafter, DSparkDrafter):
             self.ar_drafter.ingest_target_visits(target_visits)
         if isinstance(self.ar_drafter, DFly2Drafter) and (
             hidden is not None or target_block_indices is not None
         ):
             self.ar_drafter.ingest_target_state(hidden, target_block_indices=target_block_indices)
+        elif (
+            target_features is not None
+            and self.ar_drafter is not None
+            and not isinstance(self.ar_drafter, (DSparkDrafter, DFly2Drafter))
+        ):
+            self._forward_observe_to_drafter(self.ar_drafter, (), hidden, target_features)
 
         max_m_cap = self.config.max_verify_len if max_k is None else min(self.config.max_verify_len, int(max_k) + 1)
         if max_m_cap <= 1:
@@ -10413,57 +10597,48 @@ class UnifiedSpeculatorRouter:
 
         want_tree = (self.config.use_tree_verify if use_tree is None else bool(use_tree)) and (active_slots <= 4)
 
-        # Tier 2: Parallel block drafter (DFlash2 / DSpine-b16) + optional DLoop.
+        # Tier 2: Parallel block drafter (DFlash2 / DSpine-b16 / HF block drafter) + optional DLoop.
         if self.block_drafter is not None:
-            blk_cap = min(k_budget, max(1, self.block_drafter.config.block_size - 1))
-            src_name = "dspine_b16" if isinstance(self.block_drafter, DSpineB16Drafter) else "dflash2"
-            if want_tree:
-                tree = self.block_drafter.propose_tree(
-                    anchor_tok=int(last_token),
-                    k=blk_cap,
-                    max_nodes=target_m,
-                    branch_factor=self.config.tree_branch_factor,
-                    temperature=temperature,
-                    top_p=top_p,
-                )
-                if tree.num_draft_nodes > 0:
-                    self._last_tier = 2
-                    self._last_source = f"{src_name}_tree"
-                    self._last_k = tree.num_draft_nodes
-                    self.tier_counts[2] += 1
-                    return self._finalize_proposal(
-                        RoutedProposal(
-                            tier=2,
-                            source=f"{src_name}_tree",
-                            draft_tokens=list(tree.token_ids[1:]),
-                            draft_dists=[
-                                d if d is not None else _DraftDistribution(t, 1.0, is_point_mass=True)
-                                for t, d in zip(tree.token_ids[1:], tree.node_dists[1:])
-                            ],
-                            confidences=[1.0] * tree.num_draft_nodes,
-                            verify_m=tree.num_nodes,
-                            tree=tree,
-                        ),
+            is_builtin_block = isinstance(self.block_drafter, (DFlash2Drafter, DSpineB16Drafter))
+            if is_builtin_block:
+                blk_cap = min(k_budget, max(1, self.block_drafter.config.block_size - 1))
+                src_name = "dspine_b16" if isinstance(self.block_drafter, DSpineB16Drafter) else "dflash2"
+                if want_tree:
+                    tree = self.block_drafter.propose_tree(
                         anchor_tok=int(last_token),
-                        expert_predictor=expert_predictor,
-                        tier_cost_summary=tier_cost_summary,
-                        offload_prefetch_cb=offload_prefetch_cb,
-                    )
-            else:
-                if isinstance(self.block_drafter, DSpineB16Drafter):
-                    d_ids, d_dists, d_confs = self.block_drafter.propose_with_dists(
-                        last_token_id=int(last_token),
                         k=blk_cap,
+                        max_nodes=target_m,
+                        branch_factor=self.config.tree_branch_factor,
                         temperature=temperature,
                         top_p=top_p,
-                        conf_threshold=self.config.conf_threshold,
-                        min_drafts=self.config.min_drafts,
-                        rng=rng,
                     )
-                else:
-                    if temperature > 0.0:
-                        d_ids, d_dists, d_confs = self.block_drafter.propose_markov(
+                    if tree.num_draft_nodes > 0:
+                        self._last_tier = 2
+                        self._last_source = f"{src_name}_tree"
+                        self._last_k = tree.num_draft_nodes
+                        self.tier_counts[2] += 1
+                        return self._finalize_proposal(
+                            RoutedProposal(
+                                tier=2,
+                                source=f"{src_name}_tree",
+                                draft_tokens=list(tree.token_ids[1:]),
+                                draft_dists=[
+                                    d if d is not None else _DraftDistribution(t, 1.0, is_point_mass=True)
+                                    for t, d in zip(tree.token_ids[1:], tree.node_dists[1:])
+                                ],
+                                confidences=[1.0] * tree.num_draft_nodes,
+                                verify_m=tree.num_nodes,
+                                tree=tree,
+                            ),
                             anchor_tok=int(last_token),
+                            expert_predictor=expert_predictor,
+                            tier_cost_summary=tier_cost_summary,
+                            offload_prefetch_cb=offload_prefetch_cb,
+                        )
+                else:
+                    if isinstance(self.block_drafter, DSpineB16Drafter):
+                        d_ids, d_dists, d_confs = self.block_drafter.propose_with_dists(
+                            last_token_id=int(last_token),
                             k=blk_cap,
                             temperature=temperature,
                             top_p=top_p,
@@ -10472,26 +10647,87 @@ class UnifiedSpeculatorRouter:
                             rng=rng,
                         )
                     else:
-                        d_ids, d_dists = self.block_drafter.propose_with_dists(
-                            last_token_id=int(last_token),
-                            k=blk_cap,
-                            temperature=0.0,
-                            top_p=top_p,
-                            rng=rng,
-                        )
-                        d_confs = [float(d.prob_of_token) for d in d_dists]
+                        if temperature > 0.0:
+                            d_ids, d_dists, d_confs = self.block_drafter.propose_markov(
+                                anchor_tok=int(last_token),
+                                k=blk_cap,
+                                temperature=temperature,
+                                top_p=top_p,
+                                conf_threshold=self.config.conf_threshold,
+                                min_drafts=self.config.min_drafts,
+                                rng=rng,
+                            )
+                        else:
+                            d_ids, d_dists = self.block_drafter.propose_with_dists(
+                                last_token_id=int(last_token),
+                                k=blk_cap,
+                                temperature=0.0,
+                                top_p=top_p,
+                                rng=rng,
+                            )
+                            d_confs = [float(d.prob_of_token) for d in d_dists]
 
-                d_ids, d_dists, d_confs = self._dloop_extend_chain(
-                    drafter=self.block_drafter,
-                    d_ids=d_ids,
-                    d_dists=d_dists,
-                    d_confs=d_confs,
-                    k_budget=k_budget,
+                    d_ids, d_dists, d_confs = self._dloop_extend_chain(
+                        drafter=self.block_drafter,
+                        d_ids=d_ids,
+                        d_dists=d_dists,
+                        d_confs=d_confs,
+                        k_budget=k_budget,
+                        temperature=temperature,
+                        top_p=top_p,
+                        rng=rng,
+                    )
+
+                    if self.config.conf_threshold > 0.0 and d_ids:
+                        keep_n = self.budget_controller.apply_confidence_gate(
+                            d_ids, d_confs, conf_threshold=self.config.conf_threshold, min_drafts=self.config.min_drafts
+                        )
+                        d_ids = d_ids[:keep_n]
+                        d_dists = d_dists[:keep_n]
+                        d_confs = d_confs[:keep_n]
+
+                    if d_ids:
+                        self._last_tier = 2
+                        self._last_source = src_name
+                        self._last_k = len(d_ids)
+                        self.tier_counts[2] += 1
+                        return self._finalize_proposal(
+                            RoutedProposal(
+                                tier=2,
+                                source=src_name,
+                                draft_tokens=d_ids,
+                                draft_dists=d_dists,
+                                confidences=d_confs,
+                                verify_m=len(d_ids) + 1,
+                            ),
+                            anchor_tok=int(last_token),
+                            expert_predictor=expert_predictor,
+                            tier_cost_summary=tier_cost_summary,
+                            offload_prefetch_cb=offload_prefetch_cb,
+                        )
+            else:
+                raw_bs = getattr(self.block_drafter, "block_size", None)
+                if raw_bs is None:
+                    b_cfg = getattr(self.block_drafter, "config", None)
+                    raw_bs = getattr(b_cfg, "block_size", None) if b_cfg is not None else None
+                max_cfg_k = max(1, self.config.max_verify_len - 1)
+                if raw_bs is not None and int(raw_bs) > 1:
+                    blk_cap = min(k_budget, int(raw_bs) - 1, max_cfg_k)
+                else:
+                    blk_cap = min(k_budget, max_cfg_k)
+                src_name = str(
+                    getattr(self.block_drafter, "name", None)
+                    or getattr(self.block_drafter, "source_name", None)
+                    or type(self.block_drafter).__name__.lower()
+                )
+                d_ids, d_dists, d_confs = self._invoke_duck_drafter(
+                    self.block_drafter,
+                    last_token=int(last_token),
+                    k_cap=blk_cap,
                     temperature=temperature,
                     top_p=top_p,
                     rng=rng,
                 )
-
                 if self.config.conf_threshold > 0.0 and d_ids:
                     keep_n = self.budget_controller.apply_confidence_gate(
                         d_ids, d_confs, conf_threshold=self.config.conf_threshold, min_drafts=self.config.min_drafts
@@ -10499,7 +10735,6 @@ class UnifiedSpeculatorRouter:
                     d_ids = d_ids[:keep_n]
                     d_dists = d_dists[:keep_n]
                     d_confs = d_confs[:keep_n]
-
                 if d_ids:
                     self._last_tier = 2
                     self._last_source = src_name
@@ -10520,8 +10755,9 @@ class UnifiedSpeculatorRouter:
                         offload_prefetch_cb=offload_prefetch_cb,
                     )
 
-        # Tier 3: Autoregressive / Markov drafter (DSpark / DFly2 / NativeMTP) + optional DLoop.
+        # Tier 3: Autoregressive / Markov drafter (DSpark / DFly2 / NativeMTP / HF AR drafter).
         if self.ar_drafter is not None:
+            is_builtin_ar = isinstance(self.ar_drafter, (DSparkDrafter, DFly2Drafter, NativeMTPDrafter))
             if isinstance(self.ar_drafter, DSparkDrafter):
                 ar_cap = min(k_budget, max(1, self.ar_drafter.config.block_size - 1))
                 d_ids, d_dists, d_confs = self.ar_drafter.propose_with_dists(
@@ -10546,7 +10782,7 @@ class UnifiedSpeculatorRouter:
                     rng=rng,
                 )
                 src_name = "dfly2"
-            else:
+            elif isinstance(self.ar_drafter, NativeMTPDrafter):
                 if self._last_hidden is None:
                     d_ids, d_dists, d_confs = [], [], []
                 else:
@@ -10560,18 +10796,49 @@ class UnifiedSpeculatorRouter:
                     )
                     d_confs = [float(d.prob_of_token) for d in d_dists]
                 src_name = "mtp"
-
-            if d_ids:
-                d_ids, d_dists, d_confs = self._dloop_extend_chain(
-                    drafter=self.ar_drafter,
-                    d_ids=d_ids,
-                    d_dists=d_dists,
-                    d_confs=d_confs,
-                    k_budget=k_budget,
+            else:
+                raw_bs = getattr(self.ar_drafter, "block_size", None)
+                if raw_bs is None:
+                    a_cfg = getattr(self.ar_drafter, "config", None)
+                    raw_bs = getattr(a_cfg, "block_size", None) if a_cfg is not None else None
+                max_cfg_k = max(1, self.config.max_verify_len - 1)
+                if raw_bs is not None and int(raw_bs) > 1:
+                    ar_cap = min(k_budget, int(raw_bs) - 1, max_cfg_k)
+                else:
+                    ar_cap = min(k_budget, max_cfg_k)
+                src_name = str(
+                    getattr(self.ar_drafter, "name", None)
+                    or getattr(self.ar_drafter, "source_name", None)
+                    or type(self.ar_drafter).__name__.lower()
+                )
+                d_ids, d_dists, d_confs = self._invoke_duck_drafter(
+                    self.ar_drafter,
+                    last_token=int(last_token),
+                    k_cap=ar_cap,
                     temperature=temperature,
                     top_p=top_p,
                     rng=rng,
                 )
+                if self.config.conf_threshold > 0.0 and d_ids:
+                    keep_n = self.budget_controller.apply_confidence_gate(
+                        d_ids, d_confs, conf_threshold=self.config.conf_threshold, min_drafts=self.config.min_drafts
+                    )
+                    d_ids = d_ids[:keep_n]
+                    d_dists = d_dists[:keep_n]
+                    d_confs = d_confs[:keep_n]
+
+            if d_ids:
+                if is_builtin_ar:
+                    d_ids, d_dists, d_confs = self._dloop_extend_chain(
+                        drafter=self.ar_drafter,
+                        d_ids=d_ids,
+                        d_dists=d_dists,
+                        d_confs=d_confs,
+                        k_budget=k_budget,
+                        temperature=temperature,
+                        top_p=top_p,
+                        rng=rng,
+                    )
                 self._last_tier = 3
                 self._last_source = src_name
                 self._last_k = len(d_ids)
@@ -10735,14 +11002,17 @@ class UnifiedSpeculatorRouter:
         if self._last_source == "agspec_sam" and self.agspec_index is not None:
             self.agspec_index.on_verify(self._last_k, n_acc)
         if self._last_source.startswith("self_spec") and self.self_spec_drafter is not None:
-            if hasattr(self.self_spec_drafter, "on_accept"):
+            if callable(getattr(self.self_spec_drafter, "on_accept", None)):
                 self.self_spec_drafter.on_accept(n_acc)
         elif self._last_tier == 2 and self.block_drafter is not None:
-            self.block_drafter.on_accept(n_acc)
+            if callable(getattr(self.block_drafter, "on_accept", None)):
+                self.block_drafter.on_accept(n_acc)
         elif self._last_tier == 3 and self.ar_drafter is not None:
             if isinstance(self.ar_drafter, (DSparkDrafter, DFly2Drafter)):
                 self.ar_drafter.on_accept(n_acc)
-            elif hasattr(self.ar_drafter, "crop"):
+            elif callable(getattr(self.ar_drafter, "on_accept", None)):
+                self.ar_drafter.on_accept(n_acc)
+            elif isinstance(self.ar_drafter, NativeMTPDrafter) and callable(getattr(self.ar_drafter, "crop", None)):
                 self.ar_drafter.crop(new_seq_len)
 
     def verify_and_update(
@@ -10788,16 +11058,32 @@ class UnifiedSpeculatorRouter:
                 use_block_verify=self.config.use_block_verify,
             )
 
-        new_seq_len = int(target_kv_len_before) + 1 + ver.n_accepted
+        accepted_steps = len(ver.accepted_path_indices) if ver.accepted_path_indices else (1 + ver.n_accepted)
+        new_kv_len = int(target_kv_len_before) + accepted_steps
         self.on_verify(
             ver.n_accepted,
-            new_seq_len,
+            new_kv_len,
             unique_experts_observed=unique_experts_observed,
             cold_misses_observed=cold_misses_observed,
         )
+        # Keep duck-typed neural drafter KV caches aligned with the target's accepted prefix.
+        for drafter in (self.block_drafter, self.ar_drafter):
+            if drafter is None:
+                continue
+            if isinstance(drafter, (DFlash2Drafter, DSpineB16Drafter, DSparkDrafter, DFly2Drafter)):
+                continue
+            if isinstance(drafter, NativeMTPDrafter) and self._last_tier == 3:
+                continue
+            crop_fn = getattr(drafter, "crop", None)
+            if callable(crop_fn):
+                crop_fn(new_kv_len)
+            else:
+                rollback_fn = getattr(drafter, "rollback", None)
+                if callable(rollback_fn):
+                    rollback_fn(new_kv_len)
         if self.rollback_manager is not None:
             self.rollback_manager.on_verify(
-                target_kv_len=new_seq_len,
+                target_kv_len=new_kv_len,
                 accepted_path_indices=ver.accepted_path_indices,
                 conv1d_specs=conv1d_specs,
                 gdn_tree_inputs=gdn_tree_inputs,
@@ -10827,7 +11113,7 @@ class UnifiedSpeculatorRouter:
 
         prompt_list = [int(t) for t in inp[0].detach().cpu().tolist()]
         rng = torch.Generator().manual_seed(int(seed)) if seed is not None else None
-        need_hidden = (self.block_drafter is not None) or (self.ar_drafter is not None)
+        need_hidden = self.needs_hidden_tap
 
         self.reset()
         self.observe_tokens(prompt_list)
@@ -11008,7 +11294,12 @@ class UnifiedSpeculatorRouter:
                     target_features=kept_hs,
                     target_visits=kept_hs,
                 )
-                if self.block_drafter is not None and self.block_drafter.seq_len > kv_before + len(ver.accepted_path_indices):
+                if (
+                    self.block_drafter is not None
+                    and hasattr(self.block_drafter, "seq_len")
+                    and callable(getattr(self.block_drafter, "crop", None))
+                    and self.block_drafter.seq_len > kv_before + len(ver.accepted_path_indices)
+                ):
                     self.block_drafter.crop(kv_before + len(ver.accepted_path_indices))
             else:
                 self.observe_tokens(emitted)
@@ -11080,15 +11371,78 @@ __all__ = [
 ]
 
 
-def _make_default_auto_router(max_verify_len: int = 8) -> UnifiedSpeculatorRouter:
+def _default_use_token_recycling_for_device(device: torch.device | str | int | None = None) -> bool:
+    """Disable token recycling on high-SM CUDA GPUs (>= 100 SMs) where vocab topk adds cold-chat overhead."""
+    dev: Any = None
+    if device is not None:
+        if isinstance(device, (str, torch.device)):
+            dev_obj = torch.device(device)
+            if dev_obj.type != "cuda":
+                return True
+            dev = dev_obj.index
+        else:
+            dev = int(device)
+
+    if not torch.cuda.is_available():
+        return True
+    if dev is None:
+        try:
+            dev = torch.cuda.current_device()
+        except Exception:
+            dev = 0
+    try:
+        props = torch.cuda.get_device_properties(dev)
+        sm_count = int(getattr(props, "multi_processor_count", 0))
+        return sm_count < 100
+    except Exception:
+        return True
+
+
+def _make_default_auto_router(
+    max_verify_len: int = 8,
+    model: Any = None,
+    *,
+    device: torch.device | str | int | None = None,
+    use_token_recycling: bool | None = None,
+    use_tree_verify: bool | None = None,
+    **kwargs: Any,
+) -> UnifiedSpeculatorRouter:
+    target_runner = kwargs.get("target_runner")
+    if model is None and target_runner is not None:
+        model = getattr(target_runner, "model", None)
+    eff_device = device
+    if eff_device is None and target_runner is not None:
+        eff_device = getattr(target_runner, "device", None)
+    if eff_device is None and model is not None:
+        try:
+            eff_device = _infer_model_device(model)
+        except Exception:
+            eff_device = None
+
+    eff_tr = (
+        bool(use_token_recycling)
+        if use_token_recycling is not None
+        else _default_use_token_recycling_for_device(eff_device)
+    )
+    eff_tree = True if use_tree_verify is None else bool(use_tree_verify)
+
+    ar_drafter: NativeMTPDrafter | None = None
+    if model is not None:
+        try:
+            ar_drafter = NativeMTPDrafter.from_model(model)
+        except Exception:
+            ar_drafter = None
+
     return UnifiedSpeculatorRouter(
         config=UnifiedSpeculatorRouterConfig(
             max_verify_len=min(16, max(2, int(max_verify_len))),
-            use_tree_verify=True,
-        )
+            use_token_recycling=eff_tr,
+            use_tree_verify=eff_tree,
+        ),
+        ar_drafter=ar_drafter,
     )
 
 
-from .fast_decode import register_auto_router_factory as _register_fast_decode_auto_router  # noqa: E402
+from . import fast_decode as _fd  # noqa: E402
 
-_register_fast_decode_auto_router(_make_default_auto_router)
+_fd.register_auto_router_factory(_make_default_auto_router)

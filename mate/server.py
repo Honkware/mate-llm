@@ -633,6 +633,8 @@ def create_step_backend(
     max_seq_len: int = 4096,
     kv_backend: str = "isoquant",
     e8_rate: str = "3.375",
+    draft_model: str | Any | None = None,
+    draft_bits: int | None = None,
 ) -> Any | None:
     """Resolve an EngineStepBackend (FastDecodeRunner / HybridFastDecodeRunner / CpuFastDecodeRunner)."""
     if backend is None:
@@ -648,13 +650,19 @@ def create_step_backend(
     if mode == "fast":
         from .fast_decode import FastDecodeRunner
 
-        return FastDecodeRunner(
-            model,
-            tokenizer=tokenizer,
-            max_seq_len=max_seq_len,
-            kv_mode="e8" if kv_backend == "e8" else "r4",
-            e8_rate=e8_rate,
-        )
+        fast_kw: dict[str, Any] = {
+            "tokenizer": tokenizer,
+            "max_seq_len": max_seq_len,
+            "kv_mode": "e8" if kv_backend == "e8" else "r4",
+            "e8_rate": e8_rate,
+        }
+        if draft_model is not None or draft_bits is not None:
+            fd_params = inspect.signature(FastDecodeRunner.__init__).parameters
+            if "draft_model" in fd_params:
+                fast_kw["draft_model"] = draft_model
+            if "draft_bits" in fd_params:
+                fast_kw["draft_bits"] = draft_bits
+        return FastDecodeRunner(model, **fast_kw)
     if mode == "hybrid":
         from .hybrid_decode import HybridFastDecodeRunner
 
@@ -664,6 +672,8 @@ def create_step_backend(
             max_seq_len=max_seq_len,
             kv_mode="e8" if kv_backend == "e8" else "r4",
             e8_rate=e8_rate,
+            draft_model=draft_model,
+            draft_bits=draft_bits,
         )
     if mode == "cpu":
         from .cpu_runner import CpuFastDecodeRunner
@@ -4036,6 +4046,8 @@ class MateEngine:
         enable_forespark_speculation: bool | None = None,
         memory_watchdog: MemoryPressureWatchdog | None = None,
         telemetry: BatchTelemetry | None = None,
+        draft_model: str | Any | None = None,
+        draft_bits: int | None = None,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -4045,6 +4057,8 @@ class MateEngine:
         self.kv_backend = kv_backend
         self.e8_rate = e8_rate
         self.speculative = speculative
+        self.draft_model = draft_model
+        self.draft_bits = draft_bits
         self.quant_bits = int(quant_bits)
         self.kv_bits = int(kv_bits)
         self.enable_continuous_batching = bool(enable_continuous_batching)
@@ -4062,6 +4076,8 @@ class MateEngine:
             max_seq_len=max_seq_len,
             kv_backend=kv_backend,
             e8_rate=e8_rate,
+            draft_model=draft_model,
+            draft_bits=draft_bits,
         )
         self.prefix_cache = RadixPrefixCache(
             capacity_pages=prefix_cache_pages,
@@ -4252,22 +4268,48 @@ class MateEngine:
             return
 
         if (
-            self.speculative is not None
-            and self.step_backend is not None
+            self.step_backend is not None
             and hasattr(self.step_backend, "generate")
-            and self.speculative in ("auto", "router", "suffix")
+            and (
+                self.speculative in ("auto", "router", "suffix")
+                or self.draft_model is not None
+            )
         ):
-            from .speculative import UnifiedSpeculatorRouter, UnifiedSpeculatorRouterConfig
-
             router = getattr(self, "_step_spec_router", None)
             if router is None:
-                router = UnifiedSpeculatorRouter(
-                    config=UnifiedSpeculatorRouterConfig(
-                        use_token_recycling=(self.speculative != "suffix"),
-                        use_tree_verify=(self.speculative != "suffix"),
-                        max_verify_len=8,
-                    )
+                backend_router = (
+                    getattr(self.step_backend, "_draft_router", None)
+                    or getattr(self.step_backend, "_default_draft_router", None)
                 )
+                if backend_router is not None:
+                    router = backend_router
+                elif self.draft_model is not None:
+                    from .chat_drafters import load_draft_model_router
+
+                    router = load_draft_model_router(
+                        self.draft_model,
+                        self.step_backend,
+                        draft_bits=self.draft_bits,
+                        max_seq_len=self.max_seq_len,
+                    )
+                elif self.speculative == "suffix":
+                    from .speculative import UnifiedSpeculatorRouter, UnifiedSpeculatorRouterConfig
+
+                    router = UnifiedSpeculatorRouter(
+                        config=UnifiedSpeculatorRouterConfig(
+                            use_token_recycling=False,
+                            use_tree_verify=False,
+                            max_verify_len=8,
+                        )
+                    )
+                else:
+                    from .speculative import _make_default_auto_router
+
+                    router = _make_default_auto_router(
+                        max_verify_len=8,
+                        model=self.model,
+                        device=getattr(self.step_backend, "device", None),
+                    )
                 self._step_spec_router = router
             with self._spec_lock:
                 t_s = time.perf_counter()
@@ -5018,6 +5060,8 @@ def serve_model(
     e8_rate: str = "3.375",
     max_batch_size: int = 64,
     backend: EngineStepBackend | str | None = None,
+    draft_model: str | None = None,
+    draft_bits: int | None = None,
 ) -> None:
     """Load a Hugging Face model (or MATE checkpoint) and serve OpenAI-compatible HTTP endpoints."""
     model, tokenizer = _load_model_and_tokenizer(
@@ -5037,6 +5081,8 @@ def serve_model(
         e8_rate=e8_rate,
         backend=backend,
         max_batch_size=max_batch_size,
+        draft_model=draft_model,
+        draft_bits=draft_bits,
     )
     server = create_server(engine, host=host, port=port, verbose=verbose)
     bound_host, bound_port = server.server_address[:2]
