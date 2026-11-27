@@ -4433,7 +4433,7 @@ class HybridFastDecodeRunner:
                         seq_len_opt=advance_seq_len,
                         max_seq_len=self.max_seq_len,
                     )
-                    return None, next_tok
+                    return None, next_tok.reshape(())
                 logits = lm_lin.forward_from_rotated_i8(lm_i8, lm_sc, out_dtype=hidden.dtype).squeeze(1)
             else:
                 hidden = _flush_pending_gemma(hidden)
@@ -6116,8 +6116,8 @@ class HybridFastDecodeRunner:
                 active_has_advance = self._graph_has_step_advance
             assert active_graph is not None and active_next_tok is not None
             pin_bufs = [
-                torch.empty((), dtype=torch.long, pin_memory=True),
-                torch.empty((), dtype=torch.long, pin_memory=True),
+                torch.empty((1,), dtype=torch.long, pin_memory=True),
+                torch.empty((1,), dtype=torch.long, pin_memory=True),
             ]
             evs = [torch.cuda.Event(), torch.cuda.Event()]
             n_steps = max_new_tokens - 1
