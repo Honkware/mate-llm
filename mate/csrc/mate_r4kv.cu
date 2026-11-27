@@ -7894,6 +7894,24 @@ torch::Tensor mate_cuda_r4kv_decode_attn_ext(
     } else {
         g_tile = 1;
     }
+    const char* env_max_gtile = std::getenv("MATE_R4KV_MAX_GTILE");
+    if (env_max_gtile != nullptr && env_max_gtile[0] >= '1' && env_max_gtile[0] <= '8') {
+        const int cap = env_max_gtile[0] - '0';
+        if (g_tile > cap) {
+            int chosen = 1;
+            const int cands[6] = {6, 5, 4, 3, 2, 1};
+            for (int c : cands) {
+                if (c <= cap && (gqa_ratio % c == 0)) {
+                    chosen = c;
+                    break;
+                }
+            }
+            if (chosen == 1 && cap > 1) {
+                chosen = (cap == 7) ? 6 : cap;
+            }
+            g_tile = chosen;
+        }
+    }
     int n_g_tiles = (gqa_ratio + g_tile - 1) / g_tile;
 
     const int sm_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
