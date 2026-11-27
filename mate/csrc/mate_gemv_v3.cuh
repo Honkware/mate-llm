@@ -4376,7 +4376,7 @@ static void dispatch_trellis_gemv_v3_i8_bits_l(
         }();
         const bool use_streamk =
             (!v3_streamk_disabled()) &&
-            (streamk_forced_on || (eff_sm >= 100)) &&
+            streamk_forced_on &&
             ((total_blocks & 1) == 0) &&
             (total_pairs > 0) &&
             (total_pairs <= V3_STREAMK_MAX_PAIRS) &&
