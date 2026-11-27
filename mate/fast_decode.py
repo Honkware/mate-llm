@@ -63,6 +63,15 @@ def _verify_greedy_prefix(
     return n_accepted, bonus_tok
 
 
+_AUTO_ROUTER_FACTORY: Any = None
+
+
+def register_auto_router_factory(factory: Any) -> None:
+    """Register the default lossless router factory used by speculative='auto'."""
+    global _AUTO_ROUTER_FACTORY
+    _AUTO_ROUTER_FACTORY = factory
+
+
 class _BuiltinSuffixSpeculator:
     """Minimal DP7-local suffix drafter implementing SpeculatorProtocol without importing speculative.py."""
 
@@ -2613,14 +2622,13 @@ class FastDecodeRunner:
             injected_spec = speculative
             spec_mode_label = type(speculative).__name__
         elif speculative in ("auto", "router"):
-            from .speculative import UnifiedSpeculatorRouter, UnifiedSpeculatorRouterConfig
-
-            injected_spec = UnifiedSpeculatorRouter(
-                config=UnifiedSpeculatorRouterConfig(
-                    max_verify_len=min(16, max(2, int(max_draft_tokens) + 1)),
-                    use_tree_verify=True,
+            if _AUTO_ROUTER_FACTORY is not None:
+                injected_spec = _AUTO_ROUTER_FACTORY(min(16, max(2, int(max_draft_tokens) + 1)))
+            else:
+                injected_spec = _BuiltinSuffixSpeculator(
+                    min_match_len=2,
+                    max_verify_len=min(8, max(2, int(max_draft_tokens) + 1)),
                 )
-            )
             spec_mode_label = str(speculative)
         elif speculative not in (None, "suffix"):
             raise ValueError(

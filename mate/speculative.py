@@ -9476,3 +9476,17 @@ __all__ = [
     "verify_greedy_vectorized",
     "verify_rejection_vectorized",
 ]
+
+
+def _make_default_auto_router(max_verify_len: int = 8) -> UnifiedSpeculatorRouter:
+    return UnifiedSpeculatorRouter(
+        config=UnifiedSpeculatorRouterConfig(
+            max_verify_len=min(16, max(2, int(max_verify_len))),
+            use_tree_verify=True,
+        )
+    )
+
+
+from .fast_decode import register_auto_router_factory as _register_fast_decode_auto_router  # noqa: E402
+
+_register_fast_decode_auto_router(_make_default_auto_router)
