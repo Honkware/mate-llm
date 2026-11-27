@@ -5491,9 +5491,9 @@ class HybridFastDecodeRunner:
                     ta = self._gdn_tape_a[idx]
                     tb = self._gdn_tape_b[idx]
 
-                    use_bole = bool(
-                        (state_ckpt.is_cuda and has_gdn_bole_tree_verify()) or (m > 32)
-                    )
+                    # TreeWY is ~1.75x faster than Bole for N<=32 on Blackwell (full S in regs);
+                    # Bole unlocks wide-forest GDN verify for 32<N<=64 where TreeWY hits its SMEM cap.
+                    use_bole = bool(m > 32)
                     if use_bole:
                         gdn_out = gdn_bole_tree_verify(
                             qkv_conv.contiguous(),

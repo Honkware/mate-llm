@@ -719,7 +719,7 @@ def test_fast_decode_runner_kvarn_mode_and_fused_projections() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("kv_mode", ["fp16", "e8"])
+@pytest.mark.parametrize("kv_mode", ["fp16", "e8", "r4kv"])
 @pytest.mark.parametrize("bucket_m", [2, 4, 8])
 def test_cuda_graph_bucketed_verify_m_parity(kv_mode: str, bucket_m: int) -> None:
     device = torch.device("cuda")
@@ -733,6 +733,7 @@ def test_cuda_graph_bucketed_verify_m_parity(kv_mode: str, bucket_m: int) -> Non
         max_seq_len=64,
         kv_mode=kv_mode,
         e8_rate="3.375",
+        r4_rate="r4v4",
         use_cuda_graph=False,
         seed=19,
     )
@@ -741,6 +742,7 @@ def test_cuda_graph_bucketed_verify_m_parity(kv_mode: str, bucket_m: int) -> Non
         max_seq_len=64,
         kv_mode=kv_mode,
         e8_rate="3.375",
+        r4_rate="r4v4",
         use_cuda_graph=True,
         seed=19,
     )
@@ -754,4 +756,27 @@ def test_cuda_graph_bucketed_verify_m_parity(kv_mode: str, bucket_m: int) -> Non
     assert bucket_m in graph._verify_graphs
     max_diff = (eager_logits.float() - graph_logits.float()).abs().max().item()
     assert max_diff < 8e-2, f"bucket_m={bucket_m} kv_mode={kv_mode} diff={max_diff:.3e}"
+
+
+def test_static_r4kv_attend_m_graph_multitoken() -> None:
+    from mate.static_kv import StaticR4KVCache
+
+    torch.manual_seed(31)
+    cache = StaticR4KVCache(num_layers=1, n_kv_heads=2, head_dim=64, max_seq_len=32, rate="r4v4")
+    k_pref = torch.randn((1, 2, 6, 64), dtype=torch.float32) * 0.2
+    v_pref = torch.randn((1, 2, 6, 64), dtype=torch.float32) * 0.2
+    cache.write_range(0, k_pref, v_pref, start_pos=0)
+
+    k_m = torch.randn((1, 2, 4, 64), dtype=torch.float32) * 0.2
+    v_m = torch.randn((1, 2, 4, 64), dtype=torch.float32) * 0.2
+    q_m = torch.randn((1, 4, 4, 64), dtype=torch.float32) * 0.2
+    pos_t = torch.tensor([6], dtype=torch.long)
+    seq_len_t = torch.tensor([10], dtype=torch.long)
+    cache.write_m_graph(0, k_m, v_m, pos_t)
+
+    out_graph = cache.attend_m_graph(0, q_m, pos_t, seq_len_t, scaling=64 ** -0.5)
+    out_ref = cache.attend_range(0, q_m, start_pos=6, scaling=64 ** -0.5)
+    assert out_graph.shape == (1, 4, 4, 64)
+    assert (out_graph - out_ref).abs().max().item() < 1e-4
+
 

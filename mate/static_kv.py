@@ -1763,7 +1763,17 @@ class StaticR4KVCache:
         softcap: float | None = None,
         dual_res_q: bool | None = None,
     ) -> torch.Tensor:
-        del pos_t, sliding_window, softcap
+        del sliding_window, softcap
+        if int(q.shape[2]) > 1:
+            return self.tree_verify_attend(
+                layer_idx,
+                q,
+                prefix_len=pos_t,
+                scaling=scaling,
+                ancestor_mask=None,
+                q_is_rotated=False,
+                dual_res_q=dual_res_q,
+            )
         bk_opt, inv_freq_opt = self._active_carrier(layer_idx)
         use_dual_res = self.dual_res_q if dual_res_q is None else bool(dual_res_q)
         if self._use_cuda:
