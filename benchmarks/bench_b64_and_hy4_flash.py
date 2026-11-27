@@ -1043,16 +1043,7 @@ def _run_speculative_loop(
                 rng=rng,
             )
             acc_path = list(ver.accepted_path_indices)
-            contiguous = acc_path == list(range(len(acc_path)))
-            if contiguous:
-                runner.crop(start_pos + len(acc_path))
-            else:
-                runner.crop(start_pos)
-                path_toks = [prop.tree.token_ids[i] for i in acc_path]
-                runner.verify_tokens(
-                    torch.tensor([path_toks], dtype=torch.long, device=device),
-                    start_pos=start_pos,
-                )
+            runner.compact_kv_path(start_pos, acc_path)
             emitted = list(ver.emitted_tokens)
         elif prop.draft_tokens:
             v_ids = torch.tensor([[cur_tok, *prop.draft_tokens]], dtype=torch.long, device=device)

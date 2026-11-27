@@ -6287,8 +6287,6 @@ class HybridFastDecodeRunner:
                             ancestor_mask=tree.ancestor_mask,
                             capture_hidden=need_hidden_tap,
                         )
-                        if hasattr(active_spec, "observe_logits"):
-                            active_spec.observe_logits(tree.token_ids, v_logits[0])
                     else:
                         verify_ids_list = [cur_tok, *draft]
                         v_ids = torch.tensor([verify_ids_list], dtype=torch.long, device=self.device)
@@ -6298,8 +6296,6 @@ class HybridFastDecodeRunner:
                             ancestor_mask=None,
                             capture_hidden=need_hidden_tap,
                         )
-                        if hasattr(active_spec, "observe_logits"):
-                            active_spec.observe_logits(verify_ids_list, v_logits[0])
 
                     ver = active_spec.verify_and_update(
                         routed_prop,
@@ -6307,6 +6303,7 @@ class HybridFastDecodeRunner:
                         target_kv_len_before=start_p,
                         temperature=float(temperature),
                         top_p=float(top_p),
+                        anchor_token=cur_tok,
                     )
                     self.compact_kv_path(start_p, ver.accepted_path_indices)
                     emitted = list(ver.emitted_tokens)

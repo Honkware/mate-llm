@@ -9173,9 +9173,11 @@ class UnifiedSpeculatorRouter:
         conv1d_specs: Sequence[torch.Tensor] | None = None,
         gdn_tree_inputs: Sequence[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
         rollback_snapshot: dict[str, Any] | None = None,
+        anchor_token: int | None = None,
     ) -> LosslessVerifyResult:
         """Run exact lossless chain/tree verification, update controller, and trigger O(1) rollback."""
         if proposal.tree is not None:
+            self.observe_logits(proposal.tree.token_ids, target_logits)
             ver = lossless_verify_tree(
                 target_logits,
                 proposal.tree,
@@ -9185,6 +9187,9 @@ class UnifiedSpeculatorRouter:
                 rng=rng,
             )
         else:
+            root_tok = int(anchor_token) if anchor_token is not None else (int(self._history[-1]) if self._history else None)
+            if root_tok is not None:
+                self.observe_logits([root_tok, *proposal.draft_tokens], target_logits)
             ver = lossless_verify_chain(
                 target_logits,
                 proposal.draft_tokens,
@@ -9366,14 +9371,12 @@ class UnifiedSpeculatorRouter:
                     )
                 past_kv = _extract_past_kv(out) if _extract_past_kv(out) is not None else past_kv
                 v_logits = out.logits[0, -n_nodes:, :]
-                self.observe_logits(tree.token_ids, v_logits)
             else:
                 v_ids = torch.tensor([[pending_tok, *prop.draft_tokens]], dtype=torch.long, device=device)
                 with torch.no_grad():
                     out = _spec_forward_step(model, v_ids, past_kv, output_hidden_states=need_hidden)
                 past_kv = _extract_past_kv(out) if _extract_past_kv(out) is not None else past_kv
                 v_logits = out.logits[0, -(len(prop.draft_tokens) + 1) :, :]
-                self.observe_logits([pending_tok, *prop.draft_tokens], v_logits)
 
             ver = self.verify_and_update(
                 prop,
@@ -9382,6 +9385,7 @@ class UnifiedSpeculatorRouter:
                 temperature=temperature,
                 top_p=top_p,
                 rng=rng,
+                anchor_token=pending_tok,
             )
 
             past_kv = _compact_kv_to_path(past_kv, kv_before, ver.accepted_path_indices)

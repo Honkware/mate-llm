@@ -1207,14 +1207,13 @@ class CpuFastDecodeRunner:
 
             if is_routed_spec and routed_prop is not None:
                 ver_t = torch.from_numpy(ver_logits)
-                if hasattr(speculator, "observe_logits"):
-                    speculator.observe_logits([int(x) for x in batch_ids.tolist()], ver_t)
                 ver = speculator.verify_and_update(
                     routed_prop,
                     ver_t,
                     target_kv_len_before=pos,
                     temperature=float(temperature),
                     top_p=float(top_p),
+                    anchor_token=cur_tok,
                 )
                 pos = pos + 1 + ver.n_accepted
                 self.seq_len = pos

@@ -2917,8 +2917,6 @@ class FastDecodeRunner:
                         ancestor_mask=tree.ancestor_mask,
                         capture_hidden=need_hidden_tap,
                     )
-                    if hasattr(active_spec, "observe_logits"):
-                        active_spec.observe_logits(tree.token_ids, verify_logits[0])
                 else:
                     k_draft = len(draft)
                     verify_ids = [pending_tok] + draft
@@ -2929,8 +2927,6 @@ class FastDecodeRunner:
                         ancestor_mask=None,
                         capture_hidden=need_hidden_tap,
                     )
-                    if hasattr(active_spec, "observe_logits"):
-                        active_spec.observe_logits(verify_ids, verify_logits[0])
 
                 ver = active_spec.verify_and_update(
                     routed_prop,
@@ -2938,6 +2934,7 @@ class FastDecodeRunner:
                     target_kv_len_before=cur_pos,
                     temperature=temperature,
                     top_p=top_p,
+                    anchor_token=pending_tok,
                 )
                 n_accepted = ver.n_accepted
                 bonus_tok = ver.next_token

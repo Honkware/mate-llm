@@ -90,7 +90,9 @@ from mate.server import (
 from mate.sparse_kv import SparseR4KVCache
 from mate.speculative import (
     NativeMTPDrafter,
+    SAMSpeculator,
     SuffixSpeculator,
+    TokenRecyclingSpeculator,
     _DraftDistribution,
     lossless_verify_chain,
     verify_rejection_vectorized,
@@ -1166,7 +1168,7 @@ def _extract_anchor_hidden(model: nn.Module, token_id: int, device: torch.device
 
 
 def _propose_mtp_plus_suffix(
-    suffix: SuffixSpeculator,
+    suffix: SuffixSpeculator | SAMSpeculator,
     mtp: NativeMTPDrafter | None,
     model: nn.Module,
     history: Sequence[int],
@@ -1175,14 +1177,18 @@ def _propose_mtp_plus_suffix(
     temperature: float,
     rng: torch.Generator,
     device: torch.device,
+    recycler: TokenRecyclingSpeculator | None = None,
 ) -> tuple[list[int], list[_DraftDistribution], int, int]:
-    """Tier-1 Suffix match followed by Tier-2 causal-chain NativeMTPDrafter."""
+    """Tier-1 O(1) SAM/Suffix match, Tier-2 NativeMTPDrafter, and Token Recycling fallback."""
     draft_tokens: list[int] = []
     draft_dists: list[_DraftDistribution] = []
     suffix_used = 0
     mtp_used = 0
 
-    suf = suffix.propose(history, max_draft=max_draft, alpha=1.5)
+    if isinstance(suffix, SAMSpeculator):
+        suf, _ml = suffix.propose(history, max_draft=max_draft)
+    else:
+        suf = suffix.propose(history, max_draft=max_draft, alpha=1.5)
     for t in suf[:max_draft]:
         draft_tokens.append(int(t))
         draft_dists.append(_DraftDistribution(token_id=int(t), prob_of_token=1.0, is_point_mass=True))
@@ -1202,6 +1208,14 @@ def _propose_mtp_plus_suffix(
         draft_tokens.extend(mtp_toks)
         draft_dists.extend(mtp_dists)
         mtp_used = len(mtp_toks)
+
+    rem = max_draft - len(draft_tokens)
+    if rem > 0 and recycler is not None:
+        anchor_tok = draft_tokens[-1] if draft_tokens else int(history[-1])
+        tr_toks = recycler.propose_chain(anchor_tok, max_draft=rem)
+        for t in tr_toks[:rem]:
+            draft_tokens.append(int(t))
+            draft_dists.append(_DraftDistribution(token_id=int(t), prob_of_token=1.0, is_point_mass=True))
 
     return draft_tokens, draft_dists, suffix_used, mtp_used
 
@@ -1359,23 +1373,35 @@ def _run_section_1b_cell(
                 m1_tokens.append(ref_tok)
                 cur_pos += 1
 
-            # Speculative MTP + Suffix greedy run over the exact same prefix.
+            # Speculative SAM + MTP + Token Recycling greedy run over the exact same prefix.
             sp_logits, _ = _seed_runner_to_depth(runner, audit_prefix, audit_depth, synthetic=synthetic)
             anchor = int(torch.argmax(_last_logits_1d(sp_logits)).item())
             spec_tokens = [anchor]
             history = list(audit_prefix) + [anchor]
-            suffix = SuffixSpeculator(min_match_len=2, max_verify_len=spec_width)
+            suffix = SAMSpeculator(min_match_len=2, max_verify_len=spec_width)
             suffix.update(history)
+            recycler = TokenRecyclingSpeculator(top_k=8, max_nodes=spec_width)
+            if audit_prefix:
+                recycler.update_from_logits([int(audit_prefix[-1])], _last_logits_1d(sp_logits).unsqueeze(0))
             rng_sp = torch.Generator().manual_seed(1337)
             cur_pos = audit_depth
             while len(spec_tokens) < audit_tokens:
                 need = audit_tokens - len(spec_tokens)
                 k_prop = min(max_draft, need)
                 d_toks, d_dists, _s_used, _m_used = _propose_mtp_plus_suffix(
-                    suffix, mtp, model, history, max_draft=k_prop, temperature=0.0, rng=rng_sp, device=device
+                    suffix,
+                    mtp,
+                    model,
+                    history,
+                    max_draft=k_prop,
+                    temperature=0.0,
+                    rng=rng_sp,
+                    device=device,
+                    recycler=recycler,
                 )
                 verify_in = torch.tensor([[anchor, *d_toks]], dtype=torch.long, device=device)
                 v_logits = runner.verify_tokens(verify_in, start_pos=cur_pos)
+                recycler.update_from_logits([anchor, *d_toks], v_logits)
                 vres = lossless_verify_chain(v_logits, d_toks, d_dists, temperature=0.0, rng=rng_sp)
                 keep_len = cur_pos + vres.n_accepted + 1
                 runner.crop(keep_len)
@@ -1419,8 +1445,11 @@ def _run_section_1b_cell(
             logits0, _ = _seed_runner_to_depth(runner, prompt_ids, depth, synthetic=synthetic)
             anchor = int(torch.argmax(_last_logits_1d(logits0)).item())
             history = list(prompt_ids[: min(len(prompt_ids), 256)]) + [anchor]
-            suffix = SuffixSpeculator(min_match_len=2, max_verify_len=spec_width)
+            suffix = SAMSpeculator(min_match_len=2, max_verify_len=spec_width)
             suffix.update(history)
+            recycler = TokenRecyclingSpeculator(top_k=8, max_nodes=spec_width)
+            if prompt_ids:
+                recycler.update_from_logits([int(prompt_ids[-1])], _last_logits_1d(logits0).unsqueeze(0))
             rng_t = torch.Generator().manual_seed(500 + run_idx)
             cur_pos = depth
             emitted_count = 0
@@ -1430,10 +1459,19 @@ def _run_section_1b_cell(
             while emitted_count < timed_tokens:
                 k_prop = min(max_draft, timed_tokens - emitted_count)
                 d_toks, d_dists, s_u, m_u = _propose_mtp_plus_suffix(
-                    suffix, mtp, model, history, max_draft=k_prop, temperature=temp, rng=rng_t, device=device
+                    suffix,
+                    mtp,
+                    model,
+                    history,
+                    max_draft=k_prop,
+                    temperature=temp,
+                    rng=rng_t,
+                    device=device,
+                    recycler=recycler,
                 )
                 verify_in = torch.tensor([[anchor, *d_toks]], dtype=torch.long, device=device)
                 v_logits = runner.verify_tokens(verify_in, start_pos=cur_pos)
+                recycler.update_from_logits([anchor, *d_toks], v_logits)
                 vres = lossless_verify_chain(v_logits, d_toks, d_dists, temperature=temp, rng=rng_t)
                 keep_len = cur_pos + vres.n_accepted + 1
                 runner.crop(keep_len)
