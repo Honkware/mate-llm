@@ -7872,7 +7872,9 @@ torch::Tensor mate_cuda_r4kv_decode_attn_ext(
         // Cap G_TILE = 1 for CarrierKV / Dual-Res-Q so regs/thread stays low (STACK == 0) and compile is fast.
         g_tile = 1;
     } else if (gqa_ratio >= 7) {
-        if (gqa_ratio % 8 == 0 || gqa_ratio == 7) {
+        if (dim >= 512 && (gqa_ratio % 4 == 0)) {
+            g_tile = 4;
+        } else if (gqa_ratio % 8 == 0 || gqa_ratio == 7) {
             g_tile = 8;
         } else if (gqa_ratio % 6 == 0) {
             g_tile = 6;
