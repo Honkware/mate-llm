@@ -24,9 +24,7 @@ _E8_V3_SUPPORTED_RATES = frozenset(
 )
 
 
-# ---------------------------------------------------------------------------
 # Functional torch.library.custom_op registrations (CUDAGraph + torch.compile)
-# ---------------------------------------------------------------------------
 
 
 @torch.library.custom_op("mate::e8_decode_attn", mutates_args=())
@@ -932,9 +930,7 @@ def _fake_kvarn_decode_attn(
     return torch.empty(q_in.shape, dtype=torch.float32, device=q_in.device)
 
 
-# ---------------------------------------------------------------------------
 # High-level Python dispatch wrappers
-# ---------------------------------------------------------------------------
 
 
 def e8_decode_attn(
@@ -1597,9 +1593,7 @@ def kvarn_decode_attn(
     )
 
 
-# ---------------------------------------------------------------------------
 # Exact PyTorch reference helpers for Multi-Query R4KV Tree Verify & Inkling
-# ---------------------------------------------------------------------------
 
 
 def _r4_fwht_ref(x: torch.Tensor, padded_dim: int) -> torch.Tensor:

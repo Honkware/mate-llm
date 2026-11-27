@@ -464,9 +464,7 @@ def grouped_moe_trellis_i8_ref(
     return y_typed.reshape(*orig_shape[:-1], int(hidden_size))
 
 
-# ---------------------------------------------------------------------------
 # torch.library custom_op registrations (CUDA Graph & torch.compile safe)
-# ---------------------------------------------------------------------------
 
 
 @torch.library.custom_op("mate::grouped_moe_trellis_ffn", mutates_args=())
@@ -680,9 +678,7 @@ def _fake_moe_route_topk(
     )
 
 
-# ---------------------------------------------------------------------------
 # Public Python dispatch wrappers
-# ---------------------------------------------------------------------------
 
 
 def moe_route_topk(

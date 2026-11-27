@@ -203,9 +203,7 @@ def _independent_inkling_attn_fp32(
     return out
 
 
-# ---------------------------------------------------------------------------
 # 1. Multi-Query (M_q in {2, 4, 8, 16}) Tree-Mask R4KV Verify Tests
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("m_q", [2, 4, 8, 16])
@@ -313,9 +311,7 @@ def test_multiq_tree_verify_dims_and_rates_paged_contiguous_parity(
     assert float((out_contig - ref).abs().max().item()) <= 1e-4
 
 
-# ---------------------------------------------------------------------------
 # 2. Inkling-2-Mini Attention Mode Tests
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("kv_dtype", [torch.float32, torch.bfloat16])
@@ -518,9 +514,7 @@ def test_inkling_decode_attn_r4kv_quantized_path(rate: tuple[int, int]) -> None:
     assert float((out_r4 - ref_unp).abs().max().item()) < 5e-5
 
 
-# ---------------------------------------------------------------------------
 # 3. Inkling 4-Tap Dynamic Causal Convolution (Graph-Safe Ring Buffer) Tests
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -622,9 +616,7 @@ def test_inkling_dyn_conv4_streaming_vs_batch_vs_ref(
     assert torch.equal(pos_stream, pos_before)
 
 
-# ---------------------------------------------------------------------------
 # 4. torch.library.custom_op FakeTensor Registration & Source Integrity Tests
-# ---------------------------------------------------------------------------
 
 
 def test_new_multiq_and_inkling_custom_ops_fake_tensor_meta() -> None:
@@ -692,9 +684,7 @@ def test_cuda_source_ascii_balanced_and_registrations() -> None:
     assert "lop3.b32" in cu_text
 
 
-# ---------------------------------------------------------------------------
 # 5. GPU Kernel Parity Tests (run automatically on Colab L4 / RTX PRO 6000)
-# ---------------------------------------------------------------------------
 
 
 _SKIP_NO_CUDA = pytest.mark.skipif(

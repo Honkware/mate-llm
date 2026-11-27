@@ -106,9 +106,7 @@ def engram_format_row_stride(fmt: Int32, row_dim: Int32, tile_len: Int32) -> Int
     return Int64(-1)
 
 
-# ============================================================================
 # SIMD Multi-Order N-Gram Rolling Hash
-# ============================================================================
 
 @always_inline
 def _hash_step_simd[W: Int](
@@ -290,9 +288,7 @@ def engram_hash_ngrams(
     return Int32(0)
 
 
-# ============================================================================
 # NGQ2 2.10-bpp Trellis-Coded Quantization (TCQ) Row Decoder & Encoder
-# ============================================================================
 
 @always_inline
 def _build_signed_lut_128[o_l: Origin, m_s: MutOrigin](
@@ -548,9 +544,7 @@ def engram_encode_ngq2_rows(
     return Int32(0)
 
 
-# ============================================================================
 # Multi-Format Single-Row Decoders (NGQ2, Q8_0, Q4_0, Q5_K, BF16)
-# ============================================================================
 
 @always_inline
 def _decode_row_ngq2_f32[o_r: Origin, o_s: Origin, m_out: MutOrigin](
@@ -831,9 +825,7 @@ def _copy_row_bf16[o_r: Origin, m_out: MutOrigin](
         i += 1
 
 
-# ============================================================================
 # Linux pread & io_uring Batched File-Descriptor Row Reader (NVMe Fallback)
-# ============================================================================
 
 def _pread_exact(fd: Int32, dst_addr: Int, count: Int64, offset: Int64) -> Int32:
     """Read exactly count bytes from fd at byte offset using POSIX pread."""
@@ -988,9 +980,7 @@ def _io_uring_read_batch[m_s: MutOrigin](
     return ok
 
 
-# ============================================================================
 # Unified Multi-Format Gather & Decode Entrypoints (FP32 and BF16)
-# ============================================================================
 
 @always_inline
 def _decode_one_row_f32[o_r: Origin, o_s: Origin, m_out: MutOrigin](

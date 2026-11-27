@@ -150,9 +150,7 @@ def _greedy_m1_reference(model: nn.Module, prompt_ids: Sequence[int], max_new_to
     return out_ids
 
 
-# ---------------------------------------------------------------------------
 # 1. DFlash2 Grouped 2-Tap Conv (group_size=16) & Zero-Extra-FLOP Subtree
-# ---------------------------------------------------------------------------
 
 
 def test_dflash2_grouped_conv_16_and_zero_extra_flop_subtree() -> None:
@@ -237,9 +235,7 @@ def test_dflash2_grouped_conv_16_and_zero_extra_flop_subtree() -> None:
         assert len(toks) == len(set(toks))
 
 
-# ---------------------------------------------------------------------------
 # 2. Greedy Byte-Identity (T=0.0) across 128+ Tokens vs Pure M=1
-# ---------------------------------------------------------------------------
 
 
 def test_greedy_byte_identity_128_tokens_all_trifecta_drafters() -> None:
@@ -415,9 +411,7 @@ def test_greedy_byte_identity_128_tokens_all_trifecta_drafters() -> None:
     assert out_unified["verify_steps"] > 0
 
 
-# ---------------------------------------------------------------------------
 # 3. Stochastic Distribution Equivalence (T=1.0, 5,000 Samples, Chi2 & TV)
-# ---------------------------------------------------------------------------
 
 
 def test_stochastic_t1_exact_distribution_dflash2_markov_top16() -> None:
@@ -564,9 +558,7 @@ def test_stochastic_t1_exact_distribution_dspark_and_tree() -> None:
     assert tv_tr < 0.02, f"Tree T=1.0 TV too high: {tv_tr:.4f}"
 
 
-# ---------------------------------------------------------------------------
 # 4. Adaptive M, Confidence-Gated Truncation, Tier 1 Bypass & O(1) Rollback
-# ---------------------------------------------------------------------------
 
 
 def test_adaptive_m_cohere_moe_and_confidence_gating() -> None:

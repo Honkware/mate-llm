@@ -19,9 +19,7 @@ from mate.moe import RoleQuantPolicy
 from mate.nf12 import NF12Embedding, NF12Linear, nf12_pack, nf12_unpack
 
 
-# ---------------------------------------------------------------------------
 # 1. NF12 Lossless 12-Bit BF16 Compression Tests
-# ---------------------------------------------------------------------------
 
 
 def test_nf12_exhaustive_all_65536_bf16_bit_patterns() -> None:
@@ -150,9 +148,7 @@ def test_nf12_linear_zero_diff_and_tied_embedding() -> None:
     assert (head_got - head_ref).abs().max().item() == 0.0
 
 
-# ---------------------------------------------------------------------------
 # 2. FusedTrellisProjection (QKV and Gate+Up) + hf.py Shared Signs Tests
-# ---------------------------------------------------------------------------
 
 
 def test_fused_trellis_projection_qkv_and_gate_up_parity() -> None:
@@ -341,9 +337,7 @@ def test_hf_quantize_model_assigns_shared_sibling_signs_in() -> None:
     )
 
 
-# ---------------------------------------------------------------------------
 # 3. quantize_lm_head & quantize_model(..., lm_head_mode=...) Tests
-# ---------------------------------------------------------------------------
 
 
 def test_quantize_lm_head_nf12_trellis4_and_banded() -> None:

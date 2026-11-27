@@ -84,9 +84,7 @@ def _plan_distortion_reduction(specs: list[LayerSpec], bits_by_layer: dict[str, 
     return total
 
 
-# ---------------------------------------------------------------------------
 # 1. XOR-Trellis Offline Block Energy Ordering + SAGE Energy-Stratified Grouping
-# ---------------------------------------------------------------------------
 
 
 def test_xor_trellis_block_energy_ordering_reduces_hessian_weighted_error():
@@ -197,9 +195,7 @@ def test_sage_compute_esg_permutation_stratifies_outliers_across_groups():
     assert torch.equal(p_small, torch.arange(3, dtype=torch.long))
 
 
-# ---------------------------------------------------------------------------
 # 2. NariQ Joint Norm-Weight Distillation + 70:30 Multi-Domain Sampler
-# ---------------------------------------------------------------------------
 
 
 def test_nariq_joint_norm_distillation_beats_scale_only_with_zero_extra_bytes(tmp_path: Path):
@@ -298,9 +294,7 @@ def test_mix_calibration_batches_70_30_ratio_and_determinism():
         mix_calibration_batches(primary, general, primary_ratio=1.2)
 
 
-# ---------------------------------------------------------------------------
 # 3. NariQ Multiple-Choice Knapsack DP, KL-Grad Scorer, 16-Band lm_head, Minima-GDN
-# ---------------------------------------------------------------------------
 
 
 def test_knapsack_dp_strictly_beats_greedy_and_enforces_min_2bit():

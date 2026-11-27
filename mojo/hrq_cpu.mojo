@@ -184,9 +184,7 @@ def _bp3_alphas() -> SIMD[DType.float32, 4]:
     return SIMD[DType.float32, 4](BP3_ALPHA0, BP3_ALPHA1, BP3_ALPHA2, Float32(0.0))
 
 
-# ============================================================================
 # AVX2 & AVX-512 SIMD Intrinsics with Portable Fallback
-# ============================================================================
 
 @always_inline
 def _vpshufb(tbl: SIMD[DType.int8, 32], idx: SIMD[DType.int8, 32]) -> SIMD[DType.int8, 32]:
@@ -389,9 +387,7 @@ def _fwht128_inplace[m: MutOrigin](buf: Pointer[Float32, m]):
             base += step
 
 
-# ============================================================================
 # Layout Sizing, Repacking, and Dequantization
-# ============================================================================
 
 @always_inline
 def _hrq_group_bytes(fmt: Int32) -> Int:
@@ -798,9 +794,7 @@ def hrq_dequant_f32(
     return Int32(0)
 
 
-# ============================================================================
 # Activation Prep (Per-128-Group L1-Resident LUT / INT8 Builders)
-# ============================================================================
 
 @always_inline
 def _prep_group_pair2d_2b[M_UNROLL: Int](
@@ -1207,9 +1201,7 @@ def hrq_fused_swiglu_prep[M_UNROLL: Int](
             _prep_group_dispatch[M_UNROLL](fmt, blk_immut, lut_out, inv_s_out, bias_out, g, m)
 
 
-# ============================================================================
 # Contiguous-Strip Tiled GEMV / GEMM Inner Kernels (Formats 1..5)
-# ============================================================================
 
 @always_inline
 def _store_r32_row_tile(
@@ -2038,9 +2030,7 @@ def _gemm_vshuf_r16_4b[M_UNROLL: Int](
                         dst.unsafe_store(8 + i, v1[i])
 
 
-# ============================================================================
 # AVX-512 BW / VBMI / VNNI Kernels (Formats 1..5, 64-Row ZMM / 16-Lane VNNI)
-# ============================================================================
 
 @no_inline
 def _gemv_pair2d_2b_m1_avx512(
@@ -2904,9 +2894,7 @@ def _gemm_vshuf_r16_4b_avx512[M_UNROLL: Int](
                         dst.unsafe_store(i, v16[i])
 
 
-# ============================================================================
 # Parallel Task Dispatchers & Persistent Scratch / ThreadPool Cache
-# ============================================================================
 
 @fieldwise_init
 struct _HrqGemvTask[M_UNROLL: Int](ParallelRangeTask):
@@ -3366,9 +3354,7 @@ def hrq_gemv_pool_impl(
     return Int32(0)
 
 
-# ============================================================================
 # Batched Cold-Expert HRQ MoE Execution (Tile-Stealing + Deterministic PSR)
-# ============================================================================
 
 struct _HrqMoeWorkspace(Movable):
     """Persistent 64B-aligned scratch workspace for batched cold-expert HRQ MoE jobs."""

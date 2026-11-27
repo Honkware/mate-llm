@@ -130,9 +130,7 @@ def _make_tiny_inkling_looped(seed: int = 13) -> Qwen3ForCausalLM:
     return model.eval()
 
 
-# ---------------------------------------------------------------------------
 # 1. ReplaySSM + PACE + H2-GDN FP8 Math & O(1) Tree Rollback Tests
-# ---------------------------------------------------------------------------
 
 
 def test_e4m3fn_and_h2_gdn_replay_fold_drift_vs_naive_fp8() -> None:
@@ -363,9 +361,7 @@ def test_spec_verify_and_advance_greedy_and_dice() -> None:
     assert int(tape2[0].item()) == 4
 
 
-# ---------------------------------------------------------------------------
 # 2. HybridFastDecodeRunner M=2..16 Tree Verify, ReplaySSM, Inkling-2-Mini
-# ---------------------------------------------------------------------------
 
 
 def test_hybrid_qwen35_verify_tokens_and_o1_rollback_parity() -> None:
@@ -467,9 +463,7 @@ def test_inkling2_mini_looped_adapter_and_copyloop() -> None:
     assert spec_res["drafted_tokens"] > 0
 
 
-# ---------------------------------------------------------------------------
 # 3. Host-Pinned embed_tokens Parity (FastDecodeRunner & HybridFastDecodeRunner)
-# ---------------------------------------------------------------------------
 
 
 def test_pin_embed_tokens_parity_fast_and_hybrid() -> None:
@@ -496,9 +490,7 @@ def test_pin_embed_tokens_parity_fast_and_hybrid() -> None:
     assert h_pin.generate(prompt, max_new_tokens=6)["token_ids"] == h_norm.generate(prompt, max_new_tokens=6)["token_ids"]
 
 
-# ---------------------------------------------------------------------------
 # 4. DICE Synchronized RNG Unbiasedness & Acceptance Gain at T = 1.0
-# ---------------------------------------------------------------------------
 
 
 def test_dice_unbiased_distribution_chi_squared_and_acceptance_gain() -> None:
@@ -561,9 +553,7 @@ def test_dice_unbiased_distribution_chi_squared_and_acceptance_gain() -> None:
     )
 
 
-# ---------------------------------------------------------------------------
 # 5. GaaD Zero-Logit Grammar Drafter (JSON Schema 100% Valid + >= 2.2x Length)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("gaad_mode", ["verify", "fast_accept"])
@@ -636,9 +626,7 @@ def test_gaad_regex_forced_span_and_fallback_composition() -> None:
     assert gaad.is_complete
 
 
-# ---------------------------------------------------------------------------
 # 6. Axiomatic Design AST Check: ZERO fast_decode -> speculative Edge & 0 SCCs
-# ---------------------------------------------------------------------------
 
 
 def test_fast_decode_has_zero_speculative_imports_and_zero_scc_cycles() -> None:

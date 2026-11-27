@@ -67,9 +67,7 @@ def _full_exact_dp4a_logits(
     return out
 
 
-# ---------------------------------------------------------------------------
 # 1. CUDA source static invariants (ASCII, balanced braces, sm_89 + sm_120a)
-# ---------------------------------------------------------------------------
 
 
 def test_cuda_sources_ascii_balanced_and_t2tc_vectorized():
@@ -123,9 +121,7 @@ def test_t2tc_custom_op_fake_registration_with_fp4_act_mode():
     assert y_two.shape == (16, 64) and y_two.dtype == torch.bfloat16
 
 
-# ---------------------------------------------------------------------------
 # 2. Two-Term Residual FP4 activation quantization error (< 0.015 vs BF16)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("batch_m,hidden_k", [(8, 256), (16, 512), (32, 1024)])
@@ -168,9 +164,7 @@ def test_two_term_residual_fp4_handles_zero_and_tiny_scales():
     assert float((rec[2] - x[2].float()).abs().max().item()) < 0.25
 
 
-# ---------------------------------------------------------------------------
 # 3. Mathematical Soundness of Cauchy-Schwarz Interval Bounds (0% False Pruning)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("subspace_dim", [128, 64])
@@ -250,9 +244,7 @@ def test_cauchy_schwarz_interval_soundness_random_and_adversarial(
     )
 
 
-# ---------------------------------------------------------------------------
 # 4. Pruning Ratio (>95% on realistic peaked logits) + Exact Fallback on Flat
-# ---------------------------------------------------------------------------
 
 
 def test_screened_head_pruning_ratio_peaked_and_flat_fallback():
@@ -306,9 +298,7 @@ def test_screened_head_pruning_ratio_peaked_and_flat_fallback():
     assert int(flat_counts[0].item()) == vocab_size
 
 
-# ---------------------------------------------------------------------------
 # 5. Bit-Exact Argmax & Top-K Parity (with/without softcap & step_advance)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("softcap", [0.0, 30.0, 2.0])
@@ -379,9 +369,7 @@ def test_screened_head_bit_exact_argmax_and_topk_parity(
         assert int(seq_len[0].item()) == 16
 
 
-# ---------------------------------------------------------------------------
 # 6. Live GPU Parity Tests (run on Ada L4 sm_89 and Blackwell sm_120a)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.skipif(

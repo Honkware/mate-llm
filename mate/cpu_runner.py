@@ -1218,9 +1218,7 @@ class CpuFastDecodeRunner:
         return generated
 
 
-# ---------------------------------------------------------------------------
 # Frontier Pure-CPU Decode Primitives, Mojo C-ABI Dispatch & Reference Fallbacks
-# ---------------------------------------------------------------------------
 
 FRONTIER_MIXER_ATTN = 0
 FRONTIER_MIXER_INKLING = 1

@@ -132,9 +132,7 @@ def _dense_masked_sdpa(
     return out.to(dtype=q.dtype)
 
 
-# ---------------------------------------------------------------------------
 # 1. Bit-exact Top-K Block Selection (S = 4096 .. 65536, page_size = 4)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("seq_len", [4096, 16384, 65536])
@@ -215,9 +213,7 @@ def test_qsa_hytopk_tie_breaking_and_short_seq_padding() -> None:
     assert torch.isneginf(sc_short[0, 0, 5:]).all()
 
 
-# ---------------------------------------------------------------------------
 # 2. Block-Sparse R4KV Decode / Verify Parity vs Dense-Masked R4KV
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("rate", ["r4v4", "r4v2", "r2v2"])
@@ -311,9 +307,7 @@ def test_qsa_1m_context_constant_read_budget() -> None:
     assert step_read_mib <= 13.5, f"expected <= 13.5 MiB/tok, got {step_read_mib:.2f} MiB"
 
 
-# ---------------------------------------------------------------------------
 # 3. Hy4-Flash Gated MLA IndexPool Mode
-# ---------------------------------------------------------------------------
 
 
 def test_hy4_flash_gated_mla_indexpool_decode() -> None:
@@ -390,9 +384,7 @@ def test_hy4_flash_gated_mla_indexpool_decode() -> None:
     assert (out_sparse - out_ref).abs().max().item() <= 1e-5
 
 
-# ---------------------------------------------------------------------------
 # 4. DeepSeek-V4.1 FP4 MLA <= 890 B/tok & CSA2 FULL / REINDEX / REUSE Parity
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("group_size", [16, 32])
@@ -510,9 +502,7 @@ def test_csa2_full_reindex_reuse_equivalence() -> None:
     assert torch.equal(out_l0, out_l1)
 
 
-# ---------------------------------------------------------------------------
 # 5. kv_tier="pinned_ram" Staging Exact Numerical Parity vs kv_tier="vram"
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("m_q", [1, 4])
@@ -627,9 +617,7 @@ def test_mla_fp4_pinned_ram_tier_exact_parity(m_q: int) -> None:
     assert 0 < cache_ram.last_staged_block_count <= top_k_blocks * m_q
 
 
-# ---------------------------------------------------------------------------
 # 6. CUDA Source Integrity, ASCII Hygiene, and Balanced Delimiters
-# ---------------------------------------------------------------------------
 
 
 def test_cuda_tu_ascii_and_exports() -> None:

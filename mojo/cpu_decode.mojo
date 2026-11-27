@@ -1508,9 +1508,7 @@ def cpu_argmax_f32_simd[o_l: Origin](
     return best_idx
 
 
-# ============================================================================
 # Whole-Model HRQ CPU Decode Engine
-# ============================================================================
 
 struct _HrqDecodeWorkspace(Movable):
     """Single-slab 64-byte-aligned workspace reused across HRQ forward calls."""
@@ -2737,9 +2735,7 @@ def cpu_forward_layers_hrq_m_impl(
     return Int32(0)
 
 
-# ============================================================================
 # Frontier Pure-CPU Decode Primitives: Inkling, GDN, Grouped MoE & Whole-Model
-# ============================================================================
 
 comptime FRONTIER_MIXER_ATTN: Int32 = 0
 comptime FRONTIER_MIXER_INKLING: Int32 = 1
@@ -3060,9 +3056,7 @@ def _frontier_linear_m(
     return Int32(0)
 
 
-# ============================================================================
 # 1. Inkling-2-Mini 4-Tap Dynamic Causal Convolution Ring Update
-# ============================================================================
 
 def cpu_inkling_dyn_conv4_impl(
     x_in: Pointer[Float32, ImmutAnyOrigin],
@@ -3207,9 +3201,7 @@ def cpu_inkling_dyn_conv4_impl(
     return Int32(0)
 
 
-# ============================================================================
 # 2. Inkling-2-Mini Pure-CPU SIMD Attention (M=1..8)
-# ============================================================================
 
 @always_inline
 def _kv_load_slot_f32[m_dst: MutOrigin](
@@ -3684,9 +3676,7 @@ def cpu_inkling_attn_m_impl(
     return Int32(0)
 
 
-# ============================================================================
 # 3. Inkling-2-Mini 6-Layer Block Attention Residual + Rank-64 Cross-Pass Controller
-# ============================================================================
 
 def cpu_inkling_loop_ctrl_impl(
     x_in_addr: Int,
@@ -4027,9 +4017,7 @@ def cpu_inkling_loop_ctrl_impl(
     return Int32(0)
 
 
-# ============================================================================
 # 4. Pure-CPU SIMD Gated DeltaNet (GDN) Decode/Verify Step (M=1..8)
-# ============================================================================
 
 @fieldwise_init
 struct _GdnHeadsTask(ParallelRangeTask):
@@ -4426,9 +4414,7 @@ def cpu_gdn_step_m_impl(
     return Int32(0)
 
 
-# ============================================================================
 # 5. Pure-CPU SIMD Router + Grouped Expert-Centric Decode-Once MoE FFN (M=1..8)
-# ============================================================================
 
 def cpu_moe_route_and_ffn_m_impl(
     x_in: Pointer[Float32, ImmutAnyOrigin],
@@ -4897,9 +4883,7 @@ def cpu_moe_route_and_ffn_m_impl(
     return Int32(0)
 
 
-# ============================================================================
 # 6. Single-Call Whole-Model Frontier Layer Schedule Executor (M=1..8)
-# ============================================================================
 
 def _cpu_qsa_sparse_attn_m(
     q_in: Pointer[Float32, ImmutAnyOrigin],
@@ -5871,5 +5855,4 @@ def cpu_forward_frontier_layers_m_impl(
     dealloc(x_norm_alloc^)
     dealloc(engram_alloc^)
     return status
-
 

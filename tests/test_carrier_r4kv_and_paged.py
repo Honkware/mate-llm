@@ -84,9 +84,7 @@ def _snr_db(ref: torch.Tensor, est: torch.Tensor) -> float:
     return 10.0 * math.log10(max(sig, 1e-12) / max(err, 1e-12))
 
 
-# ---------------------------------------------------------------------------
 # 1. Carrier-R4KV zero-memory complex recurrence & pre-RoPE carrier stripping
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("rope_dim", [128, 64])
@@ -269,9 +267,7 @@ def test_carrier_r4kv_pre_rope_stripping_improves_quant_accuracy() -> None:
     )
 
 
-# ---------------------------------------------------------------------------
 # 2. BitDecoding Dual-Residual Q quantization logit error reduction
-# ---------------------------------------------------------------------------
 
 
 def test_dual_residual_q_reduces_logit_error_below_1_pct() -> None:
@@ -316,9 +312,7 @@ def test_dual_residual_q_reduces_logit_error_below_1_pct() -> None:
         assert rel_err_dual < rel_err_single * 0.05
 
 
-# ---------------------------------------------------------------------------
 # 3. Flide ForkAttention multi-token tree verify (CPU exactness)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("pass_tree_kv", [True, False])
@@ -453,9 +447,7 @@ def test_fork_attention_tree_verify_cpu(pass_tree_kv: bool, use_carrier: bool) -
     assert float((out - ref).abs().max().item()) < 1e-5
 
 
-# ---------------------------------------------------------------------------
 # 4. PagedR4KVCache protocol, PagePoolProtocol lifecycle & StaticR4KV parity
-# ---------------------------------------------------------------------------
 
 
 def test_paged_r4kv_protocol_and_page_pool_lifecycle() -> None:
@@ -631,9 +623,7 @@ def test_paged_r4kv_batched_variable_seq_lens() -> None:
     assert float((out_batch - ref_tensor).abs().max().item()) == 0.0
 
 
-# ---------------------------------------------------------------------------
 # 5. ResidualQuant (2610.10381) 2-bit inter-loop KV delta compression
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("ref_bits", [4, 16])
@@ -702,9 +692,7 @@ def test_residual_quant_loop_kv_memory_reduction_and_snr(ref_bits: int) -> None:
     assert stats["compression_ratio"] >= 2.5
 
 
-# ---------------------------------------------------------------------------
 # 6. torch.library.custom_op FakeTensor registration tests
-# ---------------------------------------------------------------------------
 
 
 def test_new_r4kv_custom_ops_fake_tensor_meta() -> None:
@@ -752,9 +740,7 @@ def test_new_r4kv_custom_ops_fake_tensor_meta() -> None:
         assert out_paged.dtype == torch.float32
 
 
-# ---------------------------------------------------------------------------
 # 7. GPU kernel parity tests (skipped automatically on CPU-only devboxes)
-# ---------------------------------------------------------------------------
 
 
 _SKIP_NO_CUDA = pytest.mark.skipif(

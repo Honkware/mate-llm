@@ -8,9 +8,7 @@ import torch
 from ._build import _use_direct_ext, code_to_dtype, dtype_to_code, get_cuda_ext
 
 
-# ---------------------------------------------------------------------------
 # Functional torch.library.custom_op registrations (CUDAGraph + torch.compile)
-# ---------------------------------------------------------------------------
 
 
 @torch.library.custom_op("mate::signed_fwht", mutates_args=())
@@ -634,9 +632,7 @@ def _fake_bhsd_to_fwht(
     return torch.empty((b_sz, m_tok, int(padded_in)), dtype=torch.float32, device=attn_bhsd.device)
 
 
-# ---------------------------------------------------------------------------
 # High-level Python dispatch wrappers
-# ---------------------------------------------------------------------------
 
 
 def signed_fwht(
@@ -1555,9 +1551,7 @@ def cptc_decode_tiles(
     )
 
 
-# ---------------------------------------------------------------------------
 # Two-Term Residual FP4 activation quantization reference (matches sm_120a T2TC)
-# ---------------------------------------------------------------------------
 
 _E2M1_MAGS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
@@ -1678,9 +1672,7 @@ def dequantize_two_term_fp4_act(
     return x_rec.reshape(*orig_prefix, k_dim)
 
 
-# ---------------------------------------------------------------------------
 # Bit-Exact Two-Stage Cauchy-Schwarz Interval-Screened Trellis LM-Head
-# ---------------------------------------------------------------------------
 
 
 def has_screened_head_ops() -> bool:

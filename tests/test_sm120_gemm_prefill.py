@@ -45,9 +45,7 @@ def _hessian_distortion(w_ref: torch.Tensor, w_hat: torch.Tensor, h: torch.Tenso
     return float(torch.trace(err @ h64 @ err.T).item())
 
 
-# ---------------------------------------------------------------------------
 # 1. Dispatch routing for M = 1, 2, 8, 64, 512 (CPU mock of CUDA path)
-# ---------------------------------------------------------------------------
 
 
 def test_quantize_rotated_group_i8_roundtrip_and_zero_row():
@@ -164,9 +162,7 @@ def test_custom_op_fake_registrations_on_meta():
     assert probs.dtype == torch.float32
 
 
-# ---------------------------------------------------------------------------
 # 2. Schur Replay & CurveTQ rotated-space PTQ tests (CPU)
-# ---------------------------------------------------------------------------
 
 
 def test_diagonal_curvature_viterbi_improves_weighted_mse():
@@ -254,9 +250,7 @@ def test_quantize_matrix_schur_replay_and_curvetq_keep_h128_and_reduce_distortio
     assert d_curv < d_mse
 
 
-# ---------------------------------------------------------------------------
 # 3. Minima GDN all-4b policy tests (CPU)
-# ---------------------------------------------------------------------------
 
 
 def test_minima_gdn_policy_classification_allocation_and_scale_alignment():
@@ -312,9 +306,7 @@ def test_minima_gdn_policy_classification_allocation_and_scale_alignment():
     assert max(aligned_rms) - min(aligned_rms) < 1e-5
 
 
-# ---------------------------------------------------------------------------
 # 4. CUDA source invariant checks (CPU)
-# ---------------------------------------------------------------------------
 
 
 def test_gemv_v3_cuda_source_invariants():
@@ -338,9 +330,7 @@ def test_gemv_v3_cuda_source_invariants():
     assert "roundf(" not in cuh
 
 
-# ---------------------------------------------------------------------------
 # 5. Live GPU parity & determinism tests (skipped on CPU-only boxes)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU")

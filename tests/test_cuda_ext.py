@@ -26,9 +26,7 @@ from mate.kv_cache import random_so4_quaternions
 from mate.linear import _fwht_torch_subspace, _gpu_tile_decode_chunk
 
 
-# ---------------------------------------------------------------------------
 # Helpers for E8 rates including q=4 (bpb=16 and bpb=19)
-# ---------------------------------------------------------------------------
 
 
 def _e8_bytes_per_vec(n_blocks: int, bpb: int) -> int:
@@ -87,9 +85,7 @@ def _e8_rate_params(q: int, bpb: int) -> tuple[float, ...]:
     return (0.55, 0.70, 0.85, 1.00, 1.15, 1.30, 1.50, 1.75)
 
 
-# ---------------------------------------------------------------------------
 # Non-CUDA tests (always run on CPU and GPU machines)
-# ---------------------------------------------------------------------------
 
 
 def test_is_available_graceful_and_disable_toggle(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -199,9 +195,7 @@ def test_custom_ops_registered_and_fake_tensor_tracing() -> None:
         assert res is None
 
 
-# ---------------------------------------------------------------------------
 # Full CUDA parity + CUDAGraph tests (skipped cleanly when CUDA/nvcc absent)
-# ---------------------------------------------------------------------------
 
 _CUDA_SKIP = pytest.mark.skipif(
     not cuda_ext.is_available(), reason="CUDA toolchain unavailable"

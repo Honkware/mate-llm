@@ -63,9 +63,7 @@ def _make_signs(padded_in: int, dtype: torch.dtype = torch.int8, seed: int = 0) 
     return s.to(dtype)
 
 
-# ---------------------------------------------------------------------------
 # 1. Static CUDA source verification (ASCII, braces, zero roundf, no-FMA)
-# ---------------------------------------------------------------------------
 
 
 def test_hyper_res_cuda_source_ascii_braces_and_invariants() -> None:
@@ -125,9 +123,7 @@ def test_hyper_res_cuda_source_ascii_braces_and_invariants() -> None:
     assert "nofma_mul(" in ctrl_body and "nofma_add(" in ctrl_body and "nofma_sub(" in ctrl_body
 
 
-# ---------------------------------------------------------------------------
 # 2. HYPER_GR4 (Qwen3.8-Flash-Next 4-branch Gated Residual, rank r=320)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -222,9 +218,7 @@ def test_hyper_gr4_qwen38_flash_next_shape_and_prealloc_inplace() -> None:
     assert torch.allclose(h_out.float(), h_orig.float(), atol=1e-5)
 
 
-# ---------------------------------------------------------------------------
 # 3. HYPER_IHC4 (Hy4-Flash 4-branch implicit Hyper-Connections)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("sinkhorn_iters", [0, 20])
@@ -276,9 +270,7 @@ def test_hyper_ihc4_sinkhorn_convex_and_fwht_i8(
     assert h_out.shape == (m, n, d)
 
 
-# ---------------------------------------------------------------------------
 # 4. HYPER_MEGA_MHC (DeepSeek-V4.1 Single-Pass Mega-mHC)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("n_branches", [2, 4, 6])
@@ -344,9 +336,7 @@ def test_hyper_mega_mhc_doubly_stochastic_and_parity(
     assert h_out.shape == (m, n_branches, d)
 
 
-# ---------------------------------------------------------------------------
 # 5. HYPER_INKLING_CTRL (6-layer Block Attn Res + 4x rank-64 non-FMA ctrl)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -498,9 +488,7 @@ def test_inkling_exact_non_fma_ieee754_behavior() -> None:
     assert torch.equal(y_ctrl[0, 0], y_nofma[0].expand(d))
 
 
-# ---------------------------------------------------------------------------
 # 6. Unified mode dispatcher, FakeTensor tracing & optional CUDA parity
-# ---------------------------------------------------------------------------
 
 
 def test_unified_hyper_res_forward_and_fake_tensor() -> None:

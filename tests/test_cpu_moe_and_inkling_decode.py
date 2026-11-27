@@ -37,9 +37,7 @@ def _ptr(arr: np.ndarray | None) -> int:
     return int(arr.ctypes.data)
 
 
-# ---------------------------------------------------------------------------
 # Temporary Mojo C-ABI Shared Library Fixture (Zero changes to mojo/abi.mojo)
-# ---------------------------------------------------------------------------
 
 _WRAPPER_MOJO = """
 from std.memory import Pointer
@@ -312,9 +310,7 @@ def frontier_mojo_lib(tmp_path_factory: pytest.TempPathFactory) -> ctypes.CDLL:
     return lib
 
 
-# ---------------------------------------------------------------------------
 # Independent PyTorch FP32 Reference Implementations
-# ---------------------------------------------------------------------------
 
 
 def _torch_l2_clip(x: torch.Tensor, clip_val: float) -> torch.Tensor:
@@ -651,9 +647,7 @@ def _torch_moe_route_and_ffn_m(
     return out
 
 
-# ---------------------------------------------------------------------------
 # 1. Compilation & Hygiene Checks
-# ---------------------------------------------------------------------------
 
 
 def test_cpu_decode_mojo_compiles_without_libmax() -> None:
@@ -704,9 +698,7 @@ def test_plain_ascii_and_no_max_imports() -> None:
         assert "libmax" not in s.lower(), f"Forbidden libmax reference in mojo/cpu_decode.mojo: {line}"
 
 
-# ---------------------------------------------------------------------------
 # 2. Mojo Primitive Numerical Parity (< 1e-4 FP32 vs PyTorch Reference)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("tap_mode", [0, 1, 2, 3])
@@ -1239,9 +1231,7 @@ def test_forward_frontier_layers_m_single_call_parity(frontier_mojo_lib: ctypes.
     assert np.array_equal(np.argmax(out_m4, axis=-1), np.argmax(out_m1, axis=-1))
 
 
-# ---------------------------------------------------------------------------
 # 3. End-to-End 32-Token Greedy M=1 vs M=4 Exact Token-for-Token Identity
-# ---------------------------------------------------------------------------
 
 
 def _forced_m4_speculative_generate(

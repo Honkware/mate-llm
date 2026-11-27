@@ -1430,40 +1430,51 @@ class TrellisMoEBlock(nn.Module):
                 return out.reshape(orig_shape)
 
         # Deterministic PSR ascending logical expert_id accumulation (CPU / paged / LoRA).
-        probs_cast = probs.to(x.dtype)
+        # Evaluate each (m, eid, k_slot) per-row in float32 and accumulate in strictly
+        # ascending (eid, k_slot) order so resident forward is bit-identical to
+        # forward_hybrid_psr() and DoorbellOffloadEngine.forward_layer().
         batch_m = int(x2d.shape[0])
-        out = torch.zeros((batch_m, self.hidden_dim), dtype=torch.float32, device=x2d.device)
         if self.deterministic_psr and not (torch.is_grad_enabled() and x.requires_grad):
-            ids_cpu = top_idx.detach().cpu()
-            unique_eids = sorted({int(v) for v in ids_cpu.reshape(-1).tolist()})
-            for exp_id in unique_eids:
-                tok_rows, k_slots = torch.where(ids_cpu == exp_id)
-                if tok_rows.numel() == 0:
-                    continue
-                tok_dev = tok_rows.to(device=x2d.device)
-                k_dev = k_slots.to(device=x2d.device)
-                exp = (
-                    self.routed_experts[exp_id]
-                    if self.routed_experts is not None
-                    else self.pager.get(exp_id)
-                )
-                y_slice = exp(x2d.index_select(0, tok_dev)).to(torch.float32)
-                w_slice = probs_cast[tok_dev, k_dev].to(torch.float32).unsqueeze(-1)
-                out.index_add_(0, tok_dev, y_slice * w_slice)
-            out_cast = out.to(x.dtype)
-        else:
-            out_cast = torch.zeros_like(x2d)
-            for k_slot in range(self.top_k):
-                idxs = top_idx[:, k_slot]
-                weights = probs_cast[:, k_slot].unsqueeze(-1)
-                for exp_id in sorted(idxs.unique().tolist()):
-                    mask = idxs == exp_id
+            ids_list = top_idx.detach().cpu().tolist()
+            w_list = probs.detach().cpu().to(torch.float32).tolist()
+            out = torch.zeros((batch_m, self.hidden_dim), dtype=torch.float32, device=x2d.device)
+            for m in range(batch_m):
+                x_row = x2d[m : m + 1].to(dtype=torch.float32)
+                contribs: list[tuple[int, int, torch.Tensor]] = []
+                for k_slot in range(self.top_k):
+                    exp_id = int(ids_list[m][k_slot])
+                    if not (0 <= exp_id < self.num_experts):
+                        continue
                     exp = (
                         self.routed_experts[exp_id]
                         if self.routed_experts is not None
                         else self.pager.get(exp_id)
                     )
-                    out_cast[mask] = out_cast[mask] + exp(x2d[mask]) * weights[mask]
+                    y_row = exp(x_row).to(device=x2d.device, dtype=torch.float32)[0]
+                    w_val = float(w_list[m][k_slot])
+                    contribs.append((exp_id, k_slot, y_row * w_val))
+                contribs.sort(key=lambda item: (item[0], item[1]))
+                acc = torch.zeros((self.hidden_dim,), dtype=torch.float32, device=x2d.device)
+                for _eid, _k_slot, vec in contribs:
+                    acc = acc + vec
+                out[m] = acc
+            if self.shared_expert is not None:
+                out = out + self.shared_expert(x2d).to(torch.float32)
+            return out.to(dtype=x.dtype).reshape(orig_shape)
+
+        probs_cast = probs.to(x.dtype)
+        out_cast = torch.zeros_like(x2d)
+        for k_slot in range(self.top_k):
+            idxs = top_idx[:, k_slot]
+            weights = probs_cast[:, k_slot].unsqueeze(-1)
+            for exp_id in sorted(idxs.unique().tolist()):
+                mask = idxs == exp_id
+                exp = (
+                    self.routed_experts[exp_id]
+                    if self.routed_experts is not None
+                    else self.pager.get(exp_id)
+                )
+                out_cast[mask] = out_cast[mask] + exp(x2d[mask]) * weights[mask]
 
         if self.shared_expert is not None:
             out_cast = out_cast + self.shared_expert(x2d)

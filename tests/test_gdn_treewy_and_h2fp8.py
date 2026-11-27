@@ -116,9 +116,7 @@ def _sequential_gdn_tree_ref(
     return out_f32, all_states
 
 
-# ---------------------------------------------------------------------------
 # 1. Single-Pass Closed-Form TreeWY + Bole Tree Verifier Tests
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -320,9 +318,7 @@ def test_treewy_inplace_commit_and_companion_commit_parity() -> None:
     assert float((s_comp[1] - all_states[1][3]).abs().max().item()) <= 1e-4
 
 
-# ---------------------------------------------------------------------------
 # 2. H2-FP8 (state_mode=2) Footprint, Round-Trip, and Multi-Step Decode Parity
-# ---------------------------------------------------------------------------
 
 
 def test_h2fp8_exact_4x_compression_and_roundtrip() -> None:
@@ -428,9 +424,7 @@ def test_h2fp8_multistep_decode_parity_vs_fp32_and_bf16sr() -> None:
     assert float(s_hat_clip.abs().max().item()) <= 1.30
 
 
-# ---------------------------------------------------------------------------
 # 3. O(1) PLE Dilated Conv1d Rollback Ring Buffer Tests
-# ---------------------------------------------------------------------------
 
 
 def _sequential_dilated_conv1d_ref(
@@ -603,9 +597,7 @@ def test_dilated_conv1d_ring_tree_verify_and_path_commit() -> None:
     assert float((y_next - ref_full[:, prefix_len + len(branch_b) :, :]).abs().max().item()) <= 1e-5
 
 
-# ---------------------------------------------------------------------------
 # 4. CUDA Source Invariants (ASCII, Balanced Braces, Launch Bounds, Exports)
-# ---------------------------------------------------------------------------
 
 
 def test_mate_gdn_cuda_source_invariants() -> None:

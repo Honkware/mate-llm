@@ -76,13 +76,13 @@ def _reference_decode_exl3_tile(trellis_tile: torch.Tensor, codebook: str) -> to
     bits = words_per_tile // 16
     u16 = (trellis_tile.to(torch.int64) & 0xFFFF).tolist()
 
-    # Step 1: swap adjacent int16 pairs per 32-bit word.
+    # Swap adjacent int16 pairs per 32-bit word.
     swapped = []
     for p in range(0, words_per_tile, 2):
         swapped.append(u16[p + 1])
         swapped.append(u16[p])
 
-    # Step 2: expand to 256*bits MSB-first bitstream and read 256 K-bit symbols.
+    # Expand to 256*bits MSB-first bitstream and read 256 K-bit symbols.
     stream_bits: list[int] = []
     for w in swapped:
         for b in range(15, -1, -1):
@@ -95,7 +95,7 @@ def _reference_decode_exl3_tile(trellis_tile: torch.Tensor, codebook: str) -> to
             sym = (sym << 1) | stream_bits[i * bits + b]
         v.append(sym)
 
-    # Step 3: 16-bit tail-biting shift register states s_i.
+    # 16-bit tail-biting shift register states s_i.
     states = [0] * 256
     cur = 0
     for lap in range(2):
@@ -104,10 +104,10 @@ def _reference_decode_exl3_tile(trellis_tile: torch.Tensor, codebook: str) -> to
             if lap == 1:
                 states[i] = cur
 
-    # Step 4: map via codebook.
+    # Map via codebook.
     decoded = decode_exl3_codebook(torch.tensor(states, dtype=torch.int64), codebook=codebook)
 
-    # Step 5: unpermute tensor-core tile order.
+    # Unpermute tensor-core tile order.
     tile = torch.zeros((16, 16), dtype=torch.float32)
     for t in range(32):
         r0 = 2 * (t % 4)
@@ -148,9 +148,7 @@ def _make_synthetic_exl3_layer(
     return trellis, suh, svh
 
 
-# ---------------------------------------------------------------------------
 # EXL3 Tests
-# ---------------------------------------------------------------------------
 
 
 def test_exl3_codebooks_exact():
@@ -356,9 +354,7 @@ def test_exl3_dir_and_convert_to_mate_sharded(tmp_path: Path):
     assert cos > 0.99
 
 
-# ---------------------------------------------------------------------------
 # MLX Affine Tests
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("bits", [2, 3, 4, 6, 8])
@@ -469,9 +465,7 @@ def test_mlx_dir_convert_to_mate(tmp_path: Path):
     assert cos > 0.99
 
 
-# ---------------------------------------------------------------------------
 # FP8 Block-Scaled Tests
-# ---------------------------------------------------------------------------
 
 
 def test_fp8_block_scaled_dequantize_and_convert(tmp_path: Path):
@@ -548,9 +542,7 @@ def test_fp8_block_scaled_dequantize_and_convert(tmp_path: Path):
     assert F.cosine_similarity(w_proj.reshape(1, -1), w_rec.reshape(1, -1)).item() > 0.99
 
 
-# ---------------------------------------------------------------------------
 # FP4 (MXFP4 + NVFP4) and Format Detection Tests
-# ---------------------------------------------------------------------------
 
 
 def test_mxfp4_dequantize_flat_and_blocked():

@@ -8,9 +8,7 @@ import torch
 from ._build import _use_direct_ext, get_cuda_ext
 
 
-# ---------------------------------------------------------------------------
 # Functional torch.library.custom_op registrations (CUDAGraph + torch.compile)
-# ---------------------------------------------------------------------------
 
 
 @torch.library.custom_op("mate::causal_conv1d_update", mutates_args=("conv_state",))
@@ -177,9 +175,7 @@ def _fake_bf16_skinny_gemv(
     return torch.empty((1, int(w_bf16.shape[0])), dtype=x_bf16.dtype, device=x_bf16.device)
 
 
-# ---------------------------------------------------------------------------
 # High-level Python dispatch wrappers
-# ---------------------------------------------------------------------------
 
 
 def causal_conv1d_update(
@@ -512,9 +508,7 @@ def step_advance(
     )
 
 
-# ---------------------------------------------------------------------------
 # ReplaySSM + PACE + H2-GDN FP8 & Device-Side Spec Verify Ops (W1-3)
-# ---------------------------------------------------------------------------
 
 
 def _fwht_last_dim_gdn(x: torch.Tensor) -> torch.Tensor:
@@ -1320,9 +1314,7 @@ def spec_verify_and_advance(
     )
 
 
-# ---------------------------------------------------------------------------
 # Single-Pass Closed-Form TreeWY + Bole, H2-FP8 Decode, and Dilated Conv1d Ring
-# ---------------------------------------------------------------------------
 
 
 def _resolve_gdn_state_mode(state: torch.Tensor, state_mode: int = -1) -> int:

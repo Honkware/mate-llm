@@ -4362,11 +4362,9 @@ class SpeculativeDecoder:
         }
 
 
-# ---------------------------------------------------------------------------
 # DICE Synchronized RNG (2611.27891), GaaD Zero-Logit Grammar Drafter
 # (2611.28349), CopyLoop Training-Free Looped Speculator (2610.38822),
 # and Unified EngineStepBackend + SpeculatorProtocol Driver.
-# ---------------------------------------------------------------------------
 
 
 def _dice_splitmix64_scalar(seed: int, idx: int) -> float:
@@ -4541,9 +4539,7 @@ class DICESampler:
         return accepted, bonus, k
 
 
-# ---------------------------------------------------------------------------
 # GaaD: Grammar-as-a-Drafter (2611.28349)
-# ---------------------------------------------------------------------------
 
 _JSON_STRING_CHARS = (
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-./:+=@!?()[]"
@@ -5268,9 +5264,7 @@ class GaaDGrammarDrafter:
             self.fallback_speculator.on_verify(accepted_count, new_seq_len)
 
 
-# ---------------------------------------------------------------------------
 # CopyLoop: Training-Free Looped Speculator (2610.38822)
-# ---------------------------------------------------------------------------
 
 
 class CopyLoopSpeculator:
@@ -5370,9 +5364,7 @@ class CopyLoopSpeculator:
         self._ema_accept = 0.8 * self._ema_accept + 0.2 * float(accepted_count)
 
 
-# ---------------------------------------------------------------------------
 # Unified SpeculatorProtocol Adapter & EngineStepBackend Driver
-# ---------------------------------------------------------------------------
 
 
 class SuffixProtocolSpeculator:
@@ -5658,10 +5650,8 @@ class SpeculativeEngineDriver:
         }
 
 
-# ---------------------------------------------------------------------------
 # Wave C2: Lossless Speculator Trifecta, Exact Verifiers, Rollback Hooks,
 # Adaptive-M Controller, and 3-Tier UnifiedSpeculatorRouter
-# ---------------------------------------------------------------------------
 
 
 def truncate_by_confidence(
@@ -6134,9 +6124,7 @@ def _apply_rope_half_split(
     return out.to(dtype=x.dtype)
 
 
-# ---------------------------------------------------------------------------
 # DSparkDrafter (Inkling-2-Mini 3-Layer RoPE Dense + Rank-256 Markov Head)
-# ---------------------------------------------------------------------------
 
 
 @dataclass(slots=True)
@@ -6708,9 +6696,7 @@ class DSparkDrafter(nn.Module):
         return ids, confs
 
 
-# ---------------------------------------------------------------------------
 # DSpineB16Drafter (Block-16 Parallel Drafter with Dynamic Prefix / Tree)
-# ---------------------------------------------------------------------------
 
 
 @dataclass(slots=True)
@@ -7121,9 +7107,7 @@ class DSpineB16Drafter(nn.Module):
         return tree
 
 
-# ---------------------------------------------------------------------------
 # DFly2Drafter (Hy4-Flash 5-Layer KV + Index-Share Drafter)
-# ---------------------------------------------------------------------------
 
 
 @dataclass(slots=True)
@@ -7620,9 +7604,7 @@ class DFly2Drafter(nn.Module):
         return ids, confs
 
 
-# ---------------------------------------------------------------------------
 # Cohere Temporal-Overlap Adaptive M Controller (M in {1, 2, 4, 6, 8, 16})
-# ---------------------------------------------------------------------------
 
 
 @dataclass(slots=True)
@@ -7817,9 +7799,7 @@ class AdaptiveMBudgetController:
             self._ema_unique_experts[m_obs] = decay * prev + (1.0 - decay) * float(unique_experts_observed)
 
 
-# ---------------------------------------------------------------------------
 # Tier 1 Mojo Suffix Helper & 3-Tier UnifiedSpeculatorRouter
-# ---------------------------------------------------------------------------
 
 
 def _try_mojo_suffix_propose(history: Sequence[int], max_draft: int) -> tuple[list[int], int] | None:

@@ -204,9 +204,7 @@ def _bf16_tensor_as_u16(t: torch.Tensor) -> np.ndarray:
     return t.view(torch.int16).numpy().view(np.uint16)
 
 
-# ============================================================================
 # Deterministic Multi-Order N-Gram Rolling Hash
-# ============================================================================
 
 
 def _hash_ngrams_numpy(
@@ -311,9 +309,7 @@ def hash_ngrams(
     )
 
 
-# ============================================================================
 # NGQ2 / Q8_0 / Q4_0 / Q5_K / BF16 Encoders & Reference Decoders
-# ============================================================================
 
 
 def _build_signed_lut(lut_f32: np.ndarray) -> np.ndarray:
@@ -770,9 +766,7 @@ def _decode_rows_numpy_f32(
     raise ValueError(f"unsupported format: {fmt}")
 
 
-# ============================================================================
 # NGQ2Table 4 KiB-Aligned Container (RAM / mmap / pread-io_uring)
-# ============================================================================
 
 
 class NGQ2Table:
@@ -1248,9 +1242,7 @@ class NGQ2Table:
         return _u16_as_bf16_tensor(u16)
 
 
-# ============================================================================
 # GPU / CPU Hot-Row LRU Cache
-# ============================================================================
 
 
 class EngramHotRowCache:
@@ -1495,9 +1487,7 @@ class EngramHotRowCache:
         return out
 
 
-# ============================================================================
 # Pre-Layer-0 Double-Buffered Async Prefetch Engine
-# ============================================================================
 
 
 @dataclass

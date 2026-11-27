@@ -248,9 +248,7 @@ def get_cuda_ext() -> Any:
     return _EXT_MOD
 
 
-# ---------------------------------------------------------------------------
 # Pure-Python static CUDA source syntax & invariant checker
-# ---------------------------------------------------------------------------
 
 
 def _strip_cpp_comments_and_strings(src: str) -> str:

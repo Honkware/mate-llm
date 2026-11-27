@@ -1334,9 +1334,7 @@ def load_checkpoint(
     return quantized, extra, model_meta
 
 
-# ============================================================================
 # HRQ (Hadamard-Rotated Quantization) format constants, RTN & LDLQ quantizers
-# ============================================================================
 
 HRQ_PAIR2D_2B = 1
 HRQ_BITPLANE_2B = 2

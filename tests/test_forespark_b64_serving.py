@@ -94,9 +94,7 @@ def _quantize_with_trellis_head(model: Qwen3ForCausalLM, bits: int = 3) -> Qwen3
     return q_model.eval()
 
 
-# ---------------------------------------------------------------------------
 # 1. EAGLE-4 Dynamic Width Table + Ragged Per-Request Confidence Truncation
-# ---------------------------------------------------------------------------
 
 
 def test_eagle4_dynamic_width_table_and_break_even_fallback() -> None:
@@ -177,9 +175,7 @@ def test_ragged_confidence_gated_width_ramps_as_slots_drain() -> None:
     )
 
 
-# ---------------------------------------------------------------------------
 # 2. ForeSparkBatchScheduler B=64+ Heterogeneous Lengths, Interleaving, Parity
-# ---------------------------------------------------------------------------
 
 
 def _oracle_next_token(req_seed: int, pos: int, prev_tok: int, vocab_size: int = 64) -> int:
@@ -333,9 +329,7 @@ def test_forespark_b64_work_conserving_ragged_ramping_interleaving_and_greedy_id
     )
 
 
-# ---------------------------------------------------------------------------
 # 3. Dual Batched Telemetry + /metrics & /v1/stats HTTP Exposition
-# ---------------------------------------------------------------------------
 
 
 def test_dual_batch_telemetry_inequality_percentiles_and_http_endpoints() -> None:
@@ -431,9 +425,7 @@ def test_dual_batch_telemetry_inequality_percentiles_and_http_endpoints() -> Non
         engine.close()
 
 
-# ---------------------------------------------------------------------------
 # 4. PDScope Phase Switcher & MemoryPressureWatchdog (32 GB 5090 / 22 GB L4)
-# ---------------------------------------------------------------------------
 
 
 def test_pdscope_phase_switcher_and_isomoe_microbatcher() -> None:
@@ -557,9 +549,7 @@ def test_watchdog_migrates_real_sparse_r4kv_cache_vram_pinned_ram_roundtrip() ->
     assert torch.allclose(out_vram, out_back, atol=1e-5)
 
 
-# ---------------------------------------------------------------------------
 # 5. Structured Output FSM Hook + CPU Suffix Proposal
-# ---------------------------------------------------------------------------
 
 
 def test_structured_output_fsm_mask_and_speculative_rollback_safety() -> None:
@@ -613,9 +603,7 @@ def test_structured_output_fsm_mask_and_speculative_rollback_safety() -> None:
     assert propose_suffix_draft([1, 2, 3, 4, 1, 2, 3], max_draft=4) == [4, 1, 2, 3]
 
 
-# ---------------------------------------------------------------------------
 # 6. FastDecodeRunner Screened LM-Head Greedy Identity + decode_batch_ragged Parity
-# ---------------------------------------------------------------------------
 
 
 def test_fast_decode_screened_head_greedy_identity_and_auto_threshold() -> None:

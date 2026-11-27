@@ -1241,9 +1241,7 @@ class ContinuousBatchScheduler:
         }
 
 
-# ---------------------------------------------------------------------------
 # Zero-overhead structured output FSM + CPU suffix proposal hooks
-# ---------------------------------------------------------------------------
 
 
 def pack_allowed_tokens_bitset(
@@ -1382,9 +1380,7 @@ def propose_suffix_draft(history: Sequence[int], max_draft: int = 8) -> list[int
     return seq[best_pos + 1 : best_pos + 1 + best_avail]
 
 
-# ---------------------------------------------------------------------------
 # EAGLE-4 dynamic width table + ragged confidence-gated per-request width
-# ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True, slots=True)
@@ -1589,9 +1585,7 @@ def compute_ragged_draft_width(
     return max(min_drafts, kept)
 
 
-# ---------------------------------------------------------------------------
 # Dual batched telemetry (wall-clock total vs summed stream + TTFT/ITL p50/p99)
-# ---------------------------------------------------------------------------
 
 
 def _percentile(values: Sequence[float], q: float) -> float:
@@ -1792,9 +1786,7 @@ class BatchTelemetry:
         return "\n".join(lines) + "\n"
 
 
-# ---------------------------------------------------------------------------
 # PDScope phase switcher + IsoMoE dual micro-batching hook
-# ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True, slots=True)
@@ -1959,9 +1951,7 @@ class IsoMoEMicroBatcher:
         }
 
 
-# ---------------------------------------------------------------------------
 # QE_MEMP-style Memory-Pressure Watchdog (vram <-> pinned_ram KV tier balancing)
-# ---------------------------------------------------------------------------
 
 
 def migrate_kv_cache_tier(kv_cache: Any, target_tier: str) -> bool:
@@ -2262,9 +2252,7 @@ class MemoryPressureWatchdog:
             }
 
 
-# ---------------------------------------------------------------------------
 # ForeSpark Work-Conserving Joint Draft+Verify Continuous Batching Scheduler
-# ---------------------------------------------------------------------------
 
 
 class ForeSparkBatchScheduler(ContinuousBatchScheduler):

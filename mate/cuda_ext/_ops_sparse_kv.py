@@ -184,9 +184,7 @@ def _select_topk_with_forced_ref(
     return out_idx, out_sc
 
 
-# ---------------------------------------------------------------------------
 # Exact PyTorch CPU+GPU reference implementations
-# ---------------------------------------------------------------------------
 
 
 def qsa_hytopk_select_ref(
@@ -794,9 +792,7 @@ def mla_fp4_decode_ref(
     return _write_or_return(res, out)
 
 
-# ---------------------------------------------------------------------------
 # Public dispatch wrappers (CUDA fast-path + exact PyTorch fallback)
-# ---------------------------------------------------------------------------
 
 
 def qsa_hytopk_select(

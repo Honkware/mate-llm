@@ -180,9 +180,7 @@ def _runner_prefill_and_decode(
     return logits_list, tokens
 
 
-# ---------------------------------------------------------------------------
 # Architecture detection and compatibility tests
-# ---------------------------------------------------------------------------
 
 
 def test_is_supported_model_architectures() -> None:
@@ -252,9 +250,7 @@ def test_is_supported_model_architectures() -> None:
     assert not is_supported_model(_DummyBad())
 
 
-# ---------------------------------------------------------------------------
 # 1. Exact numerical parity: FastDecodeRunner(kv_mode="fp16") vs HF
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("arch", ["qwen3", "llama"])
@@ -345,9 +341,7 @@ def test_double_hadamard_projection_parity() -> None:
     assert fast_tokens == hf_tokens
 
 
-# ---------------------------------------------------------------------------
 # 2. Exact numerical parity: FastDecodeRunner(kv_mode="e8") vs IsoQuantHFCache
-# ---------------------------------------------------------------------------
 
 
 def test_e8_parity_vs_isoquant_hf_cache_and_compression() -> None:
@@ -432,9 +426,7 @@ def test_e8_asymmetric_and_2bit_rates() -> None:
     assert out_2b["completion_tokens"] == 6
 
 
-# ---------------------------------------------------------------------------
 # 3. forward_tokens (M=4 batched verify) parity vs sequential M=1 + crop()
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("kv_mode", ["fp16", "e8"])
@@ -488,9 +480,7 @@ def test_forward_tokens_m4_parity_and_crop_rollback(kv_mode: str) -> None:
             assert diff < 1e-4, f"kv_mode={kv_mode} post-crop diff={diff:.3e}"
 
 
-# ---------------------------------------------------------------------------
 # 4. generate(..., speculative="suffix") greedy equivalence vs speculative=None
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("kv_mode", ["fp16", "e8"])
@@ -649,9 +639,7 @@ def test_static_kv_caches_crop_reset_and_sampling_speculative() -> None:
     assert out["speculative_stats"] is not None
 
 
-# ---------------------------------------------------------------------------
 # 5. CUDA Graph capture + replay parity test (CUDA-gated)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

@@ -565,9 +565,7 @@ class ExpertsMateReader:
         return out
 
 
-# ---------------------------------------------------------------------------
 # Arrival-Slack + loop_count Non-Uniform VRAM Slot Allocation
-# ---------------------------------------------------------------------------
 
 
 def allocate_nonuniform_vram_slots(
@@ -665,9 +663,7 @@ def allocate_nonuniform_vram_slots(
     return slots
 
 
-# ---------------------------------------------------------------------------
 # Strictly-Exclusive Pinned Host-RAM Victim Cache (MOE_DROP_MMAP)
-# ---------------------------------------------------------------------------
 
 
 @dataclass(slots=True)
@@ -835,9 +831,7 @@ class ExclusivePinnedVictimCache:
             }
 
 
-# ---------------------------------------------------------------------------
 # 3-Tier Strictly-Lossless Hierarchy Store + Rimuru Prompt-Buffer Lending
-# ---------------------------------------------------------------------------
 
 
 class ThreeTierExpertStore:
@@ -1190,9 +1184,7 @@ class ThreeTierExpertStore:
             }
 
 
-# ---------------------------------------------------------------------------
 # Dual-Horizon Lossless Oracle Prefetch (Specter + Online Residual Predictor)
-# ---------------------------------------------------------------------------
 
 
 class SpecterSpeculativePrefetcher:
@@ -1494,9 +1486,7 @@ class DualHorizonOraclePrefetcher:
         return scheduled
 
 
-# ---------------------------------------------------------------------------
 # Single-CUDA-Graph Doorbell + 3-Way Strictly-Lossless Co-Execution Engine
-# ---------------------------------------------------------------------------
 
 
 class DoorbellOffloadEngine:

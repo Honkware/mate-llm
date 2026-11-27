@@ -178,9 +178,7 @@ def _branch_update_and_epilogue_ref(
     return h_out, x_norm, x_i8, x_sc
 
 
-# ---------------------------------------------------------------------------
 # Exact PyTorch CPU+GPU reference / fallback implementations
-# ---------------------------------------------------------------------------
 
 
 def hyper_gr4_ref(
@@ -536,9 +534,7 @@ def inkling_ctrl_ref(
     return y_ctrl, x_norm, x_i8, x_sc
 
 
-# ---------------------------------------------------------------------------
 # torch.library.custom_op registrations (FakeTensor / torch.compile support)
-# ---------------------------------------------------------------------------
 
 
 @torch.library.custom_op("mate::hyper_gr4", mutates_args=())
@@ -679,9 +675,7 @@ def _fake_hyper_mega_mhc(
     return h_out, x_norm, x_i8, x_sc
 
 
-# ---------------------------------------------------------------------------
 # Public dispatch wrappers
-# ---------------------------------------------------------------------------
 
 
 def hyper_gr4(
