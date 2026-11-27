@@ -716,6 +716,22 @@ class FastDecodeRunner:
         """EngineStepBackend.crop: roll back KV cache to seq_len."""
         self.kv_cache.crop(int(seq_len))
 
+    def compact_kv_path(self, start_pos: int, path_indices: Sequence[int]) -> None:
+        """Compact accepted topological tree KV slots into contiguous [start_pos : start_pos + L]."""
+        p_list = [int(i) for i in path_indices]
+        if hasattr(self.kv_cache, "compact_range"):
+            self.kv_cache.compact_range(int(start_pos), p_list)
+        else:
+            self.kv_cache.crop(int(start_pos) + len(p_list))
+
+    def _resolve_tap_layers(self, num_taps: int = 5) -> set[int]:
+        n_l = len(self._layers)
+        if n_l <= 0:
+            return set()
+        if n_l <= num_taps:
+            return set(range(n_l))
+        return {int(round(i * (n_l - 1) / float(max(1, num_taps - 1)))) for i in range(num_taps)}
+
     def memory_stats(self) -> dict[str, Any]:
         """EngineStepBackend.memory_stats: KV cache stats plus host-pinned embed savings."""
         stats = dict(self.kv_cache.memory_stats())
@@ -1925,6 +1941,7 @@ class FastDecodeRunner:
         last_only: bool = False,
         skip_lm_head: bool = False,
         ancestor_mask: torch.Tensor | None = None,
+        capture_hidden: bool = False,
     ) -> torch.Tensor:
         ids_2d = self._normalize_ids_2d(token_ids)
         m = int(ids_2d.shape[1])
@@ -1942,6 +1959,9 @@ class FastDecodeRunner:
             tree_mask = _ancestor_mask_to_bool_2d(ancestor_mask, m, self.device)
             depths = (tree_mask.to(torch.long).sum(dim=-1) - 1).clamp_min(0)
             rope_pos = (int(start_pos) + depths).clamp(max=self.max_seq_len - 1)
+
+        tap_set = self._resolve_tap_layers() if (capture_hidden and not skip_lm_head) else None
+        layer_taps: list[torch.Tensor] = []
 
         with torch.no_grad():
             hidden = self._lookup_embed(ids_2d)
@@ -2022,27 +2042,46 @@ class FastDecodeRunner:
                         )
                     hidden = residual + mlp_out
 
+                if tap_set is not None and idx in tap_set:
+                    layer_taps.append(
+                        hidden[:, -1:, :].detach() if last_only else hidden.detach()
+                    )
+
             self.kv_cache.seq_len = end_pos
             if skip_lm_head:
                 return hidden[:, -1:, :]
             if last_only:
                 hidden = self._norm(hidden[:, -1:, :])
+                if capture_hidden:
+                    self._last_hidden_tap = hidden.detach()
+                    self._last_layer_taps = tuple(layer_taps) if layer_taps else (self._last_hidden_tap,)
                 logits = self._lm_head(hidden)[:, 0, :]
             else:
                 hidden = self._norm(hidden)
+                if capture_hidden:
+                    self._last_hidden_tap = hidden.detach()
+                    self._last_layer_taps = tuple(layer_taps) if layer_taps else (self._last_hidden_tap,)
                 logits = self._lm_head(hidden)
             if self._final_logit_softcapping is not None:
                 cap = self._final_logit_softcapping
                 logits = torch.tanh(logits / cap) * cap
             return logits
 
-    def prefill(self, input_ids: torch.Tensor, chunk_size: int = 512) -> torch.Tensor:
+    def prefill(
+        self,
+        input_ids: torch.Tensor,
+        chunk_size: int = 512,
+        *,
+        capture_hidden: bool = False,
+    ) -> torch.Tensor:
         """Reset KV cache, prefill input_ids [1, P] into slots 0..P-1, return last-token logits [1, V]."""
         self.kv_cache.reset()
         ids_2d = self._normalize_ids_2d(input_ids)
         seq_len = int(ids_2d.shape[1])
         if seq_len <= chunk_size or chunk_size <= 0:
-            return self._forward_range(ids_2d, start_pos=0, last_only=True)
+            return self._forward_range(
+                ids_2d, start_pos=0, last_only=True, capture_hidden=bool(capture_hidden)
+            )
         logits: torch.Tensor | None = None
         for s0 in range(0, seq_len, chunk_size):
             s1 = min(seq_len, s0 + chunk_size)
@@ -2052,6 +2091,7 @@ class FastDecodeRunner:
                 start_pos=s0,
                 last_only=True,
                 skip_lm_head=not is_last,
+                capture_hidden=bool(capture_hidden and is_last),
             )
             if is_last:
                 logits = out
@@ -2067,11 +2107,13 @@ class FastDecodeRunner:
         token_ids: torch.Tensor,
         start_pos: int,
         ancestor_mask: torch.Tensor | None = None,
+        *,
+        capture_hidden: bool = False,
     ) -> torch.Tensor:
         """EngineStepBackend.verify_tokens: verify M=1..16 chain or tree tokens, returning [1, M, V]."""
         ids_2d = self._normalize_ids_2d(token_ids)
         m_eff = int(ids_2d.shape[1])
-        if ancestor_mask is None and self.use_cuda_graph and 2 <= m_eff <= 8:
+        if ancestor_mask is None and not capture_hidden and self.use_cuda_graph and 2 <= m_eff <= 8:
             return self._forward_verify_bucket(
                 [int(t) for t in ids_2d[0].detach().cpu().tolist()],
                 start_pos=int(start_pos),
@@ -2081,6 +2123,7 @@ class FastDecodeRunner:
             start_pos=int(start_pos),
             last_only=False,
             ancestor_mask=ancestor_mask,
+            capture_hidden=bool(capture_hidden),
         )
 
     def _project_batched_linear(
@@ -2564,12 +2607,24 @@ class FastDecodeRunner:
         """Generate up to max_new_tokens using CUDA-Graph M=1 decode and optional speculation."""
         injected_spec: SpeculatorProtocol | None = speculator
         spec_mode_label: str | None = None
-        if isinstance(speculative, SpeculatorProtocol):
+        if isinstance(speculative, SpeculatorProtocol) or (
+            speculative is not None and hasattr(speculative, "propose_route")
+        ):
             injected_spec = speculative
             spec_mode_label = type(speculative).__name__
+        elif speculative in ("auto", "router"):
+            from .speculative import UnifiedSpeculatorRouter, UnifiedSpeculatorRouterConfig
+
+            injected_spec = UnifiedSpeculatorRouter(
+                config=UnifiedSpeculatorRouterConfig(
+                    max_verify_len=min(16, max(2, int(max_draft_tokens) + 1)),
+                    use_tree_verify=True,
+                )
+            )
+            spec_mode_label = str(speculative)
         elif speculative not in (None, "suffix"):
             raise ValueError(
-                f"unsupported speculative mode {speculative!r}; expected None, 'suffix', or SpeculatorProtocol"
+                f"unsupported speculative mode {speculative!r}; expected None, 'suffix', 'auto', 'router', or SpeculatorProtocol"
             )
         elif speculative == "suffix":
             spec_mode_label = "suffix"
@@ -2607,10 +2662,17 @@ class FastDecodeRunner:
                 "speculative_stats": None,
             }
 
+        is_routed_spec = bool(
+            injected_spec is not None
+            and hasattr(injected_spec, "propose_route")
+            and hasattr(injected_spec, "verify_and_update")
+        )
+        need_hidden_tap = bool(is_routed_spec and getattr(injected_spec, "needs_hidden_states", False))
+
         self._sync_device()
         t_start = time.perf_counter()
 
-        prefill_logits = self.prefill(input_ids)
+        prefill_logits = self.prefill(input_ids, capture_hidden=need_hidden_tap)
         greedy = temperature <= 0.0
         if greedy:
             first_tok_t = torch.argmax(prefill_logits[0], dim=-1)
@@ -2627,7 +2689,7 @@ class FastDecodeRunner:
         context_ids: list[int] = [int(t) for t in input_ids[0].detach().cpu().tolist()]
         clipped_text: str | None = None
 
-        active_spec: SpeculatorProtocol | None = None
+        active_spec: Any = None
         spec_drafted = 0
         spec_accepted = 0
         spec_verify_steps = 0
@@ -2668,7 +2730,20 @@ class FastDecodeRunner:
         if injected_spec is not None:
             active_spec = injected_spec
             active_spec.reset()
-            active_spec.observe_tokens(context_ids)
+            if is_routed_spec:
+                if need_hidden_tap:
+                    active_spec.observe_tokens(
+                        context_ids,
+                        hidden=getattr(self, "_last_hidden_tap", None),
+                        target_features=getattr(self, "_last_layer_taps", None),
+                        target_visits=getattr(self, "_last_layer_taps", None),
+                    )
+                else:
+                    active_spec.observe_tokens(context_ids)
+                if hasattr(active_spec, "observe_logits") and prompt_tokens > 0:
+                    active_spec.observe_logits([context_ids[prompt_tokens - 1]], prefill_logits)
+            else:
+                active_spec.observe_tokens(context_ids)
         elif speculative == "suffix":
             active_spec = _BuiltinSuffixSpeculator(
                 max_verify_len=min(8, max(2, int(max_draft_tokens) + 1)),
@@ -2769,24 +2844,45 @@ class FastDecodeRunner:
 
             remaining = max_new_tokens - len(generated_ids)
             draft: list[int] = []
+            routed_prop: Any = None
             if active_spec is not None:
                 max_space = self.max_seq_len - cur_pos - 1
-                draft_budget = min(int(max_draft_tokens), remaining - 1, max_space, 7)
+                max_cap = 15 if is_routed_spec else 7
+                draft_budget = min(int(max_draft_tokens), remaining - 1, max_space, max_cap)
                 if draft_budget >= 1:
-                    draft, _ = active_spec.propose(pending_tok, draft_budget)
+                    if is_routed_spec:
+                        routed_prop = active_spec.propose_route(
+                            last_token=pending_tok,
+                            max_k=draft_budget,
+                            temperature=temperature,
+                            top_p=top_p,
+                        )
+                        draft = routed_prop.draft_tokens
+                    else:
+                        draft, _ = active_spec.propose(pending_tok, draft_budget)
 
             if not draft:
-                tok_arg: torch.Tensor | int = (
-                    pending_tok_t if (greedy and pending_tok_t is not None) else pending_tok
-                )
-                step_logits, next_tok_t = self.decode_step_m1(tok_arg, cur_pos)
+                if need_hidden_tap:
+                    step_ids = torch.tensor([[pending_tok]], dtype=torch.long, device=self.device)
+                    step_logits = self._forward_range(
+                        step_ids, start_pos=cur_pos, last_only=True, capture_hidden=True
+                    )
+                    next_tok_t = torch.argmax(step_logits[0], dim=-1) if greedy else None
+                else:
+                    tok_arg: torch.Tensor | int = (
+                        pending_tok_t if (greedy and pending_tok_t is not None) else pending_tok
+                    )
+                    step_logits, next_tok_t = self.decode_step_m1(tok_arg, cur_pos)
                 if greedy:
+                    assert next_tok_t is not None
                     next_tok = int(next_tok_t.item())
                 else:
                     next_tok = _sample_next_token(step_logits[0], temperature, top_p)
                 if active_spec is not None:
                     spec_m1_steps += 1
                     spec_emitted_decode += 1
+                    if is_routed_spec and hasattr(active_spec, "observe_logits"):
+                        active_spec.observe_logits([pending_tok], step_logits)
 
                 if _is_eos(next_tok, eos_id):
                     stopped = True
@@ -2794,12 +2890,111 @@ class FastDecodeRunner:
                 generated_ids.append(next_tok)
                 context_ids.append(next_tok)
                 if active_spec is not None:
-                    active_spec.observe_tokens([next_tok])
+                    if is_routed_spec and need_hidden_tap:
+                        active_spec.observe_tokens(
+                            [next_tok],
+                            hidden=getattr(self, "_last_hidden_tap", None),
+                            target_features=getattr(self, "_last_layer_taps", None),
+                            target_visits=getattr(self, "_last_layer_taps", None),
+                        )
+                    else:
+                        active_spec.observe_tokens([next_tok])
                 pending_tok = next_tok
-                pending_tok_t = next_tok_t if greedy else None
+                pending_tok_t = next_tok_t if (greedy and not need_hidden_tap) else None
                 if _check_stop_seqs():
                     stopped = True
                     break
+                continue
+
+            if is_routed_spec and routed_prop is not None:
+                if routed_prop.tree is not None:
+                    tree = routed_prop.tree
+                    k_draft = tree.num_draft_nodes
+                    v_ids_t = tree.token_tensor(device=self.device)
+                    verify_logits = self.verify_tokens(
+                        v_ids_t,
+                        start_pos=cur_pos,
+                        ancestor_mask=tree.ancestor_mask,
+                        capture_hidden=need_hidden_tap,
+                    )
+                    if hasattr(active_spec, "observe_logits"):
+                        active_spec.observe_logits(tree.token_ids, verify_logits[0])
+                else:
+                    k_draft = len(draft)
+                    verify_ids = [pending_tok] + draft
+                    v_ids_t = torch.tensor([verify_ids], dtype=torch.long, device=self.device)
+                    verify_logits = self.verify_tokens(
+                        v_ids_t,
+                        start_pos=cur_pos,
+                        ancestor_mask=None,
+                        capture_hidden=need_hidden_tap,
+                    )
+                    if hasattr(active_spec, "observe_logits"):
+                        active_spec.observe_logits(verify_ids, verify_logits[0])
+
+                ver = active_spec.verify_and_update(
+                    routed_prop,
+                    verify_logits[0],
+                    target_kv_len_before=cur_pos,
+                    temperature=temperature,
+                    top_p=top_p,
+                )
+                n_accepted = ver.n_accepted
+                bonus_tok = ver.next_token
+                new_seq_len = cur_pos + len(ver.accepted_path_indices)
+                self.compact_kv_path(cur_pos, ver.accepted_path_indices)
+
+                spec_verify_steps += 1
+                spec_drafted += k_draft
+                spec_accepted += n_accepted
+                spec_emitted_decode += n_accepted + 1
+
+                emitted_batch = list(ver.emitted_tokens)
+                committed_toks: list[int] = []
+                for tok in emitted_batch:
+                    if _is_eos(tok, eos_id):
+                        stopped = True
+                        break
+                    generated_ids.append(tok)
+                    context_ids.append(tok)
+                    committed_toks.append(tok)
+                    if _check_stop_seqs() or len(generated_ids) >= max_new_tokens:
+                        stopped = True
+                        break
+
+                if committed_toks:
+                    if need_hidden_tap:
+                        path_t = torch.tensor(
+                            ver.accepted_path_indices, dtype=torch.long, device=self.device
+                        )
+                        last_h = getattr(self, "_last_hidden_tap", None)
+                        layer_taps = getattr(self, "_last_layer_taps", None)
+                        kept_h = (
+                            last_h.index_select(1, path_t)[:, -1:, :]
+                            if last_h is not None
+                            else None
+                        )
+                        kept_taps = (
+                            tuple(t.index_select(1, path_t) for t in layer_taps)
+                            if layer_taps is not None
+                            else None
+                        )
+                        active_spec.observe_tokens(
+                            committed_toks,
+                            hidden=kept_h,
+                            target_features=kept_taps,
+                            target_visits=kept_taps,
+                        )
+                    else:
+                        active_spec.observe_tokens(committed_toks)
+                if (
+                    not stopped
+                    and getattr(active_spec.config, "enable_async_tier1", False)
+                    and hasattr(active_spec, "prefetch_tier1_async")
+                ):
+                    active_spec.prefetch_tier1_async(bonus_tok, int(max_draft_tokens))
+                pending_tok = bonus_tok
+                pending_tok_t = None
                 continue
 
             # Bucketed CUDA-Graph speculative multi-token verification (M = len(draft) + 1 <= 8).
@@ -2808,7 +3003,7 @@ class FastDecodeRunner:
             verify_logits = self._forward_verify_bucket(verify_ids, start_pos=cur_pos)
 
             n_accepted = 0
-            bonus_tok: int | None = None
+            bonus_tok = None
             if greedy:
                 draft_t = torch.tensor(draft, dtype=torch.long, device=verify_logits.device)
                 n_acc_t, bonus_t = _verify_greedy_prefix(verify_logits[0], draft_t)
@@ -2843,7 +3038,7 @@ class FastDecodeRunner:
             spec_emitted_decode += n_accepted + 1
 
             emitted_batch = draft[:n_accepted] + [bonus_tok]
-            committed_toks: list[int] = []
+            committed_toks = []
             for tok in emitted_batch:
                 if _is_eos(tok, eos_id):
                     stopped = True

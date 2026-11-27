@@ -156,6 +156,20 @@ class StaticFP16KVCache:
         else:
             self.seq_len = max(0, min(self.seq_len, int(new_len)))
 
+    def compact_range(self, start_pos: int, path_indices: list[int] | tuple[int, ...]) -> None:
+        """Compact accepted topological tree KV slots into contiguous [start_pos : start_pos + L]."""
+        s0 = int(start_pos)
+        n_keep = len(path_indices)
+        if n_keep > 0 and list(path_indices) != list(range(n_keep)):
+            for dst_i, src_i in enumerate(path_indices):
+                if dst_i != src_i:
+                    d_slot = s0 + dst_i
+                    s_slot = s0 + int(src_i)
+                    for idx in range(self.num_layers):
+                        self.k_bufs[idx][:, :, d_slot, :].copy_(self.k_bufs[idx][:, :, s_slot, :])
+                        self.v_bufs[idx][:, :, d_slot, :].copy_(self.v_bufs[idx][:, :, s_slot, :])
+        self.crop(s0 + n_keep)
+
     def write_range(
         self,
         layer_idx: int,
@@ -430,6 +444,22 @@ class StaticE8KVCache:
             target = max(0, min(self.seq_len, int(new_len)))
         self.seq_len = target
         self._sync_layer_lengths(target)
+
+    def compact_range(self, start_pos: int, path_indices: list[int] | tuple[int, ...]) -> None:
+        """Compact accepted topological tree KV slots into contiguous [start_pos : start_pos + L]."""
+        s0 = int(start_pos)
+        n_keep = len(path_indices)
+        if n_keep > 0 and list(path_indices) != list(range(n_keep)):
+            for dst_i, src_i in enumerate(path_indices):
+                if dst_i != src_i:
+                    d_slot = s0 + dst_i
+                    s_slot = s0 + int(src_i)
+                    for idx in range(self.num_layers):
+                        self.k_packed[idx][:, :, d_slot, :].copy_(self.k_packed[idx][:, :, s_slot, :])
+                        self.v_packed[idx][:, :, d_slot, :].copy_(self.v_packed[idx][:, :, s_slot, :])
+                        self.k_rms[idx][:, :, d_slot].copy_(self.k_rms[idx][:, :, s_slot])
+                        self.v_rms[idx][:, :, d_slot].copy_(self.v_rms[idx][:, :, s_slot])
+        self.crop(s0 + n_keep)
 
     def write_range(
         self,
@@ -1392,6 +1422,22 @@ class StaticR4KVCache:
             self.seq_len = max(0, self.seq_len - abs(int(new_len)))
         else:
             self.seq_len = max(0, min(self.seq_len, int(new_len)))
+
+    def compact_range(self, start_pos: int, path_indices: list[int] | tuple[int, ...]) -> None:
+        """Compact accepted topological tree KV slots into contiguous [start_pos : start_pos + L]."""
+        s0 = int(start_pos)
+        n_keep = len(path_indices)
+        if n_keep > 0 and list(path_indices) != list(range(n_keep)):
+            for dst_i, src_i in enumerate(path_indices):
+                if dst_i != src_i:
+                    d_slot = (s0 + dst_i) % self.max_seq_len
+                    s_slot = (s0 + int(src_i)) % self.max_seq_len
+                    for idx in range(self.num_layers):
+                        self.k_packed[idx][:, :, d_slot, :].copy_(self.k_packed[idx][:, :, s_slot, :])
+                        self.v_packed[idx][:, :, d_slot, :].copy_(self.v_packed[idx][:, :, s_slot, :])
+                        self.k_scales[idx][:, :, d_slot, :].copy_(self.k_scales[idx][:, :, s_slot, :])
+                        self.v_scales[idx][:, :, d_slot, :].copy_(self.v_scales[idx][:, :, s_slot, :])
+        self.crop(min(s0 + n_keep, self.max_seq_len))
 
     def can_use_fused_qk_rope_r4(self) -> bool:
         return self._use_cuda and self.padded_dim in (64, 128, 256, 512)

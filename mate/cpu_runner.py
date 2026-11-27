@@ -1106,8 +1106,9 @@ class CpuFastDecodeRunner:
         temperature: float = 0.0,
         top_p: float = 1.0,
         min_match_len: int = 2,
+        speculator: Any | None = None,
     ) -> list[int]:
-        """Generate up to max_new_tokens using raw M=1 or suffix-speculative M=2..4 verify."""
+        """Generate up to max_new_tokens using raw M=1, zero-GIL suffix, or UnifiedSpeculatorRouter."""
         if max_new_tokens <= 0:
             return []
         if isinstance(prompt_ids, torch.Tensor):
@@ -1135,22 +1136,53 @@ class CpuFastDecodeRunner:
         hist_len = p_len + 1
         pos = p_len
 
-        eff_spec = bool(use_suffix_spec and temperature <= 0.0 and max_draft >= 1 and self.m_max >= 2)
+        is_routed_spec = bool(
+            speculator is not None
+            and hasattr(speculator, "propose_route")
+            and hasattr(speculator, "verify_and_update")
+        )
+        if speculator is not None:
+            speculator.reset()
+            speculator.observe_tokens([int(t) for t in history[:hist_len].tolist()])
+            if is_routed_spec and hasattr(speculator, "observe_logits"):
+                speculator.observe_logits([int(prompt_arr[-1])], torch.from_numpy(logits[-1:]))
+
+        eff_spec = bool(
+            (speculator is not None or (use_suffix_spec and temperature <= 0.0))
+            and max_draft >= 1
+            and self.m_max >= 2
+        )
         draft_cap = min(int(max_draft), self.m_max - 1) if eff_spec else 0
 
         while len(generated) < max_new_tokens and pos < self.max_seq_len:
             rem_space = self.max_seq_len - pos
             rem_tokens = max_new_tokens - len(generated)
+            routed_prop: Any = None
             if eff_spec and rem_space >= 2 and rem_tokens >= 2:
                 k_cap = min(draft_cap, rem_space - 1, rem_tokens - 1)
-                draft = _zero_gil_suffix_propose(
-                    history[:hist_len], max_draft=k_cap, min_match_len=min_match_len
-                )
+                if is_routed_spec:
+                    routed_prop = speculator.propose_route(
+                        last_token=cur_tok,
+                        max_k=k_cap,
+                        temperature=float(temperature),
+                        top_p=float(top_p),
+                        use_tree=False,
+                    )
+                    draft = np.asarray(routed_prop.draft_tokens, dtype=np.int32)
+                elif speculator is not None:
+                    d_list, _ = speculator.propose(cur_tok, k_cap)
+                    draft = np.asarray(d_list, dtype=np.int32)
+                else:
+                    draft = _zero_gil_suffix_propose(
+                        history[:hist_len], max_draft=k_cap, min_match_len=min_match_len
+                    )
             else:
                 draft = np.empty((0,), dtype=np.int32)
 
             if draft.size == 0:
                 step_logits = self.forward_tokens(np.array([cur_tok], dtype=np.int64), pos=pos)
+                if is_routed_spec and hasattr(speculator, "observe_logits"):
+                    speculator.observe_logits([cur_tok], torch.from_numpy(step_logits[:1]))
                 if temperature <= 0.0:
                     nxt = self._argmax_row(step_logits[0])
                 else:
@@ -1160,6 +1192,8 @@ class CpuFastDecodeRunner:
                 generated.append(cur_tok)
                 history[hist_len] = np.int32(cur_tok)
                 hist_len += 1
+                if speculator is not None:
+                    speculator.observe_tokens([cur_tok])
                 if _is_eos(cur_tok, eos_token_id):
                     break
                 continue
@@ -1170,6 +1204,36 @@ class CpuFastDecodeRunner:
             batch_ids[0] = cur_tok
             batch_ids[1:] = draft.astype(np.int64)
             ver_logits = self.forward_tokens(batch_ids, pos=pos)
+
+            if is_routed_spec and routed_prop is not None:
+                ver_t = torch.from_numpy(ver_logits)
+                if hasattr(speculator, "observe_logits"):
+                    speculator.observe_logits([int(x) for x in batch_ids.tolist()], ver_t)
+                ver = speculator.verify_and_update(
+                    routed_prop,
+                    ver_t,
+                    target_kv_len_before=pos,
+                    temperature=float(temperature),
+                    top_p=float(top_p),
+                )
+                pos = pos + 1 + ver.n_accepted
+                self.seq_len = pos
+                cur_tok = ver.next_token
+                committed: list[int] = []
+                hit_eos = False
+                for tok in ver.emitted_tokens:
+                    generated.append(tok)
+                    history[hist_len] = np.int32(tok)
+                    hist_len += 1
+                    committed.append(tok)
+                    if _is_eos(tok, eos_token_id) or len(generated) >= max_new_tokens:
+                        hit_eos = True
+                        break
+                if committed:
+                    speculator.observe_tokens(committed)
+                if hit_eos:
+                    break
+                continue
 
             accepted = 0
             hit_eos = False
@@ -1201,6 +1265,8 @@ class CpuFastDecodeRunner:
                     break
 
             if hit_eos:
+                if speculator is not None:
+                    speculator.on_verify(accepted, pos)
                 break
 
             if all_matched:
@@ -1212,8 +1278,14 @@ class CpuFastDecodeRunner:
                 generated.append(cur_tok)
                 history[hist_len] = np.int32(cur_tok)
                 hist_len += 1
+                if speculator is not None:
+                    speculator.on_verify(accepted, pos)
+                    speculator.observe_tokens([int(x) for x in draft.tolist()] + [cur_tok])
                 if _is_eos(cur_tok, eos_token_id):
                     break
+            elif speculator is not None:
+                speculator.on_verify(accepted, pos)
+                speculator.observe_tokens([int(x) for x in draft[:accepted].tolist()] + [cur_tok])
 
         return generated
 

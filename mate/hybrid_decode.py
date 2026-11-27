@@ -2053,6 +2053,60 @@ class HybridFastDecodeRunner:
         if self._engram_token_history:
             del self._engram_token_history[target:]
 
+    def compact_kv_path(self, start_pos: int, path_indices: Sequence[int]) -> None:
+        """Compact accepted topological tree KV/GDN slots into contiguous [start_pos : start_pos + L]."""
+        s0 = int(start_pos)
+        p_list = [int(i) for i in path_indices]
+        n_keep = len(p_list)
+        non_contig = n_keep > 0 and p_list != list(range(n_keep))
+        if non_contig:
+            if self._uniform_kv is not None and hasattr(self._uniform_kv, "compact_range"):
+                self._uniform_kv.compact_range(s0, p_list)
+            for c in self._het_r4_caches:
+                if hasattr(c, "compact_range"):
+                    c.compact_range(s0, p_list)
+            for slot_i, (k_buf, v_buf) in enumerate(zip(self._het_k_bufs, self._het_v_bufs)):
+                cap = int(self._het_caps[slot_i])
+                for dst_i, src_i in enumerate(p_list):
+                    if dst_i != src_i:
+                        d_s = (s0 + dst_i) % cap
+                        s_s = (s0 + src_i) % cap
+                        k_buf[:, :, d_s, :].copy_(k_buf[:, :, s_s, :])
+                        v_buf[:, :, d_s, :].copy_(v_buf[:, :, s_s, :])
+            if self._gdn_rec_states and s0 >= self._gdn_ckpt_seq_len:
+                tape_prefix = s0 - self._gdn_ckpt_seq_len
+                for idx in self._gdn_rec_states:
+                    for dst_i, src_i in enumerate(p_list):
+                        if dst_i != src_i:
+                            d_t = tape_prefix + dst_i
+                            s_t = tape_prefix + src_i
+                            self._gdn_tape_qkv_raw[idx][:, d_t, :].copy_(
+                                self._gdn_tape_qkv_raw[idx][:, s_t, :]
+                            )
+                            self._gdn_tape_qkv[idx][:, d_t, :].copy_(
+                                self._gdn_tape_qkv[idx][:, s_t, :]
+                            )
+                            self._gdn_tape_a[idx][:, d_t, :].copy_(
+                                self._gdn_tape_a[idx][:, s_t, :]
+                            )
+                            self._gdn_tape_b[idx][:, d_t, :].copy_(
+                                self._gdn_tape_b[idx][:, s_t, :]
+                            )
+            if self._engram_token_history:
+                base_hist = self._engram_token_history[:s0]
+                tail_src = self._engram_token_history[s0:]
+                kept_tail = [tail_src[i] for i in p_list if 0 <= i < len(tail_src)]
+                self._engram_token_history = base_hist + kept_tail
+        self.crop(s0 + n_keep)
+
+    def _resolve_tap_layers(self, num_taps: int = 5) -> set[int]:
+        n_l = len(self._exec_schedule)
+        if n_l <= 0:
+            return set()
+        if n_l <= num_taps:
+            return set(range(n_l))
+        return {int(round(i * (n_l - 1) / float(max(1, num_taps - 1)))) for i in range(num_taps)}
+
     def memory_stats(self) -> dict[str, Any]:
         """EngineStepBackend.memory_stats: KV cache, GDN FP8/BF16/FP32 state, and frontier stats."""
         if self._uniform_kv is not None:
@@ -4972,7 +5026,13 @@ class HybridFastDecodeRunner:
                 h_state = hidden.unsqueeze(2).expand_as(h_state).contiguous()
         return hidden, h_state, pending_hyper_sub
 
-    def prefill(self, input_ids: torch.Tensor, chunk_size: int = 512) -> torch.Tensor:
+    def prefill(
+        self,
+        input_ids: torch.Tensor,
+        chunk_size: int = 512,
+        *,
+        capture_hidden: bool = False,
+    ) -> torch.Tensor:
         """Chunked prefill populating GDN recurrent/conv checkpoints, KV caches, and Engram history."""
         self.reset_cache()
         ids = input_ids.to(device=self.device, dtype=torch.long)
@@ -4984,6 +5044,7 @@ class HybridFastDecodeRunner:
 
         all_ids_cpu = [int(t) for t in ids[0].detach().cpu().tolist()]
         last_logits: torch.Tensor | None = None
+        tap_set = self._resolve_tap_layers() if capture_hidden else None
         with torch.no_grad():
             for s0 in range(0, seq_len, chunk_size):
                 s1 = min(seq_len, s0 + chunk_size)
@@ -5173,6 +5234,10 @@ class HybridFastDecodeRunner:
                             pending_hyper_sub = None
                         hidden = h_state.mean(dim=2)
                     last_h = self._norm(hidden[:, -1:, :])
+                    if capture_hidden:
+                        self._last_hidden_tap = last_h.detach()
+                        self._last_layer_taps = (self._last_hidden_tap,)
+                        del tap_set
                     logits = self._lm_head(last_h).squeeze(1)
                     if self._final_logit_softcapping is not None:
                         cap_v = self._final_logit_softcapping
@@ -5211,6 +5276,8 @@ class HybridFastDecodeRunner:
         token_ids: torch.Tensor,
         start_pos: int,
         ancestor_mask: torch.Tensor | None = None,
+        *,
+        capture_hidden: bool = False,
     ) -> torch.Tensor:
         """EngineStepBackend.verify_tokens: M=1..16 chain/tree verify via TreeWY GDN + MultiQ R4KV."""
         ids = token_ids.to(device=self.device, dtype=torch.long)
@@ -5226,6 +5293,7 @@ class HybridFastDecodeRunner:
 
         if (
             ancestor_mask is None
+            and not capture_hidden
             and m in self._m_graphs
             and self._engram_engine is None
             and not self._gdn_rec_states
@@ -5266,6 +5334,8 @@ class HybridFastDecodeRunner:
         pos_vec = (s0 + depths).clamp(max=self.max_seq_len - 1)
         tree_mask_arg = tree_mask_full if ancestor_mask is not None else None
         tape_len_t = torch.tensor([tape_prefix], dtype=torch.int32, device=self.device)
+        tap_set = self._resolve_tap_layers() if capture_hidden else None
+        layer_taps: list[torch.Tensor] = []
 
         with torch.no_grad():
             hidden = self._lookup_embed(ids)
@@ -5281,7 +5351,7 @@ class HybridFastDecodeRunner:
             block_count = 0
             pass_mem: dict[int, torch.Tensor] = {}
 
-            for spec_idx, loop_iter in self._exec_schedule:
+            for sched_i, (spec_idx, loop_iter) in enumerate(self._exec_schedule):
                 spec = self._specs[spec_idx]
 
                 if (
@@ -5444,6 +5514,8 @@ class HybridFastDecodeRunner:
                     block_count += 1
                     if self._inkling_block_size > 0 and (block_count % self._inkling_block_size) == 0:
                         completed_blocks.append(hidden)
+                if tap_set is not None and sched_i in tap_set:
+                    layer_taps.append(hidden.detach())
 
             if h_state is not None:
                 if pending_hyper_sub is not None:
@@ -5452,6 +5524,9 @@ class HybridFastDecodeRunner:
                 hidden = h_state.mean(dim=2)
 
             hidden = self._norm(hidden)
+            if capture_hidden:
+                self._last_hidden_tap = hidden.detach()
+                self._last_layer_taps = tuple(layer_taps) if layer_taps else (self._last_hidden_tap,)
             logits = self._lm_head(hidden)
             if self._final_logit_softcapping is not None:
                 cap_v = self._final_logit_softcapping
@@ -6035,7 +6110,42 @@ class HybridFastDecodeRunner:
         temperature: float = 0.0,
         speculator: SpeculatorProtocol | None = None,
         max_draft_tokens: int = 6,
+        top_p: float = 1.0,
+        speculative: str | SpeculatorProtocol | None = None,
     ) -> dict[str, Any]:
+        active_spec: Any = speculator
+        if active_spec is None and speculative is not None:
+            if isinstance(speculative, SpeculatorProtocol) or hasattr(speculative, "propose_route"):
+                active_spec = speculative
+            elif speculative in ("auto", "router"):
+                from .speculative import UnifiedSpeculatorRouter, UnifiedSpeculatorRouterConfig
+
+                active_spec = UnifiedSpeculatorRouter(
+                    config=UnifiedSpeculatorRouterConfig(
+                        max_verify_len=min(16, max(2, int(max_draft_tokens) + 1)),
+                        use_tree_verify=True,
+                    )
+                )
+            elif speculative == "suffix":
+                from .speculative import UnifiedSpeculatorRouter, UnifiedSpeculatorRouterConfig
+
+                active_spec = UnifiedSpeculatorRouter(
+                    config=UnifiedSpeculatorRouterConfig(
+                        max_verify_len=min(16, max(2, int(max_draft_tokens) + 1)),
+                        use_token_recycling=False,
+                        use_tree_verify=False,
+                    )
+                )
+            else:
+                raise ValueError(f"unsupported speculative mode {speculative!r}")
+
+        is_routed_spec = bool(
+            active_spec is not None
+            and hasattr(active_spec, "propose_route")
+            and hasattr(active_spec, "verify_and_update")
+        )
+        need_hidden_tap = bool(is_routed_spec and getattr(active_spec, "needs_hidden_states", False))
+
         if isinstance(prompt_or_ids, str):
             assert self.tokenizer is not None
             ids = self.tokenizer(prompt_or_ids, return_tensors="pt")["input_ids"].to(self.device)
@@ -6049,9 +6159,16 @@ class HybridFastDecodeRunner:
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
         t0 = time.perf_counter()
-        logits = self.prefill(ids)
-        first_tok_t = torch.argmax(logits[0], dim=-1)
-        first_tok = int(first_tok_t.item())
+        logits = self.prefill(ids, capture_hidden=need_hidden_tap)
+        greedy = float(temperature) <= 0.0
+        if greedy:
+            first_tok_t = torch.argmax(logits[0], dim=-1)
+            first_tok = int(first_tok_t.item())
+        else:
+            from ._sampling import _sample_next_token
+
+            first_tok = _sample_next_token(logits[0], float(temperature), float(top_p))
+            first_tok_t = torch.tensor(first_tok, dtype=torch.long, device=self.device)
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
         t_prefill = time.perf_counter()
@@ -6068,7 +6185,7 @@ class HybridFastDecodeRunner:
             }
 
         use_fast_graph = (
-            speculator is None
+            active_spec is None
             and self._engram_engine is None
             and self._pinned_embed_weight is None
         )
@@ -6088,26 +6205,142 @@ class HybridFastDecodeRunner:
             self._capture_graph(r4_short=want_short)
 
         t_dec_start = time.perf_counter()
-        if speculator is not None:
-            speculator.reset()
+        if active_spec is not None:
+            active_spec.reset()
             prompt_list = [int(t) for t in ids[0].detach().cpu().tolist()]
-            speculator.observe_tokens(prompt_list + [first_tok])
+            if is_routed_spec:
+                if need_hidden_tap:
+                    active_spec.observe_tokens(
+                        prompt_list + [first_tok],
+                        hidden=getattr(self, "_last_hidden_tap", None),
+                        target_features=getattr(self, "_last_layer_taps", None),
+                        target_visits=getattr(self, "_last_layer_taps", None),
+                    )
+                else:
+                    active_spec.observe_tokens(prompt_list + [first_tok])
+                if hasattr(active_spec, "observe_logits") and prompt_list:
+                    active_spec.observe_logits([prompt_list[-1]], logits)
+            else:
+                active_spec.observe_tokens(prompt_list + [first_tok])
+
             cur_tok = first_tok
             while len(generated) < max_new_tokens and self._seq_len < self.max_seq_len:
                 rem = max_new_tokens - len(generated)
                 budget = min(int(max_draft_tokens), rem - 1, self.max_seq_len - self._seq_len - 1, 15)
-                draft, _ = speculator.propose(cur_tok, budget) if budget >= 1 else ([], None)
+                routed_prop: Any = None
+                if budget >= 1:
+                    if is_routed_spec:
+                        routed_prop = active_spec.propose_route(
+                            last_token=cur_tok,
+                            max_k=budget,
+                            temperature=float(temperature),
+                            top_p=float(top_p),
+                        )
+                        draft = routed_prop.draft_tokens
+                    else:
+                        draft, _ = active_spec.propose(cur_tok, budget)
+                else:
+                    draft = []
+
                 if not draft:
-                    step_logits = self.decode_one(
-                        torch.tensor([[cur_tok]], dtype=torch.long, device=self.device),
-                        self._seq_len,
-                    )
-                    nxt = int(torch.argmax(step_logits[0], dim=-1).item())
+                    start_p = self._seq_len
+                    if need_hidden_tap:
+                        step_logits = self.verify_tokens(
+                            torch.tensor([[cur_tok]], dtype=torch.long, device=self.device),
+                            start_pos=start_p,
+                            capture_hidden=True,
+                        )[:, 0, :]
+                    else:
+                        step_logits = self.decode_one(
+                            torch.tensor([[cur_tok]], dtype=torch.long, device=self.device),
+                            start_p,
+                        )
+                    if is_routed_spec and hasattr(active_spec, "observe_logits"):
+                        active_spec.observe_logits([cur_tok], step_logits)
+                    if greedy:
+                        nxt = int(torch.argmax(step_logits[0], dim=-1).item())
+                    else:
+                        from ._sampling import _sample_next_token
+
+                        nxt = _sample_next_token(step_logits[0], float(temperature), float(top_p))
                     generated.append(nxt)
-                    speculator.observe_tokens([nxt])
+                    if is_routed_spec and need_hidden_tap:
+                        active_spec.observe_tokens(
+                            [nxt],
+                            hidden=getattr(self, "_last_hidden_tap", None),
+                            target_features=getattr(self, "_last_layer_taps", None),
+                            target_visits=getattr(self, "_last_layer_taps", None),
+                        )
+                    else:
+                        active_spec.observe_tokens([nxt])
                     cur_tok = nxt
                     continue
+
                 start_p = self._seq_len
+                if is_routed_spec and routed_prop is not None:
+                    if routed_prop.tree is not None:
+                        tree = routed_prop.tree
+                        v_ids = tree.token_tensor(device=self.device)
+                        v_logits = self.verify_tokens(
+                            v_ids,
+                            start_pos=start_p,
+                            ancestor_mask=tree.ancestor_mask,
+                            capture_hidden=need_hidden_tap,
+                        )
+                        if hasattr(active_spec, "observe_logits"):
+                            active_spec.observe_logits(tree.token_ids, v_logits[0])
+                    else:
+                        verify_ids_list = [cur_tok, *draft]
+                        v_ids = torch.tensor([verify_ids_list], dtype=torch.long, device=self.device)
+                        v_logits = self.verify_tokens(
+                            v_ids,
+                            start_pos=start_p,
+                            ancestor_mask=None,
+                            capture_hidden=need_hidden_tap,
+                        )
+                        if hasattr(active_spec, "observe_logits"):
+                            active_spec.observe_logits(verify_ids_list, v_logits[0])
+
+                    ver = active_spec.verify_and_update(
+                        routed_prop,
+                        v_logits[0],
+                        target_kv_len_before=start_p,
+                        temperature=float(temperature),
+                        top_p=float(top_p),
+                    )
+                    self.compact_kv_path(start_p, ver.accepted_path_indices)
+                    emitted = list(ver.emitted_tokens)
+                    for tok in emitted:
+                        if len(generated) >= max_new_tokens:
+                            break
+                        generated.append(tok)
+                    if need_hidden_tap:
+                        path_t = torch.tensor(
+                            ver.accepted_path_indices, dtype=torch.long, device=self.device
+                        )
+                        last_h = getattr(self, "_last_hidden_tap", None)
+                        layer_taps = getattr(self, "_last_layer_taps", None)
+                        kept_h = (
+                            last_h.index_select(1, path_t)[:, -1:, :]
+                            if last_h is not None
+                            else None
+                        )
+                        kept_taps = (
+                            tuple(t.index_select(1, path_t) for t in layer_taps)
+                            if layer_taps is not None
+                            else None
+                        )
+                        active_spec.observe_tokens(
+                            emitted,
+                            hidden=kept_h,
+                            target_features=kept_taps,
+                            target_visits=kept_taps,
+                        )
+                    else:
+                        active_spec.observe_tokens(emitted)
+                    cur_tok = ver.next_token
+                    continue
+
                 verify_ids = torch.tensor([[cur_tok, *draft]], dtype=torch.long, device=self.device)
                 v_logits = self.verify_tokens(verify_ids, start_pos=start_p)
                 tgt_toks = torch.argmax(v_logits[0], dim=-1).detach().cpu().tolist()
@@ -6118,12 +6351,12 @@ class HybridFastDecodeRunner:
                 new_len = start_p + 1 + n_acc
                 self.crop(new_len)
                 emitted = draft[:n_acc] + [bonus]
-                speculator.on_verify(n_acc, new_len)
+                active_spec.on_verify(n_acc, new_len)
                 for tok in emitted:
                     if len(generated) >= max_new_tokens:
                         break
                     generated.append(tok)
-                speculator.observe_tokens(emitted)
+                active_spec.observe_tokens(emitted)
                 cur_tok = bonus
         elif use_fast_graph and (
             (use_greedy_graph and self._greedy_graph_captured and self._greedy_next_token is not None)

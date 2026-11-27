@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import hashlib
 import heapq
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import inspect
 import json
 import math
 import queue
@@ -3047,6 +3048,50 @@ class MateEngine:
                 tok_per_sec=0.0,
                 kv_compression_ratio=0.0,
             )
+            return
+
+        if (
+            self.speculative is not None
+            and self.step_backend is not None
+            and hasattr(self.step_backend, "generate")
+            and self.speculative in ("auto", "router", "suffix")
+        ):
+            from .speculative import UnifiedSpeculatorRouter, UnifiedSpeculatorRouterConfig
+
+            router = getattr(self, "_step_spec_router", None)
+            if router is None:
+                router = UnifiedSpeculatorRouter(
+                    config=UnifiedSpeculatorRouterConfig(
+                        use_token_recycling=(self.speculative != "suffix"),
+                        use_tree_verify=(self.speculative != "suffix"),
+                        max_verify_len=8,
+                    )
+                )
+                self._step_spec_router = router
+            with self._spec_lock:
+                t_s = time.perf_counter()
+                gen_kw: dict[str, Any] = {
+                    "max_new_tokens": int(max_tokens),
+                    "temperature": float(temperature),
+                    "speculator": router,
+                }
+                if "top_p" in inspect.signature(self.step_backend.generate).parameters:
+                    gen_kw["top_p"] = float(top_p)
+                if "stop" in inspect.signature(self.step_backend.generate).parameters:
+                    gen_kw["stop"] = stop
+                res = self.step_backend.generate(input_ids, **gen_kw)
+                elapsed = max(1e-9, time.perf_counter() - t_s)
+                toks = res.get("token_ids", [])
+                out_text = res.get("text") or self.tokenizer.decode(toks, skip_special_tokens=True)
+                kv_ratio = float(res.get("kv_compression_ratio", 1.0))
+                yield StreamChunk(
+                    text=out_text,
+                    finish_reason="length" if len(toks) >= max_tokens else "stop",
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=len(toks),
+                    tok_per_sec=(len(toks) / elapsed) if toks else 0.0,
+                    kv_compression_ratio=kv_ratio,
+                )
             return
 
         if self.speculative is not None and callable(self.model):
