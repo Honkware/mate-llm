@@ -440,12 +440,31 @@ class TrellisLinear(nn.Module):
         x_scales: torch.Tensor,
         out_dtype: torch.dtype,
     ) -> torch.Tensor:
-        """Run M=1 DP4A INT8 GEMV directly from pre-quantized rotated activations."""
-        y = cuda_ext.trellis_gemv_v3_i8_preq(
-            x_i8, x_scales, self.packed, self.tile_scales, self.lut_f32,
-            self.out_features, self.padded_in, self.bits, self.trellis_depth,
-            self.a0, self.a1, self.subspace_dim, out_dtype=out_dtype,
-        )
+        """Run DP4A INT8 GEMV (M=1) or T2TC GEMM (M>1) directly from pre-quantized activations."""
+        x2d = x_i8.reshape(-1, self.padded_in)
+        m_rows = int(x2d.shape[0])
+        if m_rows == 1:
+            y = cuda_ext.trellis_gemv_v3_i8_preq(
+                x_i8, x_scales, self.packed, self.tile_scales, self.lut_f32,
+                self.out_features, self.padded_in, self.bits, self.trellis_depth,
+                self.a0, self.a1, self.subspace_dim, out_dtype=out_dtype,
+            )
+        else:
+            from ._trellis_dispatch import _DETERMINISTIC_GEMM, _USE_NVFP4_SM120A
+
+            sc2d = x_scales.reshape(m_rows, -1)
+            t2tc_fn = getattr(
+                cuda_ext, "trellis_gemm_t2tc", cuda_ext._ops_gemv.trellis_gemm_t2tc
+            )
+            y = t2tc_fn(
+                x2d, sc2d, self.packed, self.tile_scales, self.lut_f32,
+                self.out_features, self.padded_in, self.bits, self.trellis_depth,
+                self.a0, self.a1,
+                subspace_dim=self.subspace_dim,
+                out_dtype=out_dtype,
+                use_nvfp4_sm120a=_USE_NVFP4_SM120A,
+                deterministic=_DETERMINISTIC_GEMM,
+            )
         out = y.reshape(*x_i8.shape[:-1], self.out_features)
         if self.bias is not None:
             out = out + self.bias.to(out.dtype)

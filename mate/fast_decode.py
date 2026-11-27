@@ -665,6 +665,14 @@ class FastDecodeRunner:
         self._verify_static_logits: dict[int, torch.Tensor] = {}
         self._verify_arange: dict[int, torch.Tensor] = {}
 
+        self._verify_tree_graphs: dict[int, Any] = {}
+        self._verify_tree_static_ids: dict[int, torch.Tensor] = {}
+        self._verify_tree_static_pos: dict[int, torch.Tensor] = {}
+        self._verify_tree_static_pos_vec: dict[int, torch.Tensor] = {}
+        self._verify_tree_static_seq_len: dict[int, torch.Tensor] = {}
+        self._verify_tree_static_mask: dict[int, torch.Tensor] = {}
+        self._verify_tree_static_logits: dict[int, torch.Tensor] = {}
+
         self._use_screened_head: bool = False
         self._screened_head_index: dict[str, torch.Tensor | int] | None = None
         if self._is_screened_head_eligible():
@@ -783,10 +791,12 @@ class FastDecodeRunner:
         advance_seq_len: torch.Tensor | None = None,
         next_token_out: torch.Tensor | None = None,
         r4_seq_len_hint: int | None = None,
+        ancestor_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
-        use_fusions = self._use_cuda_v2_fusions and m_tok <= 8
+        use_fusions = self._use_cuda_v2_fusions and m_tok <= 16
         use_fused_e8 = (
             use_fusions
+            and ancestor_mask is None
             and isinstance(self.kv_cache, StaticE8KVCache)
             and self.kv_cache.can_use_fused_qk_rope_e8()
             and m_tok in (1, 2, 4, 8)
@@ -795,7 +805,7 @@ class FastDecodeRunner:
             use_fusions
             and isinstance(self.kv_cache, StaticR4KVCache)
             and self.kv_cache.can_use_fused_qk_rope_r4()
-            and m_tok == 1
+            and (m_tok == 1 or (ancestor_mask is None and m_tok <= 16))
         )
 
         hidden = hidden_override if hidden_override is not None else self._lookup_embed(token_ids_2d)
@@ -811,7 +821,7 @@ class FastDecodeRunner:
                 and layer.in_norm_params is not None
             ):
                 nw, n_eps, n_off = layer.in_norm_params
-                use_qkv_i8 = (m_tok == 1) and layer.qkv_fused.uses_dp4a_i8(hidden.dtype)
+                use_qkv_i8 = layer.qkv_fused.uses_dp4a_i8(hidden.dtype)
                 if use_qkv_i8:
                     if pending_mlp_out is not None:
                         x_i8, x_sc, hidden = cuda_ext.residual_rmsnorm_fwht_i8(
@@ -1116,21 +1126,65 @@ class FastDecodeRunner:
             elif can_fuse_qk:
                 assert isinstance(self.kv_cache, (StaticE8KVCache, StaticR4KVCache))
                 if isinstance(self.kv_cache, StaticR4KVCache):
-                    attn_out = self.kv_cache.fused_qk_norm_rope_pack_and_attend(
-                        idx,
-                        q_raw,
-                        k_raw,
-                        v_raw,
-                        layer.q_norm_params,
-                        layer.k_norm_params,
-                        layer.cos_cache,
-                        layer.sin_cache,
-                        pos_t=pos_t,
-                        seq_len_t=seq_len_t,
-                        scaling=layer.scaling,
-                        keep_f32=(has_bhsd_fwht and layer.o_is_trellis),
-                        seq_len_hint=r4_seq_len_hint,
-                    )
+                    if m_tok == 1:
+                        attn_out = self.kv_cache.fused_qk_norm_rope_pack_and_attend(
+                            idx,
+                            q_raw,
+                            k_raw,
+                            v_raw,
+                            layer.q_norm_params,
+                            layer.k_norm_params,
+                            layer.cos_cache,
+                            layer.sin_cache,
+                            pos_t=pos_t,
+                            seq_len_t=seq_len_t,
+                            scaling=layer.scaling,
+                            keep_f32=(has_bhsd_fwht and layer.o_is_trellis),
+                            seq_len_hint=r4_seq_len_hint,
+                        )
+                    else:
+                        r4_cache = self.kv_cache
+                        q_nw = layer.q_norm_params[0] if layer.q_norm_params is not None else None
+                        k_nw = layer.k_norm_params[0] if layer.k_norm_params is not None else None
+                        n_eps = (
+                            layer.q_norm_params[1]
+                            if layer.q_norm_params is not None
+                            else (layer.k_norm_params[1] if layer.k_norm_params is not None else 1e-6)
+                        )
+                        w_off = (
+                            layer.q_norm_params[2]
+                            if layer.q_norm_params is not None
+                            else (layer.k_norm_params[2] if layer.k_norm_params is not None else 0.0)
+                        )
+                        bk_opt, _ = r4_cache._active_carrier(idx)
+                        q_rot_4d = cuda_ext.qk_norm_rope_r4_pack(
+                            q_raw.contiguous(),
+                            k_raw.contiguous(),
+                            v_raw.contiguous(),
+                            q_nw,
+                            k_nw,
+                            layer.cos_cache,
+                            layer.sin_cache,
+                            pos_t,
+                            r4_cache.k_packed[idx],
+                            r4_cache.k_scales[idx],
+                            r4_cache.v_packed[idx],
+                            r4_cache.v_scales[idx],
+                            r4_cache.k_bits,
+                            r4_cache.v_bits,
+                            norm_eps=n_eps,
+                            weight_offset=w_off,
+                            rotate_q=True,
+                            carrier_bk=bk_opt,
+                        )
+                        attn_out = r4_cache.tree_verify_attend(
+                            idx,
+                            q_rot_4d,
+                            prefix_len=pos_t,
+                            scaling=layer.scaling,
+                            ancestor_mask=None,
+                            q_is_rotated=True,
+                        )
                 else:
                     attn_out = self.kv_cache.fused_qk_norm_rope_pack_and_attend(
                         idx,
@@ -1159,22 +1213,33 @@ class FastDecodeRunner:
 
                 write_pos = pos_vec if isinstance(self.kv_cache, StaticFP16KVCache) else pos_t
                 self.kv_cache.write_m_graph(idx, k, v, write_pos)
-                attn_out = self.kv_cache.attend_m_graph(
-                    idx,
-                    q,
-                    pos_vec if isinstance(self.kv_cache, StaticFP16KVCache) else pos_t,
-                    seq_len_t=seq_len_t,
-                    scaling=layer.scaling,
-                    sliding_window=layer.sliding_window,
-                    softcap=layer.attn_softcap,
-                )
+                if ancestor_mask is not None and isinstance(self.kv_cache, StaticR4KVCache):
+                    attn_out = self.kv_cache.tree_verify_attend(
+                        idx,
+                        q,
+                        prefix_len=pos_t,
+                        scaling=layer.scaling,
+                        ancestor_mask=ancestor_mask,
+                        tree_pos=pos_vec,
+                        q_is_rotated=False,
+                    )
+                else:
+                    attn_out = self.kv_cache.attend_m_graph(
+                        idx,
+                        q,
+                        pos_vec if isinstance(self.kv_cache, StaticFP16KVCache) else pos_t,
+                        seq_len_t=seq_len_t,
+                        scaling=layer.scaling,
+                        sliding_window=layer.sliding_window,
+                        softcap=layer.attn_softcap,
+                    )
 
             if o_done:
                 pass
             elif has_bhsd_fwht and layer.o_is_trellis:
                 o_lin = layer.o_proj
                 assert isinstance(o_lin, TrellisLinear)
-                if m_tok == 1 and o_lin.uses_dp4a_i8(hidden.dtype):
+                if o_lin.uses_dp4a_i8(hidden.dtype):
                     o_i8, o_sc = cuda_ext.bhsd_to_fwht_i8(
                         attn_out,
                         o_lin.signs_in,
@@ -1219,7 +1284,7 @@ class FastDecodeRunner:
                 and layer.post_attn_norm_params is not None
             ):
                 nw, n_eps, n_off = layer.post_attn_norm_params
-                use_gu_i8 = (m_tok == 1) and layer.gate_up_fused.uses_dp4a_i8(hidden.dtype)
+                use_gu_i8 = layer.gate_up_fused.uses_dp4a_i8(hidden.dtype)
                 if use_gu_i8:
                     mlp_i8, mlp_sc, hidden = cuda_ext.residual_rmsnorm_fwht_i8(
                         attn_out,
@@ -1257,7 +1322,7 @@ class FastDecodeRunner:
                         gate_up = layer.gate_up_fused.forward_packed_from_rotated(
                             mlp_rot, out_dtype=hidden.dtype
                         )
-                    if m_tok == 1 and down_lin.uses_dp4a_i8(hidden.dtype):
+                    if down_lin.uses_dp4a_i8(hidden.dtype):
                         down_i8, down_sc = cuda_ext.swiglu_packed_fwht_i8(
                             gate_up,
                             down_lin.signs_in,
@@ -1337,7 +1402,7 @@ class FastDecodeRunner:
         ):
             nw, n_eps, n_off = self._final_norm_params
             lm_lin = self._lm_head
-            if m_tok == 1 and lm_lin.uses_dp4a_i8(hidden.dtype):
+            if lm_lin.uses_dp4a_i8(hidden.dtype):
                 if pending_mlp_out is not None:
                     lm_i8, lm_sc, _ = cuda_ext.residual_rmsnorm_fwht_i8(
                         pending_mlp_out,
@@ -1362,6 +1427,7 @@ class FastDecodeRunner:
                     )
                 if (
                     greedy_argmax_only
+                    and m_tok == 1
                     and lm_lin.bias is None
                     and lm_lin.bits in (2, 3, 4)
                     and lm_lin.trellis_depth <= 10
@@ -1744,18 +1810,19 @@ class FastDecodeRunner:
     def _forward_verify_bucket(
         self, verify_ids: list[int], start_pos: int
     ) -> torch.Tensor:
-        """Run M=2..8 speculative verify via bucketed CUDA Graph (M in {2, 4, 8}) when active."""
+        """Run M=2..16 speculative chain verify via bucketed CUDA Graph (M in {2, 4, 8, 16}) when active."""
         m_eff = len(verify_ids)
+        max_b = 16 if isinstance(self.kv_cache, StaticR4KVCache) else 8
         if (
             not self.use_cuda_graph
             or self._pinned_embed_weight is not None
-            or m_eff > 8
-            or (start_pos + 8) > self.max_seq_len
+            or m_eff > max_b
+            or (start_pos + m_eff) > self.max_seq_len
         ):
             verify_t = torch.tensor([verify_ids], dtype=torch.long, device=self.device)
             return self.forward_tokens(verify_t, start_pos=start_pos)
 
-        bucket_m = 2 if m_eff <= 2 else (4 if m_eff <= 4 else 8)
+        bucket_m = 2 if m_eff <= 2 else (4 if m_eff <= 4 else (8 if m_eff <= 8 else 16))
         if (start_pos + bucket_m) > self.max_seq_len:
             verify_t = torch.tensor([verify_ids], dtype=torch.long, device=self.device)
             return self.forward_tokens(verify_t, start_pos=start_pos)
@@ -1772,6 +1839,130 @@ class FastDecodeRunner:
         self._verify_graphs[bucket_m].replay()
         self.kv_cache.seq_len = int(start_pos + bucket_m)
         return self._verify_static_logits[bucket_m][:, :m_eff, :]
+
+    def _capture_verify_tree_graph(self, bucket_m: int, pos: int) -> None:
+        ids_buf = torch.zeros((1, bucket_m), dtype=torch.long, device=self.device)
+        pos_buf = torch.tensor([pos], dtype=torch.long, device=self.device)
+        pos_vec_buf = torch.full((bucket_m,), pos, dtype=torch.long, device=self.device)
+        seq_len_buf = torch.tensor([pos + bucket_m], dtype=torch.long, device=self.device)
+        mask_buf = torch.ones((bucket_m,), dtype=torch.int32, device=self.device)
+
+        side_stream = torch.cuda.Stream(device=self.device)
+        side_stream.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(side_stream):
+            with torch.no_grad():
+                for _ in range(2):
+                    _ = self._forward_m_step_body(
+                        ids_buf,
+                        pos_buf,
+                        pos_vec_buf,
+                        seq_len_buf,
+                        m_tok=bucket_m,
+                        ancestor_mask=mask_buf,
+                    )
+        torch.cuda.current_stream(self.device).wait_stream(side_stream)
+        torch.cuda.synchronize(self.device)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, pool=self._graph_pool):
+            with torch.no_grad():
+                logits, _ = self._forward_m_step_body(
+                    ids_buf,
+                    pos_buf,
+                    pos_vec_buf,
+                    seq_len_buf,
+                    m_tok=bucket_m,
+                    ancestor_mask=mask_buf,
+                )
+
+        self._verify_tree_graphs[bucket_m] = graph
+        self._verify_tree_static_ids[bucket_m] = ids_buf
+        self._verify_tree_static_pos[bucket_m] = pos_buf
+        self._verify_tree_static_pos_vec[bucket_m] = pos_vec_buf
+        self._verify_tree_static_seq_len[bucket_m] = seq_len_buf
+        self._verify_tree_static_mask[bucket_m] = mask_buf
+        self._verify_tree_static_logits[bucket_m] = logits
+
+    def _forward_verify_tree_bucket(
+        self,
+        verify_ids: list[int],
+        start_pos: int,
+        ancestor_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run M=2..16 speculative tree verify via bucketed CUDA Graph (M in {4, 8, 16})."""
+        m_eff = len(verify_ids)
+        bucket_m = 4 if m_eff <= 4 else (8 if m_eff <= 8 else 16)
+        if (
+            not self.use_cuda_graph
+            or self._pinned_embed_weight is not None
+            or not isinstance(self.kv_cache, StaticR4KVCache)
+            or m_eff > 16
+            or (start_pos + bucket_m) > self.max_seq_len
+        ):
+            verify_t = torch.tensor([verify_ids], dtype=torch.long, device=self.device)
+            return self._forward_range(
+                verify_t, start_pos=start_pos, last_only=False, ancestor_mask=ancestor_mask
+            )
+
+        if ancestor_mask.ndim == 1:
+            mask_list = [int(v) for v in ancestor_mask.detach().cpu().tolist()]
+        else:
+            b2d = _ancestor_mask_to_bool_2d(ancestor_mask, m_eff, torch.device("cpu"))
+            mask_list = []
+            for row in b2d.tolist():
+                bits = 0
+                for j, flag in enumerate(row):
+                    if flag:
+                        bits |= 1 << j
+                mask_list.append(bits)
+
+        depths = [max(0, int(b).bit_count() - 1) for b in mask_list]
+        if bucket_m not in self._verify_tree_graphs:
+            self._capture_verify_tree_graph(bucket_m, start_pos)
+
+        pad = bucket_m - m_eff
+        padded_ids = verify_ids + [0] * pad
+        padded_mask = mask_list + [1] * pad
+        max_p = self.max_seq_len - 1
+        padded_pos = [min(max_p, start_pos + d) for d in depths] + [min(max_p, start_pos)] * pad
+
+        self._verify_tree_static_ids[bucket_m].copy_(
+            torch.tensor([padded_ids], dtype=torch.long, device=self.device)
+        )
+        self._verify_tree_static_pos[bucket_m].fill_(int(start_pos))
+        self._verify_tree_static_pos_vec[bucket_m].copy_(
+            torch.tensor(padded_pos, dtype=torch.long, device=self.device)
+        )
+        self._verify_tree_static_seq_len[bucket_m].fill_(int(start_pos + bucket_m))
+        self._verify_tree_static_mask[bucket_m].copy_(
+            torch.tensor(padded_mask, dtype=torch.int32, device=self.device)
+        )
+        self._verify_tree_graphs[bucket_m].replay()
+        self.kv_cache.seq_len = int(start_pos + bucket_m)
+        return self._verify_tree_static_logits[bucket_m][:, :m_eff, :]
+
+    def warmup_verify_graphs(
+        self,
+        buckets: Sequence[int] = (2, 4, 8),
+        *,
+        include_tree: bool = False,
+        tree_buckets: Sequence[int] = (4, 8),
+    ) -> None:
+        """Pre-capture bucketed verify CUDA graphs before latency-sensitive serving."""
+        if not self.use_cuda_graph or self._pinned_embed_weight is not None:
+            return
+        saved_len = int(self.kv_cache.seq_len)
+        warm_pos = max(1, min(saved_len, self.max_seq_len - 16))
+        for b in buckets:
+            bi = int(b)
+            if bi not in self._verify_graphs and (warm_pos + bi) <= self.max_seq_len:
+                self._capture_verify_graph(bi, warm_pos)
+        if include_tree and isinstance(self.kv_cache, StaticR4KVCache):
+            for tb in tree_buckets:
+                tbi = int(tb)
+                if tbi not in self._verify_tree_graphs and (warm_pos + tbi) <= self.max_seq_len:
+                    self._capture_verify_tree_graph(tbi, warm_pos)
+        self.kv_cache.crop(saved_len)
 
     def _load_static_token_id(self, token_id: torch.Tensor | int) -> None:
         if isinstance(token_id, int):
@@ -2122,11 +2313,20 @@ class FastDecodeRunner:
         """EngineStepBackend.verify_tokens: verify M=1..16 chain or tree tokens, returning [1, M, V]."""
         ids_2d = self._normalize_ids_2d(token_ids)
         m_eff = int(ids_2d.shape[1])
-        if ancestor_mask is None and not capture_hidden and self.use_cuda_graph and 2 <= m_eff <= 8:
-            return self._forward_verify_bucket(
-                [int(t) for t in ids_2d[0].detach().cpu().tolist()],
-                start_pos=int(start_pos),
-            )
+        if not capture_hidden and self.use_cuda_graph and 2 <= m_eff <= 16:
+            if ancestor_mask is None:
+                max_b = 16 if isinstance(self.kv_cache, StaticR4KVCache) else 8
+                if m_eff <= max_b:
+                    return self._forward_verify_bucket(
+                        [int(t) for t in ids_2d[0].detach().cpu().tolist()],
+                        start_pos=int(start_pos),
+                    )
+            elif isinstance(self.kv_cache, StaticR4KVCache):
+                return self._forward_verify_tree_bucket(
+                    [int(t) for t in ids_2d[0].detach().cpu().tolist()],
+                    start_pos=int(start_pos),
+                    ancestor_mask=ancestor_mask,
+                )
         return self._forward_range(
             ids_2d,
             start_pos=int(start_pos),
@@ -2870,14 +3070,28 @@ class FastDecodeRunner:
                         draft, _ = active_spec.propose(pending_tok, draft_budget)
 
             if not draft:
+                need_m1_logits = bool(
+                    (not greedy)
+                    or (
+                        is_routed_spec
+                        and getattr(active_spec, "token_recycler", None) is not None
+                        and hasattr(active_spec, "observe_logits")
+                    )
+                )
+                step_logits: torch.Tensor | None = None
                 if need_hidden_tap:
                     step_ids = torch.tensor([[pending_tok]], dtype=torch.long, device=self.device)
                     step_logits = self._forward_range(
                         step_ids, start_pos=cur_pos, last_only=True, capture_hidden=True
                     )
                     next_tok_t = torch.argmax(step_logits[0], dim=-1) if greedy else None
-                else:
+                elif greedy and not need_m1_logits:
                     tok_arg: torch.Tensor | int = (
+                        pending_tok_t if pending_tok_t is not None else pending_tok
+                    )
+                    next_tok_t = self.decode_step_m1_greedy(tok_arg, cur_pos)
+                else:
+                    tok_arg = (
                         pending_tok_t if (greedy and pending_tok_t is not None) else pending_tok
                     )
                     step_logits, next_tok_t = self.decode_step_m1(tok_arg, cur_pos)
@@ -2885,11 +3099,16 @@ class FastDecodeRunner:
                     assert next_tok_t is not None
                     next_tok = int(next_tok_t.item())
                 else:
+                    assert step_logits is not None
                     next_tok = _sample_next_token(step_logits[0], temperature, top_p)
                 if active_spec is not None:
                     spec_m1_steps += 1
                     spec_emitted_decode += 1
-                    if is_routed_spec and hasattr(active_spec, "observe_logits"):
+                    if (
+                        step_logits is not None
+                        and is_routed_spec
+                        and hasattr(active_spec, "observe_logits")
+                    ):
                         active_spec.observe_logits([pending_tok], step_logits)
 
                 if _is_eos(next_tok, eos_id):

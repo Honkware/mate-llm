@@ -6007,11 +6007,30 @@ def lossless_verify_chain(
     accepted: list[int] = []
     path_indices: list[int] = [0]
 
-    if k == 0 or temperature <= 0.0:
+    if k == 0 and temperature > 0.0:
+        bonus = _sample_with_generator(
+            logits[0],
+            temperature=temperature,
+            top_p=top_p,
+            valid_vocab_size=valid_vocab_size,
+            rng=rng,
+        )
+        return LosslessVerifyResult(
+            accepted_tokens=[],
+            next_token=bonus,
+            accepted_path_indices=[0],
+            n_accepted=0,
+            emitted_tokens=[bonus],
+        )
+
+    if temperature <= 0.0:
+        sub = logits[: k + 1]
+        if valid_vocab_size is not None and 0 < int(valid_vocab_size) < vocab_size:
+            sub = sub[:, : int(valid_vocab_size)]
+        argm = torch.argmax(sub.detach(), dim=-1).cpu().tolist()
         for i in range(k):
             d_tok = int(draft_tokens[i])
-            masked_i = _mask_padding_logits(logits[i], valid_vocab_size)
-            target_tok = int(torch.argmax(masked_i.detach().to(torch.float32)).item())
+            target_tok = int(argm[i])
             if d_tok == target_tok:
                 accepted.append(d_tok)
                 path_indices.append(i + 1)
@@ -6024,13 +6043,7 @@ def lossless_verify_chain(
                 n_accepted=len(accepted),
                 emitted_tokens=emitted,
             )
-        bonus = _sample_with_generator(
-            logits[k],
-            temperature=temperature,
-            top_p=top_p,
-            valid_vocab_size=valid_vocab_size,
-            rng=rng,
-        )
+        bonus = int(argm[k])
         emitted = [*accepted, bonus]
         return LosslessVerifyResult(
             accepted_tokens=accepted,
@@ -6570,13 +6583,16 @@ def lossless_verify_tree(
         )
 
     if temperature <= 0.0:
+        sub = logits[: tree.num_nodes]
+        if valid_vocab_size is not None and 0 < int(valid_vocab_size) < int(sub.shape[-1]):
+            sub = sub[:, : int(valid_vocab_size)]
+        argm = torch.argmax(sub.detach(), dim=-1).cpu().tolist()
         cur_node = 0
         accepted: list[int] = []
         path_indices: list[int] = [0]
         while True:
             children = tree.children[cur_node] if cur_node < len(tree.children) else []
-            masked_u = _mask_padding_logits(logits[cur_node], valid_vocab_size)
-            target_tok = int(torch.argmax(masked_u.detach().to(torch.float32)).item())
+            target_tok = int(argm[cur_node])
             matched_child = -1
             for child_idx in children:
                 if int(tree.token_ids[child_idx]) == target_tok:
@@ -8799,7 +8815,7 @@ class TokenRecyclingSpeculator:
         if k_eff <= 0:
             return
         with torch.no_grad():
-            top_idx = torch.topk(sub.detach().to(torch.float32), k=k_eff, dim=-1).indices
+            top_idx = torch.topk(sub.detach(), k=k_eff, dim=-1).indices
             rows = top_idx.cpu().tolist()
         for i in range(n_rows):
             tok_i = int(prev_tokens[i])
