@@ -2,9 +2,9 @@
 from std.atomic import Atomic, Ordering
 from std.ffi import external_call
 from std.math import exp, round, sqrt
-from std.memory import Allocation, Alignment, Layout, Pointer, alloc, dealloc, stack_allocation
+from std.memory import Allocation, Alignment, Layout, Pointer, alloc, bitcast, dealloc, stack_allocation
 from std.sys import llvm_intrinsic
-from std.sys.info import CompilationTarget, num_physical_cores
+from std.sys.info import CompilationTarget, num_physical_cores, size_of
 from hadamard import fwht_block_inplace
 
 
@@ -1180,3 +1180,493 @@ def cpu_fused_qk_norm_rope_r4_pack[
                 v_scales.unsafe_offset(slot * n_groups),
                 padded_dim,
             )
+
+
+comptime ASYNC_JOB_IDLE: Int32 = 0
+comptime ASYNC_JOB_READY: Int32 = 1
+comptime ASYNC_JOB_RUNNING: Int32 = 2
+comptime ASYNC_JOB_DONE: Int32 = 3
+comptime ASYNC_RING_CAP: Int = 64
+comptime ASYNC_RING_MASK: Int = ASYNC_RING_CAP - 1
+comptime _AsyncJobFn = def(Int) abi("C") thin -> Int32
+
+
+@fieldwise_init
+struct AsyncJobDescriptor(Copyable, Movable):
+    """Cache-line-aligned (64-byte) lock-free ring descriptor."""
+
+    var state: Int32
+    var status: Int32
+    var seq: Int64
+    var fn_ptr: _AsyncJobFn
+    var ctx_addr: Int
+    var pool_ptr: Int
+    var aux0: Int64
+    var aux1: Int64
+    var aux2: Int64
+
+
+@fieldwise_init
+struct _AsyncRingMeta(Copyable, Movable):
+    var ring_addr: Int
+    var cap: Int
+    var mask: Int
+    var n_workers: Int
+
+
+def _nop_async_fn(ctx_addr: Int) abi("C") -> Int32:
+    _ = ctx_addr
+    return Int32(0)
+
+
+def _async_ring_worker_main(arg_addr: Int) abi("C") -> Int:
+    var arg_ptr = Pointer[_WorkerArg, ImmutAnyOrigin](unsafe_from_address=arg_addr)
+    var state_addr = arg_ptr[].state_addr
+    var write_ptr = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=state_addr)
+    var read_ptr = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=state_addr + 64)
+    var shut_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=state_addr + 128)
+    var meta_ptr = Pointer[_AsyncRingMeta, ImmutAnyOrigin](unsafe_from_address=state_addr + 192)
+
+    var ring_addr = meta_ptr[].ring_addr
+    var mask = Int64(meta_ptr[].mask)
+    var single_worker = meta_ptr[].n_workers == 1
+    var spins = 0
+
+    while True:
+        var r = read_ptr[].load[ordering=Ordering.ACQUIRE]()
+        var w = write_ptr[].load[ordering=Ordering.ACQUIRE]()
+        if r >= w:
+            if shut_ptr[].load[ordering=Ordering.ACQUIRE]() != Int32(0):
+                break
+            if spins < 8192:
+                _cpu_pause()
+                spins += 1
+            elif spins < 8704:
+                _ = external_call["sched_yield", Int32]()
+                spins += 1
+            else:
+                _ = external_call["usleep", Int32](UInt32(20))
+            continue
+
+        var claimed = False
+        if single_worker:
+            read_ptr[].store[ordering=Ordering.RELEASE](r + Int64(1))
+            claimed = True
+        else:
+            var expected = r
+            claimed = read_ptr[].compare_exchange(expected, r + Int64(1))
+
+        if not claimed:
+            _cpu_pause()
+            continue
+
+        spins = 0
+        var job_id = r + Int64(1)
+        var slot_addr = ring_addr + Int(r & mask) * CACHE_LINE_BYTES
+        var state_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=slot_addr)
+        var seq_ptr = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=slot_addr + 8)
+
+        var ready_spins = 0
+        while True:
+            var st = state_ptr[].load[ordering=Ordering.ACQUIRE]()
+            if st == ASYNC_JOB_READY and seq_ptr[].load[ordering=Ordering.ACQUIRE]() == job_id:
+                break
+            if ready_spins < 4096:
+                _cpu_pause()
+                ready_spins += 1
+            else:
+                _ = external_call["sched_yield", Int32]()
+
+        state_ptr[].store[ordering=Ordering.RELEASE](ASYNC_JOB_RUNNING)
+        var desc_ptr = Pointer[AsyncJobDescriptor, MutAnyOrigin](unsafe_from_address=slot_addr)
+        var f = desc_ptr[].fn_ptr
+        var ctx = desc_ptr[].ctx_addr
+        var rc = f(ctx)
+        desc_ptr[].status = rc
+        state_ptr[].store[ordering=Ordering.RELEASE](ASYNC_JOB_DONE)
+
+    return 0
+
+
+struct AsyncSpinPool(Movable):
+    """Zero-GIL persistent POSIX spin-pool backed by a 64B-aligned lock-free job ring."""
+
+    var num_workers: Int
+    var ring_cap: Int
+    var _mask: Int
+    var _closed: Bool
+    var _state_alloc: Allocation[UInt8, alignment=ALIGN_64]
+    var _ring_alloc: Allocation[UInt8, alignment=ALIGN_64]
+    var _tids_alloc: Allocation[UInt64, alignment=ALIGN_64]
+
+    def __init__(out self, num_workers: Int = 1, ring_cap: Int = ASYNC_RING_CAP):
+        var nw = num_workers if num_workers >= 1 else 1
+        if nw > 32:
+            nw = 32
+        var cap = 16
+        while cap < ring_cap and cap < 1024:
+            cap <<= 1
+        self.num_workers = nw
+        self.ring_cap = cap
+        self._mask = cap - 1
+        self._closed = False
+
+        # Cache-line isolated control block: write_seq(0), read_seq(64), shut(128), meta(192), worker_args(256+).
+        var state_bytes = _align64(256 + nw * 16)
+        self._state_alloc = alloc(Layout[UInt8, alignment=ALIGN_64](count=state_bytes))
+        self._ring_alloc = alloc(Layout[UInt8, alignment=ALIGN_64](count=cap * CACHE_LINE_BYTES))
+        self._tids_alloc = alloc(Layout[UInt64, alignment=ALIGN_64](count=nw))
+
+        var state_base = self._state_alloc.unsafe_ptr()
+        for i in range(state_bytes):
+            state_base.unsafe_store(i, UInt8(0))
+
+        var ring_base = self._ring_alloc.unsafe_ptr()
+        for i in range(cap * CACHE_LINE_BYTES):
+            ring_base.unsafe_store(i, UInt8(0))
+
+        var ring_addr = Int(ring_base)
+        for s in range(cap):
+            var dp = Pointer[AsyncJobDescriptor, MutAnyOrigin](
+                unsafe_from_address=ring_addr + s * CACHE_LINE_BYTES
+            )
+            dp[] = AsyncJobDescriptor(
+                ASYNC_JOB_IDLE,
+                Int32(0),
+                Int64(0),
+                _nop_async_fn,
+                0,
+                0,
+                Int64(0),
+                Int64(0),
+                Int64(0),
+            )
+
+        var state_addr = Int(state_base)
+        var write_ptr = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=state_addr)
+        var read_ptr = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=state_addr + 64)
+        var shut_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=state_addr + 128)
+        var meta_ptr = Pointer[_AsyncRingMeta, MutAnyOrigin](unsafe_from_address=state_addr + 192)
+        write_ptr[].store[ordering=Ordering.RELAXED](Int64(0))
+        read_ptr[].store[ordering=Ordering.RELAXED](Int64(0))
+        shut_ptr[].store[ordering=Ordering.RELAXED](Int32(0))
+        meta_ptr[] = _AsyncRingMeta(ring_addr, cap, self._mask, nw)
+
+        var start_fn: _PthreadStartFn = _async_ring_worker_main
+        var tids_ptr = self._tids_alloc.unsafe_ptr()
+        for w in range(nw):
+            var arg_addr = state_addr + 256 + w * 16
+            var arg_ptr = Pointer[_WorkerArg, MutAnyOrigin](unsafe_from_address=arg_addr)
+            arg_ptr[] = _WorkerArg(state_addr, w)
+            _ = external_call["pthread_create", Int32](
+                tids_ptr.unsafe_offset(w),
+                0,
+                start_fn,
+                arg_addr,
+            )
+
+    def close(mut self):
+        if self._closed:
+            return
+        self._closed = True
+        var state_addr = Int(self._state_alloc.unsafe_ptr())
+        var shut_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=state_addr + 128)
+        shut_ptr[].store[ordering=Ordering.RELEASE](Int32(1))
+        var tids_ptr = self._tids_alloc.unsafe_ptr()
+        var retval = Int(0)
+        for w in range(self.num_workers):
+            _ = external_call["pthread_join", Int32](
+                tids_ptr.unsafe_load(w),
+                Pointer(to=retval),
+            )
+
+    def __deinit__(deinit self):
+        self.close()
+        dealloc(self._tids_alloc^)
+        dealloc(self._ring_alloc^)
+        dealloc(self._state_alloc^)
+
+    def reserve_slot(mut self) -> Tuple[Int64, Int]:
+        """Reserve the next lock-free ring ticket and wait until its 64B slot is IDLE."""
+        if self._closed:
+            return (Int64(-1), -1)
+        var state_addr = Int(self._state_alloc.unsafe_ptr())
+        var write_ptr = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=state_addr)
+        var ticket = write_ptr[].fetch_add(Int64(1))
+        var job_id = ticket + Int64(1)
+        var slot_idx = Int(ticket & Int64(self._mask))
+        var slot_addr = Int(self._ring_alloc.unsafe_ptr()) + slot_idx * CACHE_LINE_BYTES
+        var state_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=slot_addr)
+
+        var spins = 0
+        while state_ptr[].load[ordering=Ordering.ACQUIRE]() != ASYNC_JOB_IDLE:
+            if spins < 2048:
+                _cpu_pause()
+                spins += 1
+            else:
+                _ = external_call["sched_yield", Int32]()
+
+        return (job_id, slot_idx)
+
+    def publish_slot(
+        mut self,
+        slot_idx: Int,
+        job_id: Int64,
+        fn_ptr: _AsyncJobFn,
+        ctx_addr: Int,
+        pool_ptr: Int = 0,
+        aux0: Int64 = Int64(0),
+        aux1: Int64 = Int64(0),
+        aux2: Int64 = Int64(0),
+    ):
+        """Populate descriptor fields and release-publish the slot to worker threads."""
+        var slot_addr = Int(self._ring_alloc.unsafe_ptr()) + slot_idx * CACHE_LINE_BYTES
+        var desc_ptr = Pointer[AsyncJobDescriptor, MutAnyOrigin](unsafe_from_address=slot_addr)
+        var state_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=slot_addr)
+        var seq_ptr = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=slot_addr + 8)
+        desc_ptr[].status = Int32(0)
+        desc_ptr[].fn_ptr = fn_ptr
+        desc_ptr[].ctx_addr = ctx_addr
+        desc_ptr[].pool_ptr = pool_ptr
+        desc_ptr[].aux0 = aux0
+        desc_ptr[].aux1 = aux1
+        desc_ptr[].aux2 = aux2
+        seq_ptr[].store[ordering=Ordering.RELAXED](job_id)
+        state_ptr[].store[ordering=Ordering.RELEASE](ASYNC_JOB_READY)
+
+    def submit(
+        mut self,
+        fn_ptr: _AsyncJobFn,
+        ctx_addr: Int,
+        pool_ptr: Int = 0,
+        aux0: Int64 = Int64(0),
+        aux1: Int64 = Int64(0),
+        aux2: Int64 = Int64(0),
+    ) -> Int64:
+        """Non-blocking lock-free submission returning monotonic job_id > 0."""
+        var res = self.reserve_slot()
+        var job_id = res[0]
+        var slot_idx = res[1]
+        if job_id <= Int64(0) or slot_idx < 0:
+            return Int64(-1)
+        self.publish_slot(slot_idx, job_id, fn_ptr, ctx_addr, pool_ptr, aux0, aux1, aux2)
+        return job_id
+
+    def poll(self, job_id: Int64) -> Int32:
+        """Non-blocking status check for job_id, or -1 if invalid or retired."""
+        if job_id <= Int64(0):
+            return Int32(-1)
+        var slot_idx = Int((job_id - Int64(1)) & Int64(self._mask))
+        var slot_addr = Int(self._ring_alloc.unsafe_ptr()) + slot_idx * CACHE_LINE_BYTES
+        var state_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=slot_addr)
+        var seq_ptr = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=slot_addr + 8)
+        if seq_ptr[].load[ordering=Ordering.ACQUIRE]() != job_id:
+            return Int32(-1)
+        return state_ptr[].load[ordering=Ordering.ACQUIRE]()
+
+    def wait(mut self, job_id: Int64) -> Int32:
+        """Hybrid spin-then-yield wait for job_id completion, retiring its ring slot."""
+        if job_id == Int64(0):
+            return Int32(0)
+        if job_id < Int64(0):
+            return Int32(job_id)
+        var slot_idx = Int((job_id - Int64(1)) & Int64(self._mask))
+        var slot_addr = Int(self._ring_alloc.unsafe_ptr()) + slot_idx * CACHE_LINE_BYTES
+        var state_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=slot_addr)
+        var seq_ptr = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=slot_addr + 8)
+        if seq_ptr[].load[ordering=Ordering.ACQUIRE]() != job_id:
+            return Int32(-1)
+
+        var spins = 0
+        while state_ptr[].load[ordering=Ordering.ACQUIRE]() != ASYNC_JOB_DONE:
+            if spins < 1024:
+                _cpu_pause()
+                spins += 1
+            else:
+                _ = external_call["sched_yield", Int32]()
+
+        var desc_ptr = Pointer[AsyncJobDescriptor, MutAnyOrigin](unsafe_from_address=slot_addr)
+        var rc = desc_ptr[].status
+        seq_ptr[].store[ordering=Ordering.RELAXED](Int64(0))
+        state_ptr[].store[ordering=Ordering.RELEASE](ASYNC_JOB_IDLE)
+        return rc
+
+
+def async_job_descriptor_nbytes() -> Int:
+    """Return byte size of AsyncJobDescriptor (64 bytes, one cache line)."""
+    return size_of[AsyncJobDescriptor]()
+
+
+def async_spin_pool_create(num_workers: Int = 1, ring_cap: Int = ASYNC_RING_CAP) -> Int:
+    """Allocate and start a persistent AsyncSpinPool, returning its opaque pointer."""
+    var addr = external_call["malloc", Int](size_of[AsyncSpinPool]())
+    if addr == 0:
+        return 0
+    var ptr = Pointer[AsyncSpinPool, MutAnyOrigin](unsafe_from_address=addr)
+    ptr.unsafe_write(AsyncSpinPool(num_workers, ring_cap))
+    return addr
+
+
+def async_spin_pool_destroy(pool_addr: Int):
+    """Gracefully join workers and release an AsyncSpinPool created by async_spin_pool_create."""
+    if pool_addr == 0:
+        return
+    var ptr = Pointer[AsyncSpinPool, MutAnyOrigin](unsafe_from_address=pool_addr)
+    ptr.unsafe_deinit_pointee()
+    _ = external_call["free", NoneType](pool_addr)
+
+
+@always_inline
+def _suffix_propose_z_core[m_z: MutOrigin](
+    history_ptr: Pointer[Int32, ImmutAnyOrigin],
+    n: Int,
+    max_d: Int,
+    z_buf: Pointer[Int32, m_z],
+    out_draft_ptr: Pointer[Int32, MutAnyOrigin],
+) -> Int:
+    var last_tok = history_ptr.unsafe_load(n - 1)
+    var v_last = SIMD[DType.int32, 8](last_tok)
+    var v_zero = SIMD[DType.int32, 8](0)
+
+    z_buf.unsafe_store(0, Int32(0))
+    var l = 0
+    var r = 0
+    var best_len = 0
+    var best_avail = 0
+    var best_pos = -1
+
+    var i = 1
+    while i < n:
+        if i >= r and i + 8 <= n:
+            var chunk = history_ptr.unsafe_load[width=8](n - 8 - i)
+            if not chunk.eq(v_last).reduce_or():
+                z_buf.unsafe_store[width=8](i, v_zero)
+                i += 8
+                continue
+
+        var zi = 0
+        if i < r:
+            var rem = r - i
+            var prev_z = Int(z_buf.unsafe_load(i - l))
+            zi = prev_z if prev_z < rem else rem
+
+        while (
+            i + zi < n
+            and history_ptr.unsafe_load(n - 1 - zi)
+            == history_ptr.unsafe_load(n - 1 - (i + zi))
+        ):
+            zi += 1
+
+        z_buf.unsafe_store(i, Int32(zi))
+        if i + zi > r:
+            l = i
+            r = i + zi
+
+        if zi > 0:
+            var avail = i if i < max_d else max_d
+            if zi > best_len or (zi == best_len and best_avail < max_d and avail > best_avail):
+                best_len = zi
+                best_avail = avail
+                best_pos = n - 1 - i
+        i += 1
+
+    if best_pos < 0 or best_avail <= 0:
+        return 0
+    for k in range(best_avail):
+        out_draft_ptr.unsafe_store(k, history_ptr.unsafe_load(best_pos + 1 + k))
+    return best_avail
+
+
+def cpu_suffix_propose(
+    history_ptr: Pointer[Int32, ImmutAnyOrigin],
+    history_len: Int32,
+    max_draft: Int32,
+    out_draft_ptr: Pointer[Int32, MutAnyOrigin],
+    out_len_ptr: Pointer[Int32, MutAnyOrigin],
+) -> Int32:
+    """Exact O(L) SIMD-accelerated longest-suffix match returning up to max_draft tokens."""
+    if Int(out_len_ptr) == 0:
+        return Int32(-2)
+    out_len_ptr.unsafe_store(0, Int32(0))
+    var n = Int(history_len)
+    var max_d = Int(max_draft)
+    if n < 0 or max_d < 0:
+        return Int32(-1)
+    if n < 2 or max_d == 0:
+        return Int32(0)
+    if Int(history_ptr) == 0 or Int(out_draft_ptr) == 0:
+        return Int32(-2)
+
+    var produced = 0
+    if n <= 4096:
+        var z_stack = stack_allocation[4096, Int32]()
+        produced = _suffix_propose_z_core(history_ptr, n, max_d, z_stack, out_draft_ptr)
+    else:
+        var z_alloc = alloc(Layout[Int32, alignment=ALIGN_64](count=n))
+        produced = _suffix_propose_z_core(
+            history_ptr, n, max_d, z_alloc.unsafe_ptr(), out_draft_ptr
+        )
+        dealloc(z_alloc^)
+
+    out_len_ptr.unsafe_store(0, Int32(produced))
+    return Int32(0)
+
+
+def cpu_fsm_mask_logits(
+    logits_ptr: Pointer[Float32, MutAnyOrigin],
+    vocab_size: Int32,
+    allowed_bitset_ptr: Pointer[UInt8, ImmutAnyOrigin],
+) -> Int32:
+    """SIMD-vectorized bitmask logit masking setting disallowed tokens to -inf."""
+    var v = Int(vocab_size)
+    if v < 0:
+        return Int32(-1)
+    if v == 0:
+        return Int32(0)
+    if Int(logits_ptr) == 0 or Int(allowed_bitset_ptr) == 0:
+        return Int32(-2)
+
+    var neg_inf = bitcast[DType.float32](UInt32(0xFF800000))
+    var neg_inf_8 = SIMD[DType.float32, 8](neg_inf)
+    comptime BIT_MASK_8 = SIMD[DType.uint8, 8](1, 2, 4, 8, 16, 32, 64, 128)
+    comptime ZERO_U8 = SIMD[DType.uint8, 8](0)
+
+    var t = 0
+    while t + 64 <= v:
+        var b8 = allowed_bitset_ptr.unsafe_load[width=8](t >> 3)
+        var word = bitcast[DType.uint64, 1](b8)[0]
+        if word == UInt64(0):
+            comptime for k in range(8):
+                logits_ptr.unsafe_store[width=8](t + k * 8, neg_inf_8)
+        elif word != UInt64(0xFFFFFFFFFFFFFFFF):
+            comptime for k in range(8):
+                var bk = b8[k]
+                if bk == UInt8(0):
+                    logits_ptr.unsafe_store[width=8](t + k * 8, neg_inf_8)
+                elif bk != UInt8(0xFF):
+                    var allow = (SIMD[DType.uint8, 8](bk) & BIT_MASK_8).ne(ZERO_U8)
+                    var cur = logits_ptr.unsafe_load[width=8](t + k * 8)
+                    logits_ptr.unsafe_store[width=8](t + k * 8, allow.select(cur, neg_inf_8))
+        t += 64
+
+    while t + 8 <= v:
+        var bk = allowed_bitset_ptr.unsafe_load(t >> 3)
+        if bk == UInt8(0):
+            logits_ptr.unsafe_store[width=8](t, neg_inf_8)
+        elif bk != UInt8(0xFF):
+            var allow = (SIMD[DType.uint8, 8](bk) & BIT_MASK_8).ne(ZERO_U8)
+            var cur = logits_ptr.unsafe_load[width=8](t)
+            logits_ptr.unsafe_store[width=8](t, allow.select(cur, neg_inf_8))
+        t += 8
+
+    if t < v:
+        var bk = allowed_bitset_ptr.unsafe_load(t >> 3)
+        var bit = 0
+        while t < v:
+            if ((bk >> UInt8(bit)) & UInt8(1)) == UInt8(0):
+                logits_ptr.unsafe_store(t, neg_inf)
+            t += 1
+            bit += 1
+
+    return Int32(0)
+

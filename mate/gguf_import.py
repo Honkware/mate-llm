@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import io
 import math
+import re
 import struct
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -974,6 +976,428 @@ def write_minimal_gguf(
     return out_path
 
 
+FRONTIER_GGUF_ARCHITECTURES: tuple[str, ...] = (
+    "inkling2_loop",
+    "qwen38_flash_next",
+    "hy4_flash",
+)
+
+_BLK_RE = re.compile(r"^blk\.(\d+)\.(.+)$")
+_EXPERT_IDX_RE = re.compile(r"^ffn_(gate|up|down)\.(\d+)\.(weight|bias)$")
+_LOOP_CTRL_RE = re.compile(
+    r"^(?:loop_ctrl\.(\d+)\.([a-z0-9_]+)|ctrl_(\d+)_([a-z0-9_]+)|pass(\d+)_ctrl\.([a-z0-9_]+))\.(.+)$"
+)
+_ENGRAM_LAYER_RE = re.compile(r"^engram\.(?:table|embd)\.(\d+)\.(weight|bias)$")
+_DRAFTER_BLK_RE = re.compile(r"^(mtp|dspark|dfly2)\.(?:blk\.|layers\.)?(\d+)\.(.+)$")
+
+_ARCH_PRESERVED_KEYWORDS: tuple[str, ...] = (
+    "loop_controllers",
+    "loop_ctrl",
+    "ctrl_",
+    "block_attn_res",
+    "block_res_",
+    "dyn_conv4",
+    "attn_conv_",
+    "rel_bias",
+    "attn_rel_",
+    "sink_logit",
+    "attn_sink",
+    "ple.table",
+    "ple_embd",
+    "per_layer_embd",
+    "ngram_embd",
+    "engram.table",
+    "engram_table",
+    "engram_embd",
+    "ihc.mix",
+    "ihc_mix",
+    "ihc_alpha",
+    "gr_mix",
+)
+
+_COMMON_BLK_SUFFIX_MAP: dict[str, str] = {
+    "attn_norm.weight": "input_layernorm.weight",
+    "attn_norm.bias": "input_layernorm.bias",
+    "ffn_norm.weight": "post_attention_layernorm.weight",
+    "ffn_norm.bias": "post_attention_layernorm.bias",
+    "post_attention_norm.weight": "post_attention_layernorm.weight",
+    "attn_q.weight": "self_attn.q_proj.weight",
+    "attn_q.bias": "self_attn.q_proj.bias",
+    "attn_k.weight": "self_attn.k_proj.weight",
+    "attn_k.bias": "self_attn.k_proj.bias",
+    "attn_v.weight": "self_attn.v_proj.weight",
+    "attn_v.bias": "self_attn.v_proj.bias",
+    "attn_output.weight": "self_attn.o_proj.weight",
+    "attn_output.bias": "self_attn.o_proj.bias",
+    "attn_q_norm.weight": "self_attn.q_norm.weight",
+    "attn_k_norm.weight": "self_attn.k_norm.weight",
+    "attn_v_norm.weight": "self_attn.v_norm.weight",
+    "ffn_gate.weight": "mlp.gate_proj.weight",
+    "ffn_up.weight": "mlp.up_proj.weight",
+    "ffn_down.weight": "mlp.down_proj.weight",
+    "ffn_gate_inp.weight": "mlp.gate.weight",
+    "ffn_gate_inp.bias": "mlp.gate.bias",
+    "exp_probs_b.bias": "mlp.gate.bias",
+    "ffn_gate_exps.weight": "mlp.experts.gate_proj.weight",
+    "ffn_up_exps.weight": "mlp.experts.up_proj.weight",
+    "ffn_down_exps.weight": "mlp.experts.down_proj.weight",
+    "ffn_gate_shexp.weight": "mlp.shared_expert.gate_proj.weight",
+    "ffn_up_shexp.weight": "mlp.shared_expert.up_proj.weight",
+    "ffn_down_shexp.weight": "mlp.shared_expert.down_proj.weight",
+    "ffn_gate_inp_shexp.weight": "mlp.shared_expert_gate.weight",
+}
+
+_INKLING_BLK_SUFFIX_MAP: dict[str, str] = {
+    "attn_gate.weight": "self_attn.o_gate_proj.weight",
+    "attn_o_gate.weight": "self_attn.o_gate_proj.weight",
+    "attn_sink": "self_attn.sink_logit",
+    "attn_sink.weight": "self_attn.sink_logit",
+    "attn_sinks": "self_attn.sink_logit",
+    "attn_rel_bias.weight": "self_attn.rel_bias.weight",
+    "attn_rel_q.weight": "self_attn.rel_bias.q_proj.weight",
+    "attn_rel_k.weight": "self_attn.rel_bias.k_proj.weight",
+    "attn_rel_pos.weight": "self_attn.rel_bias.pos_table.weight",
+    "attn_conv_k.weight": "self_attn.dyn_conv4.k_weight",
+    "dyn_conv4_k.weight": "self_attn.dyn_conv4.k_weight",
+    "attn_conv_v.weight": "self_attn.dyn_conv4.v_weight",
+    "dyn_conv4_v.weight": "self_attn.dyn_conv4.v_weight",
+    "attn_conv_res.weight": "self_attn.dyn_conv4.res_weight",
+    "dyn_conv4_res.weight": "self_attn.dyn_conv4.res_weight",
+    "attn_conv_taps.weight": "self_attn.dyn_conv4.taps_proj.weight",
+    "dyn_conv4_taps.weight": "self_attn.dyn_conv4.taps_proj.weight",
+    "block_attn_res.weight": "block_attn_res.query_weight",
+    "block_res_q.weight": "block_attn_res.query_weight",
+    "block_attn_res_norm.weight": "block_attn_res.norm.weight",
+    "block_res_norm.weight": "block_attn_res.norm.weight",
+    "ctrl_f_down.weight": "loop_controllers.ctrl_f_down.weight",
+    "ctrl_f_up.weight": "loop_controllers.ctrl_f_up.weight",
+    "ctrl_g_down.weight": "loop_controllers.ctrl_g_down.weight",
+    "ctrl_g_up.weight": "loop_controllers.ctrl_g_up.weight",
+}
+
+_QWEN38_BLK_SUFFIX_MAP: dict[str, str] = {
+    "ssm_in.weight": "linear_attn.in_proj_qkv.weight",
+    "attn_qkv.weight": "linear_attn.in_proj_qkv.weight",
+    "ssm_z.weight": "linear_attn.in_proj_z.weight",
+    "attn_gate.weight": "linear_attn.in_proj_z.weight",
+    "ssm_a": "linear_attn.A_log",
+    "ssm_a.weight": "linear_attn.A_log",
+    "ssm_alpha.weight": "linear_attn.in_proj_a.weight",
+    "ssm_beta.weight": "linear_attn.in_proj_b.weight",
+    "ssm_dt.bias": "linear_attn.dt_bias",
+    "ssm_conv1d.weight": "linear_attn.conv1d.weight",
+    "ssm_norm.weight": "linear_attn.norm.weight",
+    "ssm_out.weight": "linear_attn.out_proj.weight",
+    "qsa_idx_q.weight": "self_attn.indexer.q_proj.weight",
+    "indexer_q.weight": "self_attn.indexer.q_proj.weight",
+    "qsa_idx_k.weight": "self_attn.indexer.k_proj.weight",
+    "indexer_k.weight": "self_attn.indexer.k_proj.weight",
+    "qsa_idx_w.weight": "self_attn.indexer.weights_proj.weight",
+    "indexer_w.weight": "self_attn.indexer.weights_proj.weight",
+    "gr_mix.weight": "hyper_res.mix_proj.weight",
+    "hyper_res.mix.weight": "hyper_res.mix_proj.weight",
+    "gr_down.weight": "hyper_res.down_proj.weight",
+    "gr_up.weight": "hyper_res.up_proj.weight",
+    "ple_embd.weight": "ple.table.weight",
+    "ple_table.weight": "ple.table.weight",
+    "ple_conv1d.weight": "ple.conv1d.weight",
+    "ple_proj.weight": "ple.proj.weight",
+}
+
+_HY4_BLK_SUFFIX_MAP: dict[str, str] = {
+    "ihc_mix.weight": "ihc.mix.weight",
+    "ihc_alpha.weight": "ihc.mix.weight",
+    "ihc_pre.weight": "ihc.pre_proj.weight",
+    "ihc_post.weight": "ihc.post_proj.weight",
+    "ihc_norm.weight": "ihc.norm.weight",
+    "attn_q_a.weight": "self_attn.q_a_proj.weight",
+    "attn_q_a_norm.weight": "self_attn.q_a_layernorm.weight",
+    "attn_q_b.weight": "self_attn.q_b_proj.weight",
+    "attn_kv_a_mqa.weight": "self_attn.kv_a_proj_with_mqa.weight",
+    "attn_kv_a.weight": "self_attn.kv_a_proj_with_mqa.weight",
+    "attn_kv_a_norm.weight": "self_attn.kv_a_layernorm.weight",
+    "attn_kv_b.weight": "self_attn.kv_b_proj.weight",
+    "attn_gate.weight": "self_attn.gate_proj.weight",
+    "index_pool_q.weight": "self_attn.index_pool.q_proj.weight",
+    "idxpool_q.weight": "self_attn.index_pool.q_proj.weight",
+    "index_pool_k.weight": "self_attn.index_pool.k_proj.weight",
+    "idxpool_k.weight": "self_attn.index_pool.k_proj.weight",
+    "index_pool_w.weight": "self_attn.index_pool.weights_proj.weight",
+    "idxpool_w.weight": "self_attn.index_pool.weights_proj.weight",
+    "ffn_latent_down.weight": "mlp.latent_down_proj.weight",
+    "moe_latent_in.weight": "mlp.latent_down_proj.weight",
+    "ffn_latent_up.weight": "mlp.latent_up_proj.weight",
+    "moe_latent_out.weight": "mlp.latent_up_proj.weight",
+    "engram_table.weight": "engram.table.weight",
+    "engram_embd.weight": "engram.table.weight",
+    "engram_proj.weight": "engram.proj.weight",
+    "engram_gate.weight": "engram.gate.weight",
+}
+
+_ROOT_TENSOR_MAP: dict[str, str] = {
+    "token_embd.weight": "model.embed_tokens.weight",
+    "output_norm.weight": "model.norm.weight",
+    "output_norm.bias": "model.norm.bias",
+    "output.weight": "lm_head.weight",
+    "ple.table.weight": "model.ple.table.weight",
+    "per_layer_embd.weight": "model.ple.table.weight",
+    "ngram_embd.weight": "model.ple.table.weight",
+    "ple.conv1d.weight": "model.ple.conv1d.weight",
+    "ple_conv1d.weight": "model.ple.conv1d.weight",
+    "ple.proj.weight": "model.ple.proj.weight",
+    "ple_proj.weight": "model.ple.proj.weight",
+    "engram.table.weight": "model.engram.table.weight",
+    "engram_embd.weight": "model.engram.table.weight",
+}
+
+
+def detect_gguf_architecture(
+    metadata: Mapping[str, object],
+    tensor_names: Iterable[str] | None = None,
+) -> str:
+    """Identify GGUF model architecture, recognizing frontier looped/hybrid/engram models."""
+    raw_arch = str(metadata.get("general.architecture", "") or "").strip().lower()
+    raw_name = str(metadata.get("general.name", "") or "").strip().lower()
+
+    if raw_arch in (
+        "inkling2_loop",
+        "inkling2",
+        "inkling",
+        "inkling2moe",
+        "inkling_loop",
+        "inkling2_mini",
+    ) or "inkling" in raw_arch:
+        return "inkling2_loop"
+
+    if raw_arch in (
+        "qwen38_flash_next",
+        "qwen38_next",
+        "qwen38moe",
+        "qwen3_8_flash_next",
+        "qwen3next",
+        "qwen3_next",
+    ) or (
+        ("qwen38" in raw_arch or "qwen3.8" in raw_arch)
+        and any(tok in raw_arch for tok in ("flash", "next", "moe"))
+    ):
+        return "qwen38_flash_next"
+
+    if raw_arch in (
+        "hy4_flash",
+        "hy4",
+        "hy4moe",
+        "hunyuan4_flash",
+        "hunyuan4",
+        "hunyuan4moe",
+    ) or "hy4" in raw_arch or "hunyuan4" in raw_arch:
+        return "hy4_flash"
+
+    if "inkling-2" in raw_name or "inkling2" in raw_name:
+        return "inkling2_loop"
+    if (
+        "qwen3.8-flash-next" in raw_name
+        or "qwen38-flash-next" in raw_name
+        or "qwen38_flash_next" in raw_name
+    ):
+        return "qwen38_flash_next"
+    if "hy4-flash" in raw_name or "hy4_flash" in raw_name or "hunyuan4-flash" in raw_name:
+        return "hy4_flash"
+
+    meta_keys_low = [str(k).lower() for k in metadata.keys()]
+    if any(
+        k.startswith(("inkling2.", "inkling2_loop."))
+        or ".loop.num_passes" in k
+        or ".loop.core_start" in k
+        for k in meta_keys_low
+    ):
+        return "inkling2_loop"
+    if any(
+        k.startswith(("qwen38_flash_next.", "qwen38.")) for k in meta_keys_low
+    ) or (any(".qsa." in k for k in meta_keys_low) and any(".ple." in k for k in meta_keys_low)):
+        return "qwen38_flash_next"
+    if any(
+        k.startswith(("hy4_flash.", "hy4.")) for k in meta_keys_low
+    ) or (any(".ihc." in k for k in meta_keys_low) and any(".engram." in k for k in meta_keys_low)):
+        return "hy4_flash"
+
+    if tensor_names is not None:
+        names_low = [str(n).lower() for n in tensor_names]
+        has_inkling_rel = any(
+            m in n for n in names_low for m in ("attn_rel_bias", "attn_rel_q", "rel_bias")
+        )
+        has_inkling_ctrl = any(
+            m in n
+            for n in names_low
+            for m in ("block_attn_res", "block_res_q", "loop_ctrl", "ctrl_f_down", "dyn_conv4")
+        )
+        if has_inkling_rel or has_inkling_ctrl:
+            return "inkling2_loop"
+
+        has_gdn = any(
+            m in n for n in names_low for m in ("ssm_in", "ssm_conv1d", "linear_attn.in_proj_qkv")
+        )
+        has_qsa_or_ple = any(
+            m in n
+            for n in names_low
+            for m in ("qsa_idx_", "indexer_q", "ple_embd", "ple.table", "per_layer_embd", "gr_mix")
+        )
+        if has_gdn and has_qsa_or_ple:
+            return "qwen38_flash_next"
+
+        has_ihc = any(
+            m in n for n in names_low for m in ("ihc_mix", "ihc_alpha", "ihc_pre", "ihc.mix")
+        )
+        has_engram = any("engram" in n for n in names_low)
+        has_mla_or_latent = any(
+            m in n
+            for n in names_low
+            for m in ("index_pool", "idxpool_", "ffn_latent_down", "moe_latent_in")
+        )
+        if has_ihc or (has_engram and has_mla_or_latent):
+            return "hy4_flash"
+
+    return raw_arch or "unknown"
+
+
+def _meta_lookup(metadata: Mapping[str, object], suffixes: tuple[str, ...], default: object) -> object:
+    for suffix in suffixes:
+        if suffix in metadata:
+            return metadata[suffix]
+    for k, v in metadata.items():
+        kl = str(k).lower()
+        for suffix in suffixes:
+            if kl.endswith("." + suffix) or kl == suffix:
+                return v
+    return default
+
+
+def extract_gguf_arch_metadata(
+    metadata: Mapping[str, object],
+    tensor_names: Iterable[str] | None = None,
+) -> dict[str, object]:
+    """Extract normalized architecture metadata for frontier GGUF checkpoints."""
+    arch = detect_gguf_architecture(metadata, tensor_names=tensor_names)
+    info: dict[str, object] = {"architecture": arch}
+
+    if arch == "inkling2_loop":
+        info["loop_config"] = {
+            "core_start": int(_meta_lookup(metadata, ("loop.core_start", "core_start"), 6)),
+            "core_end": int(_meta_lookup(metadata, ("loop.core_end", "core_end"), 18)),
+            "num_passes": int(_meta_lookup(metadata, ("loop.num_passes", "num_passes"), 3)),
+            "gate_rank": int(_meta_lookup(metadata, ("loop.gate_rank", "gate_rank"), 64)),
+            "is_varloop": bool(_meta_lookup(metadata, ("loop.is_varloop", "is_varloop"), False)),
+        }
+        info["rel_bias"] = {
+            "d_rel": int(_meta_lookup(metadata, ("attention.rel_dim", "d_rel"), 16)),
+            "rel_extent": int(_meta_lookup(metadata, ("attention.rel_extent", "rel_extent"), 1024)),
+        }
+        info["num_experts"] = int(_meta_lookup(metadata, ("expert_count",), 128))
+        info["num_experts_per_tok"] = int(_meta_lookup(metadata, ("expert_used_count",), 8))
+        info["mlp_gate_softcap"] = float(_meta_lookup(metadata, ("mlp_gate_softcap",), 4.0))
+        info["mlp_up_softcap"] = float(_meta_lookup(metadata, ("mlp_up_softcap",), 25.0))
+        info["final_logit_softcapping"] = float(
+            _meta_lookup(metadata, ("final_logit_softcapping",), 30.0)
+        )
+        info["route_scale"] = float(_meta_lookup(metadata, ("expert_weights_scale", "route_scale"), 8.0))
+    elif arch == "qwen38_flash_next":
+        info["block_count"] = int(_meta_lookup(metadata, ("block_count",), 48))
+        info["num_experts"] = int(_meta_lookup(metadata, ("expert_count",), 512))
+        info["num_experts_per_tok"] = int(_meta_lookup(metadata, ("expert_used_count",), 10))
+        info["shared_experts"] = int(_meta_lookup(metadata, ("expert_shared_count",), 1))
+        info["gr_branches"] = int(_meta_lookup(metadata, ("hyper_res.branches", "gr_branches"), 4))
+        info["gr_rank"] = int(_meta_lookup(metadata, ("hyper_res.rank", "gr_rank"), 320))
+        info["has_ple"] = bool(_meta_lookup(metadata, ("ple.enabled", "has_ple"), True))
+    elif arch == "hy4_flash":
+        info["block_count"] = int(_meta_lookup(metadata, ("block_count",), 42))
+        info["num_experts"] = int(_meta_lookup(metadata, ("expert_count",), 512))
+        info["num_experts_per_tok"] = int(_meta_lookup(metadata, ("expert_used_count",), 16))
+        info["latent_dim"] = int(_meta_lookup(metadata, ("moe.latent_dim", "latent_dim"), 1536))
+        info["ihc_branches"] = int(_meta_lookup(metadata, ("ihc.branches", "ihc_branches"), 4))
+        info["has_engram"] = bool(_meta_lookup(metadata, ("engram.enabled", "has_engram"), True))
+
+    return info
+
+
+def map_gguf_tensor_name(name: str, arch: str | None = None) -> str:
+    """Map a GGUF tensor name into canonical MATE / HF naming for frontier architectures."""
+    if name.startswith(("model.", "lm_head.", "mtp.layers.", "dfly2.layers.")):
+        return name
+
+    if name in _ROOT_TENSOR_MAP:
+        return _ROOT_TENSOR_MAP[name]
+
+    m_eng = _ENGRAM_LAYER_RE.match(name)
+    if m_eng is not None:
+        return f"model.layers.{m_eng.group(1)}.engram.table.{m_eng.group(2)}"
+
+    m_draft = _DRAFTER_BLK_RE.match(name)
+    if m_draft is not None:
+        prefix = "mtp" if m_draft.group(1) in ("mtp", "dspark") else "dfly2"
+        layer_idx = m_draft.group(2)
+        sub = m_draft.group(3)
+        mapped_sub = _COMMON_BLK_SUFFIX_MAP.get(sub, sub)
+        return f"{prefix}.layers.{layer_idx}.{mapped_sub}"
+
+    m_blk = _BLK_RE.match(name)
+    if m_blk is None:
+        return name
+
+    layer_idx = m_blk.group(1)
+    suffix = m_blk.group(2)
+    arch_norm = (arch or "").strip().lower()
+
+    if arch_norm == "inkling2_loop":
+        if suffix in _INKLING_BLK_SUFFIX_MAP:
+            return f"model.layers.{layer_idx}.{_INKLING_BLK_SUFFIX_MAP[suffix]}"
+        m_ctrl = _LOOP_CTRL_RE.match(suffix)
+        if m_ctrl is not None:
+            p_idx = m_ctrl.group(1) or m_ctrl.group(3) or m_ctrl.group(5)
+            kind = m_ctrl.group(2) or m_ctrl.group(4) or m_ctrl.group(6)
+            rest = m_ctrl.group(7)
+            return f"model.layers.{layer_idx}.loop_controllers.{p_idx}.{kind}.{rest}"
+    elif arch_norm == "qwen38_flash_next":
+        if suffix in _QWEN38_BLK_SUFFIX_MAP:
+            return f"model.layers.{layer_idx}.{_QWEN38_BLK_SUFFIX_MAP[suffix]}"
+    elif arch_norm == "hy4_flash":
+        if suffix in _HY4_BLK_SUFFIX_MAP:
+            return f"model.layers.{layer_idx}.{_HY4_BLK_SUFFIX_MAP[suffix]}"
+    else:
+        for arch_map in (_INKLING_BLK_SUFFIX_MAP, _QWEN38_BLK_SUFFIX_MAP, _HY4_BLK_SUFFIX_MAP):
+            if suffix in arch_map:
+                return f"model.layers.{layer_idx}.{arch_map[suffix]}"
+
+    m_exp = _EXPERT_IDX_RE.match(suffix)
+    if m_exp is not None:
+        proj, eid, kind = m_exp.group(1), m_exp.group(2), m_exp.group(3)
+        return f"model.layers.{layer_idx}.mlp.experts.{eid}.{proj}_proj.{kind}"
+
+    if suffix in _COMMON_BLK_SUFFIX_MAP:
+        return f"model.layers.{layer_idx}.{_COMMON_BLK_SUFFIX_MAP[suffix]}"
+
+    return f"model.layers.{layer_idx}.{suffix}"
+
+
+def map_gguf_tensor_names(
+    names: Iterable[str],
+    arch: str | None = None,
+    metadata: Mapping[str, object] | None = None,
+) -> dict[str, str]:
+    """Build a mapping from GGUF tensor names to canonical MATE tensor names."""
+    name_list = list(names)
+    resolved_arch = arch
+    if resolved_arch is None and metadata is not None:
+        resolved_arch = detect_gguf_architecture(metadata, tensor_names=name_list)
+    return {n: map_gguf_tensor_name(n, arch=resolved_arch) for n in name_list}
+
+
+def _is_preserved_gguf_tensor(raw_name: str, mapped_name: str, role: str) -> bool:
+    if _is_preserved_head(raw_name, role) or _is_preserved_head(mapped_name, role):
+        return True
+    low_raw = raw_name.lower()
+    low_map = mapped_name.lower()
+    return any(k in low_raw or k in low_map for k in _ARCH_PRESERVED_KEYWORDS)
+
+
 def _is_3d_moe_experts(name: str, shape: tuple[int, ...]) -> bool:
     if len(shape) != 3:
         return False
@@ -989,12 +1413,14 @@ def quantize_gguf_to_mate(
     seed: int = 0,
     drop_mtp: bool = False,
     mmproj_gguf: str | Path | None = None,
+    canonicalize_names: bool = False,
 ) -> QuantReport:
     """Convert a GGUF v2/v3 file into a MATE CPTC-TQIR Safetensors checkpoint.
 
     Vision, audio, multimodal projector, and MTP/drafter tensors are preserved in
     BF16/FP16 by default unless drop_mtp=True. An optional companion mmproj GGUF
-    file can also be bundled into extra_tensors.
+    file can also be bundled into extra_tensors. Set canonicalize_names=True to
+    map GGUF blk.* tensor names into canonical MATE/HF names for frontier models.
     """
     pol = policy or RoleQuantPolicy()
     qms: dict[str, QuantizedMatrix] = {}
@@ -1007,15 +1433,25 @@ def quantize_gguf_to_mate(
     dropped_mtp = 0
 
     with GGUFReader(gguf_path) as reader:
-        for idx, name in enumerate(reader.tensors):
-            if drop_mtp and _is_mtp_tensor(name):
+        detected_arch = detect_gguf_architecture(reader.metadata, tensor_names=reader.tensors.keys())
+        arch_spec = (
+            extract_gguf_arch_metadata(reader.metadata, tensor_names=reader.tensors.keys())
+            if detected_arch in FRONTIER_GGUF_ARCHITECTURES
+            else None
+        )
+
+        for idx, raw_name in enumerate(reader.tensors):
+            if drop_mtp and _is_mtp_tensor(raw_name):
                 dropped_mtp += 1
                 continue
 
-            arr = reader.read_tensor(name)
+            mapped_name = map_gguf_tensor_name(raw_name, arch=detected_arch)
+            name = mapped_name if canonicalize_names else raw_name
+
+            arr = reader.read_tensor(raw_name)
             tensor = torch.from_numpy(arr)
 
-            if _is_3d_moe_experts(name, arr.shape):
+            if _is_3d_moe_experts(raw_name, arr.shape) or _is_3d_moe_experts(mapped_name, arr.shape):
                 layer_name = name[:-7] if name.endswith(".weight") else name
                 orig_bytes += arr.size * 2
                 by_role["routed_expert"] = by_role.get("routed_expert", 0) + 1
@@ -1038,8 +1474,8 @@ def quantize_gguf_to_mate(
                 extra[name] = tensor
                 continue
 
-            role = classify_module_role(name)
-            if _is_preserved_head(name, role):
+            role = classify_module_role(mapped_name)
+            if _is_preserved_gguf_tensor(raw_name, mapped_name, role):
                 if tensor.is_floating_point() and tensor.numel() >= 1_000_000:
                     extra[name] = tensor.to(torch.bfloat16)
                 else:
@@ -1082,7 +1518,12 @@ def quantize_gguf_to_mate(
         model_meta: dict[str, object] = {
             "source_format": "gguf",
             "gguf_version": reader.version,
+            "detected_architecture": detected_arch,
         }
+        if arch_spec is not None:
+            model_meta["arch_spec"] = arch_spec
+        if canonicalize_names:
+            model_meta["canonicalized_names"] = True
         if moe_3d_shapes:
             model_meta["moe_3d_shapes"] = moe_3d_shapes
         if dropped_mtp > 0:

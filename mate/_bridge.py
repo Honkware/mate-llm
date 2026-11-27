@@ -290,6 +290,37 @@ def get_lib() -> ctypes.CDLL:
             vp,                                         # out_f32
         ]
         lib.mate_hrq_moe_cold_experts_pool.restype = i32
+    if hasattr(lib, "mate_async_spin_pool_create"):
+        lib.mate_async_spin_pool_create.argtypes = [i32, i32]
+        lib.mate_async_spin_pool_create.restype = vp
+    if hasattr(lib, "mate_async_spin_pool_destroy"):
+        lib.mate_async_spin_pool_destroy.argtypes = [vp]
+        lib.mate_async_spin_pool_destroy.restype = None
+    if hasattr(lib, "mate_hrq_moe_submit_async"):
+        lib.mate_hrq_moe_submit_async.argtypes = [
+            vp,                                         # pool_ptr (nullable)
+            vp,                                         # x_f32
+            vp, vp, vp,                                 # cold_tok_ids, cold_expert_ids, cold_weights
+            i32,                                        # n_cold_jobs
+            vp, vp,                                     # gate_up_ptrs, gate_up_sc
+            vp, vp,                                     # down_ptrs, down_sc
+            vp, vp,                                     # signs_in, down_signs
+            i32, i32, i32, i32,                         # hrq_fmt, hidden_size, inter_size, act_kind
+            vp,                                         # out_f32
+        ]
+        lib.mate_hrq_moe_submit_async.restype = i64
+    if hasattr(lib, "mate_hrq_moe_wait"):
+        lib.mate_hrq_moe_wait.argtypes = [i64]
+        lib.mate_hrq_moe_wait.restype = i32
+    if hasattr(lib, "mate_hrq_moe_poll"):
+        lib.mate_hrq_moe_poll.argtypes = [i64]
+        lib.mate_hrq_moe_poll.restype = i32
+    if hasattr(lib, "mate_cpu_suffix_propose"):
+        lib.mate_cpu_suffix_propose.argtypes = [vp, i32, i32, vp, vp]
+        lib.mate_cpu_suffix_propose.restype = i32
+    if hasattr(lib, "mate_cpu_fsm_mask_logits"):
+        lib.mate_cpu_fsm_mask_logits.argtypes = [vp, i32, vp]
+        lib.mate_cpu_fsm_mask_logits.restype = i32
 
     _LIB = lib
     return lib
@@ -1144,6 +1175,128 @@ def hrq_moe_cold_experts_pool(
             )
     _ = (_keep_gup, _keep_gus, _keep_dnp, _keep_dns, sg_in_c, sg_dn_c)
     return out[0] if (is_1d and out_f32 is None) else out
+
+
+def async_spin_pool_create(num_workers: int = 1, ring_cap: int = 256) -> int:
+    fn = _get_hrq_fn("mate_async_spin_pool_create")
+    if fn is None:
+        raise RuntimeError("libmate.so does not export mate_async_spin_pool_create")
+    return int(fn(int(num_workers), int(ring_cap)))
+
+
+def async_spin_pool_destroy(pool_ptr: int) -> None:
+    if pool_ptr:
+        fn = _get_hrq_fn("mate_async_spin_pool_destroy")
+        if fn is not None:
+            fn(int(pool_ptr))
+
+
+def hrq_moe_async_available() -> bool:
+    return _get_hrq_fn("mate_hrq_moe_submit_async") is not None and _get_hrq_fn("mate_hrq_moe_wait") is not None
+
+
+def hrq_moe_submit_async(
+    x_f32: np.ndarray,
+    cold_tok_ids: np.ndarray,
+    cold_expert_ids: np.ndarray,
+    cold_weights: np.ndarray,
+    gate_up_ptrs: np.ndarray | list[Any] | tuple[Any, ...],
+    gate_up_sc: np.ndarray | list[Any] | tuple[Any, ...],
+    down_ptrs: np.ndarray | list[Any] | tuple[Any, ...],
+    down_sc: np.ndarray | list[Any] | tuple[Any, ...],
+    signs_in: np.ndarray | None,
+    down_signs: np.ndarray | None,
+    hrq_fmt: int,
+    hidden_size: int,
+    inter_size: int,
+    act_kind: int = 0,
+    out_f32: np.ndarray | None = None,
+    pool_ptr: int = 0,
+) -> tuple[int, np.ndarray, tuple[Any, ...]]:
+    """Submit cold-expert HRQ MoE jobs asynchronously without holding the Python GIL."""
+    fn = _get_hrq_fn("mate_hrq_moe_submit_async")
+    if fn is None:
+        raise RuntimeError("libmate.so does not export mate_hrq_moe_submit_async")
+    x_c = np.ascontiguousarray(x_f32, dtype=np.float32)
+    batch_m = 1 if x_c.ndim == 1 else int(x_c.shape[0])
+    tok_c = np.ascontiguousarray(cold_tok_ids, dtype=np.int32).reshape(-1)
+    exp_c = np.ascontiguousarray(cold_expert_ids, dtype=np.int32).reshape(-1)
+    wt_c = np.ascontiguousarray(cold_weights, dtype=np.float32).reshape(-1)
+    n_jobs = int(tok_c.shape[0])
+    gu_p_tab, _keep_gup = _to_ptr_table(gate_up_ptrs)
+    gu_s_tab, _keep_gus = _to_ptr_table(gate_up_sc)
+    dn_p_tab, _keep_dnp = _to_ptr_table(down_ptrs)
+    dn_s_tab, _keep_dns = _to_ptr_table(down_sc)
+    sg_in_c = np.ascontiguousarray(signs_in, dtype=np.int8) if signs_in is not None else None
+    sg_dn_c = np.ascontiguousarray(down_signs, dtype=np.int8) if down_signs is not None else None
+    out = np.zeros((batch_m, int(hidden_size)), dtype=np.float32) if out_f32 is None else out_f32
+    job_id = int(
+        fn(
+            int(pool_ptr),
+            np_ptr(x_c),
+            np_ptr(tok_c),
+            np_ptr(exp_c),
+            np_ptr(wt_c),
+            n_jobs,
+            np_ptr(gu_p_tab),
+            np_ptr(gu_s_tab),
+            np_ptr(dn_p_tab),
+            np_ptr(dn_s_tab),
+            np_ptr(sg_in_c) if sg_in_c is not None else 0,
+            np_ptr(sg_dn_c) if sg_dn_c is not None else 0,
+            int(hrq_fmt),
+            int(hidden_size),
+            int(inter_size),
+            int(act_kind),
+            np_ptr(out),
+        )
+    )
+    if job_id < 0:
+        raise RuntimeError(f"mate_hrq_moe_submit_async failed with status {job_id}")
+    keepalive = (x_c, tok_c, exp_c, wt_c, gu_p_tab, gu_s_tab, dn_p_tab, dn_s_tab, _keep_gup, _keep_gus, _keep_dnp, _keep_dns, sg_in_c, sg_dn_c)
+    return job_id, out, keepalive
+
+
+def hrq_moe_wait(job_id: int) -> int:
+    fn = _get_hrq_fn("mate_hrq_moe_wait")
+    if fn is None:
+        raise RuntimeError("libmate.so does not export mate_hrq_moe_wait")
+    rc = int(fn(int(job_id)))
+    if rc != 0:
+        raise RuntimeError(f"mate_hrq_moe_wait failed with status {rc}")
+    return rc
+
+
+def hrq_moe_poll(job_id: int) -> int:
+    fn = _get_hrq_fn("mate_hrq_moe_poll")
+    if fn is None:
+        raise RuntimeError("libmate.so does not export mate_hrq_moe_poll")
+    return int(fn(int(job_id)))
+
+
+def cpu_suffix_propose(history: np.ndarray, max_draft: int = 8) -> np.ndarray:
+    fn = _get_hrq_fn("mate_cpu_suffix_propose")
+    if fn is None:
+        raise RuntimeError("libmate.so does not export mate_cpu_suffix_propose")
+    h_c = np.ascontiguousarray(history, dtype=np.int32).reshape(-1)
+    out_draft = np.empty((max(1, int(max_draft)),), dtype=np.int32)
+    out_len = np.zeros((1,), dtype=np.int32)
+    rc = int(fn(np_ptr(h_c), int(h_c.shape[0]), int(max_draft), np_ptr(out_draft), np_ptr(out_len)))
+    if rc != 0:
+        raise RuntimeError(f"mate_cpu_suffix_propose failed with status {rc}")
+    return out_draft[: int(out_len[0])].copy()
+
+
+def cpu_fsm_mask_logits(logits: np.ndarray, allowed_bitset: np.ndarray) -> np.ndarray:
+    fn = _get_hrq_fn("mate_cpu_fsm_mask_logits")
+    if fn is None:
+        raise RuntimeError("libmate.so does not export mate_cpu_fsm_mask_logits")
+    l_c = np.ascontiguousarray(logits, dtype=np.float32)
+    b_c = np.ascontiguousarray(allowed_bitset, dtype=np.uint8).reshape(-1)
+    rc = int(fn(np_ptr(l_c), int(l_c.size), np_ptr(b_c)))
+    if rc != 0:
+        raise RuntimeError(f"mate_cpu_fsm_mask_logits failed with status {rc}")
+    return l_c
 
 
 

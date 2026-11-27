@@ -212,6 +212,8 @@ class RimuruPagePool:
         self._donations_moe_to_kv = 0
         self._alloc_count = 0
         self._free_count = 0
+        self._base_total_pages = self.total_pages
+        self._lent_prefill_pages: list[int] = []
 
     def register_eviction_callback(
         self,
@@ -413,6 +415,57 @@ class RimuruPagePool:
                 self._free.append(idx)
                 self._free_count += 1
 
+    def lend_prefill_scratch_bytes(self, nbytes: int) -> int:
+        """Temporarily convert idle prefill workspace bytes into extra decode VRAM pages."""
+        n = int(nbytes)
+        if n < 0:
+            raise ValueError(f"nbytes must be non-negative, got {nbytes}")
+        extra_pages = n // self.page_bytes
+        if extra_pages <= 0:
+            return 0
+        with self._lock:
+            start_pid = len(self._pages)
+            for offset in range(extra_pages):
+                pid = start_pid + offset
+                self._pages.append(_RimuruPageMeta())
+                self._free.append(pid)
+                self._lent_prefill_pages.append(pid)
+            self.total_pages = len(self._pages)
+            return extra_pages
+
+    def reclaim_prefill_scratch_bytes(self) -> int:
+        """Reclaim previously lent prefill scratch pages before the next prefill pass."""
+        evicted_by_owner: dict[str, list[int]] = {}
+        callbacks_snapshot: list[tuple[str, Callable[[list[int]], None]]] = []
+        with self._lock:
+            if not self._lent_prefill_pages:
+                return 0
+            lent_set = set(self._lent_prefill_pages)
+            reclaimed = len(self._lent_prefill_pages)
+            for pid in sorted(self._lent_prefill_pages):
+                meta = self._pages[pid]
+                if meta.owner is not None:
+                    old_owner = meta.owner
+                    owner_set = self._owner_pages.get(old_owner)
+                    if owner_set is not None:
+                        owner_set.discard(pid)
+                        if not owner_set:
+                            del self._owner_pages[old_owner]
+                    self._dec_kind(meta.kind)
+                    self._evictions += 1
+                    evicted_by_owner.setdefault(old_owner, []).append(pid)
+            self._free = [pid for pid in self._free if pid not in lent_set]
+            del self._pages[self._base_total_pages :]
+            self.total_pages = self._base_total_pages
+            self._lent_prefill_pages.clear()
+            callbacks_snapshot = list(self._callbacks)
+
+        for owner_key, pids in evicted_by_owner.items():
+            for prefix, cb in callbacks_snapshot:
+                if not prefix or owner_key == prefix or owner_key.startswith(prefix):
+                    cb(list(pids))
+        return reclaimed
+
     def stats(self) -> dict[str, int]:
         with self._lock:
             free_n = len(self._free)
@@ -431,6 +484,7 @@ class RimuruPagePool:
                 "donations_moe_to_kv": self._donations_moe_to_kv,
                 "alloc_count": self._alloc_count,
                 "free_count": self._free_count,
+                "lent_prefill_pages": len(self._lent_prefill_pages),
             }
 
 
@@ -643,6 +697,82 @@ class FreeTokenCoExecutor:
                 prefetch_fn(unique_ids)
 
         return predicted_ids
+
+    def submit_cold_experts_async(
+        self,
+        x_f32: torch.Tensor,
+        cold_tok_ids: Sequence[int] | torch.Tensor,
+        cold_expert_ids: Sequence[int] | torch.Tensor,
+        cold_weights: Sequence[float] | torch.Tensor,
+        experts: Sequence[nn.Module] | Callable[[int], nn.Module],
+        *,
+        hrq_buffers: Mapping[str, Any] | None = None,
+        deterministic_psr: bool = True,
+    ) -> dict[str, Any]:
+        """Submit cold experts to Mojo async spin-pool when available, else compute deterministically."""
+        submit_fn = getattr(_bridge, "hrq_moe_submit_async", None)
+        wait_fn = getattr(_bridge, "hrq_moe_wait", None)
+        if callable(submit_fn) and callable(wait_fn) and hrq_buffers is not None:
+            x_cpu = x_f32.detach().to(device="cpu", dtype=torch.float32).contiguous()
+            if x_cpu.ndim != 2:
+                x_cpu = x_cpu.reshape(-1, x_cpu.shape[-1])
+            batch_m, hidden_size = int(x_cpu.shape[0]), int(x_cpu.shape[1])
+            out_f32 = torch.zeros((batch_m, hidden_size), dtype=torch.float32, device="cpu")
+            tok_t = (
+                cold_tok_ids.detach().to(device="cpu", dtype=torch.int32).reshape(-1).contiguous()
+                if isinstance(cold_tok_ids, torch.Tensor)
+                else torch.tensor([int(v) for v in cold_tok_ids], dtype=torch.int32)
+            )
+            exp_t = (
+                cold_expert_ids.detach().to(device="cpu", dtype=torch.int32).reshape(-1).contiguous()
+                if isinstance(cold_expert_ids, torch.Tensor)
+                else torch.tensor([int(v) for v in cold_expert_ids], dtype=torch.int32)
+            )
+            w_t = (
+                cold_weights.detach().to(device="cpu", dtype=torch.float32).reshape(-1).contiguous()
+                if isinstance(cold_weights, torch.Tensor)
+                else torch.tensor([float(v) for v in cold_weights], dtype=torch.float32)
+            )
+            handle = submit_fn(
+                hrq_buffers.get("pool_ptr", self.pool_ptr),
+                x_cpu,
+                tok_t,
+                exp_t,
+                w_t,
+                hrq_buffers["gate_up_ptrs"],
+                hrq_buffers["gate_up_sc"],
+                hrq_buffers["down_ptrs"],
+                hrq_buffers["down_sc"],
+                hrq_buffers["signs_in"],
+                hrq_buffers["down_signs"],
+                int(hrq_buffers.get("hrq_fmt", self.hrq_fmt)),
+                hidden_size,
+                int(hrq_buffers["inter_size"]),
+                int(hrq_buffers.get("act_kind", self.act_kind)),
+                out_f32,
+            )
+            if handle is not None and handle != -1:
+                self.native_dispatches += 1
+                return {"kind": "native_async", "handle": handle, "out_f32": out_f32}
+
+        out_sync = self.execute_cold_experts(
+            x_f32,
+            cold_tok_ids,
+            cold_expert_ids,
+            cold_weights,
+            experts,
+            hrq_buffers=hrq_buffers,
+            deterministic_psr=deterministic_psr,
+        )
+        return {"kind": "sync", "out_f32": out_sync}
+
+    def wait_cold_experts_async(self, ticket: Mapping[str, Any]) -> torch.Tensor:
+        """Await a ticket returned by ``submit_cold_experts_async`` and return the FP32 partial sum."""
+        if ticket.get("kind") == "native_async":
+            wait_fn = getattr(_bridge, "hrq_moe_wait", None)
+            if callable(wait_fn):
+                wait_fn(ticket["handle"])
+        return ticket["out_f32"]
 
 
 def _pack_expert_pair_slabs(
@@ -979,6 +1109,8 @@ class TrellisMoEBlock(nn.Module):
         self._page_pool: PagePoolProtocol | None = None
         self.psr_cache: PSRExpertCache | None = None
         self.co_executor = FreeTokenCoExecutor()
+        self._offload_engine: Any = None
+        self._offload_layer_id: int = 0
 
         if self.routed_experts is not None:
             try:
@@ -1018,6 +1150,16 @@ class TrellisMoEBlock(nn.Module):
         self._page_pool = pool
         if self.psr_cache is not None:
             self.psr_cache.attach_page_pool(pool)
+
+    def attach_offload_engine(self, engine: Any, layer_id: int = 0) -> None:
+        """Attach a 3-tier strictly-lossless DoorbellOffloadEngine for this MoE layer."""
+        self._offload_engine = engine
+        self._offload_layer_id = int(layer_id)
+
+    def detach_offload_engine(self) -> None:
+        """Detach any attached DoorbellOffloadEngine and restore default resident/paged execution."""
+        self._offload_engine = None
+        self._offload_layer_id = 0
 
     def compute_freetoken_q_star(
         self,
@@ -1217,7 +1359,45 @@ class TrellisMoEBlock(nn.Module):
             out = out + self.shared_expert(x2d).to(torch.float32)
         return out.to(dtype=x.dtype).reshape(orig_shape)
 
+    def forward_doorbell_offload(
+        self,
+        x: torch.Tensor,
+        *,
+        topk_ids: torch.Tensor | None = None,
+        topk_weights: torch.Tensor | None = None,
+        update_prefetch_predictor: bool = False,
+        prev_layer_residual: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Execute MoE layer through the attached 3-tier strictly-lossless DoorbellOffloadEngine."""
+        if self._offload_engine is None:
+            raise RuntimeError("no DoorbellOffloadEngine attached; call attach_offload_engine() first")
+        orig_shape = x.shape
+        x2d = x.reshape(-1, self.hidden_dim)
+        if topk_ids is None or topk_weights is None:
+            logits = self.router(x2d)
+            top_vals, topk_ids = torch.topk(logits, k=self.top_k, dim=-1)
+            topk_weights = torch.softmax(top_vals, dim=-1, dtype=torch.float32)
+        else:
+            topk_weights = topk_weights.to(device=x2d.device, dtype=torch.float32)
+        out = self._offload_engine.forward_layer(
+            self._offload_layer_id,
+            x2d,
+            topk_ids.to(torch.int32),
+            topk_weights,
+            shared_expert=self.shared_expert,
+            update_prefetch_predictor=update_prefetch_predictor,
+            prev_layer_residual=prev_layer_residual,
+        )
+        return out.reshape(orig_shape)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            self._offload_engine is not None
+            and not self._has_lora
+            and not (torch.is_grad_enabled() and x.requires_grad)
+        ):
+            return self.forward_doorbell_offload(x)
+
         orig_shape = x.shape
         x2d = x.reshape(-1, self.hidden_dim)
         logits = self.router(x2d)

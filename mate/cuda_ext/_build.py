@@ -175,6 +175,10 @@ def _cache_build_dir() -> Path:
         _CSRC_PATH.parent / "mate_screened_head.cu",
         _CSRC_PATH.parent / "mate_hyper_res.cuh",
         _CSRC_PATH.parent / "mate_hyper_res.cu",
+        _CSRC_PATH.parent / "mate_sparse_r4kv.cuh",
+        _CSRC_PATH.parent / "mate_sparse_r4kv.cu",
+        _CSRC_PATH.parent / "mate_doorbell_moe.cuh",
+        _CSRC_PATH.parent / "mate_doorbell_moe.cu",
     ):
         if p.is_file():
             hasher.update(p.name.encode("ascii"))
@@ -228,6 +232,8 @@ def get_cuda_ext() -> Any:
                 str(_CSRC_PATH.parent / "mate_moe_gemv.cu"),
                 str(_CSRC_PATH.parent / "mate_screened_head.cu"),
                 str(_CSRC_PATH.parent / "mate_hyper_res.cu"),
+                str(_CSRC_PATH.parent / "mate_sparse_r4kv.cu"),
+                str(_CSRC_PATH.parent / "mate_doorbell_moe.cu"),
             ],
             extra_include_paths=[str(_CSRC_PATH.parent)],
             build_directory=str(build_dir),

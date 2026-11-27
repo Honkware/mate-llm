@@ -25,12 +25,17 @@ from isoquant import (
 )
 from e8_kv import e8_decode_attention_f32
 from runtime import (
+    ASYNC_RING_CAP,
     CpuDecodeArena,
     CpuThreadPool,
     _next_pow2_min64,
+    async_spin_pool_create,
+    async_spin_pool_destroy,
+    cpu_fsm_mask_logits,
     cpu_fused_qk_norm_rope_r4_pack,
     cpu_fused_residual_rmsnorm_fwht_i16_xsum,
     cpu_fused_swiglu_fwht_i16_xsum,
+    cpu_suffix_propose,
 )
 from cptc_ih4_cpu import (
     build_ih4_pair_u7_lut,
@@ -60,9 +65,20 @@ from hrq_cpu import (
     hrq_dequant_f32,
     hrq_gemv_pool_impl,
     hrq_moe_cold_experts_pool_impl,
+    hrq_moe_poll,
+    hrq_moe_submit_async,
+    hrq_moe_wait,
     hrq_repack,
     hrq_repacked_nbytes,
     hrq_scales_nbytes,
+)
+from engram_cpu import (
+    engram_encode_ngq2_rows,
+    engram_format_row_stride,
+    engram_gather_decode_bf16,
+    engram_gather_decode_f32,
+    engram_hash_ngrams,
+    engram_ngq2_row_stride,
 )
 
 
@@ -2297,4 +2313,215 @@ def mate_hrq_moe_cold_experts_pool(
         inter_size,
         act_kind,
         out_f32,
+    )
+
+
+@export("mate_async_spin_pool_create")
+def mate_async_spin_pool_create(num_workers: Int32, ring_cap: Int32) abi("C") -> Int:
+    var rc_eff = Int(ring_cap) if Int(ring_cap) > 0 else ASYNC_RING_CAP
+    var nw_eff = Int(num_workers) if Int(num_workers) > 0 else 1
+    return async_spin_pool_create(nw_eff, rc_eff)
+
+
+@export("mate_async_spin_pool_destroy")
+def mate_async_spin_pool_destroy(pool_addr: Int) abi("C"):
+    async_spin_pool_destroy(pool_addr)
+
+
+@export("mate_hrq_moe_submit_async")
+def mate_hrq_moe_submit_async(
+    pool_ptr: Int,
+    x_f32: Pointer[Float32, ImmutAnyOrigin],
+    cold_tok_ids: Pointer[Int32, ImmutAnyOrigin],
+    cold_expert_ids: Pointer[Int32, ImmutAnyOrigin],
+    cold_weights: Pointer[Float32, ImmutAnyOrigin],
+    n_cold_jobs: Int32,
+    gate_up_ptrs: Pointer[Int, ImmutAnyOrigin],
+    gate_up_sc: Pointer[Int, ImmutAnyOrigin],
+    down_ptrs: Pointer[Int, ImmutAnyOrigin],
+    down_sc: Pointer[Int, ImmutAnyOrigin],
+    signs_in: Int,
+    down_signs: Int,
+    hrq_fmt: Int32,
+    hidden_size: Int32,
+    inter_size: Int32,
+    act_kind: Int32,
+    out_f32: Pointer[Float32, MutAnyOrigin],
+) abi("C") -> Int64:
+    return hrq_moe_submit_async(
+        pool_ptr,
+        x_f32,
+        cold_tok_ids,
+        cold_expert_ids,
+        cold_weights,
+        n_cold_jobs,
+        gate_up_ptrs,
+        gate_up_sc,
+        down_ptrs,
+        down_sc,
+        signs_in,
+        down_signs,
+        hrq_fmt,
+        hidden_size,
+        inter_size,
+        act_kind,
+        out_f32,
+    )
+
+
+@export("mate_hrq_moe_wait")
+def mate_hrq_moe_wait(job_id: Int64) abi("C") -> Int32:
+    return hrq_moe_wait(job_id)
+
+
+@export("mate_hrq_moe_poll")
+def mate_hrq_moe_poll(job_id: Int64) abi("C") -> Int32:
+    return hrq_moe_poll(job_id)
+
+
+@export("mate_cpu_suffix_propose")
+def mate_cpu_suffix_propose(
+    history_ptr: Pointer[Int32, ImmutAnyOrigin],
+    history_len: Int32,
+    max_draft: Int32,
+    out_draft_ptr: Pointer[Int32, MutAnyOrigin],
+    out_len_ptr: Pointer[Int32, MutAnyOrigin],
+) abi("C") -> Int32:
+    return cpu_suffix_propose(history_ptr, history_len, max_draft, out_draft_ptr, out_len_ptr)
+
+
+@export("mate_cpu_fsm_mask_logits")
+def mate_cpu_fsm_mask_logits(
+    logits_ptr: Pointer[Float32, MutAnyOrigin],
+    vocab_size: Int32,
+    allowed_bitset_ptr: Pointer[UInt8, ImmutAnyOrigin],
+) abi("C") -> Int32:
+    return cpu_fsm_mask_logits(logits_ptr, vocab_size, allowed_bitset_ptr)
+
+
+@export("mate_engram_hash_ngrams")
+def mate_engram_hash_ngrams(
+    tokens: Pointer[Int64, ImmutAnyOrigin],
+    out_indices: Pointer[Int64, MutAnyOrigin],
+    seq_len: Int64,
+    query_start: Int64,
+    min_order: Int32,
+    max_order: Int32,
+    num_heads: Int32,
+    table_size: Int64,
+    seed: UInt64,
+    pad_token: Int64,
+) abi("C") -> Int32:
+    return engram_hash_ngrams(
+        tokens,
+        out_indices,
+        seq_len,
+        query_start,
+        min_order,
+        max_order,
+        num_heads,
+        table_size,
+        seed,
+        pad_token,
+    )
+
+
+@export("mate_engram_encode_ngq2_rows")
+def mate_engram_encode_ngq2_rows(
+    weights: Pointer[Float32, ImmutAnyOrigin],
+    lut: Pointer[Float32, ImmutAnyOrigin],
+    rows_out: Pointer[UInt8, MutAnyOrigin],
+    num_rows: Int64,
+    row_dim: Int32,
+    tile_len: Int32,
+    trellis_depth: Int32,
+    a0: Int32,
+    a1: Int32,
+    beam_width: Int32,
+) abi("C") -> Int32:
+    return engram_encode_ngq2_rows(
+        weights,
+        lut,
+        rows_out,
+        num_rows,
+        row_dim,
+        tile_len,
+        trellis_depth,
+        a0,
+        a1,
+        beam_width,
+    )
+
+
+@export("mate_engram_gather_decode_f32")
+def mate_engram_gather_decode_f32(
+    fmt: Int32,
+    table_ptr: Int,
+    fd: Int32,
+    data_offset: Int64,
+    row_indices: Pointer[Int64, ImmutAnyOrigin],
+    num_gather: Int32,
+    num_table_rows: Int64,
+    row_dim: Int32,
+    row_stride: Int64,
+    tile_len: Int32,
+    trellis_depth: Int32,
+    a0: Int32,
+    a1: Int32,
+    lut: Pointer[Float32, ImmutAnyOrigin],
+    out_f32: Pointer[Float32, MutAnyOrigin],
+) abi("C") -> Int32:
+    return engram_gather_decode_f32(
+        fmt,
+        table_ptr,
+        fd,
+        data_offset,
+        row_indices,
+        num_gather,
+        num_table_rows,
+        row_dim,
+        row_stride,
+        tile_len,
+        trellis_depth,
+        a0,
+        a1,
+        lut,
+        out_f32,
+    )
+
+
+@export("mate_engram_gather_decode_bf16")
+def mate_engram_gather_decode_bf16(
+    fmt: Int32,
+    table_ptr: Int,
+    fd: Int32,
+    data_offset: Int64,
+    row_indices: Pointer[Int64, ImmutAnyOrigin],
+    num_gather: Int32,
+    num_table_rows: Int64,
+    row_dim: Int32,
+    row_stride: Int64,
+    tile_len: Int32,
+    trellis_depth: Int32,
+    a0: Int32,
+    a1: Int32,
+    lut: Pointer[Float32, ImmutAnyOrigin],
+    out_bf16: Pointer[UInt16, MutAnyOrigin],
+) abi("C") -> Int32:
+    return engram_gather_decode_bf16(
+        fmt,
+        table_ptr,
+        fd,
+        data_offset,
+        row_indices,
+        num_gather,
+        num_table_rows,
+        row_dim,
+        row_stride,
+        tile_len,
+        trellis_depth,
+        a0,
+        a1,
+        lut,
+        out_bf16,
     )

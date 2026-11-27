@@ -4370,8 +4370,13 @@ static void dispatch_trellis_gemv_v3_i8_bits_l(
         const int total_pairs = total_blocks >> 1;
         const int units_per_pair = (n_groups + 3) >> 2;
         const int64_t total_units = static_cast<int64_t>(total_pairs) * units_per_pair;
+        static const bool streamk_forced_on = []() {
+            const char* env = std::getenv("MATE_ENABLE_STREAMK");
+            return (env != nullptr && env[0] == '1');
+        }();
         const bool use_streamk =
             (!v3_streamk_disabled()) &&
+            (streamk_forced_on || (eff_sm >= 100)) &&
             ((total_blocks & 1) == 0) &&
             (total_pairs > 0) &&
             (total_pairs <= V3_STREAMK_MAX_PAIRS) &&

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from . import _build, _ops_gdn, _ops_gemv, _ops_hyper, _ops_kv, _ops_moe
+from . import _build, _ops_doorbell, _ops_gdn, _ops_gemv, _ops_hyper, _ops_kv, _ops_moe, _ops_sparse_kv
 from ._build import (
     _CODE_TO_DTYPE,
     _CSRC_PATH,
@@ -295,6 +295,46 @@ from ._ops_moe import (
     moe_prealloc_workspace,
     moe_route_topk,
     moe_route_topk_ref,
+)
+from ._ops_doorbell import (
+    DOORBELL_FLAG_HAS_MISSES,
+    DOORBELL_FLAG_TIMEOUT,
+    DOORBELL_MAILBOX_HEADER_WORDS,
+    DOORBELL_OFF_DONE_SEQ,
+    DOORBELL_OFF_KICK_SEQ,
+    DOORBELL_OFF_LAYER_ID,
+    DOORBELL_OFF_MAX_MISSES,
+    DOORBELL_OFF_MISS_COUNT,
+    DOORBELL_OFF_MISS_EIDS,
+    DOORBELL_OFF_STATUS_FLAGS,
+    alloc_doorbell_mailbox,
+    complete_mailbox_seq,
+    doorbell_kick,
+    doorbell_wait,
+    has_doorbell_ops,
+    psr_merge_partials,
+    read_mailbox_misses,
+)
+from ._ops_sparse_kv import (
+    CSA2_FULL,
+    CSA2_REINDEX,
+    CSA2_REUSE,
+    FP4_E2M1_LUT,
+    has_sparse_kv_ops,
+    mla_fp4_decode,
+    mla_fp4_decode_ref,
+    mla_fp4_pack,
+    mla_fp4_pack_ref,
+    mla_fp4_quantize_tensor,
+    mla_fp4_unpack_ref,
+    mla_indexpool_select,
+    mla_indexpool_select_ref,
+    mla_sparse_decode,
+    mla_sparse_decode_ref,
+    qsa_hytopk_select,
+    qsa_hytopk_select_ref,
+    r4kv_sparse_block_decode,
+    r4kv_sparse_block_decode_ref,
 )
 
 _DYNAMIC_BUILD_STATE: dict[str, str] = {

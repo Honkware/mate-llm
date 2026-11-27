@@ -1,10 +1,20 @@
 """CPU AVX2 / AVX-512 HRQ (Hadamard-Rotated Quantization) repack, dequant, GEMV, and MoE kernels."""
+from std.atomic import Atomic, Ordering
 from std.ffi import _Global, external_call
 from std.math import exp, round, sqrt
 from std.memory import Allocation, Layout, Pointer, alloc, bitcast, dealloc, stack_allocation
 from std.sys import llvm_intrinsic
 from std.sys.info import CompilationTarget, size_of
-from runtime import ALIGN_64, CpuThreadPool, ParallelRangeTask, default_num_threads
+from runtime import (
+    ALIGN_64,
+    ASYNC_RING_CAP,
+    AsyncSpinPool,
+    CpuThreadPool,
+    ParallelRangeTask,
+    _align64,
+    _cpu_pause,
+    default_num_threads,
+)
 
 
 comptime _HAS_AVX512_BW = CompilationTarget.has_avx512f() and CompilationTarget._has_feature["avx512bw"]()
@@ -3568,20 +3578,33 @@ struct _HrqMoeGateUpTask(ParallelRangeTask):
             cur = seg_end
 
 
+comptime HRQ_ACT_SILU: Int32 = 0
+comptime HRQ_ACT_GELU: Int32 = 1
+comptime HRQ_ACT_SITU: Int32 = 2
+comptime HRQ_ACT_SITU_TANH: Int32 = 3
+comptime HRQ_SITU_GATE_CAP = Float32(4.0)
+comptime HRQ_SITU_UP_CAP = Float32(25.0)
+
+
+@always_inline
+def _tanh_8(x: SIMD[DType.float32, 8]) -> SIMD[DType.float32, 8]:
+    comptime ONE = SIMD[DType.float32, 8](1.0)
+    comptime ZERO = SIMD[DType.float32, 8](0.0)
+    comptime NEG2 = SIMD[DType.float32, 8](-2.0)
+    var ax = abs(x)
+    var e = exp(NEG2 * ax)
+    var th_abs = (ONE - e) / (ONE + e)
+    return x.lt(ZERO).select(-th_abs, th_abs)
+
+
 @always_inline
 def _gelu_tanh_8(x: SIMD[DType.float32, 8]) -> SIMD[DType.float32, 8]:
     comptime SQRT_2_OVER_PI = SIMD[DType.float32, 8](0.7978845608028654)
     comptime COEFF = SIMD[DType.float32, 8](0.044715)
     comptime HALF = SIMD[DType.float32, 8](0.5)
     comptime ONE = SIMD[DType.float32, 8](1.0)
-    comptime ZERO = SIMD[DType.float32, 8](0.0)
-    comptime NEG2 = SIMD[DType.float32, 8](-2.0)
     var z = SQRT_2_OVER_PI * (x + COEFF * x * x * x)
-    var az = abs(z)
-    var e = exp(NEG2 * az)
-    var th_abs = (ONE - e) / (ONE + e)
-    var th = z.lt(ZERO).select(-th_abs, th_abs)
-    return HALF * x * (ONE + th)
+    return HALF * x * (ONE + _tanh_8(z))
 
 
 @fieldwise_init
@@ -3595,6 +3618,8 @@ struct _HrqMoeActPrepTask(ParallelRangeTask):
     var inter_size: Int
     var ng_i: Int
     var act_kind: Int32
+    var gate_cap: Float32
+    var up_cap: Float32
 
     def run(self, start: Int, end: Int):
         var gu_base = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=self.gu_buf_addr)
@@ -3603,6 +3628,10 @@ struct _HrqMoeActPrepTask(ParallelRangeTask):
         var sc_stride = self.ng_i * 2 * 4
         var gu_stride = 2 * self.inter_size
         var v_one = SIMD[DType.float32, 8](1.0)
+        var v_gcap = SIMD[DType.float32, 8](self.gate_cap)
+        var v_ucap = SIMD[DType.float32, 8](self.up_cap)
+        var v_inv_gcap = SIMD[DType.float32, 8](Float32(1.0) / self.gate_cap)
+        var v_inv_ucap = SIMD[DType.float32, 8](Float32(1.0) / self.up_cap)
         var blk = stack_allocation[128, Float32]()
         var blk_immut = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(blk))
 
@@ -3613,7 +3642,7 @@ struct _HrqMoeActPrepTask(ParallelRangeTask):
             var u_row = gu_base.unsafe_offset(job_idx * gu_stride + self.inter_size)
             var off = g * 128
             var j = 0
-            if self.act_kind == Int32(0):
+            if self.act_kind == HRQ_ACT_SILU:
                 if has_signs:
                     var signs_in = Pointer[Int8, ImmutAnyOrigin](unsafe_from_address=self.down_signs_addr)
                     while j < 128:
@@ -3630,7 +3659,7 @@ struct _HrqMoeActPrepTask(ParallelRangeTask):
                         var sig = v_one / (v_one + exp(-gv))
                         blk.unsafe_store[width=8](j, gv * sig * uv)
                         j += 8
-            else:
+            elif self.act_kind == HRQ_ACT_GELU:
                 if has_signs:
                     var signs_in = Pointer[Int8, ImmutAnyOrigin](unsafe_from_address=self.down_signs_addr)
                     while j < 128:
@@ -3644,6 +3673,40 @@ struct _HrqMoeActPrepTask(ParallelRangeTask):
                         var gv = g_row.unsafe_load[width=8](off + j)
                         var uv = u_row.unsafe_load[width=8](off + j)
                         blk.unsafe_store[width=8](j, _gelu_tanh_8(gv) * uv)
+                        j += 8
+            elif self.act_kind == HRQ_ACT_SITU:
+                if has_signs:
+                    var signs_in = Pointer[Int8, ImmutAnyOrigin](unsafe_from_address=self.down_signs_addr)
+                    while j < 128:
+                        var gv = g_row.unsafe_load[width=8](off + j).clamp(-v_gcap, v_gcap)
+                        var uv = u_row.unsafe_load[width=8](off + j).clamp(-v_ucap, v_ucap)
+                        var sg = signs_in.unsafe_load[width=8](off + j).cast[DType.float32]()
+                        var sig = v_one / (v_one + exp(-gv))
+                        blk.unsafe_store[width=8](j, gv * sig * uv * sg)
+                        j += 8
+                else:
+                    while j < 128:
+                        var gv = g_row.unsafe_load[width=8](off + j).clamp(-v_gcap, v_gcap)
+                        var uv = u_row.unsafe_load[width=8](off + j).clamp(-v_ucap, v_ucap)
+                        var sig = v_one / (v_one + exp(-gv))
+                        blk.unsafe_store[width=8](j, gv * sig * uv)
+                        j += 8
+            else:
+                if has_signs:
+                    var signs_in = Pointer[Int8, ImmutAnyOrigin](unsafe_from_address=self.down_signs_addr)
+                    while j < 128:
+                        var gv = v_gcap * _tanh_8(g_row.unsafe_load[width=8](off + j) * v_inv_gcap)
+                        var uv = v_ucap * _tanh_8(u_row.unsafe_load[width=8](off + j) * v_inv_ucap)
+                        var sg = signs_in.unsafe_load[width=8](off + j).cast[DType.float32]()
+                        var sig = v_one / (v_one + exp(-gv))
+                        blk.unsafe_store[width=8](j, gv * sig * uv * sg)
+                        j += 8
+                else:
+                    while j < 128:
+                        var gv = v_gcap * _tanh_8(g_row.unsafe_load[width=8](off + j) * v_inv_gcap)
+                        var uv = v_ucap * _tanh_8(u_row.unsafe_load[width=8](off + j) * v_inv_ucap)
+                        var sig = v_one / (v_one + exp(-gv))
+                        blk.unsafe_store[width=8](j, gv * sig * uv)
                         j += 8
             _fwht128_inplace(blk)
             _prep_group_dispatch[1](
@@ -3703,6 +3766,223 @@ struct _HrqMoeDownTask(ParallelRangeTask):
             cur = seg_end
 
 
+@always_inline
+def _hrq_moe_cold_experts_validate(
+    x_f32: Pointer[Float32, ImmutAnyOrigin],
+    cold_tok_ids: Pointer[Int32, ImmutAnyOrigin],
+    cold_expert_ids: Pointer[Int32, ImmutAnyOrigin],
+    cold_weights: Pointer[Float32, ImmutAnyOrigin],
+    n_jobs: Int,
+    gate_up_ptrs: Pointer[Int, ImmutAnyOrigin],
+    gate_up_sc: Pointer[Int, ImmutAnyOrigin],
+    down_ptrs: Pointer[Int, ImmutAnyOrigin],
+    down_sc: Pointer[Int, ImmutAnyOrigin],
+    hrq_fmt: Int32,
+    h: Int,
+    inter: Int,
+    act_kind: Int32,
+    out_f32: Pointer[Float32, MutAnyOrigin],
+) -> Int32:
+    if n_jobs < 0 or h <= 0 or inter <= 0 or (h & 127) != 0 or (inter & 127) != 0:
+        return Int32(-1)
+    if (
+        Int(x_f32) == 0
+        or Int(cold_tok_ids) == 0
+        or Int(cold_expert_ids) == 0
+        or Int(cold_weights) == 0
+        or Int(gate_up_ptrs) == 0
+        or Int(gate_up_sc) == 0
+        or Int(down_ptrs) == 0
+        or Int(down_sc) == 0
+        or Int(out_f32) == 0
+    ):
+        return Int32(-2)
+    if _hrq_group_bytes(hrq_fmt) < 0:
+        return Int32(-3)
+    if act_kind < HRQ_ACT_SILU or act_kind > HRQ_ACT_SITU_TANH:
+        return Int32(-4)
+
+    for j in range(n_jobs):
+        var tok = Int(cold_tok_ids.unsafe_load(j))
+        var eid = Int(cold_expert_ids.unsafe_load(j))
+        if tok < 0 or eid < 0:
+            return Int32(-1)
+        if (
+            gate_up_ptrs.unsafe_load(eid) == 0
+            or gate_up_sc.unsafe_load(eid) == 0
+            or down_ptrs.unsafe_load(eid) == 0
+            or down_sc.unsafe_load(eid) == 0
+        ):
+            return Int32(-2)
+    return Int32(0)
+
+
+def _hrq_moe_cold_experts_exec(
+    ws: Pointer[_HrqMoeWorkspace, MutAnyOrigin],
+    eff_pool: Int,
+    eff_t: Int,
+    x_f32: Pointer[Float32, ImmutAnyOrigin],
+    cold_tok_ids: Pointer[Int32, ImmutAnyOrigin],
+    cold_expert_ids: Pointer[Int32, ImmutAnyOrigin],
+    cold_weights: Pointer[Float32, ImmutAnyOrigin],
+    n_jobs: Int,
+    gate_up_ptrs: Pointer[Int, ImmutAnyOrigin],
+    gate_up_sc: Pointer[Int, ImmutAnyOrigin],
+    down_ptrs: Pointer[Int, ImmutAnyOrigin],
+    down_sc: Pointer[Int, ImmutAnyOrigin],
+    signs_in_addr: Int,
+    down_signs_addr: Int,
+    hrq_fmt: Int32,
+    h: Int,
+    inter: Int,
+    act_kind: Int32,
+    gate_cap: Float32,
+    up_cap: Float32,
+    out_f32: Pointer[Float32, MutAnyOrigin],
+) -> Int32:
+    var meta_ptr = Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(ws[].meta_i32_alloc.unsafe_ptr()))
+    var unique_toks = meta_ptr
+    var job_tok_slot = meta_ptr.unsafe_offset(n_jobs)
+    var sort_order = meta_ptr.unsafe_offset(2 * n_jobs)
+
+    # Deduplicate token indices so each token's input FWHT/ActLUT is computed once.
+    var n_unique_toks = 0
+    for j in range(n_jobs):
+        var tok = cold_tok_ids.unsafe_load(j)
+        var found = -1
+        for u in range(n_unique_toks):
+            if unique_toks.unsafe_load(u) == tok:
+                found = u
+                break
+        if found < 0:
+            found = n_unique_toks
+            unique_toks.unsafe_store(n_unique_toks, tok)
+            n_unique_toks += 1
+        job_tok_slot.unsafe_store(j, Int32(found))
+        sort_order.unsafe_store(j, Int32(j))
+
+    # Stable ascending sort by logical cold_expert_ids for PSR deterministic accumulation.
+    for i in range(1, n_jobs):
+        var key_j = sort_order.unsafe_load(i)
+        var key_eid = cold_expert_ids.unsafe_load(Int(key_j))
+        var k = i - 1
+        while k >= 0 and cold_expert_ids.unsafe_load(Int(sort_order.unsafe_load(k))) > key_eid:
+            sort_order.unsafe_store(k + 1, sort_order.unsafe_load(k))
+            k -= 1
+        sort_order.unsafe_store(k + 1, key_j)
+
+    var ng_h = h >> 7
+    var ng_i = inter >> 7
+    var gu_out_n = 2 * inter
+    var n_gu_tiles = ((gu_out_n + 15) >> 4) if hrq_fmt == HRQ_VSHUF_4B else ((gu_out_n + 127) >> 7)
+    var n_dn_tiles = ((h + 15) >> 4) if hrq_fmt == HRQ_VSHUF_4B else ((h + 127) >> 7)
+
+    var in_lut_addr = Int(ws[].in_lut_alloc.unsafe_ptr())
+    var in_inv_addr = Int(ws[].in_inv_alloc.unsafe_ptr())
+    var in_bias_addr = Int(ws[].in_bias_alloc.unsafe_ptr())
+    var gu_buf_addr = Int(ws[].gu_buf_alloc.unsafe_ptr())
+    var dn_lut_addr = Int(ws[].dn_lut_alloc.unsafe_ptr())
+    var dn_inv_addr = Int(ws[].dn_inv_alloc.unsafe_ptr())
+    var dn_bias_addr = Int(ws[].dn_bias_alloc.unsafe_ptr())
+    var job_out_addr = Int(ws[].job_out_alloc.unsafe_ptr())
+
+    var prep_task = _HrqMoeInputPrepTask(
+        hrq_fmt,
+        Int(x_f32),
+        signs_in_addr,
+        Int(unique_toks),
+        in_lut_addr,
+        in_inv_addr,
+        in_bias_addr,
+        h,
+        ng_h,
+    )
+    var total_in_groups = n_unique_toks * ng_h
+    if eff_pool != 0 and eff_t > 1 and total_in_groups >= 4:
+        var pool = Pointer[CpuThreadPool, MutAnyOrigin](unsafe_from_address=eff_pool)
+        pool[].parallel_for_steal(total_in_groups, 2, prep_task, max_threads=eff_t, min_items=4)
+    else:
+        prep_task.run(0, total_in_groups)
+
+    var gu_task = _HrqMoeGateUpTask(
+        hrq_fmt,
+        Int(cold_expert_ids),
+        Int(job_tok_slot),
+        Int(gate_up_ptrs),
+        Int(gate_up_sc),
+        in_lut_addr,
+        in_inv_addr,
+        in_bias_addr,
+        gu_buf_addr,
+        gu_out_n,
+        ng_h,
+        n_gu_tiles,
+    )
+    var total_gu_tiles = n_jobs * n_gu_tiles
+    if eff_pool != 0 and eff_t > 1 and total_gu_tiles >= 2:
+        var gu_chunk = 2 if (hrq_fmt == HRQ_VSHUF_4B and total_gu_tiles >= eff_t * 8) else 1
+        var pool = Pointer[CpuThreadPool, MutAnyOrigin](unsafe_from_address=eff_pool)
+        pool[].parallel_for_steal(total_gu_tiles, gu_chunk, gu_task, max_threads=eff_t, min_items=2)
+    else:
+        gu_task.run(0, total_gu_tiles)
+
+    var act_task = _HrqMoeActPrepTask(
+        hrq_fmt,
+        gu_buf_addr,
+        down_signs_addr,
+        dn_lut_addr,
+        dn_inv_addr,
+        dn_bias_addr,
+        inter,
+        ng_i,
+        act_kind,
+        gate_cap,
+        up_cap,
+    )
+    var total_act_groups = n_jobs * ng_i
+    if eff_pool != 0 and eff_t > 1 and total_act_groups >= 4:
+        var pool = Pointer[CpuThreadPool, MutAnyOrigin](unsafe_from_address=eff_pool)
+        pool[].parallel_for_steal(total_act_groups, 2, act_task, max_threads=eff_t, min_items=4)
+    else:
+        act_task.run(0, total_act_groups)
+
+    var dn_task = _HrqMoeDownTask(
+        hrq_fmt,
+        Int(cold_expert_ids),
+        Int(down_ptrs),
+        Int(down_sc),
+        dn_lut_addr,
+        dn_inv_addr,
+        dn_bias_addr,
+        job_out_addr,
+        h,
+        ng_i,
+        n_dn_tiles,
+    )
+    var total_dn_tiles = n_jobs * n_dn_tiles
+    if eff_pool != 0 and eff_t > 1 and total_dn_tiles >= 2:
+        var dn_chunk = 2 if (hrq_fmt == HRQ_VSHUF_4B and total_dn_tiles >= eff_t * 8) else 1
+        var pool = Pointer[CpuThreadPool, MutAnyOrigin](unsafe_from_address=eff_pool)
+        pool[].parallel_for_steal(total_dn_tiles, dn_chunk, dn_task, max_threads=eff_t, min_items=2)
+    else:
+        dn_task.run(0, total_dn_tiles)
+
+    # Accumulate weighted expert outputs in ascending PSR logical expert-ID order.
+    var job_out = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=job_out_addr)
+    for k in range(n_jobs):
+        var j = Int(sort_order.unsafe_load(k))
+        var tok = Int(cold_tok_ids.unsafe_load(j))
+        var vw = SIMD[DType.float32, 8](cold_weights.unsafe_load(j))
+        var dst = out_f32.unsafe_offset(tok * h)
+        var src = job_out.unsafe_offset(j * h)
+        var d = 0
+        while d + 8 <= h:
+            dst.unsafe_store[width=8](d, dst.unsafe_load[width=8](d) + src.unsafe_load[width=8](d) * vw)
+            d += 8
+
+    return Int32(0)
+
+
 def hrq_moe_cold_experts_pool_impl(
     pool_ptr_in: Int,
     x_f32: Pointer[Float32, ImmutAnyOrigin],
@@ -3728,37 +4008,24 @@ def hrq_moe_cold_experts_pool_impl(
         return Int32(0)
     var h = Int(hidden_size)
     var inter = Int(inter_size)
-    if n_jobs < 0 or h <= 0 or inter <= 0 or (h & 127) != 0 or (inter & 127) != 0:
-        return Int32(-1)
-    if (
-        Int(x_f32) == 0
-        or Int(cold_tok_ids) == 0
-        or Int(cold_expert_ids) == 0
-        or Int(cold_weights) == 0
-        or Int(gate_up_ptrs) == 0
-        or Int(gate_up_sc) == 0
-        or Int(down_ptrs) == 0
-        or Int(down_sc) == 0
-        or Int(out_f32) == 0
-    ):
-        return Int32(-2)
-    if _hrq_group_bytes(hrq_fmt) < 0:
-        return Int32(-3)
-    if act_kind != Int32(0) and act_kind != Int32(1):
-        return Int32(-4)
-
-    for j in range(n_jobs):
-        var tok = Int(cold_tok_ids.unsafe_load(j))
-        var eid = Int(cold_expert_ids.unsafe_load(j))
-        if tok < 0 or eid < 0:
-            return Int32(-1)
-        if (
-            gate_up_ptrs.unsafe_load(eid) == 0
-            or gate_up_sc.unsafe_load(eid) == 0
-            or down_ptrs.unsafe_load(eid) == 0
-            or down_sc.unsafe_load(eid) == 0
-        ):
-            return Int32(-2)
+    var vrc = _hrq_moe_cold_experts_validate(
+        x_f32,
+        cold_tok_ids,
+        cold_expert_ids,
+        cold_weights,
+        n_jobs,
+        gate_up_ptrs,
+        gate_up_sc,
+        down_ptrs,
+        down_sc,
+        hrq_fmt,
+        h,
+        inter,
+        act_kind,
+        out_f32,
+    )
+    if vrc != Int32(0):
+        return vrc
 
     var ws_addr = _get_hrq_moe_workspace(n_jobs, h, inter)
     if ws_addr == 0:
@@ -3774,146 +4041,279 @@ def hrq_moe_cold_experts_pool_impl(
         eff_t = default_num_threads()
         eff_pool = hrq_get_pool_ptr(eff_t)
 
-    var meta_ptr = Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(ws[].meta_i32_alloc.unsafe_ptr()))
-    var unique_toks = meta_ptr
-    var job_tok_slot = meta_ptr.unsafe_offset(n_jobs)
-    var sort_order = meta_ptr.unsafe_offset(2 * n_jobs)
-
-    # Deduplicate token indices so each token's input FWHT/ActLUT is computed once.
-    var n_unique_toks = 0
-    for j in range(n_jobs):
-        var tok = cold_tok_ids.unsafe_load(j)
-        var found = -1
-        for u in range(n_unique_toks):
-            if unique_toks.unsafe_load(u) == tok:
-                found = u
-                break
-        if found < 0:
-            found = n_unique_toks
-            unique_toks.unsafe_store(n_unique_toks, tok)
-            n_unique_toks += 1
-        job_tok_slot.unsafe_store(j, Int32(found))
-        sort_order.unsafe_store(j, Int32(j))
-
-    # Stable ascending sort by logical cold_expert_ids (PSR deterministic order).
-    for i in range(1, n_jobs):
-        var key_j = sort_order.unsafe_load(i)
-        var key_eid = cold_expert_ids.unsafe_load(Int(key_j))
-        var k = i - 1
-        while k >= 0 and cold_expert_ids.unsafe_load(Int(sort_order.unsafe_load(k))) > key_eid:
-            sort_order.unsafe_store(k + 1, sort_order.unsafe_load(k))
-            k -= 1
-        sort_order.unsafe_store(k + 1, key_j)
-
-    var ng_h = h >> 7
-    var ng_i = inter >> 7
-    var gu_out_n = 2 * inter
-    var n_gu_tiles = ((gu_out_n + 15) >> 4) if hrq_fmt == HRQ_VSHUF_4B else ((gu_out_n + 127) >> 7)
-    var n_dn_tiles = ((h + 15) >> 4) if hrq_fmt == HRQ_VSHUF_4B else ((h + 127) >> 7)
-
-    var in_lut_addr = Int(ws[].in_lut_alloc.unsafe_ptr())
-    var in_inv_addr = Int(ws[].in_inv_alloc.unsafe_ptr())
-    var in_bias_addr = Int(ws[].in_bias_alloc.unsafe_ptr())
-    var gu_buf_addr = Int(ws[].gu_buf_alloc.unsafe_ptr())
-    var dn_lut_addr = Int(ws[].dn_lut_alloc.unsafe_ptr())
-    var dn_inv_addr = Int(ws[].dn_inv_alloc.unsafe_ptr())
-    var dn_bias_addr = Int(ws[].dn_bias_alloc.unsafe_ptr())
-    var job_out_addr = Int(ws[].job_out_alloc.unsafe_ptr())
-
-    # 1. Input signs + FWHT128 + HRQ activation prep for unique tokens.
-    var prep_task = _HrqMoeInputPrepTask(
-        hrq_fmt,
-        Int(x_f32),
+    return _hrq_moe_cold_experts_exec(
+        ws,
+        eff_pool,
+        eff_t,
+        x_f32,
+        cold_tok_ids,
+        cold_expert_ids,
+        cold_weights,
+        n_jobs,
+        gate_up_ptrs,
+        gate_up_sc,
+        down_ptrs,
+        down_sc,
         signs_in_addr,
-        Int(unique_toks),
-        in_lut_addr,
-        in_inv_addr,
-        in_bias_addr,
-        h,
-        ng_h,
-    )
-    var total_in_groups = n_unique_toks * ng_h
-    if eff_pool != 0 and eff_t > 1 and total_in_groups >= 4:
-        var pool = Pointer[CpuThreadPool, MutAnyOrigin](unsafe_from_address=eff_pool)
-        pool[].parallel_for_steal(total_in_groups, 2, prep_task, max_threads=eff_t, min_items=4)
-    else:
-        prep_task.run(0, total_in_groups)
-
-    # 2. Gate + Up HRQ GEMV across all (job, tile) work units via atomic tile-stealing.
-    var gu_task = _HrqMoeGateUpTask(
+        down_signs_addr,
         hrq_fmt,
+        h,
+        inter,
+        act_kind,
+        HRQ_SITU_GATE_CAP,
+        HRQ_SITU_UP_CAP,
+        out_f32,
+    )
+
+
+@fieldwise_init
+struct _HrqAsyncJobPayload(Copyable, Movable):
+    var engine_addr: Int
+    var pool_ptr_in: Int
+    var x_addr: Int
+    var cold_tok_ids_addr: Int
+    var cold_expert_ids_addr: Int
+    var cold_weights_addr: Int
+    var n_cold_jobs: Int32
+    var hrq_fmt: Int32
+    var gate_up_ptrs_addr: Int
+    var gate_up_sc_addr: Int
+    var down_ptrs_addr: Int
+    var down_sc_addr: Int
+    var signs_in_addr: Int
+    var down_signs_addr: Int
+    var hidden_size: Int32
+    var inter_size: Int32
+    var act_kind: Int32
+    var _pad: Int32
+    var out_addr: Int
+    var gate_cap: Float32
+    var up_cap: Float32
+
+
+struct _HrqAsyncEngine(Movable):
+    """Persistent Zero-GIL async cold-expert executor with isolated workspace and thread pool."""
+
+    var ring: AsyncSpinPool
+    var ws: _HrqMoeWorkspace
+    var default_threads: Int
+    var pool_addr: Int
+    var payload_stride: Int
+    var payloads_alloc: Allocation[UInt8, alignment=ALIGN_64]
+
+    def __init__(out self):
+        self.ring = AsyncSpinPool(num_workers=1, ring_cap=ASYNC_RING_CAP)
+        self.ws = _HrqMoeWorkspace(8, 256, 256)
+        var nt = default_num_threads()
+        self.default_threads = nt
+        if nt > 1:
+            var addr = external_call["malloc", Int](size_of[CpuThreadPool]())
+            if addr != 0:
+                var ptr = Pointer[CpuThreadPool, MutAnyOrigin](unsafe_from_address=addr)
+                ptr.unsafe_write(CpuThreadPool(nt))
+            self.pool_addr = addr
+        else:
+            self.pool_addr = 0
+        self.payload_stride = _align64(size_of[_HrqAsyncJobPayload]())
+        self.payloads_alloc = alloc(
+            Layout[UInt8, alignment=ALIGN_64](count=ASYNC_RING_CAP * self.payload_stride)
+        )
+
+    def __deinit__(deinit self):
+        self.ring.close()
+        if self.pool_addr != 0:
+            var ptr = Pointer[CpuThreadPool, MutAnyOrigin](unsafe_from_address=self.pool_addr)
+            ptr.unsafe_deinit_pointee()
+            _ = external_call["free", NoneType](self.pool_addr)
+        dealloc(self.payloads_alloc^)
+
+    @always_inline
+    def payload_ptr(self, slot_idx: Int) -> Pointer[_HrqAsyncJobPayload, MutAnyOrigin]:
+        return Pointer[_HrqAsyncJobPayload, MutAnyOrigin](
+            unsafe_from_address=Int(self.payloads_alloc.unsafe_ptr())
+            + slot_idx * self.payload_stride
+        )
+
+
+def _init_zero_i64() -> Int64:
+    return Int64(0)
+
+
+comptime _HRQ_ASYNC_ENGINE_SLOT = _Global["mate_hrq_async_engine_slot", _init_zero_i64]()
+
+
+def _get_hrq_async_engine() -> Int:
+    try:
+        var slot = _HRQ_ASYNC_ENGINE_SLOT.get_or_create_ptr()
+        var slot_atomic = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=Int(slot))
+        var addr = slot_atomic[].load[ordering=Ordering.ACQUIRE]()
+        if addr > Int64(0):
+            return Int(addr)
+        while True:
+            var expected = Int64(0)
+            if slot_atomic[].compare_exchange(expected, Int64(-1)):
+                var new_addr = external_call["malloc", Int](size_of[_HrqAsyncEngine]())
+                if new_addr == 0:
+                    slot_atomic[].store[ordering=Ordering.RELEASE](Int64(0))
+                    return 0
+                var ptr = Pointer[_HrqAsyncEngine, MutAnyOrigin](unsafe_from_address=new_addr)
+                ptr.unsafe_write(_HrqAsyncEngine())
+                slot_atomic[].store[ordering=Ordering.RELEASE](Int64(new_addr))
+                return new_addr
+            addr = slot_atomic[].load[ordering=Ordering.ACQUIRE]()
+            if addr > Int64(0):
+                return Int(addr)
+            _cpu_pause()
+    except:
+        return 0
+
+
+def _hrq_async_job_exec(payload_addr: Int) abi("C") -> Int32:
+    var p = Pointer[_HrqAsyncJobPayload, ImmutAnyOrigin](unsafe_from_address=payload_addr)
+    var engine = Pointer[_HrqAsyncEngine, MutAnyOrigin](unsafe_from_address=p[].engine_addr)
+    var n_jobs = Int(p[].n_cold_jobs)
+    var h = Int(p[].hidden_size)
+    var inter = Int(p[].inter_size)
+    engine[].ws.ensure(n_jobs, h, inter)
+
+    var eff_pool = p[].pool_ptr_in
+    var eff_t = 1
+    if eff_pool != 0:
+        var pool = Pointer[CpuThreadPool, MutAnyOrigin](unsafe_from_address=eff_pool)
+        eff_t = pool[].num_threads
+    else:
+        eff_pool = engine[].pool_addr
+        eff_t = engine[].default_threads if eff_pool != 0 else 1
+
+    return _hrq_moe_cold_experts_exec(
+        Pointer[_HrqMoeWorkspace, MutAnyOrigin](unsafe_from_address=Int(Pointer(to=engine[].ws))),
+        eff_pool,
+        eff_t,
+        Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=p[].x_addr),
+        Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=p[].cold_tok_ids_addr),
+        Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=p[].cold_expert_ids_addr),
+        Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=p[].cold_weights_addr),
+        n_jobs,
+        Pointer[Int, ImmutAnyOrigin](unsafe_from_address=p[].gate_up_ptrs_addr),
+        Pointer[Int, ImmutAnyOrigin](unsafe_from_address=p[].gate_up_sc_addr),
+        Pointer[Int, ImmutAnyOrigin](unsafe_from_address=p[].down_ptrs_addr),
+        Pointer[Int, ImmutAnyOrigin](unsafe_from_address=p[].down_sc_addr),
+        p[].signs_in_addr,
+        p[].down_signs_addr,
+        p[].hrq_fmt,
+        h,
+        inter,
+        p[].act_kind,
+        p[].gate_cap,
+        p[].up_cap,
+        Pointer[Float32, MutAnyOrigin](unsafe_from_address=p[].out_addr),
+    )
+
+
+def hrq_moe_submit_async(
+    pool_ptr_in: Int,
+    x_f32: Pointer[Float32, ImmutAnyOrigin],
+    cold_tok_ids: Pointer[Int32, ImmutAnyOrigin],
+    cold_expert_ids: Pointer[Int32, ImmutAnyOrigin],
+    cold_weights: Pointer[Float32, ImmutAnyOrigin],
+    n_cold_jobs: Int32,
+    gate_up_ptrs: Pointer[Int, ImmutAnyOrigin],
+    gate_up_sc: Pointer[Int, ImmutAnyOrigin],
+    down_ptrs: Pointer[Int, ImmutAnyOrigin],
+    down_sc: Pointer[Int, ImmutAnyOrigin],
+    signs_in_addr: Int,
+    down_signs_addr: Int,
+    hrq_fmt: Int32,
+    hidden_size: Int32,
+    inter_size: Int32,
+    act_kind: Int32,
+    out_f32: Pointer[Float32, MutAnyOrigin],
+) -> Int64:
+    """Enqueue cold-expert HRQ MoE work onto the lock-free spin-ring and return job_id immediately."""
+    var n_jobs = Int(n_cold_jobs)
+    if n_jobs == 0:
+        return Int64(0)
+    var h = Int(hidden_size)
+    var inter = Int(inter_size)
+    var vrc = _hrq_moe_cold_experts_validate(
+        x_f32,
+        cold_tok_ids,
+        cold_expert_ids,
+        cold_weights,
+        n_jobs,
+        gate_up_ptrs,
+        gate_up_sc,
+        down_ptrs,
+        down_sc,
+        hrq_fmt,
+        h,
+        inter,
+        act_kind,
+        out_f32,
+    )
+    if vrc != Int32(0):
+        return Int64(vrc)
+
+    var eng_addr = _get_hrq_async_engine()
+    if eng_addr == 0:
+        return Int64(-5)
+    var engine = Pointer[_HrqAsyncEngine, MutAnyOrigin](unsafe_from_address=eng_addr)
+    var res = engine[].ring.reserve_slot()
+    var job_id = res[0]
+    var slot_idx = res[1]
+    if job_id <= Int64(0) or slot_idx < 0:
+        return Int64(-5)
+
+    var payload = engine[].payload_ptr(slot_idx)
+    payload[] = _HrqAsyncJobPayload(
+        eng_addr,
+        pool_ptr_in,
+        Int(x_f32),
+        Int(cold_tok_ids),
         Int(cold_expert_ids),
-        Int(job_tok_slot),
+        Int(cold_weights),
+        n_cold_jobs,
+        hrq_fmt,
         Int(gate_up_ptrs),
         Int(gate_up_sc),
-        in_lut_addr,
-        in_inv_addr,
-        in_bias_addr,
-        gu_buf_addr,
-        gu_out_n,
-        ng_h,
-        n_gu_tiles,
-    )
-    var total_gu_tiles = n_jobs * n_gu_tiles
-    if eff_pool != 0 and eff_t > 1 and total_gu_tiles >= 2:
-        var gu_chunk = 2 if (hrq_fmt == HRQ_VSHUF_4B and total_gu_tiles >= eff_t * 8) else 1
-        var pool = Pointer[CpuThreadPool, MutAnyOrigin](unsafe_from_address=eff_pool)
-        pool[].parallel_for_steal(total_gu_tiles, gu_chunk, gu_task, max_threads=eff_t, min_items=2)
-    else:
-        gu_task.run(0, total_gu_tiles)
-
-    # 3. Fused SiLU / GeLU_tanh + down_signs + FWHT128 + HRQ prep for down_proj.
-    var act_task = _HrqMoeActPrepTask(
-        hrq_fmt,
-        gu_buf_addr,
-        down_signs_addr,
-        dn_lut_addr,
-        dn_inv_addr,
-        dn_bias_addr,
-        inter,
-        ng_i,
-        act_kind,
-    )
-    var total_act_groups = n_jobs * ng_i
-    if eff_pool != 0 and eff_t > 1 and total_act_groups >= 4:
-        var pool = Pointer[CpuThreadPool, MutAnyOrigin](unsafe_from_address=eff_pool)
-        pool[].parallel_for_steal(total_act_groups, 2, act_task, max_threads=eff_t, min_items=4)
-    else:
-        act_task.run(0, total_act_groups)
-
-    # 4. Down HRQ GEMV across all (job, tile) work units via atomic tile-stealing.
-    var dn_task = _HrqMoeDownTask(
-        hrq_fmt,
-        Int(cold_expert_ids),
         Int(down_ptrs),
         Int(down_sc),
-        dn_lut_addr,
-        dn_inv_addr,
-        dn_bias_addr,
-        job_out_addr,
-        h,
-        ng_i,
-        n_dn_tiles,
+        signs_in_addr,
+        down_signs_addr,
+        hidden_size,
+        inter_size,
+        act_kind,
+        Int32(0),
+        Int(out_f32),
+        HRQ_SITU_GATE_CAP,
+        HRQ_SITU_UP_CAP,
     )
-    var total_dn_tiles = n_jobs * n_dn_tiles
-    if eff_pool != 0 and eff_t > 1 and total_dn_tiles >= 2:
-        var dn_chunk = 2 if (hrq_fmt == HRQ_VSHUF_4B and total_dn_tiles >= eff_t * 8) else 1
-        var pool = Pointer[CpuThreadPool, MutAnyOrigin](unsafe_from_address=eff_pool)
-        pool[].parallel_for_steal(total_dn_tiles, dn_chunk, dn_task, max_threads=eff_t, min_items=2)
-    else:
-        dn_task.run(0, total_dn_tiles)
+    engine[].ring.publish_slot(slot_idx, job_id, _hrq_async_job_exec, Int(payload), pool_ptr_in)
+    return job_id
 
-    # 5. Accumulate weighted expert outputs in deterministic ascending PSR logical ID order.
-    var job_out = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=job_out_addr)
-    for k in range(n_jobs):
-        var j = Int(sort_order.unsafe_load(k))
-        var tok = Int(cold_tok_ids.unsafe_load(j))
-        var vw = SIMD[DType.float32, 8](cold_weights.unsafe_load(j))
-        var dst = out_f32.unsafe_offset(tok * h)
-        var src = job_out.unsafe_offset(j * h)
-        var d = 0
-        while d + 8 <= h:
-            dst.unsafe_store[width=8](d, dst.unsafe_load[width=8](d) + src.unsafe_load[width=8](d) * vw)
-            d += 8
 
-    return Int32(0)
+def hrq_moe_wait(job_id: Int64) -> Int32:
+    """Spin-wait completion of an async HRQ MoE job submitted via hrq_moe_submit_async."""
+    if job_id == Int64(0):
+        return Int32(0)
+    if job_id < Int64(0):
+        return Int32(job_id)
+    var eng_addr = _get_hrq_async_engine()
+    if eng_addr == 0:
+        return Int32(-5)
+    var engine = Pointer[_HrqAsyncEngine, MutAnyOrigin](unsafe_from_address=eng_addr)
+    return engine[].ring.wait(job_id)
+
+
+def hrq_moe_poll(job_id: Int64) -> Int32:
+    """Non-blocking state query for an async HRQ MoE job (0=IDLE, 1=READY, 2=RUNNING, 3=DONE)."""
+    if job_id == Int64(0):
+        return Int32(3)
+    if job_id < Int64(0):
+        return Int32(-1)
+    var eng_addr = _get_hrq_async_engine()
+    if eng_addr == 0:
+        return Int32(-5)
+    var engine = Pointer[_HrqAsyncEngine, MutAnyOrigin](unsafe_from_address=eng_addr)
+    return engine[].ring.poll(job_id)
+
