@@ -6386,6 +6386,1237 @@ void mate_cuda_spec_verify_and_advance(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// Bole Value-Tiled Finite-Neumann GDN Tree Verification (arXiv:2608.01651).
+// Supports flat-ragged packed forests up to N_tree <= 64 per request, value-domain
+// tiling b_v = 32 (4x CTAs per head for D_v = 128), low static SMEM (< 20 KB/CTA),
+// zero register spills, ReplaySSM deferred tape fold, and optional accept_path commit.
+
+static constexpr int GDN_BOLE_MAX_NODES = 64;
+static constexpr int GDN_BOLE_BV = 32;
+
+// Stage 1: Factor Producer Kernel.
+// Grid: (num_v_heads, num_trees), Block: 256 threads (8 warps).
+// Static SMEM: ~19.0 KB < 20 KB. Computes per-tree topology, cumulative log decays,
+// normalized Q/K (and optional FWHT V for H2-FP8), and matrices G and C in b_k=32 tiles.
+__global__ void __launch_bounds__(256, 2)
+gdn_bole_factor_producer_kernel(
+    const void* __restrict__ qkv_forest,
+    const void* __restrict__ a_forest,
+    const void* __restrict__ b_forest,
+    const void* __restrict__ A_log,
+    const void* __restrict__ dt_bias,
+    const int32_t* __restrict__ parent_idx_t,
+    const int32_t* __restrict__ cu_req_nodes,
+    float* __restrict__ G_buf,
+    float* __restrict__ C_buf,
+    float* __restrict__ log_g_buf,
+    float* __restrict__ g_node_buf,
+    float* __restrict__ beta_buf,
+    int32_t* __restrict__ topo_buf,
+    int32_t* __restrict__ max_depth_buf,
+    float* __restrict__ q_norm_buf,
+    float* __restrict__ k_norm_buf,
+    float* __restrict__ v_fwht_buf,
+    int num_k_heads,
+    int num_v_heads,
+    int head_k_dim,
+    int head_v_dim,
+    int g_stride,
+    int use_fwht,
+    int qkv_dtype,
+    int a_dtype,
+    int b_dtype,
+    int alog_dtype,
+    int dt_dtype) {
+    const int hv = static_cast<int>(blockIdx.x);
+    const int bs = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    const int n_start = cu_req_nodes[bs];
+    const int n_end = cu_req_nodes[bs + 1];
+    const int n_tok = n_end - n_start;
+    if (n_tok <= 0 || n_tok > GDN_BOLE_MAX_NODES) {
+        if (tid == 0 && hv == 0) {
+            max_depth_buf[bs] = 0;
+        }
+        return;
+    }
+
+    const int kv_repeat = num_v_heads / num_k_heads;
+    const int hk = hv / kv_repeat;
+    const bool is_k_owner = (hv % kv_repeat) == 0;
+
+    const int64_t key_dim = static_cast<int64_t>(num_k_heads) * head_k_dim;
+    const int64_t val_dim = static_cast<int64_t>(num_v_heads) * head_v_dim;
+    const int64_t qkv_stride = key_dim * 2 + val_dim;
+    const int64_t head_slot = static_cast<int64_t>(bs) * num_v_heads + hv;
+
+    __shared__ int sh_parent[GDN_BOLE_MAX_NODES];
+    __shared__ int sh_topo[GDN_BOLE_MAX_NODES];
+    __shared__ int sh_depth[GDN_BOLE_MAX_NODES];
+    __shared__ uint64_t sh_anc_mask[GDN_BOLE_MAX_NODES];
+    __shared__ uint64_t sh_sanc_mask[GDN_BOLE_MAX_NODES];
+    __shared__ float sh_g[GDN_BOLE_MAX_NODES];
+    __shared__ float sh_log_g[GDN_BOLE_MAX_NODES];
+    __shared__ float sh_beta[GDN_BOLE_MAX_NODES];
+    __shared__ float sh_q_sc[GDN_BOLE_MAX_NODES];
+    __shared__ float sh_k_sc[GDN_BOLE_MAX_NODES];
+    __shared__ float sh_q_tile[GDN_BOLE_MAX_NODES * 32];
+    __shared__ float sh_k_tile[GDN_BOLE_MAX_NODES * 32];
+    __shared__ int sh_max_depth;
+
+    if (tid < n_tok) {
+        sh_parent[tid] = parent_idx_t[n_start + tid];
+    }
+    __syncthreads();
+
+    // 1. Build 64-node topological order, 64-bit ancestor masks, depths, and gates.
+    if (tid == 0) {
+        const float neg_exp_alog = -expf(gdn_load_typed(A_log, hv, alog_dtype));
+        const float dt_val = gdn_load_typed(dt_bias, hv, dt_dtype);
+
+        uint64_t placed = 0ULL;
+        int out_pos = 0;
+        for (int pass = 0; pass < n_tok && out_pos < n_tok; ++pass) {
+            for (int i = 0; i < n_tok; ++i) {
+                const uint64_t bit_i = 1ULL << i;
+                if ((placed & bit_i) != 0ULL) continue;
+                const int p = sh_parent[i];
+                if (p < 0 || p >= n_tok || ((placed & (1ULL << p)) != 0ULL)) {
+                    sh_topo[out_pos++] = i;
+                    placed |= bit_i;
+                }
+            }
+        }
+        for (int i = 0; i < n_tok && out_pos < n_tok; ++i) {
+            const uint64_t bit_i = 1ULL << i;
+            if ((placed & bit_i) == 0ULL) {
+                sh_topo[out_pos++] = i;
+                placed |= bit_i;
+            }
+        }
+        for (int i = 0; i < n_tok; ++i) {
+            const int64_t h_idx = static_cast<int64_t>(n_start + i) * num_v_heads + hv;
+            const float a_val = gdn_load_typed(a_forest, h_idx, a_dtype);
+            const float b_val = gdn_load_typed(b_forest, h_idx, b_dtype);
+            sh_g[i] = neg_exp_alog * gdn_softplus(a_val + dt_val);
+            sh_beta[i] = 1.0f / (1.0f + expf(-b_val));
+        }
+        int m_depth = 0;
+        for (int t = 0; t < n_tok; ++t) {
+            const int i = sh_topo[t];
+            const int p = sh_parent[i];
+            const bool has_p = (p >= 0 && p < n_tok);
+            const uint64_t p_anc = has_p ? sh_anc_mask[p] : 0ULL;
+            sh_sanc_mask[i] = p_anc;
+            sh_anc_mask[i] = p_anc | (1ULL << i);
+            sh_log_g[i] = (has_p ? sh_log_g[p] : 0.0f) + sh_g[i];
+            const int d_i = has_p ? (sh_depth[p] + 1) : 0;
+            sh_depth[i] = d_i;
+            if (d_i > m_depth) {
+                m_depth = d_i;
+            }
+        }
+        sh_max_depth = m_depth;
+        if (hv == 0) {
+            max_depth_buf[bs] = m_depth;
+        }
+    }
+    __syncthreads();
+
+    if (tid < n_tok) {
+        log_g_buf[head_slot * g_stride + tid] = sh_log_g[tid];
+        g_node_buf[head_slot * g_stride + tid] = sh_g[tid];
+        beta_buf[head_slot * g_stride + tid] = sh_beta[tid];
+        if (hv == 0) {
+            topo_buf[static_cast<int64_t>(bs) * g_stride + tid] = sh_topo[tid];
+        }
+    }
+
+    // 2. Compute L2 normalization scales for Q_i, K_i across 8 warps, and emit q_norm/k_norm/v_fwht.
+    const float inv_sqrt_dk = rsqrtf(static_cast<float>(head_k_dim));
+    for (int i = warp_id; i < n_tok; i += 8) {
+        const int64_t tok_idx = static_cast<int64_t>(n_start + i);
+        const int64_t qkv_base = tok_idx * qkv_stride;
+        const int64_t q_base = qkv_base + static_cast<int64_t>(hk) * head_k_dim;
+        const int64_t k_base = qkv_base + key_dim + static_cast<int64_t>(hk) * head_k_dim;
+
+        float* w_q_tmp = sh_q_tile + warp_id * 128;
+        float* w_k_tmp = sh_k_tile + warp_id * 128;
+        float q_sq = 0.0f;
+        float k_sq = 0.0f;
+        for (int c = lane; c < head_k_dim; c += 32) {
+            const float qv = gdn_load_typed(qkv_forest, q_base + c, qkv_dtype);
+            const float kv = gdn_load_typed(qkv_forest, k_base + c, qkv_dtype);
+            w_q_tmp[c] = qv;
+            w_k_tmp[c] = kv;
+            q_sq += qv * qv;
+            k_sq += kv * kv;
+        }
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            q_sq += __shfl_xor_sync(0xFFFFFFFFu, q_sq, d);
+            k_sq += __shfl_xor_sync(0xFFFFFFFFu, k_sq, d);
+        }
+        const float q_sc = rsqrtf(q_sq + 1e-6f) * inv_sqrt_dk;
+        const float k_sc = rsqrtf(k_sq + 1e-6f);
+        if (lane == 0) {
+            sh_q_sc[i] = q_sc;
+            sh_k_sc[i] = k_sc;
+        }
+        if (is_k_owner) {
+            for (int c = lane; c < head_k_dim; c += 32) {
+                w_q_tmp[c] *= q_sc;
+                w_k_tmp[c] *= k_sc;
+            }
+            __syncwarp();
+            if (use_fwht != 0) {
+                if (head_k_dim == 128) {
+                    gdn_fwht_128_warp0(w_q_tmp, lane);
+                    gdn_fwht_128_warp0(w_k_tmp, lane);
+                } else if (head_k_dim == 64) {
+                    gdn_fwht_64_warp0(w_q_tmp, lane);
+                    gdn_fwht_64_warp0(w_k_tmp, lane);
+                } else if (head_k_dim == 32) {
+                    gdn_fwht_32_warp0(w_q_tmp, lane);
+                    gdn_fwht_32_warp0(w_k_tmp, lane);
+                }
+                __syncwarp();
+            }
+            const int64_t qk_dst = (tok_idx * num_k_heads + hk) * head_k_dim;
+            for (int c = lane; c < head_k_dim; c += 32) {
+                q_norm_buf[qk_dst + c] = w_q_tmp[c];
+                k_norm_buf[qk_dst + c] = w_k_tmp[c];
+            }
+        }
+        if (use_fwht != 0 && v_fwht_buf != nullptr) {
+            const int64_t v_base = qkv_base + key_dim * 2 + static_cast<int64_t>(hv) * head_v_dim;
+            for (int c = lane; c < head_v_dim; c += 32) {
+                w_q_tmp[c] = gdn_load_typed(qkv_forest, v_base + c, qkv_dtype);
+            }
+            __syncwarp();
+            if (head_v_dim == 128) {
+                gdn_fwht_128_warp0(w_q_tmp, lane);
+            } else if (head_v_dim == 64) {
+                gdn_fwht_64_warp0(w_q_tmp, lane);
+            } else if (head_v_dim == 32) {
+                gdn_fwht_32_warp0(w_q_tmp, lane);
+            }
+            __syncwarp();
+            const int64_t v_dst = (tok_idx * num_v_heads + hv) * head_v_dim;
+            for (int c = lane; c < head_v_dim; c += 32) {
+                v_fwht_buf[v_dst + c] = w_q_tmp[c];
+            }
+        }
+    }
+    __syncthreads();
+
+    // 3. Build G[i, j] = beta_i * exp(L_i - L_j) * <k_i, k_j> * 1[j in A(i)]
+    //    and   C[i, j] = exp(L_i - L_j) * <q_i, k_j> * 1[j in A(i) U {i}]
+    //    via b_k = 32 tiled streaming into sh_q_tile/sh_k_tile (orthogonal FWHT preserves dots).
+    float* G_head = G_buf + head_slot * static_cast<int64_t>(g_stride) * g_stride;
+    float* C_head = C_buf + head_slot * static_cast<int64_t>(g_stride) * g_stride;
+    const int total_pairs = n_tok * n_tok;
+
+    for (int k0 = 0; k0 < head_k_dim; k0 += 32) {
+        const int tile_elems = n_tok * 32;
+        for (int idx = tid; idx < tile_elems; idx += 256) {
+            const int i = idx >> 5;
+            const int c = idx & 31;
+            const int k_col = k0 + c;
+            if (k_col < head_k_dim) {
+                const int64_t qkv_base = static_cast<int64_t>(n_start + i) * qkv_stride;
+                const float qv = gdn_load_typed(
+                    qkv_forest, qkv_base + static_cast<int64_t>(hk) * head_k_dim + k_col, qkv_dtype);
+                const float kv = gdn_load_typed(
+                    qkv_forest, qkv_base + key_dim + static_cast<int64_t>(hk) * head_k_dim + k_col, qkv_dtype);
+                sh_q_tile[idx] = qv * sh_q_sc[i];
+                sh_k_tile[idx] = kv * sh_k_sc[i];
+            } else {
+                sh_q_tile[idx] = 0.0f;
+                sh_k_tile[idx] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        for (int pair = tid; pair < total_pairs; pair += 256) {
+            const int i = pair / n_tok;
+            const int j = pair - i * n_tok;
+            const uint64_t j_bit = 1ULL << j;
+            const bool is_anc = (sh_anc_mask[i] & j_bit) != 0ULL;
+            const bool is_sanc = (sh_sanc_mask[i] & j_bit) != 0ULL;
+            if (is_anc) {
+                const float* qi = sh_q_tile + i * 32;
+                const float* kj = sh_k_tile + j * 32;
+                float qk_acc = 0.0f;
+                float kk_acc = 0.0f;
+                if (is_sanc) {
+                    const float* ki = sh_k_tile + i * 32;
+                    #pragma unroll
+                    for (int c = 0; c < 32; ++c) {
+                        const float kjc = kj[c];
+                        qk_acc = fmaf(qi[c], kjc, qk_acc);
+                        kk_acc = fmaf(ki[c], kjc, kk_acc);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int c = 0; c < 32; ++c) {
+                        qk_acc = fmaf(qi[c], kj[c], qk_acc);
+                    }
+                }
+                const int out_idx = i * g_stride + j;
+                if (k0 == 0) {
+                    C_head[out_idx] = qk_acc;
+                    G_head[out_idx] = is_sanc ? kk_acc : 0.0f;
+                } else {
+                    C_head[out_idx] += qk_acc;
+                    if (is_sanc) {
+                        G_head[out_idx] += kk_acc;
+                    }
+                }
+            } else if (k0 == 0) {
+                const int out_idx = i * g_stride + j;
+                C_head[out_idx] = 0.0f;
+                G_head[out_idx] = 0.0f;
+            }
+        }
+        __syncthreads();
+    }
+
+    // Apply decay and beta factors to G and C.
+    for (int pair = tid; pair < total_pairs; pair += 256) {
+        const int i = pair / n_tok;
+        const int j = pair - i * n_tok;
+        const uint64_t j_bit = 1ULL << j;
+        if ((sh_anc_mask[i] & j_bit) != 0ULL) {
+            const float diff = fminf(0.0f, sh_log_g[i] - sh_log_g[j]);
+            const float decay_ji = expf(diff);
+            const int out_idx = i * g_stride + j;
+            C_head[out_idx] *= decay_ji;
+            if ((sh_sanc_mask[i] & j_bit) != 0ULL) {
+                G_head[out_idx] *= sh_beta[i] * decay_ji;
+            }
+        }
+    }
+}
+
+// Stage 2: Value-Tiled Finite-Neumann + ReplaySSM Deferred Tape Kernel.
+// Grid: (num_v_heads * n_v_tiles, num_trees), Block: 128 threads (4 row-groups x b_v=32 cols).
+// Static SMEM: ~18.0 KB < 20 KB -> 4x CTAs per head for D_v = 128, high SM occupancy, 0 spills.
+template <int STATE_MODE>
+__global__ void __launch_bounds__(128, 4)
+gdn_bole_value_tile_kernel(
+    const void* __restrict__ qkv_forest,
+    const float* __restrict__ q_norm_buf,
+    const float* __restrict__ k_norm_buf,
+    const float* __restrict__ v_fwht_buf,
+    const float* __restrict__ G_buf,
+    const float* __restrict__ C_buf,
+    const float* __restrict__ log_g_buf,
+    const float* __restrict__ beta_buf,
+    const int32_t* __restrict__ topo_buf,
+    const int32_t* __restrict__ max_depth_buf,
+    const int32_t* __restrict__ cu_req_nodes,
+    const void* __restrict__ A_log,
+    const void* __restrict__ dt_bias,
+    void* __restrict__ state_ckpt,
+    const void* __restrict__ state_row_scale,
+    float* __restrict__ state_tmp_f32,
+    const void* __restrict__ tape_qkv,
+    const void* __restrict__ tape_a,
+    const void* __restrict__ tape_b,
+    const int32_t* __restrict__ tape_len_t,
+    const int32_t* __restrict__ accept_path_t,
+    float* __restrict__ out_raw,
+    int num_k_heads,
+    int num_v_heads,
+    int head_k_dim,
+    int head_v_dim,
+    int n_v_tiles,
+    int g_stride,
+    int tape_cap,
+    int accept_stride,
+    int accept_is_batched,
+    int neumann_max_depth,
+    int use_fwht,
+    int qkv_dtype,
+    int tape_qkv_dtype,
+    int tape_a_dtype,
+    int tape_b_dtype,
+    int alog_dtype,
+    int dt_dtype,
+    int scale_dtype) {
+    static constexpr bool IS_H2_FP8 = (STATE_MODE == GDN_STATE_H2_FP8);
+    const int hv = static_cast<int>(blockIdx.x) / n_v_tiles;
+    const int v_tile = static_cast<int>(blockIdx.x) - hv * n_v_tiles;
+    const int bs = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int rg = tid >> 5;   // 0..3
+    const int col = tid & 31;  // 0..31
+    const int v_col = v_tile * GDN_BOLE_BV + col;
+    const bool col_valid = (v_col < head_v_dim);
+
+    const int n_start = cu_req_nodes[bs];
+    const int n_end = cu_req_nodes[bs + 1];
+    const int n_tok = n_end - n_start;
+    if (n_tok <= 0 || n_tok > GDN_BOLE_MAX_NODES) {
+        return;
+    }
+
+    const int kv_repeat = num_v_heads / num_k_heads;
+    const int hk = hv / kv_repeat;
+    const int64_t key_dim = static_cast<int64_t>(num_k_heads) * head_k_dim;
+    const int64_t val_dim = static_cast<int64_t>(num_v_heads) * head_v_dim;
+    const int64_t qkv_stride = key_dim * 2 + val_dim;
+    const int64_t head_slot = static_cast<int64_t>(bs) * num_v_heads + hv;
+    const int64_t bs_tape_base = static_cast<int64_t>(bs) * tape_cap;
+
+    __shared__ float sh_U[GDN_BOLE_MAX_NODES * GDN_BOLE_BV];
+    __shared__ float sh_Z[GDN_BOLE_MAX_NODES * GDN_BOLE_BV];
+    __shared__ float sh_vec[128];
+    __shared__ float sh_buf[4 * GDN_BOLE_BV];
+    __shared__ float sh_log_g[GDN_BOLE_MAX_NODES];
+    __shared__ float sh_beta[GDN_BOLE_MAX_NODES];
+    __shared__ int sh_topo[GDN_BOLE_MAX_NODES];
+    __shared__ int sh_accept[GDN_BOLE_MAX_NODES];
+    __shared__ float sh_reduce[4];
+    __shared__ float sh_decay_t;
+    __shared__ float sh_beta_t;
+    __shared__ int sh_accept_len;
+    __shared__ int sh_max_depth;
+
+    if (tid < n_tok) {
+        sh_log_g[tid] = log_g_buf[head_slot * g_stride + tid];
+        sh_beta[tid] = beta_buf[head_slot * g_stride + tid];
+        sh_topo[tid] = topo_buf[static_cast<int64_t>(bs) * g_stride + tid];
+    }
+    if (tid == 0) {
+        sh_max_depth = max_depth_buf[bs];
+        int alen = 0;
+        if (accept_path_t != nullptr && accept_stride > 0) {
+            const int64_t a_off =
+                (accept_is_batched != 0) ? (static_cast<int64_t>(bs) * accept_stride) : 0;
+            const int lim = (accept_stride < GDN_BOLE_MAX_NODES) ? accept_stride : GDN_BOLE_MAX_NODES;
+            for (int k = 0; k < lim; ++k) {
+                const int node = accept_path_t[a_off + k];
+                if (node < 0 || node >= n_tok) break;
+                sh_accept[alen++] = node;
+            }
+        }
+        sh_accept_len = alen;
+    }
+    __syncthreads();
+
+    // 1. Load recurrent state S_pre[row0..row0+31, v_col] ONCE into registers s_reg[32].
+    const int row0 = rg * 32;
+    float s_reg[32];
+    const int64_t s_head_off = head_slot * static_cast<int64_t>(head_k_dim) * head_v_dim;
+    if constexpr (STATE_MODE == GDN_STATE_H2_FP8) {
+        const uint8_t* __restrict__ s_fp8 =
+            reinterpret_cast<const uint8_t*>(state_ckpt) + s_head_off;
+        const int64_t sc_base = head_slot * head_k_dim;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            const int row_idx = row0 + r;
+            if (row_idx < head_k_dim && col_valid) {
+                const float rsc = gdn_load_typed(state_row_scale, sc_base + row_idx, scale_dtype);
+                s_reg[r] = gdn_e4m3fn_to_f32(s_fp8[row_idx * head_v_dim + v_col]) * rsc;
+            } else {
+                s_reg[r] = 0.0f;
+            }
+        }
+    } else if constexpr (STATE_MODE == GDN_STATE_BF16_SR) {
+        const __nv_bfloat16* __restrict__ s_bf16 =
+            reinterpret_cast<const __nv_bfloat16*>(state_ckpt) + s_head_off;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            const int row_idx = row0 + r;
+            s_reg[r] = (row_idx < head_k_dim && col_valid)
+                ? __bfloat162float(s_bf16[row_idx * head_v_dim + v_col])
+                : 0.0f;
+        }
+    } else {
+        const float* __restrict__ s_f32 =
+            reinterpret_cast<const float*>(state_ckpt) + s_head_off;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            const int row_idx = row0 + r;
+            s_reg[r] = (row_idx < head_k_dim && col_valid)
+                ? s_f32[row_idx * head_v_dim + v_col]
+                : 0.0f;
+        }
+    }
+
+    // 2. Fold pending ReplaySSM deferred tape directly inside this value-tile owner.
+    int w_valid = (tape_len_t != nullptr && tape_cap > 0) ? tape_len_t[bs] : 0;
+    if (w_valid < 0) w_valid = 0;
+    if (w_valid > tape_cap) w_valid = tape_cap;
+
+    if (w_valid > 0) {
+        const float neg_exp_alog = -expf(gdn_load_typed(A_log, hv, alog_dtype));
+        const float dt_val = gdn_load_typed(dt_bias, hv, dt_dtype);
+        for (int t = 0; t < w_valid; ++t) {
+            const int64_t tok_idx = bs_tape_base + t;
+            const int64_t qkv_base = tok_idx * qkv_stride;
+            float k_sq = 0.0f;
+            if (tid < head_k_dim) {
+                const float kv = gdn_load_typed(
+                    tape_qkv, qkv_base + key_dim + static_cast<int64_t>(hk) * head_k_dim + tid,
+                    tape_qkv_dtype);
+                sh_vec[tid] = kv;
+                k_sq = kv * kv;
+            } else {
+                sh_vec[tid] = 0.0f;
+            }
+            #pragma unroll
+            for (int d = 16; d > 0; d >>= 1) {
+                k_sq += __shfl_xor_sync(0xFFFFFFFFu, k_sq, d);
+            }
+            if (col == 0) {
+                sh_reduce[rg] = k_sq;
+            }
+            if constexpr (IS_H2_FP8) {
+                if (use_fwht != 0 && tid < head_v_dim) {
+                    sh_Z[tid] = gdn_load_typed(
+                        tape_qkv,
+                        qkv_base + key_dim * 2 + static_cast<int64_t>(hv) * head_v_dim + tid,
+                        tape_qkv_dtype);
+                }
+            }
+            __syncthreads();
+            if (tid == 0) {
+                const float tot_k = sh_reduce[0] + sh_reduce[1] + sh_reduce[2] + sh_reduce[3];
+                sh_reduce[0] = rsqrtf(tot_k + 1e-6f);
+                const int64_t h_idx = tok_idx * num_v_heads + hv;
+                const float a_val = gdn_load_typed(tape_a, h_idx, tape_a_dtype);
+                const float b_val = gdn_load_typed(tape_b, h_idx, tape_b_dtype);
+                sh_decay_t = expf(neg_exp_alog * gdn_softplus(a_val + dt_val));
+                sh_beta_t = 1.0f / (1.0f + expf(-b_val));
+            }
+            __syncthreads();
+            if (tid < head_k_dim) {
+                sh_vec[tid] *= sh_reduce[0];
+            }
+            __syncthreads();
+            if constexpr (IS_H2_FP8) {
+                if (use_fwht != 0 && tid < 32) {
+                    if (head_k_dim == 128) {
+                        gdn_fwht_128_warp0(sh_vec, col);
+                        gdn_fwht_128_warp0(sh_Z, col);
+                    } else if (head_k_dim == 64) {
+                        gdn_fwht_64_warp0(sh_vec, col);
+                        gdn_fwht_64_warp0(sh_Z, col);
+                    } else if (head_k_dim == 32) {
+                        gdn_fwht_32_warp0(sh_vec, col);
+                        gdn_fwht_32_warp0(sh_Z, col);
+                    }
+                }
+                __syncthreads();
+            }
+            const float decay = sh_decay_t;
+            const float beta = sh_beta_t;
+            float partial_kv = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 32; ++r) {
+                const float sv = s_reg[r] * decay;
+                s_reg[r] = sv;
+                if (row0 + r < head_k_dim) {
+                    partial_kv = fmaf(sv, sh_vec[row0 + r], partial_kv);
+                }
+            }
+            sh_buf[rg * GDN_BOLE_BV + col] = partial_kv;
+            __syncthreads();
+            if (rg == 0) {
+                const float kv_mem =
+                    sh_buf[col] + sh_buf[32 + col] + sh_buf[64 + col] + sh_buf[96 + col];
+                float vt = 0.0f;
+                if (col_valid) {
+                    if constexpr (IS_H2_FP8) {
+                        vt = (use_fwht != 0)
+                            ? sh_Z[v_col]
+                            : gdn_load_typed(
+                                  tape_qkv,
+                                  qkv_base + key_dim * 2 + static_cast<int64_t>(hv) * head_v_dim + v_col,
+                                  tape_qkv_dtype);
+                    } else {
+                        vt = gdn_load_typed(
+                            tape_qkv,
+                            qkv_base + key_dim * 2 + static_cast<int64_t>(hv) * head_v_dim + v_col,
+                            tape_qkv_dtype);
+                    }
+                }
+                sh_buf[col] = (vt - kv_mem) * beta;
+            }
+            __syncthreads();
+            const float delta_j = sh_buf[col];
+            #pragma unroll
+            for (int r = 0; r < 32; ++r) {
+                if (row0 + r < head_k_dim) {
+                    s_reg[r] = fmaf(sh_vec[row0 + r], delta_j, s_reg[r]);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // 3. Compute B_0^{(r)} = D_P (Q S_pre^{(r)}) into out_raw and
+    //    R^{(r)} = D_beta (V^{(r)} - D_P (K S_pre^{(r)})) into sh_U and sh_Z.
+    for (int i = 0; i < n_tok; ++i) {
+        const int64_t tok_idx = static_cast<int64_t>(n_start + i);
+        const int64_t qk_src = (tok_idx * num_k_heads + hk) * head_k_dim;
+        const float p_i = expf(sh_log_g[i]);
+
+        // 3a. Q_i S_pre^{(r)}
+        sh_vec[tid] = (tid < head_k_dim) ? q_norm_buf[qk_src + tid] : 0.0f;
+        __syncthreads();
+        float acc_q = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            acc_q = fmaf(s_reg[r], sh_vec[row0 + r], acc_q);
+        }
+        sh_buf[rg * GDN_BOLE_BV + col] = acc_q;
+        __syncthreads();
+        if (rg == 0 && col_valid) {
+            const float sq =
+                sh_buf[col] + sh_buf[32 + col] + sh_buf[64 + col] + sh_buf[96 + col];
+            out_raw[tok_idx * val_dim + static_cast<int64_t>(hv) * head_v_dim + v_col] = p_i * sq;
+        }
+        __syncthreads();
+
+        // 3b. K_i S_pre^{(r)} -> R_i^{(r)}
+        sh_vec[tid] = (tid < head_k_dim) ? k_norm_buf[qk_src + tid] : 0.0f;
+        __syncthreads();
+        float acc_k = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            acc_k = fmaf(s_reg[r], sh_vec[row0 + r], acc_k);
+        }
+        sh_buf[rg * GDN_BOLE_BV + col] = acc_k;
+        __syncthreads();
+        if (rg == 0) {
+            float r_val = 0.0f;
+            if (col_valid) {
+                const float sk =
+                    sh_buf[col] + sh_buf[32 + col] + sh_buf[64 + col] + sh_buf[96 + col];
+                float vv;
+                if constexpr (IS_H2_FP8) {
+                    vv = (use_fwht != 0 && v_fwht_buf != nullptr)
+                        ? v_fwht_buf[(tok_idx * num_v_heads + hv) * head_v_dim + v_col]
+                        : gdn_load_typed(
+                              qkv_forest,
+                              tok_idx * qkv_stride + key_dim * 2 + static_cast<int64_t>(hv) * head_v_dim + v_col,
+                              qkv_dtype);
+                } else {
+                    vv = gdn_load_typed(
+                        qkv_forest,
+                        tok_idx * qkv_stride + key_dim * 2 + static_cast<int64_t>(hv) * head_v_dim + v_col,
+                        qkv_dtype);
+                }
+                r_val = sh_beta[i] * (vv - p_i * sk);
+            }
+            sh_U[i * GDN_BOLE_BV + col] = r_val;
+            sh_Z[i * GDN_BOLE_BV + col] = r_val;
+        }
+        __syncthreads();
+    }
+
+    // 4. Solve (I + G) U^{(r)} = R^{(r)}.
+    //    Shallow trees (d <= neumann_max_depth): exact finite-Neumann series G^{d+1} = 0.
+    //    Deep chains (d > neumann_max_depth): topological forward substitution O(N^2 b_v).
+    const float* G_head = G_buf + head_slot * static_cast<int64_t>(g_stride) * g_stride;
+    if (sh_max_depth <= neumann_max_depth) {
+        for (int m = 0; m < sh_max_depth; ++m) {
+            float z_next[16];
+            #pragma unroll
+            for (int k_it = 0; k_it < 16; ++k_it) {
+                const int i = rg + k_it * 4;
+                if (i < n_tok) {
+                    const float* g_row = G_head + i * g_stride;
+                    float acc = 0.0f;
+                    for (int j = 0; j < n_tok; ++j) {
+                        acc = fmaf(-g_row[j], sh_Z[j * GDN_BOLE_BV + col], acc);
+                    }
+                    z_next[k_it] = acc;
+                } else {
+                    z_next[k_it] = 0.0f;
+                }
+            }
+            __syncthreads();
+            #pragma unroll
+            for (int k_it = 0; k_it < 16; ++k_it) {
+                const int i = rg + k_it * 4;
+                if (i < n_tok) {
+                    sh_Z[i * GDN_BOLE_BV + col] = z_next[k_it];
+                    sh_U[i * GDN_BOLE_BV + col] += z_next[k_it];
+                }
+            }
+            __syncthreads();
+        }
+    } else {
+        if (rg == 0) {
+            for (int t = 0; t < n_tok; ++t) {
+                const int i = sh_topo[t];
+                const float* g_row = G_head + i * g_stride;
+                float acc = sh_U[i * GDN_BOLE_BV + col];
+                for (int p = 0; p < t; ++p) {
+                    const int j = sh_topo[p];
+                    acc = fmaf(-g_row[j], sh_U[j * GDN_BOLE_BV + col], acc);
+                }
+                sh_U[i * GDN_BOLE_BV + col] = acc;
+            }
+        }
+        __syncthreads();
+    }
+
+    // 5. Recover exact raw outputs O^{(r)} = B_0^{(r)} + C U^{(r)}.
+    const float* C_head = C_buf + head_slot * static_cast<int64_t>(g_stride) * g_stride;
+    if (col_valid) {
+        for (int i = rg; i < n_tok; i += 4) {
+            const int64_t out_off =
+                static_cast<int64_t>(n_start + i) * val_dim +
+                static_cast<int64_t>(hv) * head_v_dim + v_col;
+            const float* c_row = C_head + i * g_stride;
+            float acc = out_raw[out_off];
+            for (int j = 0; j < n_tok; ++j) {
+                acc = fmaf(c_row[j], sh_U[j * GDN_BOLE_BV + col], acc);
+            }
+            out_raw[out_off] = acc;
+        }
+    }
+
+    // 6. Optional value-tile in-place accept_path commit:
+    //    S_new^{(r)} = P_a S_pre^{(r)} + sum_{j in accept_path} exp(L_a - L_j) k_j u_j^{(r)}.
+    if (sh_accept_len > 0) {
+        __syncthreads();
+        const int alen = sh_accept_len;
+        const int last_node = sh_accept[alen - 1];
+        const float p_last = expf(sh_log_g[last_node]);
+        #pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            s_reg[r] *= p_last;
+        }
+        for (int p_idx = 0; p_idx < alen; ++p_idx) {
+            const int j = sh_accept[p_idx];
+            const int64_t qk_src = (static_cast<int64_t>(n_start + j) * num_k_heads + hk) * head_k_dim;
+            sh_vec[tid] = (tid < head_k_dim) ? k_norm_buf[qk_src + tid] : 0.0f;
+            __syncthreads();
+            const float coeff = expf(fminf(0.0f, sh_log_g[last_node] - sh_log_g[j]));
+            const float dj = sh_U[j * GDN_BOLE_BV + col] * coeff;
+            #pragma unroll
+            for (int r = 0; r < 32; ++r) {
+                if (row0 + r < head_k_dim) {
+                    s_reg[r] = fmaf(sh_vec[row0 + r], dj, s_reg[r]);
+                }
+            }
+            __syncthreads();
+        }
+        if (col_valid) {
+            if constexpr (STATE_MODE == GDN_STATE_H2_FP8) {
+                if (state_tmp_f32 != nullptr) {
+                    float* __restrict__ s_dst = state_tmp_f32 + s_head_off;
+                    #pragma unroll
+                    for (int r = 0; r < 32; ++r) {
+                        const int row_idx = row0 + r;
+                        if (row_idx < head_k_dim) {
+                            s_dst[row_idx * head_v_dim + v_col] = s_reg[r];
+                        }
+                    }
+                }
+            } else if constexpr (STATE_MODE == GDN_STATE_BF16_SR) {
+                __nv_bfloat16* __restrict__ s_bf16 =
+                    reinterpret_cast<__nv_bfloat16*>(state_ckpt) + s_head_off;
+                const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(state_ckpt);
+                const uint32_t sr_seed =
+                    (static_cast<uint32_t>((ptr_bits >> 6) ^ (ptr_bits >> 34)) * 0x9e3779b1u) ^
+                    (static_cast<uint32_t>(bs) * 0x85ebca6bu) ^
+                    (static_cast<uint32_t>(hv) << 14);
+                #pragma unroll
+                for (int r = 0; r < 32; ++r) {
+                    const int row_idx = row0 + r;
+                    if (row_idx < head_k_dim) {
+                        s_bf16[row_idx * head_v_dim + v_col] = gdn_bf16_sr_store(
+                            s_reg[r],
+                            sr_seed ^ (static_cast<uint32_t>(row_idx) << 7) ^ static_cast<uint32_t>(v_col));
+                    }
+                }
+            } else {
+                float* __restrict__ s_f32 =
+                    reinterpret_cast<float*>(state_ckpt) + s_head_off;
+                #pragma unroll
+                for (int r = 0; r < 32; ++r) {
+                    const int row_idx = row0 + r;
+                    if (row_idx < head_k_dim) {
+                        s_f32[row_idx * head_v_dim + v_col] = s_reg[r];
+                    }
+                }
+            }
+        }
+    }
+    gdn_pdl_trigger();
+}
+
+// Stage 3: Epilogue H2 Un-Conjugation + Fused RMSNormGated Kernel.
+// Grid: (num_v_heads, total_nodes), Block: 128 threads. Static SMEM: < 1 KB.
+__global__ void __launch_bounds__(128, 4)
+gdn_bole_epilogue_norm_kernel(
+    const float* __restrict__ out_raw,
+    const void* __restrict__ z_forest,
+    const void* __restrict__ norm_w,
+    void* __restrict__ out_ptr,
+    int num_v_heads,
+    int head_v_dim,
+    int use_fwht,
+    int z_dtype,
+    int nw_dtype,
+    int out_dtype,
+    float norm_eps) {
+    const int hv = static_cast<int>(blockIdx.x);
+    const int tok = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    const int64_t val_dim = static_cast<int64_t>(num_v_heads) * head_v_dim;
+    const int64_t base = static_cast<int64_t>(tok) * val_dim + static_cast<int64_t>(hv) * head_v_dim;
+
+    __shared__ float sh_out[128];
+    __shared__ float sh_red[4];
+
+    sh_out[tid] = (tid < head_v_dim) ? out_raw[base + tid] : 0.0f;
+    __syncthreads();
+
+    if (use_fwht != 0 && tid < 32) {
+        if (head_v_dim == 128) {
+            gdn_fwht_128_warp0(sh_out, lane);
+        } else if (head_v_dim == 64) {
+            gdn_fwht_64_warp0(sh_out, lane);
+        } else if (head_v_dim == 32) {
+            gdn_fwht_32_warp0(sh_out, lane);
+        }
+    }
+    __syncthreads();
+
+    const float ov = (tid < head_v_dim) ? sh_out[tid] : 0.0f;
+    float sq = ov * ov;
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        sq += __shfl_xor_sync(0xFFFFFFFFu, sq, d);
+    }
+    if (lane == 0) {
+        sh_red[warp_id] = sq;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        const float tot = sh_red[0] + sh_red[1] + sh_red[2] + sh_red[3];
+        sh_red[0] = rsqrtf(tot / static_cast<float>(head_v_dim) + norm_eps);
+    }
+    __syncthreads();
+
+    if (tid < head_v_dim) {
+        const float inv_rms = sh_red[0];
+        const float nw = gdn_load_typed(norm_w, tid, nw_dtype);
+        const float zv = gdn_load_typed(z_forest, base + tid, z_dtype);
+        const float normed = ov * inv_rms * nw * gdn_silu(zv);
+        gdn_store_typed(out_ptr, base + tid, normed, out_dtype);
+    }
+}
+
+// Optional Stage 4 (H2-FP8 only when accept_path commit is active): per-row PACE E4M3FN quantizer.
+// Grid: (num_v_heads, num_trees), Block: 128 threads. Static SMEM: 32 bytes.
+__global__ void __launch_bounds__(128, 4)
+gdn_bole_h2fp8_commit_quant_kernel(
+    const float* __restrict__ state_tmp_f32,
+    const float* __restrict__ g_node_buf,
+    const int32_t* __restrict__ cu_req_nodes,
+    const int32_t* __restrict__ accept_path_t,
+    uint8_t* __restrict__ state_fp8,
+    void* __restrict__ state_row_scale,
+    int num_v_heads,
+    int head_k_dim,
+    int head_v_dim,
+    int g_stride,
+    int accept_stride,
+    int accept_is_batched,
+    int scale_dtype,
+    float pace_clip_alpha) {
+    const int hv = static_cast<int>(blockIdx.x);
+    const int bs = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    const int n_tok = cu_req_nodes[bs + 1] - cu_req_nodes[bs];
+    if (n_tok <= 0) {
+        return;
+    }
+
+    int last_node = -1;
+    const int64_t a_off =
+        (accept_is_batched != 0) ? (static_cast<int64_t>(bs) * accept_stride) : 0;
+    const int lim = (accept_stride < GDN_BOLE_MAX_NODES) ? accept_stride : GDN_BOLE_MAX_NODES;
+    for (int k = 0; k < lim; ++k) {
+        const int node = accept_path_t[a_off + k];
+        if (node < 0 || node >= n_tok) break;
+        last_node = node;
+    }
+    if (last_node < 0) {
+        return;
+    }
+
+    const int64_t head_slot = static_cast<int64_t>(bs) * num_v_heads + hv;
+    const float last_decay = expf(g_node_buf[head_slot * g_stride + last_node]);
+    const float* __restrict__ s_src =
+        state_tmp_f32 + head_slot * static_cast<int64_t>(head_k_dim) * head_v_dim;
+    uint8_t* __restrict__ s_dst =
+        state_fp8 + head_slot * static_cast<int64_t>(head_k_dim) * head_v_dim;
+    const int64_t sc_base = head_slot * head_k_dim;
+    const float inv_dv = 1.0f / static_cast<float>(head_v_dim);
+
+    __shared__ float sh_sq[4];
+    __shared__ float sh_am[4];
+
+    for (int row = 0; row < head_k_dim; ++row) {
+        float val = (tid < head_v_dim) ? s_src[row * head_v_dim + tid] : 0.0f;
+        if (tid < head_v_dim && pace_clip_alpha > 0.0f) {
+            val = fmaxf(-pace_clip_alpha, fminf(pace_clip_alpha, val));
+        }
+        float sq = (tid < head_v_dim) ? (val * val) : 0.0f;
+        float am = (tid < head_v_dim) ? fabsf(val) : 0.0f;
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            sq += __shfl_xor_sync(0xFFFFFFFFu, sq, d);
+            am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, d));
+        }
+        if (lane == 0) {
+            sh_sq[warp_id] = sq;
+            sh_am[warp_id] = am;
+        }
+        __syncthreads();
+        const float tot_sq = sh_sq[0] + sh_sq[1] + sh_sq[2] + sh_sq[3];
+        float row_amax = fmaxf(fmaxf(sh_am[0], sh_am[1]), fmaxf(sh_am[2], sh_am[3]));
+        if (pace_clip_alpha <= 0.0f) {
+            const float row_rms = sqrtf(tot_sq * inv_dv);
+            const float clip_lim = fmaxf(row_rms * (5.0f + 3.0f * last_decay), 1e-6f);
+            if (row_amax > clip_lim) {
+                val = fmaxf(-clip_lim, fminf(clip_lim, val));
+                row_amax = clip_lim;
+            }
+        }
+        const float row_scale = (row_amax > 1e-12f) ? (row_amax * (1.0f / 448.0f)) : 1.0f;
+        const float inv_scale = (row_amax > 1e-12f) ? (448.0f / row_amax) : 0.0f;
+        if (tid < head_v_dim) {
+            s_dst[row * head_v_dim + tid] = gdn_f32_to_e4m3fn(val * inv_scale);
+        }
+        if (tid == 0) {
+            gdn_store_typed(state_row_scale, sc_base + row, row_scale, scale_dtype);
+        }
+        __syncthreads();
+    }
+}
+
+torch::Tensor mate_cuda_gdn_bole_tree_verify(
+    torch::Tensor qkv_forest,
+    torch::Tensor z_forest,
+    torch::Tensor a_forest,
+    torch::Tensor b_forest,
+    torch::Tensor A_log,
+    torch::Tensor dt_bias,
+    torch::Tensor norm_w,
+    torch::Tensor state_ckpt,
+    c10::optional<torch::Tensor> state_row_scale_opt,
+    c10::optional<torch::Tensor> tape_qkv_opt,
+    c10::optional<torch::Tensor> tape_a_opt,
+    c10::optional<torch::Tensor> tape_b_opt,
+    c10::optional<torch::Tensor> tape_len_t_opt,
+    torch::Tensor parent_idx_t,
+    c10::optional<torch::Tensor> cu_req_nodes_opt,
+    c10::optional<torch::Tensor> accept_path_opt,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    int64_t state_mode,
+    double norm_eps,
+    double pace_clip_alpha,
+    int64_t neumann_max_depth) {
+    TORCH_CHECK(qkv_forest.is_cuda() && z_forest.is_cuda() && a_forest.is_cuda() &&
+                b_forest.is_cuda() && A_log.is_cuda() && dt_bias.is_cuda() &&
+                norm_w.is_cuda() && state_ckpt.is_cuda() && parent_idx_t.is_cuda(),
+                "gdn_bole_tree_verify inputs must be CUDA tensors");
+    TORCH_CHECK(num_k_heads > 0 && num_v_heads > 0 && (num_v_heads % num_k_heads == 0),
+                "num_v_heads must be divisible by num_k_heads");
+    TORCH_CHECK(head_k_dim > 0 && head_v_dim > 0 && head_k_dim <= 128 && head_v_dim <= 128,
+                "gdn_bole_tree_verify supports head dims in [1, 128]");
+    TORCH_CHECK(state_ckpt.dim() == 4 && state_ckpt.is_contiguous() &&
+                state_ckpt.size(1) == num_v_heads && state_ckpt.size(2) == head_k_dim &&
+                state_ckpt.size(3) == head_v_dim,
+                "state_ckpt must be contiguous [B, H_v, D_k, D_v]");
+
+    const int64_t batch_sz = state_ckpt.size(0);
+    const int64_t val_dim = num_v_heads * head_v_dim;
+    const bool is_3d = (qkv_forest.dim() == 3);
+    TORCH_CHECK(is_3d || qkv_forest.dim() == 2,
+                "qkv_forest must be 2D [N_total, QKV] or 3D [B, N_tree, QKV]");
+
+    c10::cuda::CUDAGuard device_guard(qkv_forest.device());
+
+    int64_t total_nodes = 0;
+    int64_t m_tok_3d = 0;
+    torch::Tensor qkv_2d, z_2d, a_2d, b_2d, cu_nodes_c, parent_c;
+
+    if (is_3d) {
+        TORCH_CHECK(qkv_forest.size(0) == batch_sz, "3D qkv_forest batch mismatch");
+        m_tok_3d = qkv_forest.size(1);
+        TORCH_CHECK(m_tok_3d >= 0 && m_tok_3d <= GDN_BOLE_MAX_NODES,
+                    "gdn_bole_tree_verify supports 0 <= N_tree <= 64");
+        total_nodes = batch_sz * m_tok_3d;
+        qkv_2d = qkv_forest.contiguous().view({total_nodes, qkv_forest.size(2)});
+        z_2d = z_forest.contiguous().view({total_nodes, z_forest.size(2)});
+        a_2d = a_forest.contiguous().view({total_nodes, a_forest.size(2)});
+        b_2d = b_forest.contiguous().view({total_nodes, b_forest.size(2)});
+        if (cu_req_nodes_opt.has_value() && cu_req_nodes_opt.value().defined() &&
+            cu_req_nodes_opt.value().numel() > 0) {
+            cu_nodes_c = cu_req_nodes_opt.value().to(torch::kInt32).contiguous();
+        } else {
+            cu_nodes_c = torch::arange(
+                0, (batch_sz + 1) * m_tok_3d, m_tok_3d,
+                torch::TensorOptions().dtype(torch::kInt32).device(qkv_forest.device()));
+        }
+        auto p_i32 = parent_idx_t.to(torch::kInt32).contiguous();
+        if (p_i32.dim() == 1 && p_i32.numel() == m_tok_3d && batch_sz > 1) {
+            parent_c = p_i32.unsqueeze(0).expand({batch_sz, m_tok_3d}).contiguous().view({total_nodes});
+        } else {
+            TORCH_CHECK(p_i32.numel() >= total_nodes,
+                        "parent_idx_t must have N_tree or B*N_tree elements");
+            parent_c = p_i32.view({total_nodes});
+        }
+    } else {
+        total_nodes = qkv_forest.size(0);
+        qkv_2d = qkv_forest.contiguous();
+        z_2d = z_forest.contiguous();
+        a_2d = a_forest.contiguous();
+        b_2d = b_forest.contiguous();
+        TORCH_CHECK(cu_req_nodes_opt.has_value() && cu_req_nodes_opt.value().defined(),
+                    "cu_req_nodes_opt is required for 2D flat-ragged packed forest");
+        cu_nodes_c = cu_req_nodes_opt.value().to(torch::kInt32).contiguous();
+        TORCH_CHECK(cu_nodes_c.is_cuda() && cu_nodes_c.numel() == batch_sz + 1,
+                    "cu_req_nodes must be CUDA int32 [B + 1]");
+        parent_c = parent_idx_t.to(torch::kInt32).contiguous().view({-1});
+        TORCH_CHECK(parent_c.numel() >= total_nodes,
+                    "parent_idx_t must have at least N_total elements");
+    }
+
+    auto out_2d = torch::empty({total_nodes, val_dim}, qkv_forest.options());
+    if (batch_sz == 0 || total_nodes == 0) {
+        return is_3d ? out_2d.view({batch_sz, m_tok_3d, val_dim}) : out_2d;
+    }
+
+    const int smode = gdn_resolve_state_mode(state_ckpt, state_mode);
+    void* sc_ptr = nullptr;
+    int scale_dtype = 0;
+    if (smode == GDN_STATE_H2_FP8) {
+        TORCH_CHECK(state_row_scale_opt.has_value() && state_row_scale_opt.value().defined(),
+                    "state_row_scale_opt is required when state_mode=2 (H2-FP8)");
+        const auto& sc_t = state_row_scale_opt.value();
+        TORCH_CHECK(sc_t.is_cuda() && sc_t.is_contiguous() &&
+                    sc_t.numel() == batch_sz * num_v_heads * head_k_dim,
+                    "state_row_scale must be contiguous CUDA [B, H_v, D_k]");
+        scale_dtype = gdn_dtype_to_code(sc_t.scalar_type());
+        sc_ptr = sc_t.data_ptr();
+    }
+
+    const int use_fwht =
+        (smode == GDN_STATE_H2_FP8 && head_k_dim == head_v_dim &&
+         (head_k_dim == 32 || head_k_dim == 64 || head_k_dim == 128)) ? 1 : 0;
+
+    auto alog_c = A_log.contiguous();
+    auto dt_c = dt_bias.contiguous();
+    auto nw_c = norm_w.contiguous();
+
+    int64_t tape_cap = 0;
+    torch::Tensor tqkv_c, ta_c, tb_c, tlen_c;
+    const void* tqkv_ptr = nullptr;
+    const void* ta_ptr = nullptr;
+    const void* tb_ptr = nullptr;
+    const int32_t* tlen_ptr = nullptr;
+    int tqkv_dt = 0;
+    int ta_dt = 0;
+    int tb_dt = 0;
+    if (tape_qkv_opt.has_value() && tape_qkv_opt.value().defined() &&
+        tape_qkv_opt.value().dim() == 3 && tape_qkv_opt.value().size(1) > 0 &&
+        tape_len_t_opt.has_value() && tape_len_t_opt.value().defined() &&
+        tape_len_t_opt.value().numel() >= batch_sz) {
+        tape_cap = tape_qkv_opt.value().size(1);
+        tqkv_c = tape_qkv_opt.value().contiguous();
+        ta_c = tape_a_opt.value().contiguous();
+        tb_c = tape_b_opt.value().contiguous();
+        tlen_c = tape_len_t_opt.value().to(torch::kInt32).contiguous();
+        tqkv_ptr = tqkv_c.data_ptr();
+        ta_ptr = ta_c.data_ptr();
+        tb_ptr = tb_c.data_ptr();
+        tlen_ptr = tlen_c.data_ptr<int32_t>();
+        tqkv_dt = gdn_dtype_to_code(tqkv_c.scalar_type());
+        ta_dt = gdn_dtype_to_code(ta_c.scalar_type());
+        tb_dt = gdn_dtype_to_code(tb_c.scalar_type());
+    }
+
+    torch::Tensor accept_c;
+    const int32_t* accept_ptr = nullptr;
+    int accept_stride = 0;
+    int accept_is_batched = 0;
+    if (accept_path_opt.has_value() && accept_path_opt.value().defined() &&
+        accept_path_opt.value().numel() > 0) {
+        accept_c = accept_path_opt.value().to(torch::kInt32).contiguous();
+        TORCH_CHECK(accept_c.is_cuda(), "accept_path must be a CUDA tensor");
+        if (accept_c.dim() >= 2) {
+            TORCH_CHECK(accept_c.size(0) == batch_sz, "batched accept_path must have shape [B, L]");
+            accept_stride = static_cast<int>(accept_c.size(1));
+            accept_is_batched = 1;
+        } else {
+            accept_stride = static_cast<int>(accept_c.numel());
+            accept_is_batched = 0;
+        }
+        accept_ptr = accept_c.data_ptr<int32_t>();
+    }
+
+    const int g_stride = GDN_BOLE_MAX_NODES;
+    auto f32_opts = torch::TensorOptions().dtype(torch::kFloat32).device(qkv_forest.device());
+    auto i32_opts = torch::TensorOptions().dtype(torch::kInt32).device(qkv_forest.device());
+
+    auto G_buf = torch::empty({batch_sz, num_v_heads, g_stride, g_stride}, f32_opts);
+    auto C_buf = torch::empty({batch_sz, num_v_heads, g_stride, g_stride}, f32_opts);
+    auto log_g_buf = torch::empty({batch_sz, num_v_heads, g_stride}, f32_opts);
+    auto g_node_buf = torch::empty({batch_sz, num_v_heads, g_stride}, f32_opts);
+    auto beta_buf = torch::empty({batch_sz, num_v_heads, g_stride}, f32_opts);
+    auto topo_buf = torch::empty({batch_sz, g_stride}, i32_opts);
+    auto max_depth_buf = torch::empty({batch_sz}, i32_opts);
+    auto q_norm_buf = torch::empty({total_nodes, num_k_heads, head_k_dim}, f32_opts);
+    auto k_norm_buf = torch::empty({total_nodes, num_k_heads, head_k_dim}, f32_opts);
+    torch::Tensor v_fwht_buf;
+    float* v_fwht_ptr = nullptr;
+    if (use_fwht != 0) {
+        v_fwht_buf = torch::empty({total_nodes, num_v_heads, head_v_dim}, f32_opts);
+        v_fwht_ptr = v_fwht_buf.data_ptr<float>();
+    }
+    auto out_raw = torch::empty({total_nodes, val_dim}, f32_opts);
+
+    torch::Tensor state_tmp_f32;
+    float* state_tmp_ptr = nullptr;
+    if (smode == GDN_STATE_H2_FP8 && accept_ptr != nullptr) {
+        state_tmp_f32 = torch::empty({batch_sz, num_v_heads, head_k_dim, head_v_dim}, f32_opts);
+        state_tmp_ptr = state_tmp_f32.data_ptr<float>();
+    }
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    // Stage 1: Factor Producer (G, C, normalized Q/K, topology)
+    const dim3 grid_stage1(static_cast<unsigned int>(num_v_heads),
+                           static_cast<unsigned int>(batch_sz));
+    gdn_bole_factor_producer_kernel<<<grid_stage1, 256, 0, stream>>>(
+        qkv_2d.data_ptr(), a_2d.data_ptr(), b_2d.data_ptr(),
+        alog_c.data_ptr(), dt_c.data_ptr(),
+        parent_c.data_ptr<int32_t>(), cu_nodes_c.data_ptr<int32_t>(),
+        G_buf.data_ptr<float>(), C_buf.data_ptr<float>(),
+        log_g_buf.data_ptr<float>(), g_node_buf.data_ptr<float>(),
+        beta_buf.data_ptr<float>(),
+        topo_buf.data_ptr<int32_t>(), max_depth_buf.data_ptr<int32_t>(),
+        q_norm_buf.data_ptr<float>(), k_norm_buf.data_ptr<float>(), v_fwht_ptr,
+        static_cast<int>(num_k_heads), static_cast<int>(num_v_heads),
+        static_cast<int>(head_k_dim), static_cast<int>(head_v_dim),
+        g_stride, use_fwht,
+        gdn_dtype_to_code(qkv_2d.scalar_type()), gdn_dtype_to_code(a_2d.scalar_type()),
+        gdn_dtype_to_code(b_2d.scalar_type()), gdn_dtype_to_code(alog_c.scalar_type()),
+        gdn_dtype_to_code(dt_c.scalar_type()));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    // Stage 2: Value-Tiled Finite-Neumann + ReplaySSM Deferred Tape Fold (b_v = 32 -> 4x CTAs/head)
+    const int n_v_tiles = static_cast<int>((head_v_dim + GDN_BOLE_BV - 1) / GDN_BOLE_BV);
+    const dim3 grid_stage2(static_cast<unsigned int>(num_v_heads * n_v_tiles),
+                           static_cast<unsigned int>(batch_sz));
+    const int nm_depth = static_cast<int>(neumann_max_depth < 0 ? 0 : neumann_max_depth);
+
+    if (smode == GDN_STATE_H2_FP8) {
+        gdn_bole_value_tile_kernel<GDN_STATE_H2_FP8><<<grid_stage2, 128, 0, stream>>>(
+            qkv_2d.data_ptr(), q_norm_buf.data_ptr<float>(), k_norm_buf.data_ptr<float>(), v_fwht_ptr,
+            G_buf.data_ptr<float>(), C_buf.data_ptr<float>(),
+            log_g_buf.data_ptr<float>(), beta_buf.data_ptr<float>(),
+            topo_buf.data_ptr<int32_t>(), max_depth_buf.data_ptr<int32_t>(),
+            cu_nodes_c.data_ptr<int32_t>(), alog_c.data_ptr(), dt_c.data_ptr(),
+            state_ckpt.data_ptr(), sc_ptr, state_tmp_ptr,
+            tqkv_ptr, ta_ptr, tb_ptr, tlen_ptr, accept_ptr,
+            out_raw.data_ptr<float>(),
+            static_cast<int>(num_k_heads), static_cast<int>(num_v_heads),
+            static_cast<int>(head_k_dim), static_cast<int>(head_v_dim),
+            n_v_tiles, g_stride, static_cast<int>(tape_cap),
+            accept_stride, accept_is_batched, nm_depth, use_fwht,
+            gdn_dtype_to_code(qkv_2d.scalar_type()), tqkv_dt, ta_dt, tb_dt,
+            gdn_dtype_to_code(alog_c.scalar_type()), gdn_dtype_to_code(dt_c.scalar_type()),
+            scale_dtype);
+    } else if (smode == GDN_STATE_BF16_SR) {
+        gdn_bole_value_tile_kernel<GDN_STATE_BF16_SR><<<grid_stage2, 128, 0, stream>>>(
+            qkv_2d.data_ptr(), q_norm_buf.data_ptr<float>(), k_norm_buf.data_ptr<float>(), nullptr,
+            G_buf.data_ptr<float>(), C_buf.data_ptr<float>(),
+            log_g_buf.data_ptr<float>(), beta_buf.data_ptr<float>(),
+            topo_buf.data_ptr<int32_t>(), max_depth_buf.data_ptr<int32_t>(),
+            cu_nodes_c.data_ptr<int32_t>(), alog_c.data_ptr(), dt_c.data_ptr(),
+            state_ckpt.data_ptr(), nullptr, nullptr,
+            tqkv_ptr, ta_ptr, tb_ptr, tlen_ptr, accept_ptr,
+            out_raw.data_ptr<float>(),
+            static_cast<int>(num_k_heads), static_cast<int>(num_v_heads),
+            static_cast<int>(head_k_dim), static_cast<int>(head_v_dim),
+            n_v_tiles, g_stride, static_cast<int>(tape_cap),
+            accept_stride, accept_is_batched, nm_depth, 0,
+            gdn_dtype_to_code(qkv_2d.scalar_type()), tqkv_dt, ta_dt, tb_dt,
+            gdn_dtype_to_code(alog_c.scalar_type()), gdn_dtype_to_code(dt_c.scalar_type()),
+            0);
+    } else {
+        gdn_bole_value_tile_kernel<GDN_STATE_FP32><<<grid_stage2, 128, 0, stream>>>(
+            qkv_2d.data_ptr(), q_norm_buf.data_ptr<float>(), k_norm_buf.data_ptr<float>(), nullptr,
+            G_buf.data_ptr<float>(), C_buf.data_ptr<float>(),
+            log_g_buf.data_ptr<float>(), beta_buf.data_ptr<float>(),
+            topo_buf.data_ptr<int32_t>(), max_depth_buf.data_ptr<int32_t>(),
+            cu_nodes_c.data_ptr<int32_t>(), alog_c.data_ptr(), dt_c.data_ptr(),
+            state_ckpt.data_ptr(), nullptr, nullptr,
+            tqkv_ptr, ta_ptr, tb_ptr, tlen_ptr, accept_ptr,
+            out_raw.data_ptr<float>(),
+            static_cast<int>(num_k_heads), static_cast<int>(num_v_heads),
+            static_cast<int>(head_k_dim), static_cast<int>(head_v_dim),
+            n_v_tiles, g_stride, static_cast<int>(tape_cap),
+            accept_stride, accept_is_batched, nm_depth, 0,
+            gdn_dtype_to_code(qkv_2d.scalar_type()), tqkv_dt, ta_dt, tb_dt,
+            gdn_dtype_to_code(alog_c.scalar_type()), gdn_dtype_to_code(dt_c.scalar_type()),
+            0);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    // Stage 3: Epilogue H2 Un-Conjugation + Fused RMSNormGated
+    const dim3 grid_stage3(static_cast<unsigned int>(num_v_heads),
+                           static_cast<unsigned int>(total_nodes));
+    gdn_bole_epilogue_norm_kernel<<<grid_stage3, 128, 0, stream>>>(
+        out_raw.data_ptr<float>(), z_2d.data_ptr(), nw_c.data_ptr(), out_2d.data_ptr(),
+        static_cast<int>(num_v_heads), static_cast<int>(head_v_dim), use_fwht,
+        gdn_dtype_to_code(z_2d.scalar_type()), gdn_dtype_to_code(nw_c.scalar_type()),
+        gdn_dtype_to_code(out_2d.scalar_type()), static_cast<float>(norm_eps));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    // Optional Stage 4: Quantize committed H2-FP8 state rows when accept_path is provided
+    if (smode == GDN_STATE_H2_FP8 && accept_ptr != nullptr) {
+        gdn_bole_h2fp8_commit_quant_kernel<<<grid_stage1, 128, 0, stream>>>(
+            state_tmp_f32.data_ptr<float>(), g_node_buf.data_ptr<float>(),
+            cu_nodes_c.data_ptr<int32_t>(), accept_ptr,
+            reinterpret_cast<uint8_t*>(state_ckpt.data_ptr()), sc_ptr,
+            static_cast<int>(num_v_heads), static_cast<int>(head_k_dim),
+            static_cast<int>(head_v_dim), g_stride, accept_stride, accept_is_batched,
+            scale_dtype, static_cast<float>(pace_clip_alpha));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+
+    return is_3d ? out_2d.view({batch_sz, m_tok_3d, val_dim}) : out_2d;
+}
+
 void register_gdn_ops(pybind11::module_& m) {
     m.def("mate_cuda_gdn_replay_fold_h2_fp8", &mate_cuda_gdn_replay_fold_h2_fp8,
           "ReplaySSM + PACE + H2-GDN FP8 checkpoint fold",
@@ -6449,6 +7680,32 @@ void register_gdn_ops(pybind11::module_& m) {
           pybind11::arg("state_mode") = -1,
           pybind11::arg("norm_eps") = 1e-6,
           pybind11::arg("pace_clip_alpha") = 0.0);
+    m.def("mate_cuda_gdn_bole_tree_verify", &mate_cuda_gdn_bole_tree_verify,
+          "Bole value-tiled finite-Neumann GDN tree/forest verifier (N_tree <= 64, b_v=32)",
+          pybind11::arg("qkv_forest"),
+          pybind11::arg("z_forest"),
+          pybind11::arg("a_forest"),
+          pybind11::arg("b_forest"),
+          pybind11::arg("A_log"),
+          pybind11::arg("dt_bias"),
+          pybind11::arg("norm_w"),
+          pybind11::arg("state_ckpt"),
+          pybind11::arg("state_row_scale_opt") = c10::nullopt,
+          pybind11::arg("tape_qkv_opt") = c10::nullopt,
+          pybind11::arg("tape_a_opt") = c10::nullopt,
+          pybind11::arg("tape_b_opt") = c10::nullopt,
+          pybind11::arg("tape_len_t_opt") = c10::nullopt,
+          pybind11::arg("parent_idx_t"),
+          pybind11::arg("cu_req_nodes_opt") = c10::nullopt,
+          pybind11::arg("accept_path_opt") = c10::nullopt,
+          pybind11::arg("num_k_heads"),
+          pybind11::arg("num_v_heads"),
+          pybind11::arg("head_k_dim"),
+          pybind11::arg("head_v_dim"),
+          pybind11::arg("state_mode") = -1,
+          pybind11::arg("norm_eps") = 1e-6,
+          pybind11::arg("pace_clip_alpha") = 0.0,
+          pybind11::arg("neumann_max_depth") = 8);
     m.def("mate_cuda_gdn_treewy_commit", &mate_cuda_gdn_treewy_commit,
           "In-place commit of accepted TreeWY path to GDN state",
           pybind11::arg("qkv_tree"),

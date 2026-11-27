@@ -764,6 +764,8 @@ class _ActiveSlot:
     fsm: Any = None
     verify_width_history: list[int] = field(default_factory=list)
     t_sent: float = 0.0
+    draft_k_scheduled: int = 0
+    last_q_probs: Any = None
 
 
 class ContinuousBatchScheduler:
@@ -1392,16 +1394,148 @@ class Eagle4SpecPlan:
     reason: str
 
 
+class StepCostModel:
+    """Measured hardware step-latency model C(B, total_tokens) and C_draft(draft_tokens).
+
+    Supports empirical calibration tables (from TableTune/D-Cut startup timing) with
+    bilinear/nearest lookup plus a roofline fallback for dense and MoE targets.
+    Draft latency is strictly 0.0 when total_draft_tokens == 0 (true k=0 off-switch).
+    """
+
+    def __init__(
+        self,
+        *,
+        verify_table: dict[tuple[int, int], float] | None = None,
+        draft_table: dict[int, float] | None = None,
+        base_ms: float = 1.0,
+        per_token_ms: float = 0.012,
+        ridge_tokens: int = 128,
+        post_ridge_per_token_ms: float = 0.045,
+        draft_base_ms: float = 0.15,
+        draft_per_token_ms: float = 0.008,
+        moe_amortized: bool = False,
+    ) -> None:
+        self.verify_table: dict[tuple[int, int], float] = (
+            {(int(b), int(n)): float(v) for (b, n), v in verify_table.items()}
+            if verify_table is not None
+            else {}
+        )
+        self.draft_table: dict[int, float] = (
+            {int(n): float(v) for n, v in draft_table.items()}
+            if draft_table is not None
+            else {}
+        )
+        self.base_ms = max(1e-6, float(base_ms))
+        self.per_token_ms = max(0.0, float(per_token_ms))
+        self.ridge_tokens = max(1, int(ridge_tokens))
+        self.post_ridge_per_token_ms = max(0.0, float(post_ridge_per_token_ms))
+        self.draft_base_ms = max(0.0, float(draft_base_ms))
+        self.draft_per_token_ms = max(0.0, float(draft_per_token_ms))
+        self.moe_amortized = bool(moe_amortized)
+
+    def record_verify(self, batch_size: int, total_tokens: int, latency_ms: float) -> None:
+        self.verify_table[(max(1, int(batch_size)), max(1, int(total_tokens)))] = max(
+            1e-6, float(latency_ms)
+        )
+
+    def record_draft(self, total_draft_tokens: int, latency_ms: float) -> None:
+        n = max(0, int(total_draft_tokens))
+        self.draft_table[n] = 0.0 if n == 0 else max(0.0, float(latency_ms))
+
+    def calibrate_verify(
+        self,
+        timer_fn: Callable[[int, int], float],
+        batch_sizes: Sequence[int],
+        token_counts_by_batch: dict[int, Sequence[int]],
+        *,
+        repeats: int = 3,
+    ) -> dict[tuple[int, int], float]:
+        reps = max(1, int(repeats))
+        for b_raw in batch_sizes:
+            b = max(1, int(b_raw))
+            for n_raw in token_counts_by_batch.get(b, (b,)):
+                n = max(b, int(n_raw))
+                samples = sorted(float(timer_fn(b, n)) for _ in range(reps))
+                med = samples[len(samples) // 2]
+                self.record_verify(b, n, med)
+        return dict(self.verify_table)
+
+    def _interp_1d(self, points: list[tuple[int, float]], x: int) -> float:
+        points.sort(key=lambda kv: kv[0])
+        if x <= points[0][0]:
+            return points[0][1]
+        if x >= points[-1][0]:
+            if len(points) == 1:
+                return points[-1][1]
+            x0, y0 = points[-2]
+            x1, y1 = points[-1]
+            slope = (y1 - y0) / float(max(1, x1 - x0))
+            return max(1e-6, y1 + max(0.0, slope) * float(x - x1))
+        for i in range(len(points) - 1):
+            x0, y0 = points[i]
+            x1, y1 = points[i + 1]
+            if x0 <= x <= x1:
+                if x1 == x0:
+                    return y0
+                alpha = float(x - x0) / float(x1 - x0)
+                return y0 * (1.0 - alpha) + y1 * alpha
+        return points[-1][1]
+
+    def verify_latency_ms(self, batch_size: int, total_tokens: int) -> float:
+        b = max(1, int(batch_size))
+        n = max(b, int(total_tokens))
+        if (b, n) in self.verify_table:
+            return self.verify_table[(b, n)]
+        if self.verify_table:
+            same_b = [(nt, lat) for (bt, nt), lat in self.verify_table.items() if bt == b]
+            if same_b:
+                return self._interp_1d(same_b, n)
+            avail_bs = sorted({bt for bt, _ in self.verify_table.keys()})
+            nearest_b = min(avail_bs, key=lambda bt: abs(bt - b))
+            near_pts = [(nt, lat) for (bt, nt), lat in self.verify_table.items() if bt == nearest_b]
+            if near_pts:
+                return self._interp_1d(near_pts, n)
+
+        pre_ridge = min(n, self.ridge_tokens)
+        over_ridge = max(0, n - self.ridge_tokens)
+        post_slope = (
+            self.post_ridge_per_token_ms * 0.55
+            if self.moe_amortized
+            else self.post_ridge_per_token_ms
+        )
+        return self.base_ms + self.per_token_ms * float(pre_ridge) + post_slope * float(over_ridge)
+
+    def draft_latency_ms(self, total_draft_tokens: int) -> float:
+        n = max(0, int(total_draft_tokens))
+        if n == 0:
+            return 0.0
+        if n in self.draft_table:
+            return self.draft_table[n]
+        if self.draft_table:
+            pts = [(nt, lat) for nt, lat in self.draft_table.items() if nt > 0]
+            if pts:
+                return self._interp_1d(pts, n)
+        return self.draft_base_ms + self.draft_per_token_ms * float(n)
+
+    def step_latency_ms(self, batch_size: int, total_verify_tokens: int) -> float:
+        b = max(1, int(batch_size))
+        n = max(b, int(total_verify_tokens))
+        d_tot = max(0, n - b)
+        return self.draft_latency_ms(d_tot) + self.verify_latency_ms(b, n)
+
+
 class Eagle4WidthController:
-    """EAGLE-4 concurrency-adaptive speculative width table with break-even W=1 fallback.
+    """EAGLE-4 concurrency-adaptive speculative width table with TableTune measured-cost control.
 
     Base width cap by active concurrency B:
       - B <= 4:    tree verify (W = 8..16)
       - B = 5..16: chain verify (W = 6)
       - B = 17..64: chain verify (W = 4)
       - B >= 65:   chain verify (W = 3)
-    Automatically falls back to W=1 (0 drafts) whenever EMA acceptance drops below
-    ``break_even_acceptance``, and honors optional memory-pressure width caps.
+    Automatically falls back to W=1 (k=0 drafts) whenever EMA acceptance drops below
+    ``break_even_acceptance``, supports optional TableTune measured-cost k selection
+    with online per-position survival tracking and edge hysteresis, and honors optional
+    memory-pressure width caps.
     """
 
     def __init__(
@@ -1419,6 +1553,13 @@ class Eagle4WidthController:
         ema_alpha: float = 0.20,
         min_samples_for_fallback: int = 4,
         probe_interval_steps: int = 16,
+        cost_model: StepCostModel | None = None,
+        enable_tabletune: bool = False,
+        tabletune_prior_weight: float = 4.0,
+        tabletune_hysteresis: float = 0.02,
+        tabletune_prior_decay: float = 0.995,
+        tabletune_probe_interval: int = 50,
+        tabletune_max_k: int = 16,
     ) -> None:
         self.tree_max_batch = max(1, int(tree_max_batch))
         self.tree_width_min = max(2, int(tree_width_min))
@@ -1433,11 +1574,25 @@ class Eagle4WidthController:
         self.min_samples_for_fallback = max(1, int(min_samples_for_fallback))
         self.probe_interval_steps = max(0, int(probe_interval_steps))
 
+        self.cost_model = cost_model
+        self.enable_tabletune = bool(enable_tabletune)
+        self.tabletune_prior_weight = max(1e-3, float(tabletune_prior_weight))
+        self.tabletune_hysteresis = max(0.0, float(tabletune_hysteresis))
+        self.tabletune_prior_decay = max(0.5, min(1.0, float(tabletune_prior_decay)))
+        self.tabletune_probe_interval = max(0, int(tabletune_probe_interval))
+        self.tabletune_max_k = max(1, int(tabletune_max_k))
+
         self.acceptance_ema: float = 1.0
         self.num_verify_samples: int = 0
         self.total_drafted: int = 0
         self.total_accepted: int = 0
         self.fallback_steps: int = 0
+        self.k0_off_steps: int = 0
+
+        self._pos_prior: list[float] = [0.75 ** (j + 1) for j in range(self.tabletune_max_k)]
+        self._pos_drafted: list[float] = [0.0] * self.tabletune_max_k
+        self._pos_accepted: list[float] = [0.0] * self.tabletune_max_k
+        self._last_k_by_batch: dict[int, int] = {}
 
     def _base_table_plan(self, active_batch_size: int) -> Eagle4SpecPlan:
         b = max(1, int(active_batch_size))
@@ -1480,6 +1635,71 @@ class Eagle4WidthController:
             reason="chain_high_b",
         )
 
+    def estimated_position_survival(self, max_k: int | None = None) -> list[float]:
+        """Return monotonically non-increasing online per-position survival estimates a_hat_k."""
+        limit = self.tabletune_max_k if max_k is None else min(self.tabletune_max_k, max(0, int(max_k)))
+        w = self.tabletune_prior_weight
+        out: list[float] = []
+        prev = 1.0
+        for j in range(limit):
+            raw = (w * self._pos_prior[j] + self._pos_accepted[j]) / (w + self._pos_drafted[j])
+            val = min(prev, max(0.0, min(1.0, raw)))
+            out.append(val)
+            prev = val
+        return out
+
+    def expected_tokens_curve(self, max_k: int) -> list[float]:
+        """Return expected emitted tokens tau(k) = 1 + sum_{j=0}^{k-1} a_hat_j for k=0..max_k."""
+        surv = self.estimated_position_survival(max_k)
+        curve = [1.0]
+        acc = 1.0
+        for s in surv:
+            acc += s
+            curve.append(acc)
+        return curve
+
+    def tabletune_select_k(
+        self,
+        active_batch_size: int,
+        max_k: int,
+        *,
+        step_index: int = 0,
+    ) -> int:
+        """Select optimal draft length k in [0, max_k] maximizing B * tau(k) / T(B, k)."""
+        b = max(1, int(active_batch_size))
+        cap = max(0, min(int(max_k), self.tabletune_max_k))
+        if cap == 0:
+            return 0
+        cost = self.cost_model or StepCostModel()
+        tau = self.expected_tokens_curve(cap)
+
+        best_k = 0
+        best_goodput = -1.0
+        goodputs: list[float] = []
+        for k in range(cap + 1):
+            t_ms = max(1e-6, cost.step_latency_ms(b, b * (1 + k)))
+            gp = (float(b) * tau[k]) / t_ms
+            goodputs.append(gp)
+            if gp > best_goodput:
+                best_goodput = gp
+                best_k = k
+
+        prev_k = self._last_k_by_batch.get(b)
+        if prev_k is not None and 0 <= prev_k <= cap and prev_k != best_k:
+            if best_goodput <= goodputs[prev_k] * (1.0 + self.tabletune_hysteresis):
+                best_k = prev_k
+
+        if (
+            best_k == 0
+            and self.tabletune_probe_interval > 0
+            and int(step_index) > 0
+            and (int(step_index) % self.tabletune_probe_interval) == 0
+        ):
+            best_k = 1
+
+        self._last_k_by_batch[b] = best_k
+        return best_k
+
     def plan_for_batch(
         self,
         active_batch_size: int,
@@ -1488,6 +1708,29 @@ class Eagle4WidthController:
         step_index: int = 0,
     ) -> Eagle4SpecPlan:
         plan = self._base_table_plan(active_batch_size)
+        if self.enable_tabletune and self.cost_model is not None:
+            max_w = plan.max_verify_width
+            if pressure_width_cap is not None:
+                max_w = min(max_w, max(1, int(pressure_width_cap)))
+            max_k = max(0, max_w - 1)
+            k_opt = self.tabletune_select_k(active_batch_size, max_k, step_index=step_index)
+            if k_opt <= 0:
+                self.k0_off_steps += 1
+                return Eagle4SpecPlan(
+                    topology="greedy_m1",
+                    max_verify_width=1,
+                    max_draft_tokens=0,
+                    reason="tabletune_k0_off",
+                )
+            w_opt = 1 + k_opt
+            topo = "tree" if (plan.topology == "tree" and w_opt >= self.tree_width_min) else "chain"
+            return Eagle4SpecPlan(
+                topology=topo,
+                max_verify_width=w_opt,
+                max_draft_tokens=k_opt,
+                reason="tabletune_measured",
+            )
+
         if (
             self.num_verify_samples >= self.min_samples_for_fallback
             and self.acceptance_ema < self.break_even_acceptance
@@ -1499,6 +1742,7 @@ class Eagle4WidthController:
             )
             if not is_probe:
                 self.fallback_steps += 1
+                self.k0_off_steps += 1
                 return Eagle4SpecPlan(
                     topology="greedy_m1",
                     max_verify_width=1,
@@ -1509,6 +1753,8 @@ class Eagle4WidthController:
         if pressure_width_cap is not None and int(pressure_width_cap) < plan.max_verify_width:
             w_cap = max(1, int(pressure_width_cap))
             topo = "greedy_m1" if w_cap == 1 else ("chain" if w_cap < self.tree_width_min else plan.topology)
+            if w_cap == 1:
+                self.k0_off_steps += 1
             return Eagle4SpecPlan(
                 topology=topo,
                 max_verify_width=w_cap,
@@ -1533,6 +1779,23 @@ class Eagle4WidthController:
         self.total_drafted += d
         self.total_accepted += a
 
+    def observe_position_outcomes(self, drafted: int, accepted: int) -> None:
+        """Update online TableTune per-position survival counters and aggregate acceptance EMA."""
+        d = max(0, int(drafted))
+        a = max(0, min(d, int(accepted)))
+        if d <= 0:
+            return
+        decay = self.tabletune_prior_decay
+        for j in range(self.tabletune_max_k):
+            self._pos_drafted[j] *= decay
+            self._pos_accepted[j] *= decay
+        lim = min(d, self.tabletune_max_k)
+        for j in range(lim):
+            self._pos_drafted[j] += 1.0
+            if j < a:
+                self._pos_accepted[j] += 1.0
+        self.observe_verification(d, a)
+
     def stats(self) -> dict[str, Any]:
         overall = (
             float(self.total_accepted) / float(self.total_drafted)
@@ -1547,6 +1810,8 @@ class Eagle4WidthController:
             "total_accepted": self.total_accepted,
             "break_even_acceptance": self.break_even_acceptance,
             "fallback_steps": self.fallback_steps,
+            "k0_off_steps": self.k0_off_steps,
+            "tabletune_enabled": self.enable_tabletune and self.cost_model is not None,
         }
 
 
@@ -1584,6 +1849,579 @@ def compute_ragged_draft_width(
         else:
             break
     return max(min_drafts, kept)
+
+
+def compute_causal_confidence(
+    q_probs: torch.Tensor | Sequence[float],
+    *,
+    stochastic: bool = False,
+    mode: str = "max_q",
+) -> list[float]:
+    """Compute strictly causal draft confidences (D-Cut Appendix B).
+
+    When ``q_probs`` is a 2D distribution tensor ``[K, V]``, returns pre-sample
+    distribution-level confidence (``max_v q_t(v)`` or normalized negative entropy
+    ``1 - H(q_t) / log(V)``), which is conditionally independent of the realized
+    stochastic draw ``z_t ~ q_t`` so pruning suffixes introduces zero selection bias.
+    """
+    del stochastic
+    if isinstance(q_probs, torch.Tensor):
+        if q_probs.numel() == 0:
+            return []
+        qf = q_probs.detach().to(dtype=torch.float32)
+        if qf.ndim == 2:
+            v = int(qf.shape[-1])
+            if mode == "entropy" and v > 1:
+                q_safe = qf.clamp_min(1e-12)
+                ent = -(q_safe * q_safe.log()).sum(dim=-1)
+                conf = (1.0 - ent / math.log(float(v))).clamp(0.0, 1.0)
+            else:
+                conf = qf.amax(dim=-1).clamp(0.0, 1.0)
+            return [float(x) for x in conf.to(device="cpu").tolist()]
+        flat = qf.reshape(-1).clamp(0.0, 1.0)
+        return [float(x) for x in flat.to(device="cpu").tolist()]
+    return [max(0.0, min(1.0, float(c))) for c in q_probs]
+
+
+@dataclass(frozen=True, slots=True)
+class DCutAllocation:
+    widths: list[int]
+    selected_budget: int
+    selected_ratio: float
+    expected_tokens: float
+    estimated_latency_ms: float
+    goodput_tok_per_ms: float
+
+
+def dcut_select_ragged_widths(
+    slot_confidences: Sequence[Sequence[float]],
+    *,
+    cost_model: StepCostModel | None = None,
+    cost_fn: Callable[[int, int], float] | None = None,
+    ratios: Sequence[float] = (0.25, 0.50, 0.75, 1.00),
+    max_tokens_budget: int | None = None,
+    shifted_causal: bool = False,
+    allow_zero_budget: bool = True,
+) -> DCutAllocation:
+    """Measured-cost D-Cut cross-request draft pruning (arXiv:2607.14647).
+
+    Scores every draft position (i, k) by its causal prefix-product survival
+    score ``s_{i,k} = prod_{t=1}^k c_{i,t}`` (or shifted ``prod_{t=1}^{k-1} c_{i,t}``
+    when ``shifted_causal=True``), globally sorts all draft candidates across B
+    requests, and picks the budget ratio maximizing ``expected_tokens / C(B, N)``.
+    Because ``s_{i,k}`` is monotonically non-increasing in k, top-N selection
+    automatically yields contiguous draft prefixes for every request.
+    """
+    b = len(slot_confidences)
+    if b == 0:
+        return DCutAllocation([], 0, 0.0, 0.0, 0.0, 0.0)
+
+    cm = cost_model or StepCostModel()
+    latency_fn = cost_fn if cost_fn is not None else cm.verify_latency_ms
+
+    # Build globally pooled draft entries: (score, slot_idx, pos_k_1based)
+    pool: list[tuple[float, int, int]] = []
+    max_total_drafts = 0
+    for i, confs in enumerate(slot_confidences):
+        cum = 1.0
+        for t, raw_c in enumerate(confs):
+            c = max(0.0, min(1.0, float(raw_c)))
+            if shifted_causal:
+                score = cum
+                cum *= c
+            else:
+                cum *= c
+                score = cum
+            pool.append((score, i, t + 1))
+            max_total_drafts += 1
+
+    # Sort descending by score; break ties by smaller k then smaller slot index
+    # to preserve strict prefix contiguity per request.
+    pool.sort(key=lambda item: (-item[0], item[2], item[1]))
+
+    prefix_sums = [0.0] * (len(pool) + 1)
+    running = 0.0
+    for idx, (sc, _, _) in enumerate(pool):
+        running += sc
+        prefix_sums[idx + 1] = running
+
+    n_max = b + max_total_drafts
+    cap = n_max if max_tokens_budget is None else max(b, min(n_max, int(max_tokens_budget)))
+
+    candidates: list[tuple[int, float]] = []
+    seen_n: set[int] = set()
+    if allow_zero_budget:
+        candidates.append((b, 0.0))
+        seen_n.add(b)
+    for raw_rho in ratios:
+        rho = max(0.0, min(1.0, float(raw_rho)))
+        n_cand = max(b, min(cap, int(math.ceil(rho * float(n_max)))))
+        if n_cand not in seen_n:
+            candidates.append((n_cand, rho))
+            seen_n.add(n_cand)
+    if not candidates:
+        candidates.append((b, 0.0))
+
+    best_n = b
+    best_rho = 0.0
+    best_exp = float(b)
+    best_lat = max(1e-6, float(latency_fn(b, b)))
+    best_gp = best_exp / best_lat
+
+    for n_cand, rho in candidates:
+        take_drafts = max(0, min(len(pool), n_cand - b))
+        exp_tok = float(b) + prefix_sums[take_drafts]
+        lat = max(1e-6, float(latency_fn(b, b + take_drafts)))
+        gp = exp_tok / lat
+        if gp > best_gp + 1e-12:
+            best_gp = gp
+            best_n = b + take_drafts
+            best_rho = rho
+            best_exp = exp_tok
+            best_lat = lat
+
+    widths = [0] * b
+    take_best = max(0, min(len(pool), best_n - b))
+    for idx in range(take_best):
+        _, slot_i, _ = pool[idx]
+        widths[slot_i] += 1
+
+    return DCutAllocation(
+        widths=widths,
+        selected_budget=b + sum(widths),
+        selected_ratio=best_rho,
+        expected_tokens=best_exp,
+        estimated_latency_ms=best_lat,
+        goodput_tok_per_ms=best_gp,
+    )
+
+
+def upper_concave_envelope(curve: Sequence[float]) -> tuple[list[float], list[int]]:
+    """Compute exact upper concave envelope of (d, curve[d]) for d = 0 .. K.
+
+    Clean-room monotone-chain hull returning ``(envelope_values, hull_indices)``.
+    The resulting envelope has monotonically non-increasing marginal gains.
+    """
+    n = len(curve)
+    if n == 0:
+        return [], []
+    vals = [float(v) for v in curve]
+    if n == 1:
+        return vals, [0]
+
+    hull: list[int] = [0]
+    for d in range(1, n):
+        while len(hull) >= 2:
+            a = hull[-2]
+            b = hull[-1]
+            # Remove b if slope(a->b) <= slope(b->d) (not strictly concave).
+            lhs = (vals[b] - vals[a]) * float(d - b)
+            rhs = (vals[d] - vals[b]) * float(b - a)
+            if lhs <= rhs + 1e-12:
+                hull.pop()
+            else:
+                break
+        hull.append(d)
+
+    env = [0.0] * n
+    for seg_idx in range(len(hull) - 1):
+        a = hull[seg_idx]
+        b = hull[seg_idx + 1]
+        span = float(b - a)
+        va = vals[a]
+        vb = vals[b]
+        for d in range(a, b + 1):
+            alpha = float(d - a) / span
+            env[d] = va * (1.0 - alpha) + vb * alpha
+    return env, hull
+
+
+@dataclass(frozen=True, slots=True)
+class WCSPreDraftPlan:
+    draft_lengths: list[int]
+    total_draft_tokens: int
+    verify_budget: int
+    expected_tokens: float
+    estimated_latency_ms: float
+    goodput_tok_per_ms: float
+
+
+def wcs_concave_envelope_sizing(
+    expected_accept_curves: Sequence[Sequence[float]],
+    *,
+    cost_model: StepCostModel | None = None,
+    draft_cost_fn: Callable[[int], float] | None = None,
+    verify_cost_fn: Callable[[int, int], float] | None = None,
+    max_total_drafts: int | None = None,
+) -> WCSPreDraftPlan:
+    """Clean-room Work-Conserving Speculation (WCS) concave-envelope pre-draft sizing.
+
+    Given per-request expected-token curves ``E_i[d]`` (for ``d = 0..K_i`` with
+    ``E_i[0] = 1.0``), replaces each curve with its upper concave envelope, pools
+    concave marginal gains in one global sort, and sweeps total draft count
+    ``D_tot`` to jointly choose per-request draft lengths ``(d_1, ..., d_B)`` and
+    verification budget ``B_ver = B + sum(d_i)`` maximizing goodput
+    ``sum_i E_i[d_i] / (C_draft(D_tot) + C_ver(B, B_ver))``.
+    """
+    b = len(expected_accept_curves)
+    if b == 0:
+        return WCSPreDraftPlan([], 0, 0, 0.0, 0.0, 0.0)
+
+    cm = cost_model or StepCostModel()
+    d_cost = draft_cost_fn if draft_cost_fn is not None else cm.draft_latency_ms
+    v_cost = verify_cost_fn if verify_cost_fn is not None else cm.verify_latency_ms
+
+    true_curves: list[list[float]] = []
+    marginal_pool: list[tuple[float, int, int]] = []
+    for i, raw_curve in enumerate(expected_accept_curves):
+        if not raw_curve:
+            true_curves.append([1.0])
+            continue
+        c_list = [float(v) for v in raw_curve]
+        true_curves.append(c_list)
+        env, _ = upper_concave_envelope(c_list)
+        for d in range(1, len(env)):
+            gain = max(0.0, env[d] - env[d - 1])
+            marginal_pool.append((gain, i, d))
+
+    # Global descending sort by concave marginal gain; tie-break by smaller d then i.
+    marginal_pool.sort(key=lambda item: (-item[0], item[2], item[1]))
+
+    d_cap = len(marginal_pool)
+    if max_total_drafts is not None:
+        d_cap = max(0, min(d_cap, int(max_total_drafts)))
+
+    cur_d = [0] * b
+    cur_exp = sum(c[0] for c in true_curves)
+
+    best_d = list(cur_d)
+    best_tot = 0
+    best_exp = cur_exp
+    best_lat = max(1e-6, float(d_cost(0)) + float(v_cost(b, b)))
+    best_gp = best_exp / best_lat
+
+    for step_idx in range(d_cap):
+        _, slot_i, _ = marginal_pool[step_idx]
+        old_di = cur_d[slot_i]
+        new_di = old_di + 1
+        cur_d[slot_i] = new_di
+        cur_exp += true_curves[slot_i][new_di] - true_curves[slot_i][old_di]
+        d_tot = step_idx + 1
+        lat = max(1e-6, float(d_cost(d_tot)) + float(v_cost(b, b + d_tot)))
+        gp = cur_exp / lat
+        if gp > best_gp + 1e-12:
+            best_gp = gp
+            best_d = list(cur_d)
+            best_tot = d_tot
+            best_exp = cur_exp
+            best_lat = lat
+
+    return WCSPreDraftPlan(
+        draft_lengths=best_d,
+        total_draft_tokens=best_tot,
+        verify_budget=b + best_tot,
+        expected_tokens=best_exp,
+        estimated_latency_ms=best_lat,
+        goodput_tok_per_ms=best_gp,
+    )
+
+
+def _apply_fsm_masks_2d(
+    logits_2d: torch.Tensor,
+    bitsets: Sequence[np.ndarray],
+) -> torch.Tensor:
+    """Apply per-row uint8 FSM bitmasks to [R, V] logits in one vectorized tensor op."""
+    n_rows = int(logits_2d.shape[0])
+    v = int(logits_2d.shape[-1])
+    if n_rows == 0 or v == 0:
+        return logits_2d
+    n_bytes = (v + 7) // 8
+    mask_rows = np.empty((n_rows, v), dtype=bool)
+    for r in range(n_rows):
+        bs = np.asarray(bitsets[r], dtype=np.uint8).reshape(-1)
+        if bs.size < n_bytes:
+            padded = np.zeros((n_bytes,), dtype=np.uint8)
+            padded[: bs.size] = bs
+            bs = padded
+        mask_rows[r] = np.unpackbits(bs[:n_bytes], bitorder="little")[:v].astype(bool)
+    allow_t = torch.from_numpy(mask_rows).to(device=logits_2d.device)
+    return logits_2d.masked_fill(~allow_t, float("-inf"))
+
+
+def _logits_to_probs_batched(
+    logits_3d: torch.Tensor,
+    temperatures: Sequence[float],
+    top_ps: Sequence[float],
+) -> torch.Tensor:
+    """Vectorized batched logits -> probability conversion for [B, L, V] tensors."""
+    dev = logits_3d.device
+    b_sz = int(logits_3d.shape[0])
+    temps = torch.tensor(
+        [max(1e-6, float(t)) for t in temperatures],
+        dtype=torch.float32,
+        device=dev,
+    ).view(b_sz, 1, 1)
+    scaled = logits_3d.detach().to(dtype=torch.float32) / temps
+    # Guard completely masked rows (-inf everywhere) so softmax stays finite.
+    all_neg_inf = torch.isneginf(scaled).all(dim=-1, keepdim=True)
+    if bool(all_neg_inf.any()):
+        scaled = torch.where(all_neg_inf, torch.zeros_like(scaled), scaled)
+
+    needs_top_p = any(0.0 < float(tp) < 1.0 for tp in top_ps)
+    if not needs_top_p:
+        return torch.softmax(scaled, dim=-1)
+
+    full_probs = torch.softmax(scaled, dim=-1)
+    sorted_logits, sorted_idx = torch.sort(scaled, dim=-1, descending=True)
+    sorted_probs = torch.softmax(sorted_logits, dim=-1)
+    cumprobs = torch.cumsum(sorted_probs, dim=-1)
+    tp_t = torch.tensor(
+        [float(tp) if (0.0 < float(tp) < 1.0) else 1.0 for tp in top_ps],
+        dtype=torch.float32,
+        device=dev,
+    ).view(b_sz, 1, 1)
+    keep = (cumprobs - sorted_probs) < tp_t
+    keep[..., 0] = True
+    filtered = torch.where(keep, sorted_probs, torch.zeros_like(sorted_probs))
+    filtered = filtered / filtered.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+    top_p_probs = torch.zeros_like(full_probs)
+    top_p_probs.scatter_(-1, sorted_idx, filtered)
+    use_tp_mask = (tp_t < 1.0).expand_as(full_probs)
+    return torch.where(use_tp_mask, top_p_probs, full_probs)
+
+
+def verify_batch_vectorized(
+    logits_list: Sequence[torch.Tensor],
+    drafts_list: Sequence[Sequence[int]],
+    temperatures: Sequence[float],
+    top_ps: Sequence[float],
+    *,
+    draft_probs_list: Sequence[torch.Tensor | Sequence[float] | None] | None = None,
+    fsm_masks_list: Sequence[Sequence[np.ndarray] | None] | None = None,
+    rng: torch.Generator | None = None,
+) -> tuple[list[int], list[int]]:
+    """Vectorized non-blocking speculative verification across B ragged slots.
+
+    Eliminates per-token ``.item()`` host sync loops:
+      - Greedy slots (T <= 0): single batched argmax + vectorized cumprod prefix match.
+      - Stochastic slots (T > 0): exact rejection sampling ``min(1, p(d)/q(d))`` with
+        residual ``norm(max(0, p - q))`` using real ``draft_probs`` (or point mass
+        ``q = one_hot(d)`` when ``draft_probs`` is None).
+      - Transfers all ``(n_accepted, bonus_token)`` pairs to host in ONE batched
+        ``.cpu().tolist()`` call.
+    """
+    b_total = len(logits_list)
+    if b_total == 0:
+        return [], []
+
+    first_dev = logits_list[0].device
+    out_dev = torch.zeros((b_total, 2), dtype=torch.int64, device=first_dev)
+
+    greedy_idx: list[int] = []
+    stoch_idx: list[int] = []
+    for i in range(b_total):
+        if float(temperatures[i]) <= 0.0:
+            greedy_idx.append(i)
+        else:
+            stoch_idx.append(i)
+
+    # 1. Batched greedy verification (single concatenated argmax + vectorized prefix match)
+    if greedy_idx:
+        g_dev = logits_list[greedy_idx[0]].device
+        g_chunks: list[torch.Tensor] = []
+        g_lens: list[int] = []
+        g_kmax = 0
+        for idx in greedy_idx:
+            k_i = len(drafts_list[idx])
+            g_kmax = max(g_kmax, k_i)
+            lg_i = logits_list[idx]
+            if lg_i.ndim == 3:
+                lg_i = lg_i[0]
+            elif lg_i.ndim == 1:
+                lg_i = lg_i.unsqueeze(0)
+            lg_use = lg_i[: k_i + 1]
+            if fsm_masks_list is not None and fsm_masks_list[idx] is not None:
+                lg_use = _apply_fsm_masks_2d(lg_use, fsm_masks_list[idx])
+            if lg_use.device != g_dev:
+                lg_use = lg_use.to(device=g_dev)
+            g_chunks.append(lg_use)
+            g_lens.append(k_i + 1)
+
+        all_arg = torch.argmax(torch.cat(g_chunks, dim=0), dim=-1)  # [sum(k_i + 1)]
+        b_g = len(greedy_idx)
+        target_toks = torch.zeros((b_g, g_kmax + 1), dtype=torch.int64, device=g_dev)
+        offset = 0
+        for gi, ln in enumerate(g_lens):
+            target_toks[gi, :ln] = all_arg[offset : offset + ln]
+            offset += ln
+
+        if g_kmax == 0:
+            n_acc_g = torch.zeros((b_g,), dtype=torch.int64, device=g_dev)
+            bonus_g = target_toks[:, 0]
+        else:
+            draft_pad = [[0] * g_kmax for _ in range(b_g)]
+            valid_pad = [[False] * g_kmax for _ in range(b_g)]
+            for gi, idx in enumerate(greedy_idx):
+                d_row = drafts_list[idx]
+                for j, tok in enumerate(d_row):
+                    draft_pad[gi][j] = int(tok)
+                    valid_pad[gi][j] = True
+            draft_t = torch.tensor(draft_pad, dtype=torch.int64, device=g_dev)
+            valid_t = torch.tensor(valid_pad, dtype=torch.bool, device=g_dev)
+            matches = (target_toks[:, :g_kmax] == draft_t) & valid_t
+            prefix_ok = torch.cumprod(matches.to(torch.int64), dim=1)
+            n_acc_g = prefix_ok.sum(dim=1)
+            bonus_g = target_toks.gather(1, n_acc_g.unsqueeze(1)).squeeze(1)
+
+        g_idx_t = torch.tensor(greedy_idx, dtype=torch.int64, device=first_dev)
+        out_dev[g_idx_t, 0] = n_acc_g.to(device=first_dev)
+        out_dev[g_idx_t, 1] = bonus_g.to(device=first_dev)
+
+    # 2. Batched stochastic verification with exact q_probs rejection sampling
+    if stoch_idx:
+        s_dev = logits_list[stoch_idx[0]].device
+        b_s = len(stoch_idx)
+        s_kmax = max(len(drafts_list[idx]) for idx in stoch_idx)
+        v_size = int(logits_list[stoch_idx[0]].shape[-1])
+        logits_pad = torch.zeros((b_s, s_kmax + 1, v_size), dtype=torch.float32, device=s_dev)
+        s_temps: list[float] = []
+        s_top_ps: list[float] = []
+        k_lens_s: list[int] = []
+
+        for si, idx in enumerate(stoch_idx):
+            k_i = len(drafts_list[idx])
+            k_lens_s.append(k_i)
+            s_temps.append(float(temperatures[idx]))
+            s_top_ps.append(float(top_ps[idx]))
+            lg_i = logits_list[idx]
+            if lg_i.ndim == 3:
+                lg_i = lg_i[0]
+            elif lg_i.ndim == 1:
+                lg_i = lg_i.unsqueeze(0)
+            lg_use = lg_i[: k_i + 1]
+            if fsm_masks_list is not None and fsm_masks_list[idx] is not None:
+                lg_use = _apply_fsm_masks_2d(lg_use, fsm_masks_list[idx])
+            logits_pad[si, : k_i + 1, :] = lg_use.detach().to(device=s_dev, dtype=torch.float32)
+
+        p_all = _logits_to_probs_batched(logits_pad, s_temps, s_top_ps)  # [B_s, s_kmax+1, V]
+        if s_kmax == 0:
+            n_acc_s = torch.zeros((b_s,), dtype=torch.int64, device=s_dev)
+            bonus_dist = p_all[:, 0, :]
+        else:
+            draft_pad = [[0] * s_kmax for _ in range(b_s)]
+            valid_pad = [[False] * s_kmax for _ in range(b_s)]
+            for si, idx in enumerate(stoch_idx):
+                for j, tok in enumerate(drafts_list[idx]):
+                    draft_pad[si][j] = int(tok)
+                    valid_pad[si][j] = True
+            draft_t = torch.tensor(draft_pad, dtype=torch.int64, device=s_dev)
+            valid_t = torch.tensor(valid_pad, dtype=torch.bool, device=s_dev)
+            k_lens_t = torch.tensor(k_lens_s, dtype=torch.int64, device=s_dev)
+
+            q_all = torch.zeros((b_s, s_kmax, v_size), dtype=torch.float32, device=s_dev)
+            q_d = torch.ones((b_s, s_kmax), dtype=torch.float32, device=s_dev)
+
+            for si, idx in enumerate(stoch_idx):
+                k_i = k_lens_s[si]
+                if k_i <= 0:
+                    continue
+                qp_raw = draft_probs_list[idx] if draft_probs_list is not None else None
+                if qp_raw is None:
+                    # Deterministic/greedy draft proposal: q_j = one_hot(d_j)
+                    d_slice = draft_t[si, :k_i].unsqueeze(-1)
+                    q_all[si, :k_i, :].scatter_(1, d_slice, 1.0)
+                    q_d[si, :k_i] = 1.0
+                elif isinstance(qp_raw, torch.Tensor) and qp_raw.ndim == 2:
+                    qp_t = qp_raw[:k_i, :v_size].detach().to(device=s_dev, dtype=torch.float32)
+                    q_all[si, :k_i, :] = qp_t
+                    q_d[si, :k_i] = qp_t.gather(1, draft_t[si, :k_i].unsqueeze(-1)).squeeze(-1)
+                else:
+                    if isinstance(qp_raw, torch.Tensor):
+                        qd_vec = qp_raw.reshape(-1)[:k_i].detach().to(device=s_dev, dtype=torch.float32)
+                    else:
+                        qd_vec = torch.tensor(
+                            [float(x) for x in list(qp_raw)[:k_i]],
+                            dtype=torch.float32,
+                            device=s_dev,
+                        )
+                    qd_vec = qd_vec.clamp(0.0, 1.0)
+                    q_d[si, :k_i] = qd_vec
+                    q_all[si, :k_i, :].scatter_(1, draft_t[si, :k_i].unsqueeze(-1), qd_vec.unsqueeze(-1))
+
+            p_d = p_all[:, :s_kmax, :].gather(2, draft_t.unsqueeze(-1)).squeeze(-1)
+            acc_prob = torch.where(
+                valid_t,
+                (p_d / q_d.clamp_min(1e-12)).clamp(min=0.0, max=1.0),
+                torch.zeros_like(p_d),
+            )
+            if rng is not None and s_dev.type != "cpu":
+                u = torch.rand((b_s, s_kmax), dtype=torch.float32, generator=rng).to(device=s_dev)
+            else:
+                u = torch.rand((b_s, s_kmax), dtype=torch.float32, device=s_dev, generator=rng)
+            accepted = (u < acc_prob) & valid_t
+            prefix_ok = torch.cumprod(accepted.to(torch.int64), dim=1)
+            n_acc_s = prefix_ok.sum(dim=1)
+
+            gather_p_idx = n_acc_s.view(b_s, 1, 1).expand(b_s, 1, v_size)
+            p_at = p_all.gather(1, gather_p_idx).squeeze(1)
+
+            gather_q_idx = n_acc_s.clamp(max=s_kmax - 1).view(b_s, 1, 1).expand(b_s, 1, v_size)
+            q_at = q_all.gather(1, gather_q_idx).squeeze(1)
+
+            res = torch.clamp(p_at - q_at, min=0.0)
+            res_sum = res.sum(dim=-1, keepdim=True)
+            res_norm = torch.where(res_sum > 1e-12, res / res_sum.clamp_min(1e-12), p_at)
+            all_acc_mask = (n_acc_s >= k_lens_t).unsqueeze(-1)
+            bonus_dist = torch.where(all_acc_mask, p_at, res_norm)
+
+        bonus_dist = bonus_dist.clamp_min(0.0)
+        row_sums = bonus_dist.sum(dim=-1, keepdim=True)
+        bonus_dist = torch.where(
+            row_sums > 1e-12,
+            bonus_dist / row_sums.clamp_min(1e-12),
+            torch.full_like(bonus_dist, 1.0 / float(max(1, v_size))),
+        )
+        if rng is not None and s_dev.type != "cpu":
+            bonus_s = torch.multinomial(bonus_dist.cpu(), 1, generator=rng).squeeze(1).to(device=s_dev)
+        else:
+            bonus_s = torch.multinomial(bonus_dist, 1, generator=rng).squeeze(1)
+
+        s_idx_t = torch.tensor(stoch_idx, dtype=torch.int64, device=first_dev)
+        out_dev[s_idx_t, 0] = n_acc_s.to(device=first_dev)
+        out_dev[s_idx_t, 1] = bonus_s.to(device=first_dev)
+
+    # Single batched host transfer for all slots in the step.
+    rows = out_dev.detach().to(device="cpu").tolist()
+    return [int(r[0]) for r in rows], [int(r[1]) for r in rows]
+
+
+@dataclass
+class AsyncOverlapState:
+    """1-step-ahead optimistic CPU-GPU overlap state with post-verify fixup counters."""
+
+    prepared_step: int = 0
+    optimistic_anchors: dict[str, int] = field(default_factory=dict)
+    optimistic_positions: dict[str, int] = field(default_factory=dict)
+    optimistic_drafts: dict[str, tuple[list[int], list[float], Any]] = field(default_factory=dict)
+    prefetched_prefix_tokens: dict[str, int] = field(default_factory=dict)
+    overlap_steps: int = 0
+    optimistic_hits: int = 0
+    optimistic_fixups: int = 0
+
+    def clear_slot(self, req_id: str) -> None:
+        self.optimistic_anchors.pop(req_id, None)
+        self.optimistic_positions.pop(req_id, None)
+        self.optimistic_drafts.pop(req_id, None)
+        self.prefetched_prefix_tokens.pop(req_id, None)
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "prepared_step": self.prepared_step,
+            "buffered_slots": len(self.optimistic_drafts),
+            "overlap_steps": self.overlap_steps,
+            "optimistic_hits": self.optimistic_hits,
+            "optimistic_fixups": self.optimistic_fixups,
+        }
 
 
 # Dual batched telemetry (wall-clock total vs summed stream + TTFT/ITL p50/p99)
@@ -2262,8 +3100,12 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
     Extends ContinuousBatchScheduler with:
       - Work-conserving slot reuse across up to ``max_batch_size`` (64+) concurrent slots.
       - Chunked prefill interleaved in the same ragged step as decode/verify (zero prefill stalls).
-      - EAGLE-4 dynamic width table (tree W=8..16 for B<=4, chain W=6/4/3 for B=5..16/17..64/65+,
-        automatic W=1 break-even fallback) + per-request ragged confidence-gated truncation.
+      - Vectorized non-blocking batched verification (greedy prefix match + exact stochastic
+        rejection sampling using real draft q_probs) with a single host transfer per step.
+      - Optional 1-step-ahead async CPU-GPU overlap with post-verify position/KV fixup.
+      - EAGLE-4 / TableTune dynamic width control with true k=0 off-switch (skipping draft
+        forward and draft KV updates when k == 0), measured-cost D-Cut cross-request causal
+        pruning, and clean-room WCS concave-envelope pre-draft sizing.
       - PDScope phase-aware prefill/decode selection and IsoMoE dual micro-batching for B >= 16.
       - QE_MEMP-style MemoryPressureWatchdog for automatic vram <-> pinned_ram KV tier balancing.
       - Dual batched telemetry (wall-clock total + summed stream tok/s, TTFT/ITL p50/p99).
@@ -2279,7 +3121,9 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
         make_kv_cache: Callable[[], Any] | None = None,
         batch_step_fn: Callable[[list[_ActiveSlot], torch.Tensor], torch.Tensor] | None = None,
         ragged_step_fn: Callable[[list[_ActiveSlot], list[list[int]], list[list[int]]], list[torch.Tensor]] | None = None,
-        draft_fn: Callable[[_ActiveSlot, int], tuple[Sequence[int], Sequence[float] | None]] | None = None,
+        draft_fn: Callable[[_ActiveSlot, int], Any] | None = None,
+        draft_kv_update_fn: Callable[[_ActiveSlot, list[int]], None] | None = None,
+        accept_curve_fn: Callable[[_ActiveSlot, int], Sequence[float]] | None = None,
         max_batch_size: int = 64,
         prefill_chunk_size: int = 256,
         max_tokens_per_step: int = 2048,
@@ -2287,6 +3131,13 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
         confidence_threshold: float = 0.50,
         min_spec_width: int = 1,
         eagle4_controller: Eagle4WidthController | None = None,
+        cost_model: StepCostModel | None = None,
+        enable_dcut: bool = False,
+        dcut_ratios: Sequence[float] = (0.25, 0.50, 0.75, 1.00),
+        dcut_shifted_causal: bool = False,
+        enable_wcs_predraft: bool = False,
+        enable_async_overlap: bool = False,
+        verify_rng: torch.Generator | None = None,
         pdscope: PDScopeController | None = None,
         isomoe: IsoMoEMicroBatcher | None = None,
         isomoe_microbatch_hook: Callable[..., Any] | None = None,
@@ -2311,12 +3162,23 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
         )
         self._ragged_step_fn = ragged_step_fn
         self._draft_fn = draft_fn
+        self._draft_kv_update_fn = draft_kv_update_fn
+        self._accept_curve_fn = accept_curve_fn
         self.prefill_chunk_size = max(1, int(prefill_chunk_size))
         self.max_tokens_per_step = max(self.prefill_chunk_size, int(max_tokens_per_step))
         self.enable_speculation = bool(enable_speculation)
         self.confidence_threshold = float(confidence_threshold)
         self.min_spec_width = max(1, int(min_spec_width))
+        self.cost_model = cost_model or (
+            eagle4_controller.cost_model if (eagle4_controller is not None and eagle4_controller.cost_model is not None) else StepCostModel()
+        )
         self.eagle4 = eagle4_controller or Eagle4WidthController()
+        self.enable_dcut = bool(enable_dcut)
+        self.dcut_ratios = tuple(float(r) for r in dcut_ratios)
+        self.dcut_shifted_causal = bool(dcut_shifted_causal)
+        self.enable_wcs_predraft = bool(enable_wcs_predraft)
+        self.enable_async_overlap = bool(enable_async_overlap)
+        self._verify_rng = verify_rng
         self.pdscope = pdscope or PDScopeController()
         self.isomoe = isomoe or IsoMoEMicroBatcher(min_batch_size=self.pdscope.isomoe_min_batch)
         self._isomoe_hook = isomoe_microbatch_hook
@@ -2331,6 +3193,11 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
         self._allocated_once: set[int] = set()
         self.chunked_prefill_steps: int = 0
         self.mixed_prefill_decode_steps: int = 0
+        self.draft_kv_skipped_slots: int = 0
+        self.draft_kv_updated_slots: int = 0
+        self.last_dcut: DCutAllocation | None = None
+        self.last_wcs: WCSPreDraftPlan | None = None
+        self.async_overlap = AsyncOverlapState()
         self.last_plan: Eagle4SpecPlan = Eagle4SpecPlan("greedy_m1", 1, 0, "init")
         self.last_decision: PDScopeDecision = PDScopeDecision(
             "decode_batched", False, False, 0, 0, 0
@@ -2433,6 +3300,7 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
 
     def _finalize_slot(self, slot: _ActiveSlot, error: BaseException | None = None) -> None:
         try:
+            self.async_overlap.clear_slot(slot.req_id)
             self.telemetry.on_request_complete(
                 slot.req_id, completion_tokens=len(slot.generated_ids)
             )
@@ -2448,6 +3316,111 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
             l_use = apply_fsm_logits_mask(l_use, bitset)
         return _sample_next_token(l_use, slot.temperature, slot.top_p)
 
+    def _build_fsm_masks_for_slot(
+        self,
+        slot: _ActiveSlot,
+        drafts: Sequence[int],
+        vocab_size: int,
+    ) -> list[np.ndarray] | None:
+        if slot.fsm is None or not hasattr(slot.fsm, "allowed_bitset"):
+            return None
+        fsm_snap = slot.fsm.snapshot() if hasattr(slot.fsm, "snapshot") else None
+        masks: list[np.ndarray] = []
+        try:
+            for d_tok in drafts:
+                masks.append(slot.fsm.allowed_bitset(vocab_size))
+                if hasattr(slot.fsm, "advance"):
+                    slot.fsm.advance(int(d_tok))
+            masks.append(slot.fsm.allowed_bitset(vocab_size))
+        finally:
+            if fsm_snap is not None and hasattr(slot.fsm, "restore"):
+                slot.fsm.restore(fsm_snap)
+        return masks
+
+    def _unpack_draft_result(
+        self,
+        raw_res: Any,
+        max_draft: int,
+        stochastic: bool,
+    ) -> tuple[list[int], list[float], Any]:
+        q_probs: Any = None
+        if isinstance(raw_res, tuple) and len(raw_res) == 3:
+            raw_drafts, raw_confs, q_probs = raw_res
+        else:
+            raw_drafts, raw_confs = raw_res
+        drafts = [int(t) for t in raw_drafts][:max_draft]
+        if not drafts:
+            return [], [], None
+        k_len = len(drafts)
+        if isinstance(q_probs, torch.Tensor):
+            q_probs = q_probs[:k_len]
+        elif q_probs is not None:
+            q_probs = list(q_probs)[:k_len]
+
+        if raw_confs is None:
+            if q_probs is not None:
+                confs = compute_causal_confidence(q_probs, stochastic=stochastic)
+            else:
+                confs = [0.85] * k_len
+        else:
+            confs = [float(c) for c in raw_confs][:k_len]
+            if len(confs) < k_len:
+                confs.extend([0.85] * (k_len - len(confs)))
+        return drafts, confs, q_probs
+
+    def _propose_raw_for_slot(
+        self,
+        slot: _ActiveSlot,
+        max_draft: int,
+    ) -> tuple[list[int], list[float], Any]:
+        """Generate raw (drafts, causal_confs, q_probs) for a slot with scheduled k > 0.
+
+        Strictly skips draft_fn and draft_kv_update_fn when max_draft <= 0 (TableTune k=0).
+        """
+        if max_draft <= 0:
+            slot.draft_k_scheduled = 0
+            slot.last_q_probs = None
+            self.draft_kv_skipped_slots += 1
+            return [], [], None
+
+        slot.draft_k_scheduled = int(max_draft)
+        if self.enable_async_overlap:
+            cached = self.async_overlap.optimistic_drafts.get(slot.req_id)
+            if (
+                cached is not None
+                and self.async_overlap.optimistic_anchors.get(slot.req_id) == slot.last_token_id
+                and self.async_overlap.optimistic_positions.get(slot.req_id) == slot.pos
+            ):
+                c_drafts, c_confs, c_q = cached
+                self.async_overlap.optimistic_drafts.pop(slot.req_id, None)
+                drafts = list(c_drafts)[:max_draft]
+                confs = list(c_confs)[: len(drafts)]
+                q_probs = c_q[: len(drafts)] if isinstance(c_q, torch.Tensor) else (
+                    list(c_q)[: len(drafts)] if c_q is not None else None
+                )
+                slot.last_q_probs = q_probs
+                if drafts and self._draft_kv_update_fn is not None:
+                    self._draft_kv_update_fn(slot, drafts)
+                    self.draft_kv_updated_slots += 1
+                return drafts, confs, q_probs
+
+        if self._draft_fn is not None:
+            raw_res = self._draft_fn(slot, max_draft)
+            drafts, confs, q_probs = self._unpack_draft_result(
+                raw_res, max_draft, stochastic=(slot.temperature > 0.0)
+            )
+        else:
+            history = slot.prompt_ids + slot.generated_ids
+            drafts = propose_suffix_draft(history, max_draft=max_draft)
+            confs = [0.90] * len(drafts)
+            q_probs = None
+
+        slot.last_q_probs = q_probs
+        if drafts and self._draft_kv_update_fn is not None:
+            self._draft_kv_update_fn(slot, drafts)
+            self.draft_kv_updated_slots += 1
+        return drafts, confs, q_probs
+
     def _propose_for_slot(
         self,
         slot: _ActiveSlot,
@@ -2455,31 +3428,26 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
         active_slots: int,
     ) -> list[int]:
         if not self.enable_speculation or plan.max_verify_width <= 1:
+            slot.draft_k_scheduled = 0
+            slot.last_q_probs = None
+            self.draft_kv_skipped_slots += 1
             return []
         remaining_after_anchor = slot.max_tokens - len(slot.generated_ids) - 1
         if remaining_after_anchor <= 0:
+            slot.draft_k_scheduled = 0
+            slot.last_q_probs = None
+            self.draft_kv_skipped_slots += 1
             return []
         max_draft = min(plan.max_draft_tokens, remaining_after_anchor)
         if max_draft <= 0:
+            slot.draft_k_scheduled = 0
+            slot.last_q_probs = None
+            self.draft_kv_skipped_slots += 1
             return []
 
-        if self._draft_fn is not None:
-            raw_drafts, raw_confs = self._draft_fn(slot, max_draft)
-            drafts = [int(t) for t in raw_drafts][:max_draft]
-            if not drafts:
-                return []
-            if raw_confs is None:
-                confs = [0.85] * len(drafts)
-            else:
-                confs = [float(c) for c in raw_confs][: len(drafts)]
-                if len(confs) < len(drafts):
-                    confs.extend([0.85] * (len(drafts) - len(confs)))
-        else:
-            history = slot.prompt_ids + slot.generated_ids
-            drafts = propose_suffix_draft(history, max_draft=max_draft)
-            if not drafts:
-                return []
-            confs = [0.90] * len(drafts)
+        drafts, confs, q_probs = self._propose_raw_for_slot(slot, max_draft)
+        if not drafts:
+            return []
 
         keep_k = compute_ragged_draft_width(
             confs,
@@ -2489,69 +3457,105 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
             confidence_threshold=self.confidence_threshold,
             min_spec_width=self.min_spec_width,
         )
-        return drafts[:keep_k]
+        if keep_k < len(drafts):
+            drafts = drafts[:keep_k]
+            if isinstance(q_probs, torch.Tensor):
+                slot.last_q_probs = q_probs[:keep_k]
+            elif q_probs is not None:
+                slot.last_q_probs = list(q_probs)[:keep_k]
+        return drafts
 
     def _verify_slot_logits(
         self,
         slot: _ActiveSlot,
         logits_2d: torch.Tensor,
         drafts: list[int],
+        draft_probs: torch.Tensor | Sequence[float] | None = None,
     ) -> tuple[int, int]:
-        """Losslessly verify draft tokens against [1 + K, V] target logits.
+        """Losslessly verify draft tokens against [1 + K, V] target logits (vectorized).
 
-        Returns ``(n_accepted, bonus_token_id)``.
+        Returns ``(n_accepted, bonus_token_id)`` using ``verify_batch_vectorized``
+        with zero per-token ``.item()`` host sync loops and exact stochastic
+        rejection sampling when ``draft_probs`` is provided.
         """
-        k_draft = len(drafts)
         vocab_size = int(logits_2d.shape[-1])
-        has_fsm = slot.fsm is not None and hasattr(slot.fsm, "allowed_bitset")
-        fsm_snap = slot.fsm.snapshot() if (has_fsm and hasattr(slot.fsm, "snapshot")) else None
+        fsm_masks = self._build_fsm_masks_for_slot(slot, drafts, vocab_size)
+        n_acc_list, bonus_list = verify_batch_vectorized(
+            [logits_2d],
+            [drafts],
+            [slot.temperature],
+            [slot.top_p],
+            draft_probs_list=[draft_probs],
+            fsm_masks_list=[fsm_masks],
+            rng=self._verify_rng,
+        )
+        return n_acc_list[0], bonus_list[0]
 
-        n_accepted = 0
-        bonus_tok: int | None = None
-        greedy = slot.temperature <= 0.0
+    def _prepare_async_overlap_step(
+        self,
+        step_slots: list[_ActiveSlot],
+        step_kinds: list[str],
+        step_drafts: list[list[int]],
+        plan: Eagle4SpecPlan,
+    ) -> dict[str, tuple[int, int, tuple[list[int], list[float], Any]]]:
+        """CPU background prep for step N+1 while GPU target verify executes step N."""
+        prepared: dict[str, tuple[int, int, tuple[list[int], list[float], Any]]] = {}
+        # 1) Read-only prefix-cache prefetch for waiting candidates
+        with self._lock:
+            wait_snap = list(self._waiting)[:8]
+        for cand in wait_snap:
+            m = self.prefix_cache.match_prefix(
+                cand.prompt_ids, cand.provenance, pin=False, record_stats=False
+            )
+            self.async_overlap.prefetched_prefix_tokens[cand.req_id] = m.matched_tokens
 
-        try:
-            for j in range(k_draft):
-                row = logits_2d[j]
-                if has_fsm:
-                    row = apply_fsm_logits_mask(row, slot.fsm.allowed_bitset(vocab_size))
-                if greedy:
-                    target_tok = int(torch.argmax(row, dim=-1).item())
-                    if target_tok == drafts[j]:
-                        n_accepted += 1
-                        if has_fsm and hasattr(slot.fsm, "advance"):
-                            slot.fsm.advance(drafts[j])
-                    else:
-                        bonus_tok = target_tok
-                        break
-                else:
-                    p_j = _logits_to_probs(row, slot.temperature, slot.top_p)
-                    r = float(torch.rand((), device=p_j.device).item())
-                    if r < float(p_j[drafts[j]].item()):
-                        n_accepted += 1
-                        if has_fsm and hasattr(slot.fsm, "advance"):
-                            slot.fsm.advance(drafts[j])
-                    else:
-                        residual = p_j.clone()
-                        residual[drafts[j]] = 0.0
-                        rem_sum = float(residual.sum().item())
-                        if rem_sum > 1e-12:
-                            residual = residual / rem_sum
-                            bonus_tok = int(torch.multinomial(residual, 1).item())
-                        else:
-                            bonus_tok = drafts[j]
-                        break
+        # 2) Optimistic next-step suffix draft prep (assuming full acceptance of current drafts)
+        max_k = max(0, plan.max_draft_tokens)
+        if not self.enable_speculation or max_k <= 0 or self._draft_fn is not None:
+            return prepared
 
-            if bonus_tok is None:
-                row_last = logits_2d[k_draft]
-                if has_fsm:
-                    row_last = apply_fsm_logits_mask(row_last, slot.fsm.allowed_bitset(vocab_size))
-                bonus_tok = _sample_next_token(row_last, slot.temperature, slot.top_p)
-        finally:
-            if has_fsm and fsm_snap is not None and hasattr(slot.fsm, "restore"):
-                slot.fsm.restore(fsm_snap)
+        for slot, kind, drafts in zip(step_slots, step_kinds, step_drafts):
+            if kind != "verify" or not drafts:
+                continue
+            rem_next = slot.max_tokens - (len(slot.generated_ids) + len(drafts) + 1) - 1
+            k_next = min(max_k, rem_next)
+            if k_next <= 0:
+                continue
+            opt_pos = slot.pos + 1 + len(drafts)
+            opt_anchor = int(drafts[-1])
+            opt_hist = slot.prompt_ids + slot.generated_ids + list(drafts)
+            next_drafts = propose_suffix_draft(opt_hist, max_draft=k_next)
+            if next_drafts:
+                prepared[slot.req_id] = (
+                    opt_anchor,
+                    opt_pos,
+                    (next_drafts, [0.90] * len(next_drafts), None),
+                )
+        return prepared
 
-        return n_accepted, int(bonus_tok)
+    def _fixup_async_overlap_state(
+        self,
+        prepared: dict[str, tuple[int, int, tuple[list[int], list[float], Any]]],
+        verified_slots: list[_ActiveSlot],
+        step_num: int,
+    ) -> None:
+        """Reconcile optimistic step N+1 metadata against true post-verify (anchor, pos)."""
+        self.async_overlap.prepared_step = step_num
+        self.async_overlap.overlap_steps += 1
+        for slot in verified_slots:
+            rec = prepared.get(slot.req_id)
+            if rec is None:
+                self.async_overlap.clear_slot(slot.req_id)
+                continue
+            opt_anchor, opt_pos, payload = rec
+            if slot.pos == opt_pos and slot.last_token_id == opt_anchor:
+                self.async_overlap.optimistic_anchors[slot.req_id] = opt_anchor
+                self.async_overlap.optimistic_positions[slot.req_id] = opt_pos
+                self.async_overlap.optimistic_drafts[slot.req_id] = payload
+                self.async_overlap.optimistic_hits += 1
+            else:
+                self.async_overlap.clear_slot(slot.req_id)
+                self.async_overlap.optimistic_fixups += 1
 
     def _exec_ragged_subset(
         self,
@@ -2608,18 +3612,110 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
             step_pos: list[list[int]] = []
             step_kinds: list[str] = []
             step_drafts: list[list[int]] = []
+            step_q_probs: list[Any] = []
 
             token_budget = self.max_tokens_per_step
             decode_tok_count = 0
             prefill_tok_count = 0
 
             # 1) Schedule all decode/verify slots first so decode ITL never stalls behind prefill.
-            for slot in decode_slots:
-                drafts = self._propose_for_slot(slot, plan, active_slots=active_count)
+            #    Optional WCS concave-envelope pre-draft sizing chooses per-slot draft depth k_i
+            #    before drafting; k_i == 0 activates TableTune true off-switch (zero draft KV work).
+            scheduled_ks: list[int] = []
+            if decode_slots:
+                if not self.enable_speculation or plan.max_verify_width <= 1:
+                    scheduled_ks = [0] * len(decode_slots)
+                elif self.enable_wcs_predraft:
+                    curves: list[list[float]] = []
+                    per_slot_cap: list[int] = []
+                    for slot in decode_slots:
+                        rem_after = max(0, slot.max_tokens - len(slot.generated_ids) - 1)
+                        cap_i = min(plan.max_draft_tokens, rem_after)
+                        per_slot_cap.append(cap_i)
+                        if cap_i <= 0:
+                            curves.append([1.0])
+                        elif self._accept_curve_fn is not None:
+                            curves.append([float(v) for v in self._accept_curve_fn(slot, cap_i)])
+                        else:
+                            curves.append(self.eagle4.expected_tokens_curve(cap_i))
+                    wcs_plan = wcs_concave_envelope_sizing(
+                        curves,
+                        cost_model=self.cost_model,
+                        max_total_drafts=max(0, token_budget - len(decode_slots)),
+                    )
+                    self.last_wcs = wcs_plan
+                    scheduled_ks = [
+                        min(per_slot_cap[i], wcs_plan.draft_lengths[i])
+                        for i in range(len(decode_slots))
+                    ]
+                else:
+                    for slot in decode_slots:
+                        rem_after = max(0, slot.max_tokens - len(slot.generated_ids) - 1)
+                        scheduled_ks.append(min(plan.max_draft_tokens, rem_after))
+
+            raw_drafts_list: list[list[int]] = []
+            raw_confs_list: list[list[float]] = []
+            raw_qprobs_list: list[Any] = []
+
+            for slot, sched_k in zip(decode_slots, scheduled_ks):
+                if sched_k <= 0:
+                    slot.draft_k_scheduled = 0
+                    slot.last_q_probs = None
+                    self.draft_kv_skipped_slots += 1
+                    raw_drafts_list.append([])
+                    raw_confs_list.append([])
+                    raw_qprobs_list.append(None)
+                else:
+                    d_i, c_i, q_i = self._propose_raw_for_slot(slot, sched_k)
+                    raw_drafts_list.append(d_i)
+                    raw_confs_list.append(c_i)
+                    raw_qprobs_list.append(q_i)
+
+            # Apply either measured-cost D-Cut cross-request causal pruning or per-slot confidence gating.
+            kept_widths: list[int] = []
+            if decode_slots:
+                if self.enable_dcut and any(raw_drafts_list):
+                    dcut_alloc = dcut_select_ragged_widths(
+                        raw_confs_list,
+                        cost_model=self.cost_model,
+                        ratios=self.dcut_ratios,
+                        max_tokens_budget=token_budget,
+                        shifted_causal=self.dcut_shifted_causal,
+                        allow_zero_budget=True,
+                    )
+                    self.last_dcut = dcut_alloc
+                    kept_widths = dcut_alloc.widths
+                else:
+                    for c_i in raw_confs_list:
+                        if not c_i:
+                            kept_widths.append(0)
+                        elif self.enable_wcs_predraft:
+                            kept_widths.append(len(c_i))
+                        else:
+                            kept_widths.append(
+                                compute_ragged_draft_width(
+                                    c_i,
+                                    active_slots=active_count,
+                                    max_slots=self.max_batch_size,
+                                    base_verify_width=plan.max_verify_width,
+                                    confidence_threshold=self.confidence_threshold,
+                                    min_spec_width=self.min_spec_width,
+                                )
+                            )
+
+            for idx, slot in enumerate(decode_slots):
+                keep_k = kept_widths[idx]
+                drafts = raw_drafts_list[idx][:keep_k]
+                q_i = raw_qprobs_list[idx]
+                if q_i is not None:
+                    q_i = q_i[: len(drafts)] if isinstance(q_i, torch.Tensor) else list(q_i)[: len(drafts)]
                 toks = [slot.last_token_id] + drafts
                 if len(toks) > token_budget and token_budget >= 1:
                     drafts = drafts[: max(0, token_budget - 1)]
+                    if q_i is not None:
+                        q_i = q_i[: len(drafts)] if isinstance(q_i, torch.Tensor) else list(q_i)[: len(drafts)]
                     toks = [slot.last_token_id] + drafts
+                slot.last_q_probs = q_i
                 pos_list = [slot.pos + j for j in range(len(toks))]
                 slot.last_verify_width = len(toks)
                 slot.verify_width_history.append(len(toks))
@@ -2631,6 +3727,7 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
                 step_pos.append(pos_list)
                 step_kinds.append("verify" if drafts else "decode")
                 step_drafts.append(drafts)
+                step_q_probs.append(q_i)
                 decode_tok_count += len(toks)
                 token_budget = max(0, token_budget - len(toks))
 
@@ -2653,6 +3750,7 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
                 step_pos.append(pos_list)
                 step_kinds.append("prefill")
                 step_drafts.append([])
+                step_q_probs.append(None)
                 prefill_tok_count += take
                 token_budget = max(0, token_budget - take)
 
@@ -2679,6 +3777,22 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
                         sub_p = [step_pos[i] for i in indices]
                         return self._exec_ragged_subset(sub_s, sub_t, sub_p)
 
+                    # Optional 1-step-ahead CPU overlap concurrently with target forward/verify
+                    overlap_box: list[dict[str, Any]] = []
+                    overlap_thread: threading.Thread | None = None
+                    if self.enable_async_overlap:
+                        def _overlap_worker() -> None:
+                            overlap_box.append(
+                                self._prepare_async_overlap_step(
+                                    step_slots, step_kinds, step_drafts, plan
+                                )
+                            )
+
+                        overlap_thread = threading.Thread(
+                            target=_overlap_worker, daemon=True
+                        )
+                        overlap_thread.start()
+
                     logits_list = self.isomoe.execute(
                         len(step_slots),
                         _run_subset,
@@ -2687,9 +3801,18 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
                         hook=self._isomoe_hook,
                     )
 
-                    step_drafted_total = 0
-                    step_accepted_total = 0
-                    step_verify_widths: list[int] = []
+                    if overlap_thread is not None:
+                        overlap_thread.join()
+
+                    # 3) Single batched non-blocking verification across all emitting slots
+                    #    (ONE .cpu().tolist() transfer per step, zero per-token .item() stalls).
+                    emit_step_indices: list[int] = []
+                    v_logits: list[torch.Tensor] = []
+                    v_drafts: list[list[int]] = []
+                    v_temps: list[float] = []
+                    v_top_ps: list[float] = []
+                    v_qprobs: list[Any] = []
+                    v_fsm_masks: list[list[np.ndarray] | None] = []
 
                     for i, slot in enumerate(step_slots):
                         kind = step_kinds[i]
@@ -2707,15 +3830,66 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
                                 slot.prefilled = True
                                 if self.backend is not None:
                                     slot.kv_ratio = _backend_kv_ratio(self.backend)
-                                next_id = self._sample_with_fsm(slot, lg_i[-1])
-                                done = self._emit_token(slot, next_id)
-                                self.basin.on_step(slot.req_id, len(slot.generated_ids))
-                                if done:
-                                    finished.append((slot, None))
+                                emit_step_indices.append(i)
+                                v_logits.append(lg_i[-1:])
+                                v_drafts.append([])
+                                v_temps.append(slot.temperature)
+                                v_top_ps.append(slot.top_p)
+                                v_qprobs.append(None)
+                                v_fsm_masks.append(
+                                    self._build_fsm_masks_for_slot(slot, (), int(lg_i.shape[-1]))
+                                )
+                        elif kind == "decode":
+                            emit_step_indices.append(i)
+                            v_logits.append(lg_i[-1:])
+                            v_drafts.append([])
+                            v_temps.append(slot.temperature)
+                            v_top_ps.append(slot.top_p)
+                            v_qprobs.append(None)
+                            v_fsm_masks.append(
+                                self._build_fsm_masks_for_slot(slot, (), int(lg_i.shape[-1]))
+                            )
+                        else:
+                            drafts = step_drafts[i]
+                            emit_step_indices.append(i)
+                            v_logits.append(lg_i)
+                            v_drafts.append(drafts)
+                            v_temps.append(slot.temperature)
+                            v_top_ps.append(slot.top_p)
+                            v_qprobs.append(step_q_probs[i])
+                            v_fsm_masks.append(
+                                self._build_fsm_masks_for_slot(slot, drafts, int(lg_i.shape[-1]))
+                            )
+
+                    n_acc_all, bonus_all = verify_batch_vectorized(
+                        v_logits,
+                        v_drafts,
+                        v_temps,
+                        v_top_ps,
+                        draft_probs_list=v_qprobs,
+                        fsm_masks_list=v_fsm_masks,
+                        rng=self._verify_rng,
+                    )
+
+                    step_drafted_total = 0
+                    step_accepted_total = 0
+                    step_verify_widths: list[int] = []
+                    verified_slots_for_fixup: list[_ActiveSlot] = []
+
+                    for batch_pos, i in enumerate(emit_step_indices):
+                        slot = step_slots[i]
+                        kind = step_kinds[i]
+                        n_acc = n_acc_all[batch_pos]
+                        bonus_tok = bonus_all[batch_pos]
+
+                        if kind == "prefill":
+                            done = self._emit_token(slot, bonus_tok)
+                            self.basin.on_step(slot.req_id, len(slot.generated_ids))
+                            if done:
+                                finished.append((slot, None))
                         elif kind == "decode":
                             slot.pos += 1
-                            next_id = self._sample_with_fsm(slot, lg_i[-1])
-                            done = self._emit_token(slot, next_id)
+                            done = self._emit_token(slot, bonus_tok)
                             self.basin.on_step(slot.req_id, len(slot.generated_ids))
                             step_verify_widths.append(1)
                             if done:
@@ -2723,7 +3897,9 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
                         else:
                             drafts = step_drafts[i]
                             k_d = len(drafts)
-                            n_acc, bonus_tok = self._verify_slot_logits(slot, lg_i, drafts)
+                            # Batch Speculative Decoding Done Right invariants:
+                            # exact position advance, exact KV crop to old_pos + 1 + n_acc,
+                            # bonus token strictly from target distribution at index n_acc.
                             new_seq_len = slot.pos + 1 + n_acc
                             if self.backend is not None and hasattr(self.backend, "crop_slot"):
                                 self.backend.crop_slot(slot.slot_id, new_seq_len)
@@ -2732,6 +3908,16 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
                             step_drafted_total += k_d
                             step_accepted_total += n_acc
                             step_verify_widths.append(1 + k_d)
+
+                            # Update TableTune per-position counters without changing step-level EMA count.
+                            decay = self.eagle4.tabletune_prior_decay
+                            for j_pos in range(self.eagle4.tabletune_max_k):
+                                self.eagle4._pos_drafted[j_pos] *= decay
+                                self.eagle4._pos_accepted[j_pos] *= decay
+                            for j_pos in range(min(k_d, self.eagle4.tabletune_max_k)):
+                                self.eagle4._pos_drafted[j_pos] += 1.0
+                                if j_pos < n_acc:
+                                    self.eagle4._pos_accepted[j_pos] += 1.0
 
                             emitted_seq = drafts[:n_acc] + [bonus_tok]
                             done = False
@@ -2742,6 +3928,14 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
                                     break
                             if done:
                                 finished.append((slot, None))
+                            else:
+                                verified_slots_for_fixup.append(slot)
+
+                    if self.enable_async_overlap:
+                        prep_map = overlap_box[0] if overlap_box else {}
+                        self._fixup_async_overlap_state(
+                            prep_map, verified_slots_for_fixup, self.total_steps
+                        )
 
                     if step_drafted_total > 0:
                         self.eagle4.observe_verification(step_drafted_total, step_accepted_total)
@@ -2799,6 +3993,12 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
                     "chunked_prefill_steps": self.chunked_prefill_steps,
                     "mixed_prefill_decode_steps": self.mixed_prefill_decode_steps,
                     "slot_reuses": self.slot_reuses,
+                    "draft_kv_skipped_slots": self.draft_kv_skipped_slots,
+                    "draft_kv_updated_slots": self.draft_kv_updated_slots,
+                    "dcut_enabled": self.enable_dcut,
+                    "wcs_predraft_enabled": self.enable_wcs_predraft,
+                    "async_overlap_enabled": self.enable_async_overlap,
+                    "async_overlap": self.async_overlap.stats(),
                 },
                 "pdscope": self.pdscope.stats(),
                 "isomoe": self.isomoe.stats(),
@@ -2806,6 +4006,7 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
             }
         )
         return base
+
 
 
 class MateEngine:

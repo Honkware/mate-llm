@@ -2512,6 +2512,487 @@ def conv1d_ring_verify_rollback(
     )
 
 
+def has_gdn_bole_tree_verify() -> bool:
+    """Return True if the compiled CUDA extension exports mate_cuda_gdn_bole_tree_verify."""
+    try:
+        ext = get_cuda_ext()
+    except Exception:
+        return False
+    return hasattr(ext, "mate_cuda_gdn_bole_tree_verify")
+
+
+def gdn_bole_tree_verify_ref(
+    qkv_forest: torch.Tensor,
+    z_forest: torch.Tensor,
+    a_forest: torch.Tensor,
+    b_forest: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    norm_w: torch.Tensor,
+    state_ckpt: torch.Tensor,
+    parent_idx_t: torch.Tensor,
+    cu_req_nodes_opt: Optional[torch.Tensor] = None,
+    num_k_heads: int = 1,
+    num_v_heads: int = 1,
+    head_k_dim: int = 128,
+    head_v_dim: int = 128,
+    state_row_scale_opt: Optional[torch.Tensor] = None,
+    tape_qkv_opt: Optional[torch.Tensor] = None,
+    tape_a_opt: Optional[torch.Tensor] = None,
+    tape_b_opt: Optional[torch.Tensor] = None,
+    tape_len_t_opt: Optional[torch.Tensor] = None,
+    accept_path_opt: Optional[torch.Tensor] = None,
+    state_mode: int = -1,
+    norm_eps: float = 1e-6,
+    pace_clip_alpha: float = 0.0,
+    neumann_max_depth: int = 8,
+) -> torch.Tensor:
+    """Pure-PyTorch exact Bole value-tiled finite-Neumann GDN tree/forest verifier.
+
+    Supports both flat-ragged packed forests (2D ``[N_total, ...]`` with ``cu_req_nodes_opt``
+    of shape ``[B + 1]``) and batched 3D trees ``[B, N_tree, ...]``, with up to ``N_tree <= 64``
+    nodes per tree, ReplaySSM deferred tape folding, ``FP32`` / ``BF16-SR`` / ``H2-FP8`` states,
+    and optional ``accept_path_opt`` in-place state commit.
+    """
+    bs_sz = int(state_ckpt.shape[0])
+    hk = int(num_k_heads)
+    hv = int(num_v_heads)
+    dk = int(head_k_dim)
+    dv = int(head_v_dim)
+    key_dim = hk * dk
+    val_dim = hv * dv
+    rep = hv // hk
+    smode = _resolve_gdn_state_mode(state_ckpt, state_mode)
+    is_h2_fp8 = smode == GDN_STATE_H2_FP8
+    use_fwht = is_h2_fp8 and _h2_can_fwht(dk, dv)
+    nm_depth = max(0, int(neumann_max_depth))
+
+    is_3d = qkv_forest.ndim == 3
+    if not is_3d and qkv_forest.ndim != 2:
+        raise ValueError(f"qkv_forest must be 2D or 3D, got shape {tuple(qkv_forest.shape)}")
+
+    if is_3d:
+        m_tok_3d = int(qkv_forest.shape[1])
+        if m_tok_3d > 64:
+            raise ValueError(f"gdn_bole_tree_verify supports N_tree <= 64, got {m_tok_3d}")
+        total_nodes = bs_sz * m_tok_3d
+        qkv_2d = qkv_forest.reshape(total_nodes, int(qkv_forest.shape[2]))
+        z_2d = z_forest.reshape(total_nodes, int(z_forest.shape[2]))
+        a_2d = a_forest.reshape(total_nodes, int(a_forest.shape[2]))
+        b_2d = b_forest.reshape(total_nodes, int(b_forest.shape[2]))
+        if cu_req_nodes_opt is not None and cu_req_nodes_opt.numel() > 0:
+            cu_nodes = [int(x) for x in cu_req_nodes_opt.detach().cpu().tolist()]
+        else:
+            cu_nodes = [i * m_tok_3d for i in range(bs_sz + 1)]
+        p_flat = parent_idx_t.detach().to(dtype=torch.int32).reshape(-1)
+        if p_flat.numel() == m_tok_3d and bs_sz > 1:
+            p_all = p_flat.unsqueeze(0).expand(bs_sz, m_tok_3d).reshape(total_nodes)
+        else:
+            p_all = p_flat[:total_nodes]
+    else:
+        total_nodes = int(qkv_forest.shape[0])
+        qkv_2d = qkv_forest
+        z_2d = z_forest
+        a_2d = a_forest
+        b_2d = b_forest
+        if cu_req_nodes_opt is None:
+            raise ValueError("cu_req_nodes_opt is required for 2D flat-ragged packed forest")
+        cu_nodes = [int(x) for x in cu_req_nodes_opt.detach().cpu().tolist()]
+        if len(cu_nodes) != bs_sz + 1:
+            raise ValueError(f"cu_req_nodes must have length B+1={bs_sz + 1}, got {len(cu_nodes)}")
+        p_all = parent_idx_t.detach().to(dtype=torch.int32).reshape(-1)
+
+    if bs_sz == 0 or total_nodes == 0:
+        empty = torch.empty((total_nodes, val_dim), dtype=qkv_forest.dtype, device=qkv_forest.device)
+        return empty.reshape(bs_sz, int(qkv_forest.shape[1]), val_dim) if is_3d else empty
+
+    neg_exp_alog = -A_log.to(torch.float32).exp()
+    dt_f32 = dt_bias.to(torch.float32)
+    nw_f32 = norm_w.to(torch.float32)
+    tape_cap = int(tape_qkv_opt.shape[1]) if (tape_qkv_opt is not None and tape_qkv_opt.ndim == 3) else 0
+
+    out_f32 = torch.empty((total_nodes, val_dim), dtype=torch.float32, device=qkv_forest.device)
+
+    for b_idx in range(bs_sz):
+        n_start = cu_nodes[b_idx]
+        n_end = cu_nodes[b_idx + 1]
+        n_tok = n_end - n_start
+        if n_tok < 0 or n_tok > 64:
+            raise ValueError(f"tree {b_idx} has n_tok={n_tok}, expected 0 <= n_tok <= 64")
+        if n_tok == 0:
+            continue
+
+        p_tree = p_all[n_start:n_end]
+        anc_mask, sanc_mask, topo = parent_idx_to_ancestor_mask(p_tree)
+        anc_mask = anc_mask.to(device=qkv_forest.device)
+        sanc_mask = sanc_mask.to(device=qkv_forest.device)
+        parents = [int(p) for p in p_tree.detach().cpu().tolist()]
+
+        depths = [0] * n_tok
+        max_depth = 0
+        for i in topo:
+            p = parents[i]
+            d_i = (depths[p] + 1) if (0 <= p < n_tok) else 0
+            depths[i] = d_i
+            if d_i > max_depth:
+                max_depth = d_i
+
+        # 1. Load recurrent state S_pre ONCE and fold optional pending ReplaySSM tape.
+        if is_h2_fp8:
+            if state_row_scale_opt is None:
+                raise ValueError("state_row_scale_opt is required when state_mode=2 (H2-FP8)")
+            s0 = e4m3fn_dequantize_rows(state_ckpt[b_idx], state_row_scale_opt[b_idx])
+        else:
+            s0 = state_ckpt[b_idx].to(torch.float32).clone()
+
+        w_valid = int(tape_len_t_opt[b_idx].item()) if (tape_len_t_opt is not None and tape_cap > 0) else 0
+        w_valid = max(0, min(w_valid, tape_cap))
+        for t in range(w_valid):
+            assert tape_qkv_opt is not None and tape_a_opt is not None and tape_b_opt is not None
+            _, kt_raw, vt_raw = torch.split(
+                tape_qkv_opt[b_idx, t].to(torch.float32), [key_dim, key_dim, val_dim], dim=-1
+            )
+            kt = kt_raw.view(hk, dk).repeat_interleave(rep, dim=0)
+            vt = vt_raw.view(hv, dv)
+            kt = kt * torch.rsqrt((kt * kt).sum(dim=-1, keepdim=True) + 1e-6)
+            if use_fwht:
+                kt = _fwht_last_dim_gdn(kt)
+                vt = _fwht_last_dim_gdn(vt)
+            dt_decay = (
+                neg_exp_alog * torch.nn.functional.softplus(tape_a_opt[b_idx, t].to(torch.float32) + dt_f32)
+            ).exp()
+            dt_beta = torch.sigmoid(tape_b_opt[b_idx, t].to(torch.float32))
+            s0 = s0 * dt_decay[:, None, None]
+            kv_m = (s0 * kt.unsqueeze(-1)).sum(dim=-2)
+            s0 = s0 + kt.unsqueeze(-1) * ((vt - kv_m) * dt_beta.unsqueeze(-1)).unsqueeze(-2)
+
+        # 2. Preprocess all n_tok nodes of this tree [H_v, n_tok, D].
+        q_raw, k_raw, v_raw = torch.split(
+            qkv_2d[n_start:n_end].to(torch.float32), [key_dim, key_dim, val_dim], dim=-1
+        )
+        q = q_raw.view(n_tok, hk, dk).repeat_interleave(rep, dim=1).transpose(0, 1)  # [H_v, n_tok, D_k]
+        k = k_raw.view(n_tok, hk, dk).repeat_interleave(rep, dim=1).transpose(0, 1)  # [H_v, n_tok, D_k]
+        v = v_raw.view(n_tok, hv, dv).transpose(0, 1)  # [H_v, n_tok, D_v]
+        q = q * torch.rsqrt((q * q).sum(dim=-1, keepdim=True) + 1e-6) * (dk ** -0.5)
+        k = k * torch.rsqrt((k * k).sum(dim=-1, keepdim=True) + 1e-6)
+        if use_fwht:
+            q = _fwht_last_dim_gdn(q)
+            k = _fwht_last_dim_gdn(k)
+            v = _fwht_last_dim_gdn(v)
+
+        a_n = a_2d[n_start:n_end].to(torch.float32).transpose(0, 1)  # [H_v, n_tok]
+        b_n = b_2d[n_start:n_end].to(torch.float32).transpose(0, 1)  # [H_v, n_tok]
+        g_n = neg_exp_alog.unsqueeze(-1) * torch.nn.functional.softplus(a_n + dt_f32.unsqueeze(-1))
+        beta_n = torch.sigmoid(b_n)
+
+        log_g = torch.zeros_like(g_n)
+        for i in topo:
+            p = parents[i]
+            if 0 <= p < n_tok:
+                log_g[:, i] = log_g[:, p] + g_n[:, i]
+            else:
+                log_g[:, i] = g_n[:, i]
+
+        p_root = log_g.exp()  # [H_v, n_tok]
+        diff_log = (log_g.unsqueeze(-1) - log_g.unsqueeze(-2)).clamp(max=0.0)
+        g_pair = torch.where(anc_mask.unsqueeze(0), diff_log.exp(), torch.zeros_like(diff_log))
+
+        # 3. Bole factor matrices:
+        #    G_{ij} = beta_i * exp(L_i - L_j) * <k_i, k_j> * 1[j in A(i)]
+        #    C_{ij} = exp(L_i - L_j) * <q_i, k_j> * 1[j in A(i) U {i}]
+        kk = torch.matmul(k, k.transpose(-1, -2))
+        qk = torch.matmul(q, k.transpose(-1, -2))
+        mat_g = torch.where(sanc_mask.unsqueeze(0), beta_n.unsqueeze(-1) * g_pair * kk, torch.zeros_like(kk))
+        mat_c = torch.where(anc_mask.unsqueeze(0), g_pair * qk, torch.zeros_like(qk))
+
+        # 4. Value-tiled (b_v = 32) contractions, finite-Neumann solve, and output recovery.
+        o_raw = torch.empty((hv, n_tok, dv), dtype=torch.float32, device=qkv_forest.device)
+        u_full = torch.empty((hv, n_tok, dv), dtype=torch.float32, device=qkv_forest.device)
+        bv = 32
+        for v0 in range(0, dv, bv):
+            v1 = min(dv, v0 + bv)
+            s0_tile = s0[:, :, v0:v1]  # [H_v, D_k, b_v]
+            b0_tile = p_root.unsqueeze(-1) * torch.matmul(q, s0_tile)
+            r_tile = beta_n.unsqueeze(-1) * (v[:, :, v0:v1] - p_root.unsqueeze(-1) * torch.matmul(k, s0_tile))
+
+            if max_depth <= nm_depth:
+                # Exact Bole finite-Neumann series: G^{d+1} = 0 => U = sum_{m=0}^d (-G)^m R
+                u_tile = r_tile.clone()
+                z_cur = r_tile
+                for _ in range(max_depth):
+                    z_cur = -torch.matmul(mat_g, z_cur)
+                    u_tile = u_tile + z_cur
+            else:
+                u_tile = r_tile.clone()
+                for i in topo:
+                    sanc_idx = torch.nonzero(sanc_mask[i], as_tuple=False).flatten()
+                    if sanc_idx.numel() > 0:
+                        contrib = (mat_g[:, i, sanc_idx].unsqueeze(-1) * u_tile[:, sanc_idx, :]).sum(dim=1)
+                        u_tile[:, i, :] = u_tile[:, i, :] - contrib
+
+            u_full[:, :, v0:v1] = u_tile
+            o_raw[:, :, v0:v1] = b0_tile + torch.matmul(mat_c, u_tile)
+
+        if use_fwht:
+            o_raw = _fwht_last_dim_gdn(o_raw)
+
+        o_norm = o_raw * torch.rsqrt((o_raw * o_raw).mean(dim=-1, keepdim=True) + float(norm_eps))
+        z_n = z_2d[n_start:n_end].to(torch.float32).view(n_tok, hv, dv).transpose(0, 1)
+        o_gated = o_norm * nw_f32.view(1, 1, dv) * torch.nn.functional.silu(z_n)
+        out_f32[n_start:n_end].copy_(o_gated.transpose(0, 1).reshape(n_tok, val_dim))
+
+        # 5. Optional in-place commit of accept_path:
+        #    S_new = P_a S_pre + sum_{j in P(a)} exp(L_a - L_j) k_j u_j^T
+        if accept_path_opt is not None and accept_path_opt.numel() > 0:
+            path_row = accept_path_opt[b_idx] if accept_path_opt.ndim >= 2 else accept_path_opt
+            path_nodes: list[int] = []
+            for raw_n in path_row.detach().cpu().tolist():
+                ni = int(raw_n)
+                if ni < 0 or ni >= n_tok:
+                    break
+                path_nodes.append(ni)
+            if path_nodes:
+                last_n = path_nodes[-1]
+                s_new = s0 * p_root[:, last_n][:, None, None]
+                for j in path_nodes:
+                    c_j = (log_g[:, last_n] - log_g[:, j]).clamp(max=0.0).exp()
+                    d_j = u_full[:, j, :] * c_j.unsqueeze(-1)
+                    s_new = s_new + k[:, j, :].unsqueeze(-1) * d_j.unsqueeze(-2)
+                if is_h2_fp8:
+                    assert state_row_scale_opt is not None
+                    raw_fp8 = state_ckpt.view(torch.uint8) if state_ckpt.dtype != torch.uint8 else state_ckpt
+                    last_dec = g_n[:, last_n].exp()
+                    for h_idx in range(hv):
+                        q_u8, rsc = e4m3fn_quantize_rows(
+                            s_new[h_idx],
+                            pace_clip_alpha=pace_clip_alpha,
+                            last_decay=float(last_dec[h_idx].item()),
+                            scale_dtype=state_row_scale_opt.dtype,
+                        )
+                        raw_fp8[b_idx, h_idx].copy_(q_u8)
+                        state_row_scale_opt[b_idx, h_idx].copy_(rsc)
+                elif smode == GDN_STATE_BF16_SR:
+                    state_ckpt[b_idx].copy_(
+                        _bf16_sr_ref(s_new, seed_base=(int(state_ckpt.data_ptr()) ^ (b_idx * 0x85EBCA6B)) & 0xFFFFFFFF)
+                    )
+                else:
+                    state_ckpt[b_idx].copy_(s_new)
+
+    out_typed = out_f32.to(qkv_forest.dtype)
+    return out_typed.reshape(bs_sz, int(qkv_forest.shape[1]), val_dim) if is_3d else out_typed
+
+
+@torch.library.custom_op("mate::gdn_bole_tree_verify", mutates_args=())
+def _op_gdn_bole_tree_verify(
+    qkv_forest: torch.Tensor,
+    z_forest: torch.Tensor,
+    a_forest: torch.Tensor,
+    b_forest: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    norm_w: torch.Tensor,
+    state_ckpt: torch.Tensor,
+    state_row_scale_opt: Optional[torch.Tensor],
+    tape_qkv_opt: Optional[torch.Tensor],
+    tape_a_opt: Optional[torch.Tensor],
+    tape_b_opt: Optional[torch.Tensor],
+    tape_len_t_opt: Optional[torch.Tensor],
+    parent_idx_t: torch.Tensor,
+    cu_req_nodes_opt: Optional[torch.Tensor],
+    accept_path_opt: Optional[torch.Tensor],
+    num_k_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    state_mode: int,
+    norm_eps: float,
+    pace_clip_alpha: float,
+    neumann_max_depth: int,
+) -> torch.Tensor:
+    ext = get_cuda_ext()
+    return ext.mate_cuda_gdn_bole_tree_verify(
+        qkv_forest,
+        z_forest,
+        a_forest,
+        b_forest,
+        A_log,
+        dt_bias,
+        norm_w,
+        state_ckpt,
+        state_row_scale_opt,
+        tape_qkv_opt,
+        tape_a_opt,
+        tape_b_opt,
+        tape_len_t_opt,
+        parent_idx_t,
+        cu_req_nodes_opt,
+        accept_path_opt,
+        int(num_k_heads),
+        int(num_v_heads),
+        int(head_k_dim),
+        int(head_v_dim),
+        int(state_mode),
+        float(norm_eps),
+        float(pace_clip_alpha),
+        int(neumann_max_depth),
+    )
+
+
+@_op_gdn_bole_tree_verify.register_fake
+def _fake_gdn_bole_tree_verify(
+    qkv_forest: torch.Tensor,
+    z_forest: torch.Tensor,
+    a_forest: torch.Tensor,
+    b_forest: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    norm_w: torch.Tensor,
+    state_ckpt: torch.Tensor,
+    state_row_scale_opt: Optional[torch.Tensor],
+    tape_qkv_opt: Optional[torch.Tensor],
+    tape_a_opt: Optional[torch.Tensor],
+    tape_b_opt: Optional[torch.Tensor],
+    tape_len_t_opt: Optional[torch.Tensor],
+    parent_idx_t: torch.Tensor,
+    cu_req_nodes_opt: Optional[torch.Tensor],
+    accept_path_opt: Optional[torch.Tensor],
+    num_k_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    state_mode: int,
+    norm_eps: float,
+    pace_clip_alpha: float,
+    neumann_max_depth: int,
+) -> torch.Tensor:
+    val_dim = int(num_v_heads) * int(head_v_dim)
+    if qkv_forest.ndim == 3:
+        return torch.empty(
+            (state_ckpt.shape[0], qkv_forest.shape[1], val_dim),
+            dtype=qkv_forest.dtype,
+            device=qkv_forest.device,
+        )
+    return torch.empty(
+        (qkv_forest.shape[0], val_dim),
+        dtype=qkv_forest.dtype,
+        device=qkv_forest.device,
+    )
+
+
+def gdn_bole_tree_verify(
+    qkv_forest: torch.Tensor,
+    z_forest: torch.Tensor,
+    a_forest: torch.Tensor,
+    b_forest: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    norm_w: torch.Tensor,
+    state_ckpt: torch.Tensor,
+    parent_idx_t: torch.Tensor,
+    cu_req_nodes_opt: Optional[torch.Tensor] = None,
+    num_k_heads: int = 1,
+    num_v_heads: int = 1,
+    head_k_dim: int = 128,
+    head_v_dim: int = 128,
+    state_row_scale_opt: Optional[torch.Tensor] = None,
+    tape_qkv_opt: Optional[torch.Tensor] = None,
+    tape_a_opt: Optional[torch.Tensor] = None,
+    tape_b_opt: Optional[torch.Tensor] = None,
+    tape_len_t_opt: Optional[torch.Tensor] = None,
+    accept_path_opt: Optional[torch.Tensor] = None,
+    state_mode: int = -1,
+    norm_eps: float = 1e-6,
+    pace_clip_alpha: float = 0.0,
+    neumann_max_depth: int = 8,
+) -> torch.Tensor:
+    """Bole value-tiled finite-Neumann GDN tree/forest verifier (N_tree <= 64, b_v=32).
+
+    Dispatches to the compiled CUDA kernel ``mate_cuda_gdn_bole_tree_verify`` when
+    available on CUDA, and falls back to exact pure-PyTorch ``gdn_bole_tree_verify_ref``
+    on CPU or when the CUDA extension is unavailable.
+    """
+    if not state_ckpt.is_cuda or not has_gdn_bole_tree_verify():
+        return gdn_bole_tree_verify_ref(
+            qkv_forest=qkv_forest,
+            z_forest=z_forest,
+            a_forest=a_forest,
+            b_forest=b_forest,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            norm_w=norm_w,
+            state_ckpt=state_ckpt,
+            parent_idx_t=parent_idx_t,
+            cu_req_nodes_opt=cu_req_nodes_opt,
+            num_k_heads=int(num_k_heads),
+            num_v_heads=int(num_v_heads),
+            head_k_dim=int(head_k_dim),
+            head_v_dim=int(head_v_dim),
+            state_row_scale_opt=state_row_scale_opt,
+            tape_qkv_opt=tape_qkv_opt,
+            tape_a_opt=tape_a_opt,
+            tape_b_opt=tape_b_opt,
+            tape_len_t_opt=tape_len_t_opt,
+            accept_path_opt=accept_path_opt,
+            state_mode=int(state_mode),
+            norm_eps=float(norm_eps),
+            pace_clip_alpha=float(pace_clip_alpha),
+            neumann_max_depth=int(neumann_max_depth),
+        )
+    if _use_direct_ext() or accept_path_opt is not None:
+        return get_cuda_ext().mate_cuda_gdn_bole_tree_verify(
+            qkv_forest,
+            z_forest,
+            a_forest,
+            b_forest,
+            A_log,
+            dt_bias,
+            norm_w,
+            state_ckpt,
+            state_row_scale_opt,
+            tape_qkv_opt,
+            tape_a_opt,
+            tape_b_opt,
+            tape_len_t_opt,
+            parent_idx_t,
+            cu_req_nodes_opt,
+            accept_path_opt,
+            int(num_k_heads),
+            int(num_v_heads),
+            int(head_k_dim),
+            int(head_v_dim),
+            int(state_mode),
+            float(norm_eps),
+            float(pace_clip_alpha),
+            int(neumann_max_depth),
+        )
+    return torch.ops.mate.gdn_bole_tree_verify(
+        qkv_forest,
+        z_forest,
+        a_forest,
+        b_forest,
+        A_log,
+        dt_bias,
+        norm_w,
+        state_ckpt,
+        state_row_scale_opt,
+        tape_qkv_opt,
+        tape_a_opt,
+        tape_b_opt,
+        tape_len_t_opt,
+        parent_idx_t,
+        cu_req_nodes_opt,
+        accept_path_opt,
+        int(num_k_heads),
+        int(num_v_heads),
+        int(head_k_dim),
+        int(head_v_dim),
+        int(state_mode),
+        float(norm_eps),
+        float(pace_clip_alpha),
+        int(neumann_max_depth),
+    )
+
+
 def conv1d_ring_commit(
     x_spec: torch.Tensor,
     ring_state: torch.Tensor,
@@ -2549,6 +3030,7 @@ mate_cuda_gdn_tree_verify_fwht_i8 = gdn_tree_verify_fwht_i8
 mate_cuda_spec_verify_and_advance = spec_verify_and_advance
 mate_cuda_gdn_decode_step_h2fp8 = gdn_decode_step_h2fp8
 mate_cuda_gdn_treewy_verify = gdn_treewy_verify
+mate_cuda_gdn_bole_tree_verify = gdn_bole_tree_verify
 mate_cuda_gdn_treewy_commit = gdn_treewy_commit
 mate_cuda_conv1d_ring_verify_rollback = conv1d_ring_verify_rollback
 mate_cuda_conv1d_ring_commit = conv1d_ring_commit

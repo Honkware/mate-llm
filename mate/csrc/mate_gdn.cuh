@@ -208,6 +208,32 @@ void mate_cuda_conv1d_ring_commit(
     torch::Tensor accept_len_t,
     c10::optional<torch::Tensor> accept_path_opt = c10::nullopt);
 
+torch::Tensor mate_cuda_gdn_bole_tree_verify(
+    torch::Tensor qkv_forest,
+    torch::Tensor z_forest,
+    torch::Tensor a_forest,
+    torch::Tensor b_forest,
+    torch::Tensor A_log,
+    torch::Tensor dt_bias,
+    torch::Tensor norm_w,
+    torch::Tensor state_ckpt,
+    c10::optional<torch::Tensor> state_row_scale_opt,
+    c10::optional<torch::Tensor> tape_qkv_opt,
+    c10::optional<torch::Tensor> tape_a_opt,
+    c10::optional<torch::Tensor> tape_b_opt,
+    c10::optional<torch::Tensor> tape_len_t_opt,
+    torch::Tensor parent_idx_t,
+    c10::optional<torch::Tensor> cu_req_nodes_opt,
+    c10::optional<torch::Tensor> accept_path_opt,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    int64_t state_mode = -1,
+    double norm_eps = 1e-6,
+    double pace_clip_alpha = 0.0,
+    int64_t neumann_max_depth = 8);
+
 void register_gdn_ops(pybind11::module_& m);
 
 }  // namespace mate_gdn
