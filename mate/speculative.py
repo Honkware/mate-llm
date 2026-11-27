@@ -7607,6 +7607,533 @@ class DFly2Drafter(nn.Module):
 # Cohere Temporal-Overlap Adaptive M Controller (M in {1, 2, 4, 6, 8, 16})
 
 
+# Zero-VRAM Tier 1 & Tier 1.5 Speculators: SAM, AgSpec, and Token Recycling
+
+
+class _SAMAutomaton:
+    """Online Suffix Automaton supporting O(1) amortized append and O(1) cursor transition."""
+
+    __slots__ = ("next", "link", "length", "end_pos", "tokens", "last", "cur_state", "cur_len", "max_tokens")
+
+    def __init__(self, max_tokens: int = 131072) -> None:
+        self.max_tokens = max(256, int(max_tokens))
+        self.next: list[dict[int, int]] = [{}]
+        self.link: list[int] = [-1]
+        self.length: list[int] = [0]
+        self.end_pos: list[int] = [-1]
+        self.tokens: list[int] = []
+        self.last: int = 0
+        self.cur_state: int = 0
+        self.cur_len: int = 0
+
+    def reset(self) -> None:
+        self.next = [{}]
+        self.link = [-1]
+        self.length = [0]
+        self.end_pos = [-1]
+        self.tokens = []
+        self.last = 0
+        self.cur_state = 0
+        self.cur_len = 0
+
+    def reset_cursor(self) -> None:
+        self.cur_state = 0
+        self.cur_len = 0
+
+    def advance_cursor(self, token_id: int) -> tuple[int, int]:
+        """Advance the match cursor by one token in amortized O(1); returns (state, match_len)."""
+        tok = int(token_id)
+        st = self.cur_state
+        ml = self.cur_len
+        while st != -1 and tok not in self.next[st]:
+            st = self.link[st]
+            ml = self.length[st] if st != -1 else 0
+        if st == -1:
+            self.cur_state = 0
+            self.cur_len = 0
+        else:
+            self.cur_state = self.next[st][tok]
+            self.cur_len = ml + 1
+        return self.cur_state, self.cur_len
+
+    def extend(self, token_id: int) -> None:
+        """Append one token to the suffix automaton in amortized O(1)."""
+        if len(self.tokens) >= self.max_tokens:
+            # Keep the most recent half so long sessions stay bounded in RAM.
+            tail = self.tokens[-(self.max_tokens // 2) :]
+            self.reset()
+            for t in tail:
+                self.extend(t)
+        tok = int(token_id)
+        pos = len(self.tokens)
+        self.tokens.append(tok)
+
+        cur = len(self.next)
+        self.next.append({})
+        self.link.append(0)
+        self.length.append(self.length[self.last] + 1)
+        self.end_pos.append(pos)
+
+        p = self.last
+        while p != -1 and tok not in self.next[p]:
+            self.next[p][tok] = cur
+            p = self.link[p]
+        if p == -1:
+            self.link[cur] = 0
+        else:
+            q = self.next[p][tok]
+            if self.length[p] + 1 == self.length[q]:
+                self.link[cur] = q
+            else:
+                clone = len(self.next)
+                self.next.append(dict(self.next[q]))
+                self.link.append(self.link[q])
+                self.length.append(self.length[p] + 1)
+                self.end_pos.append(self.end_pos[q])
+                while p != -1 and self.next[p].get(tok) == q:
+                    self.next[p][tok] = clone
+                    p = self.link[p]
+                self.link[q] = clone
+                self.link[cur] = clone
+        self.last = cur
+
+    def query_suffix(self, history: Sequence[int], max_probe: int = 32) -> tuple[int, int]:
+        """Match the longest suffix of history that has a valid continuation inside this SAM."""
+        n = len(history)
+        if n == 0 or not self.tokens:
+            return -1, 0
+        # Walk backwards from the most recent tokens up to max_probe to find longest matching state.
+        # For a dynamic SAM matching the same stream, we exclude the very end position of the stream.
+        start_idx = max(0, n - int(max_probe))
+        st = 0
+        ml = 0
+        for idx in range(start_idx, n):
+            tok = int(history[idx])
+            while st != -1 and tok not in self.next[st]:
+                st = self.link[st]
+                ml = self.length[st] if st != -1 else 0
+            if st == -1:
+                st = 0
+                ml = 0
+            else:
+                st = self.next[st][tok]
+                ml += 1
+        return st, ml
+
+    def continuation_from_state(
+        self,
+        state: int,
+        match_len: int,
+        *,
+        max_draft: int,
+        min_match_len: int = 2,
+        exclude_tail: bool = False,
+    ) -> tuple[list[int], int]:
+        """Extract up to max_draft continuation tokens from a matched SAM state."""
+        if state <= 0 or match_len < min_match_len or max_draft <= 0:
+            return [], 0
+        n_toks = len(self.tokens)
+        st = state
+        eff_len = match_len
+        while st > 0 and eff_len >= min_match_len:
+            ep = self.end_pos[st]
+            if ep >= 0 and ep + 1 < n_toks and (not exclude_tail or ep < n_toks - 1):
+                end_slice = min(n_toks, ep + 1 + int(max_draft))
+                draft = self.tokens[ep + 1 : end_slice]
+                if draft:
+                    return draft, eff_len
+            st = self.link[st]
+            eff_len = self.length[st] if st > 0 else 0
+        return [], 0
+
+
+class SAMSpeculator:
+    """O(1) Suffix Automaton drafter (SAM-Decoding, arXiv:2411.10666).
+
+    Maintains a dynamic SAM over the active prompt/generation stream plus an optional
+    static SAM over session/workspace context so longest-suffix retrieval runs in O(1)
+    per token without linear history scans.
+    """
+
+    def __init__(
+        self,
+        *,
+        min_match_len: int = 2,
+        max_probe: int = 32,
+        max_dynamic_tokens: int = 65536,
+        max_static_tokens: int = 262144,
+    ) -> None:
+        self.min_match_len = max(1, int(min_match_len))
+        self.max_probe = max(2, int(max_probe))
+        self._dyn = _SAMAutomaton(max_tokens=max_dynamic_tokens)
+        self._static = _SAMAutomaton(max_tokens=max_static_tokens)
+        self._has_static = False
+
+    def reset_request(self, *, clear_static: bool = False) -> None:
+        self._dyn.reset()
+        self._static.reset_cursor()
+        if clear_static:
+            self._static.reset()
+            self._has_static = False
+
+    def reset(self) -> None:
+        self.reset_request(clear_static=False)
+
+    def add_static_tokens(self, token_ids: Sequence[int]) -> None:
+        """Index static reference/workspace tokens into the persistent static SAM."""
+        if not token_ids:
+            return
+        for tok in token_ids:
+            self._static.extend(int(tok))
+        self._static.reset_cursor()
+        self._has_static = True
+
+    def observe_tokens(self, token_ids: Sequence[int]) -> None:
+        for tok in token_ids:
+            ti = int(tok)
+            self._dyn.extend(ti)
+            if self._has_static:
+                self._static.advance_cursor(ti)
+
+    def propose(
+        self,
+        history: Sequence[int] | None = None,
+        *,
+        max_draft: int = 8,
+    ) -> tuple[list[int], int]:
+        """Return (draft_tokens, match_len) using dynamic + static SAM lookup."""
+        k_cap = max(0, int(max_draft))
+        if k_cap <= 0:
+            return [], 0
+
+        best_draft: list[int] = []
+        best_match = 0
+
+        # Dynamic SAM: walk suffix link from the current stream end so we match prior occurrences.
+        if self._dyn.tokens:
+            if history is not None and len(history) != len(self._dyn.tokens):
+                st, ml = self._dyn.query_suffix(history, max_probe=self.max_probe)
+                d_dyn, m_dyn = self._dyn.continuation_from_state(
+                    st,
+                    ml,
+                    max_draft=k_cap,
+                    min_match_len=self.min_match_len,
+                    exclude_tail=True,
+                )
+            else:
+                st = self._dyn.link[self._dyn.last]
+                ml = self._dyn.length[st] if st > 0 else 0
+                d_dyn, m_dyn = self._dyn.continuation_from_state(
+                    st,
+                    ml,
+                    max_draft=k_cap,
+                    min_match_len=self.min_match_len,
+                    exclude_tail=True,
+                )
+            if d_dyn and m_dyn > best_match:
+                best_draft, best_match = d_dyn, m_dyn
+
+        # Static SAM: O(1) cursor lookup (or fallback query if history supplied out-of-band).
+        if self._has_static:
+            if history is not None and not self._dyn.tokens:
+                st_s, ml_s = self._static.query_suffix(history, max_probe=self.max_probe)
+            else:
+                st_s, ml_s = self._static.cur_state, self._static.cur_len
+            d_stat, m_stat = self._static.continuation_from_state(
+                st_s,
+                ml_s,
+                max_draft=k_cap,
+                min_match_len=self.min_match_len,
+                exclude_tail=False,
+            )
+            if d_stat and m_stat > best_match:
+                best_draft, best_match = d_stat, m_stat
+
+        return best_draft, best_match
+
+
+class AgSpecIndex:
+    """Emission-form workspace/diff retrieval speculator (AgSpec, arXiv:2610.01108).
+
+    Indexes workspace files and tool outputs both verbatim and in unified-diff emission
+    format ('+' and ' ' line-prefixed variants) into a SAMSpeculator, and scales the
+    draft length cap online from verification acceptance feedback.
+    """
+
+    def __init__(
+        self,
+        *,
+        min_match_len: int = 2,
+        min_cap: int = 2,
+        max_cap: int = 16,
+        init_cap: int = 6,
+        alpha: float = 1.5,
+    ) -> None:
+        self.sam = SAMSpeculator(min_match_len=min_match_len)
+        self.min_cap = max(1, int(min_cap))
+        self.max_cap = max(self.min_cap, int(max_cap))
+        self.current_cap = max(self.min_cap, min(self.max_cap, int(init_cap)))
+        self.alpha = max(0.5, float(alpha))
+        self._ema_accept = 0.65
+        self._indexed_docs = 0
+
+    def reset_request(self) -> None:
+        self.sam.reset_request(clear_static=False)
+
+    def reset(self) -> None:
+        self.reset_request()
+
+    @staticmethod
+    def _format_diff_variants(text: str) -> tuple[str, str]:
+        lines = text.splitlines(keepends=True)
+        plus_lines = "".join("+" + ln for ln in lines)
+        ctx_lines = "".join(" " + ln for ln in lines)
+        return plus_lines, ctx_lines
+
+    def add_workspace_text(
+        self,
+        text: str,
+        encode_fn: Callable[[str], Sequence[int]],
+        *,
+        emit_diff_variants: bool = True,
+        separator_token: int | None = None,
+    ) -> int:
+        """Index text (and optional unified-diff emission variants) into the static SAM."""
+        if not text:
+            return 0
+        chunks: list[str] = [text]
+        if emit_diff_variants:
+            plus_v, ctx_v = self._format_diff_variants(text)
+            chunks.append(plus_v)
+            chunks.append(ctx_v)
+        added = 0
+        for idx, chunk in enumerate(chunks):
+            toks = [int(t) for t in encode_fn(chunk)]
+            if toks:
+                if separator_token is not None and (self._indexed_docs > 0 or idx > 0):
+                    self.sam.add_static_tokens([int(separator_token)])
+                self.sam.add_static_tokens(toks)
+                added += len(toks)
+        self._indexed_docs += 1
+        return added
+
+    def add_workspace_tokens(self, token_ids: Sequence[int]) -> None:
+        self.sam.add_static_tokens(token_ids)
+        self._indexed_docs += 1
+
+    def observe_tokens(self, token_ids: Sequence[int]) -> None:
+        self.sam.observe_tokens(token_ids)
+
+    def on_verify(self, k_drafted: int, n_accepted: int) -> None:
+        """Online verification-feedback cap scaling (AgSpec)."""
+        k = int(k_drafted)
+        if k <= 0:
+            return
+        ratio = float(max(0, min(k, int(n_accepted)))) / float(k)
+        self._ema_accept = 0.70 * self._ema_accept + 0.30 * ratio
+        if self._ema_accept >= 0.72 and int(n_accepted) == k:
+            self.current_cap = min(self.max_cap, self.current_cap + 2)
+        elif self._ema_accept >= 0.65:
+            self.current_cap = min(self.max_cap, self.current_cap + 1)
+        elif self._ema_accept < 0.35:
+            self.current_cap = max(self.min_cap, self.current_cap - 1)
+
+    def propose(
+        self,
+        history: Sequence[int] | None = None,
+        *,
+        max_draft: int | None = None,
+    ) -> tuple[list[int], int]:
+        eff_cap = self.current_cap if max_draft is None else min(self.current_cap, int(max_draft))
+        if eff_cap <= 0:
+            return [], 0
+        draft, match_len = self.sam.propose(history, max_draft=eff_cap)
+        if not draft:
+            return [], 0
+        scaled_k = min(len(draft), eff_cap, max(1, int(round(self.alpha * match_len))))
+        return draft[:scaled_k], match_len
+
+
+class TokenRecyclingSpeculator:
+    """Zero-VRAM <2.25 MB Token Recycling adjacency drafter (ACL 2025, arXiv:2408.08696).
+
+    Maintains a tag-checked direct-mapped top-k (k=8) successor table updated directly
+    from target verification/decode logits, and emits BFS draft trees (or top-1 chains)
+    for non-repetitive prose and reasoning where suffix matching misses.
+    """
+
+    def __init__(
+        self,
+        *,
+        top_k: int = 8,
+        table_slots: int = 65536,
+        max_nodes: int = 8,
+        max_depth: int = 4,
+        branch_profile: Sequence[int] = (3, 2, 1, 1),
+    ) -> None:
+        self.top_k = max(1, min(16, int(top_k)))
+        # Power-of-two direct-mapped table keeps RAM <= 2.25 MB even for 262K vocabs.
+        slots = 1
+        target = max(256, int(table_slots))
+        while slots < target:
+            slots <<= 1
+        self.table_slots = slots
+        self._slot_mask = slots - 1
+        self.max_nodes = max(2, int(max_nodes))
+        self.max_depth = max(1, int(max_depth))
+        self.branch_profile = tuple(max(1, int(b)) for b in branch_profile)
+        self._keys = array("i", [-1]) * slots
+        self._adj = array("i", [-1]) * (slots * self.top_k)
+        self.updates: int = 0
+
+    @property
+    def ram_bytes(self) -> int:
+        return (len(self._keys) + len(self._adj)) * 4
+
+    def reset(self) -> None:
+        self._keys = array("i", [-1]) * self.table_slots
+        self._adj = array("i", [-1]) * (self.table_slots * self.top_k)
+        self.updates = 0
+
+    def update_row(self, token_id: int, successors: Sequence[int]) -> None:
+        tok = int(token_id)
+        if tok < 0 or not successors:
+            return
+        slot = tok & self._slot_mask
+        self._keys[slot] = tok
+        base = slot * self.top_k
+        limit = min(self.top_k, len(successors))
+        for i in range(limit):
+            self._adj[base + i] = int(successors[i])
+        for i in range(limit, self.top_k):
+            self._adj[base + i] = -1
+        self.updates += 1
+
+    def get_successors(self, token_id: int) -> list[int]:
+        tok = int(token_id)
+        if tok < 0:
+            return []
+        slot = tok & self._slot_mask
+        if self._keys[slot] != tok:
+            return []
+        base = slot * self.top_k
+        out: list[int] = []
+        for i in range(self.top_k):
+            v = self._adj[base + i]
+            if v < 0:
+                break
+            out.append(v)
+        return out
+
+    def update_from_logits(
+        self,
+        prev_tokens: Sequence[int],
+        target_logits: torch.Tensor,
+        *,
+        valid_vocab_size: int | None = None,
+    ) -> None:
+        """Update adjacency rows from [M, V] or [1, M, V] target logits in one topk call."""
+        if not prev_tokens or target_logits.numel() == 0:
+            return
+        logits = target_logits[0] if target_logits.ndim == 3 else target_logits
+        if logits.ndim == 1:
+            logits = logits.unsqueeze(0)
+        n_rows = min(len(prev_tokens), int(logits.shape[0]))
+        if n_rows <= 0:
+            return
+        sub = logits[:n_rows]
+        if valid_vocab_size is not None and 0 < int(valid_vocab_size) < int(sub.shape[-1]):
+            sub = sub[:, : int(valid_vocab_size)]
+        k_eff = min(self.top_k, int(sub.shape[-1]))
+        if k_eff <= 0:
+            return
+        with torch.no_grad():
+            top_idx = torch.topk(sub.detach().to(torch.float32), k=k_eff, dim=-1).indices
+            rows = top_idx.cpu().tolist()
+        for i in range(n_rows):
+            self.update_row(int(prev_tokens[i]), rows[i])
+
+    def propose_tree(
+        self,
+        anchor_tok: int,
+        *,
+        max_nodes: int | None = None,
+        max_depth: int | None = None,
+        device: torch.device | None = None,
+    ) -> SpeculativeTree:
+        """Construct a BFS draft tree rooted at anchor_tok using recycled successor rows."""
+        node_cap = self.max_nodes if max_nodes is None else max(1, int(max_nodes))
+        depth_cap = self.max_depth if max_depth is None else max(1, int(max_depth))
+
+        token_ids: list[int] = [int(anchor_tok)]
+        parent_indices: list[int] = [-1]
+        depths: list[int] = [0]
+        scores: list[float] = [0.0]
+        children: list[list[int]] = [[]]
+        node_dists: list[_DraftDistribution | None] = [None]
+
+        frontier: deque[int] = deque([0])
+        while frontier and len(token_ids) < node_cap:
+            u = frontier.popleft()
+            d_u = depths[u]
+            if d_u >= depth_cap:
+                continue
+            succs = self.get_successors(token_ids[u])
+            if not succs:
+                continue
+            b_lim = self.branch_profile[min(d_u, len(self.branch_profile) - 1)]
+            seen_siblings: set[int] = set()
+            added = 0
+            for rank, nxt_tok in enumerate(succs):
+                if len(token_ids) >= node_cap or added >= b_lim:
+                    break
+                if nxt_tok in seen_siblings:
+                    continue
+                seen_siblings.add(nxt_tok)
+                child_id = len(token_ids)
+                token_ids.append(nxt_tok)
+                parent_indices.append(u)
+                depths.append(d_u + 1)
+                scores.append(scores[u] - 0.1 * float(rank + 1))
+                children.append([])
+                children[u].append(child_id)
+                node_dists.append(_DraftDistribution(token_id=nxt_tok, prob_of_token=1.0, is_point_mass=True))
+                frontier.append(child_id)
+                added += 1
+
+        anc, sanc = _build_tree_ancestor_masks(parent_indices, device=device)
+        return SpeculativeTree(
+            token_ids=token_ids,
+            parent_indices=parent_indices,
+            depths=depths,
+            scores=scores,
+            children=children,
+            ancestor_mask=anc,
+            strict_ancestor_mask=sanc,
+            node_dists=node_dists,
+        )
+
+    def propose_chain(self, anchor_tok: int, max_draft: int = 4) -> list[int]:
+        """Follow top-1 recycled transitions for chain-only backends."""
+        k_cap = max(0, int(max_draft))
+        if k_cap <= 0:
+            return []
+        cur = int(anchor_tok)
+        out: list[int] = []
+        visited: set[int] = {cur}
+        for _ in range(k_cap):
+            succs = self.get_successors(cur)
+            if not succs:
+                break
+            nxt = succs[0]
+            out.append(nxt)
+            if nxt in visited:
+                break
+            visited.add(nxt)
+            cur = nxt
+        return out
+
+
 @dataclass(slots=True)
 class AdaptiveMBudgetConfig:
     """Configuration for Cohere temporal-overlap adaptive verify-width M budgeting."""
@@ -7621,6 +8148,9 @@ class AdaptiveMBudgetConfig:
     temporal_overlap: float = 0.55
     overlap_decay: float = 0.60
     dense_m_slope: float = 0.03
+    # MoE expert-union guard (arXiv:2609.22156): clamp M when unique-expert ratio diverges.
+    moe_divergence_cap: int = 6
+    moe_divergence_ratio_threshold: float = 2.2
     # Batch-slot pressure caps for ForeSpark integration.
     max_slots: int = 64
     high_pressure_ratio: float = 0.75
@@ -7646,8 +8176,9 @@ class AdaptiveMBudgetController:
     """Cohere temporal-overlap adaptive M in {1, 2, 4, 6, 8, 16} verify-width controller.
 
     Balances expected emitted tokens E[tau(M)] against MoE unique-expert read amplification
-    (avoiding the M=8 51.2-expert blowup on Inkling-2-Mini while capturing the M=4 sweet spot)
-    and optional ForeSpark batch-slot pressure active_slots / max_slots.
+    (avoiding the M=8 51.2-expert blowup on Inkling-2-Mini while capturing the M=4 sweet spot),
+    enforces the MoE expert-union divergence guard (arXiv:2609.22156), and supports D-Cut
+    cross-request prefix-product verify pruning for batched serving.
     """
 
     def __init__(self, config: AdaptiveMBudgetConfig | None = None) -> None:
@@ -7725,6 +8256,18 @@ class AdaptiveMBudgetController:
             return 6
         return max(self.config.allowed_m)
 
+    def moe_expert_union_cap(self) -> int:
+        """Return max safe verify width M under MoE expert-union divergence (arXiv:2609.22156)."""
+        cfg = self.config
+        if cfg.num_experts <= 1:
+            return max(cfg.allowed_m)
+        best = 1
+        for m in cfg.allowed_m:
+            ratio = self.estimated_unique_experts(m) / max(1.0, float(cfg.top_k_experts))
+            if ratio <= cfg.moe_divergence_ratio_threshold:
+                best = max(best, m)
+        return max(min(cfg.moe_divergence_cap, max(cfg.allowed_m)), best)
+
     def select_m(
         self,
         *,
@@ -7737,6 +8280,12 @@ class AdaptiveMBudgetController:
         """Select optimal verify width M in allowed_m maximizing E[tau(M)] / relative_step_cost(M)."""
         pressure_cap = self.slot_pressure_cap(active_slots=active_slots, max_slots=max_slots)
         eff_max = pressure_cap if max_m is None else min(int(max_m), pressure_cap)
+        if self.config.num_experts > 1:
+            moe_cap = self.moe_expert_union_cap()
+            if not suffix_hit:
+                eff_max = min(eff_max, moe_cap)
+            else:
+                eff_max = min(eff_max, max(moe_cap, self.config.moe_divergence_cap))
 
         best_m = 1
         best_score = 1.0
@@ -7756,6 +8305,55 @@ class AdaptiveMBudgetController:
                 best_score = score
                 best_m = m
         return best_m
+
+    @staticmethod
+    def prune_batch_dcut(
+        request_confidences: Sequence[Sequence[float]],
+        total_verify_token_budget: int,
+        *,
+        min_per_request: int = 1,
+    ) -> list[int]:
+        """D-Cut cross-request prefix-product verify pruning (Tencent AngelSlim).
+
+        Each request r gets at least min_per_request (1 = anchor token only), and remaining
+        hardware verify budget is allocated to draft positions across requests in descending
+        order of prefix-product survival probability S_{r,j} = prod_{i<=j} c_{r,i}.
+        Returns per-request verify widths M_r = 1 + kept_drafts_r summing <= budget.
+        """
+        n_req = len(request_confidences)
+        if n_req == 0:
+            return []
+        base = max(1, int(min_per_request))
+        budget = max(n_req * base, int(total_verify_token_budget))
+        widths = [base] * n_req
+        remaining = budget - n_req * base
+        if remaining <= 0:
+            return widths
+
+        # Precompute monotonic prefix-product survival probabilities per request.
+        prefix_scores: list[list[float]] = []
+        heap: list[tuple[float, int, int]] = []
+        for r_idx, confs in enumerate(request_confidences):
+            surv = 1.0
+            row: list[float] = []
+            for c in confs:
+                surv *= min(1.0, max(0.0, float(c)))
+                row.append(surv)
+            prefix_scores.append(row)
+            start_pos = base - 1
+            if start_pos < len(row):
+                heapq.heappush(heap, (-row[start_pos], r_idx, start_pos))
+
+        while remaining > 0 and heap:
+            neg_score, r_idx, pos = heapq.heappop(heap)
+            if -neg_score <= 0.0:
+                break
+            widths[r_idx] += 1
+            remaining -= 1
+            nxt = pos + 1
+            if nxt < len(prefix_scores[r_idx]):
+                heapq.heappush(heap, (-prefix_scores[r_idx][nxt], r_idx, nxt))
+        return widths
 
     def apply_confidence_gate(
         self,
@@ -7843,6 +8441,10 @@ class UnifiedSpeculatorRouterConfig:
     """Configuration for 3-tier zero-loss UnifiedSpeculatorRouter."""
 
     use_mojo_suffix: bool = True
+    use_sam_suffix: bool = True
+    use_token_recycling: bool = True
+    token_recycling_top_k: int = 8
+    token_recycling_max_nodes: int = 8
     suffix_min_match_len: int = 2
     suffix_max_ngram: int = 32
     suffix_alpha: float = 1.5
@@ -7854,6 +8456,12 @@ class UnifiedSpeculatorRouterConfig:
     conf_threshold: float = 0.0
     min_drafts: int = 1
     valid_vocab_size: int | None = None
+    # DLoop (arXiv:2610.07659): zero-parameter confidence-gated multi-stage drafting.
+    enable_dloop: bool = True
+    dloop_max_extra_stages: int = 2
+    dloop_conf_threshold: float = 0.72
+    # Lightweight single-GPU SSD/Saguaro: async CPU Tier 1 pre-drafting during target verify.
+    enable_async_tier1: bool = False
 
 
 @dataclass(slots=True)
@@ -7873,10 +8481,14 @@ class RoutedProposal:
 class UnifiedSpeculatorRouter:
     """3-tier strictly lossless speculative router with Cohere adaptive M budgeting.
 
-    Tier 1 (<20 us): Zero-GIL Mojo cpu_suffix_propose (with SuffixSpeculator fallback).
+    Tier 1 (<20 us): Zero-GIL Mojo cpu_suffix_propose + O(1) SAMSpeculator / AgSpecIndex
+            (with SuffixSpeculator fallback) and <2.25 MB TokenRecyclingSpeculator (Tier 1.5)
+            when suffix matching misses on non-repetitive prose/reasoning.
     Tier 2: Parallel block drafter (DFlash2Drafter or DSpineB16Drafter) with optional
-            zero-extra-FLOP Top-K candidate subtree extraction & exact Markov top-16 q_d.
-    Tier 3: Autoregressive / Markov drafter (DSparkDrafter, DFly2Drafter, NativeMTPDrafter).
+            zero-extra-FLOP Top-K candidate subtree extraction, DLoop multi-stage unrolling,
+            and exact Markov top-16 q_d.
+    Tier 3: Autoregressive / Markov drafter (DSparkDrafter, DFly2Drafter, NativeMTPDrafter)
+            with optional DLoop confidence-gated multi-stage drafting.
     """
 
     def __init__(
@@ -7884,6 +8496,9 @@ class UnifiedSpeculatorRouter:
         *,
         config: UnifiedSpeculatorRouterConfig | None = None,
         suffix_speculator: SuffixSpeculator | None = None,
+        sam_speculator: SAMSpeculator | None = None,
+        agspec_index: AgSpecIndex | None = None,
+        token_recycler: TokenRecyclingSpeculator | None = None,
         block_drafter: DFlash2Drafter | DSpineB16Drafter | None = None,
         ar_drafter: DSparkDrafter | DFly2Drafter | NativeMTPDrafter | None = None,
         budget_controller: AdaptiveMBudgetController | None = None,
@@ -7895,6 +8510,24 @@ class UnifiedSpeculatorRouter:
             max_ngram=self.config.suffix_max_ngram,
             max_verify_len=max(2, self.config.max_verify_len),
             enable_session_memory=self.config.suffix_session_memory,
+        )
+        self.agspec_index = agspec_index
+        self.sam_speculator = sam_speculator or (
+            agspec_index.sam
+            if agspec_index is not None
+            else (
+                SAMSpeculator(min_match_len=self.config.suffix_min_match_len)
+                if self.config.use_sam_suffix
+                else None
+            )
+        )
+        self.token_recycler = token_recycler or (
+            TokenRecyclingSpeculator(
+                top_k=self.config.token_recycling_top_k,
+                max_nodes=min(self.config.max_verify_len, self.config.token_recycling_max_nodes),
+            )
+            if self.config.use_token_recycling
+            else None
         )
         self.block_drafter = block_drafter
         self.ar_drafter = ar_drafter
@@ -7909,21 +8542,62 @@ class UnifiedSpeculatorRouter:
         self.tier_counts: dict[int, int] = {1: 0, 2: 0, 3: 0}
         self.neural_bypass_count: int = 0
         self.mojo_suffix_hits: int = 0
+        self.sam_suffix_hits: int = 0
+        self.token_recycling_hits: int = 0
+        self.dloop_extra_stages: int = 0
         self.total_drafted: int = 0
         self.total_accepted: int = 0
+        self._async_lock = threading.Lock()
+        self._async_thread: threading.Thread | None = None
+        self._async_cached: tuple[int, list[int], float, str] | None = None
+
+    @property
+    def needs_hidden_states(self) -> bool:
+        return (self.block_drafter is not None) or (self.ar_drafter is not None)
 
     def reset(self) -> None:
+        self._join_async_tier1()
+        self._async_cached = None
         self._history = []
         self._last_hidden = None
         self._last_tier = 0
         self._last_source = "none"
         self._last_k = 0
         self.suffix_speculator.reset_request(commit_to_session=False)
+        if self.agspec_index is not None:
+            self.agspec_index.reset_request()
+        elif self.sam_speculator is not None:
+            self.sam_speculator.reset_request(clear_static=False)
+        if self.token_recycler is not None:
+            self.token_recycler.reset()
         if self.block_drafter is not None:
             self.block_drafter.reset()
         if self.ar_drafter is not None and hasattr(self.ar_drafter, "reset"):
             self.ar_drafter.reset()
         self.budget_controller.reset()
+
+    def _join_async_tier1(self) -> None:
+        thr = self._async_thread
+        if thr is not None:
+            thr.join(timeout=0.05)
+            self._async_thread = None
+
+    def prefetch_tier1_async(self, expected_next_token: int, max_draft: int) -> None:
+        """Optionally pre-run Tier 1 lookup on a host CPU thread while GPU target verifies."""
+        if not self.config.enable_async_tier1 or max_draft <= 0:
+            return
+        self._join_async_tier1()
+        hist_snap = list(self._history)
+        hist_snap.append(int(expected_next_token))
+
+        def _worker() -> None:
+            draft, conf, src = self._tier1_suffix_propose(max_draft, history_override=hist_snap)
+            with self._async_lock:
+                self._async_cached = (int(expected_next_token), draft, conf, src)
+
+        t = threading.Thread(target=_worker, daemon=True)
+        self._async_thread = t
+        t.start()
 
     def observe_tokens(
         self,
@@ -7938,6 +8612,10 @@ class UnifiedSpeculatorRouter:
         if ids:
             self._history.extend(ids)
             self.suffix_speculator.update(ids)
+            if self.agspec_index is not None:
+                self.agspec_index.observe_tokens(ids)
+            elif self.sam_speculator is not None:
+                self.sam_speculator.observe_tokens(ids)
         if hidden is not None:
             self._last_hidden = hidden
         if target_features is not None and self.block_drafter is not None:
@@ -7951,12 +8629,39 @@ class UnifiedSpeculatorRouter:
         ):
             self.ar_drafter.ingest_target_state(hidden, target_block_indices=target_block_indices)
 
-    def _tier1_suffix_propose(self, max_draft: int) -> tuple[list[int], float, str]:
-        if max_draft <= 0 or len(self._history) < self.config.suffix_min_match_len:
+    def observe_logits(
+        self,
+        prev_tokens: Sequence[int],
+        target_logits: torch.Tensor,
+    ) -> None:
+        """Feed target decode/verify logits into the <2.25 MB Token Recycling table."""
+        if self.token_recycler is not None and prev_tokens:
+            self.token_recycler.update_from_logits(
+                prev_tokens,
+                target_logits,
+                valid_vocab_size=self.config.valid_vocab_size,
+            )
+
+    def _tier1_suffix_propose(
+        self,
+        max_draft: int,
+        *,
+        history_override: Sequence[int] | None = None,
+    ) -> tuple[list[int], float, str]:
+        hist = self._history if history_override is None else history_override
+        if max_draft <= 0 or len(hist) < self.config.suffix_min_match_len:
             return [], 0.0, "none"
 
+        # AgSpec / O(1) SAM lookup first when workspace/diff index is populated.
+        if self.agspec_index is not None and history_override is None:
+            ag_draft, ag_ml = self.agspec_index.propose(hist, max_draft=max_draft)
+            if ag_draft and ag_ml >= self.config.suffix_min_match_len:
+                conf = 1.0 - math.exp(-float(ag_ml) / 2.5)
+                self.sam_suffix_hits += 1
+                return ag_draft, conf, "agspec_sam"
+
         if self.config.use_mojo_suffix:
-            mojo_res = _try_mojo_suffix_propose(self._history, max_draft=max_draft)
+            mojo_res = _try_mojo_suffix_propose(hist, max_draft=max_draft)
             if mojo_res is not None:
                 draft, match_len = mojo_res
                 if draft and match_len >= self.config.suffix_min_match_len:
@@ -7964,16 +8669,125 @@ class UnifiedSpeculatorRouter:
                     self.mojo_suffix_hits += 1
                     return draft, conf, "suffix_mojo"
 
+        if self.sam_speculator is not None:
+            sam_draft, sam_ml = self.sam_speculator.propose(hist, max_draft=max_draft)
+            if sam_draft and sam_ml >= self.config.suffix_min_match_len:
+                conf = 1.0 - math.exp(-float(sam_ml) / 2.5)
+                self.sam_suffix_hits += 1
+                return sam_draft, conf, "suffix_sam"
+
         py_draft = self.suffix_speculator.propose(
-            self._history,
+            hist,
             max_draft=max_draft,
             alpha=self.config.suffix_alpha,
         )
         if py_draft:
-            est_match = max(self.config.suffix_min_match_len, int(round(len(py_draft) / max(0.5, self.config.suffix_alpha))))
+            est_match = max(
+                self.config.suffix_min_match_len,
+                int(round(len(py_draft) / max(0.5, self.config.suffix_alpha))),
+            )
             conf = 1.0 - math.exp(-float(est_match) / 2.5)
             return py_draft, conf, "suffix_py"
         return [], 0.0, "none"
+
+    def _dloop_extend_chain(
+        self,
+        *,
+        drafter: Any,
+        d_ids: list[int],
+        d_dists: list[_DraftDistribution],
+        d_confs: list[float],
+        k_budget: int,
+        temperature: float,
+        top_p: float,
+        rng: torch.Generator | None,
+    ) -> tuple[list[int], list[_DraftDistribution], list[float]]:
+        """DLoop (arXiv:2610.07659): confidence-gated extra draft stages before 1 target verify."""
+        if (
+            not self.config.enable_dloop
+            or self.config.dloop_max_extra_stages <= 0
+            or not d_ids
+            or len(d_ids) >= k_budget
+        ):
+            return d_ids, d_dists, d_confs
+
+        cur_ids = list(d_ids)
+        cur_dists = list(d_dists)
+        cur_confs = list(d_confs)
+        stage_confs = cur_confs
+
+        for _ in range(int(self.config.dloop_max_extra_stages)):
+            rem = k_budget - len(cur_ids)
+            if rem <= 0 or not stage_confs:
+                break
+            mean_c = sum(stage_confs) / float(len(stage_confs))
+            if mean_c < self.config.dloop_conf_threshold:
+                break
+            anchor = int(cur_ids[-1])
+            if isinstance(drafter, DSpineB16Drafter):
+                step_cap = min(rem, max(1, drafter.config.block_size - 1))
+                n_ids, n_dists, n_confs = drafter.propose_with_dists(
+                    last_token_id=anchor,
+                    k=step_cap,
+                    temperature=temperature,
+                    top_p=top_p,
+                    conf_threshold=self.config.conf_threshold,
+                    min_drafts=1,
+                    rng=rng,
+                )
+            elif isinstance(drafter, DFlash2Drafter):
+                step_cap = min(rem, max(1, drafter.config.block_size - 1))
+                if temperature > 0.0:
+                    n_ids, n_dists, n_confs = drafter.propose_markov(
+                        anchor_tok=anchor,
+                        k=step_cap,
+                        temperature=temperature,
+                        top_p=top_p,
+                        conf_threshold=self.config.conf_threshold,
+                        min_drafts=1,
+                        rng=rng,
+                    )
+                else:
+                    n_ids, n_dists = drafter.propose_with_dists(
+                        last_token_id=anchor,
+                        k=step_cap,
+                        temperature=0.0,
+                        top_p=top_p,
+                        rng=rng,
+                    )
+                    n_confs = [float(d.prob_of_token) for d in n_dists]
+            elif isinstance(drafter, (DSparkDrafter, DFly2Drafter)):
+                step_cap = min(rem, max(1, drafter.config.block_size - 1))
+                n_ids, n_dists, n_confs = drafter.propose_with_dists(
+                    last_token_id=anchor,
+                    k=step_cap,
+                    temperature=temperature,
+                    top_p=top_p,
+                    conf_threshold=self.config.conf_threshold,
+                    min_drafts=1,
+                    rng=rng,
+                )
+            elif isinstance(drafter, NativeMTPDrafter) and self._last_hidden is not None:
+                n_ids, n_dists = drafter.propose_with_dists(
+                    last_token_id=anchor,
+                    last_hidden=self._last_hidden,
+                    k=rem,
+                    temperature=temperature,
+                    top_p=top_p,
+                    rng=rng,
+                )
+                n_confs = [float(d.prob_of_token) for d in n_dists]
+            else:
+                break
+
+            if not n_ids:
+                break
+            cur_ids.extend(n_ids[:rem])
+            cur_dists.extend(n_dists[:rem])
+            stage_confs = list(n_confs[:rem])
+            cur_confs.extend(stage_confs)
+            self.dloop_extra_stages += 1
+        return cur_ids, cur_dists, cur_confs
 
     def propose_route(
         self,
@@ -7991,7 +8805,7 @@ class UnifiedSpeculatorRouter:
         use_tree: bool | None = None,
         rng: torch.Generator | None = None,
     ) -> RoutedProposal:
-        """Select optimal verify width M and route across Tiers 1 -> 2 -> 3."""
+        """Select optimal verify width M and route across Tiers 1 -> 1.5 -> 2 -> 3."""
         if hidden is not None:
             self._last_hidden = hidden
         if target_features is not None and self.block_drafter is not None:
@@ -8017,7 +8831,7 @@ class UnifiedSpeculatorRouter:
                 verify_m=1,
             )
 
-        # Tier 1: Zero-GIL Mojo suffix (bypasses neural drafters when confidence >= threshold).
+        # Tier 1: Zero-GIL Mojo suffix / AgSpec / O(1) SAM (bypasses neural drafters on high-conf hit).
         suf_m = self.budget_controller.select_m(
             max_m=max_m_cap,
             active_slots=active_slots,
@@ -8027,7 +8841,18 @@ class UnifiedSpeculatorRouter:
         suf_k = max(0, suf_m - 1)
         has_neural = (self.block_drafter is not None) or (self.ar_drafter is not None)
         if suf_k > 0:
-            suf_draft, suf_conf, suf_src = self._tier1_suffix_propose(max_draft=suf_k)
+            suf_draft: list[int] = []
+            suf_conf = 0.0
+            suf_src = "none"
+            if self.config.enable_async_tier1:
+                self._join_async_tier1()
+                with self._async_lock:
+                    cached = self._async_cached
+                    self._async_cached = None
+                if cached is not None and cached[0] == int(last_token):
+                    suf_draft, suf_conf, suf_src = cached[1][:suf_k], cached[2], cached[3]
+            if not suf_draft:
+                suf_draft, suf_conf, suf_src = self._tier1_suffix_propose(max_draft=suf_k)
             if suf_draft and (suf_conf >= self.config.suffix_confidence_threshold or not has_neural):
                 dists = [_DraftDistribution(token_id=t, prob_of_token=1.0, is_point_mass=True) for t in suf_draft]
                 confs = [suf_conf] * len(suf_draft)
@@ -8069,7 +8894,7 @@ class UnifiedSpeculatorRouter:
 
         want_tree = (self.config.use_tree_verify if use_tree is None else bool(use_tree)) and (active_slots <= 4)
 
-        # Tier 2: Parallel block drafter (DFlash2 / DSpine-b16).
+        # Tier 2: Parallel block drafter (DFlash2 / DSpine-b16) + optional DLoop.
         if self.block_drafter is not None:
             blk_cap = min(k_budget, max(1, self.block_drafter.config.block_size - 1))
             src_name = "dspine_b16" if isinstance(self.block_drafter, DSpineB16Drafter) else "dflash2"
@@ -8129,7 +8954,18 @@ class UnifiedSpeculatorRouter:
                             top_p=top_p,
                             rng=rng,
                         )
-                        d_confs = [1.0] * len(d_ids)
+                        d_confs = [float(d.prob_of_token) for d in d_dists]
+
+                d_ids, d_dists, d_confs = self._dloop_extend_chain(
+                    drafter=self.block_drafter,
+                    d_ids=d_ids,
+                    d_dists=d_dists,
+                    d_confs=d_confs,
+                    k_budget=k_budget,
+                    temperature=temperature,
+                    top_p=top_p,
+                    rng=rng,
+                )
 
                 if self.config.conf_threshold > 0.0 and d_ids:
                     keep_n = self.budget_controller.apply_confidence_gate(
@@ -8153,7 +8989,7 @@ class UnifiedSpeculatorRouter:
                         verify_m=len(d_ids) + 1,
                     )
 
-        # Tier 3: Autoregressive / Markov drafter (DSpark / DFly2 / NativeMTP).
+        # Tier 3: Autoregressive / Markov drafter (DSpark / DFly2 / NativeMTP) + optional DLoop.
         if self.ar_drafter is not None:
             if isinstance(self.ar_drafter, DSparkDrafter):
                 ar_cap = min(k_budget, max(1, self.ar_drafter.config.block_size - 1))
@@ -8195,6 +9031,16 @@ class UnifiedSpeculatorRouter:
                 src_name = "mtp"
 
             if d_ids:
+                d_ids, d_dists, d_confs = self._dloop_extend_chain(
+                    drafter=self.ar_drafter,
+                    d_ids=d_ids,
+                    d_dists=d_dists,
+                    d_confs=d_confs,
+                    k_budget=k_budget,
+                    temperature=temperature,
+                    top_p=top_p,
+                    rng=rng,
+                )
                 self._last_tier = 3
                 self._last_source = src_name
                 self._last_k = len(d_ids)
@@ -8207,6 +9053,55 @@ class UnifiedSpeculatorRouter:
                     confidences=d_confs,
                     verify_m=len(d_ids) + 1,
                 )
+
+        # Tier 1.5 fallback: <2.25 MB Token Recycling (zero-VRAM coverage for non-repetitive text).
+        if self.token_recycler is not None and self.token_recycler.updates > 0:
+            if want_tree:
+                tr_nodes = min(target_m, self.config.token_recycling_max_nodes)
+                tr_tree = self.token_recycler.propose_tree(
+                    anchor_tok=int(last_token),
+                    max_nodes=tr_nodes,
+                )
+                if tr_tree.num_draft_nodes > 0:
+                    self._last_tier = 1
+                    self._last_source = "token_recycling_tree"
+                    self._last_k = tr_tree.num_draft_nodes
+                    self.tier_counts[1] += 1
+                    self.token_recycling_hits += 1
+                    return RoutedProposal(
+                        tier=1,
+                        source="token_recycling_tree",
+                        draft_tokens=list(tr_tree.token_ids[1:]),
+                        draft_dists=[
+                            d if d is not None else _DraftDistribution(t, 1.0, is_point_mass=True)
+                            for t, d in zip(tr_tree.token_ids[1:], tr_tree.node_dists[1:])
+                        ],
+                        confidences=[0.5] * tr_tree.num_draft_nodes,
+                        verify_m=tr_tree.num_nodes,
+                        neural_bypassed=True,
+                        tree=tr_tree,
+                    )
+            else:
+                tr_chain = self.token_recycler.propose_chain(int(last_token), max_draft=k_budget)
+                if tr_chain:
+                    dists = [
+                        _DraftDistribution(token_id=t, prob_of_token=1.0, is_point_mass=True)
+                        for t in tr_chain
+                    ]
+                    self._last_tier = 1
+                    self._last_source = "token_recycling_chain"
+                    self._last_k = len(tr_chain)
+                    self.tier_counts[1] += 1
+                    self.token_recycling_hits += 1
+                    return RoutedProposal(
+                        tier=1,
+                        source="token_recycling_chain",
+                        draft_tokens=tr_chain,
+                        draft_dists=dists,
+                        confidences=[0.5] * len(tr_chain),
+                        verify_m=len(tr_chain) + 1,
+                        neural_bypassed=True,
+                    )
 
         self._last_tier = 0
         self._last_source = "none"
@@ -8246,7 +9141,7 @@ class UnifiedSpeculatorRouter:
         *,
         unique_experts_observed: int | None = None,
     ) -> None:
-        """Update budget controller and roll back drafter states in O(1)."""
+        """Update budget controller, AgSpec cap, and roll back drafter states in O(1)."""
         n_acc = max(0, int(accepted_count))
         self.total_drafted += self._last_k
         self.total_accepted += n_acc
@@ -8255,6 +9150,8 @@ class UnifiedSpeculatorRouter:
             n_acc,
             unique_experts_observed=unique_experts_observed,
         )
+        if self._last_source == "agspec_sam" and self.agspec_index is not None:
+            self.agspec_index.on_verify(self._last_k, n_acc)
         if self._last_tier == 2 and self.block_drafter is not None:
             self.block_drafter.on_accept(n_acc)
         elif self._last_tier == 3 and self.ar_drafter is not None:
@@ -8358,6 +9255,8 @@ class UnifiedSpeculatorRouter:
             valid_vocab_size=self.config.valid_vocab_size,
             rng=rng,
         )
+        if prompt_list:
+            self.observe_logits([prompt_list[-1]], out.logits[0, -1:, :])
         generated: list[int] = [first_tok]
         self.observe_tokens([first_tok])
         pending_tok = first_tok
@@ -8411,6 +9310,7 @@ class UnifiedSpeculatorRouter:
                     out = _spec_forward_step(model, step_ids, past_kv, output_hidden_states=need_hidden)
                 past_kv = _extract_past_kv(out) if _extract_past_kv(out) is not None else past_kv
                 m1_steps += 1
+                self.observe_logits([pending_tok], out.logits[0, -1:, :])
                 nxt = _sample_with_generator(
                     out.logits[0, -1, :],
                     temperature=temperature,
@@ -8466,12 +9366,14 @@ class UnifiedSpeculatorRouter:
                     )
                 past_kv = _extract_past_kv(out) if _extract_past_kv(out) is not None else past_kv
                 v_logits = out.logits[0, -n_nodes:, :]
+                self.observe_logits(tree.token_ids, v_logits)
             else:
                 v_ids = torch.tensor([[pending_tok, *prop.draft_tokens]], dtype=torch.long, device=device)
                 with torch.no_grad():
                     out = _spec_forward_step(model, v_ids, past_kv, output_hidden_states=need_hidden)
                 past_kv = _extract_past_kv(out) if _extract_past_kv(out) is not None else past_kv
                 v_logits = out.logits[0, -(len(prop.draft_tokens) + 1) :, :]
+                self.observe_logits([pending_tok, *prop.draft_tokens], v_logits)
 
             ver = self.verify_and_update(
                 prop,
@@ -8518,6 +9420,9 @@ class UnifiedSpeculatorRouter:
             "m1_steps": m1_steps,
             "tier_counts": dict(self.tier_counts),
             "neural_bypass_count": self.neural_bypass_count,
+            "sam_suffix_hits": self.sam_suffix_hits,
+            "token_recycling_hits": self.token_recycling_hits,
+            "dloop_extra_stages": self.dloop_extra_stages,
             "total_drafted": self.total_drafted,
             "total_accepted": self.total_accepted,
         }
@@ -8526,6 +9431,7 @@ class UnifiedSpeculatorRouter:
 __all__ = [
     "AdaptiveMBudgetConfig",
     "AdaptiveMBudgetController",
+    "AgSpecIndex",
     "BilinearPathSelector",
     "CopyLoopSpeculator",
     "DFlash2Config",
@@ -8546,6 +9452,7 @@ __all__ = [
     "LosslessVerifyResult",
     "NativeMTPDrafter",
     "RoutedProposal",
+    "SAMSpeculator",
     "SpeculativeChunk",
     "SpeculativeConfig",
     "SpeculativeDecoder",
@@ -8555,6 +9462,7 @@ __all__ = [
     "SpeculativeTree",
     "SuffixProtocolSpeculator",
     "SuffixSpeculator",
+    "TokenRecyclingSpeculator",
     "UnifiedSpeculatorRouter",
     "UnifiedSpeculatorRouterConfig",
     "lossless_verify_chain",
