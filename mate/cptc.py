@@ -1,6 +1,7 @@
 """CPTC codebook calibration, triangular companding tables, and E2M5/INT8 packing."""
 from __future__ import annotations
 
+import functools
 import math
 from dataclasses import dataclass
 
@@ -14,6 +15,16 @@ DEFAULT_A1 = 0xD3BD
 TAP_BITS = 6
 HALF_TABLE_LEN = 1 << TAP_BITS       # 64 entries (64 bytes in E2M5 or INT8)
 FULL_TABLE_LEN = (1 << (TAP_BITS + 1)) - 1  # 127 symmetric entries
+
+_E2M5_CODES_1_255 = np.arange(1, 256, dtype=np.int32)
+_E2M5_EXP_1_255 = (_E2M5_CODES_1_255 >> 5) & 0x3
+_E2M5_MANT_1_255 = _E2M5_CODES_1_255 & 0x1F
+_E2M5_DEC_1_255 = np.where(
+    _E2M5_EXP_1_255 == 0,
+    _E2M5_MANT_1_255 / 32.0,
+    (1.0 + _E2M5_MANT_1_255 / 32.0) * np.power(2.0, _E2M5_EXP_1_255 - 1),
+).astype(np.float64)
+_E2M5_DEC_1_255.setflags(write=False)
 
 
 @dataclass(slots=True)
@@ -108,29 +119,20 @@ def triangular_gaussian_lut() -> np.ndarray:
 
 def encode_e2m5_unsigned(mag: np.ndarray) -> np.ndarray:
     """Encode non-negative magnitudes in [0, ~4.0) into 8-bit unsigned E2M5 (exp bias 1)."""
-    out = np.zeros(mag.shape, dtype=np.uint8)
-    flat_in = mag.reshape(-1)
-    flat_out = out.reshape(-1)
-    for i, val in enumerate(flat_in):
-        v = float(val)
-        if v <= 0.0:
-            flat_out[i] = 0
-            continue
-        best_code = 0
-        best_err = float("inf")
-        for code in range(1, 256):
-            exp = (code >> 5) & 0x3
-            mant = code & 0x1F
-            if exp == 0:
-                dec = mant / 32.0
-            else:
-                dec = (1.0 + mant / 32.0) * (2.0 ** (exp - 1))
-            err = abs(dec - v)
-            if err < best_err:
-                best_err = err
-                best_code = code
-        flat_out[i] = best_code
-    return out
+    arr = np.asarray(mag, dtype=np.float64)
+    flat = arr.reshape(-1)
+    n = int(flat.size)
+    if n == 0:
+        return np.zeros(arr.shape, dtype=np.uint8)
+    out = np.empty((n,), dtype=np.uint8)
+    chunk = 4096
+    for lo in range(0, n, chunk):
+        hi = min(n, lo + chunk)
+        vals = flat[lo:hi]
+        errs = np.abs(_E2M5_DEC_1_255[None, :] - vals[:, None])
+        best = (np.argmin(errs, axis=1) + 1).astype(np.uint8)
+        out[lo:hi] = np.where((vals <= 0.0) | np.isnan(vals), np.uint8(0), best)
+    return out.reshape(arr.shape)
 
 
 def decode_e2m5_unsigned(codes: np.ndarray) -> np.ndarray:
@@ -194,22 +196,25 @@ def is_poly_alu_lut(lut_f32: np.ndarray) -> bool:
     return is_ih4_dp4a_lut(lut_f32)
 
 
-def make_codebook(
-    bits: int = 3,
-    trellis_depth: int = 12,
-    a0: int = DEFAULT_A0,
-    a1: int = DEFAULT_A1,
-    quantize_lut_to_i8: bool = True,
-    poly_alu: bool = False,
-    ih4_dp4a: bool = False,
+@functools.lru_cache(maxsize=64)
+def _make_codebook_cached(
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    quantize_lut_to_i8: bool,
+    poly_alu: bool,
+    ih4_dp4a: bool,
 ) -> CPTCCodebook:
-    """Construct a CPTC-TQIR codebook for bit width K in [1, 6] and depth L in [6, 16]."""
     if not (1 <= bits <= 6):
         raise ValueError(f"bits must be in [1, 6], got {bits}")
     if ih4_dp4a or poly_alu:
         lut_f32 = ih4_dp4a_lut()
         lut_e2m5 = np.zeros(HALF_TABLE_LEN, dtype=np.uint8)
         lut_i8 = np.zeros(HALF_TABLE_LEN, dtype=np.int8)
+        lut_f32.setflags(write=False)
+        lut_e2m5.setflags(write=False)
+        lut_i8.setflags(write=False)
         return CPTCCodebook(
             bits=bits,
             trellis_depth=trellis_depth,
@@ -237,6 +242,9 @@ def make_codebook(
     if quantize_lut_to_i8:
         lut_f32 = (lut_i8.astype(np.float32) * np.float32(i8_scale)).astype(np.float32)
 
+    lut_f32.setflags(write=False)
+    lut_i8.setflags(write=False)
+    lut_e2m5.setflags(write=False)
     return CPTCCodebook(
         bits=bits,
         trellis_depth=trellis_depth,
@@ -246,6 +254,27 @@ def make_codebook(
         lut_i8=lut_i8,
         lut_e2m5=lut_e2m5,
         i8_scale=i8_scale,
+    )
+
+
+def make_codebook(
+    bits: int = 3,
+    trellis_depth: int = 12,
+    a0: int = DEFAULT_A0,
+    a1: int = DEFAULT_A1,
+    quantize_lut_to_i8: bool = True,
+    poly_alu: bool = False,
+    ih4_dp4a: bool = False,
+) -> CPTCCodebook:
+    """Construct (or retrieve cached) CPTC-TQIR codebook for K in [1, 6] and depth L in [6, 16]."""
+    return _make_codebook_cached(
+        int(bits),
+        int(trellis_depth),
+        int(a0),
+        int(a1),
+        bool(quantize_lut_to_i8),
+        bool(poly_alu),
+        bool(ih4_dp4a),
     )
 
 

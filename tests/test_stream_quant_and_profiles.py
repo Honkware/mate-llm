@@ -885,3 +885,227 @@ def test_loop_execution_config_from_real_inkling2_mini_text_config():
     lc_nested = LoopExecutionConfig.from_model_config({"text_config": text_config}, num_layers=24)
     assert lc_nested == lc
 
+
+def test_inkling_cptc_plans_budgets_fp8_int8_and_mixed_proj_moe(tmp_path: Path):
+    from benchmarks.bench_inkling2_mini import (
+        VARIANT_SPECS,
+        _LivePackedTrellisMoE,
+        _RowwiseFP8Linear,
+        _RowwiseInt8Embedding,
+        _SafetensorsShardReader,
+        _best_gpu_trellis_depth,
+        _build_inkling_moe_layer,
+        _build_inkling_quant_plan,
+        _estimate_inkling_exact_plan_bytes,
+        _quantize_or_linear,
+    )
+    from mate.inkling_mtp import _extract_fp8_lm_head
+
+    assert _best_gpu_trellis_depth(2) == 10
+    assert _best_gpu_trellis_depth(3) == 11
+    assert _best_gpu_trellis_depth(4) == 12
+    for b in (2, 3, 4):
+        depth = _best_gpu_trellis_depth(b)
+        assert (1 << (depth - b)) <= 256
+
+    prof13 = get_quant_profile("inkling_l4_13gb")
+    plan13 = _build_inkling_quant_plan(
+        VARIANT_SPECS["CPTC-13GB"], num_layers=24, loop_start=6, loop_end=18, prof=prof13
+    )
+    assert plan13.embed_mode == "int8"
+    assert plan13.dense_bits == 8
+    assert plan13.head_bits == 8
+    assert all(plan13.layers[lid].use_native for lid in range(6, 18))
+    assert all(not plan13.layers[lid].use_native for lid in list(range(0, 6)) + list(range(18, 24)))
+    assert plan13.layers[23].gu_bits == 4 and plan13.layers[23].gu_depth == 12
+    assert plan13.layers[0].gu_bits == 3 and plan13.layers[0].gu_depth == 11
+
+    est13 = _estimate_inkling_exact_plan_bytes("CPTC-13GB")
+    assert est13["native_layers"] == 12
+    assert est13["total_gb_dec"] <= 13.50
+    assert est13["total_gb_dec"] > 12.50
+
+    prof8 = get_quant_profile("inkling_l4_8gb")
+    plan8 = _build_inkling_quant_plan(
+        VARIANT_SPECS["CPTC-8.3GB"], num_layers=24, loop_start=6, loop_end=18, prof=prof8
+    )
+    assert plan8.embed_mode == "int8"
+    assert plan8.dense_bits == 8
+    assert plan8.head_bits == 8
+    assert plan8.layers[6].gu_bits == 2 and plan8.layers[6].gu_depth == 10
+    assert plan8.layers[6].dn_bits == 3 and plan8.layers[6].dn_depth == 11
+    assert plan8.layers[23].dn_bits == 3 and plan8.layers[23].dn_depth == 11
+
+    est8 = _estimate_inkling_exact_plan_bytes("CPTC-8.3GB")
+    assert est8["mixed_proj_layers"] == 9
+    assert est8["total_gb_dec"] <= 8.40
+    assert est8["total_gb_dec"] > 7.80
+
+    # Verify FP8 linear (including InklingMtpDrafter detection) and INT8 embedding accuracy.
+    torch.manual_seed(17)
+    w_lin = torch.randn((74, 128), dtype=torch.float32) * 0.1
+    fp8_mod = _quantize_or_linear(
+        w_lin,
+        bits=8,
+        trellis_depth=12,
+        seed=3,
+        role="head",
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+    )
+    assert isinstance(fp8_mod, _RowwiseFP8Linear)
+    fp8_info = _extract_fp8_lm_head(fp8_mod)
+    assert fp8_info is not None
+    assert tuple(fp8_info[0].shape) == (74, 128)
+    x_in = torch.randn((3, 128), dtype=torch.float32)
+    y_ref = torch.nn.functional.linear(x_in, w_lin)
+    y_fp8 = fp8_mod(x_in)
+    assert y_fp8.shape == (3, 74)
+    cos_fp8 = float(torch.nn.functional.cosine_similarity(y_ref.reshape(1, -1), y_fp8.reshape(1, -1)))
+    assert cos_fp8 > 0.995
+
+    w_emb = torch.randn((96, 128), dtype=torch.float32) * 0.2
+    emb_i8 = _RowwiseInt8Embedding.from_weight(w_emb, device=torch.device("cpu"), dtype=torch.float32)
+    tok_ids = torch.tensor([[0, 5, 42, 95]], dtype=torch.long)
+    e_ref = torch.nn.functional.embedding(tok_ids, w_emb)
+    e_i8 = emb_i8(tok_ids)
+    assert e_i8.shape == e_ref.shape
+    cos_emb = float(torch.nn.functional.cosine_similarity(e_ref.reshape(1, -1), e_i8.reshape(1, -1)))
+    assert cos_emb > 0.999
+
+    # Verify _LivePackedTrellisMoE per-projection mixed-bit (2b-L10 gate_up / 3b-L11 down) forward.
+    moe_dir = tmp_path / "ink_moe_mixed"
+    moe_dir.mkdir()
+    h_dim, i_dim, n_exp = 128, 64, 4
+    w_router = torch.randn((n_exp, h_dim), dtype=torch.float32) * 0.1
+    w13_all = torch.randn((n_exp, 2 * i_dim, h_dim), dtype=torch.float32) * 0.1
+    w2_all = torch.randn((n_exp, h_dim, i_dim), dtype=torch.float32) * 0.1
+    tensors = {"model.llm.layers.0.mlp.gate.weight": w_router}
+    for e in range(n_exp):
+        tensors[f"model.llm.layers.0.mlp.experts.{e}.gate_proj.weight"] = w13_all[e, :i_dim]
+        tensors[f"model.llm.layers.0.mlp.experts.{e}.up_proj.weight"] = w13_all[e, i_dim:]
+        tensors[f"model.llm.layers.0.mlp.experts.{e}.down_proj.weight"] = w2_all[e]
+    save_file(tensors, str(moe_dir / "model.safetensors"))
+
+    reader = _SafetensorsShardReader(moe_dir)
+    try:
+        moe = _build_inkling_moe_layer(
+            reader,
+            0,
+            hidden_size=h_dim,
+            inter_size=i_dim,
+            num_experts=n_exp,
+            top_k=2,
+            expert_bits=2,
+            trellis_depth=10,
+            down_bits=3,
+            down_trellis_depth=11,
+            scale_dtype=torch.float16,
+            seed=19,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+            act_kind=3,
+        )
+    finally:
+        reader.close()
+
+    assert isinstance(moe, _LivePackedTrellisMoE)
+    assert moe._is_mixed_proj is True
+    assert moe.trellis_slabs["bits"] == 2 and moe.trellis_slabs["trellis_depth"] == 10
+    assert moe.trellis_slabs["down_bits"] == 3 and moe.trellis_slabs["down_trellis_depth"] == 11
+    x_m1 = torch.randn((1, 1, h_dim), dtype=torch.float32)
+    y_m1 = moe(x_m1)
+    assert y_m1.shape == x_m1.shape and torch.isfinite(y_m1).all()
+    x_m12 = torch.randn((12, h_dim), dtype=torch.float32)
+    y_m12 = moe(x_m12)
+    assert y_m12.shape == x_m12.shape and torch.isfinite(y_m12).all()
+
+
+def test_qwen38_engram_cache_default_and_real_mtp_wiring():
+    import inspect
+    from types import SimpleNamespace
+
+    from benchmarks.bench_qwen38_flash_next import (
+        _LiveFlashNextModel,
+        _RotaryEmb,
+        _build_live_flash_next_mtp_layer,
+        _open_engram_engine,
+    )
+    from mate.speculative import NativeMTPDrafter
+
+    sig = inspect.signature(_open_engram_engine)
+    assert sig.parameters["cache_max_rows"].default == 16384
+
+    torch.manual_seed(23)
+    vocab, hidden = 64, 32
+    extras = {
+        "mtp.fc.weight": torch.randn((hidden, 2 * hidden), dtype=torch.float32) * 0.05,
+        "mtp.pre_fc_norm_embedding.weight": torch.ones((hidden,), dtype=torch.float32),
+        "mtp.pre_fc_norm_hidden.weight": torch.ones((hidden,), dtype=torch.float32),
+        "mtp.norm.weight": torch.ones((hidden,), dtype=torch.float32),
+        "mtp.layers.0.input_layernorm.weight": torch.ones((hidden,), dtype=torch.float32),
+        "mtp.layers.0.post_attention_layernorm.weight": torch.ones((hidden,), dtype=torch.float32),
+        "mtp.layers.0.self_attn.q_proj.weight": torch.randn((hidden, hidden), dtype=torch.float32) * 0.05,
+        "mtp.layers.0.self_attn.k_proj.weight": torch.randn((hidden // 2, hidden), dtype=torch.float32) * 0.05,
+        "mtp.layers.0.self_attn.v_proj.weight": torch.randn((hidden // 2, hidden), dtype=torch.float32) * 0.05,
+        "mtp.layers.0.self_attn.o_proj.weight": torch.randn((hidden, hidden), dtype=torch.float32) * 0.05,
+        "mtp.layers.0.mlp.shared_expert.gate_proj.weight": torch.randn((hidden, hidden), dtype=torch.float32) * 0.05,
+        "mtp.layers.0.mlp.shared_expert.up_proj.weight": torch.randn((hidden, hidden), dtype=torch.float32) * 0.05,
+        "mtp.layers.0.mlp.shared_expert.down_proj.weight": torch.randn((hidden, hidden), dtype=torch.float32) * 0.05,
+    }
+    mtp_mod, n_mtp = _build_live_flash_next_mtp_layer(
+        {},
+        extras,
+        num_heads=4,
+        num_kv_heads=2,
+        rms_norm_eps=1e-6,
+        model_type="qwen3_8_flash_next",
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+    )
+    assert mtp_mod is not None and n_mtp == 1
+
+    cfg = SimpleNamespace(
+        model_type="qwen3_8_flash_next",
+        vocab_size=vocab,
+        hidden_size=hidden,
+        rms_norm_eps=1e-6,
+    )
+    model = _LiveFlashNextModel(
+        config=cfg,
+        embed_tokens=torch.nn.Embedding(vocab, hidden),
+        layers=[],
+        norm=torch.nn.Identity(),
+        rotary_emb=_RotaryEmb(8, max_pos=64),
+        lm_head=torch.nn.Linear(hidden, vocab, bias=False),
+        mtp_layer=mtp_mod,
+    ).eval()
+    drafter = NativeMTPDrafter.from_model(model)
+    assert drafter is not None
+    toks, dists = drafter.propose_with_dists(
+        last_token_id=3,
+        last_hidden=torch.randn((1, 1, hidden), dtype=torch.float32),
+        k=2,
+    )
+    assert len(toks) == 2 and len(dists) == 2
+
+
+def test_ngq2_slab_writer_default_chunk_rows(tmp_path: Path):
+    import inspect
+
+    sig = inspect.signature(NGQ2SlabWriter.__init__)
+    assert sig.parameters["chunk_rows"].default == 32768
+
+    torch.manual_seed(29)
+    tbl = torch.randn((80, 300), dtype=torch.float32) * 0.2
+    slab = tmp_path / "engram_fast.ngq2"
+    writer = NGQ2SlabWriter(slab, trellis_depth=8)
+    assert writer.chunk_rows == 32768
+    writer.add_table("model.engram.table.weight", tbl)
+    writer.finalize()
+    dec = decode_ngq2_table(slab, "model.engram.table.weight")
+    assert dec.shape == tbl.shape
+    cos = float(torch.nn.functional.cosine_similarity(tbl.reshape(1, -1), dec.reshape(1, -1)))
+    assert cos > 0.90
+
+

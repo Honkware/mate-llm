@@ -128,15 +128,15 @@ def _sample_next_token(
         except Exception:
             pass
 
-    vec = logits.detach().to(dtype=torch.float32)
-    if not torch.isfinite(vec).all():
-        vec = torch.nan_to_num(vec, nan=-1e9, posinf=1e4, neginf=-1e9)
+    vec = torch.nan_to_num(
+        logits.detach().to(dtype=torch.float32), nan=-1e9, posinf=1e4, neginf=-1e9
+    )
     if temperature <= 0.0:
         return int(torch.argmax(vec).item())
 
-    scaled = vec / float(temperature)
-    if torch.isnan(scaled).any() or torch.isposinf(scaled).any():
-        scaled = torch.nan_to_num(scaled, nan=-1e9, posinf=1e4, neginf=-1e9)
+    scaled = torch.nan_to_num(
+        vec / float(temperature), nan=-1e9, posinf=1e4, neginf=-1e9
+    )
     if 0.0 < top_p < 1.0:
         sorted_logits, sorted_idx = torch.sort(scaled, descending=True)
         probs = torch.softmax(sorted_logits, dim=-1)
@@ -145,8 +145,8 @@ def _sample_next_token(
         keep[0] = True
         filtered = torch.where(keep, probs, torch.zeros_like(probs))
         filtered = filtered / filtered.sum().clamp_min(1e-12)
-        pick = _sample_from_probs(filtered)
-        return int(sorted_idx[pick].item())
+        pick_t = _sample_idx_from_probs_tensor(filtered)
+        return int(sorted_idx.gather(-1, pick_t).item())
 
     probs = torch.softmax(scaled, dim=-1)
     return _sample_from_probs(probs)
@@ -168,24 +168,48 @@ def _mask_padding_logits(logits: torch.Tensor, valid_vocab_size: int | None) -> 
     return out
 
 
+def _sanitize_probs(probs: torch.Tensor) -> torch.Tensor:
+    """Branchless probability sanitization with uniform fallback and zero GPU->CPU sync."""
+    p = torch.nan_to_num(probs.to(dtype=torch.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    p = torch.clamp(p, min=0.0)
+    total = p.sum(dim=-1, keepdim=True)
+    valid = torch.isfinite(total) & (total > 0.0)
+    safe_total = torch.where(valid, total, torch.ones_like(total))
+    norm_p = p / safe_total
+    uniform_val = 1.0 / max(1, int(p.shape[-1]) if p.ndim > 0 else int(p.numel()))
+    return torch.where(valid, norm_p, torch.full_like(p, uniform_val))
+
+
+def _sample_idx_from_probs_tensor(
+    probs: torch.Tensor, rng: torch.Generator | None = None
+) -> torch.Tensor:
+    p = _sanitize_probs(probs)
+    if rng is not None and p.device.type != "cpu":
+        # Draw on CPU when caller supplies a CPU Generator so tests stay deterministic.
+        return torch.multinomial(p.cpu(), 1, generator=rng).to(device=probs.device)
+    return torch.multinomial(p, 1, generator=rng)
+
+
 def _logits_to_probs(
     logits: torch.Tensor,
     temperature: float,
     top_p: float = 1.0,
     valid_vocab_size: int | None = None,
 ) -> torch.Tensor:
-    raw = logits.detach().to(dtype=torch.float32)
-    if not torch.isfinite(raw).all():
-        raw = torch.nan_to_num(raw, nan=-1e9, posinf=1e4, neginf=-1e9)
-    vec = _mask_padding_logits(raw, valid_vocab_size)
+    raw = torch.nan_to_num(
+        logits.detach().to(dtype=torch.float32), nan=-1e9, posinf=1e4, neginf=-1e9
+    )
     if temperature <= 0.0:
+        vec = _mask_padding_logits(raw, valid_vocab_size)
         probs = torch.zeros_like(vec)
-        probs[int(torch.argmax(vec).item())] = 1.0
+        idx = torch.argmax(vec, dim=-1, keepdim=True)
+        probs.scatter_(-1, idx, 1.0)
         return probs
 
-    scaled = vec / float(temperature)
-    if torch.isnan(scaled).any() or torch.isposinf(scaled).any():
-        scaled = torch.nan_to_num(scaled, nan=-1e9, posinf=1e4, neginf=-1e9)
+    scaled = torch.nan_to_num(
+        raw / float(temperature), nan=-1e9, posinf=1e4, neginf=-1e9
+    )
+    scaled = _mask_padding_logits(scaled, valid_vocab_size)
     if 0.0 < top_p < 1.0:
         sorted_logits, sorted_idx = torch.sort(scaled, descending=True)
         sorted_probs = torch.softmax(sorted_logits, dim=-1)
@@ -194,7 +218,7 @@ def _logits_to_probs(
         keep[0] = True
         filtered = torch.where(keep, sorted_probs, torch.zeros_like(sorted_probs))
         filtered = filtered / filtered.sum().clamp_min(1e-12)
-        out = torch.zeros_like(vec)
+        out = torch.zeros_like(scaled)
         out.scatter_(0, sorted_idx, filtered)
         return out
 
@@ -202,15 +226,7 @@ def _logits_to_probs(
 
 
 def _sample_from_probs(probs: torch.Tensor, rng: torch.Generator | None = None) -> int:
-    p = probs
-    if not torch.isfinite(p).all() or bool((p < 0).any().item()) or float(p.sum().item()) <= 0.0:
-        p = torch.nan_to_num(p.to(dtype=torch.float32), nan=0.0, posinf=0.0, neginf=0.0)
-        p = torch.clamp(p, min=0.0)
-        total = float(p.sum().item())
-        if not (total > 0.0) or not (total == total) or total == float("inf"):
-            p = torch.full_like(p, 1.0 / max(1, int(p.numel())))
-        else:
-            p = p / total
+    p = _sanitize_probs(probs)
     if rng is not None and p.device.type != "cpu":
         # Draw on CPU when caller supplies a CPU Generator so tests stay deterministic.
         return int(torch.multinomial(p.cpu(), 1, generator=rng).item())
@@ -225,9 +241,9 @@ def _sample_with_generator(
     rng: torch.Generator | None = None,
 ) -> int:
     if temperature <= 0.0:
-        raw = logits.detach().to(dtype=torch.float32)
-        if not torch.isfinite(raw).all():
-            raw = torch.nan_to_num(raw, nan=-1e9, posinf=1e4, neginf=-1e9)
+        raw = torch.nan_to_num(
+            logits.detach().to(dtype=torch.float32), nan=-1e9, posinf=1e4, neginf=-1e9
+        )
         masked = _mask_padding_logits(raw, valid_vocab_size)
         return int(torch.argmax(masked).item())
     if rng is None and valid_vocab_size is None:

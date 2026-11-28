@@ -101,19 +101,26 @@ def _pool_worker_main(arg_addr: Int) abi("C") -> Int:
     var job_ptr = Pointer[_PoolJob, ImmutAnyOrigin](unsafe_from_address=state_addr + 192)
     var cursor_ptr = Pointer[Atomic[Int32], MutAnyOrigin](unsafe_from_address=state_addr + 256)
 
+    comptime _ACTIVE_SPIN_PAUSES = 32768
+    comptime _YIELD_SPIN_LIMIT = _ACTIVE_SPIN_PAUSES + 256
+    comptime _SHORT_SLEEP_LIMIT = _YIELD_SPIN_LIMIT + 64
+
     var local_epoch = Int32(0)
     while True:
         var spins = 0
         var cur_epoch = epoch_ptr[].load[ordering=Ordering.ACQUIRE]()
         while cur_epoch == local_epoch:
-            if spins < 2048:
+            if spins < _ACTIVE_SPIN_PAUSES:
                 _cpu_pause()
                 spins += 1
-            elif spins < 2304:
+            elif spins < _YIELD_SPIN_LIMIT:
                 _ = external_call["sched_yield", Int32]()
                 spins += 1
-            else:
+            elif spins < _SHORT_SLEEP_LIMIT:
                 _ = external_call["usleep", Int32](UInt32(50))
+                spins += 1
+            else:
+                _ = external_call["usleep", Int32](UInt32(500))
             cur_epoch = epoch_ptr[].load[ordering=Ordering.ACQUIRE]()
 
         if shut_ptr[].load[ordering=Ordering.ACQUIRE]() != Int32(0):

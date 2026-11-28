@@ -4407,7 +4407,10 @@ class MateEngine:
 
         if (
             self.step_backend is not None
-            and hasattr(self.step_backend, "generate")
+            and (
+                hasattr(self.step_backend, "stream_generate")
+                or hasattr(self.step_backend, "generate")
+            )
             and (
                 self.speculative in ("auto", "router", "suffix")
                 or self.draft_model is not None
@@ -4449,19 +4452,408 @@ class MateEngine:
                         device=getattr(self.step_backend, "device", None),
                     )
                 self._step_spec_router = router
+
             with self._spec_lock:
                 spec_req_id = f"spec-{uuid.uuid4().hex[:12]}"
                 t_s = time.perf_counter()
                 self.telemetry.on_request_submit(spec_req_id, prompt_tokens, now=t_s)
+                stream_fn = getattr(self.step_backend, "stream_generate", None)
+                holdback = max((len(s) - 1 for s in stop_seqs), default=0)
+
+                if callable(stream_fn):
+                    stream_params = inspect.signature(stream_fn).parameters
+                    stream_kw: dict[str, Any] = {}
+                    if "max_new_tokens" in stream_params:
+                        stream_kw["max_new_tokens"] = int(max_tokens)
+                    elif "max_tokens" in stream_params:
+                        stream_kw["max_tokens"] = int(max_tokens)
+                    if "temperature" in stream_params:
+                        stream_kw["temperature"] = float(temperature)
+                    if "speculator" in stream_params:
+                        stream_kw["speculator"] = router
+                    if "top_p" in stream_params:
+                        stream_kw["top_p"] = float(top_p)
+                    if "stop" in stream_params:
+                        stream_kw["stop"] = stop
+
+                    detok = _IncrementalDetokenizer(self.tokenizer, skip_special_tokens=True)
+                    pending_text = ""
+                    emitted_tokens = 0
+                    emitted_first = False
+                    stopped_by_seq = False
+                    matched_stop_seq: str | None = None
+                    saw_finish = False
+                    finish_reason = "length"
+                    kv_ratio = 1.0
+                    spec_drafted = 0
+                    spec_accepted = 0
+                    completed_tel = False
+                    stream_iter: Any = None
+                    try:
+                        stream_iter = stream_fn(input_ids, **stream_kw)
+                        for item in stream_iter:
+                            if isinstance(item, StreamChunk) or (
+                                hasattr(item, "text") and hasattr(item, "finish_reason")
+                            ):
+                                piece = getattr(item, "text", "") or ""
+                                if piece:
+                                    if not emitted_first:
+                                        self.telemetry.on_token_emitted(spec_req_id)
+                                        emitted_first = True
+                                    pending_text += piece
+                                    if stop_seqs and "stop" not in stream_params:
+                                        hit_pairs = [
+                                            (pending_text.find(s), s)
+                                            for s in stop_seqs
+                                            if s in pending_text
+                                        ]
+                                        if hit_pairs:
+                                            hit_pos, hit_seq = min(hit_pairs, key=lambda pair: pair[0])
+                                            clipped = pending_text[:hit_pos]
+                                            if clipped:
+                                                yield StreamChunk(text=clipped)
+                                            pending_text = ""
+                                            finish_reason = "stop"
+                                            stopped_by_seq = True
+                                            matched_stop_seq = hit_seq
+                                            break
+                                        if len(pending_text) > holdback:
+                                            emit_len = len(pending_text) - holdback
+                                            yield StreamChunk(text=pending_text[:emit_len])
+                                            pending_text = pending_text[emit_len:]
+                                    else:
+                                        yield StreamChunk(text=pending_text)
+                                        pending_text = ""
+                                c_toks = getattr(item, "completion_tokens", 0) or 0
+                                if c_toks > emitted_tokens:
+                                    emitted_tokens = int(c_toks)
+                                c_kv = getattr(item, "kv_compression_ratio", 0.0)
+                                if c_kv:
+                                    kv_ratio = float(c_kv)
+                                c_fr = getattr(item, "finish_reason", None)
+                                if c_fr is not None:
+                                    if pending_text:
+                                        yield StreamChunk(text=pending_text)
+                                        pending_text = ""
+                                    saw_finish = True
+                                    finish_reason = str(c_fr)
+                                    t_e = time.perf_counter()
+                                    elapsed = max(1e-9, t_e - t_s)
+                                    self.telemetry.on_request_complete(
+                                        spec_req_id, completion_tokens=emitted_tokens, now=t_e
+                                    )
+                                    completed_tel = True
+                                    yield StreamChunk(
+                                        text="",
+                                        finish_reason=finish_reason,
+                                        prompt_tokens=prompt_tokens,
+                                        completion_tokens=emitted_tokens,
+                                        tok_per_sec=(
+                                            getattr(item, "tok_per_sec", 0.0)
+                                            or ((emitted_tokens / elapsed) if emitted_tokens else 0.0)
+                                        ),
+                                        kv_compression_ratio=kv_ratio,
+                                        stop_sequence=getattr(item, "stop_sequence", None),
+                                    )
+                                    break
+                                continue
+
+                            new_tids: list[int] = []
+                            item_text = ""
+                            item_fr: str | None = None
+                            if isinstance(item, dict):
+                                if "kv_compression_ratio" in item and item["kv_compression_ratio"] is not None:
+                                    kv_ratio = float(item["kv_compression_ratio"])
+                                d_val = item.get("drafted_tokens", item.get("spec_drafted"))
+                                a_val = item.get("accepted_tokens", item.get("spec_accepted"))
+                                if d_val is not None:
+                                    spec_drafted = int(d_val)
+                                if a_val is not None:
+                                    spec_accepted = int(a_val)
+                                if "token_ids" in item and item["token_ids"] is not None:
+                                    new_tids = [int(t) for t in item["token_ids"]]
+                                elif "token_id" in item and item["token_id"] is not None:
+                                    new_tids = [int(item["token_id"])]
+                                elif item.get("text"):
+                                    item_text = str(item["text"])
+                                if "completion_tokens" in item and item["completion_tokens"] is not None:
+                                    emitted_tokens = max(emitted_tokens, int(item["completion_tokens"]))
+                                if item.get("finish_reason") is not None:
+                                    item_fr = str(item["finish_reason"])
+                            elif isinstance(item, (int, np.integer)):
+                                new_tids = [int(item)]
+                            elif isinstance(item, (list, tuple)):
+                                new_tids = [int(t) for t in item]
+                            elif isinstance(item, str):
+                                item_text = item
+
+                            for tid in new_tids:
+                                emitted_tokens += 1
+                                self.telemetry.on_token_emitted(spec_req_id)
+                                emitted_first = True
+                                piece = detok.step(tid)
+                                if piece:
+                                    pending_text += piece
+                            if item_text:
+                                if not emitted_first:
+                                    self.telemetry.on_token_emitted(spec_req_id)
+                                    emitted_first = True
+                                pending_text += item_text
+
+                            if pending_text:
+                                if stop_seqs:
+                                    hit_pairs = [
+                                        (pending_text.find(s), s)
+                                        for s in stop_seqs
+                                        if s in pending_text
+                                    ]
+                                    if hit_pairs:
+                                        hit_pos, hit_seq = min(hit_pairs, key=lambda pair: pair[0])
+                                        clipped = pending_text[:hit_pos]
+                                        if clipped:
+                                            yield StreamChunk(text=clipped)
+                                        pending_text = ""
+                                        finish_reason = "stop"
+                                        stopped_by_seq = True
+                                        matched_stop_seq = hit_seq
+                                        break
+                                    if len(pending_text) > holdback:
+                                        emit_len = len(pending_text) - holdback
+                                        yield StreamChunk(text=pending_text[:emit_len])
+                                        pending_text = pending_text[emit_len:]
+                                else:
+                                    yield StreamChunk(text=pending_text)
+                                    pending_text = ""
+
+                            if item_fr is not None:
+                                finish_reason = item_fr
+                                break
+
+                        if not saw_finish:
+                            if not stopped_by_seq:
+                                flushed = detok.flush()
+                                if flushed:
+                                    pending_text += flushed
+                                if stop_seqs and pending_text:
+                                    hit_pairs = [
+                                        (pending_text.find(s), s)
+                                        for s in stop_seqs
+                                        if s in pending_text
+                                    ]
+                                    if hit_pairs:
+                                        hit_pos, hit_seq = min(hit_pairs, key=lambda pair: pair[0])
+                                        pending_text = pending_text[:hit_pos]
+                                        finish_reason = "stop"
+                                        stopped_by_seq = True
+                                        matched_stop_seq = hit_seq
+                                if pending_text:
+                                    yield StreamChunk(text=pending_text)
+                                if not stopped_by_seq:
+                                    finish_reason = "length" if emitted_tokens >= max_tokens else "stop"
+                            if spec_drafted > 0:
+                                self.telemetry.on_spec_step(
+                                    drafted=spec_drafted, accepted=spec_accepted
+                                )
+                            t_e = time.perf_counter()
+                            elapsed = max(1e-9, t_e - t_s)
+                            self.telemetry.on_request_complete(
+                                spec_req_id, completion_tokens=emitted_tokens, now=t_e
+                            )
+                            completed_tel = True
+                            yield StreamChunk(
+                                text="",
+                                finish_reason=finish_reason,
+                                prompt_tokens=prompt_tokens,
+                                completion_tokens=emitted_tokens,
+                                tok_per_sec=(emitted_tokens / elapsed) if emitted_tokens else 0.0,
+                                kv_compression_ratio=kv_ratio,
+                                stop_sequence=matched_stop_seq,
+                            )
+                    finally:
+                        if stream_iter is not None and hasattr(stream_iter, "close"):
+                            try:
+                                stream_iter.close()
+                            except Exception:
+                                pass
+                        if not completed_tel:
+                            self.telemetry.on_request_complete(
+                                spec_req_id, completion_tokens=emitted_tokens
+                            )
+                    return
+
+                gen_params = inspect.signature(self.step_backend.generate).parameters
                 gen_kw: dict[str, Any] = {
                     "max_new_tokens": int(max_tokens),
                     "temperature": float(temperature),
                     "speculator": router,
                 }
-                if "top_p" in inspect.signature(self.step_backend.generate).parameters:
+                if "top_p" in gen_params:
                     gen_kw["top_p"] = float(top_p)
-                if "stop" in inspect.signature(self.step_backend.generate).parameters:
+                if "stop" in gen_params:
                     gen_kw["stop"] = stop
+
+                cb_param = next(
+                    (name for name in ("on_token", "token_callback", "on_tokens") if name in gen_params),
+                    None,
+                )
+                if cb_param is not None:
+                    tok_q: queue.Queue[Any] = queue.Queue()
+                    done_sentinel = object()
+                    result_box: dict[str, Any] = {}
+                    err_box: list[BaseException] = []
+                    stop_ev = threading.Event()
+
+                    def _on_backend_token(payload: Any) -> None:
+                        if not stop_ev.is_set():
+                            tok_q.put(payload)
+
+                    gen_kw[cb_param] = _on_backend_token
+
+                    def _run_generate() -> None:
+                        try:
+                            result_box["res"] = self.step_backend.generate(input_ids, **gen_kw)
+                        except BaseException as exc:
+                            err_box.append(exc)
+                        finally:
+                            tok_q.put(done_sentinel)
+
+                    worker = threading.Thread(target=_run_generate, daemon=True)
+                    worker.start()
+
+                    detok = _IncrementalDetokenizer(self.tokenizer, skip_special_tokens=True)
+                    pending_text = ""
+                    streamed_toks = 0
+                    emitted_first = False
+                    stopped_by_seq = False
+                    matched_stop_seq = None
+                    completed_tel = False
+                    try:
+                        while True:
+                            item = tok_q.get()
+                            if item is done_sentinel:
+                                break
+                            if stopped_by_seq:
+                                continue
+                            if isinstance(item, str):
+                                if item:
+                                    if not emitted_first:
+                                        self.telemetry.on_token_emitted(spec_req_id)
+                                        emitted_first = True
+                                    pending_text += item
+                            else:
+                                tids = (
+                                    [int(t) for t in item]
+                                    if isinstance(item, (list, tuple))
+                                    else [int(item)]
+                                )
+                                for tid in tids:
+                                    streamed_toks += 1
+                                    self.telemetry.on_token_emitted(spec_req_id)
+                                    emitted_first = True
+                                    piece = detok.step(tid)
+                                    if piece:
+                                        pending_text += piece
+
+                            if pending_text:
+                                if stop_seqs:
+                                    hit_pairs = [
+                                        (pending_text.find(s), s)
+                                        for s in stop_seqs
+                                        if s in pending_text
+                                    ]
+                                    if hit_pairs:
+                                        hit_pos, hit_seq = min(hit_pairs, key=lambda pair: pair[0])
+                                        clipped = pending_text[:hit_pos]
+                                        if clipped:
+                                            yield StreamChunk(text=clipped)
+                                        pending_text = ""
+                                        stopped_by_seq = True
+                                        matched_stop_seq = hit_seq
+                                        stop_ev.set()
+                                        continue
+                                    if len(pending_text) > holdback:
+                                        emit_len = len(pending_text) - holdback
+                                        yield StreamChunk(text=pending_text[:emit_len])
+                                        pending_text = pending_text[emit_len:]
+                                else:
+                                    yield StreamChunk(text=pending_text)
+                                    pending_text = ""
+
+                        worker.join()
+                        if err_box:
+                            raise err_box[0]
+
+                        res = result_box.get("res") or {}
+                        toks = res.get("token_ids", []) if isinstance(res, dict) else []
+                        n_comp = len(toks) if toks else streamed_toks
+                        if not stopped_by_seq:
+                            flushed = detok.flush()
+                            if flushed:
+                                pending_text += flushed
+                            if streamed_toks == 0 and not emitted_first and isinstance(res, dict):
+                                fallback_text = res.get("text") or self.tokenizer.decode(
+                                    toks, skip_special_tokens=True
+                                )
+                                if fallback_text:
+                                    pending_text += fallback_text
+                                    self.telemetry.on_token_emitted(spec_req_id)
+                                    emitted_first = True
+                            if stop_seqs and pending_text:
+                                hit_pairs = [
+                                    (pending_text.find(s), s)
+                                    for s in stop_seqs
+                                    if s in pending_text
+                                ]
+                                if hit_pairs:
+                                    hit_pos, hit_seq = min(hit_pairs, key=lambda pair: pair[0])
+                                    pending_text = pending_text[:hit_pos]
+                                    stopped_by_seq = True
+                                    matched_stop_seq = hit_seq
+                            if pending_text:
+                                yield StreamChunk(text=pending_text)
+
+                        t_e = time.perf_counter()
+                        elapsed = max(1e-9, t_e - t_s)
+                        self.telemetry.on_request_complete(
+                            spec_req_id, completion_tokens=n_comp, now=t_e
+                        )
+                        completed_tel = True
+                        spec_drafted = int(
+                            res.get("drafted_tokens", res.get("spec_drafted", 0)) or 0
+                        ) if isinstance(res, dict) else 0
+                        spec_accepted = int(
+                            res.get("accepted_tokens", res.get("spec_accepted", 0)) or 0
+                        ) if isinstance(res, dict) else 0
+                        if spec_drafted > 0:
+                            self.telemetry.on_spec_step(
+                                drafted=spec_drafted, accepted=spec_accepted
+                            )
+                        kv_ratio = (
+                            float(res.get("kv_compression_ratio", 1.0))
+                            if isinstance(res, dict)
+                            else 1.0
+                        )
+                        finish_reason = (
+                            "stop" if stopped_by_seq else ("length" if n_comp >= max_tokens else "stop")
+                        )
+                        yield StreamChunk(
+                            text="",
+                            finish_reason=finish_reason,
+                            prompt_tokens=prompt_tokens,
+                            completion_tokens=n_comp,
+                            tok_per_sec=(n_comp / elapsed) if n_comp else 0.0,
+                            kv_compression_ratio=kv_ratio,
+                            stop_sequence=matched_stop_seq,
+                        )
+                    finally:
+                        stop_ev.set()
+                        worker.join(timeout=5.0)
+                        if not completed_tel:
+                            self.telemetry.on_request_complete(
+                                spec_req_id, completion_tokens=streamed_toks
+                            )
+                    return
+
                 try:
                     res = self.step_backend.generate(input_ids, **gen_kw)
                 except Exception:

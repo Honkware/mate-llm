@@ -173,3 +173,87 @@ def test_collect_hessians_deduplicates_shared_inputs():
     expected = (x_all.T @ x_all) / x_all.shape[0]
     assert torch.allclose(hs["q_proj"], expected, atol=1e-5, rtol=1e-5)
 
+
+def test_register_fwht_matches_exact_hadamard_across_block_sizes():
+    from mate._hadamard import _hadamard_matrix
+
+    rng = np.random.default_rng(123)
+    lib = get_lib()
+    for block_size in (2, 4, 8, 16, 32, 64, 128, 256):
+        cols = max(block_size * 2, 256)
+        x = np.ascontiguousarray(rng.standard_normal((8, cols)), dtype=np.float32)
+        y = x.copy()
+        lib.mate_fwht_rows(np_ptr(y), 8, cols, block_size)
+
+        h = np.asarray(_hadamard_matrix(block_size), dtype=np.float32)
+        ref = (x.reshape(-1, block_size) @ h).reshape(x.shape)
+        max_err = float(np.max(np.abs(y - ref)))
+        assert max_err < 1e-5, f"FWHT mismatch at B={block_size}: max_err={max_err}"
+
+    for block_size in (64, 128, 256):
+        x = np.ascontiguousarray(rng.standard_normal((4, 512)), dtype=np.float32)
+        signs = rng.choice(np.array([-1, 1], dtype=np.int8), size=512)
+        rot = np.empty_like(x)
+        rec = np.empty_like(x)
+        lib.mate_signed_fwht_rows(np_ptr(x), np_ptr(signs), np_ptr(rot), 4, 512, block_size, 0)
+        lib.mate_signed_fwht_rows(np_ptr(rot), np_ptr(signs), np_ptr(rec), 4, 512, block_size, 1)
+        assert float(np.max(np.abs(rec - x))) < 1e-5
+
+
+def test_ih4_cpu_gemv_large_in_k_pool_matches_1t():
+    from mate._bridge import (
+        build_ih4_u7_luts,
+        cpu_fwht_quant_i16_xsum,
+        cpu_pool_create,
+        cpu_pool_destroy,
+        ih4_cpu_gemv_r8,
+        ih4_cpu_gemv_u7,
+        repack_cptc_r8,
+        repack_cptc_u7_rows,
+    )
+    from mate.cptc import IH4_DP4A_A0, IH4_DP4A_A1, IH4_DP4A_INV_SCALE
+
+    rng = np.random.default_rng(321)
+    out_n, in_k, sub_dim, bits, depth = 32, 18944, 128, 3, 10
+    n_blocks = out_n // (256 // sub_dim)
+    n_groups = in_k // sub_dim
+    packed_w = rng.integers(0, 256, size=(n_blocks, n_groups, 32 * bits), dtype=np.uint8)
+    ts = rng.uniform(0.01, 0.05, size=(n_blocks, n_groups)).astype(np.float32)
+    signs = rng.choice(np.array([-1, 1], dtype=np.int8), size=in_k)
+    r8 = repack_cptc_r8(packed_w, n_blocks, n_groups, bits, depth)
+    u7 = repack_cptc_u7_rows(packed_w, n_blocks, n_groups, bits, depth)
+    luts = build_ih4_u7_luts(IH4_DP4A_A0, IH4_DP4A_A1)
+
+    pool = cpu_pool_create(2)
+    try:
+        for batch_m in (1, 4):
+            x = rng.standard_normal((batch_m, in_k)).astype(np.float32)
+            x_i16, x_sc, x_sum = cpu_fwht_quant_i16_xsum(x, signs, subspace_dim=sub_dim)
+
+            y_r8_1t = ih4_cpu_gemv_r8(
+                r8, ts, x_i16, x_sc, x_sum, out_n, in_k, bits, depth,
+                a0=IH4_DP4A_A0, a1=IH4_DP4A_A1, inv_scale=IH4_DP4A_INV_SCALE,
+                subspace_dim=sub_dim, pool_ptr=0, num_threads=1,
+            )
+            y_r8_2t = ih4_cpu_gemv_r8(
+                r8, ts, x_i16, x_sc, x_sum, out_n, in_k, bits, depth,
+                a0=IH4_DP4A_A0, a1=IH4_DP4A_A1, inv_scale=IH4_DP4A_INV_SCALE,
+                subspace_dim=sub_dim, pool_ptr=pool,
+            )
+            np.testing.assert_array_equal(y_r8_1t, y_r8_2t)
+
+            y_u7_1t = ih4_cpu_gemv_u7(
+                u7, ts, x_i16, x_sc, x_sum, out_n, in_k, bits, depth,
+                a0=IH4_DP4A_A0, a1=IH4_DP4A_A1, inv_scale=IH4_DP4A_INV_SCALE,
+                subspace_dim=sub_dim, pool_ptr=0, num_threads=1, luts=luts,
+            )
+            y_u7_2t = ih4_cpu_gemv_u7(
+                u7, ts, x_i16, x_sc, x_sum, out_n, in_k, bits, depth,
+                a0=IH4_DP4A_A0, a1=IH4_DP4A_A1, inv_scale=IH4_DP4A_INV_SCALE,
+                subspace_dim=sub_dim, pool_ptr=pool, luts=luts,
+            )
+            np.testing.assert_array_equal(y_u7_1t, y_u7_2t)
+    finally:
+        cpu_pool_destroy(pool)
+
+

@@ -1129,7 +1129,8 @@ class NGQ2SlabWriter:
         *,
         trellis_depth: int = 8,
         alignment: int = NGQ2_ALIGNMENT,
-        chunk_rows: int = 2048,
+        chunk_rows: int = 32768,
+        encode_device: torch.device | str | None = None,
     ) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -1137,6 +1138,14 @@ class NGQ2SlabWriter:
         self.alignment = int(alignment)
         self.chunk_rows = max(1, int(chunk_rows))
         self.codec = CPTCTQIRCodec(bits=2, trellis_depth=self.trellis_depth)
+        if encode_device is None:
+            self._encode_device = (
+                torch.device("cuda")
+                if (torch.cuda.is_available() and self.codec.can_use_gpu_op())
+                else torch.device("cpu")
+            )
+        else:
+            self._encode_device = torch.device(encode_device)
         self.entries: list[NGQ2TableEntry] = []
         self._fp = self.path.open("wb")
         self._closed = False
@@ -1179,29 +1188,60 @@ class NGQ2SlabWriter:
         if aligned_start > cur:
             self._fp.write(b"\x00" * (aligned_start - cur))
 
+        use_gpu = self._encode_device.type == "cuda" and self.codec.can_use_gpu_op()
         payload_bytes = 0
         for r0 in range(0, rows, self.chunk_rows):
             r1 = min(rows, r0 + self.chunk_rows)
             n_r = r1 - r0
-            chunk = table[r0:r1].detach().to(device="cpu", dtype=torch.float32).numpy()
-            if padded_dim > dim:
-                chunk = np.pad(chunk, ((0, 0), (0, padded_dim - dim)), mode="constant")
-            row_rms = np.sqrt(np.mean(chunk * chunk, axis=1, keepdims=True)).astype(np.float32)
-            row_rms = np.where(row_rms > np.float32(1e-8), row_rms, np.float32(1.0))
-            row_scales_f16 = row_rms.reshape(n_r).astype("<f2")
-            row_scales_f32 = row_scales_f16.astype(np.float32)[:, None]
-            normed = np.ascontiguousarray(chunk / np.maximum(row_scales_f32, np.float32(1e-8)), dtype=np.float32)
+            if use_gpu:
+                chunk_t = table[r0:r1].detach().to(device=self._encode_device, dtype=torch.float32)
+                if padded_dim > dim:
+                    chunk_t = torch.nn.functional.pad(chunk_t, (0, padded_dim - dim))
+                row_rms_t = torch.sqrt(torch.mean(chunk_t * chunk_t, dim=1, keepdim=True))
+                row_rms_t = torch.where(row_rms_t > 1e-8, row_rms_t, torch.ones_like(row_rms_t))
+                row_scales_f16_t = row_rms_t.squeeze(1).to(torch.float16)
+                row_scales_f32_t = row_scales_f16_t.to(torch.float32).unsqueeze(1).clamp(min=1e-8)
+                normed_t = (chunk_t / row_scales_f32_t).contiguous()
 
-            tiles = normed.reshape(n_r * tiles_per_row, TILE_LEN)
-            packed, tile_scales = self.codec.encode_tiles(tiles)
-            tile_scales_f16 = np.ascontiguousarray(tile_scales.reshape(n_r, tiles_per_row), dtype="<f2")
-            packed_rows = np.ascontiguousarray(packed.reshape(n_r, tiles_per_row * 64), dtype=np.uint8)
+                tiles_t = normed_t.view(n_r * tiles_per_row, TILE_LEN)
+                packed_t, tile_scales_t = self.codec.encode_tiles_gpu(tiles_t)
+                tile_scales_f16_t = tile_scales_t.view(n_r, tiles_per_row).to(torch.float16)
+                packed_rows_t = packed_t.view(n_r, tiles_per_row * 64).to(torch.uint8)
 
-            # Interleave per-row [row_scale_f16 (2B) | tile_scales_f16 (2*T B) | packed_2b (64*T B)]
-            # so a single contiguous read fetches any row directly.
-            rs_bytes = row_scales_f16.view(np.uint8).reshape(n_r, 2)
-            ts_bytes = tile_scales_f16.view(np.uint8).reshape(n_r, tiles_per_row * 2)
-            row_slab = np.ascontiguousarray(np.concatenate([rs_bytes, ts_bytes, packed_rows], axis=1))
+                if sys.byteorder == "little":
+                    rs_u8 = row_scales_f16_t.contiguous().view(torch.uint8).view(n_r, 2)
+                    ts_u8 = tile_scales_f16_t.contiguous().view(torch.uint8).view(n_r, tiles_per_row * 2)
+                    row_slab = torch.cat([rs_u8, ts_u8, packed_rows_t], dim=1).contiguous().cpu().numpy()
+                else:
+                    row_scales_f16 = row_scales_f16_t.cpu().numpy().astype("<f2", copy=False)
+                    tile_scales_f16 = tile_scales_f16_t.cpu().numpy().astype("<f2", copy=False)
+                    packed_rows = packed_rows_t.cpu().numpy()
+                    rs_bytes = row_scales_f16.view(np.uint8).reshape(n_r, 2)
+                    ts_bytes = tile_scales_f16.view(np.uint8).reshape(n_r, tiles_per_row * 2)
+                    row_slab = np.ascontiguousarray(np.concatenate([rs_bytes, ts_bytes, packed_rows], axis=1))
+                del chunk_t, row_rms_t, row_scales_f16_t, row_scales_f32_t, normed_t, tiles_t
+                del packed_t, tile_scales_t, tile_scales_f16_t, packed_rows_t
+            else:
+                chunk = table[r0:r1].detach().to(device="cpu", dtype=torch.float32).numpy()
+                if padded_dim > dim:
+                    chunk = np.pad(chunk, ((0, 0), (0, padded_dim - dim)), mode="constant")
+                row_rms = np.sqrt(np.mean(chunk * chunk, axis=1, keepdims=True)).astype(np.float32)
+                row_rms = np.where(row_rms > np.float32(1e-8), row_rms, np.float32(1.0))
+                row_scales_f16 = row_rms.reshape(n_r).astype("<f2")
+                row_scales_f32 = row_scales_f16.astype(np.float32)[:, None]
+                normed = np.ascontiguousarray(chunk / np.maximum(row_scales_f32, np.float32(1e-8)), dtype=np.float32)
+
+                tiles = normed.reshape(n_r * tiles_per_row, TILE_LEN)
+                packed, tile_scales = self.codec.encode_tiles(tiles)
+                tile_scales_f16 = np.ascontiguousarray(tile_scales.reshape(n_r, tiles_per_row), dtype="<f2")
+                packed_rows = np.ascontiguousarray(packed.reshape(n_r, tiles_per_row * 64), dtype=np.uint8)
+
+                # Interleave per-row [row_scale_f16 (2B) | tile_scales_f16 (2*T B) | packed_2b (64*T B)]
+                # so a single contiguous read fetches any row directly.
+                rs_bytes = row_scales_f16.view(np.uint8).reshape(n_r, 2)
+                ts_bytes = tile_scales_f16.view(np.uint8).reshape(n_r, tiles_per_row * 2)
+                row_slab = np.ascontiguousarray(np.concatenate([rs_bytes, ts_bytes, packed_rows], axis=1))
+
             raw = row_slab.tobytes()
             self._fp.write(raw)
             payload_bytes += len(raw)
@@ -2183,6 +2223,7 @@ def stream_quantize_hf_repo(
                         ngq2_writer = NGQ2SlabWriter(
                             out_root / "engram.ngq2",
                             trellis_depth=min(8, eff_depth),
+                            encode_device=qdev,
                         )
                     original_bytes += tensor.numel() * 2
                     ngq2_writer.add_table(key, tensor)
@@ -2449,9 +2490,15 @@ def stream_quantize_hf_repo(
             if _evict_shard_file(shard_path, is_remote=is_remote):
                 shards_deleted += 1
 
-        gc.collect()
+        if (shards_processed % 16) == 0:
+            gc.collect()
         if qdev.type == "cuda":
-            torch.cuda.empty_cache()
+            try:
+                free_b, total_b = torch.cuda.mem_get_info(qdev)
+                if total_b > 0 and (float(free_b) / float(total_b)) < 0.15:
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
     # Flush any partial routed experts remaining across shards.
     for l_idx, e_idx in sorted(list(pending_experts.keys())):

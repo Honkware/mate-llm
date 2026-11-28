@@ -2233,11 +2233,10 @@ class BilinearPathSelector(nn.Module):
 
         seq_len, v_out = int(lg.shape[0]), int(lg.shape[1])
         k = min(self.top_k, v_out)
-        lg_f32 = lg.to(dtype=torch.float32)
-        if not torch.isfinite(lg_f32).all():
-            lg_f32 = torch.nan_to_num(lg_f32, nan=-1e9, posinf=1e4, neginf=-1e9)
-        unary = F.log_softmax(lg_f32, dim=-1)
-        top_unary, top_local = torch.topk(unary, k=k, dim=-1, largest=True, sorted=True)
+        lg_f32 = torch.nan_to_num(lg.to(dtype=torch.float32), nan=-1e9, posinf=1e4, neginf=-1e9)
+        top_logits, top_local = torch.topk(lg_f32, k=k, dim=-1, largest=True, sorted=True)
+        lse = torch.logsumexp(lg_f32, dim=-1, keepdim=True)
+        top_unary = top_logits - lse
 
         if candidate_vocab_ids is not None:
             top_ids = candidate_vocab_ids.to(device=top_local.device, dtype=torch.long)[top_local]
@@ -2253,19 +2252,17 @@ class BilinearPathSelector(nn.Module):
         b_ids = top_ids[1:].to(device=dev)
         a_emb = self.proj_a(a_ids).to(dtype=torch.float32)  # [L-1, K, r]
         b_emb = self.proj_b(b_ids).to(dtype=torch.float32)  # [L-1, K, r]
-        h_in = hs[1:].to(device=dev, dtype=torch.float32)
-        if not torch.isfinite(h_in).all():
-            h_in = torch.nan_to_num(h_in, nan=0.0, posinf=1e4, neginf=-1e4)
-        h_w = self.proj_h.weight.to(device=dev, dtype=torch.float32)
-        h_b = self.proj_h.bias.to(device=dev, dtype=torch.float32) if self.proj_h.bias is not None else None
-        h_emb = F.linear(h_in, h_w, h_b).unsqueeze(1)  # [L-1, 1, r]
+        h_w = self.proj_h.weight
+        h_in = torch.nan_to_num(
+            hs[1:].to(device=dev, dtype=h_w.dtype), nan=0.0, posinf=1e4, neginf=-1e4
+        )
+        h_emb = F.linear(h_in, h_w, self.proj_h.bias).to(dtype=torch.float32).unsqueeze(1)  # [L-1, 1, r]
 
         bilinear = torch.matmul(a_emb * h_emb, b_emb.transpose(-1, -2)).to(device=lg.device, dtype=torch.float32)  # [L-1, K, K]
-        if not torch.isfinite(bilinear).all():
-            bilinear = torch.nan_to_num(bilinear, nan=0.0, posinf=1e4, neginf=-1e4)
-        pair_scores = top_unary[1:].unsqueeze(1) + bilinear
-        if not torch.isfinite(pair_scores).all():
-            pair_scores = torch.nan_to_num(pair_scores, nan=-1e9, posinf=1e4, neginf=-1e9)
+        bilinear = torch.nan_to_num(bilinear, nan=0.0, posinf=1e4, neginf=-1e4)
+        pair_scores = torch.nan_to_num(
+            top_unary[1:].unsqueeze(1) + bilinear, nan=-1e9, posinf=1e4, neginf=-1e9
+        )
         return top_ids, top_unary, pair_scores
 
     def _compute_init_scores(
@@ -2280,22 +2277,18 @@ class BilinearPathSelector(nn.Module):
         if anchor_id is not None and 0 <= int(anchor_id) < self.vocab_size:
             dev = self.proj_a.weight.device
             a0 = self.proj_a(torch.tensor([int(anchor_id)], dtype=torch.long, device=dev)).to(torch.float32)
-            h0_in = hs[:1].to(device=dev, dtype=torch.float32)
-            if not torch.isfinite(h0_in).all():
-                h0_in = torch.nan_to_num(h0_in, nan=0.0, posinf=1e4, neginf=-1e4)
-            h_w = self.proj_h.weight.to(device=dev, dtype=torch.float32)
-            h_b = self.proj_h.bias.to(device=dev, dtype=torch.float32) if self.proj_h.bias is not None else None
-            h0 = F.linear(h0_in, h_w, h_b)
+            h_w = self.proj_h.weight
+            h0_in = torch.nan_to_num(
+                hs[:1].to(device=dev, dtype=h_w.dtype), nan=0.0, posinf=1e4, neginf=-1e4
+            )
+            h0 = F.linear(h0_in, h_w, self.proj_h.bias).to(dtype=torch.float32)
             b0 = self.proj_b(top_ids[0].to(device=dev)).to(torch.float32)
             anc_bonus = torch.matmul(a0 * h0, b0.transpose(-1, -2)).squeeze(0).to(
                 device=init_scores.device, dtype=torch.float32
             )
-            if not torch.isfinite(anc_bonus).all():
-                anc_bonus = torch.nan_to_num(anc_bonus, nan=0.0, posinf=1e4, neginf=-1e4)
+            anc_bonus = torch.nan_to_num(anc_bonus, nan=0.0, posinf=1e4, neginf=-1e4)
             init_scores = init_scores + anc_bonus
-        if not torch.isfinite(init_scores).all():
-            init_scores = torch.nan_to_num(init_scores, nan=-1e9, posinf=1e4, neginf=-1e9)
-        return init_scores
+        return torch.nan_to_num(init_scores, nan=-1e9, posinf=1e4, neginf=-1e9)
 
     def select(
         self,
@@ -2807,14 +2800,9 @@ class DFlash2DraftBlock(nn.Module):
         else:
             k_all, v_all = k_blk, v_blk
 
-        if self.num_heads != self.num_kv_heads:
-            rep = self.num_heads // self.num_kv_heads
-            k_att = k_all.repeat_interleave(rep, dim=1)
-            v_att = v_all.repeat_interleave(rep, dim=1)
-        else:
-            k_att, v_att = k_all, v_all
-
-        attn_out = F.scaled_dot_product_attention(q, k_att, v_att, is_causal=False)
+        attn_out = F.scaled_dot_product_attention(
+            q, k_all, v_all, is_causal=False, enable_gqa=(self.num_heads != self.num_kv_heads)
+        )
         attn_merged = attn_out.transpose(1, 2).contiguous().view(b, s, self.num_heads * self.head_dim)
         x = x + self.o_proj(attn_merged).to(dtype=x.dtype)
         x = self.conv_post_attn(x, anchor_state=anchor_state)
@@ -2826,6 +2814,51 @@ class DFlash2DraftBlock(nn.Module):
         x = x + mlp_out
         x = self.conv_post_mlp(x, anchor_state=anchor_state)
         return x
+
+
+def _project_shared_lm_head(
+    head: nn.Module | torch.Tensor | None,
+    draft_h: torch.Tensor,
+    valid_vocab_size: int | None,
+) -> torch.Tensor:
+    """Project draft hidden states [K, H] through a shared lm_head with fused FWHT-i8 on CUDA TrellisLinear."""
+    assert head is not None
+    if isinstance(head, torch.Tensor):
+        w = head.to(device=draft_h.device)
+        logits = F.linear(draft_h.to(dtype=w.dtype), w)
+        return _mask_padding_logits(logits, valid_vocab_size)
+    if (
+        draft_h.is_cuda
+        and hasattr(head, "forward_from_rotated_i8")
+        and hasattr(head, "uses_dp4a_i8")
+        and hasattr(head, "signs_in")
+        and hasattr(head, "padded_in")
+        and hasattr(head, "subspace_dim")
+        and head.uses_dp4a_i8(draft_h.dtype)
+        and int(head.subspace_dim) in (64, 128)
+        and head.signs_in.device == draft_h.device
+    ):
+        from . import cuda_ext
+
+        if cuda_ext.is_available():
+            inp_2d = draft_h.reshape(-1, draft_h.shape[-1]).contiguous()
+            m_k, h_dim = int(inp_2d.shape[0]), int(inp_2d.shape[1])
+            if int(head.padded_in) >= h_dim:
+                x_i8, x_sc = cuda_ext.bhsd_to_fwht_i8(
+                    inp_2d.view(1, 1, m_k, h_dim),
+                    head.signs_in,
+                    int(head.padded_in),
+                    int(head.subspace_dim),
+                )
+                logits = head.forward_from_rotated_i8(
+                    x_i8.squeeze(0), x_sc.squeeze(0), out_dtype=draft_h.dtype
+                )
+                return _mask_padding_logits(logits, valid_vocab_size)
+    head_dev = _infer_model_device(head)
+    w = getattr(head, "weight", None)
+    inp = draft_h.to(device=head_dev, dtype=w.dtype if isinstance(w, torch.Tensor) else draft_h.dtype)
+    logits = head(inp).to(device=draft_h.device)
+    return _mask_padding_logits(logits, valid_vocab_size)
 
 
 class DFlash2Drafter(nn.Module):
@@ -3087,18 +3120,7 @@ class DFlash2Drafter(nn.Module):
         if self.fr_spec_head is not None:
             sub_logits, top_ids = self.fr_spec_head.draft_logits(draft_h)
             return sub_logits, top_ids
-
-        head = self.lm_head
-        assert head is not None
-        if isinstance(head, torch.Tensor):
-            w = head.to(device=draft_h.device)
-            logits = F.linear(draft_h.to(dtype=w.dtype), w)
-        else:
-            head_dev = _infer_model_device(head)
-            w = getattr(head, "weight", None)
-            inp = draft_h.to(device=head_dev, dtype=w.dtype if isinstance(w, torch.Tensor) else draft_h.dtype)
-            logits = head(inp).to(device=draft_h.device)
-        return _mask_padding_logits(logits, self.config.valid_vocab_size), None
+        return _project_shared_lm_head(self.lm_head, draft_h, self.config.valid_vocab_size), None
 
     def _forward_block(
         self,
@@ -3361,6 +3383,32 @@ class DFlash2Drafter(nn.Module):
         rng: torch.Generator | None = None,
     ) -> tuple[list[int], list[_DraftDistribution]]:
         """Propose draft tokens with _DraftDistribution objects for SpeculativeDecoder."""
+        if temperature <= 0.0:
+            if target_features is not None:
+                self.ingest_target_features(target_features)
+            draft_k = (self.config.block_size - 1) if k is None else int(k)
+            if draft_k <= 0:
+                self._last_proposed_k = 0
+                return [], []
+            with torch.no_grad():
+                draft_h, logits, top_ids = self._forward_block(last_token_id, draft_k)
+                if use_path_selector and self.path_selector is not None:
+                    sel_ids, _, _ = self.path_selector.select(
+                        logits,
+                        draft_h,
+                        anchor_id=int(last_token_id),
+                        candidate_vocab_ids=top_ids,
+                        mode="dp",
+                    )
+                    draft_ids = [int(t) for t in sel_ids.tolist()]
+                else:
+                    idx = torch.argmax(logits, dim=-1)
+                    mapped = top_ids[idx] if top_ids is not None else idx
+                    draft_ids = [int(t) for t in mapped.tolist()]
+            self._last_proposed_k = draft_k
+            dists = [_DraftDistribution(token_id=tid, prob_of_token=1.0, is_point_mass=True) for tid in draft_ids]
+            return draft_ids, dists
+
         if temperature > 0.0 and use_path_selector and self.path_selector is not None:
             draft_ids, dists, _ = self.propose_markov(
                 anchor_tok=last_token_id,
@@ -7742,17 +7790,7 @@ class DSpineB16Drafter(nn.Module):
     def _project_logits(self, draft_h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
         if self.fr_spec_head is not None:
             return self.fr_spec_head.draft_logits(draft_h)
-        head = self.lm_head
-        assert head is not None
-        if isinstance(head, torch.Tensor):
-            w = head.to(device=draft_h.device)
-            logits = F.linear(draft_h.to(dtype=w.dtype), w)
-        else:
-            head_dev = _infer_model_device(head)
-            w = getattr(head, "weight", None)
-            inp = draft_h.to(device=head_dev, dtype=w.dtype if isinstance(w, torch.Tensor) else draft_h.dtype)
-            logits = head(inp).to(device=draft_h.device)
-        return _mask_padding_logits(logits, self.config.valid_vocab_size), None
+        return _project_shared_lm_head(self.lm_head, draft_h, self.config.valid_vocab_size), None
 
     def _forward_spine(self, anchor_tok: int, draft_k: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         dev = self.final_norm_weight.device
@@ -7761,10 +7799,12 @@ class DSpineB16Drafter(nn.Module):
         masks = self.mask_embedding.to(device=dev, dtype=dtype).expand(1, draft_k, -1)
         x0 = torch.cat([anc_emb, masks], dim=1)
         slot_len = min(int(x0.shape[1]), int(self.spine_pos_embed.shape[1]))
-        spine_base = x0.clone()
-        spine_base[:, :slot_len, :] = spine_base[:, :slot_len, :] + self.spine_pos_embed[:, :slot_len, :].to(
-            device=dev, dtype=dtype
-        )
+        pos_emb = self.spine_pos_embed[:, :slot_len, :].to(device=dev, dtype=dtype)
+        if slot_len == int(x0.shape[1]):
+            spine_base = x0 + pos_emb
+        else:
+            spine_base = x0.clone()
+            spine_base[:, :slot_len, :] = spine_base[:, :slot_len, :] + pos_emb
 
         x = spine_base
         anchor_state = self.feature_sink.last_state()
@@ -7809,9 +7849,10 @@ class DSpineB16Drafter(nn.Module):
                     candidate_vocab_ids=top_ids,
                     mode="dp",
                 )
+                lg_f32 = logits.to(dtype=torch.float32)
+                max_probs = torch.exp(lg_f32.amax(dim=-1) - torch.logsumexp(lg_f32, dim=-1))
                 draft_ids = [int(t) for t in sel_ids.tolist()]
-                probs = F.softmax(logits.to(dtype=torch.float32), dim=-1)
-                confs = [float(probs[i].max().item()) for i in range(draft_k)]
+                confs = [float(c) for c in max_probs.cpu().tolist()]
                 dists = [_DraftDistribution(token_id=tid, prob_of_token=1.0, is_point_mass=True) for tid in draft_ids]
             else:
                 draft_ids, step_q, step_cands, chosen_q, confs = self.path_selector.sample_markov(
@@ -9767,21 +9808,26 @@ def _try_mojo_suffix_propose(history: Sequence[int], max_draft: int) -> tuple[li
     if out.size == 0:
         return [], 0
     draft = [int(t) for t in out.tolist()]
-    # Measure exact matched suffix length for confidence gating.
-    n = len(history)
+    # Measure exact matched suffix length for confidence gating in O(L) C/SIMD.
+    n = int(arr.size)
     max_probe = min(32, n - 1)
     best_match = 0
-    for ml in range(max_probe, 0, -1):
-        suffix = history[n - ml :]
-        limit = n - ml
-        found = False
-        for start in range(limit - 1, -1, -1):
-            if start + ml < n and history[start : start + ml] == suffix and int(history[start + ml]) == draft[0]:
-                found = True
-                break
-        if found:
-            best_match = ml
-            break
+    if max_probe >= 1:
+        first_draft = np.int32(draft[0])
+        last_tok = arr[n - 1]
+        cand_ends = np.flatnonzero((arr[1:] == first_draft) & (arr[:-1] == last_tok)) + 1
+        if cand_ends.size > 0:
+            best_match = 1
+            for ml in range(2, max_probe + 1):
+                valid = cand_ends >= ml
+                if not np.any(valid):
+                    break
+                cand_ends = cand_ends[valid]
+                match_mask = arr[cand_ends - ml] == arr[n - ml]
+                if not np.any(match_mask):
+                    break
+                cand_ends = cand_ends[match_mask]
+                best_match = ml
     return draft, max(1, best_match)
 
 

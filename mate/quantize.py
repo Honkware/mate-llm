@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import functools
 import json
 import math
 import os
@@ -83,17 +84,20 @@ class CPTCTQIRCodec:
 
     def can_use_gpu_op(self) -> bool:
         cb = self.codebook
-        n_surv = 1 << (cb.trellis_depth - cb.bits)
         if not (
             torch.cuda.is_available()
             and self.beam_width == 0
-            and cb.bits <= 4
-            and cb.trellis_depth <= 10
-            and n_surv <= 256
+            and 1 <= cb.bits <= 4
+            and cb.trellis_depth >= cb.bits
         ):
             return False
+        n_surv = 1 << (cb.trellis_depth - cb.bits)
+        if n_surv > 256:
+            return False
         if cuda_ext.is_available():
-            return True
+            return cb.trellis_depth <= 12
+        if cb.trellis_depth > 10:
+            return False
         ops = get_max_gpu_ops()
         return ops is not None and hasattr(ops, "mate_cptc_encode_tiles")
 
@@ -299,6 +303,24 @@ class CPTCTQIRCodec:
             for fut in futs:
                 fut.result()
         return out
+
+
+@functools.lru_cache(maxsize=64)
+def _get_cached_cptc_codec(
+    bits: int = 3,
+    trellis_depth: int = 12,
+    beam_width: int = 0,
+    quantize_lut_to_i8: bool = True,
+    poly_alu: bool = False,
+) -> CPTCTQIRCodec:
+    """Return a shared CPTCTQIRCodec instance to preserve _gpu_sv_cache across calls."""
+    return CPTCTQIRCodec(
+        bits=int(bits),
+        trellis_depth=int(trellis_depth),
+        beam_width=int(beam_width),
+        quantize_lut_to_i8=bool(quantize_lut_to_i8),
+        poly_alu=bool(poly_alu),
+    )
 
 
 def _decode_tiles_ih4_np(
@@ -638,7 +660,7 @@ def diagonal_curvature_viterbi_encode(
     # For large trellis depths (L > 10), encode with standard Viterbi then apply
     # exact closed-form diagonal-curvature scale refinement.
     if depth > 10 or n_surv > 256:
-        codec_tmp = CPTCTQIRCodec(
+        codec_tmp = _get_cached_cptc_codec(
             bits=bits,
             trellis_depth=depth,
             poly_alu=is_ih4_dp4a_lut(codebook.lut_f32),
@@ -1017,7 +1039,7 @@ def quantize_matrix(
     )
     rng = np.random.default_rng(seed)
     signs_in = rng.choice(np.array([-1, 1], dtype=np.int8), size=padded_in)
-    codec = CPTCTQIRCodec(
+    codec = _get_cached_cptc_codec(
         bits=bits, trellis_depth=trellis_depth, beam_width=beam_width, poly_alu=use_poly
     )
 

@@ -768,3 +768,66 @@ def test_hybrid_suffix_to_mtp_fallback_and_tensor_frequencies():
     ):
         assert key in stats_dict
 
+
+def test_try_mojo_suffix_propose_exact_match_len_and_32k_latency(monkeypatch):
+    import time
+    import numpy as np
+    import mate._bridge as bridge_mod
+    from mate.speculative import _try_mojo_suffix_propose
+
+    def _ref_match_len(history: list[int], first_draft: int) -> int:
+        n = len(history)
+        max_probe = min(32, n - 1)
+        best_match = 0
+        for ml in range(max_probe, 0, -1):
+            suffix = history[n - ml :]
+            limit = n - ml
+            found = False
+            for start in range(limit - 1, -1, -1):
+                if start + ml < n and history[start : start + ml] == suffix and int(history[start + ml]) == first_draft:
+                    found = True
+                    break
+            if found:
+                best_match = ml
+                break
+        return max(1, best_match)
+
+    cases = [
+        ([5, 5], [5]),
+        ([1, 2, 3, 4, 9, 2, 3, 4], [9, 2]),
+        ([10, 20, 30, 40, 50, 10, 20, 30], [40]),
+        ([7] * 40, [7, 7]),
+        ([1, 2, 3, 4, 5, 6], [99]),
+    ]
+    for hist, fake_draft in cases:
+        monkeypatch.setattr(
+            bridge_mod,
+            "cpu_suffix_propose",
+            lambda arr, max_draft=4, _d=fake_draft: np.asarray(_d[:max_draft], dtype=np.int32),
+        )
+        res = _try_mojo_suffix_propose(hist, max_draft=4)
+        assert res is not None
+        draft, match_len = res
+        assert draft == fake_draft
+        assert match_len == _ref_match_len(hist, fake_draft[0])
+
+    # 32K context benchmark: vectorized probe must stay well below the old 20-50 ms stall.
+    rng = np.random.default_rng(7)
+    hist_32k = rng.integers(10, 50000, size=32768, dtype=np.int32)
+    pattern = np.arange(100, 112, dtype=np.int32)
+    hist_32k[1000:1012] = pattern
+    hist_32k[1012] = 777
+    hist_32k[-12:] = pattern
+
+    monkeypatch.setattr(
+        bridge_mod,
+        "cpu_suffix_propose",
+        lambda arr, max_draft=4: np.asarray([777, 778], dtype=np.int32),
+    )
+    t0 = time.perf_counter()
+    res_32k = _try_mojo_suffix_propose(hist_32k, max_draft=4)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert res_32k == ([777, 778], 12)
+    assert elapsed_ms < 5.0, f"32K suffix match probe took {elapsed_ms:.2f} ms"
+
+

@@ -18,6 +18,14 @@ comptime INV_SQRT_128 = Float32(0.08838834764831845)
 
 
 @always_inline
+def _prefetch_read[T: AnyType, o: Origin](ptr: Pointer[T, o]):
+    """Issue a temporal L1 read prefetch hint."""
+    llvm_intrinsic["llvm.prefetch", NoneType](
+        ptr.unsafe_bitcast[UInt8](), Int32(0), Int32(3), Int32(1)
+    )
+
+
+@always_inline
 def ih4_pack_mult(a0: UInt16, a1: UInt16) -> UInt32:
     """Pack low/high 16-bit CPTC multipliers into the 32-bit IH4 multiplier."""
     return (UInt32(a1) << 16) | UInt32(a0)
@@ -160,44 +168,55 @@ def _fwht8_reg(v_in: SIMD[DType.float32, 8]) -> SIMD[DType.float32, 8]:
 @always_inline
 def _fwht_unnorm_and_amax[m: MutOrigin](buf: Pointer[Float32, m], block_size: Int) -> Float32:
     """In-place unnormalized FWHT on block_size (power of 2 >= 8), returning max abs value."""
+    if block_size == 8:
+        var v = _fwht8_reg(buf.unsafe_load[width=8](0))
+        buf.unsafe_store[width=8](0, v)
+        return abs(v).reduce_max()
+
+    if block_size == 16:
+        var a0 = _fwht8_reg(buf.unsafe_load[width=8](0))
+        var a1 = _fwht8_reg(buf.unsafe_load[width=8](8))
+        var u = a0 + a1
+        var v = a0 - a1
+        buf.unsafe_store[width=8](0, u)
+        buf.unsafe_store[width=8](8, v)
+        return max(abs(u), abs(v)).reduce_max()
+
     var i = 0
     while i < block_size:
-        buf.unsafe_store[width=8](i, _fwht8_reg(buf.unsafe_load[width=8](i)))
-        i += 8
+        var a0 = _fwht8_reg(buf.unsafe_load[width=8](i))
+        var a1 = _fwht8_reg(buf.unsafe_load[width=8](i + 8))
+        buf.unsafe_store[width=8](i, a0 + a1)
+        buf.unsafe_store[width=8](i + 8, a0 - a1)
+        i += 16
 
-    var stride = 8
+    var stride = 16
     while stride * 2 < block_size:
         var step = stride * 2
         var base = 0
         while base < block_size:
             var j = 0
             while j < stride:
-                var u = buf.unsafe_load[width=8](base + j)
-                var v = buf.unsafe_load[width=8](base + j + stride)
-                buf.unsafe_store[width=8](base + j, u + v)
-                buf.unsafe_store[width=8](base + j + stride, u - v)
-                j += 8
+                var u = buf.unsafe_load[width=16](base + j)
+                var v = buf.unsafe_load[width=16](base + j + stride)
+                buf.unsafe_store[width=16](base + j, u + v)
+                buf.unsafe_store[width=16](base + j + stride, u - v)
+                j += 16
             base += step
         stride = step
 
     # Fuse abs-max tracking into the final butterfly stage (stride == block_size // 2).
-    var vmax = SIMD[DType.float32, 8](0.0)
-    if stride < block_size:
-        var j = 0
-        while j < stride:
-            var u = buf.unsafe_load[width=8](j)
-            var v = buf.unsafe_load[width=8](j + stride)
-            var a = u + v
-            var b = u - v
-            buf.unsafe_store[width=8](j, a)
-            buf.unsafe_store[width=8](j + stride, b)
-            vmax = max(vmax, max(abs(a), abs(b)))
-            j += 8
-    else:
-        var j = 0
-        while j < block_size:
-            vmax = max(vmax, abs(buf.unsafe_load[width=8](j)))
-            j += 8
+    var vmax = SIMD[DType.float32, 16](0.0)
+    var j = 0
+    while j < stride:
+        var u = buf.unsafe_load[width=16](j)
+        var v = buf.unsafe_load[width=16](j + stride)
+        var a = u + v
+        var b = u - v
+        buf.unsafe_store[width=16](j, a)
+        buf.unsafe_store[width=16](j + stride, b)
+        vmax = max(vmax, max(abs(a), abs(b)))
+        j += 16
 
     return vmax.reduce_max()
 
@@ -544,13 +563,45 @@ def _dot_r8_row_b4[B: Int, M_UNROLL: Int, L_CONST: Int, o_r8: Origin, o_x: Origi
         w_cur = w_nxt
 
 
+@always_inline
+def _pack_x_t_chunk[M_UNROLL: Int, o_x: Origin, m_o: MutOrigin](
+    x_i16: Pointer[Int16, o_x],
+    x_t: Pointer[Int16, m_o],
+    in_k: Int,
+):
+    """Transpose x_i16 [M_UNROLL, in_k] -> x_t [in_k, M_UNROLL]."""
+    for c in range(in_k):
+        comptime for m in range(M_UNROLL):
+            x_t.unsafe_store(c * M_UNROLL + m, x_i16.unsafe_load(m * in_k + c))
+
+
+def _pack_x_t_batched[o_x: Origin, m_o: MutOrigin](
+    x_i16: Pointer[Int16, o_x],
+    x_t_out: Pointer[Int16, m_o],
+    batch_m: Int,
+    in_k: Int,
+):
+    """Pre-transpose x_i16 into {8, 4, 2} M-unroll chunks once before parallel dispatch."""
+    var m = 0
+    while m + 8 <= batch_m:
+        _pack_x_t_chunk[8](x_i16.unsafe_offset(m * in_k), x_t_out.unsafe_offset(m * in_k), in_k)
+        m += 8
+    while m + 4 <= batch_m:
+        _pack_x_t_chunk[4](x_i16.unsafe_offset(m * in_k), x_t_out.unsafe_offset(m * in_k), in_k)
+        m += 4
+    while m + 2 <= batch_m:
+        _pack_x_t_chunk[2](x_i16.unsafe_offset(m * in_k), x_t_out.unsafe_offset(m * in_k), in_k)
+        m += 2
+
+
 def _gemv_r8_core[
     BITS: Int, B: Int, M_UNROLL: Int, L_CONST: Int,
-    o_r8: Origin, o_ts: Origin, o_x: Origin, o_xs: Origin, o_xsum: Origin, m_y: MutOrigin,
+    o_r8: Origin, o_ts: Origin, o_x: Origin, o_xt: Origin, o_xs: Origin, o_xsum: Origin, m_y: MutOrigin,
 ](
     r8_u32: Pointer[UInt32, o_r8],
     tile_scales: Pointer[Float32, o_ts],
     x_i16: Pointer[Int16, o_x],
+    x_t_ptr: Pointer[Int16, o_xt],
     x_scales: Pointer[Float32, o_xs],
     x_sum: Pointer[Int32, o_xsum],
     y_out: Pointer[Float32, m_y],
@@ -568,29 +619,12 @@ def _gemv_r8_core[
     comptime TILE_ROWS = 256 // B
     comptime WORDS_STRIDE = 8 * BITS + 2
     comptime WORDS_PER_ROW = (B * BITS) // 32
-    comptime STACK_XT_CAP = 16384
 
     var v_inv_scale = SIMD[DType.float32, 8](inv_scale)
-    var y_acc = stack_allocation[M_UNROLL * TILE_ROWS * 8, Float32]()
-    var comb_scales = stack_allocation[M_UNROLL * 8, Float32]()
-    var bias_i32 = stack_allocation[M_UNROLL * 8, Int32]()
-    var accs = stack_allocation[M_UNROLL * 8, Int32]()
-
-    # For M_UNROLL > 1, transpose x_i16 [M_UNROLL, in_k] -> [in_k, M_UNROLL] once per thread shard.
-    # Avoid heap allocation completely for M_UNROLL == 1 and common M_UNROLL > 1 shapes.
-    var x_t_stack = stack_allocation[STACK_XT_CAP if M_UNROLL > 1 else 1, Int16]()
-    var x_t_heap = List[Int16]()
-    var x_t_addr = Int(x_t_stack)
-    comptime if M_UNROLL > 1:
-        var need = in_k * M_UNROLL
-        if need > STACK_XT_CAP:
-            x_t_heap = List[Int16](length=need, fill=Int16(0))
-            x_t_addr = Int(x_t_heap.unsafe_ptr())
-        var x_t_mut = Pointer[Int16, MutAnyOrigin](unsafe_from_address=x_t_addr)
-        for c in range(in_k):
-            comptime for m in range(M_UNROLL):
-                x_t_mut.unsafe_store(c * M_UNROLL + m, x_i16.unsafe_load(m * in_k + c))
-    var x_t_ptr = Pointer[Int16, ImmutAnyOrigin](unsafe_from_address=x_t_addr)
+    var y_acc = stack_allocation[M_UNROLL * TILE_ROWS * 8, Float32, alignment=64]()
+    var comb_scales = stack_allocation[M_UNROLL * 8, Float32, alignment=64]()
+    var bias_i32 = stack_allocation[M_UNROLL * 8, Int32, alignment=64]()
+    var accs = stack_allocation[M_UNROLL * 8, Int32, alignment=64]()
 
     for sb in range(sb_start, sb_end):
         var p_base = sb * 8
@@ -598,6 +632,11 @@ def _gemv_r8_core[
             y_acc.unsafe_store[width=8](idx * 8, SIMD[DType.float32, 8](0.0))
 
         for g in range(n_groups):
+            if g + 2 < n_groups:
+                var pf_grp = r8_u32.unsafe_offset((sb * n_groups + g + 2) * WORDS_STRIDE * 8)
+                _prefetch_read(pf_grp)
+                _prefetch_read(pf_grp.unsafe_offset(16))
+
             var sc_vec = SIMD[DType.float32, 8](0.0)
             if p_base + 8 <= n_blocks:
                 comptime for lane in range(8):
@@ -686,11 +725,12 @@ def _gemv_r8_core[
 
 def _dispatch_r8_chunk[
     BITS: Int, B: Int, L_CONST: Int,
-    o_r8: Origin, o_ts: Origin, o_x: Origin, o_xs: Origin, o_xsum: Origin, m_y: MutOrigin,
+    o_r8: Origin, o_ts: Origin, o_x: Origin, o_xt: Origin, o_xs: Origin, o_xsum: Origin, m_y: MutOrigin,
 ](
     r8_u32: Pointer[UInt32, o_r8],
     tile_scales: Pointer[Float32, o_ts],
     x_i16: Pointer[Int16, o_x],
+    x_t: Pointer[Int16, o_xt],
     x_scales: Pointer[Float32, o_xs],
     x_sum: Pointer[Int32, o_xsum],
     y_out: Pointer[Float32, m_y],
@@ -711,6 +751,7 @@ def _dispatch_r8_chunk[
         _gemv_r8_core[BITS, B, 8, L_CONST](
             r8_u32, tile_scales,
             x_i16.unsafe_offset(m * in_k),
+            x_t.unsafe_offset(m * in_k),
             x_scales.unsafe_offset(m * n_groups),
             x_sum.unsafe_offset(m * n_groups),
             y_out.unsafe_offset(m * out_n),
@@ -721,6 +762,7 @@ def _dispatch_r8_chunk[
         _gemv_r8_core[BITS, B, 4, L_CONST](
             r8_u32, tile_scales,
             x_i16.unsafe_offset(m * in_k),
+            x_t.unsafe_offset(m * in_k),
             x_scales.unsafe_offset(m * n_groups),
             x_sum.unsafe_offset(m * n_groups),
             y_out.unsafe_offset(m * out_n),
@@ -731,6 +773,7 @@ def _dispatch_r8_chunk[
         _gemv_r8_core[BITS, B, 2, L_CONST](
             r8_u32, tile_scales,
             x_i16.unsafe_offset(m * in_k),
+            x_t.unsafe_offset(m * in_k),
             x_scales.unsafe_offset(m * n_groups),
             x_sum.unsafe_offset(m * n_groups),
             y_out.unsafe_offset(m * out_n),
@@ -741,11 +784,122 @@ def _dispatch_r8_chunk[
         _gemv_r8_core[BITS, B, 1, L_CONST](
             r8_u32, tile_scales,
             x_i16.unsafe_offset(m * in_k),
+            x_t,
             x_scales.unsafe_offset(m * n_groups),
             x_sum.unsafe_offset(m * n_groups),
             y_out.unsafe_offset(m * out_n),
             out_n, in_k, n_blocks, n_groups, inv_scale, v_mult, v_mask, sb_start, sb_end,
         )
+
+
+def _ih4_cpu_gemv_r8_prepacked[
+    o_r8: Origin, o_ts: Origin, o_x: Origin, o_xt: Origin, o_xs: Origin, o_xsum: Origin, m_y: MutOrigin
+](
+    packed_r8: Pointer[UInt8, o_r8],
+    tile_scales: Pointer[Float32, o_ts],
+    x_i16: Pointer[Int16, o_x],
+    x_t: Pointer[Int16, o_xt],
+    x_scales: Pointer[Float32, o_xs],
+    x_sum: Pointer[Int32, o_xsum],
+    y_out: Pointer[Float32, m_y],
+    batch_m: Int,
+    out_n: Int,
+    in_k: Int,
+    bits: Int,
+    trellis_depth: Int,
+    a0: UInt16,
+    a1: UInt16,
+    inv_scale: Float32,
+    subspace_dim: Int,
+    sb_start: Int,
+    sb_end: Int,
+):
+    """Execute one R8 GEMV super-block range using already-transposed x_t (zero alloc in workers)."""
+    var tile_rows = 256 // subspace_dim
+    var n_groups = in_k // subspace_dim
+    var n_blocks = (out_n + tile_rows - 1) // tile_rows
+    var r8_u32 = packed_r8.unsafe_bitcast[UInt32]()
+    var v_mult = SIMD[DType.uint32, 8](ih4_pack_mult(a0, a1))
+    var v_mask = SIMD[DType.uint32, 8](UInt32((1 << trellis_depth) - 1))
+
+    if subspace_dim == 128:
+        if trellis_depth == 10:
+            if bits == 2:
+                _dispatch_r8_chunk[2, 128, 10](
+                    r8_u32, tile_scales, x_i16, x_t, x_scales, x_sum, y_out,
+                    batch_m, out_n, in_k, n_blocks, n_groups, inv_scale, v_mult, v_mask, sb_start, sb_end,
+                )
+                return
+            if bits == 3:
+                _dispatch_r8_chunk[3, 128, 10](
+                    r8_u32, tile_scales, x_i16, x_t, x_scales, x_sum, y_out,
+                    batch_m, out_n, in_k, n_blocks, n_groups, inv_scale, v_mult, v_mask, sb_start, sb_end,
+                )
+                return
+            if bits == 4:
+                _dispatch_r8_chunk[4, 128, 10](
+                    r8_u32, tile_scales, x_i16, x_t, x_scales, x_sum, y_out,
+                    batch_m, out_n, in_k, n_blocks, n_groups, inv_scale, v_mult, v_mask, sb_start, sb_end,
+                )
+                return
+        else:
+            if bits == 2:
+                _dispatch_r8_chunk[2, 128, 0](
+                    r8_u32, tile_scales, x_i16, x_t, x_scales, x_sum, y_out,
+                    batch_m, out_n, in_k, n_blocks, n_groups, inv_scale, v_mult, v_mask, sb_start, sb_end,
+                )
+                return
+            if bits == 3:
+                _dispatch_r8_chunk[3, 128, 0](
+                    r8_u32, tile_scales, x_i16, x_t, x_scales, x_sum, y_out,
+                    batch_m, out_n, in_k, n_blocks, n_groups, inv_scale, v_mult, v_mask, sb_start, sb_end,
+                )
+                return
+            if bits == 4:
+                _dispatch_r8_chunk[4, 128, 0](
+                    r8_u32, tile_scales, x_i16, x_t, x_scales, x_sum, y_out,
+                    batch_m, out_n, in_k, n_blocks, n_groups, inv_scale, v_mult, v_mask, sb_start, sb_end,
+                )
+                return
+    elif subspace_dim == 64:
+        if trellis_depth == 10:
+            if bits == 2:
+                _dispatch_r8_chunk[2, 64, 10](
+                    r8_u32, tile_scales, x_i16, x_t, x_scales, x_sum, y_out,
+                    batch_m, out_n, in_k, n_blocks, n_groups, inv_scale, v_mult, v_mask, sb_start, sb_end,
+                )
+                return
+            if bits == 3:
+                _dispatch_r8_chunk[3, 64, 10](
+                    r8_u32, tile_scales, x_i16, x_t, x_scales, x_sum, y_out,
+                    batch_m, out_n, in_k, n_blocks, n_groups, inv_scale, v_mult, v_mask, sb_start, sb_end,
+                )
+                return
+            if bits == 4:
+                _dispatch_r8_chunk[4, 64, 10](
+                    r8_u32, tile_scales, x_i16, x_t, x_scales, x_sum, y_out,
+                    batch_m, out_n, in_k, n_blocks, n_groups, inv_scale, v_mult, v_mask, sb_start, sb_end,
+                )
+                return
+        else:
+            if bits == 2:
+                _dispatch_r8_chunk[2, 64, 0](
+                    r8_u32, tile_scales, x_i16, x_t, x_scales, x_sum, y_out,
+                    batch_m, out_n, in_k, n_blocks, n_groups, inv_scale, v_mult, v_mask, sb_start, sb_end,
+                )
+                return
+            if bits == 3:
+                _dispatch_r8_chunk[3, 64, 0](
+                    r8_u32, tile_scales, x_i16, x_t, x_scales, x_sum, y_out,
+                    batch_m, out_n, in_k, n_blocks, n_groups, inv_scale, v_mult, v_mask, sb_start, sb_end,
+                )
+                return
+            if bits == 4:
+                _dispatch_r8_chunk[4, 64, 0](
+                    r8_u32, tile_scales, x_i16, x_t, x_scales, x_sum, y_out,
+                    batch_m, out_n, in_k, n_blocks, n_groups, inv_scale, v_mult, v_mask, sb_start, sb_end,
+                )
+                return
 
 
 def ih4_cpu_gemv_r8_preq[
@@ -775,7 +929,6 @@ def ih4_cpu_gemv_r8_preq[
     Passing row_block_end < 0 processes through the end of the matrix.
     """
     var tile_rows = 256 // subspace_dim
-    var n_groups = in_k // subspace_dim
     var n_blocks = (out_n + tile_rows - 1) // tile_rows
     var n_super = r8_num_row_blocks(n_blocks)
 
@@ -784,88 +937,27 @@ def ih4_cpu_gemv_r8_preq[
     if sb_start >= sb_end or batch_m <= 0:
         return
 
-    var r8_u32 = packed_r8.unsafe_bitcast[UInt32]()
-    var v_mult = SIMD[DType.uint32, 8](ih4_pack_mult(a0, a1))
-    var v_mask = SIMD[DType.uint32, 8](UInt32((1 << trellis_depth) - 1))
+    comptime STACK_XT_CAP = 131072
+    var x_t_stack = stack_allocation[STACK_XT_CAP, Int16, alignment=64]()
+    var x_t_heap = List[Int16]()
+    var x_t_addr = Int(x_i16)
+    if batch_m > 1:
+        var need = batch_m * in_k
+        if need <= STACK_XT_CAP:
+            x_t_addr = Int(x_t_stack)
+        else:
+            x_t_heap = List[Int16](length=need, fill=Int16(0))
+            x_t_addr = Int(x_t_heap.unsafe_ptr())
+        _pack_x_t_batched(
+            x_i16, Pointer[Int16, MutAnyOrigin](unsafe_from_address=x_t_addr), batch_m, in_k
+        )
 
-    if subspace_dim == 128:
-        if trellis_depth == 10:
-            if bits == 2:
-                _dispatch_r8_chunk[2, 128, 10](
-                    r8_u32, tile_scales, x_i16, x_scales, x_sum, y_out,
-                    batch_m, out_n, in_k, n_blocks, n_groups, inv_scale, v_mult, v_mask, sb_start, sb_end,
-                )
-                return
-            if bits == 3:
-                _dispatch_r8_chunk[3, 128, 10](
-                    r8_u32, tile_scales, x_i16, x_scales, x_sum, y_out,
-                    batch_m, out_n, in_k, n_blocks, n_groups, inv_scale, v_mult, v_mask, sb_start, sb_end,
-                )
-                return
-            if bits == 4:
-                _dispatch_r8_chunk[4, 128, 10](
-                    r8_u32, tile_scales, x_i16, x_scales, x_sum, y_out,
-                    batch_m, out_n, in_k, n_blocks, n_groups, inv_scale, v_mult, v_mask, sb_start, sb_end,
-                )
-                return
-        else:
-            if bits == 2:
-                _dispatch_r8_chunk[2, 128, 0](
-                    r8_u32, tile_scales, x_i16, x_scales, x_sum, y_out,
-                    batch_m, out_n, in_k, n_blocks, n_groups, inv_scale, v_mult, v_mask, sb_start, sb_end,
-                )
-                return
-            if bits == 3:
-                _dispatch_r8_chunk[3, 128, 0](
-                    r8_u32, tile_scales, x_i16, x_scales, x_sum, y_out,
-                    batch_m, out_n, in_k, n_blocks, n_groups, inv_scale, v_mult, v_mask, sb_start, sb_end,
-                )
-                return
-            if bits == 4:
-                _dispatch_r8_chunk[4, 128, 0](
-                    r8_u32, tile_scales, x_i16, x_scales, x_sum, y_out,
-                    batch_m, out_n, in_k, n_blocks, n_groups, inv_scale, v_mult, v_mask, sb_start, sb_end,
-                )
-                return
-    elif subspace_dim == 64:
-        if trellis_depth == 10:
-            if bits == 2:
-                _dispatch_r8_chunk[2, 64, 10](
-                    r8_u32, tile_scales, x_i16, x_scales, x_sum, y_out,
-                    batch_m, out_n, in_k, n_blocks, n_groups, inv_scale, v_mult, v_mask, sb_start, sb_end,
-                )
-                return
-            if bits == 3:
-                _dispatch_r8_chunk[3, 64, 10](
-                    r8_u32, tile_scales, x_i16, x_scales, x_sum, y_out,
-                    batch_m, out_n, in_k, n_blocks, n_groups, inv_scale, v_mult, v_mask, sb_start, sb_end,
-                )
-                return
-            if bits == 4:
-                _dispatch_r8_chunk[4, 64, 10](
-                    r8_u32, tile_scales, x_i16, x_scales, x_sum, y_out,
-                    batch_m, out_n, in_k, n_blocks, n_groups, inv_scale, v_mult, v_mask, sb_start, sb_end,
-                )
-                return
-        else:
-            if bits == 2:
-                _dispatch_r8_chunk[2, 64, 0](
-                    r8_u32, tile_scales, x_i16, x_scales, x_sum, y_out,
-                    batch_m, out_n, in_k, n_blocks, n_groups, inv_scale, v_mult, v_mask, sb_start, sb_end,
-                )
-                return
-            if bits == 3:
-                _dispatch_r8_chunk[3, 64, 0](
-                    r8_u32, tile_scales, x_i16, x_scales, x_sum, y_out,
-                    batch_m, out_n, in_k, n_blocks, n_groups, inv_scale, v_mult, v_mask, sb_start, sb_end,
-                )
-                return
-            if bits == 4:
-                _dispatch_r8_chunk[4, 64, 0](
-                    r8_u32, tile_scales, x_i16, x_scales, x_sum, y_out,
-                    batch_m, out_n, in_k, n_blocks, n_groups, inv_scale, v_mult, v_mask, sb_start, sb_end,
-                )
-                return
+    _ih4_cpu_gemv_r8_prepacked(
+        packed_r8, tile_scales, x_i16,
+        Pointer[Int16, ImmutAnyOrigin](unsafe_from_address=x_t_addr),
+        x_scales, x_sum, y_out,
+        batch_m, out_n, in_k, bits, trellis_depth, a0, a1, inv_scale, subspace_dim, sb_start, sb_end,
+    )
 
 
 @fieldwise_init
@@ -873,6 +965,7 @@ struct _R8PoolTask(ParallelRangeTask):
     var packed_r8_addr: Int
     var tile_scales_addr: Int
     var x_i16_addr: Int
+    var x_t_addr: Int
     var x_scales_addr: Int
     var x_sum_addr: Int
     var y_out_addr: Int
@@ -887,10 +980,11 @@ struct _R8PoolTask(ParallelRangeTask):
     var subspace_dim: Int
 
     def run(self, start: Int, end: Int):
-        ih4_cpu_gemv_r8_preq(
+        _ih4_cpu_gemv_r8_prepacked(
             Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=self.packed_r8_addr),
             Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=self.tile_scales_addr),
             Pointer[Int16, ImmutAnyOrigin](unsafe_from_address=self.x_i16_addr),
+            Pointer[Int16, ImmutAnyOrigin](unsafe_from_address=self.x_t_addr),
             Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=self.x_scales_addr),
             Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=self.x_sum_addr),
             Pointer[Float32, MutAnyOrigin](unsafe_from_address=self.y_out_addr),
@@ -942,10 +1036,26 @@ def ih4_cpu_gemv_r8_pool[
         )
         return
 
+    comptime STACK_XT_CAP = 131072
+    var x_t_stack = stack_allocation[STACK_XT_CAP, Int16, alignment=64]()
+    var x_t_heap = List[Int16]()
+    var x_t_addr = Int(x_i16)
+    if batch_m > 1:
+        var need = batch_m * in_k
+        if need <= STACK_XT_CAP:
+            x_t_addr = Int(x_t_stack)
+        else:
+            x_t_heap = List[Int16](length=need, fill=Int16(0))
+            x_t_addr = Int(x_t_heap.unsafe_ptr())
+        _pack_x_t_batched(
+            x_i16, Pointer[Int16, MutAnyOrigin](unsafe_from_address=x_t_addr), batch_m, in_k
+        )
+
     var task = _R8PoolTask(
         Int(packed_r8),
         Int(tile_scales),
         Int(x_i16),
+        x_t_addr,
         Int(x_scales),
         Int(x_sum),
         Int(y_out),
@@ -1029,7 +1139,7 @@ def _ih4_decode_tile_f32_simd[BITS: Int, o_p: Origin, m_out: MutOrigin](
     mult: UInt32,
     comb_scale: Float32,
 ):
-    """Vectorized 8-wide IH4 tile decoder directly to Float32 with zero LUT gathers."""
+    """Vectorized 8/16-wide IH4 tile decoder directly to Float32 with zero LUT gathers."""
     var m_bits = trellis_depth - BITS
     var total_bits = tile_len * BITS
     var total_bytes = (total_bits + 7) >> 3
@@ -1049,6 +1159,45 @@ def _ih4_decode_tile_f32_simd[BITS: Int, o_p: Origin, m_out: MutOrigin](
     var byte_pos = 0
 
     var t = 0
+    comptime if CompilationTarget.has_avx512f() or CompilationTarget.has_vnni():
+        var v_mult16 = SIMD[DType.uint32, 16](mult)
+        var v_scale16 = SIMD[DType.float32, 16](comb_scale)
+        comptime V_BIAS16 = SIMD[DType.float32, 16](IH4_BIAS_F32)
+        while t + 16 <= tile_len:
+            if avail <= 32 and byte_pos + 4 <= total_bytes:
+                var w32_a = UInt64(bitcast[DType.uint32, 1](packed.unsafe_load[width=4](byte_pos)))
+                bitbuf |= w32_a << UInt64(avail)
+                avail += 32
+                byte_pos += 4
+            while avail < need_bits and byte_pos < total_bytes:
+                bitbuf |= UInt64(packed.unsafe_load(byte_pos)) << UInt64(avail)
+                avail += 8
+                byte_pos += 1
+            var lo4_a = (SIMD[DType.uint64, 4](bitbuf) >> SHIFTS_LO).cast[DType.uint32]()
+            var hi4_a = (SIMD[DType.uint64, 4](bitbuf) >> SHIFTS_HI).cast[DType.uint32]()
+            var vq_a = lo4_a.join(hi4_a) & v_mask
+            bitbuf >>= UInt64(STEP_BITS)
+            avail -= STEP_BITS
+
+            if avail <= 32 and byte_pos + 4 <= total_bytes:
+                var w32_b = UInt64(bitcast[DType.uint32, 1](packed.unsafe_load[width=4](byte_pos)))
+                bitbuf |= w32_b << UInt64(avail)
+                avail += 32
+                byte_pos += 4
+            while avail < need_bits and byte_pos < total_bytes:
+                bitbuf |= UInt64(packed.unsafe_load(byte_pos)) << UInt64(avail)
+                avail += 8
+                byte_pos += 1
+            var lo4_b = (SIMD[DType.uint64, 4](bitbuf) >> SHIFTS_LO).cast[DType.uint32]()
+            var hi4_b = (SIMD[DType.uint64, 4](bitbuf) >> SHIFTS_HI).cast[DType.uint32]()
+            var vq_b = lo4_b.join(hi4_b) & v_mask
+            bitbuf >>= UInt64(STEP_BITS)
+            avail -= STEP_BITS
+
+            var s16 = ih4_bytesum_u32[16](vq_a.join(vq_b) * v_mult16)
+            out_buf.unsafe_store[width=16](t, (s16.cast[DType.float32]() - V_BIAS16) * v_scale16)
+            t += 16
+
     while t + 8 <= tile_len:
         if avail <= 32 and byte_pos + 4 <= total_bytes:
             var w32 = UInt64(bitcast[DType.uint32, 1](packed.unsafe_load[width=4](byte_pos)))
@@ -1401,7 +1550,17 @@ def _u7_mac32[M_UNROLL: Int, B: Int, o_x: Origin, m_a: MutOrigin](
     accs: Pointer[Int32, m_a],
 ):
     """Exact non-saturating u7 x i8 32-way dot product across M_UNROLL tokens."""
-    comptime if CompilationTarget.has_avx2():
+    comptime if CompilationTarget.has_vnni():
+        comptime for m in range(M_UNROLL):
+            var xv = x_grp.unsafe_load[width=32](m * B + chunk_off)
+            var cur = accs.unsafe_load[width=8](m * 8)
+            accs.unsafe_store[width=8](
+                m * 8,
+                llvm_intrinsic["llvm.x86.avx512.vpdpbusd.256", SIMD[DType.int32, 8]](
+                    cur, wb, xv
+                ),
+            )
+    elif CompilationTarget.has_avx2():
         comptime ONES_I16 = SIMD[DType.int16, 16](1)
         comptime for m in range(M_UNROLL):
             var xv = x_grp.unsafe_load[width=32](m * B + chunk_off)
@@ -1417,6 +1576,27 @@ def _u7_mac32[M_UNROLL: Int, B: Int, o_x: Origin, m_a: MutOrigin](
             var s0 = prod.slice[8, offset=0]() + prod.slice[8, offset=8]()
             var s1 = prod.slice[8, offset=16]() + prod.slice[8, offset=24]()
             accs.unsafe_store[width=8](m * 8, cur + s0 + s1)
+
+
+@always_inline
+def _u7_mac64_vnni512[M_UNROLL: Int, B: Int, o_x: Origin, m_a: MutOrigin](
+    wb0: SIMD[DType.int8, 32],
+    wb1: SIMD[DType.int8, 32],
+    x_grp: Pointer[Int8, o_x],
+    chunk_off: Int,
+    accs16: Pointer[Int32, m_a],
+):
+    """Exact non-saturating u7 x i8 64-way AVX-512 VNNI dot product across M_UNROLL tokens."""
+    var wb64 = wb0.join(wb1)
+    comptime for m in range(M_UNROLL):
+        var xv64 = x_grp.unsafe_load[width=64](m * B + chunk_off)
+        var cur = accs16.unsafe_load[width=16](m * 16)
+        accs16.unsafe_store[width=16](
+            m * 16,
+            llvm_intrinsic["llvm.x86.avx512.vpdpbusd.512", SIMD[DType.int32, 16]](
+                cur, wb64, xv64
+            ),
+        )
 
 
 @always_inline
@@ -1607,25 +1787,167 @@ def _pack_x_i16_m1_perm[BITS: Int, B: Int, o_x: Origin, m_o: MutOrigin](
                 d.unsafe_store[width=8](24, v3.shuffle[0, 2, 4, 6, 1, 3, 5, 7]())
 
 
+@always_inline
+def _pack_u7_meta_chunk[
+    M_UNROLL: Int, o_xs: Origin, o_xsum: Origin, m_xs: MutOrigin, m_xb: MutOrigin
+](
+    x_scales: Pointer[Float32, o_xs],
+    x_sum: Pointer[Int32, o_xsum],
+    xs_out: Pointer[Float32, m_xs],
+    xb_out: Pointer[Float32, m_xb],
+    n_groups: Int,
+    u7_inv_scale: Float32,
+):
+    """Pre-pack per-group scale and bias vectors into contiguous [n_groups, M_UNROLL]."""
+    for g in range(n_groups):
+        comptime for m in range(M_UNROLL):
+            xs_out.unsafe_store(g * M_UNROLL + m, u7_inv_scale * x_scales.unsafe_load(m * n_groups + g))
+            xb_out.unsafe_store(
+                g * M_UNROLL + m, IH4_U7_BIAS_F32 * Float32(x_sum.unsafe_load(m * n_groups + g))
+            )
+
+
+def _pack_u7_batched[
+    BITS: Int, B: Int,
+    o_x: Origin, o_xs: Origin, o_xsum: Origin,
+    m_x8: MutOrigin, m_x16: MutOrigin, m_xs: MutOrigin, m_xb: MutOrigin,
+](
+    x_i16: Pointer[Int16, o_x],
+    x_scales: Pointer[Float32, o_xs],
+    x_sum: Pointer[Int32, o_xsum],
+    x8_out: Pointer[Int8, m_x8],
+    x16p_out: Pointer[Int16, m_x16],
+    xs_out: Pointer[Float32, m_xs],
+    xb_out: Pointer[Float32, m_xb],
+    batch_m: Int,
+    in_k: Int,
+    n_groups: Int,
+    u7_inv_scale: Float32,
+):
+    """Pre-pack x8/x16p activations and group scale/bias metadata once outside workers."""
+    comptime USE_M1_ALU = CompilationTarget.has_avx2() and (BITS == 3 or BITS == 4)
+    var m = 0
+    while m + 8 <= batch_m:
+        _pack_x_i8_grouped[8, B](
+            x_i16.unsafe_offset(m * in_k), x8_out.unsafe_offset(m * in_k), in_k, n_groups
+        )
+        _pack_u7_meta_chunk[8](
+            x_scales.unsafe_offset(m * n_groups), x_sum.unsafe_offset(m * n_groups),
+            xs_out.unsafe_offset(m * n_groups), xb_out.unsafe_offset(m * n_groups),
+            n_groups, u7_inv_scale,
+        )
+        m += 8
+    while m + 4 <= batch_m:
+        _pack_x_i8_grouped[4, B](
+            x_i16.unsafe_offset(m * in_k), x8_out.unsafe_offset(m * in_k), in_k, n_groups
+        )
+        _pack_u7_meta_chunk[4](
+            x_scales.unsafe_offset(m * n_groups), x_sum.unsafe_offset(m * n_groups),
+            xs_out.unsafe_offset(m * n_groups), xb_out.unsafe_offset(m * n_groups),
+            n_groups, u7_inv_scale,
+        )
+        m += 4
+    while m + 2 <= batch_m:
+        _pack_x_i8_grouped[2, B](
+            x_i16.unsafe_offset(m * in_k), x8_out.unsafe_offset(m * in_k), in_k, n_groups
+        )
+        _pack_u7_meta_chunk[2](
+            x_scales.unsafe_offset(m * n_groups), x_sum.unsafe_offset(m * n_groups),
+            xs_out.unsafe_offset(m * n_groups), xb_out.unsafe_offset(m * n_groups),
+            n_groups, u7_inv_scale,
+        )
+        m += 2
+    if m < batch_m:
+        comptime if USE_M1_ALU:
+            _pack_x_i16_m1_perm[BITS, B](x_i16.unsafe_offset(m * in_k), x16p_out, n_groups)
+        else:
+            _pack_x_i8_grouped[1, B](
+                x_i16.unsafe_offset(m * in_k), x8_out.unsafe_offset(m * in_k), in_k, n_groups
+            )
+        _pack_u7_meta_chunk[1](
+            x_scales.unsafe_offset(m * n_groups), x_sum.unsafe_offset(m * n_groups),
+            xs_out.unsafe_offset(m * n_groups), xb_out.unsafe_offset(m * n_groups),
+            n_groups, u7_inv_scale,
+        )
+
+
+def _pack_u7_inputs_dispatch[
+    o_x: Origin, o_xs: Origin, o_xsum: Origin,
+    m_x8: MutOrigin, m_x16: MutOrigin, m_xs: MutOrigin, m_xb: MutOrigin,
+](
+    x_i16: Pointer[Int16, o_x],
+    x_scales: Pointer[Float32, o_xs],
+    x_sum: Pointer[Int32, o_xsum],
+    x8_out: Pointer[Int8, m_x8],
+    x16p_out: Pointer[Int16, m_x16],
+    xs_out: Pointer[Float32, m_xs],
+    xb_out: Pointer[Float32, m_xb],
+    batch_m: Int,
+    in_k: Int,
+    n_groups: Int,
+    bits: Int,
+    subspace_dim: Int,
+    u7_inv_scale: Float32,
+):
+    """Dispatch runtime (bits, subspace_dim) to specialized U7 input packer."""
+    if subspace_dim == 128:
+        if bits == 2:
+            _pack_u7_batched[2, 128](
+                x_i16, x_scales, x_sum, x8_out, x16p_out, xs_out, xb_out,
+                batch_m, in_k, n_groups, u7_inv_scale,
+            )
+            return
+        if bits == 3:
+            _pack_u7_batched[3, 128](
+                x_i16, x_scales, x_sum, x8_out, x16p_out, xs_out, xb_out,
+                batch_m, in_k, n_groups, u7_inv_scale,
+            )
+            return
+        if bits == 4:
+            _pack_u7_batched[4, 128](
+                x_i16, x_scales, x_sum, x8_out, x16p_out, xs_out, xb_out,
+                batch_m, in_k, n_groups, u7_inv_scale,
+            )
+            return
+    elif subspace_dim == 64:
+        if bits == 2:
+            _pack_u7_batched[2, 64](
+                x_i16, x_scales, x_sum, x8_out, x16p_out, xs_out, xb_out,
+                batch_m, in_k, n_groups, u7_inv_scale,
+            )
+            return
+        if bits == 3:
+            _pack_u7_batched[3, 64](
+                x_i16, x_scales, x_sum, x8_out, x16p_out, xs_out, xb_out,
+                batch_m, in_k, n_groups, u7_inv_scale,
+            )
+            return
+        if bits == 4:
+            _pack_u7_batched[4, 64](
+                x_i16, x_scales, x_sum, x8_out, x16p_out, xs_out, xb_out,
+                batch_m, in_k, n_groups, u7_inv_scale,
+            )
+            return
+
+
 @no_inline
 def _gemv_u7_core[
     BITS: Int, B: Int, M_UNROLL: Int,
-    o_w: Origin, o_ts: Origin, o_x: Origin, o_xs: Origin, o_xsum: Origin,
+    o_w: Origin, o_ts: Origin, o_x8: Origin, o_x16: Origin, o_xs: Origin, o_xb: Origin,
     o_q2: Origin, o_p3: Origin, o_p4: Origin, m_y: MutOrigin,
 ](
     u7_bytes: Pointer[UInt8, o_w],
     tile_scales: Pointer[Float32, o_ts],
-    x_i16: Pointer[Int16, o_x],
-    x_scales: Pointer[Float32, o_xs],
-    x_sum: Pointer[Int32, o_xsum],
+    x8_ptr: Pointer[Int8, o_x8],
+    x16p_ptr: Pointer[Int16, o_x16],
+    xs_ptr: Pointer[Float32, o_xs],
+    xb_ptr: Pointer[Float32, o_xb],
     y_out: Pointer[Float32, m_y],
     quad2_lut: Pointer[UInt32, o_q2],
     pair3_lut: Pointer[UInt16, o_p3],
     pair4_lut: Pointer[UInt16, o_p4],
     out_n: Int,
-    in_k: Int,
     n_groups: Int,
-    u7_inv_scale: Float32,
     v_mult: SIMD[DType.uint32, 8],
     p_start: Int,
     p_end: Int,
@@ -1637,65 +1959,21 @@ def _gemv_u7_core[
     comptime ROW_BYTES = (B * BITS) // 8
     comptime CHUNK_BYTES = 4 * BITS
     comptime USE_M1_ALU = CompilationTarget.has_avx2() and M_UNROLL == 1 and (BITS == 3 or BITS == 4)
-    comptime STACK_X8_CAP = M_UNROLL * 16384
-    comptime STACK_X16_CAP = 16384
-    comptime STACK_META_CAP = M_UNROLL * 256
+    comptime USE_VNNI512 = CompilationTarget.has_vnni() and CompilationTarget.has_avx512f() and not USE_M1_ALU
 
-    var accs = stack_allocation[M_UNROLL * 8, Int32]()
-
-    # Prepare group-local x_i8 (or permuted x_i16 for 3b/4b M=1) once per thread shard.
-    var x8_stack = stack_allocation[1 if USE_M1_ALU else STACK_X8_CAP, Int8]()
-    var x8_heap = List[Int8]()
-    var x8_addr = Int(x8_stack)
-    var x16p_stack = stack_allocation[STACK_X16_CAP if USE_M1_ALU else 1, Int16]()
-    var x16p_heap = List[Int16]()
-    var x16p_addr = Int(x16p_stack)
-
-    comptime if USE_M1_ALU:
-        if in_k > STACK_X16_CAP:
-            x16p_heap = List[Int16](length=in_k, fill=Int16(0))
-            x16p_addr = Int(x16p_heap.unsafe_ptr())
-        var x16p_mut = Pointer[Int16, MutAnyOrigin](unsafe_from_address=x16p_addr)
-        _pack_x_i16_m1_perm[BITS, B](x_i16, x16p_mut, n_groups)
-    else:
-        var need_x8 = M_UNROLL * in_k
-        if need_x8 > STACK_X8_CAP:
-            x8_heap = List[Int8](length=need_x8, fill=Int8(0))
-            x8_addr = Int(x8_heap.unsafe_ptr())
-        var x8_mut = Pointer[Int8, MutAnyOrigin](unsafe_from_address=x8_addr)
-        _pack_x_i8_grouped[M_UNROLL, B](x_i16, x8_mut, in_k, n_groups)
-
-    # Pre-pack per-group x_scales * u7_inv_scale and 63.75 * x_sum into contiguous [n_groups, M_UNROLL].
-    var xs_stack = stack_allocation[STACK_META_CAP, Float32]()
-    var xb_stack = stack_allocation[STACK_META_CAP, Float32]()
-    var xs_heap = List[Float32]()
-    var xb_heap = List[Float32]()
-    var xs_addr = Int(xs_stack)
-    var xb_addr = Int(xb_stack)
-    var need_meta = n_groups * M_UNROLL
-    if need_meta > STACK_META_CAP:
-        xs_heap = List[Float32](length=need_meta, fill=Float32(0.0))
-        xb_heap = List[Float32](length=need_meta, fill=Float32(0.0))
-        xs_addr = Int(xs_heap.unsafe_ptr())
-        xb_addr = Int(xb_heap.unsafe_ptr())
-    var xs_mut = Pointer[Float32, MutAnyOrigin](unsafe_from_address=xs_addr)
-    var xb_mut = Pointer[Float32, MutAnyOrigin](unsafe_from_address=xb_addr)
-    for g in range(n_groups):
-        comptime for m in range(M_UNROLL):
-            xs_mut.unsafe_store(g * M_UNROLL + m, u7_inv_scale * x_scales.unsafe_load(m * n_groups + g))
-            xb_mut.unsafe_store(g * M_UNROLL + m, IH4_U7_BIAS_F32 * Float32(x_sum.unsafe_load(m * n_groups + g)))
-
-    var x8_ptr = Pointer[Int8, ImmutAnyOrigin](unsafe_from_address=x8_addr)
-    var x16p_ptr = Pointer[Int16, ImmutAnyOrigin](unsafe_from_address=x16p_addr)
-    var xs_ptr = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=xs_addr)
-    var xb_ptr = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=xb_addr)
-    var y_acc = stack_allocation[TILE_ROWS * M_UNROLL, Float32]()
+    var accs = stack_allocation[M_UNROLL * 8, Int32, alignment=64]()
+    var accs16 = stack_allocation[M_UNROLL * 16 if USE_VNNI512 else 1, Int32, alignment=64]()
+    var y_acc = stack_allocation[TILE_ROWS * M_UNROLL, Float32, alignment=64]()
 
     for p in range(p_start, p_end):
         comptime for rr in range(TILE_ROWS):
             y_acc.unsafe_store[width=M_UNROLL](rr * M_UNROLL, SIMD[DType.float32, M_UNROLL](0.0))
 
         for g in range(n_groups):
+            if g + 2 < n_groups:
+                var pf_tile = u7_bytes.unsafe_offset((p * n_groups + g + 2) * TILE_BYTES)
+                _prefetch_read(pf_tile)
+
             var ts_v = SIMD[DType.float32, M_UNROLL](tile_scales.unsafe_load(p * n_groups + g))
             var comb_sc = ts_v * xs_ptr.unsafe_load[width=M_UNROLL](g * M_UNROLL)
             var bias_v = xb_ptr.unsafe_load[width=M_UNROLL](g * M_UNROLL)
@@ -1706,22 +1984,46 @@ def _gemv_u7_core[
 
             comptime for rr in range(TILE_ROWS):
                 var row_ptr = tile_ptr.unsafe_offset(rr * ROW_BYTES)
-                comptime for m in range(M_UNROLL):
-                    accs.unsafe_store[width=8](m * 8, SIMD[DType.int32, 8](0))
 
-                for ci in range(N_CHUNKS):
-                    var cp = row_ptr.unsafe_offset(ci * CHUNK_BYTES)
-                    comptime if USE_M1_ALU:
-                        _u7_mac32_m1_alu_i16[BITS](cp, v_mult, x16p_grp, ci * 32, accs)
-                    else:
-                        var wb: SIMD[DType.int8, 32]
+                comptime if USE_VNNI512:
+                    comptime for m in range(M_UNROLL):
+                        accs16.unsafe_store[width=16](m * 16, SIMD[DType.int32, 16](0))
+                    for ci in range(0, N_CHUNKS, 2):
+                        var cp0 = row_ptr.unsafe_offset(ci * CHUNK_BYTES)
+                        var cp1 = row_ptr.unsafe_offset((ci + 1) * CHUNK_BYTES)
+                        var wb0: SIMD[DType.int8, 32]
+                        var wb1: SIMD[DType.int8, 32]
                         comptime if BITS == 2:
-                            wb = _u7_decode32_b2_quad(cp, quad2_lut)
+                            wb0 = _u7_decode32_b2_quad(cp0, quad2_lut)
+                            wb1 = _u7_decode32_b2_quad(cp1, quad2_lut)
                         elif BITS == 3:
-                            wb = _u7_decode32_b3_pair(cp, pair3_lut)
+                            wb0 = _u7_decode32_b3_pair(cp0, pair3_lut)
+                            wb1 = _u7_decode32_b3_pair(cp1, pair3_lut)
                         else:
-                            wb = _u7_decode32_b4_pair(cp, pair4_lut)
-                        _u7_mac32[M_UNROLL, B](wb, x8_grp, ci * 32, accs)
+                            wb0 = _u7_decode32_b4_pair(cp0, pair4_lut)
+                            wb1 = _u7_decode32_b4_pair(cp1, pair4_lut)
+                        _u7_mac64_vnni512[M_UNROLL, B](wb0, wb1, x8_grp, ci * 32, accs16)
+                    comptime for m in range(M_UNROLL):
+                        var v16 = accs16.unsafe_load[width=16](m * 16)
+                        accs.unsafe_store[width=8](
+                            m * 8, v16.slice[8, offset=0]() + v16.slice[8, offset=8]()
+                        )
+                else:
+                    comptime for m in range(M_UNROLL):
+                        accs.unsafe_store[width=8](m * 8, SIMD[DType.int32, 8](0))
+                    for ci in range(N_CHUNKS):
+                        var cp = row_ptr.unsafe_offset(ci * CHUNK_BYTES)
+                        comptime if USE_M1_ALU:
+                            _u7_mac32_m1_alu_i16[BITS](cp, v_mult, x16p_grp, ci * 32, accs)
+                        else:
+                            var wb: SIMD[DType.int8, 32]
+                            comptime if BITS == 2:
+                                wb = _u7_decode32_b2_quad(cp, quad2_lut)
+                            elif BITS == 3:
+                                wb = _u7_decode32_b3_pair(cp, pair3_lut)
+                            else:
+                                wb = _u7_decode32_b4_pair(cp, pair4_lut)
+                            _u7_mac32[M_UNROLL, B](wb, x8_grp, ci * 32, accs)
 
                 var dots_f = SIMD[DType.float32, M_UNROLL](0.0)
                 comptime if M_UNROLL == 8:
@@ -1771,14 +2073,15 @@ def _gemv_u7_core[
 
 def _dispatch_u7_chunk[
     BITS: Int, B: Int,
-    o_w: Origin, o_ts: Origin, o_x: Origin, o_xs: Origin, o_xsum: Origin,
+    o_w: Origin, o_ts: Origin, o_x8: Origin, o_x16: Origin, o_xs: Origin, o_xb: Origin,
     o_q2: Origin, o_p3: Origin, o_p4: Origin, m_y: MutOrigin,
 ](
     u7_bytes: Pointer[UInt8, o_w],
     tile_scales: Pointer[Float32, o_ts],
-    x_i16: Pointer[Int16, o_x],
-    x_scales: Pointer[Float32, o_xs],
-    x_sum: Pointer[Int32, o_xsum],
+    x8_ptr: Pointer[Int8, o_x8],
+    x16p_ptr: Pointer[Int16, o_x16],
+    xs_ptr: Pointer[Float32, o_xs],
+    xb_ptr: Pointer[Float32, o_xb],
     y_out: Pointer[Float32, m_y],
     quad2_lut: Pointer[UInt32, o_q2],
     pair3_lut: Pointer[UInt16, o_p3],
@@ -1787,7 +2090,6 @@ def _dispatch_u7_chunk[
     out_n: Int,
     in_k: Int,
     n_groups: Int,
-    u7_inv_scale: Float32,
     v_mult: SIMD[DType.uint32, 8],
     p_start: Int,
     p_end: Int,
@@ -1797,46 +2099,124 @@ def _dispatch_u7_chunk[
     while m + 8 <= batch_m:
         _gemv_u7_core[BITS, B, 8](
             u7_bytes, tile_scales,
-            x_i16.unsafe_offset(m * in_k),
-            x_scales.unsafe_offset(m * n_groups),
-            x_sum.unsafe_offset(m * n_groups),
+            x8_ptr.unsafe_offset(m * in_k),
+            x16p_ptr,
+            xs_ptr.unsafe_offset(m * n_groups),
+            xb_ptr.unsafe_offset(m * n_groups),
             y_out.unsafe_offset(m * out_n),
             quad2_lut, pair3_lut, pair4_lut,
-            out_n, in_k, n_groups, u7_inv_scale, v_mult, p_start, p_end,
+            out_n, n_groups, v_mult, p_start, p_end,
         )
         m += 8
     while m + 4 <= batch_m:
         _gemv_u7_core[BITS, B, 4](
             u7_bytes, tile_scales,
-            x_i16.unsafe_offset(m * in_k),
-            x_scales.unsafe_offset(m * n_groups),
-            x_sum.unsafe_offset(m * n_groups),
+            x8_ptr.unsafe_offset(m * in_k),
+            x16p_ptr,
+            xs_ptr.unsafe_offset(m * n_groups),
+            xb_ptr.unsafe_offset(m * n_groups),
             y_out.unsafe_offset(m * out_n),
             quad2_lut, pair3_lut, pair4_lut,
-            out_n, in_k, n_groups, u7_inv_scale, v_mult, p_start, p_end,
+            out_n, n_groups, v_mult, p_start, p_end,
         )
         m += 4
     while m + 2 <= batch_m:
         _gemv_u7_core[BITS, B, 2](
             u7_bytes, tile_scales,
-            x_i16.unsafe_offset(m * in_k),
-            x_scales.unsafe_offset(m * n_groups),
-            x_sum.unsafe_offset(m * n_groups),
+            x8_ptr.unsafe_offset(m * in_k),
+            x16p_ptr,
+            xs_ptr.unsafe_offset(m * n_groups),
+            xb_ptr.unsafe_offset(m * n_groups),
             y_out.unsafe_offset(m * out_n),
             quad2_lut, pair3_lut, pair4_lut,
-            out_n, in_k, n_groups, u7_inv_scale, v_mult, p_start, p_end,
+            out_n, n_groups, v_mult, p_start, p_end,
         )
         m += 2
     if m < batch_m:
         _gemv_u7_core[BITS, B, 1](
             u7_bytes, tile_scales,
-            x_i16.unsafe_offset(m * in_k),
-            x_scales.unsafe_offset(m * n_groups),
-            x_sum.unsafe_offset(m * n_groups),
+            x8_ptr.unsafe_offset(m * in_k),
+            x16p_ptr,
+            xs_ptr.unsafe_offset(m * n_groups),
+            xb_ptr.unsafe_offset(m * n_groups),
             y_out.unsafe_offset(m * out_n),
             quad2_lut, pair3_lut, pair4_lut,
-            out_n, in_k, n_groups, u7_inv_scale, v_mult, p_start, p_end,
+            out_n, n_groups, v_mult, p_start, p_end,
         )
+
+
+def _ih4_cpu_gemv_u7_prepacked[
+    o_w: Origin, o_ts: Origin, o_x8: Origin, o_x16: Origin, o_xs: Origin, o_xb: Origin,
+    o_q2: Origin, o_p3: Origin, o_p4: Origin, m_y: MutOrigin,
+](
+    packed_u7: Pointer[UInt8, o_w],
+    tile_scales: Pointer[Float32, o_ts],
+    x8_ptr: Pointer[Int8, o_x8],
+    x16p_ptr: Pointer[Int16, o_x16],
+    xs_ptr: Pointer[Float32, o_xs],
+    xb_ptr: Pointer[Float32, o_xb],
+    y_out: Pointer[Float32, m_y],
+    quad2_lut: Pointer[UInt32, o_q2],
+    pair3_lut: Pointer[UInt16, o_p3],
+    pair4_lut: Pointer[UInt16, o_p4],
+    batch_m: Int,
+    out_n: Int,
+    in_k: Int,
+    bits: Int,
+    a0: UInt16,
+    a1: UInt16,
+    subspace_dim: Int,
+    p_start: Int,
+    p_end: Int,
+):
+    """Execute one U7 GEMV block shard using pre-packed activations and metadata."""
+    var n_groups = in_k // subspace_dim
+    var v_mult = SIMD[DType.uint32, 8](ih4_pack_mult(a0, a1))
+
+    if subspace_dim == 128:
+        if bits == 2:
+            _dispatch_u7_chunk[2, 128](
+                packed_u7, tile_scales, x8_ptr, x16p_ptr, xs_ptr, xb_ptr, y_out,
+                quad2_lut, pair3_lut, pair4_lut,
+                batch_m, out_n, in_k, n_groups, v_mult, p_start, p_end,
+            )
+            return
+        if bits == 3:
+            _dispatch_u7_chunk[3, 128](
+                packed_u7, tile_scales, x8_ptr, x16p_ptr, xs_ptr, xb_ptr, y_out,
+                quad2_lut, pair3_lut, pair4_lut,
+                batch_m, out_n, in_k, n_groups, v_mult, p_start, p_end,
+            )
+            return
+        if bits == 4:
+            _dispatch_u7_chunk[4, 128](
+                packed_u7, tile_scales, x8_ptr, x16p_ptr, xs_ptr, xb_ptr, y_out,
+                quad2_lut, pair3_lut, pair4_lut,
+                batch_m, out_n, in_k, n_groups, v_mult, p_start, p_end,
+            )
+            return
+    elif subspace_dim == 64:
+        if bits == 2:
+            _dispatch_u7_chunk[2, 64](
+                packed_u7, tile_scales, x8_ptr, x16p_ptr, xs_ptr, xb_ptr, y_out,
+                quad2_lut, pair3_lut, pair4_lut,
+                batch_m, out_n, in_k, n_groups, v_mult, p_start, p_end,
+            )
+            return
+        if bits == 3:
+            _dispatch_u7_chunk[3, 64](
+                packed_u7, tile_scales, x8_ptr, x16p_ptr, xs_ptr, xb_ptr, y_out,
+                quad2_lut, pair3_lut, pair4_lut,
+                batch_m, out_n, in_k, n_groups, v_mult, p_start, p_end,
+            )
+            return
+        if bits == 4:
+            _dispatch_u7_chunk[4, 64](
+                packed_u7, tile_scales, x8_ptr, x16p_ptr, xs_ptr, xb_ptr, y_out,
+                quad2_lut, pair3_lut, pair4_lut,
+                batch_m, out_n, in_k, n_groups, v_mult, p_start, p_end,
+            )
+            return
 
 
 def ih4_cpu_gemv_u7_preq[
@@ -1875,61 +2255,68 @@ def ih4_cpu_gemv_u7_preq[
         return
 
     var u7_inv_scale = IH4_U7_SCALE_MUL * inv_scale
-    var v_mult = SIMD[DType.uint32, 8](ih4_pack_mult(a0, a1))
+    comptime STACK_X16_CAP = 32768
+    comptime STACK_X8_CAP = 131072
+    comptime STACK_META_CAP = 2048
 
-    if subspace_dim == 128:
-        if bits == 2:
-            _dispatch_u7_chunk[2, 128](
-                packed_u7, tile_scales, x_i16, x_scales, x_sum, y_out,
-                quad2_lut, pair3_lut, pair4_lut,
-                batch_m, out_n, in_k, n_groups, u7_inv_scale, v_mult, p_start, p_end,
-            )
-            return
-        if bits == 3:
-            _dispatch_u7_chunk[3, 128](
-                packed_u7, tile_scales, x_i16, x_scales, x_sum, y_out,
-                quad2_lut, pair3_lut, pair4_lut,
-                batch_m, out_n, in_k, n_groups, u7_inv_scale, v_mult, p_start, p_end,
-            )
-            return
-        if bits == 4:
-            _dispatch_u7_chunk[4, 128](
-                packed_u7, tile_scales, x_i16, x_scales, x_sum, y_out,
-                quad2_lut, pair3_lut, pair4_lut,
-                batch_m, out_n, in_k, n_groups, u7_inv_scale, v_mult, p_start, p_end,
-            )
-            return
-    elif subspace_dim == 64:
-        if bits == 2:
-            _dispatch_u7_chunk[2, 64](
-                packed_u7, tile_scales, x_i16, x_scales, x_sum, y_out,
-                quad2_lut, pair3_lut, pair4_lut,
-                batch_m, out_n, in_k, n_groups, u7_inv_scale, v_mult, p_start, p_end,
-            )
-            return
-        if bits == 3:
-            _dispatch_u7_chunk[3, 64](
-                packed_u7, tile_scales, x_i16, x_scales, x_sum, y_out,
-                quad2_lut, pair3_lut, pair4_lut,
-                batch_m, out_n, in_k, n_groups, u7_inv_scale, v_mult, p_start, p_end,
-            )
-            return
-        if bits == 4:
-            _dispatch_u7_chunk[4, 64](
-                packed_u7, tile_scales, x_i16, x_scales, x_sum, y_out,
-                quad2_lut, pair3_lut, pair4_lut,
-                batch_m, out_n, in_k, n_groups, u7_inv_scale, v_mult, p_start, p_end,
-            )
-            return
+    var x8_stack = stack_allocation[STACK_X8_CAP + 128, Int8, alignment=64]()
+    var x8_heap = List[Int8]()
+    var x8_addr = Int(x8_stack)
+    var x16p_stack = stack_allocation[STACK_X16_CAP + 64, Int16, alignment=64]()
+    var x16p_heap = List[Int16]()
+    var x16p_addr = Int(x16p_stack)
+    var xs_stack = stack_allocation[STACK_META_CAP + 32, Float32, alignment=64]()
+    var xb_stack = stack_allocation[STACK_META_CAP + 32, Float32, alignment=64]()
+    var xs_heap = List[Float32]()
+    var xb_heap = List[Float32]()
+    var xs_addr = Int(xs_stack)
+    var xb_addr = Int(xb_stack)
+
+    var use_m1_alu = CompilationTarget.has_avx2() and (bits == 3 or bits == 4) and ((batch_m & 1) != 0)
+    var need_x16 = in_k if use_m1_alu else 0
+    var need_x8 = (batch_m - (1 if use_m1_alu else 0)) * in_k
+    var need_meta = batch_m * n_groups
+
+    if need_x16 > STACK_X16_CAP:
+        x16p_heap = List[Int16](length=need_x16, fill=Int16(0))
+        x16p_addr = Int(x16p_heap.unsafe_ptr())
+    if need_x8 > STACK_X8_CAP:
+        x8_heap = List[Int8](length=need_x8, fill=Int8(0))
+        x8_addr = Int(x8_heap.unsafe_ptr())
+    if need_meta > STACK_META_CAP:
+        xs_heap = List[Float32](length=need_meta, fill=Float32(0.0))
+        xb_heap = List[Float32](length=need_meta, fill=Float32(0.0))
+        xs_addr = Int(xs_heap.unsafe_ptr())
+        xb_addr = Int(xb_heap.unsafe_ptr())
+
+    _pack_u7_inputs_dispatch(
+        x_i16, x_scales, x_sum,
+        Pointer[Int8, MutAnyOrigin](unsafe_from_address=x8_addr),
+        Pointer[Int16, MutAnyOrigin](unsafe_from_address=x16p_addr),
+        Pointer[Float32, MutAnyOrigin](unsafe_from_address=xs_addr),
+        Pointer[Float32, MutAnyOrigin](unsafe_from_address=xb_addr),
+        batch_m, in_k, n_groups, bits, subspace_dim, u7_inv_scale,
+    )
+
+    _ih4_cpu_gemv_u7_prepacked(
+        packed_u7, tile_scales,
+        Pointer[Int8, ImmutAnyOrigin](unsafe_from_address=x8_addr),
+        Pointer[Int16, ImmutAnyOrigin](unsafe_from_address=x16p_addr),
+        Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=xs_addr),
+        Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=xb_addr),
+        y_out, quad2_lut, pair3_lut, pair4_lut,
+        batch_m, out_n, in_k, bits, a0, a1, subspace_dim, p_start, p_end,
+    )
 
 
 @fieldwise_init
 struct _U7PoolTask(ParallelRangeTask):
     var packed_u7_addr: Int
     var tile_scales_addr: Int
-    var x_i16_addr: Int
-    var x_scales_addr: Int
-    var x_sum_addr: Int
+    var x8_addr: Int
+    var x16p_addr: Int
+    var xs_addr: Int
+    var xb_addr: Int
     var y_out_addr: Int
     var quad2_lut_addr: Int
     var pair3_lut_addr: Int
@@ -1938,19 +2325,18 @@ struct _U7PoolTask(ParallelRangeTask):
     var out_n: Int
     var in_k: Int
     var bits: Int
-    var trellis_depth: Int
     var a0: UInt16
     var a1: UInt16
-    var inv_scale: Float32
     var subspace_dim: Int
 
     def run(self, start: Int, end: Int):
-        ih4_cpu_gemv_u7_preq(
+        _ih4_cpu_gemv_u7_prepacked(
             Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=self.packed_u7_addr),
             Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=self.tile_scales_addr),
-            Pointer[Int16, ImmutAnyOrigin](unsafe_from_address=self.x_i16_addr),
-            Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=self.x_scales_addr),
-            Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=self.x_sum_addr),
+            Pointer[Int8, ImmutAnyOrigin](unsafe_from_address=self.x8_addr),
+            Pointer[Int16, ImmutAnyOrigin](unsafe_from_address=self.x16p_addr),
+            Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=self.xs_addr),
+            Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=self.xb_addr),
             Pointer[Float32, MutAnyOrigin](unsafe_from_address=self.y_out_addr),
             Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=self.quad2_lut_addr),
             Pointer[UInt16, ImmutAnyOrigin](unsafe_from_address=self.pair3_lut_addr),
@@ -1959,10 +2345,8 @@ struct _U7PoolTask(ParallelRangeTask):
             self.out_n,
             self.in_k,
             self.bits,
-            self.trellis_depth,
             self.a0,
             self.a1,
-            self.inv_scale,
             self.subspace_dim,
             start,
             end,
@@ -1995,7 +2379,7 @@ def ih4_cpu_gemv_u7_pool[
     num_threads: Int = 0,
 ):
     """Multi-threaded u7-LUT IH4 GEMV sharding output tile-blocks across CpuThreadPool."""
-    if batch_m <= 0 or out_n <= 0 or in_k <= 0:
+    if batch_m <= 0 or out_n <= 0 or in_k <= 0 or trellis_depth != 10:
         return
     var tile_rows = 256 // subspace_dim
     var n_blocks = (out_n + tile_rows - 1) // tile_rows
@@ -2007,12 +2391,58 @@ def ih4_cpu_gemv_u7_pool[
         )
         return
 
+    var n_groups = in_k // subspace_dim
+    var u7_inv_scale = IH4_U7_SCALE_MUL * inv_scale
+    comptime STACK_X16_CAP = 32768
+    comptime STACK_X8_CAP = 131072
+    comptime STACK_META_CAP = 2048
+
+    var x8_stack = stack_allocation[STACK_X8_CAP + 128, Int8, alignment=64]()
+    var x8_heap = List[Int8]()
+    var x8_addr = Int(x8_stack)
+    var x16p_stack = stack_allocation[STACK_X16_CAP + 64, Int16, alignment=64]()
+    var x16p_heap = List[Int16]()
+    var x16p_addr = Int(x16p_stack)
+    var xs_stack = stack_allocation[STACK_META_CAP + 32, Float32, alignment=64]()
+    var xb_stack = stack_allocation[STACK_META_CAP + 32, Float32, alignment=64]()
+    var xs_heap = List[Float32]()
+    var xb_heap = List[Float32]()
+    var xs_addr = Int(xs_stack)
+    var xb_addr = Int(xb_stack)
+
+    var use_m1_alu = CompilationTarget.has_avx2() and (bits == 3 or bits == 4) and ((batch_m & 1) != 0)
+    var need_x16 = in_k if use_m1_alu else 0
+    var need_x8 = (batch_m - (1 if use_m1_alu else 0)) * in_k
+    var need_meta = batch_m * n_groups
+
+    if need_x16 > STACK_X16_CAP:
+        x16p_heap = List[Int16](length=need_x16, fill=Int16(0))
+        x16p_addr = Int(x16p_heap.unsafe_ptr())
+    if need_x8 > STACK_X8_CAP:
+        x8_heap = List[Int8](length=need_x8, fill=Int8(0))
+        x8_addr = Int(x8_heap.unsafe_ptr())
+    if need_meta > STACK_META_CAP:
+        xs_heap = List[Float32](length=need_meta, fill=Float32(0.0))
+        xb_heap = List[Float32](length=need_meta, fill=Float32(0.0))
+        xs_addr = Int(xs_heap.unsafe_ptr())
+        xb_addr = Int(xb_heap.unsafe_ptr())
+
+    _pack_u7_inputs_dispatch(
+        x_i16, x_scales, x_sum,
+        Pointer[Int8, MutAnyOrigin](unsafe_from_address=x8_addr),
+        Pointer[Int16, MutAnyOrigin](unsafe_from_address=x16p_addr),
+        Pointer[Float32, MutAnyOrigin](unsafe_from_address=xs_addr),
+        Pointer[Float32, MutAnyOrigin](unsafe_from_address=xb_addr),
+        batch_m, in_k, n_groups, bits, subspace_dim, u7_inv_scale,
+    )
+
     var task = _U7PoolTask(
         Int(packed_u7),
         Int(tile_scales),
-        Int(x_i16),
-        Int(x_scales),
-        Int(x_sum),
+        x8_addr,
+        x16p_addr,
+        xs_addr,
+        xb_addr,
         Int(y_out),
         Int(quad2_lut),
         Int(pair3_lut),
@@ -2021,10 +2451,8 @@ def ih4_cpu_gemv_u7_pool[
         out_n,
         in_k,
         bits,
-        trellis_depth,
         a0,
         a1,
-        inv_scale,
         subspace_dim,
     )
     pool.dispatch_ranges(n_blocks, task, max_threads=num_threads, min_items=4)
