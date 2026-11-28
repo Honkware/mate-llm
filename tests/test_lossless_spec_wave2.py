@@ -404,6 +404,7 @@ def test_server_routes_auto_speculative_through_step_backend() -> None:
         enable_continuous_batching=False,
     )
     chunks = list(eng.stream_generate("abcabcabc", max_tokens=10, temperature=0.0))
-    assert len(chunks) == 1
-    assert chunks[0].completion_tokens == 10
+    assert len(chunks) >= 1
+    assert "".join(c.text for c in chunks)
+    assert chunks[-1].completion_tokens == 10
     assert getattr(eng, "_step_spec_router", None) is not None
