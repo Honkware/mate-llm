@@ -684,6 +684,21 @@ def export_quantized_model(
                 if t.is_floating_point() and t.dtype == torch.float32 and t.numel() >= 1_000_000:
                     t = t.to(torch.bfloat16)
                 extra[pname] = t
+        for bname, buf in model.named_buffers():
+            if buf is None or buf.device.type == "meta":
+                continue
+            if any(bname == p or bname.startswith(p + ".") for p in quantized_prefixes):
+                continue
+            if drop_mtp and any(k in bname.lower() for k in MTP_SKIP_NAMES):
+                continue
+            parent_name, attr = bname.rsplit(".", 1) if "." in bname else ("", bname)
+            parent = model.get_submodule(parent_name) if parent_name else model
+            if attr in getattr(parent, "_non_persistent_buffers_set", ()):
+                continue
+            if "inv_freq" in attr or attr == "attention_scaling":
+                continue
+            if bname not in extra:
+                extra[bname] = buf.detach().cpu()
 
     save_checkpoint(path, qms, extra_tensors=extra)
     return len(qms)
@@ -886,11 +901,14 @@ def load_quantized_model(
         t = extra.get(bname)
         parent_name, attr = bname.rsplit(".", 1) if "." in bname else ("", bname)
         parent = model.get_submodule(parent_name) if parent_name else model
-        parent._buffers[attr] = (
-            t.to(device=target_dev)
-            if t is not None
-            else torch.zeros(buf.shape, dtype=buf.dtype, device=target_dev)
-        )
+        if t is not None:
+            parent._buffers[attr] = t.to(device=target_dev)
+        elif attr == "embed_scale" and hasattr(parent, "scalar_embed_scale"):
+            parent._buffers[attr] = torch.full(
+                buf.shape, float(parent.scalar_embed_scale), dtype=buf.dtype, device=target_dev
+            )
+        else:
+            parent._buffers[attr] = torch.zeros(buf.shape, dtype=buf.dtype, device=target_dev)
 
     tokenizer = AutoTokenizer.from_pretrained(str(local_dir), trust_remote_code=trust_remote_code)
     model.eval()
