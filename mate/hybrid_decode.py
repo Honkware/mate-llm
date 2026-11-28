@@ -491,15 +491,29 @@ def _call_grouped_native_moe(
     if len(pos_names) == 4 and pos_names[3] == "slabs":
         return fn(x_lat, topk_ids, topk_weights, slabs, **opt_kwargs)
 
-    gu_w = _pick_slab_key(slabs, "gate_up_packed", "gate_up_weight", "gate_up_u8", "gate_up_fp8")
-    gu_s = _pick_slab_key(slabs, "gate_up_scales", "gate_up_scale")
-    gu_s2 = _pick_slab_key(
-        slabs, "gate_up_scale2", "gate_up_scale_2", "gate_up_scales2", "gate_up_global_scale"
+    gu_w = _pick_slab_key(
+        slabs, "w13_packed", "w13_fp8", "gate_up_packed", "gate_up_weight", "gate_up_u8", "gate_up_fp8"
     )
-    dn_w = _pick_slab_key(slabs, "down_packed", "down_weight", "down_u8", "down_fp8")
-    dn_s = _pick_slab_key(slabs, "down_scales", "down_scale")
+    gu_s = _pick_slab_key(slabs, "w13_scale", "gate_up_scales", "gate_up_scale")
+    gu_s2 = _pick_slab_key(
+        slabs,
+        "w13_outer_scale",
+        "gate_up_scale2",
+        "gate_up_scale_2",
+        "gate_up_scales2",
+        "gate_up_global_scale",
+    )
+    dn_w = _pick_slab_key(
+        slabs, "w2_packed", "w2_fp8", "down_packed", "down_weight", "down_u8", "down_fp8"
+    )
+    dn_s = _pick_slab_key(slabs, "w2_scale", "down_scales", "down_scale")
     dn_s2 = _pick_slab_key(
-        slabs, "down_scale2", "down_scale_2", "down_scales2", "down_global_scale"
+        slabs,
+        "w2_outer_scale",
+        "down_scale2",
+        "down_scale_2",
+        "down_scales2",
+        "down_global_scale",
     )
 
     if kind == "nvfp4":
