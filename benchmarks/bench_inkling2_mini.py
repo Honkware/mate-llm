@@ -5076,7 +5076,11 @@ def _build_cell_schedule(
             if b.model == MODEL_CANONICAL_NAME
             and b.engine == "MATE"
             and "2" in sections
-            and (not explicit_variant or b.variant.startswith(variant.name))
+            and (
+                not explicit_variant
+                or b.variant.startswith(variant.name)
+                or (variant.name.startswith("Native-") and b.variant.startswith("Native-"))
+            )
         ]
         if "2" in sections and eff_custom_bsz > 0:
             custom_cell = _make_custom_batched_cell(
