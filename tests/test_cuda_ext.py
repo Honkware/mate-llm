@@ -1777,3 +1777,121 @@ def test_cuda_r4kv_skip_o_fwht_parity(head_dim: int, seq_len: int) -> None:
     cos_sim = float(F.cosine_similarity(deq_got.reshape(-1), deq_ref.reshape(-1), dim=0).item())
     assert max_err < 5e-2, f"r4kv skip_o_fwht max_err={max_err} (D={head_dim}, S={seq_len})"
     assert cos_sim > 0.9995, f"r4kv skip_o_fwht cos_sim={cos_sim} (D={head_dim}, S={seq_len})"
+
+
+def test_b2_alu_cptc_bit_exact_cpu() -> None:
+    """Verify bit-exactness of v3_b2_alu 10-bit CPTC unpack and IH4-DP4A across all 1024 states."""
+    import numpy as np
+
+    ih4_mult = 0x165667B1
+
+    def dp4a_u8u8(a: int, b: int, c: int) -> int:
+        total = c
+        for k in range(4):
+            total += ((a >> (8 * k)) & 0xFF) * ((b >> (8 * k)) & 0xFF)
+        return total
+
+    def byte_perm(a: int, b: int, sel: int) -> int:
+        arr = [(a >> (8 * k)) & 0xFF for k in range(4)] + [
+            (b >> (8 * k)) & 0xFF for k in range(4)
+        ]
+        out = 0
+        for k in range(4):
+            out |= arr[(sel >> (4 * k)) & 0x7] << (8 * k)
+        return out
+
+    def funnelshift_r(lo: int, hi: int, shift: int) -> int:
+        shift &= 31
+        if shift == 0:
+            return lo & 0xFFFFFFFF
+        return ((lo >> shift) | ((hi << (32 - shift)) & 0xFFFFFFFF)) & 0xFFFFFFFF
+
+    def bfe(val: int, pos: int, length: int) -> int:
+        return (val >> pos) & ((1 << length) - 1)
+
+    # Check all 1024 CPTC states (L=10): high 16 bits of dp4a(h, 0x40404040, 128) must be 0.
+    alu_u8_tbl = []
+    for q in range(1024):
+        h = (q * ih4_mult) & 0xFFFFFFFF
+        s_sum = sum((h >> (8 * k)) & 0xFF for k in range(4))
+        r = dp4a_u8u8(h, 0x40404040, 128)
+        assert (r >> 16) == 0
+        u8_v = (r >> 8) & 0xFF
+        alu_u8_tbl.append(u8_v)
+        assert abs(2 * (2 * u8_v - 255) - (s_sum - 510)) <= 2
+
+    rng = np.random.default_rng(12345)
+    # Two rows x 4 tiles x 16 uint32 words (64 bytes/tile = 4 uint4s/tile).
+    tiles_u32 = rng.integers(0, 1 << 32, size=(2, 4, 16), dtype=np.uint64).astype(np.uint32)
+    x_i8 = rng.integers(-127, 128, size=(4, 256), dtype=np.int8)
+
+    def ref_tile_states(words16: np.ndarray) -> list[int]:
+        bits512 = 0
+        for wi in range(16):
+            bits512 |= int(words16[wi]) << (32 * wi)
+        states = []
+        for i in range(256):
+            bit_pos = (i * 2 - 8) % 512
+            st = 0
+            for b in range(10):
+                st |= ((bits512 >> ((bit_pos + b) % 512)) & 1) << b
+            states.append(st)
+        return states
+
+    # Single LDG.128 register c01: lanes 0..15 hold row 0, lanes 16..31 hold row 1.
+    c01 = []
+    for row in range(2):
+        for lane16 in range(16):
+            c01.append(
+                tuple(int(tiles_u32[row, lane16 // 4, (lane16 % 4) * 4 + c]) for c in range(4))
+            )
+
+    def dot16_alu(prev_w: int, cur_w: int, x16: np.ndarray) -> tuple[int, list[int]]:
+        win = funnelshift_r(prev_w, cur_w, 24)
+        st = [bfe(win, 2 * k, 10) for k in range(12)] + [
+            bfe(cur_w, 16, 10),
+            bfe(cur_w, 18, 10),
+            bfe(cur_w, 20, 10),
+            (cur_w >> 22) & 0x3FF,
+        ]
+        acc = 0
+        for g in range(4):
+            rs = [
+                dp4a_u8u8((st[4 * g + j] * ih4_mult) & 0xFFFFFFFF, 0x40404040, 128)
+                for j in range(4)
+            ]
+            p01 = byte_perm(rs[0], rs[1], 0x3251)
+            p23 = byte_perm(rs[2], rs[3], 0x3251)
+            pk = (p01 & 0xFFFF) | ((p23 & 0xFFFF) << 16)
+            for j in range(4):
+                acc += ((pk >> (8 * j)) & 0xFF) * int(x16[4 * g + j])
+        return acc, st
+
+    for row in range(2):
+        ref_all = [ref_tile_states(tiles_u32[row, t]) for t in range(4)]
+        lane_off = row * 16
+        for lane in range(32):
+            tile_id = lane >> 3
+            local = lane & 7
+            is_odd = local & 1
+            tb = tile_id * 4
+            src_a = tb + (local >> 1) + lane_off
+            src_w = (src_a if is_odd else (tb + (((local >> 1) + 3) & 3) + lane_off))
+            sx, sy, sz = c01[src_a][0], c01[src_a][1], c01[src_a][2]
+            sw = c01[src_w][3]
+            if is_odd == 0:
+                prev_w, w0, w1 = sw, sx, sy
+            else:
+                prev_w, w0, w1 = sy, sz, sw
+
+            x32 = x_i8[tile_id, local * 32 : (local + 1) * 32]
+            ia_a, st_a = dot16_alu(prev_w, w0, x32[:16])
+            ia_b, st_b = dot16_alu(w0, w1, x32[16:])
+            ia = ia_a + ia_b
+            x_sum = int(np.sum(x32, dtype=np.int64))
+            got = 2 * ((ia << 1) - 255 * x_sum)
+            exp_states = ref_all[tile_id][local * 32 : (local + 1) * 32]
+            assert st_a + st_b == exp_states
+            ref_dot = sum(2 * (2 * alu_u8_tbl[s] - 255) * int(x) for s, x in zip(exp_states, x32))
+            assert got == ref_dot
+

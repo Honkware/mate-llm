@@ -1146,3 +1146,63 @@ def test_generate_max_draft_tokens_auto_expands_for_routed_drafter() -> None:
         prompt, max_new_tokens=24, temperature=0.0, speculative=spec_override, max_draft_tokens=4
     )
     assert spec_override.seen_max_k[0] == 4
+
+
+def test_verify_stochastic_prefix_parity() -> None:
+    from mate.fast_decode import _verify_stochastic_prefix
+
+    torch.manual_seed(77)
+    vocab = 32
+    k = 4
+
+    # All-accepted: target puts 100% probability mass on the draft tokens.
+    logits_all = torch.full((k + 1, vocab), -100.0)
+    draft = torch.tensor([3, 11, 7, 19], dtype=torch.long)
+    for i, tok in enumerate(draft.tolist()):
+        logits_all[i, tok] = 20.0
+    logits_all[k, 25] = 20.0
+    n_acc, bonus = _verify_stochastic_prefix(logits_all, draft, temperature=0.7, top_p=0.9)
+    assert int(n_acc.item()) == k
+    assert int(bonus.item()) == 25
+
+    # Reject at position 1 with residual mass on token 29 only.
+    logits_rej = torch.full((k + 1, vocab), -100.0)
+    logits_rej[0, draft[0]] = 20.0
+    logits_rej[1, 29] = 20.0
+    logits_rej[2:, 5] = 20.0
+    n_acc2, bonus2 = _verify_stochastic_prefix(logits_rej, draft, temperature=0.8, top_p=0.95)
+    assert int(n_acc2.item()) == 1
+    assert int(bonus2.item()) == 29
+
+    # Empty draft (k=0) samples from position 0 cleanly.
+    n_acc0, bonus0 = _verify_stochastic_prefix(
+        logits_all[:1], torch.empty((0,), dtype=torch.long), temperature=1.0, top_p=1.0
+    )
+    assert int(n_acc0.item()) == 0
+    assert int(bonus0.item()) == int(draft[0].item())
+
+
+def test_decode_batch_ragged_paged_r4kv_hoisted_parity() -> None:
+    model = _make_qwen3(seed=523, num_layers=3, hidden_size=64, intermediate_size=128, vocab_size=96)
+    runner_paged = FastDecodeRunner(model, max_seq_len=64, kv_mode="r4", use_cuda_graph=False)
+    runner_fp16 = FastDecodeRunner(model, max_seq_len=64, kv_mode="fp16", use_cuda_graph=False)
+
+    # Prefill 3 sequences of different lengths in a single ragged batch, then run 3 M=1 batched steps.
+    prefill_toks = [[4, 9, 12], [7, 15], [2, 8, 13, 21]]
+    out_p = runner_paged.decode_batch_ragged([0, 1, 2], prefill_toks, use_paged_r4kv=True)
+    out_f = runner_fp16.decode_batch_ragged([0, 1, 2], prefill_toks, use_paged_r4kv=False)
+    assert len(out_p) == 3 and len(out_f) == 3
+
+    for step in range(3):
+        step_toks = [[10 + step], [20 + step], [30 + step]]
+        logits_p = runner_paged.decode_batch_ragged([0, 1, 2], step_toks, use_paged_r4kv=True)
+        logits_f = runner_fp16.decode_batch_ragged([0, 1, 2], step_toks, use_paged_r4kv=False)
+        for sid in range(3):
+            assert logits_p[sid].shape == (1, 96)
+            cos = torch.nn.functional.cosine_similarity(
+                logits_p[sid].float().reshape(-1),
+                logits_f[sid].float().reshape(-1),
+                dim=0,
+            ).item()
+            assert cos > 0.99, f"step={step} sid={sid} cos={cos:.5f}"
+

@@ -25,7 +25,7 @@ namespace mate_r4kv {
 static constexpr int R4_ATTN_THREADS = 128;
 static constexpr int R4_MAX_SPLITS_CAP = 384;
 static constexpr int R4_MERGE_MAX_SPLITS = 512;
-static constexpr int R4_SPLIT_DONE_SLOTS = 512;
+static constexpr int R4_SPLIT_DONE_SLOTS = 2048;
 static constexpr float R4_LOG2E = 1.44269504088896340736f;
 static constexpr float R4_VSKIP_LOG2 = -16.591f;  // -11.5 * log2(e)
 // BitDecoding underflow-aware probability scaling: shifts small softmax weights +4 bits
@@ -4460,6 +4460,31 @@ __device__ __forceinline__ int64_t r4_paged_token_slot(
     return (static_cast<int64_t>(phys_blk) * n_kv_heads + kvh) * page_size + p_off;
 }
 
+__device__ __forceinline__ int64_t r4_paged_token_slot_cached(
+    const int32_t* __restrict__ bt_row,
+    int t_idx,
+    int t_end,
+    int page_size,
+    int num_blocks,
+    int n_kv_heads,
+    int kvh,
+    int& cached_lblk,
+    int64_t& cached_page_base) {
+    if (t_idx >= t_end) {
+        return -1;
+    }
+    const int l_blk = (page_size == 16) ? (t_idx >> 4) : (t_idx / page_size);
+    const int p_off = (page_size == 16) ? (t_idx & 15) : (t_idx - l_blk * page_size);
+    if (l_blk != cached_lblk) {
+        cached_lblk = l_blk;
+        const int phys_blk = bt_row[l_blk];
+        cached_page_base = (phys_blk >= 0 && phys_blk < num_blocks)
+            ? (static_cast<int64_t>(phys_blk) * n_kv_heads + kvh) * page_size
+            : -1;
+    }
+    return (cached_page_base >= 0) ? (cached_page_base + p_off) : -1;
+}
+
 template <int K_BITS, int V_BITS, int G_TILE, bool HAS_CARRIER, bool DUAL_RES_Q>
 __global__ void __launch_bounds__(R4_ATTN_THREADS, 4)
 r4kv_paged_decode_attn_kernel(
@@ -4520,10 +4545,23 @@ r4kv_paged_decode_attn_kernel(
     const int eff_seq = static_cast<int>(
         raw_seq < 0 ? 0 : (raw_seq > max_logical ? max_logical : raw_seq));
 
-    const int t_start = static_cast<int>(
-        (static_cast<int64_t>(eff_seq) * split_id) / num_splits);
-    const int t_end = static_cast<int>(
-        (static_cast<int64_t>(eff_seq) * (split_id + 1)) / num_splits);
+    int t_start, t_end;
+    if (page_size == 16 && num_splits > 1) {
+        const int total_pages = (eff_seq + 15) >> 4;
+        const int p_start = static_cast<int>(
+            (static_cast<int64_t>(total_pages) * split_id) / num_splits);
+        const int p_end = static_cast<int>(
+            (static_cast<int64_t>(total_pages) * (split_id + 1)) / num_splits);
+        t_start = p_start << 4;
+        if (t_start > eff_seq) t_start = eff_seq;
+        t_end = p_end << 4;
+        if (t_end > eff_seq) t_end = eff_seq;
+    } else {
+        t_start = static_cast<int>(
+            (static_cast<int64_t>(eff_seq) * split_id) / num_splits);
+        t_end = static_cast<int>(
+            (static_cast<int64_t>(eff_seq) * (split_id + 1)) / num_splits);
+    }
 
     __shared__ __align__(16) __half sh_acc[R4_ATTN_THREADS * 16];
     __shared__ float sh_w[R4_MERGE_MAX_SPLITS];
@@ -4707,10 +4745,14 @@ r4kv_paged_decode_attn_kernel(
                 }
             }
 
+            // Hoist block_table[l_blk] lookup once per logical page (warp-uniform when page_size==16).
+            int cached_lblk = -1;
+            int64_t cached_page_base = -1;
+
             int t_cur = t_start + grp;
-            int64_t slot_cur = (t_cur < t_end)
-                ? r4_paged_token_slot(bt_row, t_cur, page_size, num_blocks, n_kv_heads, kvh)
-                : -1;
+            int64_t slot_cur = r4_paged_token_slot_cached(
+                bt_row, t_cur, t_end, page_size, num_blocks, n_kv_heads, kvh,
+                cached_lblk, cached_page_base);
             uint2 kw_cur = make_uint2(0u, 0u);
             __half ks_cur_h = __float2half(0.0f);
             if (slot_cur >= 0) {
@@ -4814,9 +4856,9 @@ r4kv_paged_decode_attn_kernel(
                 }
 
                 t_cur = t_v + n_toks;
-                slot_cur = (t_cur < t_end)
-                    ? r4_paged_token_slot(bt_row, t_cur, page_size, num_blocks, n_kv_heads, kvh)
-                    : -1;
+                slot_cur = r4_paged_token_slot_cached(
+                    bt_row, t_cur, t_end, page_size, num_blocks, n_kv_heads, kvh,
+                    cached_lblk, cached_page_base);
                 if (slot_cur >= 0) {
                     ks_cur_h = k_pool_scales[slot_cur * n_groups + sc_grp];
                     if constexpr (K_BITS == 4) {
@@ -4831,9 +4873,16 @@ r4kv_paged_decode_attn_kernel(
                 if (__any_sync(0xFFFFFFFFu, head_mask != 0u)) {
                     if (head_mask != 0u) {
                         const float vs = __half2float(v_pool_scales[slot_v * n_groups + sc_grp]);
+                        uint2 vw = make_uint2(0u, 0u);
+                        if constexpr (V_BITS == 4) {
+                            vw = r4_ldg_u2(
+                                reinterpret_cast<const uint2*>(v_pool_packed + slot_v * v_bpt) + blk);
+                        } else {
+                            vw.x = r4_ldg_u32(
+                                reinterpret_cast<const uint32_t*>(v_pool_packed + slot_v * v_bpt) + blk);
+                        }
                         __half2 vh[8];
-                        r4_unpack_16_h2<V_BITS>(
-                            v_pool_packed + slot_v * v_bpt, blk, vh);
+                        r4_unpack_16_h2_word_perm<V_BITS>(vw, vh);
                         #pragma unroll
                         for (int p = 0; p < G_TILE; ++p) {
                             if ((head_mask & (1u << p)) != 0u) {
@@ -4857,9 +4906,21 @@ r4kv_paged_decode_attn_kernel(
                 sh_l[grp] = l_p[g_loc];
             }
             __half2* dst_sh = reinterpret_cast<__half2*>(sh_acc + grp * dim + blk * 16);
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                dst_sh[i] = acc[g_loc][i];
+            if constexpr (V_BITS == 4) {
+                // De-permute lop3.b32 accumulator layout once at loop exit (bit-exact).
+                dst_sh[0] = __lows2half2(acc[g_loc][0], acc[g_loc][1]);
+                dst_sh[1] = __lows2half2(acc[g_loc][2], acc[g_loc][3]);
+                dst_sh[2] = __highs2half2(acc[g_loc][0], acc[g_loc][1]);
+                dst_sh[3] = __highs2half2(acc[g_loc][2], acc[g_loc][3]);
+                dst_sh[4] = __lows2half2(acc[g_loc][4], acc[g_loc][5]);
+                dst_sh[5] = __lows2half2(acc[g_loc][6], acc[g_loc][7]);
+                dst_sh[6] = __highs2half2(acc[g_loc][4], acc[g_loc][5]);
+                dst_sh[7] = __highs2half2(acc[g_loc][6], acc[g_loc][7]);
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    dst_sh[i] = acc[g_loc][i];
+                }
             }
             __syncthreads();
 
@@ -8113,7 +8174,7 @@ torch::Tensor mate_cuda_r4kv_decode_attn_ext(
     }
     int n_g_tiles = (gqa_ratio + g_tile - 1) / g_tile;
 
-    int min_tok_per_split = (dim >= 256) ? 128 : 256;
+    int min_tok_per_split = (dim >= 256) ? 128 : ((eff_sm >= 100) ? 64 : 256);
 
     int num_splits = 1;
     const int cap_splits = (max_splits < 1)
@@ -8121,19 +8182,20 @@ torch::Tensor mate_cuda_r4kv_decode_attn_ext(
         : ((max_splits > R4_MAX_SPLITS_CAP) ? R4_MAX_SPLITS_CAP : static_cast<int>(max_splits));
     int64_t eff_len = (seq_len_hint > 0) ? seq_len_hint : max_seq_len;
     if (eff_len > max_seq_len) eff_len = max_seq_len;
-    if (cap_splits > 1 && eff_len >= 512) {
+    const int64_t split_min_len = (eff_sm >= 100) ? 128 : 512;
+    if (cap_splits > 1 && eff_len >= split_min_len) {
         const int64_t base_blocks = b_sz * n_kv_heads * n_g_tiles;
         if (eff_sm >= 100 && base_blocks <= 16 && (eff_len <= 2048 || dim >= 256)) {
             min_tok_per_split = 32;
         }
         const int64_t target_ctas = (eff_sm >= 100)
-            ? ((dim >= 256 && base_blocks <= 8 && eff_len >= 4096)
+            ? (((eff_len >= 16384) || (dim >= 256 && base_blocks <= 8 && eff_len >= 4096))
                    ? (static_cast<int64_t>(eff_sm) * 4)
                    : ((eff_len >= 4096) ? (static_cast<int64_t>(eff_sm) * 2) : static_cast<int64_t>(eff_sm)))
             : ((eff_len >= 2048) ? (static_cast<int64_t>(eff_sm) * 4) : (static_cast<int64_t>(eff_sm) * 2));
         num_splits = static_cast<int>(target_ctas / base_blocks);
 
-        // Bound by min_toks_per_split (32 for Blackwell small-grid/D>=256, else 128 for D>=256, 256 for D<=128).
+        // Bound by min_toks_per_split (32 for Blackwell small-grid, 64 for Blackwell D<=128, 128 for D>=256).
         const int max_splits_tok = static_cast<int>((eff_len + min_tok_per_split - 1) / min_tok_per_split);
         if (num_splits > max_splits_tok) num_splits = max_splits_tok;
 
@@ -8142,7 +8204,7 @@ torch::Tensor mate_cuda_r4kv_decode_attn_ext(
         const int64_t kv_bytes_per_layer = b_sz * n_kv_heads * eff_len * kv_bytes_per_tok;
         const int64_t partial_bytes_per_split = 2 * b_sz * n_q_heads * dim * 2;
         int64_t partial_budget = kv_bytes_per_layer / 4;
-        if (eff_sm >= 100 && dim >= 256 && partial_budget < (8LL * 1024 * 1024)) {
+        if (eff_sm >= 100 && partial_budget < (8LL * 1024 * 1024)) {
             partial_budget = 8LL * 1024 * 1024;
         }
         int max_splits_bw = static_cast<int>(partial_budget / partial_bytes_per_split);
@@ -8215,7 +8277,7 @@ torch::Tensor mate_cuda_r4kv_decode_attn_ext(
     } else if (env_sl != nullptr && env_sl[0] == '0') {
         single_launch_merge = 0;
     } else if (eff_sm >= 100) {
-        single_launch_merge = 0;
+        single_launch_merge = (num_splits > 1 && total_tiles <= R4_SPLIT_DONE_SLOTS) ? 1 : 0;
     } else {
         single_launch_merge =
             (num_splits > 1 && num_splits <= 16 &&
@@ -8926,9 +8988,10 @@ torch::Tensor mate_cuda_r4kv_paged_decode_attn(
     const int64_t max_logical = max_blocks * page_size;
     int64_t eff_len = (seq_len_hint > 0) ? seq_len_hint : max_logical;
     if (eff_len > max_logical) eff_len = max_logical;
-    if (cap_splits > 1 && eff_len >= 512) {
-        const int sm_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
-        const int eff_sm = (sm_count > 0) ? sm_count : 58;
+    const int sm_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    const int eff_sm = (sm_count > 0) ? sm_count : 58;
+    const int64_t paged_split_min_len = (eff_sm >= 100) ? 128 : 512;
+    if (cap_splits > 1 && eff_len >= paged_split_min_len) {
         const int64_t base_blocks = b_sz * n_kv_heads * n_g_tiles;
         const int64_t target_ctas = (eff_len >= 8192) ? (eff_sm * 4) : (eff_sm * 2);
         num_splits = static_cast<int>(target_ctas / base_blocks);

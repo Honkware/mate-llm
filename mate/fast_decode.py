@@ -63,6 +63,68 @@ def _verify_greedy_prefix(
     return n_accepted, bonus_tok
 
 
+def _verify_stochastic_prefix(
+    target_logits: torch.Tensor,
+    draft_ids: torch.Tensor,
+    temperature: float,
+    top_p: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Branchless stochastic speculative prefix verification for [k + 1, V] logits and [k] drafts."""
+    raw = torch.nan_to_num(
+        target_logits.detach().to(dtype=torch.float32),
+        nan=-1e9,
+        posinf=1e4,
+        neginf=-1e9,
+    )
+    scaled = torch.nan_to_num(
+        raw / float(temperature),
+        nan=-1e9,
+        posinf=1e4,
+        neginf=-1e9,
+    )
+    if 0.0 < top_p < 1.0:
+        sorted_logits, sorted_idx = torch.sort(scaled, dim=-1, descending=True)
+        sorted_probs = torch.softmax(sorted_logits, dim=-1)
+        cumprobs = torch.cumsum(sorted_probs, dim=-1)
+        keep = (cumprobs - sorted_probs) < top_p
+        keep[:, 0] = True
+        filtered = torch.where(keep, sorted_probs, torch.zeros_like(sorted_probs))
+        filtered = filtered / filtered.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        probs_all = torch.zeros_like(scaled)
+        probs_all.scatter_(-1, sorted_idx, filtered)
+    else:
+        probs_all = torch.softmax(scaled, dim=-1)
+
+    k = int(draft_ids.shape[0])
+    dev = probs_all.device
+    if k == 0:
+        tok0 = torch.multinomial(probs_all[0], 1).squeeze(0)
+        return torch.zeros((), dtype=torch.long, device=dev), tok0
+
+    drafts_dev = draft_ids.to(device=dev, dtype=torch.long)
+    row_idx = torch.arange(k, dtype=torch.long, device=dev)
+    p_draft = probs_all[row_idx, drafts_dev]
+    u = torch.rand((k,), device=dev, dtype=torch.float32)
+    accept = u < p_draft
+    prefix_ok = torch.cumsum((~accept).to(torch.int64), dim=0) == 0
+    n_accepted = prefix_ok.to(torch.int64).sum()
+
+    sel_probs = probs_all[n_accepted]
+    rej_idx = n_accepted.clamp_max(k - 1)
+    rej_tok = drafts_dev[rej_idx]
+    is_reject = n_accepted < k
+
+    rej_mask = torch.zeros_like(sel_probs)
+    rej_mask.scatter_(0, rej_tok.unsqueeze(0), 1.0)
+    residual = torch.where(is_reject & (rej_mask > 0.0), torch.zeros_like(sel_probs), sel_probs)
+    rem_sum = residual.sum()
+    has_mass = rem_sum > 1e-12
+    safe_probs = torch.where(has_mass, residual / rem_sum.clamp_min(1e-12), sel_probs)
+    sampled_tok = torch.multinomial(safe_probs, 1).squeeze(0)
+    bonus_tok = torch.where(is_reject & (~has_mass), rej_tok, sampled_tok)
+    return n_accepted, bonus_tok
+
+
 _AUTO_ROUTER_FACTORY: Any = None
 _DRAFT_MODEL_LOADER: Any = None
 
@@ -699,6 +761,7 @@ class FastDecodeRunner:
 
         self._verify_graphs: dict[int, Any] = {}
         self._verify_static_ids: dict[int, torch.Tensor] = {}
+        self._verify_host_ids: dict[int, torch.Tensor] = {}
         self._verify_static_pos: dict[int, torch.Tensor] = {}
         self._verify_static_pos_vec: dict[int, torch.Tensor] = {}
         self._verify_static_seq_len: dict[int, torch.Tensor] = {}
@@ -709,10 +772,13 @@ class FastDecodeRunner:
 
         self._verify_tree_graphs: dict[int, Any] = {}
         self._verify_tree_static_ids: dict[int, torch.Tensor] = {}
+        self._verify_tree_host_ids: dict[int, torch.Tensor] = {}
         self._verify_tree_static_pos: dict[int, torch.Tensor] = {}
         self._verify_tree_static_pos_vec: dict[int, torch.Tensor] = {}
+        self._verify_tree_host_pos_vec: dict[int, torch.Tensor] = {}
         self._verify_tree_static_seq_len: dict[int, torch.Tensor] = {}
         self._verify_tree_static_mask: dict[int, torch.Tensor] = {}
+        self._verify_tree_host_mask: dict[int, torch.Tensor] = {}
         self._verify_tree_static_logits: dict[int, torch.Tensor] = {}
         self._verify_tree_tap_bufs: dict[int, tuple[torch.Tensor, ...]] = {}
         self._verify_tree_last_hidden_buf: dict[int, torch.Tensor] = {}
@@ -847,6 +913,7 @@ class FastDecodeRunner:
         self._m1_last_hidden_buf = None
         self._verify_graphs.clear()
         self._verify_static_ids.clear()
+        self._verify_host_ids.clear()
         self._verify_static_pos.clear()
         self._verify_static_pos_vec.clear()
         self._verify_static_seq_len.clear()
@@ -856,10 +923,13 @@ class FastDecodeRunner:
         self._verify_last_hidden_buf.clear()
         self._verify_tree_graphs.clear()
         self._verify_tree_static_ids.clear()
+        self._verify_tree_host_ids.clear()
         self._verify_tree_static_pos.clear()
         self._verify_tree_static_pos_vec.clear()
+        self._verify_tree_host_pos_vec.clear()
         self._verify_tree_static_seq_len.clear()
         self._verify_tree_static_mask.clear()
+        self._verify_tree_host_mask.clear()
         self._verify_tree_static_logits.clear()
         self._verify_tree_tap_bufs.clear()
         self._verify_tree_last_hidden_buf.clear()
@@ -1824,10 +1894,7 @@ class FastDecodeRunner:
         use_step_advance = bool(
             self.device.type == "cuda" and cuda_ext.is_available() and not use_pinned
         )
-        use_r4_short = (
-            isinstance(self.kv_cache, StaticR4KVCache)
-            and ((pos + 1 < 512) if r4_short is None else bool(r4_short))
-        )
+        use_r4_short = isinstance(self.kv_cache, StaticR4KVCache) and bool(r4_short)
         r4_hint = 511 if use_r4_short else self.max_seq_len
         tap_layer_map, tap_bufs, last_hidden_buf = self._alloc_tap_buffers(1)
         if use_pinned:
@@ -1905,10 +1972,7 @@ class FastDecodeRunner:
     def _capture_m1_greedy_graph(self, pos: int, r4_short: bool | None = None) -> None:
         saved_tok = self._static_token_id.clone()
         next_out = torch.zeros((1,), dtype=torch.long, device=self.device)
-        use_r4_short = (
-            isinstance(self.kv_cache, StaticR4KVCache)
-            and ((pos + 1 < 512) if r4_short is None else bool(r4_short))
-        )
+        use_r4_short = isinstance(self.kv_cache, StaticR4KVCache) and bool(r4_short)
         r4_hint = 511 if use_r4_short else self.max_seq_len
         self._static_pos.fill_(pos)
         self._static_seq_len.fill_(pos + 1)
@@ -2009,8 +2073,12 @@ class FastDecodeRunner:
                     last_hidden_buf=last_hidden_buf,
                 )
 
+        pin = self.device.type == "cuda"
         self._verify_graphs[bucket_m] = graph
         self._verify_static_ids[bucket_m] = ids_buf
+        self._verify_host_ids[bucket_m] = torch.zeros(
+            (1, bucket_m), dtype=torch.long, pin_memory=pin
+        )
         self._verify_static_pos[bucket_m] = pos_buf
         self._verify_static_pos_vec[bucket_m] = pos_vec_buf
         self._verify_static_seq_len[bucket_m] = seq_len_buf
@@ -2057,9 +2125,13 @@ class FastDecodeRunner:
         if bucket_m not in self._verify_graphs:
             self._capture_verify_graph(bucket_m, start_pos)
 
-        padded_ids = verify_ids + [0] * (bucket_m - m_eff)
+        host_ids = self._verify_host_ids[bucket_m]
+        for j in range(m_eff):
+            host_ids[0, j] = int(verify_ids[j])
+        if m_eff < bucket_m:
+            host_ids[0, m_eff:].zero_()
         self._verify_static_ids[bucket_m].copy_(
-            torch.tensor([padded_ids], dtype=torch.long, device=self.device)
+            host_ids, non_blocking=(self.device.type == "cuda")
         )
         self._verify_static_pos[bucket_m].fill_(int(start_pos))
         self._verify_static_seq_len[bucket_m].fill_(int(start_pos + bucket_m))
@@ -2115,12 +2187,22 @@ class FastDecodeRunner:
                     last_hidden_buf=last_hidden_buf,
                 )
 
+        pin = self.device.type == "cuda"
         self._verify_tree_graphs[bucket_m] = graph
         self._verify_tree_static_ids[bucket_m] = ids_buf
+        self._verify_tree_host_ids[bucket_m] = torch.zeros(
+            (1, bucket_m), dtype=torch.long, pin_memory=pin
+        )
         self._verify_tree_static_pos[bucket_m] = pos_buf
         self._verify_tree_static_pos_vec[bucket_m] = pos_vec_buf
+        self._verify_tree_host_pos_vec[bucket_m] = torch.zeros(
+            (bucket_m,), dtype=torch.long, pin_memory=pin
+        )
         self._verify_tree_static_seq_len[bucket_m] = seq_len_buf
         self._verify_tree_static_mask[bucket_m] = mask_buf
+        self._verify_tree_host_mask[bucket_m] = torch.ones(
+            (bucket_m,), dtype=torch.int32, pin_memory=pin
+        )
         self._verify_tree_static_logits[bucket_m] = logits
         if tap_bufs is not None:
             self._verify_tree_tap_bufs[bucket_m] = tuple(tap_bufs)
@@ -2160,7 +2242,10 @@ class FastDecodeRunner:
             )
 
         if ancestor_mask.ndim == 1:
-            mask_list = [int(v) for v in ancestor_mask.detach().cpu().tolist()]
+            am_cpu = ancestor_mask.detach()
+            if am_cpu.device.type != "cpu":
+                am_cpu = am_cpu.cpu()
+            mask_list = [int(v) for v in am_cpu.tolist()]
         else:
             b2d = _ancestor_mask_to_bool_2d(ancestor_mask, m_eff, torch.device("cpu"))
             mask_list = []
@@ -2175,23 +2260,26 @@ class FastDecodeRunner:
         if bucket_m not in self._verify_tree_graphs:
             self._capture_verify_tree_graph(bucket_m, start_pos)
 
-        pad = bucket_m - m_eff
-        padded_ids = verify_ids + [0] * pad
-        padded_mask = mask_list + [1] * pad
         max_p = self.max_seq_len - 1
-        padded_pos = [min(max_p, start_pos + d) for d in depths] + [min(max_p, start_pos)] * pad
+        pad_pos_val = min(max_p, start_pos)
+        host_ids = self._verify_tree_host_ids[bucket_m]
+        host_pos_vec = self._verify_tree_host_pos_vec[bucket_m]
+        host_mask = self._verify_tree_host_mask[bucket_m]
+        for j in range(m_eff):
+            host_ids[0, j] = int(verify_ids[j])
+            host_pos_vec[j] = min(max_p, start_pos + depths[j])
+            host_mask[j] = int(mask_list[j])
+        if m_eff < bucket_m:
+            host_ids[0, m_eff:].zero_()
+            host_pos_vec[m_eff:].fill_(pad_pos_val)
+            host_mask[m_eff:].fill_(1)
 
-        self._verify_tree_static_ids[bucket_m].copy_(
-            torch.tensor([padded_ids], dtype=torch.long, device=self.device)
-        )
+        nb = self.device.type == "cuda"
+        self._verify_tree_static_ids[bucket_m].copy_(host_ids, non_blocking=nb)
         self._verify_tree_static_pos[bucket_m].fill_(int(start_pos))
-        self._verify_tree_static_pos_vec[bucket_m].copy_(
-            torch.tensor(padded_pos, dtype=torch.long, device=self.device)
-        )
+        self._verify_tree_static_pos_vec[bucket_m].copy_(host_pos_vec, non_blocking=nb)
         self._verify_tree_static_seq_len[bucket_m].fill_(int(start_pos + bucket_m))
-        self._verify_tree_static_mask[bucket_m].copy_(
-            torch.tensor(padded_mask, dtype=torch.int32, device=self.device)
-        )
+        self._verify_tree_static_mask[bucket_m].copy_(host_mask, non_blocking=nb)
         self._verify_tree_graphs[bucket_m].replay()
         self.kv_cache.seq_len = int(start_pos + bucket_m)
         tap_bufs = self._verify_tree_tap_bufs.get(bucket_m)
@@ -2254,9 +2342,8 @@ class FastDecodeRunner:
         if self._pinned_embed_weight is not None:
             self._stage_pinned_embed_m1(token_id)
         if self.use_cuda_graph:
-            want_short = isinstance(self.kv_cache, StaticR4KVCache) and (pos_i + 1 < 512)
-            if (not self._graph_captured) or (self._graph_r4_short and not want_short):
-                self._capture_m1_graph(pos_i, r4_short=want_short)
+            if (not self._graph_captured) or (self._graph_r4_short and (pos_i + 1 >= 512)):
+                self._capture_m1_graph(pos_i, r4_short=False)
             self._static_pos.fill_(pos_i)
             self._static_seq_len.fill_(pos_i + 1)
             assert self._graph is not None
@@ -2313,9 +2400,8 @@ class FastDecodeRunner:
             and self._pinned_embed_weight is None
             and self._can_use_fused_greedy_argmax()
         ):
-            want_short = isinstance(self.kv_cache, StaticR4KVCache) and (pos_i + 1 < 512)
-            if (not self._greedy_graph_captured) or (self._greedy_graph_r4_short and not want_short):
-                self._capture_m1_greedy_graph(pos_i, r4_short=want_short)
+            if (not self._greedy_graph_captured) or (self._greedy_graph_r4_short and (pos_i + 1 >= 512)):
+                self._capture_m1_greedy_graph(pos_i, r4_short=False)
             self._static_pos.fill_(pos_i)
             self._static_seq_len.fill_(pos_i + 1)
             assert self._greedy_graph is not None and self._greedy_next_token is not None
@@ -2880,6 +2966,21 @@ class FastDecodeRunner:
             torch.tensor(wp, dtype=torch.long, device=self.device) for wp in write_pos_per_req
         ]
 
+        paged_slots_per_req: list[torch.Tensor] | None = None
+        paged_all_slots_t: torch.Tensor | None = None
+        paged_bt_b: torch.Tensor | None = None
+        paged_sl_b: torch.Tensor | None = None
+        if use_paged and paged_kv is not None:
+            paged_slots_per_req = [
+                paged_kv.slot_mapping_for_positions(sid, write_pos_per_req[i])
+                for i, sid in enumerate(sids)
+            ]
+            if all_m1 and not any_tree:
+                paged_all_slots_t = torch.cat(paged_slots_per_req, dim=0)
+                sid_idx_t = torch.tensor(sids, dtype=torch.long, device=self.device)
+                paged_bt_b = paged_kv.block_table.index_select(0, sid_idx_t)
+                paged_sl_b = torch.tensor(end_pos_per_req, dtype=torch.int32, device=self.device)
+
         with torch.no_grad():
             hidden = self._lookup_embed(ids_2d)
 
@@ -2929,19 +3030,24 @@ class FastDecodeRunner:
                     and not any_tree
                     and layer.sliding_window is None
                     and layer.attn_softcap is None
+                    and paged_all_slots_t is not None
+                    and paged_bt_b is not None
+                    and paged_sl_b is not None
                 ):
-                    for i, sid in enumerate(sids):
-                        s0, s1 = spans[i]
-                        slots_i = paged_kv.slot_mapping_for_positions(sid, write_pos_per_req[i])
-                        k_tok = k[0, :, s0:s1, :].transpose(0, 1).contiguous()
-                        v_tok = v[0, :, s0:s1, :].transpose(0, 1).contiguous()
-                        paged_kv.write_tokens(idx, k_tok, v_tok, slots_i, pos_t=write_pos_ts[i])
-                    sid_idx_t = torch.tensor(sids, dtype=torch.long, device=self.device)
-                    bt_b = paged_kv.block_table.index_select(0, sid_idx_t)
-                    sl_b = torch.tensor(end_pos_per_req, dtype=torch.int32, device=self.device)
-                    q_b = q[0].transpose(0, 1).contiguous()  # [B, H_q, D]
+                    k_all = k[0].transpose(0, 1)
+                    if not k_all.is_contiguous():
+                        k_all = k_all.contiguous()
+                    v_all = v[0].transpose(0, 1)
+                    if not v_all.is_contiguous():
+                        v_all = v_all.contiguous()
+                    paged_kv.write_tokens(
+                        idx, k_all, v_all, paged_all_slots_t, pos_t=rope_pos_t
+                    )
+                    q_b = q[0].transpose(0, 1)  # [B, H_q, D]
+                    if not q_b.is_contiguous():
+                        q_b = q_b.contiguous()
                     attn_b = paged_kv.decode_attend(
-                        idx, q_b, scaling=layer.scaling, seq_lens=sl_b, block_table=bt_b
+                        idx, q_b, scaling=layer.scaling, seq_lens=paged_sl_b, block_table=paged_bt_b
                     )  # [B, H_q, D]
                     attn_flat = attn_b.reshape(1, m_total, layer.attn_out_dim)
                 else:
@@ -2957,9 +3063,14 @@ class FastDecodeRunner:
                         wp_i = write_pos_per_req[i]
 
                         if use_paged and paged_kv is not None:
-                            slots_i = paged_kv.slot_mapping_for_positions(sid, wp_i)
-                            k_tok = k_i[0].transpose(0, 1).contiguous()
-                            v_tok = v_i[0].transpose(0, 1).contiguous()
+                            assert paged_slots_per_req is not None
+                            slots_i = paged_slots_per_req[i]
+                            k_tok = k_i[0].transpose(0, 1)
+                            if not k_tok.is_contiguous():
+                                k_tok = k_tok.contiguous()
+                            v_tok = v_i[0].transpose(0, 1)
+                            if not v_tok.is_contiguous():
+                                v_tok = v_tok.contiguous()
                             paged_kv.write_tokens(idx, k_tok, v_tok, slots_i, pos_t=write_pos_ts[i])
                             k_full, v_full = paged_kv.reconstruct_sequence_kv(
                                 idx, seq_id=sid, length=end_i, restore_carrier=True
@@ -3303,20 +3414,17 @@ class FastDecodeRunner:
         ):
             cur_pos = len(context_ids) - 1
             if cur_pos < self.max_seq_len:
-                want_short = isinstance(self.kv_cache, StaticR4KVCache) and (
-                    cur_pos + max_new_tokens < 512
-                )
                 captured_now = False
                 if self._can_use_fused_greedy_argmax():
-                    if (not self._greedy_graph_captured) or (self._greedy_graph_r4_short != want_short):
-                        self._capture_m1_greedy_graph(cur_pos, r4_short=want_short)
+                    if (not self._greedy_graph_captured) or self._greedy_graph_r4_short:
+                        self._capture_m1_greedy_graph(cur_pos, r4_short=False)
                         captured_now = True
                     active_graph = self._greedy_graph
                     active_next_tok = self._greedy_next_token
                     active_has_advance = self._greedy_has_step_advance
                 else:
-                    if (not self._graph_captured) or (self._graph_r4_short != want_short):
-                        self._capture_m1_graph(cur_pos, r4_short=want_short)
+                    if (not self._graph_captured) or self._graph_r4_short:
+                        self._capture_m1_graph(cur_pos, r4_short=False)
                         captured_now = True
                     active_graph = self._graph
                     active_next_tok = self._static_next_token
@@ -3571,31 +3679,16 @@ class FastDecodeRunner:
             verify_ids = [pending_tok] + draft
             verify_logits = self._forward_verify_bucket(verify_ids, start_pos=cur_pos)
 
-            n_accepted = 0
-            bonus_tok = None
+            draft_t = torch.tensor(draft, dtype=torch.long, device=verify_logits.device)
             if greedy:
-                draft_t = torch.tensor(draft, dtype=torch.long, device=verify_logits.device)
                 n_acc_t, bonus_t = _verify_greedy_prefix(verify_logits[0], draft_t)
-                n_accepted = int(n_acc_t.item())
-                bonus_tok = int(bonus_t.item())
             else:
-                for i in range(k_draft):
-                    p_i = _logits_to_probs(verify_logits[0, i], temperature, top_p)
-                    r = float(torch.rand((), device=p_i.device).item())
-                    if r < float(p_i[draft[i]].item()):
-                        n_accepted += 1
-                    else:
-                        residual = p_i.clone()
-                        residual[draft[i]] = 0.0
-                        rem_sum = float(residual.sum().item())
-                        if rem_sum > 1e-12:
-                            residual = residual / rem_sum
-                            bonus_tok = int(torch.multinomial(residual, 1).item())
-                        else:
-                            bonus_tok = draft[i]
-                        break
-                if bonus_tok is None:
-                    bonus_tok = _sample_next_token(verify_logits[0, k_draft], temperature, top_p)
+                n_acc_t, bonus_t = _verify_stochastic_prefix(
+                    verify_logits[0], draft_t, temperature, top_p
+                )
+            n_accepted_val, bonus_tok_val = torch.stack((n_acc_t, bonus_t)).tolist()
+            n_accepted = int(n_accepted_val)
+            bonus_tok = int(bonus_tok_val)
 
             # Roll back KV cache to keep pending_tok + accepted draft tokens only.
             new_seq_len = cur_pos + 1 + n_accepted
