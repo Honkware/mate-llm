@@ -1206,3 +1206,68 @@ def test_decode_batch_ragged_paged_r4kv_hoisted_parity() -> None:
             ).item()
             assert cos > 0.99, f"step={step} sid={sid} cos={cos:.5f}"
 
+
+def test_decode_batch_ragged_logit_modes_and_fused_storage_reuse() -> None:
+    from mate import quantize_model
+    from mate.fused_proj import FusedTrellisProjection
+
+    model = _make_qwen3(seed=613, num_layers=2, hidden_size=64, intermediate_size=128, vocab_size=96)
+    runner_full = FastDecodeRunner(model, max_seq_len=64, kv_mode="fp16", use_cuda_graph=False)
+    runner_sel = FastDecodeRunner(model, max_seq_len=64, kv_mode="fp16", use_cuda_graph=False)
+
+    # Track exact row count reaching lm_head during selective ragged prefill.
+    lm_rows_seen: list[int] = []
+    orig_lm = runner_sel._lm_head
+
+    def _counting_lm_head(x: torch.Tensor) -> torch.Tensor:
+        lm_rows_seen.append(int(x.shape[1]))
+        return orig_lm(x)
+
+    runner_sel._lm_head = _counting_lm_head  # type: ignore[assignment]
+
+    chunk0 = [[4, 9, 12, 18], [7, 15, 22], [2, 8, 13]]
+    ref0 = runner_full.decode_batch_ragged([0, 1, 2], chunk0, use_paged_r4kv=False)
+    skip0 = runner_sel.decode_batch_ragged(
+        [0, 1, 2], chunk0, use_paged_r4kv=False, skip_lm_head=True
+    )
+    assert lm_rows_seen == []
+    assert all(t.shape == (0, 96) for t in skip0)
+
+    # Mixed modes: slot 0 -> none (3 toks), slot 1 -> last (4 toks), slot 2 -> all (2 toks).
+    chunk1 = [[5, 6, 11], [1, 3, 14, 19], [10, 20]]
+    ref1 = runner_full.decode_batch_ragged([0, 1, 2], chunk1, use_paged_r4kv=False)
+    sel1 = runner_sel.decode_batch_ragged(
+        [0, 1, 2],
+        chunk1,
+        use_paged_r4kv=False,
+        logit_modes=["none", "last", "all"],
+    )
+    assert lm_rows_seen == [3]  # 0 + 1 + 2 rows projected instead of 9
+    assert sel1[0].shape == (0, 96)
+    assert sel1[1].shape == (1, 96)
+    assert sel1[2].shape == (2, 96)
+    assert torch.allclose(sel1[1], ref1[1][-1:], atol=1e-5, rtol=1e-5)
+    assert torch.allclose(sel1[2], ref1[2], atol=1e-5, rtol=1e-5)
+
+    # last_token_only returns terminal logit per slot matching full forward.
+    chunk2 = [[31, 32], [33, 34], [35, 36]]
+    ref2 = runner_full.decode_batch_ragged([0, 1, 2], chunk2, use_paged_r4kv=False)
+    last2 = runner_sel.decode_batch_ragged(
+        [0, 1, 2], chunk2, use_paged_r4kv=False, last_token_only=True
+    )
+    assert lm_rows_seen == [3, 3]
+    for i in range(3):
+        assert last2[i].shape == (1, 96)
+        assert torch.allclose(last2[i], ref2[i][-1:], atol=1e-5, rtol=1e-5)
+
+    # Repeated FusedTrellisProjection.from_trellis_linears reuses contiguous backing storage.
+    q_model = _make_qwen3(seed=619, num_layers=1, hidden_size=64, intermediate_size=128, vocab_size=96)
+    quantize_model(q_model, policy=RoleQuantPolicy(dense_bits=4, trellis_depth=8), mode="mse", seed=7)
+    attn = q_model.model.layers[0].self_attn
+    sibs = (attn.q_proj, attn.k_proj, attn.v_proj)
+    assert FusedTrellisProjection.can_fuse(sibs, require_shared_signs=True)
+    f1 = FusedTrellisProjection.from_trellis_linears(sibs)
+    f2 = FusedTrellisProjection.from_trellis_linears(sibs)
+    assert f1.fused_linear is not None and f2.fused_linear is not None
+    assert f2.fused_linear.packed.data_ptr() == f1.fused_linear.packed.data_ptr()
+    assert f2.fused_linear.tile_scales.data_ptr() == f1.fused_linear.tile_scales.data_ptr()

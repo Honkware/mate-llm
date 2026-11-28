@@ -95,7 +95,7 @@ from .cuda_ext._ops_sparse_kv import (
     CSA2_REUSE,
 )
 from .engram import EngramPrefetchEngine, PrefetchHandle
-from .fused_proj import FusedTrellisProjection
+from .fused_proj import FusedTrellisProjection, cat_or_reuse_contiguous
 from .linear import TrellisLinear, maybe_pack_fp16_tile_scales
 from .moe import TrellisMoEBlock
 from .offload_engine import DoorbellOffloadEngine
@@ -1137,11 +1137,11 @@ def _try_fuse_inkling_in_proj(
     d_v = int(v_proj.out_features)
 
     with torch.no_grad():
-        fused_w = torch.cat([m.weight.detach() for m in ordered], dim=0).contiguous()
+        fused_w = cat_or_reuse_contiguous([m.weight for m in ordered])
         off = 0
         for mod in ordered:
             rows = int(mod.out_features)
-            mod.weight = nn.Parameter(fused_w[off : off + rows], requires_grad=False)
+            mod.weight.data = fused_w[off : off + rows]
             off += rows
     return fused_w, (d_q, d_g, d_r, d_k, d_v)
 
@@ -1419,9 +1419,22 @@ class HybridFastDecodeRunner:
                     sibs = (la.in_proj_qkv, la.in_proj_z)
                     if FusedTrellisProjection.can_fuse(sibs, require_shared_signs=True):
                         qkvz_fused = FusedTrellisProjection.from_trellis_linears(sibs)
-                wa = la.in_proj_a.weight.detach().to(device=self.device, dtype=self.dtype)
-                wb = la.in_proj_b.weight.detach().to(device=self.device, dtype=self.dtype)
-                ab_w = torch.cat([wa, wb], dim=0).contiguous()
+                wa_raw = la.in_proj_a.weight
+                wb_raw = la.in_proj_b.weight
+                if (
+                    wa_raw.device == self.device
+                    and wb_raw.device == self.device
+                    and wa_raw.dtype == self.dtype
+                    and wb_raw.dtype == self.dtype
+                ):
+                    ab_w = cat_or_reuse_contiguous([wa_raw, wb_raw])
+                    na = int(wa_raw.shape[0])
+                    la.in_proj_a.weight.data = ab_w[:na]
+                    la.in_proj_b.weight.data = ab_w[na:]
+                else:
+                    wa = wa_raw.detach().to(device=self.device, dtype=self.dtype)
+                    wb = wb_raw.detach().to(device=self.device, dtype=self.dtype)
+                    ab_w = torch.cat([wa, wb], dim=0).contiguous()
                 ab_out_buf = torch.empty((1, ab_w.shape[0]), dtype=self.dtype, device=self.device)
 
                 ab_w_rot_i8: torch.Tensor | None = None

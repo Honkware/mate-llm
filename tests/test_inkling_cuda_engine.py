@@ -2882,6 +2882,118 @@ def test_pass8_track_b_cuda_static_hygiene() -> None:
         assert sym in inkling_cu, f"expected Pass 8 symbol {sym} missing from mate_inkling_engine.cu"
 
 
+def test_release_bf16_dense_lossless_rebinds_views_and_reuses_second_runner() -> None:
+    """Lossless BF16 release_bf16_dense rebinds zero-copy slice views without destroying model or blocking a 2nd runner."""
+    m_ref, cfg = _build_mini_model(seed=419)
+    m_opt, _ = _build_mini_model(seed=419)
+    m_ref = m_ref.to(dtype=torch.bfloat16)
+    m_opt = m_opt.to(dtype=torch.bfloat16)
+
+    r_ref = Inkling2FusedRunner(
+        m_ref,
+        max_seq_len=32,
+        global_kv_mode="bf16",
+        sliding_kv_mode="bf16",
+        use_r4_fwht=False,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        use_cuda_graph=False,
+        dense_fp8=False,
+        release_bf16_dense=False,
+    )
+    r1 = Inkling2FusedRunner(
+        m_opt,
+        max_seq_len=32,
+        global_kv_mode="bf16",
+        sliding_kv_mode="bf16",
+        use_r4_fwht=False,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        use_cuda_graph=False,
+        dense_fp8=False,
+        release_bf16_dense=True,
+    )
+
+    for lid, lyr in enumerate(m_opt.layers):
+        attn = lyr.self_attn
+        lc = r1._layer_cache[lid]
+        if lc["fused_all_w"] is not None:
+            base_ptr = lc["fused_all_w"].untyped_storage().data_ptr()
+            for lin in (
+                attn.q_proj,
+                attn.k_proj,
+                attn.v_proj,
+                attn.rel_proj_linear,
+                attn.gate_proj,
+                attn.sink_proj,
+            ):
+                assert lin.weight.numel() > 0
+                assert lin.weight.untyped_storage().data_ptr() == base_ptr
+        else:
+            q_ptr = lc["fused_q_w"].untyped_storage().data_ptr()
+            for lin in (attn.q_proj, attn.rel_proj_linear, attn.gate_proj, attn.sink_proj):
+                assert lin.weight.numel() > 0
+                assert lin.weight.untyped_storage().data_ptr() == q_ptr
+            if lc["k_proj_w_fused"] is not None:
+                k_ptr = lc["k_proj_w_fused"].untyped_storage().data_ptr()
+                assert attn.k_proj.weight.untyped_storage().data_ptr() == k_ptr
+                assert attn.k_sconv.weight_proj.weight.untyped_storage().data_ptr() == k_ptr
+            if lc["v_proj_w_fused"] is not None:
+                v_ptr = lc["v_proj_w_fused"].untyped_storage().data_ptr()
+                assert attn.v_proj.weight.untyped_storage().data_ptr() == v_ptr
+                assert attn.v_sconv.weight_proj.weight.untyped_storage().data_ptr() == v_ptr
+        assert attn.o_proj.weight.untyped_storage().data_ptr() == lc["o_proj_w"].untyped_storage().data_ptr()
+        if cfg.is_loop_layer(lid):
+            d_ptr = lc["msg_down_3"].untyped_storage().data_ptr()
+            for mg in (lyr.q_msg_gate, lyr.k_msg_gate, lyr.v_msg_gate):
+                assert mg is not None and mg.down_w.numel() > 0
+                assert mg.down_w.untyped_storage().data_ptr() == d_ptr
+
+    from mate.inkling2_exact import Inkling2ExactRunner
+
+    prompt = torch.tensor([[3, 11, 17, 5, 9]], dtype=torch.long)
+    out_ref = Inkling2ExactRunner(
+        m_ref, max_seq_len=32, device=torch.device("cpu"), dtype=torch.bfloat16
+    ).prefill(prompt, chunk_size=5, return_all_logits=True)
+    out_opt = Inkling2ExactRunner(
+        m_opt, max_seq_len=32, device=torch.device("cpu"), dtype=torch.bfloat16
+    ).prefill(prompt, chunk_size=5, return_all_logits=True)
+    assert float((out_opt - out_ref).abs().max().item()) < 2e-2
+
+    r2 = Inkling2FusedRunner(
+        m_opt,
+        max_seq_len=32,
+        global_kv_mode="bf16",
+        sliding_kv_mode="bf16",
+        use_r4_fwht=False,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        use_cuda_graph=False,
+        dense_fp8=False,
+        release_bf16_dense=True,
+    )
+    for lid in range(cfg.num_hidden_layers):
+        lc1 = r1._layer_cache[lid]
+        lc2 = r2._layer_cache[lid]
+        for key in ("fused_all_w", "fused_q_w", "k_proj_w_fused", "v_proj_w_fused", "o_proj_w", "msg_down_3"):
+            if lc1[key] is not None:
+                assert lc2[key] is not None
+                assert lc2[key].data_ptr() == lc1[key].data_ptr()
+
+    lg_ref = r_ref.prefill(prompt, chunk_size=5, return_all_logits=True)
+    lg_r1 = r1.prefill(prompt, chunk_size=5, return_all_logits=True)
+    d_ref = r_ref.decode_one(14, 5)
+    d_r1 = r1.decode_one(14, 5)
+    del r1
+    lg_r2 = r2.prefill(prompt, chunk_size=5, return_all_logits=True)
+    d_r2 = r2.decode_one(14, 5)
+
+    assert torch.equal(lg_r1, lg_ref)
+    assert torch.equal(lg_r2, lg_r1)
+    assert torch.equal(d_r1, d_ref)
+    assert torch.equal(d_r2, d_r1)
+
+
 
 
 

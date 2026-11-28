@@ -313,8 +313,8 @@ class Inkling2ExactMessageGate(nn.Module):
             [_unweighted_rms_norm(hf, self.eps), _unweighted_rms_norm(mf, self.eps)], dim=-1
         )
         down = F.linear(cat_in.to(self.down_w.dtype), self.down_w).float()
-        forget_gate = torch.tanh(F.linear(down, self.forget_w))
-        msg_gate = torch.tanh(F.linear(down, self.gain_w))
+        forget_gate = torch.tanh(F.linear(down.to(self.forget_w.dtype), self.forget_w).float())
+        msg_gate = torch.tanh(F.linear(down.to(self.gain_w.dtype), self.gain_w).float())
         return (1.0 - forget_gate) * hf + msg_gate * mf
 
 
@@ -1367,6 +1367,8 @@ class Inkling2FusedRunner:
         self._last_stacked_taps: torch.Tensor | None = None
         self._norm = nn.Identity()
 
+        from .fused_proj import cat_or_reuse_contiguous, stack_or_reuse_contiguous
+
         def _release_linear_weight(mod: nn.Module) -> None:
             if isinstance(mod, nn.Linear) and isinstance(mod.weight, torch.Tensor):
                 mod.weight.data = torch.empty((0,), device=mod.weight.device, dtype=mod.weight.dtype)
@@ -1375,6 +1377,13 @@ class Inkling2FusedRunner:
             t = getattr(mod, attr, None)
             if isinstance(t, torch.Tensor) and t.numel() > 0:
                 setattr(mod, attr, torch.empty((0,), device=t.device, dtype=t.dtype))
+
+        def _rebind_linear_views(mods: Sequence[nn.Module], packed: torch.Tensor) -> None:
+            off = 0
+            for mod in mods:
+                rows = int(mod.weight.shape[0])
+                mod.weight.data = packed[off : off + rows]
+                off += rows
 
         # Pre-pack static per-layer fused weights and transposed rel_tables once.
         self._layer_cache: list[dict[str, Any]] = []
@@ -1393,30 +1402,26 @@ class Inkling2FusedRunner:
             fused_q_w = None
             k_proj_w = None
             v_proj_w = None
+            all_mods = (
+                attn.q_proj,
+                attn.k_proj,
+                attn.v_proj,
+                attn.rel_proj_linear,
+                attn.gate_proj,
+                attn.sink_proj,
+            )
+            q_mods = (
+                attn.q_proj,
+                attn.rel_proj_linear,
+                attn.gate_proj,
+                attn.sink_proj,
+            )
             if can_fuse_all:
                 skip_dup_all = (self.dense_fp8 or self.release_bf16_dense) and self.cfg.is_loop_layer(lid)
                 if lyr.is_sliding and not skip_dup_all:
-                    fused_all_w = torch.cat(
-                        [
-                            attn.q_proj.weight.detach(),
-                            attn.k_proj.weight.detach(),
-                            attn.v_proj.weight.detach(),
-                            attn.rel_proj_linear.weight.detach(),
-                            attn.gate_proj.weight.detach(),
-                            attn.sink_proj.weight.detach(),
-                        ],
-                        dim=0,
-                    ).contiguous()
+                    fused_all_w = cat_or_reuse_contiguous([m.weight for m in all_mods])
                 if (not lyr.is_sliding) or self.cfg.is_loop_layer(lid):
-                    fused_q_w = torch.cat(
-                        [
-                            attn.q_proj.weight.detach(),
-                            attn.rel_proj_linear.weight.detach(),
-                            attn.gate_proj.weight.detach(),
-                            attn.sink_proj.weight.detach(),
-                        ],
-                        dim=0,
-                    ).contiguous()
+                    fused_q_w = cat_or_reuse_contiguous([m.weight for m in q_mods])
                     k_proj_w = attn.k_proj.weight.detach().contiguous()
                     v_proj_w = attn.v_proj.weight.detach().contiguous()
 
@@ -1445,16 +1450,18 @@ class Inkling2FusedRunner:
                 k_dyn_proj_w = None
                 v_dyn_proj_w = None
 
-            k_proj_w_fused = (
-                torch.cat([k_proj_w, k_dyn_proj_w], dim=0).contiguous()
-                if (not self.dense_fp8 and k_proj_w is not None and k_dyn_proj_w is not None)
-                else None
-            )
-            v_proj_w_fused = (
-                torch.cat([v_proj_w, v_dyn_proj_w], dim=0).contiguous()
-                if (not self.dense_fp8 and v_proj_w is not None and v_dyn_proj_w is not None)
-                else None
-            )
+            k_proj_w_fused = None
+            if not self.dense_fp8 and k_proj_w is not None and k_dyn_proj_w is not None:
+                k_rows = int(k_proj_w.shape[0])
+                k_proj_w_fused = cat_or_reuse_contiguous([k_proj_w, k_dyn_proj_w])
+                k_proj_w = k_proj_w_fused[:k_rows]
+                k_dyn_proj_w = k_proj_w_fused[k_rows:]
+            v_proj_w_fused = None
+            if not self.dense_fp8 and v_proj_w is not None and v_dyn_proj_w is not None:
+                v_rows = int(v_proj_w.shape[0])
+                v_proj_w_fused = cat_or_reuse_contiguous([v_proj_w, v_dyn_proj_w])
+                v_proj_w = v_proj_w_fused[:v_rows]
+                v_dyn_proj_w = v_proj_w_fused[v_rows:]
 
             fused_all_fp8: tuple[torch.Tensor, torch.Tensor] | None = None
             fused_q_fp8: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -1482,46 +1489,48 @@ class Inkling2FusedRunner:
                         fused_all_fp8 is not None
                         or (fused_q_fp8 is not None and k_proj_fp8 is not None and v_proj_fp8 is not None)
                     ):
-                        _release_linear_weight(attn.q_proj)
-                        _release_linear_weight(attn.k_proj)
-                        _release_linear_weight(attn.v_proj)
-                        _release_linear_weight(attn.rel_proj_linear)
-                        _release_linear_weight(attn.gate_proj)
-                        _release_linear_weight(attn.sink_proj)
+                        for m in all_mods:
+                            _release_linear_weight(m)
                     if o_proj_fp8 is not None:
                         _release_linear_weight(attn.o_proj)
             elif self.release_bf16_dense:
-                if can_fuse_all and (
-                    fused_all_w is not None
-                    or (fused_q_w is not None and k_proj_w is not None and v_proj_w is not None)
-                ):
-                    _release_linear_weight(attn.q_proj)
-                    _release_linear_weight(attn.k_proj)
-                    _release_linear_weight(attn.v_proj)
-                    _release_linear_weight(attn.rel_proj_linear)
-                    _release_linear_weight(attn.gate_proj)
-                    _release_linear_weight(attn.sink_proj)
+                # Rebind module weights as zero-copy slice views into packed BF16 storage so
+                # duplicate tensors are freed without breaking model.forward() or a 2nd runner.
+                if can_fuse_all:
+                    if fused_all_w is not None:
+                        _rebind_linear_views(all_mods, fused_all_w)
+                    elif fused_q_w is not None:
+                        _rebind_linear_views(q_mods, fused_q_w)
+                        if k_proj_w_fused is not None and isinstance(attn.k_sconv, Inkling2ExactDynamicShortConv):
+                            _rebind_linear_views((attn.k_proj, attn.k_sconv.weight_proj), k_proj_w_fused)
+                        elif k_proj_w is not None:
+                            attn.k_proj.weight.data = k_proj_w
+                        if v_proj_w_fused is not None and isinstance(attn.v_sconv, Inkling2ExactDynamicShortConv):
+                            _rebind_linear_views((attn.v_proj, attn.v_sconv.weight_proj), v_proj_w_fused)
+                        elif v_proj_w is not None:
+                            attn.v_proj.weight.data = v_proj_w
                 if o_proj_w is not None:
-                    _release_linear_weight(attn.o_proj)
+                    attn.o_proj.weight.data = o_proj_w
 
             msg_down_3 = None
             msg_forget_3 = None
             msg_gain_3 = None
             if lyr.q_msg_gate is not None and lyr.k_msg_gate is not None and lyr.v_msg_gate is not None:
-                msg_down_3 = torch.stack(
-                    [lyr.q_msg_gate.down_w, lyr.k_msg_gate.down_w, lyr.v_msg_gate.down_w], dim=0
-                ).to(dtype=self.dtype).contiguous()
-                msg_forget_3 = torch.stack(
-                    [lyr.q_msg_gate.forget_w, lyr.k_msg_gate.forget_w, lyr.v_msg_gate.forget_w], dim=0
-                ).to(dtype=self.dtype).contiguous()
-                msg_gain_3 = torch.stack(
-                    [lyr.q_msg_gate.gain_w, lyr.k_msg_gate.gain_w, lyr.v_msg_gate.gain_w], dim=0
-                ).to(dtype=self.dtype).contiguous()
+                msg_gates = (lyr.q_msg_gate, lyr.k_msg_gate, lyr.v_msg_gate)
+                msg_down_3 = stack_or_reuse_contiguous([mg.down_w for mg in msg_gates], dtype=self.dtype)
+                msg_forget_3 = stack_or_reuse_contiguous([mg.forget_w for mg in msg_gates], dtype=self.dtype)
+                msg_gain_3 = stack_or_reuse_contiguous([mg.gain_w for mg in msg_gates], dtype=self.dtype)
                 if self.release_bf16_dense:
-                    for mg in (lyr.q_msg_gate, lyr.k_msg_gate, lyr.v_msg_gate):
-                        _release_buffer(mg, "down_w")
-                        _release_buffer(mg, "forget_w")
-                        _release_buffer(mg, "gain_w")
+                    if self.dense_fp8:
+                        for mg in msg_gates:
+                            _release_buffer(mg, "down_w")
+                            _release_buffer(mg, "forget_w")
+                            _release_buffer(mg, "gain_w")
+                    else:
+                        for m_idx, mg in enumerate(msg_gates):
+                            mg.down_w = msg_down_3[m_idx]
+                            mg.forget_w = msg_forget_3[m_idx]
+                            mg.gain_w = msg_gain_3[m_idx]
 
             mlp_msg_down_w = None
             mlp_msg_forget_w = None
@@ -1531,9 +1540,14 @@ class Inkling2FusedRunner:
                 mlp_msg_forget_w = lyr.mlp_msg_gate.forget_w.detach().to(dtype=self.dtype).contiguous()
                 mlp_msg_gain_w = lyr.mlp_msg_gate.gain_w.detach().to(dtype=self.dtype).contiguous()
                 if self.release_bf16_dense:
-                    _release_buffer(lyr.mlp_msg_gate, "down_w")
-                    _release_buffer(lyr.mlp_msg_gate, "forget_w")
-                    _release_buffer(lyr.mlp_msg_gate, "gain_w")
+                    if self.dense_fp8:
+                        _release_buffer(lyr.mlp_msg_gate, "down_w")
+                        _release_buffer(lyr.mlp_msg_gate, "forget_w")
+                        _release_buffer(lyr.mlp_msg_gate, "gain_w")
+                    else:
+                        lyr.mlp_msg_gate.down_w = mlp_msg_down_w
+                        lyr.mlp_msg_gate.forget_w = mlp_msg_forget_w
+                        lyr.mlp_msg_gate.gain_w = mlp_msg_gain_w
 
             self._layer_cache.append(
                 {
@@ -1568,6 +1582,8 @@ class Inkling2FusedRunner:
             if (not self.dense_fp8 and _is_fused_bf16_linear(model.lm_head))
             else None
         )
+        if self._lm_head_bf16_w is not None and self.release_bf16_dense:
+            model.lm_head.weight.data = self._lm_head_bf16_w
         self._lm_head_fp8_w_pad: torch.Tensor | None = None
         self._lm_head_fp8_scale_pad: torch.Tensor | None = None
         self._lm_head_vocab_n: int = 0

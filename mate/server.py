@@ -3321,6 +3321,13 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
         self.last_decision: PDScopeDecision = PDScopeDecision(
             "decode_batched", False, False, 0, 0, 0
         )
+        self._backend_supports_logit_modes: bool = False
+        if self.backend is not None and hasattr(self.backend, "decode_batch_ragged"):
+            try:
+                sig = inspect.signature(self.backend.decode_batch_ragged)
+                self._backend_supports_logit_modes = "logit_modes" in sig.parameters
+            except (TypeError, ValueError):
+                self._backend_supports_logit_modes = False
 
     def _on_slot_submitted(self, slot: _ActiveSlot) -> None:
         self.telemetry.on_request_submit(slot.req_id, len(slot.prompt_ids), now=slot.t_sent)
@@ -3681,6 +3688,7 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
         slots: list[_ActiveSlot],
         token_batches: list[list[int]],
         pos_batches: list[list[int]],
+        logit_modes: list[str] | None = None,
     ) -> list[torch.Tensor]:
         if self._ragged_step_fn is not None:
             with torch.no_grad():
@@ -3688,6 +3696,10 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
         assert self.backend is not None and hasattr(self.backend, "decode_batch_ragged")
         slot_ids = [s.slot_id for s in slots]
         with torch.no_grad():
+            if logit_modes is not None and self._backend_supports_logit_modes:
+                return self.backend.decode_batch_ragged(
+                    slot_ids, token_batches, pos_batches, logit_modes=logit_modes
+                )
             return self.backend.decode_batch_ragged(slot_ids, token_batches, pos_batches)
 
     def step(self) -> int:
@@ -3732,6 +3744,7 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
             step_kinds: list[str] = []
             step_drafts: list[list[int]] = []
             step_q_probs: list[Any] = []
+            step_logit_modes: list[str] = []
 
             token_budget = self.max_tokens_per_step
             decode_tok_count = 0
@@ -3847,6 +3860,7 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
                 step_kinds.append("verify" if drafts else "decode")
                 step_drafts.append(drafts)
                 step_q_probs.append(q_i)
+                step_logit_modes.append("all" if drafts else "last")
                 decode_tok_count += len(toks)
                 token_budget = max(0, token_budget - len(toks))
 
@@ -3870,6 +3884,9 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
                 step_kinds.append("prefill")
                 step_drafts.append([])
                 step_q_probs.append(None)
+                step_logit_modes.append(
+                    "last" if (slot.prefill_offset + take >= len(slot.prompt_ids)) else "none"
+                )
                 prefill_tok_count += take
                 token_budget = max(0, token_budget - take)
 
@@ -3894,7 +3911,8 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
                         sub_s = [step_slots[i] for i in indices]
                         sub_t = [step_toks[i] for i in indices]
                         sub_p = [step_pos[i] for i in indices]
-                        return self._exec_ragged_subset(sub_s, sub_t, sub_p)
+                        sub_m = [step_logit_modes[i] for i in indices]
+                        return self._exec_ragged_subset(sub_s, sub_t, sub_p, logit_modes=sub_m)
 
                     # Optional 1-step-ahead CPU overlap concurrently with target forward/verify
                     overlap_box: list[dict[str, Any]] = []

@@ -1,6 +1,7 @@
 """Fused sibling TrellisLinear projections (QKV / Gate+Up) and quantized lm_head helpers."""
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable, Sequence
 
 import torch
@@ -16,6 +17,96 @@ from .linear import TrellisLinear
 from .nf12 import NF12Embedding, NF12Linear
 from .quantize import QuantizedMatrix, TILE_LEN
 from .sensitivity import LMHeadBandPlan, build_probability_banded_lm_head_plan
+
+
+def _contiguous_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
+    strides = [1] * len(shape)
+    for d in range(len(shape) - 2, -1, -1):
+        strides[d] = strides[d + 1] * shape[d + 1]
+    return tuple(strides)
+
+
+def cat_or_reuse_contiguous(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
+    """Concatenate tensors along dim 0, or return a zero-copy view if already contiguous in one storage."""
+    if not tensors:
+        raise ValueError("cat_or_reuse_contiguous requires at least one tensor")
+    if len(tensors) == 1:
+        return tensors[0].detach().contiguous()
+
+    t0 = tensors[0].detach()
+    if t0.ndim >= 1 and t0.numel() > 0 and t0.is_contiguous():
+        base_storage = t0.untyped_storage()
+        base_ptr = base_storage.data_ptr()
+        tail = tuple(int(d) for d in t0.shape[1:])
+        row_elems = math.prod(tail) if tail else 1
+        expected_off = int(t0.storage_offset())
+        total_dim0 = 0
+        can_reuse = base_ptr != 0
+        if can_reuse:
+            for raw in tensors:
+                t = raw.detach()
+                if (
+                    t.device != t0.device
+                    or t.dtype != t0.dtype
+                    or t.ndim != t0.ndim
+                    or tuple(int(d) for d in t.shape[1:]) != tail
+                    or t.numel() == 0
+                    or not t.is_contiguous()
+                    or t.untyped_storage().data_ptr() != base_ptr
+                    or int(t.storage_offset()) != expected_off
+                ):
+                    can_reuse = False
+                    break
+                rows = int(t.shape[0])
+                expected_off += rows * row_elems
+                total_dim0 += rows
+        if can_reuse:
+            out_shape = (total_dim0, *tail)
+            out = torch.empty((0,), device=t0.device, dtype=t0.dtype)
+            out.set_(base_storage, int(t0.storage_offset()), out_shape, _contiguous_strides(out_shape))
+            return out
+
+    return torch.cat([t.detach() for t in tensors], dim=0).contiguous()
+
+
+def stack_or_reuse_contiguous(
+    tensors: Sequence[torch.Tensor],
+    *,
+    dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Stack equal-shape tensors along dim 0, or return a zero-copy view if already contiguous."""
+    if not tensors:
+        raise ValueError("stack_or_reuse_contiguous requires at least one tensor")
+    t0 = tensors[0].detach()
+    target_dtype = dtype if dtype is not None else t0.dtype
+    if t0.numel() > 0 and t0.dtype == target_dtype and t0.is_contiguous():
+        base_storage = t0.untyped_storage()
+        base_ptr = base_storage.data_ptr()
+        elem_shape = tuple(int(d) for d in t0.shape)
+        stride0 = int(t0.numel())
+        expected_off = int(t0.storage_offset())
+        can_reuse = base_ptr != 0
+        if can_reuse:
+            for raw in tensors:
+                t = raw.detach()
+                if (
+                    t.device != t0.device
+                    or t.dtype != target_dtype
+                    or tuple(int(d) for d in t.shape) != elem_shape
+                    or not t.is_contiguous()
+                    or t.untyped_storage().data_ptr() != base_ptr
+                    or int(t.storage_offset()) != expected_off
+                ):
+                    can_reuse = False
+                    break
+                expected_off += stride0
+        if can_reuse:
+            out_shape = (len(tensors), *elem_shape)
+            out = torch.empty((0,), device=t0.device, dtype=target_dtype)
+            out.set_(base_storage, int(t0.storage_offset()), out_shape, _contiguous_strides(out_shape))
+            return out
+
+    return torch.stack([t.detach() for t in tensors], dim=0).to(dtype=target_dtype).contiguous()
 
 
 def _cpu_rotated_matmul(
@@ -203,8 +294,8 @@ class FusedTrellisProjection(nn.Module):
                 cur_row += m.out_features
         total_packed_out = cur_row
 
-        fused_packed = torch.cat([m.packed for m in linears], dim=0).contiguous()
-        fused_scales = torch.cat([m.tile_scales for m in linears], dim=0).contiguous()
+        fused_packed = cat_or_reuse_contiguous([m.packed for m in linears])
+        fused_scales = cat_or_reuse_contiguous([m.tile_scales for m in linears])
         p_off = 0
         s_off = 0
         for m in linears:

@@ -2861,6 +2861,9 @@ class FastDecodeRunner:
         fp4_act_mode: int = 0,
         use_paged_r4kv: bool | None = None,
         ancestor_masks: Sequence[torch.Tensor | None] | None = None,
+        skip_lm_head: bool = False,
+        last_token_only: bool = False,
+        logit_modes: Sequence[str] | None = None,
     ) -> list[torch.Tensor]:
         """Execute a ragged B=1..64 multi-request step through batched T2TC + Paged R4KV.
 
@@ -2870,7 +2873,10 @@ class FastDecodeRunner:
         ``fp4_act_mode=0`` auto Two-Term FP4 on sm_120a) with per-slot Paged R4KV
         (or per-slot FP16 KV when ``kv_mode=='fp16'`` and ``use_paged_r4kv`` is False).
 
-        Returns a list of ``B`` logit tensors with shapes ``[m_i, V]``.
+        ``logit_modes`` may specify ``"all"``, ``"last"``, or ``"none"`` per request so
+        chunked prefill rows that are never sampled skip final norm and ``lm_head``.
+        ``skip_lm_head=True`` is equivalent to ``"none"`` for all requests and
+        ``last_token_only=True`` is equivalent to ``"last"`` for all requests.
         """
         n_req = len(slot_ids)
         if n_req != len(token_batches):
@@ -2885,8 +2891,26 @@ class FastDecodeRunner:
             raise ValueError(
                 f"ancestor_masks length ({len(ancestor_masks)}) != slot_ids length ({n_req})"
             )
+        if logit_modes is not None and len(logit_modes) != n_req:
+            raise ValueError(
+                f"logit_modes length ({len(logit_modes)}) != slot_ids length ({n_req})"
+            )
         if n_req == 0:
             return []
+
+        if skip_lm_head:
+            eff_logit_modes = ["none"] * n_req
+        elif logit_modes is not None:
+            eff_logit_modes = [str(m).strip().lower() for m in logit_modes]
+            for m_mode in eff_logit_modes:
+                if m_mode not in ("all", "last", "none"):
+                    raise ValueError(
+                        f"unsupported logit_mode={m_mode!r}; expected 'all', 'last', or 'none'"
+                    )
+        elif last_token_only:
+            eff_logit_modes = ["last"] * n_req
+        else:
+            eff_logit_modes = ["all"] * n_req
 
         sids: list[int] = []
         flat_ids: list[int] = []
@@ -3192,20 +3216,54 @@ class FastDecodeRunner:
                     )
                     hidden = residual + mlp_out
 
-            hidden = self._norm(hidden)
-            logits_flat = self._project_batched_linear(
-                self._lm_head, hidden, fp4_act_mode=fp4_act_mode
-            )[0]
-            if self._final_logit_softcapping is not None:
-                cap = self._final_logit_softcapping
-                logits_flat = torch.tanh(logits_flat / cap) * cap
+            need_all_rows = all(m_mode == "all" for m_mode in eff_logit_modes)
+            if need_all_rows:
+                hidden = self._norm(hidden)
+                logits_flat = self._project_batched_linear(
+                    self._lm_head, hidden, fp4_act_mode=fp4_act_mode
+                )[0]
+                if self._final_logit_softcapping is not None:
+                    cap = self._final_logit_softcapping
+                    logits_flat = torch.tanh(logits_flat / cap) * cap
+                out_logits = [logits_flat[s0:s1] for s0, s1 in spans]
+            else:
+                sel_indices: list[int] = []
+                out_spans: list[tuple[int, int]] = []
+                out_cur = 0
+                for (s0, s1), m_mode in zip(spans, eff_logit_modes):
+                    if m_mode == "none":
+                        out_spans.append((out_cur, out_cur))
+                    elif m_mode == "last":
+                        sel_indices.append(s1 - 1)
+                        out_spans.append((out_cur, out_cur + 1))
+                        out_cur += 1
+                    else:
+                        sel_indices.extend(range(s0, s1))
+                        cnt = s1 - s0
+                        out_spans.append((out_cur, out_cur + cnt))
+                        out_cur += cnt
+                if not sel_indices:
+                    empty_lg = torch.empty(
+                        (0, self._vocab_size), dtype=hidden.dtype, device=self.device
+                    )
+                    out_logits = [empty_lg for _ in range(n_req)]
+                else:
+                    idx_t = torch.tensor(sel_indices, dtype=torch.long, device=self.device)
+                    h_sel = self._norm(hidden.index_select(1, idx_t))
+                    logits_sel = self._project_batched_linear(
+                        self._lm_head, h_sel, fp4_act_mode=fp4_act_mode
+                    )[0]
+                    if self._final_logit_softcapping is not None:
+                        cap = self._final_logit_softcapping
+                        logits_sel = torch.tanh(logits_sel / cap) * cap
+                    out_logits = [logits_sel[o0:o1] for o0, o1 in out_spans]
 
         for i, sid in enumerate(sids):
             self._ragged_slot_lens[sid] = end_pos_per_req[i]
             if use_paged and paged_kv is not None:
                 paged_kv.seq_lens[sid] = end_pos_per_req[i]
 
-        return [logits_flat[s0:s1] for s0, s1 in spans]
+        return out_logits
 
     def _prepare_prompt_ids(
         self, prompt_or_ids: str | torch.Tensor | Sequence[int]

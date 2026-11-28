@@ -1122,3 +1122,47 @@ def test_live_hy4_qsplit_and_vup_bmm_parity() -> None:
         got_v = v_up(ctx_c)
         ref_v = torch.einsum("...hc,hvc->...hv", ctx_c, w_uv)
         assert torch.allclose(got_v, ref_v, atol=1e-5)
+
+
+def test_hybrid_gdn_ab_weight_zero_copy_reuse() -> None:
+    """GDN ab_weight rebinds in_proj_a/b as zero-copy views and reuses storage in a 2nd runner."""
+    transformers_q35 = pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+    cfg_mod = pytest.importorskip("transformers.models.qwen3_5.configuration_qwen3_5")
+
+    torch.manual_seed(7)
+    cfg = cfg_mod.Qwen3_5TextConfig(
+        vocab_size=128,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        layer_types=["linear_attention", "full_attention"],
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        linear_conv_kernel_dim=4,
+        partial_rotary_factor=0.25,
+    )
+    model = transformers_q35.Qwen3_5ForCausalLM(cfg).eval()
+    prompt = torch.tensor([[3, 9, 15, 22]])
+    with torch.no_grad():
+        ref_ids = model.generate(prompt, max_new_tokens=4, do_sample=False)[0, prompt.shape[1] :].tolist()
+
+    r1 = HybridFastDecodeRunner(model, max_seq_len=32, kv_mode="fp16", use_cuda_graph=False)
+    la = model.model.layers[0].linear_attn
+    ab_ptr = r1._specs[0].ab_weight.untyped_storage().data_ptr()
+    assert la.in_proj_a.weight.untyped_storage().data_ptr() == ab_ptr
+    assert la.in_proj_b.weight.untyped_storage().data_ptr() == ab_ptr
+
+    # Model forward and a 2nd runner both work identically and reuse the exact same ab_weight storage.
+    with torch.no_grad():
+        after_ids = model.generate(prompt, max_new_tokens=4, do_sample=False)[0, prompt.shape[1] :].tolist()
+    assert after_ids == ref_ids
+
+    r2 = HybridFastDecodeRunner(model, max_seq_len=32, kv_mode="fp16", use_cuda_graph=False)
+    assert r2._specs[0].ab_weight.data_ptr() == r1._specs[0].ab_weight.data_ptr()
+    assert r1.generate(prompt, max_new_tokens=4)["token_ids"] == ref_ids
+    assert r2.generate(prompt, max_new_tokens=4)["token_ids"] == ref_ids
