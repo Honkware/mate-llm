@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 import time
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable
 
 import torch
 import torch.nn as nn
@@ -11,7 +12,7 @@ import torch.nn as nn
 from ._int8 import Int8Linear
 from ._policy import DEFAULT_SKIP_NAMES, RoleQuantPolicy, _set_submodule, classify_module_role
 from .linear import HRQLinear, TrellisLinear, TrellisQLoRALinear
-from .quantize import QuantizedMatrix, resolve_hrq_format, save_checkpoint
+from .quantize import QuantizedMatrix, load_checkpoint, resolve_hrq_format, save_checkpoint
 
 
 @dataclass(slots=True)
@@ -686,3 +687,211 @@ def export_quantized_model(
 
     save_checkpoint(path, qms, extra_tensors=extra)
     return len(qms)
+
+
+def _find_mate_checkpoint_in_dir(
+    directory: Path,
+    checkpoint_file: str = "model.mate.safetensors",
+) -> Path | None:
+    direct = directory / checkpoint_file
+    if direct.is_file():
+        return direct
+    matches = sorted(directory.glob("*.mate.safetensors"))
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def is_mate_repo(
+    repo_or_dir: str | Path,
+    checkpoint_file: str = "model.mate.safetensors",
+) -> bool:
+    """Return True if repo_or_dir is a local directory or HF Hub repo holding a MATE checkpoint."""
+    local = Path(repo_or_dir)
+    if local.is_dir():
+        return _find_mate_checkpoint_in_dir(local, checkpoint_file=checkpoint_file) is not None
+    if local.exists():
+        return False
+
+    repo_id = str(repo_or_dir)
+    if "/" not in repo_id:
+        return False
+    try:
+        from huggingface_hub import HfApi, snapshot_download
+    except ImportError:
+        return False
+
+    try:
+        cached = Path(
+            snapshot_download(
+                repo_id=repo_id,
+                allow_patterns=[checkpoint_file, "*.mate.safetensors"],
+                local_files_only=True,
+            )
+        )
+        if _find_mate_checkpoint_in_dir(cached, checkpoint_file=checkpoint_file) is not None:
+            return True
+    except Exception:
+        pass
+
+    try:
+        return bool(HfApi().file_exists(repo_id=repo_id, filename=checkpoint_file, repo_type="model"))
+    except Exception:
+        return False
+
+
+def _instantiate_meta_causal_lm(cfg: Any, *, trust_remote_code: bool = True) -> nn.Module:
+    import transformers
+    from transformers import AutoModelForCausalLM
+
+    text_cfg = getattr(cfg, "text_config", cfg)
+    with torch.device("meta"):
+        try:
+            return AutoModelForCausalLM.from_config(text_cfg, trust_remote_code=trust_remote_code)
+        except ValueError:
+            archs = list(getattr(text_cfg, "architectures", None) or getattr(cfg, "architectures", None) or ())
+            for arch in archs:
+                cls = getattr(transformers, arch, None)
+                if cls is not None:
+                    return cls.from_config(text_cfg) if hasattr(cls, "from_config") else cls(text_cfg)
+            raise
+
+
+def _reinit_rotary_embeddings(model: nn.Module, target_dev: torch.device) -> None:
+    """Re-instantiate rotary embedding modules on target_dev so meta inv_freq buffers are populated."""
+    for mname, mod in list(model.named_modules()):
+        if not any("inv_freq" in bname for bname in mod._buffers):
+            continue
+        if hasattr(mod, "config") and len(list(mod.parameters(recurse=False))) == 0:
+            try:
+                fresh = type(mod)(mod.config).to(target_dev)
+                _set_submodule(model, mname, fresh)
+                continue
+            except Exception:
+                pass
+        if hasattr(mod, "rope_init_fn") and hasattr(mod, "inv_freq"):
+            inv_freq, attention_scaling = mod.rope_init_fn(mod.config, device=target_dev)
+            mod._buffers["inv_freq"] = inv_freq
+            if hasattr(mod, "original_inv_freq"):
+                mod.original_inv_freq = inv_freq
+            if hasattr(mod, "attention_scaling"):
+                mod.attention_scaling = attention_scaling
+
+
+def load_quantized_model(
+    repo_or_dir: str | Path,
+    *,
+    device: str | torch.device = "auto",
+    dtype: torch.dtype = torch.bfloat16,
+    checkpoint_file: str = "model.mate.safetensors",
+    trust_remote_code: bool = True,
+) -> tuple[nn.Module, Any]:
+    """Load a self-contained MATE directory or Hugging Face repo without downloading BF16 weights."""
+    try:
+        from transformers import AutoConfig, AutoTokenizer
+    except ImportError as exc:
+        raise RuntimeError(
+            "transformers is required to load MATE Hugging Face repos (install mate-quant[hf])"
+        ) from exc
+
+    local_path = Path(repo_or_dir)
+    if local_path.is_file():
+        raise ValueError(
+            f"Expected a directory or HF repo id, got file: {local_path}. "
+            "Pass the parent directory or use mate.load_checkpoint()."
+        )
+    if local_path.is_dir():
+        local_dir = local_path
+    else:
+        try:
+            from huggingface_hub import snapshot_download
+        except ImportError as exc:
+            raise RuntimeError(
+                "huggingface_hub is required to download MATE repos (install mate-quant[hf])"
+            ) from exc
+        local_dir = Path(snapshot_download(repo_id=str(repo_or_dir)))
+
+    ckpt_path = _find_mate_checkpoint_in_dir(local_dir, checkpoint_file=checkpoint_file)
+    if ckpt_path is None:
+        raise FileNotFoundError(f"No {checkpoint_file} found in {local_dir}")
+
+    if isinstance(device, str) and device == "auto":
+        target_dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        target_dev = torch.device(device)
+
+    cfg = AutoConfig.from_pretrained(str(local_dir), trust_remote_code=trust_remote_code)
+    model = _instantiate_meta_causal_lm(cfg, trust_remote_code=trust_remote_code)
+    model.eval()
+
+    qms, extra, _ = load_checkpoint(str(ckpt_path))
+    double_cls = None
+    for name, qm in qms.items():
+        bias = extra.pop(f"{name}.bias", None)
+        b_dev = bias.to(device=target_dev, dtype=dtype) if bias is not None else None
+        signs_out = extra.pop(f"{name}.signs_out", None)
+        if signs_out is not None:
+            if double_cls is None:
+                from .double_hadamard import DoubleHadamardTrellisLinear
+
+                double_cls = DoubleHadamardTrellisLinear
+            try:
+                orig_mod = model.get_submodule(name)
+                orig_out = int(getattr(orig_mod, "out_features", qm.out_features))
+            except AttributeError:
+                orig_out = qm.out_features
+            repl: nn.Module = double_cls(
+                qm,
+                signs_out=signs_out,
+                out_features=orig_out,
+                bias=b_dev,
+            ).to(target_dev)
+        else:
+            repl = TrellisLinear(qm, bias=b_dev).to(target_dev)
+        _set_submodule(model, name, repl)
+
+    # remove_duplicate=False ensures tied weights (such as lm_head.weight) are rebound too.
+    loaded_params: dict[str, nn.Parameter] = {}
+    for pname, param in list(model.named_parameters(remove_duplicate=False)):
+        if param.device.type != "meta":
+            loaded_params[pname] = param
+            continue
+        parent_name, attr = pname.rsplit(".", 1) if "." in pname else ("", pname)
+        parent = model.get_submodule(parent_name) if parent_name else model
+        t = extra.get(pname)
+        if t is None and pname == "lm_head.weight":
+            embed_param = loaded_params.get("model.embed_tokens.weight")
+            if embed_param is not None:
+                parent._parameters[attr] = embed_param
+                loaded_params[pname] = embed_param
+                continue
+            t = extra.get("model.embed_tokens.weight")
+        if t is None:
+            t = torch.ones(param.shape, dtype=dtype)
+        # Preserve float32 state-space decay parameters when saved in float32.
+        dt = (
+            torch.float32
+            if (t.dtype == torch.float32 and ("A_log" in pname or "dt_bias" in pname))
+            else dtype
+        )
+        new_p = nn.Parameter(t.to(device=target_dev, dtype=dt), requires_grad=False)
+        parent._parameters[attr] = new_p
+        loaded_params[pname] = new_p
+
+    _reinit_rotary_embeddings(model, target_dev)
+
+    for bname, buf in list(model.named_buffers(remove_duplicate=False)):
+        if buf.device.type != "meta":
+            continue
+        t = extra.get(bname)
+        parent_name, attr = bname.rsplit(".", 1) if "." in bname else ("", bname)
+        parent = model.get_submodule(parent_name) if parent_name else model
+        parent._buffers[attr] = (
+            t.to(device=target_dev)
+            if t is not None
+            else torch.zeros(buf.shape, dtype=buf.dtype, device=target_dev)
+        )
+
+    tokenizer = AutoTokenizer.from_pretrained(str(local_dir), trust_remote_code=trust_remote_code)
+    model.eval()
+    return model, tokenizer

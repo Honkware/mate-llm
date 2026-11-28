@@ -53,6 +53,7 @@ _EXPORTS: dict[str, tuple[str, str | None]] = {
     "QuantReport": (".hf", "QuantReport"),
     "attach_trellis_qlora": (".hf", "attach_trellis_qlora"),
     "export_quantized_model": (".hf", "export_quantized_model"),
+    "load_quantized_model": (".hf", "load_quantized_model"),
     "quantize_model": (".hf", "quantize_model"),
     # hf_cache
     "IsoQuantHFCache": (".hf_cache", "IsoQuantHFCache"),
@@ -237,6 +238,7 @@ __all__ = [
     "is_hybrid_supported_model",
     "is_supported_model",
     "load_checkpoint",
+    "load_quantized_model",
     "loftq_trellis_init",
     "log_sinkhorn_varn",
     "make_codebook",
