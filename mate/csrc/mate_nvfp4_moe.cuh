@@ -7,8 +7,10 @@
 namespace mate_nvfp4_moe {
 
 // Native CUDA-Graph-safe grouped top-k NVFP4 MoE FFN (zero host sync).
-// Supports M == 1 fused gate_up + activation + down + PSR reduce fast path
-// and M >= 2 device-sorted expert-grouped TILE_M=8 single-weight-stream path.
+// Supports:
+//   - M == 1 fused gate_up + activation + 2-row warp-parallel down+PSR fast path
+//   - 2 <= M <= 8 FP32-mid zero-idle-lane grouped path (exact M=1 parity for spec verify)
+//   - M >= 9 software-pipelined Swap-AB m16n8k16 BF16 Tensor-Core grouped path
 // E2M1 nibble order: low nibble = even column, high nibble = odd column.
 // Scale layout: 1 FP8 E4M3FN byte per 16 elements along K, times per-expert FP32 outer_scale.
 torch::Tensor mate_cuda_grouped_moe_nvfp4(

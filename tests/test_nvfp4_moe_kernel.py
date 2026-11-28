@@ -659,7 +659,7 @@ def test_cuda_grouped_moe_nvfp4_and_mxfp8_gpu_parity(batch_m: int, act_kind: int
         deterministic_psr=True,
         bf16_mid=False,
     )
-    if batch_m == 1:
+    if batch_m <= 8:
         assert (y_cu - y_ref).abs().max().item() < 5e-4
     else:
         y_ref_bf16 = grouped_moe_nvfp4_ref(
@@ -687,7 +687,7 @@ def test_cuda_grouped_moe_nvfp4_and_mxfp8_gpu_parity(batch_m: int, act_kind: int
         deterministic_psr=True,
         bf16_mid=False,
     )
-    if batch_m == 1:
+    if batch_m <= 8:
         assert (ym_cu - ym_ref).abs().max().item() < 5e-4
     else:
         ym_ref_bf16 = grouped_moe_mxfp8_ref(
@@ -735,16 +735,17 @@ def test_cuda_inkling_shape_nvfp4_and_mxfp8_gpu_parity(batch_m: int) -> None:
         deterministic_psr=True,
         bf16_mid=False,
     )
-    if batch_m == 1:
+    if batch_m <= 8:
         assert (y_cu - y_ref).abs().max().item() < 5e-4
-        perm = torch.tensor([5, 2, 7, 0, 4, 1, 6, 3], device=dev, dtype=torch.long)
-        y_perm = grouped_moe_nvfp4(
-            x, topk_ids[:, perm], topk_weights[:, perm],
-            w13_p, w13_s, w13_os, w2_p, w2_s, w2_os,
-            act_kind=3, gate_cap=4.0, up_cap=25.0, out_dtype=torch.float32,
-            deterministic_psr=True,
-        )
-        assert torch.equal(y_cu, y_perm), "M=1 fused down_reduce must be bit-identical under permutation"
+        if batch_m == 1:
+            perm = torch.tensor([5, 2, 7, 0, 4, 1, 6, 3], device=dev, dtype=torch.long)
+            y_perm = grouped_moe_nvfp4(
+                x, topk_ids[:, perm], topk_weights[:, perm],
+                w13_p, w13_s, w13_os, w2_p, w2_s, w2_os,
+                act_kind=3, gate_cap=4.0, up_cap=25.0, out_dtype=torch.float32,
+                deterministic_psr=True,
+            )
+            assert torch.equal(y_cu, y_perm), "M=1 fused down_reduce must be bit-identical under permutation"
     else:
         y_ref_bf16 = grouped_moe_nvfp4_ref(
             x, topk_ids, topk_weights, w13_p, w13_s, w13_os, w2_p, w2_s, w2_os,
@@ -771,7 +772,7 @@ def test_cuda_inkling_shape_nvfp4_and_mxfp8_gpu_parity(batch_m: int) -> None:
         deterministic_psr=True,
         bf16_mid=False,
     )
-    if batch_m == 1:
+    if batch_m <= 8:
         assert (ym_cu - ym_ref).abs().max().item() < 5e-4
     else:
         ym_ref_bf16 = grouped_moe_mxfp8_ref(
