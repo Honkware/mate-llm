@@ -13,6 +13,7 @@ import argparse
 from dataclasses import dataclass
 import gc
 import hashlib
+import inspect
 import json
 import math
 from pathlib import Path
@@ -43,8 +44,13 @@ from benchmarks.frontier_showdown_protocol import (  # noqa: E402
     load_lane_checkpoint,
     record_cell_checkpoint,
 )
+from mate import cuda_ext  # noqa: E402
 from mate.cuda_ext._ops_hyper import HYPER_INKLING_CTRL  # noqa: E402
-from mate.cuda_ext._ops_kv import inkling_dyn_conv4  # noqa: E402
+from mate.cuda_ext._ops_kv import (  # noqa: E402
+    inkling_dyn_conv4,
+    r4kv_inkling_decode_attn,
+    r4kv_paged_write,
+)
 from mate.hybrid_decode import (  # noqa: E402
     HybridFastDecodeRunner,
     LoopExecutionConfig,
@@ -68,7 +74,11 @@ from mate.speculative import (  # noqa: E402
     _DraftDistribution,
     lossless_verify_chain,
 )
-from mate.static_kv import StaticFP16KVCache, StaticR4KVCache  # noqa: E402
+from mate.static_kv import (  # noqa: E402
+    StaticFP16KVCache,
+    StaticR4KVCache,
+    _r4_quantize_pack_torch,
+)
 from mate.stream_quant import (  # noqa: E402
     estimate_profile_byte_budget,
     get_quant_profile,
@@ -727,6 +737,342 @@ class _LivePackedTrellisMoE(TrellisMoEBlock):
         return y_2d.reshape(orig_shape)
 
 
+def _call_optional_grouped_moe(
+    fn: Any,
+    positional_args: tuple[Any, ...],
+    optional_kwargs: dict[str, Any],
+) -> torch.Tensor:
+    """Call grouped_moe_nvfp4/mxfp8 while matching only supported keyword arguments."""
+    sig = inspect.signature(fn)
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    if has_var_kw:
+        return fn(*positional_args, **optional_kwargs)
+    filtered = {k: v for k, v in optional_kwargs.items() if k in sig.parameters}
+    return fn(*positional_args, **filtered)
+
+
+def _decode_mxfp8_expert_f32(w_fp8: torch.Tensor, sc_u8: torch.Tensor) -> torch.Tensor:
+    """Decode a single expert MXFP8 weight [M, K] with 2D or 1D UE8M0 scales to FP32."""
+    from mate.mlx_import import _decode_e8m0_scales
+    from mate.stream_quant import dequantize_mxfp8
+
+    if (
+        sc_u8.ndim == w_fp8.ndim
+        and w_fp8.ndim == 2
+        and w_fp8.shape[0] == sc_u8.shape[0] * 32
+        and w_fp8.shape[1] == sc_u8.shape[1] * 32
+    ):
+        w_f32 = w_fp8.to(dtype=torch.float32)
+        sc_f32 = _decode_e8m0_scales(sc_u8, device=w_fp8.device)
+        sc_full = sc_f32.repeat_interleave(32, dim=0).repeat_interleave(32, dim=1)
+        return (w_f32 * sc_full).contiguous()
+    return dequantize_mxfp8(w_fp8, sc_u8, block_size=32)
+
+
+class _LiveNativeNVFP4MoE(nn.Module):
+    """Zero-copy native NVFP4 MoE layer holding packed FP4 slabs on device."""
+
+    def __init__(
+        self,
+        *,
+        hidden_dim: int,
+        expert_dim: int,
+        num_experts: int,
+        top_k: int,
+        router: nn.Module,
+        w13_packed: torch.Tensor,
+        w13_scale: torch.Tensor,
+        w13_outer_scale: torch.Tensor,
+        w2_packed: torch.Tensor,
+        w2_scale: torch.Tensor,
+        w2_outer_scale: torch.Tensor,
+        device: torch.device,
+        router_bias: torch.Tensor | None = None,
+        routing_mode: int = 0,
+        route_scale: float = 1.0,
+        renorm: bool = True,
+        scoring_func: str = "",
+        act_kind: int = 2,
+        gate_cap: float = 4.0,
+        up_cap: float = 25.0,
+        deterministic_psr: bool = True,
+    ) -> None:
+        super().__init__()
+        self.hidden_dim = int(hidden_dim)
+        self.expert_dim = int(expert_dim)
+        self.num_experts = int(num_experts)
+        self.top_k = int(top_k)
+        self.route_scale = float(route_scale)
+        self.renorm = bool(renorm)
+        self.scoring_func = str(scoring_func)
+        self.routing_mode = int(routing_mode)
+        self.act_kind = int(act_kind)
+        self.gate_cap = float(gate_cap)
+        self.up_cap = float(up_cap)
+        self.deterministic_psr = bool(deterministic_psr)
+        self.gate = router
+        self.shared_expert = None
+        self.shared_expert_gate = None
+        if router_bias is not None:
+            self.register_buffer(
+                "router_bias",
+                router_bias.detach().to(device=device, dtype=torch.float32).contiguous(),
+            )
+        else:
+            self.router_bias = None
+
+        self.register_buffer("_w13_packed", w13_packed)
+        self.register_buffer("_w13_scale", w13_scale)
+        self.register_buffer("_w13_outer_scale", w13_outer_scale)
+        self.register_buffer("_w2_packed", w2_packed)
+        self.register_buffer("_w2_scale", w2_scale)
+        self.register_buffer("_w2_outer_scale", w2_outer_scale)
+        self.nvfp4_slabs: dict[str, Any] = {
+            "w13_packed": self._w13_packed,
+            "w13_scale": self._w13_scale,
+            "w13_outer_scale": self._w13_outer_scale,
+            "w2_packed": self._w2_packed,
+            "w2_scale": self._w2_scale,
+            "w2_outer_scale": self._w2_outer_scale,
+            "hidden_size": self.hidden_dim,
+            "inter_size": self.expert_dim,
+            "num_experts": self.num_experts,
+        }
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        from mate.cuda_ext import _ops_moe
+        from mate.cuda_ext._ops_moe import moe_activation_mul, moe_route_topk
+
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, self.hidden_dim)
+        router_logits = self.gate(x_2d)
+        topk_ids, topk_weights = moe_route_topk(
+            router_logits,
+            self.top_k,
+            routing_mode=self.routing_mode,
+            router_bias=self.router_bias,
+            route_scale=self.route_scale,
+            renorm=self.renorm,
+        )
+        slabs = self.nvfp4_slabs
+        grouped_fn = getattr(_ops_moe, "grouped_moe_nvfp4", None)
+        if grouped_fn is not None:
+            y_2d = _call_optional_grouped_moe(
+                grouped_fn,
+                (
+                    x_2d,
+                    topk_ids,
+                    topk_weights,
+                    slabs["w13_packed"],
+                    slabs["w13_scale"],
+                    slabs["w13_outer_scale"],
+                    slabs["w2_packed"],
+                    slabs["w2_scale"],
+                    slabs["w2_outer_scale"],
+                ),
+                {
+                    "hidden_size": self.hidden_dim,
+                    "inter_size": self.expert_dim,
+                    "act_kind": self.act_kind,
+                    "gate_cap": self.gate_cap,
+                    "up_cap": self.up_cap,
+                    "out_dtype": x.dtype,
+                    "deterministic_psr": self.deterministic_psr,
+                },
+            )
+            return y_2d.reshape(orig_shape)
+
+        from mate.mlx_import import dequantize_nvfp4
+
+        x_f32 = x_2d.to(torch.float32)
+        batch_m = int(x_f32.shape[0])
+        ids_cpu = topk_ids.detach().cpu().tolist()
+        w_cpu = topk_weights.detach().cpu().to(torch.float32).tolist()
+        y_acc = torch.zeros((batch_m, self.hidden_dim), dtype=torch.float32, device=x.device)
+        deq_cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        for m in range(batch_m):
+            pairs = [
+                (int(ids_cpu[m][k_i]), k_i)
+                for k_i in range(len(ids_cpu[m]))
+                if 0 <= int(ids_cpu[m][k_i]) < self.num_experts
+            ]
+            if self.deterministic_psr:
+                pairs.sort(key=lambda item: (item[0], item[1]))
+            x_tok = x_f32[m : m + 1]
+            acc = torch.zeros((self.hidden_dim,), dtype=torch.float32, device=x.device)
+            for eid, k_i in pairs:
+                pair_w = deq_cache.get(eid)
+                if pair_w is None:
+                    w13_e = dequantize_nvfp4(
+                        slabs["w13_packed"][eid],
+                        slabs["w13_scale"][eid],
+                        slabs["w13_outer_scale"][eid],
+                    )
+                    w2_e = dequantize_nvfp4(
+                        slabs["w2_packed"][eid],
+                        slabs["w2_scale"][eid],
+                        slabs["w2_outer_scale"][eid],
+                    )
+                    pair_w = (w13_e, w2_e)
+                    deq_cache[eid] = pair_w
+                w13_e, w2_e = pair_w
+                gu = F.linear(x_tok, w13_e)
+                act = moe_activation_mul(
+                    gu[:, : self.expert_dim],
+                    gu[:, self.expert_dim :],
+                    act_kind=self.act_kind,
+                    gate_cap=self.gate_cap,
+                    up_cap=self.up_cap,
+                )
+                y_e = F.linear(act, w2_e)[0]
+                acc = acc + y_e * float(w_cpu[m][k_i])
+            y_acc[m] = acc
+        return y_acc.to(dtype=x.dtype).reshape(orig_shape)
+
+
+class _LiveNativeMXFP8MoE(nn.Module):
+    """Zero-copy native MXFP8 MoE layer holding FP8 weights and UE8M0 scales on device."""
+
+    def __init__(
+        self,
+        *,
+        hidden_dim: int,
+        expert_dim: int,
+        num_experts: int,
+        top_k: int,
+        router: nn.Module,
+        w13_fp8: torch.Tensor,
+        w13_scale: torch.Tensor,
+        w2_fp8: torch.Tensor,
+        w2_scale: torch.Tensor,
+        device: torch.device,
+        router_bias: torch.Tensor | None = None,
+        routing_mode: int = 0,
+        route_scale: float = 1.0,
+        renorm: bool = True,
+        scoring_func: str = "",
+        act_kind: int = 2,
+        gate_cap: float = 4.0,
+        up_cap: float = 25.0,
+        deterministic_psr: bool = True,
+    ) -> None:
+        super().__init__()
+        self.hidden_dim = int(hidden_dim)
+        self.expert_dim = int(expert_dim)
+        self.num_experts = int(num_experts)
+        self.top_k = int(top_k)
+        self.route_scale = float(route_scale)
+        self.renorm = bool(renorm)
+        self.scoring_func = str(scoring_func)
+        self.routing_mode = int(routing_mode)
+        self.act_kind = int(act_kind)
+        self.gate_cap = float(gate_cap)
+        self.up_cap = float(up_cap)
+        self.deterministic_psr = bool(deterministic_psr)
+        self.gate = router
+        self.shared_expert = None
+        self.shared_expert_gate = None
+        if router_bias is not None:
+            self.register_buffer(
+                "router_bias",
+                router_bias.detach().to(device=device, dtype=torch.float32).contiguous(),
+            )
+        else:
+            self.router_bias = None
+
+        self.register_buffer("_w13_fp8", w13_fp8)
+        self.register_buffer("_w13_scale", w13_scale)
+        self.register_buffer("_w2_fp8", w2_fp8)
+        self.register_buffer("_w2_scale", w2_scale)
+        self.mxfp8_slabs: dict[str, Any] = {
+            "w13_fp8": self._w13_fp8,
+            "w13_scale": self._w13_scale,
+            "w2_fp8": self._w2_fp8,
+            "w2_scale": self._w2_scale,
+            "hidden_size": self.hidden_dim,
+            "inter_size": self.expert_dim,
+            "num_experts": self.num_experts,
+        }
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        from mate.cuda_ext import _ops_moe
+        from mate.cuda_ext._ops_moe import moe_activation_mul, moe_route_topk
+
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, self.hidden_dim)
+        router_logits = self.gate(x_2d)
+        topk_ids, topk_weights = moe_route_topk(
+            router_logits,
+            self.top_k,
+            routing_mode=self.routing_mode,
+            router_bias=self.router_bias,
+            route_scale=self.route_scale,
+            renorm=self.renorm,
+        )
+        slabs = self.mxfp8_slabs
+        grouped_fn = getattr(_ops_moe, "grouped_moe_mxfp8", None)
+        if grouped_fn is not None:
+            y_2d = _call_optional_grouped_moe(
+                grouped_fn,
+                (
+                    x_2d,
+                    topk_ids,
+                    topk_weights,
+                    slabs["w13_fp8"],
+                    slabs["w13_scale"],
+                    slabs["w2_fp8"],
+                    slabs["w2_scale"],
+                ),
+                {
+                    "hidden_size": self.hidden_dim,
+                    "inter_size": self.expert_dim,
+                    "act_kind": self.act_kind,
+                    "gate_cap": self.gate_cap,
+                    "up_cap": self.up_cap,
+                    "out_dtype": x.dtype,
+                    "deterministic_psr": self.deterministic_psr,
+                },
+            )
+            return y_2d.reshape(orig_shape)
+
+        x_f32 = x_2d.to(torch.float32)
+        batch_m = int(x_f32.shape[0])
+        ids_cpu = topk_ids.detach().cpu().tolist()
+        w_cpu = topk_weights.detach().cpu().to(torch.float32).tolist()
+        y_acc = torch.zeros((batch_m, self.hidden_dim), dtype=torch.float32, device=x.device)
+        deq_cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        for m in range(batch_m):
+            pairs = [
+                (int(ids_cpu[m][k_i]), k_i)
+                for k_i in range(len(ids_cpu[m]))
+                if 0 <= int(ids_cpu[m][k_i]) < self.num_experts
+            ]
+            if self.deterministic_psr:
+                pairs.sort(key=lambda item: (item[0], item[1]))
+            x_tok = x_f32[m : m + 1]
+            acc = torch.zeros((self.hidden_dim,), dtype=torch.float32, device=x.device)
+            for eid, k_i in pairs:
+                pair_w = deq_cache.get(eid)
+                if pair_w is None:
+                    w13_e = _decode_mxfp8_expert_f32(slabs["w13_fp8"][eid], slabs["w13_scale"][eid])
+                    w2_e = _decode_mxfp8_expert_f32(slabs["w2_fp8"][eid], slabs["w2_scale"][eid])
+                    pair_w = (w13_e, w2_e)
+                    deq_cache[eid] = pair_w
+                w13_e, w2_e = pair_w
+                gu = F.linear(x_tok, w13_e)
+                act = moe_activation_mul(
+                    gu[:, : self.expert_dim],
+                    gu[:, self.expert_dim :],
+                    act_kind=self.act_kind,
+                    gate_cap=self.gate_cap,
+                    up_cap=self.up_cap,
+                )
+                y_e = F.linear(act, w2_e)[0]
+                acc = acc + y_e * float(w_cpu[m][k_i])
+            y_acc[m] = acc
+        return y_acc.to(dtype=x.dtype).reshape(orig_shape)
+
+
 class _LiveInklingBlockAttnRes(nn.Module):
     def __init__(
         self,
@@ -959,7 +1305,9 @@ class _SafetensorsShardReader:
                     self.key_to_file[str(k)] = str(self.root_dir / str(fname))
                 shard_files = []
             else:
-                shard_files = sorted(self.root_dir.glob("*.safetensors"))
+                shard_files = [
+                    p for p in sorted(self.root_dir.glob("*.safetensors")) if p.name != "mtp.safetensors"
+                ]
 
         for sp in shard_files:
             with safe_open(str(sp), framework="pt", device="cpu") as sf:
@@ -993,6 +1341,33 @@ class _SafetensorsShardReader:
         self._handles.clear()
 
 
+def _compute_nvfp4_outer_scale(
+    *,
+    amax: torch.Tensor | None,
+    outer_denom: torch.Tensor | None,
+    scale_2: torch.Tensor | None,
+    is_nvfp4: bool,
+    device: torch.device,
+) -> torch.Tensor | None:
+    """Resolve NVFP4 outer scale s2, using amax / outer_denom when both exist."""
+    if outer_denom is not None:
+        od = outer_denom.to(device=device, dtype=torch.float32, non_blocking=True)
+        if od.numel() == 1:
+            od = od.reshape(())
+        safe_od = torch.where(od.abs() > 1e-30, od, torch.ones_like(od))
+        if amax is not None:
+            am = amax.to(device=device, dtype=torch.float32, non_blocking=True)
+            ratio = am / safe_od
+            return torch.where(od.abs() > 1e-30, ratio, torch.ones_like(ratio))
+        return torch.where(od.abs() > 1e-30, 1.0 / safe_od, torch.ones_like(safe_od))
+    if scale_2 is not None:
+        return scale_2.to(device=device, dtype=torch.float32, non_blocking=True)
+    if amax is not None and is_nvfp4:
+        am = amax.to(device=device, dtype=torch.float32, non_blocking=True)
+        return am / (6.0 * 448.0)
+    return None
+
+
 def _dequantize_inkling_tensor(
     w: torch.Tensor,
     *,
@@ -1004,7 +1379,7 @@ def _dequantize_inkling_tensor(
     device: torch.device,
 ) -> torch.Tensor:
     """Dequantize ModelOpt NVFP4, MXFP8, block-FP8, or dense tensor to FP32 on device."""
-    from mate.mlx_import import dequantize_fp8_block_scaled, dequantize_nvfp4
+    from mate.mlx_import import _decode_e8m0_scales, dequantize_fp8_block_scaled, dequantize_nvfp4
     from mate.stream_quant import dequantize_mxfp8
 
     w_dev = w.to(device=device, non_blocking=True)
@@ -1013,15 +1388,14 @@ def _dequantize_inkling_tensor(
             w_dev, scale_inv.to(device=device, non_blocking=True), block_size=(128, 128)
         )
 
-    s2: torch.Tensor | None = None
-    if outer_denom is not None:
-        od = outer_denom.to(device=device, dtype=torch.float32, non_blocking=True)
-        s2 = torch.where(od.abs() > 1e-30, 1.0 / od, torch.ones_like(od))
-    elif scale_2 is not None:
-        s2 = scale_2.to(device=device, dtype=torch.float32, non_blocking=True)
-    elif amax is not None and scale is not None and w_dev.dtype in (torch.uint8, torch.int8):
-        am = amax.to(device=device, dtype=torch.float32, non_blocking=True)
-        s2 = am / (6.0 * 448.0)
+    is_nvfp4_like = scale is not None and w_dev.dtype in (torch.uint8, torch.int8)
+    s2 = _compute_nvfp4_outer_scale(
+        amax=amax,
+        outer_denom=outer_denom,
+        scale_2=scale_2,
+        is_nvfp4=is_nvfp4_like,
+        device=device,
+    )
 
     if scale is not None:
         sc_dev = scale.to(device=device, non_blocking=True)
@@ -1033,6 +1407,18 @@ def _dequantize_inkling_tensor(
                 return torch.cat([top, bot], dim=0)
             return dequantize_nvfp4(w_dev, sc_dev, s2)
         if w_dev.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+            if (
+                sc_dev.ndim == w_dev.ndim
+                and w_dev.ndim >= 2
+                and w_dev.shape[-2] == sc_dev.shape[-2] * 32
+                and w_dev.shape[-1] == sc_dev.shape[-1] * 32
+            ):
+                sc_f32 = _decode_e8m0_scales(sc_dev, device=device)
+                sc_full = sc_f32.repeat_interleave(32, dim=-2).repeat_interleave(32, dim=-1)
+                out = w_dev.to(dtype=torch.float32) * sc_full
+                if s2 is not None:
+                    out = out * (s2.reshape(()) if s2.numel() == 1 else s2)
+                return out.contiguous()
             return dequantize_mxfp8(w_dev, sc_dev, block_size=32, weight_scale_2=s2)
         out = w_dev.to(dtype=torch.float32)
         if sc_dev.ndim == out.ndim and sc_dev.shape[-1] == out.shape[-1]:
@@ -1236,8 +1622,9 @@ def _build_inkling_moe_layer(
     device: torch.device,
     dtype: torch.dtype,
     scoring_func: str = "",
-) -> _LivePackedTrellisMoE:
-    """Stream-dequantize NVFP4 MoE experts one by one into single-copy GPU trellis slabs."""
+    use_native_nvfp4: bool = False,
+) -> _LivePackedTrellisMoE | _LiveNativeNVFP4MoE | _LiveNativeMXFP8MoE:
+    """Build native zero-copy NVFP4/MXFP8 MoE slabs or stream-quantize into GPU trellis slabs."""
     from mate.quantize import quantize_matrix
 
     prefix = f"model.llm.layers.{layer_idx}.mlp"
@@ -1270,6 +1657,103 @@ def _build_inkling_moe_layer(
     w2_od = reader.get(f"{exp_prefix}.w2_weight_outer_scale_denominator")
     w2_s2 = reader.get(f"{exp_prefix}.w2_weight_scale_2")
     w2_am = reader.get(f"{exp_prefix}.w2_weight_amax")
+
+    if use_native_nvfp4 and w13_raw is not None and w2_raw is not None and w13_sc is not None and w2_sc is not None:
+        if (
+            w13_raw.dtype == torch.uint8
+            and w2_raw.dtype == torch.uint8
+            and w13_raw.ndim == 3
+            and w2_raw.ndim == 3
+            and w13_raw.shape[-1] == w13_sc.shape[-1] * 8
+            and w2_raw.shape[-1] == w2_sc.shape[-1] * 8
+        ):
+            w13_u8 = w13_raw.to(device=device, non_blocking=True).contiguous()
+            w13_sc_t = w13_sc.to(device=device, non_blocking=True).contiguous()
+            w13_sc_u8 = w13_sc_t.view(torch.uint8) if w13_sc_t.element_size() == 1 else w13_sc_t.to(torch.uint8)
+            w2_u8 = w2_raw.to(device=device, non_blocking=True).contiguous()
+            w2_sc_t = w2_sc.to(device=device, non_blocking=True).contiguous()
+            w2_sc_u8 = w2_sc_t.view(torch.uint8) if w2_sc_t.element_size() == 1 else w2_sc_t.to(torch.uint8)
+
+            def _expand_outer(
+                am: torch.Tensor | None,
+                od: torch.Tensor | None,
+                s2: torch.Tensor | None,
+                n_exp: int,
+            ) -> torch.Tensor:
+                val = _compute_nvfp4_outer_scale(
+                    amax=am, outer_denom=od, scale_2=s2, is_nvfp4=True, device=device
+                )
+                if val is None:
+                    return torch.ones((n_exp,), dtype=torch.float32, device=device)
+                if val.ndim == 0 or val.numel() == 1:
+                    return val.reshape(1).expand(n_exp).contiguous()
+                return val.reshape(n_exp).contiguous()
+
+            n_exp = int(w13_u8.shape[0])
+            eff_inter = int(w13_u8.shape[1]) // 2
+            eff_hidden = int(w13_u8.shape[2]) * 2
+            w13_s2_f32 = _expand_outer(w13_am, w13_od, w13_s2, n_exp)
+            w2_s2_f32 = _expand_outer(w2_am, w2_od, w2_s2, n_exp)
+            del w13_raw, w13_sc, w13_od, w13_s2, w13_am, w13_sc_t
+            del w2_raw, w2_sc, w2_od, w2_s2, w2_am, w2_sc_t
+            return _LiveNativeNVFP4MoE(
+                hidden_dim=eff_hidden,
+                expert_dim=eff_inter,
+                num_experts=n_exp,
+                top_k=top_k,
+                router=router,
+                w13_packed=w13_u8,
+                w13_scale=w13_sc_u8,
+                w13_outer_scale=w13_s2_f32,
+                w2_packed=w2_u8,
+                w2_scale=w2_sc_u8,
+                w2_outer_scale=w2_s2_f32,
+                device=device,
+                router_bias=router_bias,
+                routing_mode=routing_mode,
+                scoring_func=scoring_func,
+                act_kind=2,
+                gate_cap=4.0,
+                up_cap=25.0,
+                deterministic_psr=True,
+            )
+
+        if (
+            w13_raw.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+            and w2_raw.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+            and w13_raw.ndim == 3
+            and w2_raw.ndim == 3
+        ):
+            w13_fp8 = w13_raw.to(device=device, non_blocking=True).contiguous()
+            w13_sc_t = w13_sc.to(device=device, non_blocking=True).contiguous()
+            w13_sc_u8 = w13_sc_t.view(torch.uint8) if w13_sc_t.element_size() == 1 else w13_sc_t.to(torch.uint8)
+            w2_fp8 = w2_raw.to(device=device, non_blocking=True).contiguous()
+            w2_sc_t = w2_sc.to(device=device, non_blocking=True).contiguous()
+            w2_sc_u8 = w2_sc_t.view(torch.uint8) if w2_sc_t.element_size() == 1 else w2_sc_t.to(torch.uint8)
+            n_exp = int(w13_fp8.shape[0])
+            eff_inter = int(w13_fp8.shape[1]) // 2
+            eff_hidden = int(w13_fp8.shape[2])
+            del w13_raw, w13_sc, w13_od, w13_s2, w13_am, w13_sc_t
+            del w2_raw, w2_sc, w2_od, w2_s2, w2_am, w2_sc_t
+            return _LiveNativeMXFP8MoE(
+                hidden_dim=eff_hidden,
+                expert_dim=eff_inter,
+                num_experts=n_exp,
+                top_k=top_k,
+                router=router,
+                w13_fp8=w13_fp8,
+                w13_scale=w13_sc_u8,
+                w2_fp8=w2_fp8,
+                w2_scale=w2_sc_u8,
+                device=device,
+                router_bias=router_bias,
+                routing_mode=routing_mode,
+                scoring_func=scoring_func,
+                act_kind=2,
+                gate_cap=4.0,
+                up_cap=25.0,
+                deterministic_psr=True,
+            )
 
     eff_bits = int(max(2, min(4, expert_bits)))
     shared_in_seed = int(seed) + layer_idx * 1009
@@ -1754,6 +2238,7 @@ def _load_live_inkling_from_safetensors(
                 device=device,
                 dtype=load_dtype,
                 scoring_func=scoring_func,
+                use_native_nvfp4=bool(variant.use_native_source),
             )
 
             layers.append(
@@ -1810,14 +2295,28 @@ def _load_live_inkling_from_safetensors(
         lc = LoopExecutionConfig.from_model_config(model.config, num_layers)
         if not is_hybrid_supported_model(model):
             raise RuntimeError("loaded Inkling-2-Mini module rejected by is_hybrid_supported_model")
+        snap_root = snap_dir.parent if snap_dir.is_file() else snap_dir
+        mtp_path = snap_root / "mtp.safetensors"
+        n_nvfp4 = sum(1 for lyr in layers if isinstance(getattr(lyr, "mlp", None), _LiveNativeNVFP4MoE))
+        n_mxfp8 = sum(1 for lyr in layers if isinstance(getattr(lyr, "mlp", None), _LiveNativeMXFP8MoE))
         extra_meta = {
             "logical_visits": lc.total_visits(num_layers) if lc is not None else num_layers,
             "loaded_layers": num_layers,
             "dense_bits": dense_bits,
             "head_bits": head_bits,
             "routed_bits_l0": 4 if variant.use_native_source else int(prof.bits_for_layer_expert(0)),
-            "routed_bits_last": 4 if variant.use_native_source else int(prof.bits_for_layer_expert(num_layers - 1)),
-            "loader": "mate_nvfp4_streaming_safetensors",
+            "routed_bits_last": (
+                8 if n_mxfp8 > 0 else (4 if variant.use_native_source else int(prof.bits_for_layer_expert(num_layers - 1)))
+            ),
+            "native_nvfp4_layers": n_nvfp4,
+            "native_mxfp8_layers": n_mxfp8,
+            "snap_dir": str(snap_root),
+            "mtp_safetensors": str(mtp_path) if mtp_path.is_file() else None,
+            "loader": (
+                "mate_native_nvfp4_mxfp8_zero_copy"
+                if (n_nvfp4 > 0 or n_mxfp8 > 0)
+                else "mate_nvfp4_streaming_safetensors"
+            ),
         }
         return model, tok, extra_meta
     finally:
@@ -1897,25 +2396,60 @@ def _tokenize_prompt(
 # Multi-Slot Ragged Inkling Backend for ForeSparkBatchScheduler
 
 
-@dataclass
-class _InklingSlotState:
-    kv_cache: StaticR4KVCache | StaticFP16KVCache
-    dyn_k_rings: dict[tuple[int, int], torch.Tensor]
-    dyn_k_pos: dict[tuple[int, int], torch.Tensor]
-    dyn_k_hist: dict[tuple[int, int], torch.Tensor]
-    dyn_v_rings: dict[tuple[int, int], torch.Tensor]
-    dyn_v_pos: dict[tuple[int, int], torch.Tensor]
-    dyn_v_hist: dict[tuple[int, int], torch.Tensor]
-    seq_len: int = 0
+def _batched_dyn_conv4_indexed(
+    x_b: torch.Tensor,
+    ring_slab: torch.Tensor,
+    rpos_slab: torch.Tensor,
+    slab_idx_t: torch.Tensor,
+    taps: torch.Tensor,
+    *,
+    conv_residual: bool,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    """Vectorized batched 4-tap causal conv update across arbitrary slab indices (zero Python loop)."""
+    rpos_b = rpos_slab.index_select(0, slab_idx_t)
+    wslot0 = rpos_b & 3
+    v0 = ring_slab[slab_idx_t, :, (wslot0 + 1) & 3, :].to(torch.float32)
+    v1 = ring_slab[slab_idx_t, :, (wslot0 + 2) & 3, :].to(torch.float32)
+    v2 = ring_slab[slab_idx_t, :, (wslot0 + 3) & 3, :].to(torch.float32)
+    xm = x_b[:, :, 0, :].to(torch.float32)
+
+    tf = taps.to(torch.float32)
+    if tf.ndim == 4:
+        w = tf[:, :, 0, :]
+        w0, w1, w2, w3 = w[..., 0:1], w[..., 1:2], w[..., 2:3], w[..., 3:4]
+    elif tf.ndim == 2:
+        w = tf.unsqueeze(0)
+        w0, w1, w2, w3 = w[..., 0:1], w[..., 1:2], w[..., 2:3], w[..., 3:4]
+    elif tf.ndim == 3 and tf.shape[1] == xm.shape[2]:
+        w = tf.unsqueeze(0)
+        w0, w1, w2, w3 = w[..., 0], w[..., 1], w[..., 2], w[..., 3]
+    else:
+        w = tf
+        w0, w1, w2, w3 = w[..., 0:1], w[..., 1:2], w[..., 2:3], w[..., 3:4]
+
+    acc = w0 * v0 + w1 * v1 + w2 * v2 + w3 * xm
+    if bias is not None:
+        bf = bias.to(torch.float32)
+        acc = acc + (bf.unsqueeze(0) if bf.ndim == 2 else bf.view(1, -1, 1))
+    if conv_residual:
+        acc = acc + xm
+
+    ring_slab[slab_idx_t, :, wslot0, :] = x_b[:, :, 0, :].to(dtype=ring_slab.dtype)
+    rpos_slab[slab_idx_t] = rpos_b + 1
+    return acc.to(dtype=x_b.dtype).unsqueeze(2)
 
 
 class InklingRaggedBatchBackend:
-    """Multi-slot ragged decode backend for 48-visit Inkling-2-Mini.
+    """Multi-slot slabbed batched/ragged decode backend for 48-visit Inkling-2-Mini.
 
-    Batches embeddings, Block Attn Res, 4x rank-64 cross-pass controllers, QKV/gate/rel
-    projections, O projection, SiTU MoE, and LM-head across all M_total tokens in a
-    single pass while maintaining isolated per-slot R4KV/FP16 KV caches and 4-tap
-    dynamic conv ring buffers with O(1) crop_slot and free_slot.
+    Stores all slots in contiguous pre-allocated [max_batch, ...] KV slabs and
+    [max_batch, H_kv, 4, D] dynamic conv4 ring slabs. Uniform decode steps
+    (all spans length 1 with B >= 2) execute a single batched dyn_conv4 update,
+    single batched KV write, and single batched r4kv_inkling_decode_attn(b_sz=B)
+    call per visit, with optional CUDA Graph capture when slots 0..B-1 are active.
+    Prefill and mixed ragged steps write directly into zero-copy per-slab views
+    so prefill-to-decode transitions are seamless and zero-copy.
     """
 
     def __init__(
@@ -1924,133 +2458,802 @@ class InklingRaggedBatchBackend:
         *,
         max_seq_len: int,
         kv_mode: str = "r4kv",
+        max_batch_size: int | None = None,
+        use_cuda_graph: bool = False,
+        track_last_hidden: bool = False,
     ) -> None:
         self.runner = runner
         self.max_seq_len = int(max_seq_len)
         self.kv_mode = kv_mode
         self.device = runner.device
         self.dtype = runner.dtype
-        self._slots: dict[int, _InklingSlotState] = {}
-        self._free_pool: list[_InklingSlotState] = []
+        self.use_cuda_graph = bool(use_cuda_graph and self.device.type == "cuda")
+        self._track_last_hidden = bool(track_last_hidden)
 
-    def _make_kv_cache(self) -> StaticR4KVCache | StaticFP16KVCache:
-        base = self.runner._uniform_kv
+        base = runner._uniform_kv
         if base is None:
             raise RuntimeError("InklingRaggedBatchBackend requires uniform looped KV layout")
-        if isinstance(base, StaticR4KVCache):
-            return StaticR4KVCache(
-                num_layers=base.num_layers,
-                n_kv_heads=base.n_kv_heads,
-                head_dim=base.head_dim,
-                max_seq_len=self.max_seq_len,
-                rate=self.runner.r4_rate,
-                device=self.device,
-                dtype=self.dtype,
+        self._is_r4kv = isinstance(base, StaticR4KVCache)
+        self._num_kv_layers = int(base.num_layers)
+        self._n_kv_heads = int(base.n_kv_heads)
+        self._head_dim = int(base.head_dim)
+        self._hist_cap = int(runner._dyn_conv4_hist_cap)
+
+        if self._is_r4kv:
+            assert isinstance(base, StaticR4KVCache)
+            self._r4_rate = base.rate
+            self._r4_k_bits = int(base.k_bits)
+            self._r4_v_bits = int(base.v_bits)
+            self._r4_padded_dim = int(base.padded_dim)
+            self._r4_n_groups = int(base.n_groups)
+            self._r4_k_bpt = int(base.k_bpt)
+            self._r4_v_bpt = int(base.v_bpt)
+            self._r4_use_cuda = bool(base._use_cuda)
+        else:
+            self._r4_rate = "r4v4"
+            self._r4_k_bits = 0
+            self._r4_v_bits = 0
+            self._r4_padded_dim = self._head_dim
+            self._r4_n_groups = 0
+            self._r4_k_bpt = 0
+            self._r4_v_bpt = 0
+            self._r4_use_cuda = False
+
+        init_cap = (
+            int(max_batch_size)
+            if max_batch_size is not None
+            else max(1, int(getattr(runner, "max_batch_size", 1)))
+        )
+        self.max_batch_size = max(1, init_cap)
+
+        self._k_packed_slabs: list[torch.Tensor] = []
+        self._k_scales_slabs: list[torch.Tensor] = []
+        self._v_packed_slabs: list[torch.Tensor] = []
+        self._v_scales_slabs: list[torch.Tensor] = []
+        self._k_dense_slabs: list[torch.Tensor] = []
+        self._v_dense_slabs: list[torch.Tensor] = []
+        self._dense_arange_t: torch.Tensor | None = None
+
+        self._dyn_k_ring_slabs: dict[tuple[int, int], torch.Tensor] = {}
+        self._dyn_k_pos_slabs: dict[tuple[int, int], torch.Tensor] = {}
+        self._dyn_k_hist_slabs: dict[tuple[int, int], torch.Tensor] = {}
+        self._dyn_v_ring_slabs: dict[tuple[int, int], torch.Tensor] = {}
+        self._dyn_v_pos_slabs: dict[tuple[int, int], torch.Tensor] = {}
+        self._dyn_v_hist_slabs: dict[tuple[int, int], torch.Tensor] = {}
+
+        self._slab_kv_views: list[StaticR4KVCache | StaticFP16KVCache] = []
+        self._slab_seq_lens: list[int] = []
+        self._slot_to_slab: dict[int, int] = {}
+        self._free_slabs: list[int] = []
+        self._last_slot_hidden: dict[int, torch.Tensor] = {}
+
+        self._attn_scratch: dict[tuple[int, int], tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        self._decode_graph: Any = None
+        self._graph_batch_size: int = 0
+        self._graph_ids: torch.Tensor | None = None
+        self._graph_pos: torch.Tensor | None = None
+        self._graph_seq: torch.Tensor | None = None
+        self._graph_slab_idx: torch.Tensor | None = None
+        self._graph_flat_slots: torch.Tensor | None = None
+        self._graph_logits: torch.Tensor | None = None
+        self._graph_hidden_norm: torch.Tensor | None = None
+        self._graph_failed: bool = False
+
+        self.batched_decode_steps = 0
+        self.ragged_steps = 0
+        self.graph_replay_steps = 0
+
+        self._alloc_slabs(self.max_batch_size)
+
+    def _make_kv_view(self, slab_idx: int) -> StaticR4KVCache | StaticFP16KVCache:
+        if self._is_r4kv:
+            kv = object.__new__(StaticR4KVCache)
+            kv.num_layers = self._num_kv_layers
+            kv.n_kv_heads = self._n_kv_heads
+            kv.head_dim = self._head_dim
+            kv.max_seq_len = self.max_seq_len
+            kv.rate = self._r4_rate
+            kv.k_bits = self._r4_k_bits
+            kv.v_bits = self._r4_v_bits
+            kv.device = self.device
+            kv.dtype = self.dtype
+            kv.seq_len = 0
+            kv.padded_dim = self._r4_padded_dim
+            kv.n_groups = self._r4_n_groups
+            kv.k_bpt = self._r4_k_bpt
+            kv.v_bpt = self._r4_v_bpt
+            kv.k_packed = [slab[slab_idx : slab_idx + 1] for slab in self._k_packed_slabs]
+            kv.k_scales = [slab[slab_idx : slab_idx + 1] for slab in self._k_scales_slabs]
+            kv.v_packed = [slab[slab_idx : slab_idx + 1] for slab in self._v_packed_slabs]
+            kv.v_scales = [slab[slab_idx : slab_idx + 1] for slab in self._v_scales_slabs]
+            kv.carrier_enabled = False
+            kv.dual_res_q = False
+            kv.rope_inv_freq = None
+            kv.carrier_bk = []
+            kv._carrier_valid = [False] * self._num_kv_layers
+            kv._use_cuda = self._r4_use_cuda
+            kv.supports_cuda_graph = self._r4_use_cuda
+            kv._scratch_by_q = {}
+            kv._o_i8_scratch = {}
+            kv._prefill_fast_kv = None
+            return kv
+
+        kv_f = object.__new__(StaticFP16KVCache)
+        kv_f.num_layers = self._num_kv_layers
+        kv_f.n_kv_heads = self._n_kv_heads
+        kv_f.head_dim = self._head_dim
+        kv_f.max_seq_len = self.max_seq_len
+        kv_f.device = self.device
+        kv_f.dtype = self.dtype
+        kv_f.seq_len = 0
+        kv_f.k_bufs = [slab[slab_idx : slab_idx + 1] for slab in self._k_dense_slabs]
+        kv_f.v_bufs = [slab[slab_idx : slab_idx + 1] for slab in self._v_dense_slabs]
+        assert self._dense_arange_t is not None
+        kv_f.arange_t = self._dense_arange_t
+        return kv_f
+
+    def _alloc_slabs(self, cap: int) -> None:
+        r = self.runner
+        if self._is_r4kv:
+            self._k_packed_slabs = [
+                torch.zeros(
+                    (cap, self._n_kv_heads, self.max_seq_len, self._r4_k_bpt),
+                    dtype=torch.uint8,
+                    device=self.device,
+                )
+                for _ in range(self._num_kv_layers)
+            ]
+            self._k_scales_slabs = [
+                torch.zeros(
+                    (cap, self._n_kv_heads, self.max_seq_len, self._r4_n_groups),
+                    dtype=torch.float16,
+                    device=self.device,
+                )
+                for _ in range(self._num_kv_layers)
+            ]
+            self._v_packed_slabs = [
+                torch.zeros(
+                    (cap, self._n_kv_heads, self.max_seq_len, self._r4_v_bpt),
+                    dtype=torch.uint8,
+                    device=self.device,
+                )
+                for _ in range(self._num_kv_layers)
+            ]
+            self._v_scales_slabs = [
+                torch.zeros(
+                    (cap, self._n_kv_heads, self.max_seq_len, self._r4_n_groups),
+                    dtype=torch.float16,
+                    device=self.device,
+                )
+                for _ in range(self._num_kv_layers)
+            ]
+        else:
+            self._k_dense_slabs = [
+                torch.zeros(
+                    (cap, self._n_kv_heads, self.max_seq_len, self._head_dim),
+                    dtype=self.dtype,
+                    device=self.device,
+                )
+                for _ in range(self._num_kv_layers)
+            ]
+            self._v_dense_slabs = [
+                torch.zeros(
+                    (cap, self._n_kv_heads, self.max_seq_len, self._head_dim),
+                    dtype=self.dtype,
+                    device=self.device,
+                )
+                for _ in range(self._num_kv_layers)
+            ]
+            self._dense_arange_t = torch.arange(self.max_seq_len, dtype=torch.long, device=self.device)
+
+        self._dyn_k_ring_slabs = {
+            k: torch.zeros((cap, int(v.shape[1]), 4, int(v.shape[3])), dtype=v.dtype, device=self.device)
+            for k, v in r._dyn_conv4_k_rings.items()
+        }
+        self._dyn_k_pos_slabs = {
+            k: torch.zeros((cap,), dtype=torch.long, device=self.device)
+            for k in r._dyn_conv4_k_pos
+        }
+        self._dyn_k_hist_slabs = {
+            k: torch.zeros(
+                (cap, int(v.shape[1]), self._hist_cap, int(v.shape[3])), dtype=v.dtype, device=self.device
             )
-        return StaticFP16KVCache(
-            num_layers=base.num_layers,
-            n_kv_heads=base.n_kv_heads,
-            head_dim=base.head_dim,
-            max_seq_len=self.max_seq_len,
-            device=self.device,
-            dtype=self.dtype,
-        )
+            for k, v in r._dyn_conv4_k_hist.items()
+        }
+        self._dyn_v_ring_slabs = {
+            k: torch.zeros((cap, int(v.shape[1]), 4, int(v.shape[3])), dtype=v.dtype, device=self.device)
+            for k, v in r._dyn_conv4_v_rings.items()
+        }
+        self._dyn_v_pos_slabs = {
+            k: torch.zeros((cap,), dtype=torch.long, device=self.device)
+            for k in r._dyn_conv4_v_pos
+        }
+        self._dyn_v_hist_slabs = {
+            k: torch.zeros(
+                (cap, int(v.shape[1]), self._hist_cap, int(v.shape[3])), dtype=v.dtype, device=self.device
+            )
+            for k, v in r._dyn_conv4_v_hist.items()
+        }
 
-    def _alloc_slot_state(self) -> _InklingSlotState:
-        if self._free_pool:
-            st = self._free_pool.pop()
-            st.kv_cache.reset()
-            for d in (
-                st.dyn_k_rings,
-                st.dyn_k_pos,
-                st.dyn_k_hist,
-                st.dyn_v_rings,
-                st.dyn_v_pos,
-                st.dyn_v_hist,
-            ):
-                for t in d.values():
-                    t.zero_()
-            st.seq_len = 0
-            return st
+        self._slab_kv_views = [self._make_kv_view(s) for s in range(cap)]
+        self._slab_seq_lens = [0] * cap
+        self._free_slabs = list(range(cap - 1, -1, -1))
+        self.max_batch_size = cap
 
-        r = self.runner
-        return _InklingSlotState(
-            kv_cache=self._make_kv_cache(),
-            dyn_k_rings={k: torch.zeros_like(v) for k, v in r._dyn_conv4_k_rings.items()},
-            dyn_k_pos={k: torch.zeros_like(v) for k, v in r._dyn_conv4_k_pos.items()},
-            dyn_k_hist={k: torch.zeros_like(v) for k, v in r._dyn_conv4_k_hist.items()},
-            dyn_v_rings={k: torch.zeros_like(v) for k, v in r._dyn_conv4_v_rings.items()},
-            dyn_v_pos={k: torch.zeros_like(v) for k, v in r._dyn_conv4_v_pos.items()},
-            dyn_v_hist={k: torch.zeros_like(v) for k, v in r._dyn_conv4_v_hist.items()},
-            seq_len=0,
-        )
+    def _clear_cuda_graph(self) -> None:
+        self._decode_graph = None
+        self._graph_batch_size = 0
+        self._graph_ids = None
+        self._graph_pos = None
+        self._graph_seq = None
+        self._graph_slab_idx = None
+        self._graph_flat_slots = None
+        self._graph_logits = None
+        self._graph_hidden_norm = None
 
-    def _get_or_create_slot(self, slot_id: int) -> _InklingSlotState:
+    def _grow_slabs(self, new_cap: int) -> None:
+        old_cap = self.max_batch_size
+        if new_cap <= old_cap:
+            return
+        self._clear_cuda_graph()
+
+        def _resize_list(slabs: list[torch.Tensor]) -> list[torch.Tensor]:
+            out: list[torch.Tensor] = []
+            for old in slabs:
+                nxt = torch.zeros((new_cap, *old.shape[1:]), dtype=old.dtype, device=old.device)
+                nxt[:old_cap].copy_(old)
+                out.append(nxt)
+            return out
+
+        def _resize_dict(slabs: dict[tuple[int, int], torch.Tensor]) -> dict[tuple[int, int], torch.Tensor]:
+            out: dict[tuple[int, int], torch.Tensor] = {}
+            for k, old in slabs.items():
+                nxt = torch.zeros((new_cap, *old.shape[1:]), dtype=old.dtype, device=old.device)
+                nxt[:old_cap].copy_(old)
+                out[k] = nxt
+            return out
+
+        if self._is_r4kv:
+            self._k_packed_slabs = _resize_list(self._k_packed_slabs)
+            self._k_scales_slabs = _resize_list(self._k_scales_slabs)
+            self._v_packed_slabs = _resize_list(self._v_packed_slabs)
+            self._v_scales_slabs = _resize_list(self._v_scales_slabs)
+        else:
+            self._k_dense_slabs = _resize_list(self._k_dense_slabs)
+            self._v_dense_slabs = _resize_list(self._v_dense_slabs)
+
+        self._dyn_k_ring_slabs = _resize_dict(self._dyn_k_ring_slabs)
+        self._dyn_k_pos_slabs = _resize_dict(self._dyn_k_pos_slabs)
+        self._dyn_k_hist_slabs = _resize_dict(self._dyn_k_hist_slabs)
+        self._dyn_v_ring_slabs = _resize_dict(self._dyn_v_ring_slabs)
+        self._dyn_v_pos_slabs = _resize_dict(self._dyn_v_pos_slabs)
+        self._dyn_v_hist_slabs = _resize_dict(self._dyn_v_hist_slabs)
+
+        old_lens = list(self._slab_seq_lens)
+        self._slab_seq_lens = old_lens + [0] * (new_cap - old_cap)
+        self._slab_kv_views = [self._make_kv_view(s) for s in range(new_cap)]
+        for s in range(old_cap):
+            self._slab_kv_views[s].seq_len = old_lens[s]
+        self._free_slabs.extend(range(new_cap - 1, old_cap - 1, -1))
+        self._free_slabs.sort(reverse=True)
+        self.max_batch_size = new_cap
+
+    def _get_or_create_slab(self, slot_id: int) -> int:
         sid = int(slot_id)
-        st = self._slots.get(sid)
-        if st is None:
-            st = self._alloc_slot_state()
-            self._slots[sid] = st
-        return st
+        slab_idx = self._slot_to_slab.get(sid)
+        if slab_idx is not None:
+            return slab_idx
+        if not self._free_slabs:
+            self._grow_slabs(max(self.max_batch_size * 2, self.max_batch_size + 1))
+        slab_idx = self._free_slabs.pop()
+        self._slot_to_slab[sid] = slab_idx
+        self._reset_single_slab(slab_idx)
+        return slab_idx
 
-    def _bind_slot(self, st: _InklingSlotState) -> None:
-        r = self.runner
-        r._uniform_kv = st.kv_cache
-        r._dyn_conv4_k_rings = st.dyn_k_rings
-        r._dyn_conv4_k_pos = st.dyn_k_pos
-        r._dyn_conv4_k_hist = st.dyn_k_hist
-        r._dyn_conv4_v_rings = st.dyn_v_rings
-        r._dyn_conv4_v_pos = st.dyn_v_pos
-        r._dyn_conv4_v_hist = st.dyn_v_hist
-        r._seq_len = st.seq_len
+    def _reset_single_slab(self, slab_idx: int) -> None:
+        self._slab_seq_lens[slab_idx] = 0
+        self._slab_kv_views[slab_idx].reset()
+        for d in (
+            self._dyn_k_ring_slabs,
+            self._dyn_k_hist_slabs,
+            self._dyn_v_ring_slabs,
+            self._dyn_v_hist_slabs,
+        ):
+            for t in d.values():
+                t[slab_idx].zero_()
+        for d in (self._dyn_k_pos_slabs, self._dyn_v_pos_slabs):
+            for t in d.values():
+                t[slab_idx] = 0
+
+    def get_last_hidden(self, slot_id: int) -> torch.Tensor | None:
+        return self._last_slot_hidden.get(int(slot_id))
 
     def crop_slot(self, slot_id: int, new_len: int) -> None:
-        st = self._slots.get(int(slot_id))
-        if st is None:
+        slab_idx = self._slot_to_slab.get(int(slot_id))
+        if slab_idx is None:
             return
-        r = self.runner
-        saved = (
-            r._uniform_kv,
-            r._dyn_conv4_k_rings,
-            r._dyn_conv4_k_pos,
-            r._dyn_conv4_k_hist,
-            r._dyn_conv4_v_rings,
-            r._dyn_conv4_v_pos,
-            r._dyn_conv4_v_hist,
-            r._seq_len,
-        )
-        try:
-            self._bind_slot(st)
-            r.crop(int(new_len))
-            st.seq_len = r._seq_len
-        finally:
-            (
-                r._uniform_kv,
-                r._dyn_conv4_k_rings,
-                r._dyn_conv4_k_pos,
-                r._dyn_conv4_k_hist,
-                r._dyn_conv4_v_rings,
-                r._dyn_conv4_v_pos,
-                r._dyn_conv4_v_hist,
-                r._seq_len,
-            ) = saved
+        cur_len = self._slab_seq_lens[slab_idx]
+        if new_len < 0:
+            target = max(0, cur_len + int(new_len))
+        else:
+            target = max(0, min(cur_len, int(new_len)))
+        cap = self._hist_cap
+        for rings, poses, hists in (
+            (self._dyn_k_ring_slabs, self._dyn_k_pos_slabs, self._dyn_k_hist_slabs),
+            (self._dyn_v_ring_slabs, self._dyn_v_pos_slabs, self._dyn_v_hist_slabs),
+        ):
+            for key, ring_slab in rings.items():
+                hist_slab = hists[key]
+                ring_slab[slab_idx].zero_()
+                for lag in range(1, 4):
+                    p = target - lag
+                    if p >= 0:
+                        ring_slab[slab_idx, :, p & 3, :].copy_(hist_slab[slab_idx, :, p % cap, :])
+                poses[key][slab_idx] = target
+        self._slab_seq_lens[slab_idx] = target
+        self._slab_kv_views[slab_idx].crop(target)
 
     def free_slot(self, slot_id: int) -> None:
-        st = self._slots.pop(int(slot_id), None)
-        if st is not None:
-            self._free_pool.append(st)
+        sid = int(slot_id)
+        self._last_slot_hidden.pop(sid, None)
+        slab_idx = self._slot_to_slab.pop(sid, None)
+        if slab_idx is not None:
+            self._reset_single_slab(slab_idx)
+            self._free_slabs.append(slab_idx)
+            self._free_slabs.sort(reverse=True)
 
     def reset_slots(self) -> None:
-        for st in self._slots.values():
-            self._free_pool.append(st)
-        self._slots.clear()
+        self._slot_to_slab.clear()
+        self._last_slot_hidden.clear()
+        for s in range(self.max_batch_size):
+            self._slab_seq_lens[s] = 0
+            self._slab_kv_views[s].reset()
+        for d in (
+            self._dyn_k_ring_slabs,
+            self._dyn_k_pos_slabs,
+            self._dyn_k_hist_slabs,
+            self._dyn_v_ring_slabs,
+            self._dyn_v_pos_slabs,
+            self._dyn_v_hist_slabs,
+        ):
+            for t in d.values():
+                t.zero_()
+        self._free_slabs = list(range(self.max_batch_size - 1, -1, -1))
 
     def release_all_memory(self) -> None:
-        self._slots.clear()
-        self._free_pool.clear()
+        self._clear_cuda_graph()
+        self._attn_scratch.clear()
+        self._slot_to_slab.clear()
+        self._last_slot_hidden.clear()
+        self._free_slabs.clear()
+        self._slab_kv_views.clear()
+        self._slab_seq_lens.clear()
+        self._k_packed_slabs.clear()
+        self._k_scales_slabs.clear()
+        self._v_packed_slabs.clear()
+        self._v_scales_slabs.clear()
+        self._k_dense_slabs.clear()
+        self._v_dense_slabs.clear()
+        self._dyn_k_ring_slabs.clear()
+        self._dyn_k_pos_slabs.clear()
+        self._dyn_k_hist_slabs.clear()
+        self._dyn_v_ring_slabs.clear()
+        self._dyn_v_pos_slabs.clear()
+        self._dyn_v_hist_slabs.clear()
 
     def memory_stats(self) -> dict[str, Any]:
-        return self.runner.memory_stats()
+        stats = dict(self.runner.memory_stats())
+        stats["batched_decode_steps"] = self.batched_decode_steps
+        stats["ragged_steps"] = self.ragged_steps
+        stats["graph_replay_steps"] = self.graph_replay_steps
+        stats["slab_max_batch_size"] = self.max_batch_size
+        return stats
+
+    def _ensure_attn_scratch(
+        self,
+        batch_size: int,
+        n_q_heads: int,
+    ) -> tuple[int, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        if self.device.type != "cuda" or not cuda_ext.is_available():
+            return 1, None, None, None
+        key = (int(batch_size), int(n_q_heads))
+        entry = self._attn_scratch.get(key)
+        if entry is None:
+            max_splits = 32
+            out_dt = torch.float16 if self._is_r4kv else torch.float32
+            p_out = torch.empty(
+                (batch_size, n_q_heads, max_splits, self._head_dim),
+                dtype=out_dt,
+                device=self.device,
+            )
+            p_m = torch.empty((batch_size, n_q_heads, max_splits), dtype=torch.float32, device=self.device)
+            p_l = torch.empty((batch_size, n_q_heads, max_splits), dtype=torch.float32, device=self.device)
+            entry = (max_splits, p_out, p_m, p_l)
+            self._attn_scratch[key] = entry
+        return entry
+
+    def _run_batched_decode_core(
+        self,
+        ids_2d: torch.Tensor,
+        pos_all: torch.Tensor,
+        seq_all: torch.Tensor,
+        slab_idx_t: torch.Tensor,
+        flat_slots: torch.Tensor | None,
+        *,
+        batch_size: int,
+        is_contiguous_prefix: bool,
+        seq_len_hint: int,
+        max_active_seq: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run one true batched [B] decode forward pass across all 48 visits."""
+        r = self.runner
+        b_sz = int(batch_size)
+        hist_cap = self._hist_cap
+        use_cuda_ops = bool(self.device.type == "cuda" and cuda_ext.is_available())
+        hist_pos = pos_all % hist_cap
+        hist_idx_exp = (
+            hist_pos.view(b_sz, 1, 1, 1).expand(b_sz, self._n_kv_heads, 1, self._head_dim)
+            if is_contiguous_prefix
+            else None
+        )
+        kv_idx_exp = (
+            pos_all.view(b_sz, 1, 1, 1).expand(b_sz, self._n_kv_heads, 1, self._head_dim)
+            if (is_contiguous_prefix and not self._is_r4kv)
+            else None
+        )
+
+        hidden = r._lookup_embed(ids_2d)
+        completed_blocks: list[torch.Tensor] = [hidden] if r._has_inkling_block_res else []
+        block_count = 0
+        pass_mem: dict[int, torch.Tensor] = {}
+
+        for spec_idx, loop_iter in r._exec_schedule:
+            spec = r._specs[spec_idx]
+            assert isinstance(spec, _AttnLayerSpec)
+            kv_slot = r._loop_kv_slot_map.get((spec_idx, loop_iter), spec.kv_slot_idx)
+
+            hidden, y_q, y_k, y_v, y_mlp = r._run_inkling_ctrl_step(
+                spec, hidden, pass_mem, completed_blocks, block_count, loop_iter
+            )
+            residual = hidden
+
+            if y_q is not None:
+                assert y_k is not None and y_v is not None
+                assert spec.q_proj is not None and spec.k_proj is not None
+                h_q = spec.input_layernorm(y_q)
+                h_k = spec.input_layernorm(y_k)
+                h_v = spec.input_layernorm(y_v)
+                q_lin = spec.q_proj(h_q)
+                k_lin = spec.k_proj(h_k)
+                v_lin = spec.v_proj(h_v) if spec.v_proj is not None else None
+                h_aux = h_q
+            else:
+                h_norm = spec.input_layernorm(hidden)
+                if spec.qkv_fused is not None and spec.qkv_fused.shared_signs:
+                    outs = spec.qkv_fused(h_norm)
+                    if spec.k_eq_v:
+                        q_lin, k_lin = outs
+                        v_lin = None
+                    else:
+                        q_lin, k_lin, v_lin = outs
+                else:
+                    assert spec.q_proj is not None and spec.k_proj is not None
+                    q_lin = spec.q_proj(h_norm)
+                    k_lin = spec.k_proj(h_norm)
+                    v_lin = spec.v_proj(h_norm) if spec.v_proj is not None else None
+                h_aux = h_norm
+
+            ag_b: torch.Tensor | None = None
+            if spec.has_attn_gate:
+                q_lin, ag_4d = torch.chunk(
+                    q_lin.view(1, b_sz, spec.num_heads, spec.head_dim * 2), 2, dim=-1
+                )
+                ag_b = ag_4d[0].unsqueeze(2).contiguous()
+            else:
+                q_lin = q_lin.view(1, b_sz, spec.num_heads, spec.head_dim)
+                if spec.attn_gate_proj is not None:
+                    ag_b = spec.attn_gate_proj(h_aux).view(b_sz, spec.num_heads, 1, spec.head_dim)
+
+            k_raw = k_lin.view(1, b_sz, spec.num_kv_heads, spec.head_dim)
+            v_raw = k_raw if v_lin is None else v_lin.view(1, b_sz, spec.num_kv_heads, spec.head_dim)
+            q_normed = spec.q_norm(q_lin) if spec.q_norm is not None else q_lin
+            k_normed = spec.k_norm(k_raw) if spec.k_norm is not None else k_raw
+
+            q_b = q_normed[0].unsqueeze(2).contiguous()
+            k_b = k_normed[0].unsqueeze(2).contiguous()
+            v_b = v_raw[0].unsqueeze(2).contiguous()
+            q_rel_b = (
+                spec.q_rel_proj(h_aux).view(b_sz, spec.num_heads, 1, -1).contiguous()
+                if spec.q_rel_proj is not None
+                else None
+            )
+
+            conv_key = (spec.layer_idx, loop_iter)
+            conv_residual = bool(spec.dyn_conv4_residual)
+
+            k_ring_slab = self._dyn_k_ring_slabs.get(conv_key)
+            if k_ring_slab is not None and (
+                spec.dyn_conv4_k_proj is not None or spec.dyn_conv4_k_taps is not None
+            ):
+                k_rpos_slab = self._dyn_k_pos_slabs[conv_key]
+                k_hist_slab = self._dyn_k_hist_slabs.get(conv_key)
+                if k_hist_slab is not None:
+                    if is_contiguous_prefix:
+                        assert hist_idx_exp is not None
+                        k_hist_slab[:b_sz].scatter_(2, hist_idx_exp, k_b.to(k_hist_slab.dtype))
+                    else:
+                        k_hist_slab[slab_idx_t, :, hist_pos, :] = k_b[:, :, 0, :].to(k_hist_slab.dtype)
+                k_taps_b = (
+                    spec.dyn_conv4_k_proj(h_aux).view(b_sz, spec.num_kv_heads, 1, 4)
+                    if spec.dyn_conv4_k_proj is not None
+                    else spec.dyn_conv4_k_taps
+                )
+                assert k_taps_b is not None
+                if is_contiguous_prefix and use_cuda_ops:
+                    k_b = inkling_dyn_conv4(
+                        k_b,
+                        k_ring_slab[:b_sz],
+                        k_taps_b,
+                        k_rpos_slab[:b_sz],
+                        residual=k_b if conv_residual else None,
+                        bias=spec.dyn_conv4_k_bias,
+                        update_ring=True,
+                        advance_ring_pos=True,
+                    )
+                else:
+                    k_b = _batched_dyn_conv4_indexed(
+                        k_b,
+                        k_ring_slab,
+                        k_rpos_slab,
+                        slab_idx_t,
+                        k_taps_b,
+                        conv_residual=conv_residual,
+                        bias=spec.dyn_conv4_k_bias,
+                    )
+
+            v_ring_slab = self._dyn_v_ring_slabs.get(conv_key)
+            if v_ring_slab is not None and (
+                spec.dyn_conv4_v_proj is not None or spec.dyn_conv4_v_taps is not None
+            ):
+                v_rpos_slab = self._dyn_v_pos_slabs[conv_key]
+                v_hist_slab = self._dyn_v_hist_slabs.get(conv_key)
+                if v_hist_slab is not None:
+                    if is_contiguous_prefix:
+                        assert hist_idx_exp is not None
+                        v_hist_slab[:b_sz].scatter_(2, hist_idx_exp, v_b.to(v_hist_slab.dtype))
+                    else:
+                        v_hist_slab[slab_idx_t, :, hist_pos, :] = v_b[:, :, 0, :].to(v_hist_slab.dtype)
+                v_taps_b = (
+                    spec.dyn_conv4_v_proj(h_aux).view(b_sz, spec.num_kv_heads, 1, 4)
+                    if spec.dyn_conv4_v_proj is not None
+                    else spec.dyn_conv4_v_taps
+                )
+                assert v_taps_b is not None
+                if is_contiguous_prefix and use_cuda_ops:
+                    v_b = inkling_dyn_conv4(
+                        v_b,
+                        v_ring_slab[:b_sz],
+                        v_taps_b,
+                        v_rpos_slab[:b_sz],
+                        residual=v_b if conv_residual else None,
+                        bias=spec.dyn_conv4_v_bias,
+                        update_ring=True,
+                        advance_ring_pos=True,
+                    )
+                else:
+                    v_b = _batched_dyn_conv4_indexed(
+                        v_b,
+                        v_ring_slab,
+                        v_rpos_slab,
+                        slab_idx_t,
+                        v_taps_b,
+                        conv_residual=conv_residual,
+                        bias=spec.dyn_conv4_v_bias,
+                    )
+
+            if self._is_r4kv:
+                kp_slab = self._k_packed_slabs[kv_slot]
+                ks_slab = self._k_scales_slabs[kv_slot]
+                vp_slab = self._v_packed_slabs[kv_slot]
+                vs_slab = self._v_scales_slabs[kv_slot]
+                if use_cuda_ops:
+                    assert flat_slots is not None
+                    r4kv_paged_write(
+                        k_b[:, :, 0, :].contiguous(),
+                        v_b[:, :, 0, :].contiguous(),
+                        kp_slab,
+                        ks_slab,
+                        vp_slab,
+                        vs_slab,
+                        flat_slots,
+                        k_bits=self._r4_k_bits,
+                        v_bits=self._r4_v_bits,
+                        page_size=self.max_seq_len,
+                    )
+                else:
+                    kp_b, ks_b = _r4_quantize_pack_torch(
+                        k_b.to(torch.float32), self._r4_k_bits, self._r4_padded_dim
+                    )
+                    vp_b, vs_b = _r4_quantize_pack_torch(
+                        v_b.to(torch.float32), self._r4_v_bits, self._r4_padded_dim
+                    )
+                    kp_slab[slab_idx_t, :, pos_all, :] = kp_b[:, :, 0, :]
+                    ks_slab[slab_idx_t, :, pos_all, :] = ks_b[:, :, 0, :]
+                    vp_slab[slab_idx_t, :, pos_all, :] = vp_b[:, :, 0, :]
+                    vs_slab[slab_idx_t, :, pos_all, :] = vs_b[:, :, 0, :]
+
+                if is_contiguous_prefix:
+                    k_act, ks_act = kp_slab[:b_sz], ks_slab[:b_sz]
+                    v_act, vs_act = vp_slab[:b_sz], vs_slab[:b_sz]
+                else:
+                    eff_cap = max(1, min(max_active_seq, self.max_seq_len))
+                    k_act = kp_slab[slab_idx_t, :, :eff_cap, :].contiguous()
+                    ks_act = ks_slab[slab_idx_t, :, :eff_cap, :].contiguous()
+                    v_act = vp_slab[slab_idx_t, :, :eff_cap, :].contiguous()
+                    vs_act = vs_slab[slab_idx_t, :, :eff_cap, :].contiguous()
+                k_bits_arg = self._r4_k_bits
+                v_bits_arg = self._r4_v_bits
+            else:
+                k_slab = self._k_dense_slabs[kv_slot]
+                v_slab = self._v_dense_slabs[kv_slot]
+                if is_contiguous_prefix:
+                    assert kv_idx_exp is not None
+                    k_slab[:b_sz].scatter_(2, kv_idx_exp, k_b.to(k_slab.dtype))
+                    v_slab[:b_sz].scatter_(2, kv_idx_exp, v_b.to(v_slab.dtype))
+                    k_act, v_act = k_slab[:b_sz], v_slab[:b_sz]
+                else:
+                    k_slab[slab_idx_t, :, pos_all, :] = k_b[:, :, 0, :].to(k_slab.dtype)
+                    v_slab[slab_idx_t, :, pos_all, :] = v_b[:, :, 0, :].to(v_slab.dtype)
+                    eff_cap = max(1, min(max_active_seq, self.max_seq_len))
+                    k_act = k_slab[slab_idx_t, :, :eff_cap, :].contiguous()
+                    v_act = v_slab[slab_idx_t, :, :eff_cap, :].contiguous()
+                ks_act = None
+                vs_act = None
+                k_bits_arg = 0
+                v_bits_arg = 0
+
+            max_splits, p_out, p_m, p_l = self._ensure_attn_scratch(b_sz, spec.num_heads)
+            attn_b = r4kv_inkling_decode_attn(
+                q_b,
+                k_act,
+                v_act,
+                seq_all,
+                spec.scaling,
+                k_scales=ks_act,
+                v_scales=vs_act,
+                k_bits=k_bits_arg,
+                v_bits=v_bits_arg,
+                q_is_rotated=False,
+                q_rel=q_rel_b,
+                rel_table=spec.rel_table,
+                rel_extent=spec.rel_extent,
+                rel_l2_clip=spec.rel_l2_clip,
+                qk_l2_clip=spec.qk_l2_clip,
+                v_norm_eps=float(spec.v_norm_eps or 0.0),
+                sink_logit=spec.sink_logit,
+                attn_gate=ag_b,
+                log_scale_n_floor=spec.log_scale_n_floor,
+                log_scale_alpha=spec.log_scale_alpha,
+                sliding_window=int(spec.sliding_window or 0),
+                q_pos=pos_all,
+                partial_out=p_out,
+                partial_m=p_m,
+                partial_l=p_l,
+                seq_len_hint=seq_len_hint,
+                max_splits=max_splits,
+            ).to(q_b.dtype)
+
+            attn_flat = attn_b.squeeze(2).reshape(1, b_sz, spec.num_heads * spec.head_dim)
+            o_out = spec.o_proj(attn_flat)
+
+            if y_mlp is not None:
+                res2 = residual + o_out
+                h_mlp_in = spec.post_attention_layernorm(y_mlp + o_out)
+                _, mlp_out = r._run_mlp(
+                    spec, o_out, res2, use_fusions=False, h_mlp_override=h_mlp_in
+                )
+                hidden = (res2 + mlp_out) if mlp_out is not None else res2
+            else:
+                hidden, pend = r._run_mlp(spec, o_out, residual, use_fusions=False)
+                if pend is not None:
+                    hidden = hidden + pend
+
+            if (
+                r.loop_config is not None
+                and r.loop_config.core_start <= spec.layer_idx < r.loop_config.core_end
+            ):
+                pass_mem[spec.layer_idx] = hidden
+            if r._has_inkling_block_res:
+                block_count += 1
+                if r._inkling_block_size > 0 and (block_count % r._inkling_block_size) == 0:
+                    completed_blocks.append(hidden)
+
+        hidden_norm = r._norm(hidden)
+        logits_all = r._lm_head(hidden_norm)[0]
+        if r._final_logit_softcapping is not None:
+            cap_v = r._final_logit_softcapping
+            logits_all = torch.tanh(logits_all / cap_v) * cap_v
+        return logits_all, hidden_norm
+
+    def capture_decode_graph(self, batch_size: int | None = None) -> bool:
+        """Capture a CUDA Graph for steady-state contiguous [0..B-1] decode steps."""
+        if self.device.type != "cuda" or not cuda_ext.is_available() or self._graph_failed:
+            return False
+        b_sz = int(self.max_batch_size if batch_size is None else batch_size)
+        if b_sz < 2 or b_sz > self.max_batch_size:
+            return False
+
+        saved_k_rings = {k: v[:b_sz].clone() for k, v in self._dyn_k_ring_slabs.items()}
+        saved_k_pos = {k: v[:b_sz].clone() for k, v in self._dyn_k_pos_slabs.items()}
+        saved_k_hist = {k: v[:b_sz].clone() for k, v in self._dyn_k_hist_slabs.items()}
+        saved_v_rings = {k: v[:b_sz].clone() for k, v in self._dyn_v_ring_slabs.items()}
+        saved_v_pos = {k: v[:b_sz].clone() for k, v in self._dyn_v_pos_slabs.items()}
+        saved_v_hist = {k: v[:b_sz].clone() for k, v in self._dyn_v_hist_slabs.items()}
+
+        try:
+            g_ids = torch.zeros((1, b_sz), dtype=torch.long, device=self.device)
+            g_pos = torch.zeros((b_sz,), dtype=torch.long, device=self.device)
+            g_seq = torch.ones((b_sz,), dtype=torch.long, device=self.device)
+            g_slab = torch.arange(b_sz, dtype=torch.long, device=self.device)
+            g_flat = g_slab * self.max_seq_len
+
+            with torch.no_grad():
+                for _ in range(2):
+                    self._run_batched_decode_core(
+                        g_ids,
+                        g_pos,
+                        g_seq,
+                        g_slab,
+                        g_flat,
+                        batch_size=b_sz,
+                        is_contiguous_prefix=True,
+                        seq_len_hint=self.max_seq_len,
+                        max_active_seq=self.max_seq_len,
+                    )
+                torch.cuda.synchronize(self.device)
+
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    g_logits, g_hnorm = self._run_batched_decode_core(
+                        g_ids,
+                        g_pos,
+                        g_seq,
+                        g_slab,
+                        g_flat,
+                        batch_size=b_sz,
+                        is_contiguous_prefix=True,
+                        seq_len_hint=self.max_seq_len,
+                        max_active_seq=self.max_seq_len,
+                    )
+                torch.cuda.synchronize(self.device)
+
+            self._decode_graph = graph
+            self._graph_batch_size = b_sz
+            self._graph_ids = g_ids
+            self._graph_pos = g_pos
+            self._graph_seq = g_seq
+            self._graph_slab_idx = g_slab
+            self._graph_flat_slots = g_flat
+            self._graph_logits = g_logits
+            self._graph_hidden_norm = g_hnorm
+            return True
+        except RuntimeError:
+            self._clear_cuda_graph()
+            self._graph_failed = True
+            return False
+        finally:
+            for k, snap in saved_k_rings.items():
+                self._dyn_k_ring_slabs[k][:b_sz].copy_(snap)
+            for k, snap in saved_k_pos.items():
+                self._dyn_k_pos_slabs[k][:b_sz].copy_(snap)
+            for k, snap in saved_k_hist.items():
+                self._dyn_k_hist_slabs[k][:b_sz].copy_(snap)
+            for k, snap in saved_v_rings.items():
+                self._dyn_v_ring_slabs[k][:b_sz].copy_(snap)
+            for k, snap in saved_v_pos.items():
+                self._dyn_v_pos_slabs[k][:b_sz].copy_(snap)
+            for k, snap in saved_v_hist.items():
+                self._dyn_v_hist_slabs[k][:b_sz].copy_(snap)
 
     def decode_batch_ragged(
         self,
@@ -2067,9 +3270,10 @@ class InklingRaggedBatchBackend:
         flat_pos: list[int] = []
         spans: list[tuple[int, int]] = []
         start_positions: list[int] = []
-        slot_states: list[_InklingSlotState] = []
+        slab_indices: list[int] = []
 
         cursor = 0
+        all_len_one = True
         for i in range(n_req):
             sid = int(slot_ids[i])
             raw_t = token_batches[i]
@@ -2078,9 +3282,11 @@ class InklingRaggedBatchBackend:
             else:
                 toks_i = raw_t
             m_i = len(toks_i)
-            st = self._get_or_create_slot(sid)
+            if m_i != 1:
+                all_len_one = False
+            slab_idx = self._get_or_create_slab(sid)
             if pos_batches is None:
-                s0 = st.seq_len
+                s0 = self._slab_seq_lens[slab_idx]
                 pos_i: Sequence[int] = range(s0, s0 + m_i)
                 end_p = s0 + m_i
             else:
@@ -2097,18 +3303,86 @@ class InklingRaggedBatchBackend:
             flat_pos.extend(pos_i)
             spans.append((cursor, cursor + m_i))
             start_positions.append(s0)
-            slot_states.append(st)
+            slab_indices.append(slab_idx)
             cursor += m_i
 
         m_total = cursor
         ids_2d = torch.tensor([flat_ids], dtype=torch.long, device=self.device)
         pos_all = torch.tensor(flat_pos, dtype=torch.long, device=self.device)
         seq_all = pos_all + 1
+
+        if all_len_one and n_req >= 2:
+            self.batched_decode_steps += 1
+            b_sz = n_req
+            is_contiguous_prefix = slab_indices == list(range(b_sz))
+            slab_idx_t = torch.tensor(slab_indices, dtype=torch.long, device=self.device)
+            max_active_seq = int(max(flat_pos)) + 1
+            flat_slots = (
+                slab_idx_t * self.max_seq_len + pos_all
+                if (self._is_r4kv and self.device.type == "cuda" and cuda_ext.is_available())
+                else None
+            )
+
+            with torch.no_grad():
+                if (
+                    self.use_cuda_graph
+                    and is_contiguous_prefix
+                    and b_sz == self.max_batch_size
+                    and not self._graph_failed
+                ):
+                    if self._decode_graph is None or self._graph_batch_size != b_sz:
+                        self.capture_decode_graph(b_sz)
+
+                if (
+                    self._decode_graph is not None
+                    and is_contiguous_prefix
+                    and b_sz == self._graph_batch_size
+                    and self._graph_ids is not None
+                    and self._graph_pos is not None
+                    and self._graph_seq is not None
+                    and self._graph_flat_slots is not None
+                    and self._graph_logits is not None
+                    and self._graph_hidden_norm is not None
+                ):
+                    self._graph_ids.copy_(ids_2d)
+                    self._graph_pos.copy_(pos_all)
+                    self._graph_seq.copy_(seq_all)
+                    if flat_slots is not None:
+                        self._graph_flat_slots.copy_(flat_slots)
+                    self._decode_graph.replay()
+                    logits_all = self._graph_logits.clone()
+                    hidden_norm = self._graph_hidden_norm
+                    self.graph_replay_steps += 1
+                else:
+                    logits_all, hidden_norm = self._run_batched_decode_core(
+                        ids_2d,
+                        pos_all,
+                        seq_all,
+                        slab_idx_t,
+                        flat_slots,
+                        batch_size=b_sz,
+                        is_contiguous_prefix=is_contiguous_prefix,
+                        seq_len_hint=max_active_seq,
+                        max_active_seq=max_active_seq,
+                    )
+
+            for i in range(b_sz):
+                slab_idx = slab_indices[i]
+                end_p = start_positions[i] + 1
+                if end_p > self._slab_seq_lens[slab_idx]:
+                    self._slab_seq_lens[slab_idx] = end_p
+                    self._slab_kv_views[slab_idx].seq_len = end_p
+                if self._track_last_hidden:
+                    self._last_slot_hidden[int(slot_ids[i])] = hidden_norm[:, i : i + 1, :].detach().clone()
+
+            return [logits_all[i : i + 1] for i in range(b_sz)]
+
+        self.ragged_steps += 1
         pos_vecs = [pos_all[s:e] for s, e in spans]
         seq_vecs: list[torch.Tensor | None] = [
             seq_all[s:e] if (e - s) == 1 else None for s, e in spans
         ]
-        hist_cap = int(r._dyn_conv4_hist_cap)
+        hist_cap = self._hist_cap
 
         saved = (
             r._uniform_kv,
@@ -2123,14 +3397,14 @@ class InklingRaggedBatchBackend:
         try:
             with torch.no_grad():
                 hidden = r._lookup_embed(ids_2d)
-                completed_blocks: list[torch.Tensor] = [hidden] if r._has_inkling_block_res else []
+                completed_blocks = [hidden] if r._has_inkling_block_res else []
                 block_count = 0
-                pass_mem: dict[int, torch.Tensor] = {}
+                pass_mem = {}
 
                 for spec_idx, loop_iter in r._exec_schedule:
                     spec = r._specs[spec_idx]
                     assert isinstance(spec, _AttnLayerSpec)
-                    slot_idx = r._loop_kv_slot_map.get((spec_idx, loop_iter), spec.kv_slot_idx)
+                    kv_slot = r._loop_kv_slot_map.get((spec_idx, loop_iter), spec.kv_slot_idx)
 
                     hidden, y_q, y_k, y_v, y_mlp = r._run_inkling_ctrl_step(
                         spec, hidden, pass_mem, completed_blocks, block_count, loop_iter
@@ -2192,11 +3466,10 @@ class InklingRaggedBatchBackend:
                         else None
                     )
 
-                    # Hoist token-wise dynamic conv4 tap projections once across all M_total tokens.
                     conv_key = (spec.layer_idx, loop_iter)
                     k_proj = spec.dyn_conv4_k_proj
                     k_static = spec.dyn_conv4_k_taps
-                    has_k_conv = (conv_key in slot_states[0].dyn_k_rings) and (
+                    has_k_conv = (conv_key in self._dyn_k_ring_slabs) and (
                         k_proj is not None or k_static is not None
                     )
                     k_taps_bt = (
@@ -2206,7 +3479,7 @@ class InklingRaggedBatchBackend:
                     )
                     v_proj = spec.dyn_conv4_v_proj
                     v_static = spec.dyn_conv4_v_taps
-                    has_v_conv = (conv_key in slot_states[0].dyn_v_rings) and (
+                    has_v_conv = (conv_key in self._dyn_v_ring_slabs) and (
                         v_proj is not None or v_static is not None
                     )
                     v_taps_bt = (
@@ -2220,7 +3493,7 @@ class InklingRaggedBatchBackend:
 
                     attn_chunks: list[torch.Tensor] = []
                     for i, (s, e) in enumerate(spans):
-                        st = slot_states[i]
+                        slab_idx = slab_indices[i]
                         s0 = start_positions[i]
                         m_i = e - s
                         q_i = q_all[:, :, s:e, :]
@@ -2230,15 +3503,21 @@ class InklingRaggedBatchBackend:
                         ag_i = attn_gate_bhsd[:, :, s:e, :] if attn_gate_bhsd is not None else None
 
                         if has_k_conv:
-                            k_ring = st.dyn_k_rings[conv_key]
-                            k_rpos = st.dyn_k_pos[conv_key]
-                            k_hist = st.dyn_k_hist.get(conv_key)
+                            k_ring = self._dyn_k_ring_slabs[conv_key][slab_idx : slab_idx + 1]
+                            k_rpos = self._dyn_k_pos_slabs[conv_key][slab_idx : slab_idx + 1]
+                            k_hist = self._dyn_k_hist_slabs.get(conv_key)
                             if k_hist is not None:
+                                k_hist_v = k_hist[slab_idx : slab_idx + 1]
                                 if m_i == 1:
-                                    k_hist[:, :, s0 % hist_cap, :].copy_(k_i[:, :, 0, :])
+                                    k_hist_v[:, :, s0 % hist_cap, :].copy_(k_i[:, :, 0, :])
                                 else:
-                                    for t_i in range(m_i):
-                                        k_hist[:, :, (s0 + t_i) % hist_cap, :].copy_(k_i[:, :, t_i, :])
+                                    take = min(m_i, hist_cap)
+                                    t_start = m_i - take
+                                    h_idx = (
+                                        torch.arange(s0 + t_start, s0 + m_i, device=self.device, dtype=torch.long)
+                                        % hist_cap
+                                    )
+                                    k_hist_v.index_copy_(2, h_idx, k_i[:, :, t_start:, :].to(k_hist_v.dtype))
                             k_taps_i = (
                                 k_taps_bt[:, s:e, :, :].transpose(1, 2).contiguous()
                                 if k_taps_bt is not None
@@ -2257,15 +3536,21 @@ class InklingRaggedBatchBackend:
                             )
 
                         if has_v_conv:
-                            v_ring = st.dyn_v_rings[conv_key]
-                            v_rpos = st.dyn_v_pos[conv_key]
-                            v_hist = st.dyn_v_hist.get(conv_key)
+                            v_ring = self._dyn_v_ring_slabs[conv_key][slab_idx : slab_idx + 1]
+                            v_rpos = self._dyn_v_pos_slabs[conv_key][slab_idx : slab_idx + 1]
+                            v_hist = self._dyn_v_hist_slabs.get(conv_key)
                             if v_hist is not None:
+                                v_hist_v = v_hist[slab_idx : slab_idx + 1]
                                 if m_i == 1:
-                                    v_hist[:, :, s0 % hist_cap, :].copy_(v_i[:, :, 0, :])
+                                    v_hist_v[:, :, s0 % hist_cap, :].copy_(v_i[:, :, 0, :])
                                 else:
-                                    for t_i in range(m_i):
-                                        v_hist[:, :, (s0 + t_i) % hist_cap, :].copy_(v_i[:, :, t_i, :])
+                                    take = min(m_i, hist_cap)
+                                    t_start = m_i - take
+                                    h_idx = (
+                                        torch.arange(s0 + t_start, s0 + m_i, device=self.device, dtype=torch.long)
+                                        % hist_cap
+                                    )
+                                    v_hist_v.index_copy_(2, h_idx, v_i[:, :, t_start:, :].to(v_hist_v.dtype))
                             v_taps_i = (
                                 v_taps_bt[:, s:e, :, :].transpose(1, 2).contiguous()
                                 if v_taps_bt is not None
@@ -2283,10 +3568,10 @@ class InklingRaggedBatchBackend:
                                 advance_ring_pos=True,
                             )
 
-                        r._uniform_kv = st.kv_cache
+                        r._uniform_kv = self._slab_kv_views[slab_idx]
                         a_i = r._run_inkling_attend(
                             spec,
-                            slot_idx,
+                            kv_slot,
                             q_i,
                             k_i,
                             v_i,
@@ -2335,9 +3620,13 @@ class InklingRaggedBatchBackend:
                     logits_all = torch.tanh(logits_all / cap_v) * cap_v
 
             for i, (s, e) in enumerate(spans):
+                slab_idx = slab_indices[i]
                 end_p = start_positions[i] + (e - s)
-                slot_states[i].seq_len = max(slot_states[i].seq_len, end_p)
-                slot_states[i].kv_cache.seq_len = slot_states[i].seq_len
+                if end_p > self._slab_seq_lens[slab_idx]:
+                    self._slab_seq_lens[slab_idx] = end_p
+                    self._slab_kv_views[slab_idx].seq_len = end_p
+                if self._track_last_hidden:
+                    self._last_slot_hidden[int(slot_ids[i])] = hidden_norm[:, e - 1 : e, :].detach().clone()
 
             return [logits_all[s:e] for s, e in spans]
         finally:
@@ -2553,6 +3842,59 @@ def _run_t1_rejection_audit(
 # Speculator Construction & HybridFastDecodeRunner Loop Helpers
 
 
+def _try_load_inkling_mtp_drafter(
+    model: nn.Module,
+    *,
+    meta: dict[str, Any] | None,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> Any | None:
+    """Load real InklingMtpDrafter from snapshot mtp.safetensors when available."""
+    if not meta:
+        return None
+    mtp_raw = meta.get("mtp_safetensors")
+    mtp_path: Path | None = None
+    if mtp_raw:
+        cand = Path(str(mtp_raw))
+        if cand.is_file():
+            mtp_path = cand
+    if mtp_path is None:
+        snap_raw = meta.get("snap_dir")
+        if snap_raw:
+            cand = Path(str(snap_raw)) / "mtp.safetensors"
+            if cand.is_file():
+                mtp_path = cand
+    if mtp_path is None:
+        return None
+
+    try:
+        from mate.inkling_mtp import InklingMtpDrafter
+    except ImportError:
+        return None
+
+    from_st = getattr(InklingMtpDrafter, "from_safetensors", None)
+    if from_st is None:
+        return None
+
+    sig = inspect.signature(from_st)
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    inner = getattr(model, "model", None)
+    all_kwargs: dict[str, Any] = {
+        "model": model,
+        "lm_head": getattr(model, "lm_head", None),
+        "embed_tokens": getattr(inner, "embed_tokens", None) if inner is not None else None,
+        "config": getattr(model, "config", None),
+        "device": device,
+        "dtype": dtype,
+    }
+    call_kwargs = (
+        all_kwargs
+        if has_var_kw
+        else {k: v for k, v in all_kwargs.items() if k in sig.parameters}
+    )
+    return from_st(str(mtp_path), **call_kwargs)
+
+
 def _build_inkling_speculators(
     model: nn.Module,
     *,
@@ -2561,7 +3903,8 @@ def _build_inkling_speculators(
     seed: int,
     device: torch.device,
     dtype: torch.dtype,
-) -> tuple[UnifiedSpeculatorRouter, DFlash2Drafter | None, DSparkDrafter | None]:
+    meta: dict[str, Any] | None = None,
+) -> tuple[UnifiedSpeculatorRouter, DFlash2Drafter | None, Any | None]:
     cfg = model.config
     hidden = int(getattr(cfg, "hidden_size", 64))
     vocab = int(getattr(cfg, "vocab_size", 64))
@@ -2599,26 +3942,33 @@ def _build_inkling_speculators(
             dtype=dtype,
         )
 
-    dspark: DSparkDrafter | None = None
+    dspark: Any | None = None
     if want_dspark:
-        dspark_cfg = DSparkConfig(
-            hidden_size=hidden,
-            vocab_size=vocab,
-            num_layers=3,
-            num_attention_heads=drafter_heads,
-            num_key_value_heads=drafter_kv,
-            intermediate_size=hidden * 2,
-            block_size=max(4, min(8, spec_width)),
-            markov_rank=min(256, max(32, hidden)),
-            tap_visit_indices=(5, 23, 41, 48),
-        )
-        dspark = DSparkDrafter.from_random_init(
-            dspark_cfg,
-            model=model,
-            seed=seed + 23,
+        dspark = _try_load_inkling_mtp_drafter(
+            model,
+            meta=meta,
             device=device,
             dtype=dtype,
         )
+        if dspark is None:
+            dspark_cfg = DSparkConfig(
+                hidden_size=hidden,
+                vocab_size=vocab,
+                num_layers=3,
+                num_attention_heads=drafter_heads,
+                num_key_value_heads=drafter_kv,
+                intermediate_size=hidden * 2,
+                block_size=max(4, min(8, spec_width)),
+                markov_rank=min(256, max(32, hidden)),
+                tap_visit_indices=(5, 23, 41, 48),
+            )
+            dspark = DSparkDrafter.from_random_init(
+                dspark_cfg,
+                model=model,
+                seed=seed + 23,
+                device=device,
+                dtype=dtype,
+            )
 
     budget_ctrl = AdaptiveMBudgetController(
         AdaptiveMBudgetConfig(
@@ -3000,9 +4350,11 @@ def _run_section_1b_cell(
             seed=seed,
             device=device,
             dtype=runner.dtype,
+            meta=meta,
         )
+        mtp_loaded = dspark is not None and not isinstance(dspark, DSparkDrafter)
 
-        # 1) Strict quality audit matching protocol gates.
+        # Strict quality audit matching protocol gates.
         if cell.temperature == 0.0:
             ref_tokens, _, _ = _run_m1_sequence(runner, prompt_ids, n_new_tokens=audit_tokens)
             spec_audit = _run_speculative_sequence(
@@ -3027,14 +4379,29 @@ def _run_section_1b_cell(
             }
         else:
             # Measure target logits on two consecutive steps and audit exact rejection sampling.
-            p_tensor = torch.tensor([list(prompt_ids)], dtype=torch.long, device=device)
-            lg0 = runner.prefill(p_tensor, chunk_size=512)[0].detach().clone()
-            anchor_tok = int(torch.argmax(lg0).item())
-            lg1 = runner.decode_one(anchor_tok, pos=len(prompt_ids))[0].detach().clone()
+            captured_h: list[torch.Tensor | None] = [None]
 
-            # Build real proposal distributions from active drafter (DFlash2 or DSpark).
+            def _audit_norm_hook(_mod: nn.Module, _inp: Any, output: torch.Tensor) -> None:
+                captured_h[0] = output.detach()
+
+            audit_hook = runner._norm.register_forward_hook(_audit_norm_hook)
+            try:
+                p_tensor = torch.tensor([list(prompt_ids)], dtype=torch.long, device=device)
+                lg0 = runner.prefill(p_tensor, chunk_size=512)[0].detach().clone()
+                h0_audit = captured_h[0]
+                anchor_tok = int(torch.argmax(lg0).item())
+                lg1 = runner.decode_one(anchor_tok, pos=len(prompt_ids))[0].detach().clone()
+            finally:
+                audit_hook.remove()
+
+            # Build real proposal distributions from active drafter (DFlash2, DSpark, or InklingMtp).
             if dspark is not None:
-                dspark.reset()
+                if callable(getattr(dspark, "reset", None)):
+                    dspark.reset()
+                if h0_audit is not None and mtp_loaded:
+                    obs_fn = getattr(dspark, "observe_tokens", None)
+                    if callable(obs_fn):
+                        obs_fn([], hidden=h0_audit[:, -1:, :])
                 d_ids, d_dists, _ = dspark.propose_with_dists(
                     last_token_id=anchor_tok,
                     k=2,
@@ -3088,7 +4455,7 @@ def _run_section_1b_cell(
                 "t1_samples": n_audit,
             }
 
-        # 2) Timed warmup + measurement trials.
+        # Timed warmup + measurement trials.
         n_warm = min(warmup, 1) if synthetic else warmup
         for w_idx in range(n_warm):
             _run_speculative_sequence(
@@ -3133,6 +4500,7 @@ def _run_section_1b_cell(
         cell.telemetry = {
             **meta,
             **audit_extra,
+            "mtp_drafter_loaded": mtp_loaded,
             "effective_depth": eff_depth,
             "trials": n_trials,
             "tier_counts": last_res.get("tier_counts", {}),
@@ -3271,11 +4639,59 @@ def _run_section_2_cell(
             max_batch_size=bsz,
             seed=seed,
         )
+        mtp_drafter: Any | None = None
+        if "dspark" in cell.spec_method.lower():
+            mtp_drafter = _try_load_inkling_mtp_drafter(
+                model,
+                meta=meta,
+                device=device,
+                dtype=runner.dtype,
+            )
+
         ragged = InklingRaggedBatchBackend(
             runner,
             max_seq_len=max_slot_seq,
             kv_mode=variant.kv_mode,
+            max_batch_size=bsz,
+            use_cuda_graph=(device.type == "cuda"),
+            track_last_hidden=(mtp_drafter is not None),
         )
+
+        sec2_draft_fn: Any = None
+        if mtp_drafter is not None:
+            from mate.server import propose_suffix_draft
+
+            draft_rng = torch.Generator().manual_seed(seed + 701)
+
+            def _mtp_draft_fn(slot: Any, max_draft: int) -> Any:
+                assert ragged is not None
+                history = slot.prompt_ids + slot.generated_ids
+                sfx = propose_suffix_draft(history, max_draft=max_draft)
+                if sfx:
+                    return sfx, [0.90] * len(sfx), None
+                h_slot = ragged.get_last_hidden(slot.slot_id)
+                if h_slot is None:
+                    return [], [], None
+                obs_fn = getattr(mtp_drafter, "observe_tokens", None)
+                if callable(obs_fn):
+                    obs_fn([], hidden=h_slot)
+                propose_fn = getattr(mtp_drafter, "propose_with_dists", None)
+                if not callable(propose_fn):
+                    return [], [], None
+                d_ids, d_dists, d_confs = propose_fn(
+                    last_token_id=int(slot.last_token_id),
+                    k=int(max_draft),
+                    temperature=float(slot.temperature),
+                    top_p=1.0,
+                    rng=draft_rng,
+                )
+                confs = list(d_confs) if d_confs is not None else [0.80] * len(d_ids)
+                q_probs = None
+                if float(slot.temperature) > 0.0 and d_dists:
+                    q_probs = [d.to_full_probs(vocab, device) for d in d_dists]
+                return list(d_ids), confs, q_probs
+
+            sec2_draft_fn = _mtp_draft_fn
 
         def _execute_batch_once(trial_tag: str) -> tuple[dict[str, float], dict[str, Any], float]:
             assert ragged is not None
@@ -3284,6 +4700,7 @@ def _run_section_2_cell(
             sched = ForeSparkBatchScheduler(
                 tokenizer=tokenizer,
                 backend=ragged,
+                draft_fn=sec2_draft_fn,
                 max_batch_size=bsz,
                 prefill_chunk_size=prefill_chunk,
                 max_tokens_per_step=step_token_budget,
@@ -3374,6 +4791,10 @@ def _run_section_2_cell(
         cell.quality = QualityCheck(lossless_verified=True)
         cell.telemetry = {
             **meta,
+            "mtp_drafter_loaded": bool(mtp_drafter is not None),
+            "batched_decode_steps": int(ragged.batched_decode_steps),
+            "ragged_steps": int(ragged.ragged_steps),
+            "graph_replay_steps": int(ragged.graph_replay_steps),
             "effective_batch_size": bsz,
             "effective_ctx": eff_ctx,
             "max_new_tokens": max_new,
