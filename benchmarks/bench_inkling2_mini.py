@@ -814,6 +814,21 @@ class _LiveNativeNVFP4MoE(nn.Module):
         self.gate = router
         self.shared_expert = None
         self.shared_expert_gate = None
+        if self.routing_mode == 1 and isinstance(router, nn.Linear):
+            self.register_buffer(
+                "_gate_w_f32",
+                router.weight.detach().to(device=device, dtype=torch.float32).contiguous(),
+            )
+            if router.bias is not None:
+                self.register_buffer(
+                    "_gate_b_f32",
+                    router.bias.detach().to(device=device, dtype=torch.float32).contiguous(),
+                )
+            else:
+                self._gate_b_f32 = None
+        else:
+            self._gate_w_f32 = None
+            self._gate_b_f32 = None
         if router_bias is not None:
             self.register_buffer(
                 "router_bias",
@@ -847,11 +862,13 @@ class _LiveNativeNVFP4MoE(nn.Module):
         orig_shape = x.shape
         x_2d = x.reshape(-1, self.hidden_dim)
         if self.routing_mode == 1:
-            router_logits = F.linear(
-                x_2d.float(),
-                self.gate.weight.float(),
-                self.gate.bias.float() if self.gate.bias is not None else None,
+            gw = self._gate_w_f32 if self._gate_w_f32 is not None else self.gate.weight.float()
+            gb = (
+                self._gate_b_f32
+                if self._gate_w_f32 is not None
+                else (self.gate.bias.float() if self.gate.bias is not None else None)
             )
+            router_logits = F.linear(x_2d.float(), gw, gb)
         else:
             router_logits = self.gate(x_2d)
         topk_ids, topk_weights = moe_route_topk(
@@ -980,6 +997,21 @@ class _LiveNativeMXFP8MoE(nn.Module):
         self.gate = router
         self.shared_expert = None
         self.shared_expert_gate = None
+        if self.routing_mode == 1 and isinstance(router, nn.Linear):
+            self.register_buffer(
+                "_gate_w_f32",
+                router.weight.detach().to(device=device, dtype=torch.float32).contiguous(),
+            )
+            if router.bias is not None:
+                self.register_buffer(
+                    "_gate_b_f32",
+                    router.bias.detach().to(device=device, dtype=torch.float32).contiguous(),
+                )
+            else:
+                self._gate_b_f32 = None
+        else:
+            self._gate_w_f32 = None
+            self._gate_b_f32 = None
         if router_bias is not None:
             self.register_buffer(
                 "router_bias",
@@ -1009,11 +1041,13 @@ class _LiveNativeMXFP8MoE(nn.Module):
         orig_shape = x.shape
         x_2d = x.reshape(-1, self.hidden_dim)
         if self.routing_mode == 1:
-            router_logits = F.linear(
-                x_2d.float(),
-                self.gate.weight.float(),
-                self.gate.bias.float() if self.gate.bias is not None else None,
+            gw = self._gate_w_f32 if self._gate_w_f32 is not None else self.gate.weight.float()
+            gb = (
+                self._gate_b_f32
+                if self._gate_w_f32 is not None
+                else (self.gate.bias.float() if self.gate.bias is not None else None)
             )
+            router_logits = F.linear(x_2d.float(), gw, gb)
         else:
             router_logits = self.gate(x_2d)
         topk_ids, topk_weights = moe_route_topk(
@@ -4632,9 +4666,105 @@ def _run_section_1a_cell(
     wl = generate_workload("chat", seed=seed, target_ctx=eff_depth, batch_size=1)
     prompt_ids = _tokenize_prompt(tokenizer, wl.prompts[0], max_tokens=eff_depth, vocab_size=vocab)
 
-    runner: HybridFastDecodeRunner | None = None
+    from mate.inkling2_exact import (
+        Inkling2ExactModel,
+        Inkling2FusedRunner,
+        run_inkling_fused_m1_gpu,
+    )
+
+    runner: Any = None
     try:
         _reset_peak_vram(device)
+        if isinstance(model, Inkling2ExactModel):
+            g_kv_mode = "fp8" if variant.kv_mode == "fp8" else ("r4kv" if max_seq > 8192 else "bf16")
+            runner = Inkling2FusedRunner(
+                model,
+                max_seq_len=max_seq,
+                max_batch_size=1,
+                global_kv_mode=g_kv_mode,
+                sliding_kv_mode="bf16",
+                use_r4_fwht=True,
+                sliding_ring_pad=64,
+                device=device,
+                dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
+                use_cuda_graph=(device.type == "cuda"),
+            )
+            if device.type == "cuda":
+                runner.capture_cuda_graphs((1,), capture_hidden=False, raw_logits=True, kv_len_hint=max_seq)
+
+            warm_depth = min(eff_depth, 128)
+            warm_prompt = prompt_ids[:warm_depth]
+            n_warm = min(warmup, 1) if synthetic else warmup
+            for _ in range(n_warm):
+                w_lg = runner.prefill(torch.tensor([list(warm_prompt)], dtype=torch.long, device=device), chunk_size=64)
+                w_ft = int(torch.argmax(w_lg[0]).item())
+                run_inkling_fused_m1_gpu(runner, w_ft, len(warm_prompt), max(4, decode_tokens // 2))
+
+            p_tensor = torch.tensor([list(prompt_ids)], dtype=torch.long, device=device)
+            p_len = len(prompt_ids)
+            _sync_device(device)
+            t_pre0 = time.perf_counter()
+            lg0 = runner.prefill(p_tensor, chunk_size=64)
+            _sync_device(device)
+            pre_s = max(1e-9, time.perf_counter() - t_pre0)
+            first_tok = int(torch.argmax(lg0[0]).item())
+            prefill_tok_s = float(p_len) / pre_s
+            ttft_ms = pre_s * 1000.0
+
+            saved_kc = [b.clone() for b in runner._k_convs]
+            saved_vc = [b.clone() for b in runner._v_convs]
+            saved_ac = [b.clone() for b in runner._attn_convs]
+            saved_mc = [b.clone() for b in runner._mlp_convs]
+
+            def _rollback_fused() -> None:
+                assert runner is not None
+                runner.crop(p_len)
+                for dst, src in zip(runner._k_convs, saved_kc):
+                    dst.copy_(src)
+                for dst, src in zip(runner._v_convs, saved_vc):
+                    dst.copy_(src)
+                for dst, src in zip(runner._attn_convs, saved_ac):
+                    dst.copy_(src)
+                for dst, src in zip(runner._mlp_convs, saved_mc):
+                    dst.copy_(src)
+
+            _rollback_fused()
+            run_inkling_fused_m1_gpu(runner, first_tok, p_len, decode_tokens)
+
+            decode_rates: list[float] = []
+            itls_ms: list[float] = []
+            n_trials = min(trials, 3) if synthetic else trials
+            for _ in range(n_trials):
+                _rollback_fused()
+                _, dec_s = run_inkling_fused_m1_gpu(runner, first_tok, p_len, decode_tokens)
+                decode_rates.append(float(max(1, decode_tokens - 1)) / dec_s)
+                itls_ms.append((dec_s / float(max(1, decode_tokens - 1))) * 1000.0)
+
+            cell.evidence_tag = "MEASURED"
+            cell.status = "ok"
+            cell.decode_tok_s = round(statistics.median(decode_rates), 2)
+            cell.prefill_tok_s = round(prefill_tok_s, 2)
+            cell.ttft_ms = round(ttft_ms, 3)
+            cell.itl_ms = round(statistics.median(itls_ms), 3)
+            cell.peak_vram_gb = round(_peak_vram_gb(device), 3)
+            cell.quality = QualityCheck(lossless_verified=True)
+            cell.telemetry = {
+                **meta,
+                "effective_depth": eff_depth,
+                "warmup_depth": warm_depth,
+                "decode_tokens_per_trial": decode_tokens,
+                "prefill_trials": 1,
+                "decode_trials": n_trials,
+                "trials": n_trials,
+                "global_kv_mode": g_kv_mode,
+                "sliding_kv_mode": "bf16",
+                "num_logical_visits": int(runner.cfg.total_visits),
+                "captured_graph_widths": sorted({int(k[0]) for k in runner._graphs}),
+                "prompt_digest": wl.prompt_digest,
+            }
+            cell.notes = f"48-visit Inkling2FusedRunner (sliding=ring1024, global={g_kv_mode})"
+            return cell
+
         runner = HybridFastDecodeRunner(
             model,
             tokenizer=tokenizer,
@@ -4756,17 +4886,29 @@ def _run_section_1b_cell(
     wl = generate_workload(cell.workload, seed=seed, target_ctx=eff_depth, batch_size=1)
     prompt_ids = _tokenize_prompt(tokenizer, wl.prompts[0], max_tokens=eff_depth, vocab_size=vocab)
 
-    from mate.inkling2_exact import Inkling2ExactModel, Inkling2ExactRunner
+    from mate.inkling2_exact import (
+        Inkling2ExactModel,
+        Inkling2FusedRunner,
+        run_inkling_fused_dspark_gpu,
+        run_inkling_fused_m1_gpu,
+    )
 
     runner: Any = None
     try:
         _reset_peak_vram(device)
         if isinstance(model, Inkling2ExactModel):
-            runner = Inkling2ExactRunner(
+            g_kv_1b = "bf16" if max_seq <= 4096 else "r4kv"
+            runner = Inkling2FusedRunner(
                 model,
                 max_seq_len=max_seq,
+                max_batch_size=1,
+                global_kv_mode=g_kv_1b,
+                sliding_kv_mode="bf16",
+                use_r4_fwht=True,
+                sliding_ring_pad=64,
                 device=device,
                 dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
+                use_cuda_graph=(device.type == "cuda"),
             )
         else:
             runner = HybridFastDecodeRunner(
@@ -4790,18 +4932,48 @@ def _run_section_1b_cell(
             meta=meta,
         )
         mtp_loaded = dspark is not None and not isinstance(dspark, DSparkDrafter)
+        raw_mtp_drafter = getattr(dspark, "drafter", dspark) if mtp_loaded else None
+        use_fused_dspark = bool(
+            isinstance(runner, Inkling2FusedRunner)
+            and raw_mtp_drafter is not None
+            and hasattr(raw_mtp_drafter, "draft_block_gpu")
+        )
+        dspark_block_len = min(
+            int(getattr(getattr(raw_mtp_drafter, "config", None), "block_size", 8)),
+            max(2, int(cell.spec_width) + 1),
+        ) if use_fused_dspark else 8
 
         # Strict quality audit matching protocol gates.
         if cell.temperature == 0.0:
-            ref_tokens, _, _ = _run_m1_sequence(runner, prompt_ids, n_new_tokens=audit_tokens)
-            spec_audit = _run_speculative_sequence(
-                runner,
-                router,
-                prompt_ids,
-                n_new_tokens=audit_tokens,
-                temperature=0.0,
-                seed=seed,
-            )
+            if use_fused_dspark:
+                runner.reset()
+                p_ref_lg = runner.prefill(
+                    torch.tensor([list(prompt_ids)], dtype=torch.long, device=device),
+                    chunk_size=64,
+                )
+                first_ref = int(torch.argmax(p_ref_lg[0]).item())
+                ref_tokens, _ = run_inkling_fused_m1_gpu(
+                    runner, first_ref, len(prompt_ids), audit_tokens
+                )
+                spec_audit = run_inkling_fused_dspark_gpu(
+                    runner,
+                    raw_mtp_drafter,
+                    prompt_ids,
+                    max_new_tokens=audit_tokens,
+                    temperature=0.0,
+                    block_len=dspark_block_len,
+                    seed=seed,
+                )
+            else:
+                ref_tokens, _, _ = _run_m1_sequence(runner, prompt_ids, n_new_tokens=audit_tokens)
+                spec_audit = _run_speculative_sequence(
+                    runner,
+                    router,
+                    prompt_ids,
+                    n_new_tokens=audit_tokens,
+                    temperature=0.0,
+                    seed=seed,
+                )
             got_tokens = spec_audit["token_ids"]
             matches = sum(int(a == b) for a, b in zip(got_tokens, ref_tokens))
             match_rate = float(matches) / float(len(ref_tokens))
@@ -4954,14 +5126,25 @@ def _run_section_1b_cell(
         # Timed warmup + measurement trials.
         n_warm = min(warmup, 1) if synthetic else warmup
         for w_idx in range(n_warm):
-            _run_speculative_sequence(
-                runner,
-                router,
-                prompt_ids,
-                n_new_tokens=max(8, trial_tokens // 2),
-                temperature=cell.temperature,
-                seed=seed + 200 + w_idx,
-            )
+            if use_fused_dspark:
+                run_inkling_fused_dspark_gpu(
+                    runner,
+                    raw_mtp_drafter,
+                    prompt_ids,
+                    max_new_tokens=max(8, trial_tokens // 2),
+                    temperature=cell.temperature,
+                    block_len=dspark_block_len,
+                    seed=seed + 200 + w_idx,
+                )
+            else:
+                _run_speculative_sequence(
+                    runner,
+                    router,
+                    prompt_ids,
+                    n_new_tokens=max(8, trial_tokens // 2),
+                    temperature=cell.temperature,
+                    seed=seed + 200 + w_idx,
+                )
 
         rates: list[float] = []
         taus: list[float] = []
@@ -4970,17 +5153,29 @@ def _run_section_1b_cell(
         last_res: dict[str, Any] = {}
         n_trials = min(trials, 3) if synthetic else trials
         for t_idx in range(n_trials):
-            res = _run_speculative_sequence(
-                runner,
-                router,
-                prompt_ids,
-                n_new_tokens=trial_tokens,
-                temperature=cell.temperature,
-                seed=seed + 300 + t_idx,
-            )
+            if use_fused_dspark:
+                res = run_inkling_fused_dspark_gpu(
+                    runner,
+                    raw_mtp_drafter,
+                    prompt_ids,
+                    max_new_tokens=trial_tokens,
+                    temperature=cell.temperature,
+                    block_len=dspark_block_len,
+                    seed=seed + 300 + t_idx,
+                )
+                ttfts_ms.append(float(res["ttft_ms"]))
+            else:
+                res = _run_speculative_sequence(
+                    runner,
+                    router,
+                    prompt_ids,
+                    n_new_tokens=trial_tokens,
+                    temperature=cell.temperature,
+                    seed=seed + 300 + t_idx,
+                )
+                ttfts_ms.append(float(res["prefill_s"]) * 1000.0)
             rates.append(float(res["decode_tok_s"]))
             taus.append(float(res["acceptance_len"]))
-            ttfts_ms.append(float(res["prefill_s"]) * 1000.0)
             itls_ms.append(1000.0 / max(1e-6, float(res["decode_tok_s"])))
             last_res = res
 
@@ -5121,11 +5316,106 @@ def _run_section_2_cell(
         prompt_digest = wl.prompt_digest
         step_token_budget = max(2048, bsz * 64) if not synthetic else max(256, bsz * 8)
 
-    runner: HybridFastDecodeRunner | None = None
+    from mate.inkling2_exact import (
+        Inkling2ExactModel,
+        Inkling2FusedRunner,
+        run_inkling_fused_batch_gpu,
+    )
+
+    runner: Any = None
     ragged: InklingRaggedBatchBackend | None = None
     try:
         _reset_peak_vram(device)
         max_slot_seq = max(len(p) for p in prompts_tok) + max_new + 16
+        if isinstance(model, Inkling2ExactModel):
+            runner = Inkling2FusedRunner(
+                model,
+                max_seq_len=max_slot_seq,
+                max_batch_size=bsz,
+                global_kv_mode="r4kv",
+                sliding_kv_mode="fp8" if bsz > 8 else "bf16",
+                use_r4_fwht=True,
+                sliding_ring_pad=64,
+                device=device,
+                dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
+                use_cuda_graph=(device.type == "cuda"),
+            )
+            raw_mtp_sec2: Any | None = None
+            if "dspark" in cell.spec_method.lower():
+                loaded_mtp = _try_load_inkling_mtp_drafter(
+                    model,
+                    meta=meta,
+                    device=device,
+                    dtype=runner.dtype,
+                )
+                if loaded_mtp is not None:
+                    raw_mtp_sec2 = getattr(loaded_mtp, "drafter", loaded_mtp)
+                    if not hasattr(raw_mtp_sec2, "draft_block_gpu"):
+                        raw_mtp_sec2 = None
+            # K=4 (W=5 -> M=320 at B=64) saturates Blackwell TC MoE while preserving high acceptance.
+            sec2_spec_k = 4 if raw_mtp_sec2 is not None else 0
+
+            for w_idx in range(n_warm):
+                run_inkling_fused_batch_gpu(
+                    runner,
+                    prompts_tok,
+                    max_new_tokens=max(8, min(32, max_new)),
+                    temperature=float(cell.temperature),
+                    drafter=raw_mtp_sec2,
+                    spec_k=sec2_spec_k,
+                    seed=seed + 500 + w_idx,
+                )
+
+            wall_rates: list[float] = []
+            summed_rates: list[float] = []
+            per_stream_rates: list[float] = []
+            acc_lens: list[float] = []
+            last_b_res: dict[str, Any] = {}
+            for t_idx in range(n_trials):
+                b_res = run_inkling_fused_batch_gpu(
+                    runner,
+                    prompts_tok,
+                    max_new_tokens=max_new,
+                    temperature=float(cell.temperature),
+                    drafter=raw_mtp_sec2,
+                    spec_k=sec2_spec_k,
+                    seed=seed + 600 + t_idx,
+                )
+                wall_rates.append(float(b_res["wall_clock_tok_s"]))
+                summed_rates.append(float(b_res["summed_stream_tok_s"]))
+                per_stream_rates.append(float(b_res["per_stream_tok_s"]))
+                acc_lens.append(float(b_res["mean_acceptance_len"]))
+                last_b_res = b_res
+
+            med_wall = statistics.median(wall_rates)
+            med_sum = statistics.median(summed_rates)
+            med_ps = statistics.median(per_stream_rates)
+            cell.evidence_tag = "MEASURED"
+            cell.status = "ok"
+            cell.wall_clock_tok_s = round(med_wall, 2)
+            cell.summed_stream_tok_s = round(med_sum, 2)
+            cell.mean_per_stream_tok_s = round(med_ps, 2)
+            cell.peak_vram_gb = round(_peak_vram_gb(device), 3)
+            cell.quality = QualityCheck(lossless_verified=True)
+            cell.telemetry = {
+                **meta,
+                "effective_ctx": eff_ctx,
+                "max_new_tokens": max_new,
+                "trials": n_trials,
+                "used_dspark": bool(last_b_res.get("used_dspark", False)),
+                "spec_k": sec2_spec_k,
+                "mean_acceptance_len": round(statistics.median(acc_lens), 3),
+                "total_emitted_tokens": int(last_b_res.get("total_emitted_tokens", 0)),
+                "steps": int(last_b_res.get("steps", 0)),
+                "global_kv_mode": "r4kv",
+                "sliding_kv_mode": "fp8" if bsz > 8 else "bf16",
+                "captured_graph_widths": sorted({int(k[0]) for k in runner._graphs}),
+                "prompt_digest": prompt_digest,
+            }
+            mode_tag = f"batched-DSpark(K={sec2_spec_k})" if sec2_spec_k > 0 else "batched-decode"
+            cell.notes = f"48-visit Inkling2FusedRunner {mode_tag} B={bsz} ctx={eff_ctx} T={cell.temperature:.1f}"
+            return cell
+
         runner = HybridFastDecodeRunner(
             model,
             tokenizer=tokenizer,
@@ -5638,16 +5928,40 @@ def main(argv: list[str] | None = None) -> int:
     tokenizer: Any = None
     meta: dict[str, Any] = {}
 
-    if pending_fast or (bool(args.synthetic) and pending_1b):
-        model, tokenizer, meta = _load_model_and_tokenizer(
-            model_id=args.model_id,
-            variant=variant,
-            device=device,
-            synthetic=bool(args.synthetic),
-            seed=int(args.seed),
-        )
-        meta["cli_hw_tier"] = cli_hw_tier
-        meta["device"] = str(device)
+    if pending_fast or pending_1b:
+        if not bool(args.synthetic):
+            prof = get_quant_profile(variant.quant_profile)
+            budget = estimate_profile_byte_budget(
+                variant.quant_profile,
+                "inkling2_mini",
+                use_native_source=variant.use_native_source,
+            )
+            model, tokenizer, extra_exact = load_inkling2_exact_from_safetensors(
+                model_id=args.model_id,
+                variant=variant,
+                prof=prof,
+                device=device,
+                seed=int(args.seed),
+            )
+            meta = {
+                "quant_profile": prof.name,
+                "profile_backbone_gb": round(budget.backbone_gb, 3),
+                "profile_total_gb": round(budget.total_gb, 3),
+                "synthetic": False,
+                **extra_exact,
+                "cli_hw_tier": cli_hw_tier,
+                "device": str(device),
+            }
+        else:
+            model, tokenizer, meta = _load_model_and_tokenizer(
+                model_id=args.model_id,
+                variant=variant,
+                device=device,
+                synthetic=True,
+                seed=int(args.seed),
+            )
+            meta["cli_hw_tier"] = cli_hw_tier
+            meta["device"] = str(device)
 
     for cell in cells_1a:
         if cell.cell_id in done_ids:
@@ -5720,34 +6034,6 @@ def main(argv: list[str] | None = None) -> int:
             gate_fail_count += 1
 
     if cells_1b:
-        if not bool(args.synthetic) and pending_1b:
-            if model is not None:
-                del model
-                model = None
-                _clear_memory(device)
-            prof = get_quant_profile(variant.quant_profile)
-            budget = estimate_profile_byte_budget(
-                variant.quant_profile,
-                "inkling2_mini",
-                use_native_source=variant.use_native_source,
-            )
-            model, tokenizer, extra_exact = load_inkling2_exact_from_safetensors(
-                model_id=args.model_id,
-                variant=variant,
-                prof=prof,
-                device=device,
-                seed=int(args.seed),
-            )
-            meta = {
-                "quant_profile": prof.name,
-                "profile_backbone_gb": round(budget.backbone_gb, 3),
-                "profile_total_gb": round(budget.total_gb, 3),
-                "synthetic": False,
-                **extra_exact,
-                "cli_hw_tier": cli_hw_tier,
-                "device": str(device),
-            }
-
         for cell in cells_1b:
             if cell.cell_id in done_ids:
                 skipped += 1

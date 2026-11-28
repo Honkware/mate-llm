@@ -11,7 +11,19 @@ from __future__ import annotations
 
 from typing import Any
 
-from . import _build, _ops_doorbell, _ops_gdn, _ops_gemv, _ops_hyper, _ops_kv, _ops_moe, _ops_sparse_kv
+from . import (
+    _build,
+    _ops_doorbell,
+    _ops_gdn,
+    _ops_gemv,
+    _ops_hyper,
+    _ops_inkling,
+    _ops_kv,
+    _ops_moe,
+    _ops_offload,
+    _ops_sparse_kv,
+    _ops_spec,
+)
 from ._build import (
     _CODE_TO_DTYPE,
     _CSRC_PATH,
@@ -343,6 +355,41 @@ from ._ops_sparse_kv import (
     qsa_hytopk_select_ref,
     r4kv_sparse_block_decode,
     r4kv_sparse_block_decode_ref,
+)
+from ._ops_spec import (
+    CppSuffixTrie,
+    gpu_sample_top_p_min_p,
+    has_cpp_suffix_trie,
+    has_spec_gpu_ops,
+    spec_verify_greedy,
+    spec_verify_stochastic,
+)
+from ._ops_inkling import (
+    KV_MODE_FP8_E4M3,
+    KV_MODE_R4KV_4BIT,
+    KV_MODE_UNCOMPRESSED,
+    has_inkling_engine_ops,
+    inkling_bf16_gemv_fused,
+    inkling_bf16_gemv_fused_ref,
+    inkling_post_attn_mlp_pre,
+    inkling_post_attn_mlp_pre_ref,
+    inkling_post_mlp_res,
+    inkling_post_mlp_res_ref,
+    inkling_pre_attn_fused,
+    inkling_pre_attn_fused_ref,
+    inkling_qkv_sconv_clip_write,
+    inkling_qkv_sconv_clip_write_ref,
+    inkling_splitk_attn_gate,
+    inkling_splitk_attn_gate_ref,
+)
+from ._ops_offload import (
+    OFFLOAD_TIER_NONE,
+    OFFLOAD_TIER_NVME,
+    OFFLOAD_TIER_RAM,
+    OFFLOAD_TIER_VRAM,
+    MateAsyncOffloadManager,
+    create_async_offload_manager,
+    has_offload_async_ops,
 )
 
 _DYNAMIC_BUILD_STATE: dict[str, str] = {

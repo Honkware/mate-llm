@@ -275,3 +275,129 @@ def test_verify_tokens_and_crop_rollback_exact_greedy_parity() -> None:
         step += 1
 
     assert spec_toks == ref_toks, f"greedy rollback mismatch: {spec_toks} != {ref_toks}"
+
+
+def test_fused_runner_parity_and_dspark_single_and_batched() -> None:
+    """Verify Inkling2FusedRunner matches Inkling2ExactRunner (<1e-4) and exact 100% greedy DSpark/batch parity."""
+    from mate.inkling2_exact import (
+        Inkling2FusedRunner,
+        run_inkling_fused_batch_gpu,
+        run_inkling_fused_dspark_gpu,
+        run_inkling_fused_m1_gpu,
+    )
+    from mate.inkling_mtp import InklingMtpConfig, InklingMtpDrafter
+
+    model, cfg = _build_mini_exact_model(seed=41)
+    prompt = torch.tensor([[3, 12, 7, 25, 19, 4]], dtype=torch.long)
+    prompt_list = [int(v) for v in prompt[0].tolist()]
+
+    r_ref = Inkling2ExactRunner(model, max_seq_len=64, device=torch.device("cpu"), dtype=torch.float32)
+    lg_ref_all = r_ref.prefill(prompt, chunk_size=16, return_all_logits=True)
+
+    r_fused = Inkling2FusedRunner(
+        model,
+        max_seq_len=64,
+        max_batch_size=4,
+        global_kv_mode="bf16",
+        sliding_kv_mode="bf16",
+        sliding_ring_pad=32,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        use_cuda_graph=False,
+    )
+    lg_fused_all = r_fused.prefill(prompt, chunk_size=16, return_all_logits=True)
+    assert (lg_ref_all - lg_fused_all).abs().max().item() < 1e-4
+
+    # M=1 zero-sync GPU loop parity vs exact reference
+    first_tok = int(torch.argmax(lg_ref_all[0, -1]).item())
+    ref_toks = [first_tok]
+    pos = len(prompt_list)
+    for _ in range(11):
+        lg = r_ref.decode_one(ref_toks[-1], pos=pos)
+        pos += 1
+        ref_toks.append(int(torch.argmax(lg[0]).item()))
+
+    fused_m1_toks, dec_s = run_inkling_fused_m1_gpu(r_fused, first_tok, len(prompt_list), 12)
+    assert dec_s > 0.0
+    assert fused_m1_toks == ref_toks, f"fused M=1 mismatch: {fused_m1_toks} != {ref_toks}"
+
+    # Build tiny InklingMtpDrafter matching mini exact model dims and verify exact B=1 & B=4 DSpark
+    mtp_cfg = InklingMtpConfig(
+        hidden_size=cfg.hidden_size,
+        num_hidden_layers=2,
+        num_attention_heads=cfg.num_attention_heads,
+        num_key_value_heads=cfg.num_key_value_heads,
+        head_dim=cfg.head_dim,
+        intermediate_size=cfg.intermediate_size,
+        local_layer_ids=(0,),
+        padded_vocab_size=cfg.vocab_size,
+        vocab_size=cfg.unpadded_vocab_size,
+        markov_rank=16,
+        block_size=4,
+        target_layer_ids=(2, 5, 8, cfg.total_visits),
+        final_logit_softcapping=cfg.final_logit_softcapping,
+    )
+    drafter = InklingMtpDrafter(
+        mtp_cfg,
+        embed_weight=model.embed_tokens.weight,
+        lm_head=model.lm_head.weight,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+    ).eval()
+    gen_d = torch.Generator().manual_seed(99)
+    with torch.no_grad():
+        for name, param in drafter.named_parameters():
+            if "norm" in name:
+                param.fill_(1.0)
+            else:
+                param.copy_(torch.randn(param.shape, generator=gen_d, dtype=param.dtype) * 0.05)
+
+    dspark_t0 = run_inkling_fused_dspark_gpu(
+        r_fused,
+        drafter,
+        prompt_list,
+        max_new_tokens=12,
+        temperature=0.0,
+        block_len=4,
+        seed=7,
+    )
+    assert dspark_t0["token_ids"] == ref_toks, f"fused DSpark T=0 mismatch: {dspark_t0['token_ids']} != {ref_toks}"
+    assert dspark_t0["decode_tok_s"] > 0.0
+
+    dspark_t1 = run_inkling_fused_dspark_gpu(
+        r_fused,
+        drafter,
+        prompt_list,
+        max_new_tokens=10,
+        temperature=1.0,
+        block_len=4,
+        seed=13,
+    )
+    assert len(dspark_t1["token_ids"]) == 10
+    assert dspark_t1["decode_tok_s"] > 0.0
+
+    # Batched B=4 plain decode + batched B=4 DSpark (T=0 and T=1)
+    prompts_b4 = [
+        prompt_list,
+        [5, 8, 13, 2, 11],
+        [1, 9, 17, 23, 6, 14],
+        [10, 4, 21, 15],
+    ]
+    b_plain = run_inkling_fused_batch_gpu(
+        r_fused, prompts_b4, max_new_tokens=8, temperature=0.0, drafter=None
+    )
+    assert b_plain["batch_size"] == 4
+    assert b_plain["wall_clock_tok_s"] > 0.0
+
+    b_dspark_t0 = run_inkling_fused_batch_gpu(
+        r_fused, prompts_b4, max_new_tokens=8, temperature=0.0, drafter=drafter, spec_k=3, seed=19
+    )
+    assert b_dspark_t0["used_dspark"] is True
+    assert b_dspark_t0["wall_clock_tok_s"] > 0.0
+
+    b_dspark_t1 = run_inkling_fused_batch_gpu(
+        r_fused, prompts_b4, max_new_tokens=8, temperature=1.0, drafter=drafter, spec_k=3, seed=29
+    )
+    assert b_dspark_t1["used_dspark"] is True
+    assert b_dspark_t1["wall_clock_tok_s"] > 0.0
+

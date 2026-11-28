@@ -1068,15 +1068,20 @@ def _evaluate_inkling_target(
             ref_cache.close()
         return results
 
-    # Live Inkling-2-Mini evaluation via exact Inkling2LoopForCausalLM loader and runner.
+    # Live Inkling-2-Mini evaluation via exact Inkling2LoopForCausalLM loader and fused CUDA runner.
     from benchmarks.bench_inkling2_mini import VARIANT_SPECS, load_inkling2_exact_from_safetensors
-    from mate.inkling2_exact import Inkling2ExactRunner
+    from mate.inkling2_exact import Inkling2FusedRunner
     from mate.stream_quant import QUANT_PROFILES
 
     def _make_exact_inkling_logits_fn(exact_model: nn.Module) -> Any:
-        runner = Inkling2ExactRunner(
+        runner = Inkling2FusedRunner(
             exact_model,
             max_seq_len=int(window_len) + 32,
+            max_batch_size=1,
+            global_kv_mode="bf16",
+            sliding_kv_mode="bf16",
+            sliding_ring_pad=min(128, max(64, int(window_len) // 4)),
+            use_cuda_graph=False,
             device=device,
             dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
         )

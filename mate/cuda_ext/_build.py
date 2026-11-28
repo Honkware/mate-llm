@@ -226,6 +226,12 @@ _CUDA_TRACKED_FILES: tuple[str, ...] = (
     "mate_doorbell_moe.cu",
     "mate_nvfp4_moe.cuh",
     "mate_nvfp4_moe.cu",
+    "mate_spec_gpu.cuh",
+    "mate_spec_gpu.cu",
+    "mate_inkling_engine.cuh",
+    "mate_inkling_engine.cu",
+    "mate_offload_async.cuh",
+    "mate_offload_async.cu",
 )
 
 
@@ -393,6 +399,9 @@ def get_cuda_ext() -> Any:
                 str(_CSRC_PATH.parent / "mate_sparse_r4kv.cu"),
                 str(_CSRC_PATH.parent / "mate_doorbell_moe.cu"),
                 str(_CSRC_PATH.parent / "mate_nvfp4_moe.cu"),
+                str(_CSRC_PATH.parent / "mate_spec_gpu.cu"),
+                str(_CSRC_PATH.parent / "mate_inkling_engine.cu"),
+                str(_CSRC_PATH.parent / "mate_offload_async.cu"),
             ],
             extra_include_paths=[str(_CSRC_PATH.parent)],
             build_directory=str(build_dir),
