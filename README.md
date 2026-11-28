@@ -101,9 +101,26 @@ out = cache.decode_attention(torch.randn(32, 128, device="cuda"))
 
 ## Benchmarks
 
-All numbers below were measured on an `x86_64` Linux VM (2 vCPUs, AVX2 8-wide float32, Mojo 1.2.0, PyTorch 2.15.0+cpu).
+Full raw-JSON-verified scoreboards across `Inkling-2-Mini`, `Hy4-Flash`, `Qwen3.8-27B`, `Qwen3.8-Flash-Next`, zero-SMEM `2b/3b/4b` `trellis_gemv_v3`, and Mojo 1.2 CPU SIMD are documented in [docs/benchmarks.md](docs/benchmarks.md).
 
-### Native Mojo kernels (`mate bench`)
+### Blackwell PRO 6000 (`sm_120a`, 1,792 GB/s) highlights
+
+| Model & workload | Precision / KV | Sustained decode | Peak step / E2E | Parity / quality | Peak VRAM |
+|---|---|---:|---:|---|---:|
+| `Inkling-2-Mini` `B=64 c640 k=7 T=0` | `FP8Dense` + `r4kv` | **6,728.60 tok/s** (`105.1/u`) | **7,679.00 tok/s** peak | `KLD 0.006624` (`96.48%` top-1) | 43.14 GB |
+| `Inkling-2-Mini` `B=64 c640 k=7 T=0` | `BF16Dense` (lossless) | **6,514.88 tok/s** (`101.8/u`) | **7,349.68 tok/s** peak | Lossless dense | 43.16 GB |
+| `Inkling-2-Mini` `B=48` 3D scene `k=7 T=0` | `BF16Dense` (lossless) | **4,546.95 tok/s** (`94.7/u`) | **8,955.52** peak / **4,271.38** e2e (`3.944s` for `16,848` tok) | Lossless dense | 33.98 GB |
+| `Inkling-2-Mini` `1A` `d=128` / `1B` code `w=5` | `FP8Dense` (PDL) | **162.79** / **215.32 tok/s** | -- | **256/256** exact greedy (`8/8` cells) | 19.95 GB |
+| `Inkling-2-Mini` `1M` ctx (`1,048,576`) | `FP8Dense` + `r4k_r2v` | **53.68 tok/s** (`18.63 ms`) | -- | Pinned CPU embed offload | **24.28 GB** |
+| `Inkling-2-Mini` `CPTC-13GB` (data-free) | `13.39 GB` native L6..17 + 3b/4b `s*` | -- | -- | `PPL 5.4728`, `KLD 0.013914` (`95.21%` top-1) | 13.39 GB |
+| `Hy4-Flash` 42L `d=128` / `4K` / `32K` | `CPTC-3b` + NGQ2 Engram + MLA | **50.38** / **43.03** / **41.45 tok/s** | `3.21x-4.19x` over pre-Pass 7 | M=1 CUDA Graphs + Split-K MLA | 60.94 GB |
+| `Qwen3.8-27B` `1A` `d=128` (`2b`/`3b`/`4b`) | `CPTC` + `r4kv` | **107.83** / **95.47** / **86.46 tok/s** | Zero-SMEM `b2/b3/b4_alu` (`130.2 us`) | `4b KLD 0.0300`, `3b KLD 0.0950` | 11.6-17.3 GB |
+
+### CPU & rate-distortion (`x86_64` Linux, AVX2, Mojo 1.2.0)
+
+Register SIMD FWHT (`mojo/hadamard.mojo`) runs `512x4096` float32 in **0.905 ms** (`B=64`, **6.85x** faster) and **1.069 ms** (`B=128`, **6.43x** faster), and zero-heap `down_proj` (`2048x18944`, 3b, 2t) runs in **4.005 ms** (**1.24x** faster) with zero `libmax.so` dependency.
+
+#### Native Mojo kernels (`mate bench`)
 
 | Kernel | Shape / config | Measured result |
 |---|---|---|

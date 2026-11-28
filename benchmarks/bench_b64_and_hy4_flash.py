@@ -57,6 +57,7 @@ from benchmarks.frontier_showdown_protocol import (
     record_cell_checkpoint,
     write_lane_checkpoint_atomic,
 )
+from mate.cptc import decode_state_table
 from mate.cuda_ext._ops_gdn import (
     GDN_STATE_BF16_SR,
     GDN_STATE_FP32,
@@ -1099,6 +1100,13 @@ class _NGQ2SlabTable:
             selected.get("effective_bpw", (self.row_stride * 8.0) / max(1, self.row_dim))
         )
         self._codec = CPTCTQIRCodec(bits=2, trellis_depth=self.trellis_depth)
+        self._state_vals_f32: np.ndarray | None = (
+            np.ascontiguousarray(decode_state_table(self._codec.codebook), dtype=np.float32)
+            if (self.tile_len == 256 and self.trellis_depth >= 4 and ((self.trellis_depth - 2) % 2 == 0))
+            else None
+        )
+        self._m_syms = (self.trellis_depth - 2) // 2
+        self._q_mask = np.uint32((1 << self.trellis_depth) - 1)
         self._closed = False
         self._mmap: mmap.mmap | None = None
         self._data: np.ndarray | None = None
@@ -1145,6 +1153,23 @@ class _NGQ2SlabTable:
             return out
         raise RuntimeError("_NGQ2SlabTable is closed")
 
+    def _decode_tiles_fast_np(self, packed: np.ndarray, tile_scales: np.ndarray) -> np.ndarray:
+        assert self._state_vals_f32 is not None
+        n_tiles = int(packed.shape[0])
+        tl = self.tile_len
+        syms = np.empty((n_tiles, tl), dtype=np.uint32)
+        syms[:, 0::4] = packed & np.uint8(0x03)
+        syms[:, 1::4] = (packed >> np.uint8(2)) & np.uint8(0x03)
+        syms[:, 2::4] = (packed >> np.uint8(4)) & np.uint8(0x03)
+        syms[:, 3::4] = (packed >> np.uint8(6)) & np.uint8(0x03)
+        m_syms = self._m_syms
+        ext = np.concatenate([syms[:, tl - m_syms :], syms], axis=1)
+        q = np.zeros((n_tiles, tl), dtype=np.uint32)
+        for k in range(m_syms + 1):
+            q |= ext[:, k : k + tl] << np.uint32(2 * k)
+        q &= self._q_mask
+        return (self._state_vals_f32[q] * tile_scales[:, None]).astype(np.float32, copy=False)
+
     def gather_f32(
         self,
         row_indices: Sequence[int] | np.ndarray | torch.Tensor,
@@ -1168,7 +1193,10 @@ class _NGQ2SlabTable:
         packed = np.ascontiguousarray(
             raw_rows[:, ts_end:].reshape(n_sel * self.tiles_per_row, 64), dtype=np.uint8
         )
-        dec = self._codec.decode_tiles(packed, tile_scales).reshape(n_sel, self.padded_dim)
+        if self._state_vals_f32 is not None:
+            dec = self._decode_tiles_fast_np(packed, tile_scales).reshape(n_sel, self.padded_dim)
+        else:
+            dec = self._codec.decode_tiles(packed, tile_scales).reshape(n_sel, self.padded_dim)
         res = np.ascontiguousarray((dec * row_scales)[:, : self.row_dim], dtype=np.float32)
         if out is not None:
             out[:n_sel, : self.row_dim] = res
@@ -1214,6 +1242,7 @@ def _open_engram_engine_from_mate_dir(
     min_order: int = 2,
     max_order: int = 3,
     num_heads: int = 8,
+    cache_max_rows: int = 16384,
 ) -> EngramPrefetchEngine:
     """Open real engram.ngq2 (NGQ2Table or NGQ2SlabWriter format) into an EngramPrefetchEngine."""
     dt = torch.bfloat16 if device.type == "cuda" else torch.float32
@@ -1232,7 +1261,7 @@ def _open_engram_engine_from_mate_dir(
             table,
             device=device,
             dtype=dt,
-            cache_max_rows=min(4096, max(64, int(table.num_rows))),
+            cache_max_rows=min(int(cache_max_rows), max(64, int(table.num_rows))),
             min_order=min_order,
             max_order=max(min_order, max_order),
             num_heads=max(1, num_heads),
@@ -1374,11 +1403,14 @@ class _LiveHy4QSplitCore(nn.Module):
         self.q_a_proj = q_a_proj
         self.q_a_norm = q_a_norm
         self.q_b_proj = q_b_proj
-        self.register_buffer("w_uk", w_uk)
+        w_uk_c = w_uk.contiguous()
+        self.register_buffer("w_uk", w_uk_c)
         self.num_heads = int(num_heads)
         self.d_nope = int(d_nope)
         self.d_rope = int(d_rope)
         self.d_c = int(d_c)
+        self._w_uk_cached: torch.Tensor = w_uk_c
+        self._w_uk_key: tuple[torch.device, torch.dtype] = (w_uk_c.device, w_uk_c.dtype)
         self._cached_ptr: int = -1
         self._cached_shape: tuple[int, ...] = ()
         self._cached_q_pe: torch.Tensor | None = None
@@ -1397,9 +1429,19 @@ class _LiveHy4QSplitCore(nn.Module):
         self._cached_ptr = int(x.data_ptr())
         self._cached_shape = tuple(x.shape)
         self._cached_q_pe = q_pe_raw
-        w_uk = self.w_uk.to(device=q_nope_raw.device, dtype=q_nope_raw.dtype)
-        q_abs = torch.einsum("...hn,hnc->...hc", q_nope_raw, w_uk)
-        return q_abs.reshape(*prefix, self.num_heads * self.d_c)
+        key = (q_nope_raw.device, q_nope_raw.dtype)
+        if self._w_uk_key != key:
+            self._w_uk_cached = self.w_uk.to(device=q_nope_raw.device, dtype=q_nope_raw.dtype).contiguous()
+            self._w_uk_key = key
+        w_uk = self._w_uk_cached
+        n_tok = 1
+        for s in prefix:
+            n_tok *= int(s)
+        if n_tok == 1:
+            q_h = q_nope_raw.reshape(self.num_heads, 1, self.d_nope)
+            return torch.bmm(q_h, w_uk).reshape(*prefix, self.num_heads * self.d_c)
+        q_h = q_nope_raw.reshape(n_tok, self.num_heads, self.d_nope).transpose(0, 1)
+        return torch.bmm(q_h, w_uk).transpose(0, 1).reshape(*prefix, self.num_heads * self.d_c)
 
     def compute_q_pe(self, x: torch.Tensor) -> torch.Tensor:
         if (
@@ -1498,12 +1540,29 @@ class _LiveHy4VUpProj(nn.Module):
     def __init__(self, w_uv: torch.Tensor, d_c: int) -> None:
         super().__init__()
         self.register_buffer("w_uv", w_uv)
+        self.num_heads = int(w_uv.shape[0])
+        self.v_head_dim = int(w_uv.shape[1])
         self.in_features = int(d_c)
         self.out_features = int(w_uv.shape[0] * w_uv.shape[1])
+        w_t = w_uv.transpose(1, 2).contiguous()
+        self._w_uv_t_cached: torch.Tensor = w_t
+        self._w_uv_t_key: tuple[torch.device, torch.dtype] = (w_t.device, w_t.dtype)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        w = self.w_uv.to(device=x.device, dtype=x.dtype)
-        return torch.einsum("...hc,hvc->...hv", x, w)
+        key = (x.device, x.dtype)
+        if self._w_uv_t_key != key:
+            self._w_uv_t_cached = self.w_uv.to(device=x.device, dtype=x.dtype).transpose(1, 2).contiguous()
+            self._w_uv_t_key = key
+        w_t = self._w_uv_t_cached
+        prefix = x.shape[:-2]
+        n_tok = 1
+        for s in prefix:
+            n_tok *= int(s)
+        if n_tok == 1:
+            x_h = x.reshape(self.num_heads, 1, self.in_features)
+            return torch.bmm(x_h, w_t).reshape(*prefix, self.num_heads, self.v_head_dim)
+        x_h = x.reshape(n_tok, self.num_heads, self.in_features).transpose(0, 1)
+        return torch.bmm(x_h, w_t).transpose(0, 1).reshape(*prefix, self.num_heads, self.v_head_dim)
 
 
 class _LiveHy4EngramProj(nn.Module):
@@ -3308,10 +3367,12 @@ def _run_section_1b_qwen27b(
         max_seq_len=max_seq,
         kv_mode="r4kv",
         r4_rate="r4v4",
-        use_cuda_graph=False,
+        use_cuda_graph=(device.type == "cuda"),
         gdn_state_mode="bf16_sr" if device.type == "cuda" else "fp32",
         use_screened_head=False,
     )
+    if device.type == "cuda":
+        runner.capture_cuda_graphs(widths=(1, 2, 4, 8, 16))
 
     drafter_specs = (
         ("dspine_b16", "DSpine-b16+TreeWY+Suffix", 16),

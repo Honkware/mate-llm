@@ -59,6 +59,7 @@ WIKITEXT2_CORPUS_SOURCE = "wikitext-2-raw-v1:test"
 
 _VARIANT_CANONICAL_MAP: dict[str, str] = {
     "native-nvfp4-mx8": "Native-NVFP4-MX8",
+    "fp8dense": "FP8Dense",
     "cptc-13gb": "CPTC-13GB",
     "cptc-8.3gb": "CPTC-8.3GB",
     "l4-13gb": "L4-13GB",
@@ -1073,7 +1074,7 @@ def _evaluate_inkling_target(
     from mate.inkling2_exact import Inkling2FusedRunner
     from mate.stream_quant import QUANT_PROFILES
 
-    def _make_exact_inkling_logits_fn(exact_model: nn.Module) -> Any:
+    def _make_exact_inkling_logits_fn(exact_model: nn.Module, *, dense_fp8: bool = False) -> Any:
         runner = Inkling2FusedRunner(
             exact_model,
             max_seq_len=int(window_len) + 32,
@@ -1082,6 +1083,7 @@ def _evaluate_inkling_target(
             sliding_kv_mode="bf16",
             sliding_ring_pad=min(128, max(64, int(window_len) // 4)),
             use_cuda_graph=False,
+            dense_fp8=dense_fp8,
             device=device,
             dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
         )
@@ -1091,7 +1093,7 @@ def _evaluate_inkling_target(
             outs = []
             for row_i in range(int(batch_ids.shape[0])):
                 row = batch_ids[row_i : row_i + 1].to(device=device, dtype=torch.long)
-                lg = runner.prefill(row, chunk_size=int(window_len), return_all_logits=True)
+                lg = runner.prefill(row, chunk_size=min(128, int(window_len)), return_all_logits=True)
                 outs.append(lg.float())
             return torch.cat(outs, dim=0)
 
@@ -1110,18 +1112,42 @@ def _evaluate_inkling_target(
     windows, wrapped = build_eval_windows(
         token_ids, num_windows=num_windows, window_len=window_len, stride=stride
     )
-    ref_fn = _make_exact_inkling_logits_fn(ref_model)
+    ref_fn = _make_exact_inkling_logits_fn(ref_model, dense_fp8=False)
     ref_cache = _collect_reference_cache(ref_fn, windows, device=device, batch_size=1)
-    del ref_fn, ref_model
+    del ref_fn
     _clear_mem(device)
 
     results = []
+    norm_variants = [normalize_variant_name(v) for v in variants]
     try:
-        for variant in variants:
-            canon = normalize_variant_name(variant)
+        if "FP8Dense" in norm_variants:
+            fp8_fn = _make_exact_inkling_logits_fn(ref_model, dense_fp8=True)
+            results.append(
+                _evaluate_candidate_against_cache(
+                    fp8_fn,
+                    windows,
+                    ref_cache,
+                    model_name=INKLING_MODEL_NAME,
+                    variant="FP8Dense",
+                    ref_variant=INKLING_REF_VARIANT,
+                    hw_tier=hw_tier,
+                    corpus_source=corpus_source,
+                    corpus_wrapped=wrapped,
+                    synthetic=False,
+                    device=device,
+                    batch_size=1,
+                )
+            )
+            del fp8_fn
+        del ref_model
+        _clear_mem(device)
+
+        for canon in norm_variants:
+            if canon == "FP8Dense":
+                continue
             if canon not in VARIANT_SPECS:
                 raise ValueError(
-                    f"unsupported Inkling variant {variant!r}; expected one of {tuple(VARIANT_SPECS)}"
+                    f"unsupported Inkling variant {canon!r}; expected one of {tuple(VARIANT_SPECS) + ('FP8Dense',)}"
                 )
             vspec = VARIANT_SPECS[canon]
             vprof = QUANT_PROFILES[vspec.quant_profile]
@@ -1132,7 +1158,7 @@ def _evaluate_inkling_target(
                 device=device,
                 seed=seed,
             )
-            cand_fn = _make_exact_inkling_logits_fn(cand_model)
+            cand_fn = _make_exact_inkling_logits_fn(cand_model, dense_fp8=False)
             res = _evaluate_candidate_against_cache(
                 cand_fn,
                 windows,

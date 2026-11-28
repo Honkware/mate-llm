@@ -684,8 +684,255 @@ class _LivePackedTrellisMoE(TrellisMoEBlock):
         self.input_signs_in = slabs["input_signs_in"]
         self.psr_cache = _StaticSlabPSRCache(slabs, self.slot_table, device)
 
+        gu_bits = int(slabs["bits"])
+        gu_depth = int(slabs["trellis_depth"])
+        dn_bits = int(slabs.get("down_bits", gu_bits))
+        dn_depth = int(slabs.get("down_trellis_depth", gu_depth))
+        self._is_mixed_proj = (gu_bits != dn_bits) or (gu_depth != dn_depth)
+        if self._is_mixed_proj:
+            from mate.cuda_ext._ops_moe import _build_trellis_state_lut_f32
+
+            gu_sv = _build_trellis_state_lut_f32(
+                slabs["lut_f32"], gu_depth, int(slabs["a0"]), int(slabs["a1"])
+            )
+            dn_lut = slabs.get("down_lut_f32", slabs["lut_f32"])
+            dn_a0 = int(slabs.get("down_a0", slabs["a0"]))
+            dn_a1 = int(slabs.get("down_a1", slabs["a1"]))
+            dn_sv = _build_trellis_state_lut_f32(dn_lut, dn_depth, dn_a0, dn_a1)
+            if gu_sv.numel() < 1024:
+                gu_sv = F.pad(gu_sv, (0, 1024 - int(gu_sv.numel())))
+            if dn_sv.numel() < 1024:
+                dn_sv = F.pad(dn_sv, (0, 1024 - int(dn_sv.numel())))
+            self.register_buffer("_gu_state_lut", gu_sv.to(device=device, dtype=torch.float32).contiguous())
+            self.register_buffer("_dn_state_lut", dn_sv.to(device=device, dtype=torch.float32).contiguous())
+        else:
+            self._gu_state_lut = None
+            self._dn_state_lut = None
+
     def _ensure_psr_cache(self, device: torch.device) -> _StaticSlabPSRCache:
         return self.psr_cache.to(device)
+
+    def _decode_proj_batch(
+        self,
+        packed_sel: torch.Tensor,
+        scales_sel: torch.Tensor,
+        state_lut: torch.Tensor,
+        out_features: int,
+        padded_in: int,
+        subspace_dim: int,
+        bits: int,
+        trellis_depth: int,
+    ) -> torch.Tensor:
+        from mate import cuda_ext
+        from mate.cuda_ext._ops_moe import _decode_trellis_slot_matrix_f32
+
+        bsz = int(packed_sel.shape[0])
+        tile_rows = 256 // int(subspace_dim)
+        n_row_blocks = (int(out_features) + tile_rows - 1) // tile_rows
+        n_groups = int(padded_in) // int(subspace_dim)
+        n_tiles = n_row_blocks * n_groups
+        bpt = (256 * int(bits)) // 8
+
+        if packed_sel.is_cuda and cuda_ext.is_available():
+            p_2d = packed_sel[:, : n_tiles * bpt].reshape(bsz * n_tiles, bpt).contiguous()
+            s_1d = scales_sel[:, :n_tiles].to(torch.float32).reshape(bsz * n_tiles).contiguous()
+            dec = cuda_ext.cptc_decode_tiles(p_2d, s_1d, state_lut, int(bits), int(trellis_depth))
+            mat = (
+                dec.view(bsz, n_row_blocks, n_groups, tile_rows, int(subspace_dim))
+                .permute(0, 1, 3, 2, 4)
+                .reshape(bsz, n_row_blocks * tile_rows, int(padded_in))
+            )
+            return mat[:, : int(out_features), :]
+
+        mats = []
+        for idx in range(bsz):
+            p_words = packed_sel[idx, : n_tiles * bpt].contiguous().view(torch.int32)
+            mats.append(
+                _decode_trellis_slot_matrix_f32(
+                    p_words,
+                    scales_sel[idx, :n_tiles],
+                    state_lut,
+                    int(out_features),
+                    int(padded_in),
+                    int(subspace_dim),
+                    int(bits),
+                    int(trellis_depth),
+                )
+            )
+        return torch.stack(mats, dim=0)
+
+    def _decode_gate_up_batch(
+        self,
+        gu_packed_sel: torch.Tensor,
+        gu_scales_sel: torch.Tensor,
+        state_lut: torch.Tensor,
+        inter_size: int,
+        padded_in: int,
+        subspace_dim: int,
+        bits: int,
+        trellis_depth: int,
+    ) -> torch.Tensor:
+        tile_rows = 256 // int(subspace_dim)
+        if int(inter_size) % tile_rows == 0:
+            return self._decode_proj_batch(
+                gu_packed_sel,
+                gu_scales_sel,
+                state_lut,
+                2 * int(inter_size),
+                padded_in,
+                subspace_dim,
+                bits,
+                trellis_depth,
+            )
+        n_groups = int(padded_in) // int(subspace_dim)
+        n_tiles_half = ((int(inter_size) + tile_rows - 1) // tile_rows) * n_groups
+        bpt = (256 * int(bits)) // 8
+        half_bytes = n_tiles_half * bpt
+        w_g = self._decode_proj_batch(
+            gu_packed_sel[:, :half_bytes],
+            gu_scales_sel[:, :n_tiles_half],
+            state_lut,
+            int(inter_size),
+            padded_in,
+            subspace_dim,
+            bits,
+            trellis_depth,
+        )
+        w_u = self._decode_proj_batch(
+            gu_packed_sel[:, half_bytes : 2 * half_bytes],
+            gu_scales_sel[:, n_tiles_half : 2 * n_tiles_half],
+            state_lut,
+            int(inter_size),
+            padded_in,
+            subspace_dim,
+            bits,
+            trellis_depth,
+        )
+        return torch.cat([w_g, w_u], dim=1)
+
+    def _forward_mixed_proj(
+        self,
+        x_2d: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        from mate._hadamard import _fwht_torch_subspace
+        from mate.cuda_ext._ops_moe import moe_activation_mul
+
+        slabs = self.trellis_slabs
+        hidden_size = int(slabs["hidden_size"])
+        inter_size = int(slabs["inter_size"])
+        padded_in = int(slabs["padded_in"])
+        padded_ff = int(slabs["padded_ff"])
+        sub_dim = int(slabs["subspace_dim"])
+        gu_bits = int(slabs["bits"])
+        gu_depth = int(slabs["trellis_depth"])
+        dn_bits = int(slabs.get("down_bits", gu_bits))
+        dn_depth = int(slabs.get("down_trellis_depth", gu_depth))
+
+        gu_packed = slabs["gate_up_packed"]
+        gu_scales = slabs["gate_up_scales"]
+        dn_packed = slabs["down_packed"]
+        dn_scales = slabs["down_scales"]
+        dn_signs = slabs["down_signs_in"]
+        in_signs = slabs["input_signs_in"]
+        assert self._gu_state_lut is not None and self._dn_state_lut is not None
+
+        batch_m = int(x_2d.shape[0])
+        x_f32 = x_2d.to(torch.float32)
+        if padded_in > hidden_size:
+            x_f32 = F.pad(x_f32, (0, padded_in - hidden_size))
+        x_rot = _fwht_torch_subspace(x_f32, in_signs[:padded_in], sub_dim, inverse=False)
+
+        capturing = bool(x_2d.is_cuda and torch.cuda.is_current_stream_capturing())
+        y_acc = torch.zeros((batch_m, hidden_size), dtype=torch.float32, device=x_2d.device)
+
+        if batch_m > 8 and not capturing:
+            ids_long = topk_ids.to(torch.long)
+            w_f32 = topk_weights.to(torch.float32)
+            uniq_eids = torch.unique(ids_long)
+            for eid_t in uniq_eids:
+                eid_1 = eid_t.view(1)
+                tok_idx, k_idx = torch.where(ids_long == eid_t)
+                if tok_idx.numel() == 0:
+                    continue
+                w_gu = self._decode_gate_up_batch(
+                    gu_packed.index_select(0, eid_1),
+                    gu_scales.index_select(0, eid_1),
+                    self._gu_state_lut,
+                    inter_size,
+                    padded_in,
+                    sub_dim,
+                    gu_bits,
+                    gu_depth,
+                )[0]
+                x_sel = x_rot.index_select(0, tok_idx)
+                gu_out = F.linear(x_sel, w_gu)
+                act = moe_activation_mul(
+                    gu_out[:, :inter_size],
+                    gu_out[:, inter_size:],
+                    act_kind=self.act_kind,
+                    gate_cap=self.gate_cap,
+                    up_cap=self.up_cap,
+                ).to(torch.float32)
+                if padded_ff > inter_size:
+                    act = F.pad(act, (0, padded_ff - inter_size))
+                sg_e = dn_signs.index_select(0, eid_1)[0, :padded_ff]
+                act_rot = _fwht_torch_subspace(act, sg_e, sub_dim, inverse=False)
+                w_dn = self._decode_proj_batch(
+                    dn_packed.index_select(0, eid_1),
+                    dn_scales.index_select(0, eid_1),
+                    self._dn_state_lut,
+                    hidden_size,
+                    padded_ff,
+                    sub_dim,
+                    dn_bits,
+                    dn_depth,
+                )[0]
+                y_e = F.linear(act_rot, w_dn)
+                rw = w_f32[tok_idx, k_idx].unsqueeze(-1)
+                y_acc.index_add_(0, tok_idx, y_e * rw)
+            return y_acc.to(dtype=x_2d.dtype)
+
+        ids_long = topk_ids.to(torch.long)
+        w_f32 = topk_weights.to(torch.float32)
+        for k_i in range(self.top_k):
+            eids_k = ids_long[:, k_i]
+            w_gu = self._decode_gate_up_batch(
+                gu_packed.index_select(0, eids_k),
+                gu_scales.index_select(0, eids_k),
+                self._gu_state_lut,
+                inter_size,
+                padded_in,
+                sub_dim,
+                gu_bits,
+                gu_depth,
+            )
+            gu_out = torch.bmm(x_rot.unsqueeze(1), w_gu.transpose(1, 2)).squeeze(1)
+            act = moe_activation_mul(
+                gu_out[:, :inter_size],
+                gu_out[:, inter_size:],
+                act_kind=self.act_kind,
+                gate_cap=self.gate_cap,
+                up_cap=self.up_cap,
+            ).to(torch.float32)
+            if padded_ff > inter_size:
+                act = F.pad(act, (0, padded_ff - inter_size))
+            sg_k = dn_signs.index_select(0, eids_k)[:, :padded_ff]
+            act_rot = _fwht_torch_subspace(act, sg_k, sub_dim, inverse=False)
+            w_dn = self._decode_proj_batch(
+                dn_packed.index_select(0, eids_k),
+                dn_scales.index_select(0, eids_k),
+                self._dn_state_lut,
+                hidden_size,
+                padded_ff,
+                sub_dim,
+                dn_bits,
+                dn_depth,
+            )
+            y_k = torch.bmm(act_rot.unsqueeze(1), w_dn.transpose(1, 2)).squeeze(1)
+            y_acc = y_acc + y_k * w_f32[:, k_i : k_i + 1]
+        return y_acc.to(dtype=x_2d.dtype)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         from mate.cuda_ext._ops_moe import grouped_moe_trellis_i8, moe_route_topk
@@ -702,6 +949,10 @@ class _LivePackedTrellisMoE(TrellisMoEBlock):
             route_scale=self.route_scale,
             renorm=self.renorm,
         )
+        if self._is_mixed_proj:
+            y_2d = self._forward_mixed_proj(x_2d, topk_ids, topk_weights)
+            return y_2d.reshape(orig_shape)
+
         slabs = self.trellis_slabs
         x_rot_i8, x_sc = _fwht_quantize_i8_cpu(
             x_2d,
@@ -824,11 +1075,17 @@ class _LiveNativeNVFP4MoE(nn.Module):
                     "_gate_b_f32",
                     router.bias.detach().to(device=device, dtype=torch.float32).contiguous(),
                 )
+                self._gate_w_bf16 = None
             else:
                 self._gate_b_f32 = None
+                self.register_buffer(
+                    "_gate_w_bf16",
+                    router.weight.detach().to(device=device, dtype=torch.bfloat16).contiguous(),
+                )
         else:
             self._gate_w_f32 = None
             self._gate_b_f32 = None
+            self._gate_w_bf16 = None
         if router_bias is not None:
             self.register_buffer(
                 "router_bias",
@@ -856,29 +1113,45 @@ class _LiveNativeNVFP4MoE(nn.Module):
         }
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        from mate.cuda_ext import _ops_moe
+        from mate.cuda_ext import _ops_inkling, _ops_moe
         from mate.cuda_ext._ops_moe import moe_activation_mul, moe_route_topk
 
         orig_shape = x.shape
         x_2d = x.reshape(-1, self.hidden_dim)
-        if self.routing_mode == 1:
-            gw = self._gate_w_f32 if self._gate_w_f32 is not None else self.gate.weight.float()
-            gb = (
-                self._gate_b_f32
-                if self._gate_w_f32 is not None
-                else (self.gate.bias.float() if self.gate.bias is not None else None)
+        router_fn = getattr(_ops_inkling, "inkling_router_topk", None)
+        if (
+            router_fn is not None
+            and self.routing_mode == 1
+            and self._gate_w_bf16 is not None
+            and x_2d.is_cuda
+        ):
+            topk_ids, topk_weights = router_fn(
+                x_2d,
+                self._gate_w_bf16,
+                self.router_bias,
+                top_k=self.top_k,
+                route_scale=self.route_scale,
+                renorm=self.renorm,
             )
-            router_logits = F.linear(x_2d.float(), gw, gb)
         else:
-            router_logits = self.gate(x_2d)
-        topk_ids, topk_weights = moe_route_topk(
-            router_logits,
-            self.top_k,
-            routing_mode=self.routing_mode,
-            router_bias=self.router_bias,
-            route_scale=self.route_scale,
-            renorm=self.renorm,
-        )
+            if self.routing_mode == 1:
+                gw = self._gate_w_f32 if self._gate_w_f32 is not None else self.gate.weight.float()
+                gb = (
+                    self._gate_b_f32
+                    if self._gate_w_f32 is not None
+                    else (self.gate.bias.float() if self.gate.bias is not None else None)
+                )
+                router_logits = F.linear(x_2d.float(), gw, gb)
+            else:
+                router_logits = self.gate(x_2d)
+            topk_ids, topk_weights = moe_route_topk(
+                router_logits,
+                self.top_k,
+                routing_mode=self.routing_mode,
+                router_bias=self.router_bias,
+                route_scale=self.route_scale,
+                renorm=self.renorm,
+            )
         slabs = self.nvfp4_slabs
         grouped_fn = getattr(_ops_moe, "grouped_moe_nvfp4", None)
         if grouped_fn is not None:
@@ -1007,11 +1280,17 @@ class _LiveNativeMXFP8MoE(nn.Module):
                     "_gate_b_f32",
                     router.bias.detach().to(device=device, dtype=torch.float32).contiguous(),
                 )
+                self._gate_w_bf16 = None
             else:
                 self._gate_b_f32 = None
+                self.register_buffer(
+                    "_gate_w_bf16",
+                    router.weight.detach().to(device=device, dtype=torch.bfloat16).contiguous(),
+                )
         else:
             self._gate_w_f32 = None
             self._gate_b_f32 = None
+            self._gate_w_bf16 = None
         if router_bias is not None:
             self.register_buffer(
                 "router_bias",
@@ -1035,29 +1314,45 @@ class _LiveNativeMXFP8MoE(nn.Module):
         }
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        from mate.cuda_ext import _ops_moe
+        from mate.cuda_ext import _ops_inkling, _ops_moe
         from mate.cuda_ext._ops_moe import moe_activation_mul, moe_route_topk
 
         orig_shape = x.shape
         x_2d = x.reshape(-1, self.hidden_dim)
-        if self.routing_mode == 1:
-            gw = self._gate_w_f32 if self._gate_w_f32 is not None else self.gate.weight.float()
-            gb = (
-                self._gate_b_f32
-                if self._gate_w_f32 is not None
-                else (self.gate.bias.float() if self.gate.bias is not None else None)
+        router_fn = getattr(_ops_inkling, "inkling_router_topk", None)
+        if (
+            router_fn is not None
+            and self.routing_mode == 1
+            and self._gate_w_bf16 is not None
+            and x_2d.is_cuda
+        ):
+            topk_ids, topk_weights = router_fn(
+                x_2d,
+                self._gate_w_bf16,
+                self.router_bias,
+                top_k=self.top_k,
+                route_scale=self.route_scale,
+                renorm=self.renorm,
             )
-            router_logits = F.linear(x_2d.float(), gw, gb)
         else:
-            router_logits = self.gate(x_2d)
-        topk_ids, topk_weights = moe_route_topk(
-            router_logits,
-            self.top_k,
-            routing_mode=self.routing_mode,
-            router_bias=self.router_bias,
-            route_scale=self.route_scale,
-            renorm=self.renorm,
-        )
+            if self.routing_mode == 1:
+                gw = self._gate_w_f32 if self._gate_w_f32 is not None else self.gate.weight.float()
+                gb = (
+                    self._gate_b_f32
+                    if self._gate_w_f32 is not None
+                    else (self.gate.bias.float() if self.gate.bias is not None else None)
+                )
+                router_logits = F.linear(x_2d.float(), gw, gb)
+            else:
+                router_logits = self.gate(x_2d)
+            topk_ids, topk_weights = moe_route_topk(
+                router_logits,
+                self.top_k,
+                routing_mode=self.routing_mode,
+                router_bias=self.router_bias,
+                route_scale=self.route_scale,
+                renorm=self.renorm,
+            )
         slabs = self.mxfp8_slabs
         grouped_fn = getattr(_ops_moe, "grouped_moe_mxfp8", None)
         if grouped_fn is not None:
@@ -1517,6 +1812,412 @@ def _load_inkling_weight_f32(
     return out
 
 
+def _best_gpu_trellis_depth(bits: int) -> int:
+    """Return the deepest GPU-accelerated CPTC trellis depth satisfying 2^(L - bits) <= 256."""
+    b = int(bits)
+    if b == 4:
+        return 12
+    if b == 3:
+        return 11
+    if b == 2:
+        return 10
+    return min(10, max(b, b + 8))
+
+
+class _RowwiseFP8Linear(nn.Module):
+    """Per-row float8_e4m3fn linear layer compatible with Inkling2FusedRunner and InklingMtpDrafter."""
+
+    def __init__(
+        self,
+        fp8_weight_pad: torch.Tensor,
+        fp8_scale_pad: torch.Tensor,
+        out_features: int,
+        in_features: int,
+        bias: torch.Tensor | None = None,
+    ) -> None:
+        super().__init__()
+        self.out_features = int(out_features)
+        self.in_features = int(in_features)
+        self.register_buffer("_fp8_weight_pad", fp8_weight_pad.contiguous())
+        self.register_buffer("_fp8_scale_pad", fp8_scale_pad.to(torch.float32).contiguous())
+        if bias is not None:
+            self.bias = nn.Parameter(bias.detach().clone(), requires_grad=False)
+        else:
+            self.register_parameter("bias", None)
+
+    @property
+    def fp8_weight(self) -> torch.Tensor:
+        return self._fp8_weight_pad[: self.out_features]
+
+    @property
+    def fp8_scale(self) -> torch.Tensor:
+        return self._fp8_scale_pad[: self.out_features]
+
+    @classmethod
+    def from_weight(
+        cls,
+        weight: torch.Tensor,
+        *,
+        bias: torch.Tensor | None = None,
+        device: torch.device,
+        dtype: torch.dtype,
+        chunk_rows: int = 8192,
+    ) -> "_RowwiseFP8Linear":
+        w_src = weight.detach()
+        out_f, in_f = int(w_src.shape[0]), int(w_src.shape[1])
+        pad = (16 - (out_f % 16)) % 16
+        out_pad = out_f + pad
+        w_fp8 = torch.empty((out_pad, in_f), device=device, dtype=torch.float8_e4m3fn)
+        scale = torch.empty((out_pad,), device=device, dtype=torch.float32)
+
+        step = max(1, int(chunk_rows))
+        for r0 in range(0, out_f, step):
+            r1 = min(r0 + step, out_f)
+            wf = w_src[r0:r1].to(device=device, dtype=torch.float32)
+            amax = wf.abs().amax(dim=-1)
+            valid = amax > 1e-8
+            sc = torch.where(valid, amax / 448.0, torch.ones_like(amax)).to(torch.float32)
+            inv_sc = torch.where(valid, 448.0 / amax.clamp(min=1e-8), torch.zeros_like(amax))
+            w_fp8[r0:r1].copy_((wf * inv_sc.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn))
+            scale[r0:r1].copy_(sc)
+        if pad > 0:
+            w_fp8[out_f:].zero_()
+            scale[out_f:].fill_(1.0)
+        b_dev = bias.to(device=device, dtype=dtype) if bias is not None else None
+        return cls(w_fp8, scale, out_features=out_f, in_features=in_f, bias=b_dev)
+
+    def weight_bytes(self) -> int:
+        nbytes = int(self._fp8_weight_pad.numel()) + int(self._fp8_scale_pad.numel()) * 4
+        if self.bias is not None:
+            nbytes += int(self.bias.numel()) * int(self.bias.element_size())
+        return nbytes
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        from mate.cuda_ext._ops_inkling import inkling_fp8_gemv_fused, inkling_fp8_gemv_fused_ref
+
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, self.in_features)
+        if (
+            x_2d.is_cuda
+            and self._fp8_weight_pad.is_cuda
+            and x_2d.dtype == torch.bfloat16
+            and (self.in_features % 16 == 0)
+        ):
+            y_2d = inkling_fp8_gemv_fused(x_2d, self._fp8_weight_pad, self._fp8_scale_pad)
+            if int(y_2d.shape[-1]) > self.out_features:
+                y_2d = y_2d[:, : self.out_features].contiguous()
+        else:
+            y_2d = inkling_fp8_gemv_fused_ref(x_2d, self.fp8_weight, self.fp8_scale)
+        if self.bias is not None:
+            y_2d = y_2d + self.bias.to(dtype=y_2d.dtype)
+        return y_2d.reshape(*orig_shape[:-1], self.out_features)
+
+
+class _RowwiseInt8Embedding(nn.Module):
+    """Per-row symmetric INT8 embedding table saving 50% VRAM over BF16."""
+
+    def __init__(
+        self,
+        qweight: torch.Tensor,
+        scales: torch.Tensor,
+        *,
+        out_dtype: torch.dtype,
+    ) -> None:
+        super().__init__()
+        self.num_embeddings = int(qweight.shape[0])
+        self.embedding_dim = int(qweight.shape[1])
+        self.out_dtype = out_dtype
+        self.register_buffer("qweight", qweight.to(torch.int8).contiguous())
+        self.register_buffer("scales", scales.to(torch.float32).contiguous())
+
+    @classmethod
+    def from_weight(
+        cls,
+        weight: torch.Tensor,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+        chunk_rows: int = 8192,
+    ) -> "_RowwiseInt8Embedding":
+        w_src = weight.detach()
+        num_emb, emb_dim = int(w_src.shape[0]), int(w_src.shape[1])
+        qw = torch.empty((num_emb, emb_dim), device=device, dtype=torch.int8)
+        sc = torch.empty((num_emb,), device=device, dtype=torch.float32)
+
+        step = max(1, int(chunk_rows))
+        for r0 in range(0, num_emb, step):
+            r1 = min(r0 + step, num_emb)
+            wf = w_src[r0:r1].to(device=device, dtype=torch.float32)
+            amax = wf.abs().amax(dim=-1).clamp(min=1e-8)
+            row_sc = amax / 127.0
+            qw[r0:r1].copy_(torch.clamp(torch.round(wf / row_sc.unsqueeze(-1)), -127, 127).to(torch.int8))
+            sc[r0:r1].copy_(row_sc)
+        return cls(qw, sc, out_dtype=dtype)
+
+    def weight_bytes(self) -> int:
+        return int(self.qweight.numel()) + int(self.scales.numel()) * 4
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        q = F.embedding(input_ids, self.qweight)
+        s = F.embedding(input_ids, self.scales.unsqueeze(-1))
+        return (q.to(torch.float32) * s).to(self.out_dtype)
+
+
+@dataclass(frozen=True)
+class _InklingLayerPlan:
+    use_native: bool
+    gu_bits: int
+    dn_bits: int
+    gu_depth: int
+    dn_depth: int
+
+
+@dataclass(frozen=True)
+class _InklingQuantPlan:
+    embed_mode: str  # "bf16" or "int8"
+    dense_bits: int
+    dense_depth: int
+    head_bits: int
+    head_depth: int
+    scale_dtype: torch.dtype
+    layers: tuple[_InklingLayerPlan, ...]
+
+
+# High-sensitivity w_down layers for CPTC-8.3GB (9 layers covering 21/48 visits:
+# entry L0, 6 looped layers across L6..17, and final 2 MXFP8 layers L22..23).
+_CPTC_8GB_DOWN3_LAYERS: frozenset[int] = frozenset({0, 6, 8, 10, 12, 14, 17, 22, 23})
+
+
+def _build_inkling_quant_plan(
+    variant: VariantSpec,
+    *,
+    num_layers: int,
+    loop_start: int,
+    loop_end: int,
+    prof: Any,
+) -> _InklingQuantPlan:
+    """Build per-layer Inkling-2-Mini quantization plan with exact GPU trellis depths."""
+    if variant.use_native_source:
+        layers = tuple(
+            _InklingLayerPlan(use_native=True, gu_bits=4, dn_bits=4, gu_depth=12, dn_depth=12)
+            for _ in range(num_layers)
+        )
+        return _InklingQuantPlan(
+            embed_mode="bf16",
+            dense_bits=16,
+            dense_depth=12,
+            head_bits=16,
+            head_depth=12,
+            scale_dtype=torch.float32,
+            layers=layers,
+        )
+
+    if variant.name == "CPTC-13GB":
+        # Keep all 12 looped layers (L6..17, 36/48 visits) in exact native NVFP4,
+        # all 24 attn + lm_head in rowwise FP8, embed in rowwise INT8,
+        # final MXFP8 layer L23 in 4b-L12, and remaining 11 non-loop layers in 3b-L11.
+        # Exact total: 13.39 GB decimal (12.47 GiB), strictly <= 13.50 GB.
+        layer_plans: list[_InklingLayerPlan] = []
+        for lid in range(num_layers):
+            if loop_start <= lid < loop_end:
+                layer_plans.append(
+                    _InklingLayerPlan(use_native=True, gu_bits=4, dn_bits=4, gu_depth=12, dn_depth=12)
+                )
+            elif lid == num_layers - 1:
+                layer_plans.append(
+                    _InklingLayerPlan(
+                        use_native=False,
+                        gu_bits=4,
+                        dn_bits=4,
+                        gu_depth=_best_gpu_trellis_depth(4),
+                        dn_depth=_best_gpu_trellis_depth(4),
+                    )
+                )
+            else:
+                layer_plans.append(
+                    _InklingLayerPlan(
+                        use_native=False,
+                        gu_bits=3,
+                        dn_bits=3,
+                        gu_depth=_best_gpu_trellis_depth(3),
+                        dn_depth=_best_gpu_trellis_depth(3),
+                    )
+                )
+        return _InklingQuantPlan(
+            embed_mode="int8",
+            dense_bits=8,
+            dense_depth=12,
+            head_bits=8,
+            head_depth=12,
+            scale_dtype=torch.float16,
+            layers=tuple(layer_plans),
+        )
+
+    if variant.name == "CPTC-8.3GB":
+        # Keep embed in rowwise INT8 and all 24 attn + lm_head in rowwise FP8,
+        # with 3b-L11 w_down protection on 9 high-sensitivity layers (21/48 visits)
+        # and 2b-L10 across remaining projections.
+        # Exact total: 8.37 GB decimal (7.80 GiB), strictly <= 8.40 GB.
+        layer_plans = []
+        for lid in range(num_layers):
+            dn_b = 3 if lid in _CPTC_8GB_DOWN3_LAYERS else 2
+            layer_plans.append(
+                _InklingLayerPlan(
+                    use_native=False,
+                    gu_bits=2,
+                    dn_bits=dn_b,
+                    gu_depth=_best_gpu_trellis_depth(2),
+                    dn_depth=_best_gpu_trellis_depth(dn_b),
+                )
+            )
+        return _InklingQuantPlan(
+            embed_mode="int8",
+            dense_bits=8,
+            dense_depth=12,
+            head_bits=8,
+            head_depth=12,
+            scale_dtype=torch.float16,
+            layers=tuple(layer_plans),
+        )
+
+    # L4-13GB / L4-8.3GB and any other profile-driven variants: use optimal GPU trellis depths.
+    dense_b = 3 if variant.name == "L4-8.3GB" else int(prof.dense_bits)
+    head_b = int(prof.head_bits)
+    layer_plans = []
+    for lid in range(num_layers):
+        eb = int(prof.bits_for_layer_expert(lid))
+        ed = _best_gpu_trellis_depth(eb)
+        layer_plans.append(
+            _InklingLayerPlan(use_native=False, gu_bits=eb, dn_bits=eb, gu_depth=ed, dn_depth=ed)
+        )
+    return _InklingQuantPlan(
+        embed_mode="bf16",
+        dense_bits=dense_b,
+        dense_depth=_best_gpu_trellis_depth(dense_b),
+        head_bits=head_b,
+        head_depth=_best_gpu_trellis_depth(head_b),
+        scale_dtype=torch.float16,
+        layers=tuple(layer_plans),
+    )
+
+
+def _estimate_inkling_exact_plan_bytes(variant_name: str, cfg: Any | None = None) -> dict[str, Any]:
+    """Compute exact Inkling2ExactModel resident parameter/buffer byte budget for a variant."""
+    from mate.inkling2_exact import Inkling2ExactConfig
+    from mate.stream_quant import QUANT_PROFILES
+
+    if cfg is None:
+        cfg = Inkling2ExactConfig()
+    variant = VARIANT_SPECS[variant_name]
+    prof = QUANT_PROFILES[variant.quant_profile]
+    plan = _build_inkling_quant_plan(
+        variant,
+        num_layers=cfg.num_hidden_layers,
+        loop_start=cfg.loop_start,
+        loop_end=cfg.loop_end,
+        prof=prof,
+    )
+
+    h_dim = int(cfg.hidden_size)
+    i_dim = int(cfg.intermediate_size)
+    n_exp = int(cfg.n_routed_experts)
+    v_full = int(cfg.vocab_size)
+    v_unp = int(cfg.unpadded_vocab_size)
+    nh = int(cfg.num_attention_heads)
+    nkv = int(cfg.num_key_value_heads)
+    hd = int(cfg.head_dim)
+    dr = int(cfg.d_rel)
+    ck = int(cfg.conv_kernel_size)
+    rk = int(cfg.loop_gate_rank)
+
+    def _linear_bytes(out_f: int, in_f: int, bits: int) -> int:
+        if bits >= 16:
+            return out_f * in_f * 2
+        if bits == 8:
+            out_pad = ((out_f + 15) // 16) * 16
+            return out_pad * in_f * 1 + out_pad * 4
+        sub = 128 if in_f >= 128 else 64
+        pad_in = ((in_f + sub - 1) // sub) * sub
+        tile_rows = 256 // sub
+        n_tiles = ((out_f + tile_rows - 1) // tile_rows) * (pad_in // sub)
+        bpt = (256 * bits) // 8
+        return n_tiles * (bpt + 4) + pad_in
+
+    if plan.embed_mode == "int8":
+        embed_bytes = v_full * h_dim * 1 + v_full * 4 + h_dim * 4
+    else:
+        embed_bytes = v_full * h_dim * 2 + h_dim * 4
+
+    head_bytes = _linear_bytes(v_unp, h_dim, plan.head_bits) + (2 + 4 * cfg.num_loop_layers) * h_dim * 4
+
+    attn_bytes = 0
+    misc_bytes = 0
+    moe_bytes = 0
+    scale_elem = 2 if plan.scale_dtype == torch.float16 else 4
+    sub_dim = 128
+    tile_rows = 256 // sub_dim
+    nt_gu = ((2 * i_dim + tile_rows - 1) // tile_rows) * (h_dim // sub_dim)
+    nt_dn = ((h_dim + tile_rows - 1) // tile_rows) * (i_dim // sub_dim)
+
+    for lid, lp in enumerate(plan.layers):
+        is_sl = cfg.is_sliding(lid)
+        for out_f, in_f in (
+            (nh * hd, h_dim),
+            (nkv * hd, h_dim),
+            (nkv * hd, h_dim),
+            (h_dim, nh * hd),
+            (nh * hd, h_dim),
+            (nh * dr, h_dim),
+        ):
+            attn_bytes += _linear_bytes(out_f, in_f, plan.dense_bits)
+        misc_bytes += nh * h_dim * 2  # sink_proj BF16
+        misc_bytes += dr * (cfg.sliding_window_size if is_sl else cfg.rel_extent) * 4
+        misc_bytes += (nh * hd + nh * dr) * 4
+        if is_sl:
+            misc_bytes += 2 * (nkv * hd * ck * 4)
+        else:
+            misc_bytes += 2 * (nkv * hd * ck * 4 + nkv * ck * h_dim * 2)
+        misc_bytes += 2 * (h_dim * ck * 4)
+        if lid > 0:
+            misc_bytes += (h_dim if is_sl else 3 * h_dim) * 4
+        misc_bytes += h_dim * 4
+        misc_bytes += (h_dim if is_sl else 3 * h_dim) * 4
+        misc_bytes += h_dim * 4
+        if cfg.is_loop_layer(lid):
+            misc_bytes += 4 * (rk * 2 * h_dim * 2 + 2 * h_dim * rk * 4)
+
+        if lp.use_native:
+            # Native NVFP4 (L0..19) or MXFP8 (L20..23) + router copies.
+            misc_bytes += n_exp * h_dim * (2 + 4 + 2) + n_exp * 4
+            if lid < 20:
+                moe_bytes += n_exp * (2 * i_dim * (h_dim // 2) + 2 * i_dim * (h_dim // 16))
+                moe_bytes += n_exp * (h_dim * (i_dim // 2) + h_dim * (i_dim // 16)) + n_exp * 8
+            else:
+                moe_bytes += n_exp * (2 * i_dim * h_dim + 2 * i_dim * (h_dim // 32))
+                moe_bytes += n_exp * (h_dim * i_dim + h_dim * (i_dim // 32))
+        else:
+            misc_bytes += n_exp * h_dim * 2 + n_exp * 4
+            gu_bpt = (256 * lp.gu_bits) // 8
+            dn_bpt = (256 * lp.dn_bits) // 8
+            moe_bytes += n_exp * (nt_gu * (gu_bpt + scale_elem))
+            moe_bytes += n_exp * (nt_dn * (dn_bpt + scale_elem) + i_dim) + h_dim
+
+    total_bytes = embed_bytes + head_bytes + attn_bytes + misc_bytes + moe_bytes
+    return {
+        "variant": variant_name,
+        "embed_bytes": embed_bytes,
+        "head_bytes": head_bytes,
+        "attn_bytes": attn_bytes,
+        "misc_bytes": misc_bytes,
+        "moe_bytes": moe_bytes,
+        "total_bytes": total_bytes,
+        "total_gb_dec": round(total_bytes / 1e9, 4),
+        "total_gib": round(total_bytes / (1024.0**3), 4),
+        "native_layers": sum(1 for lp in plan.layers if lp.use_native),
+        "mixed_proj_layers": sum(1 for lp in plan.layers if (not lp.use_native and lp.gu_bits != lp.dn_bits)),
+    }
+
+
 def _quantize_or_linear(
     weight_f32: torch.Tensor,
     *,
@@ -1540,10 +2241,14 @@ def _quantize_or_linear(
                 lin.bias.copy_(bias.to(device=device, dtype=dtype))
         return lin
 
+    if int(bits) == 8:
+        return _RowwiseFP8Linear.from_weight(weight_f32, bias=bias, device=device, dtype=dtype)
+
+    eff_depth = int(trellis_depth) if int(trellis_depth) > 0 else _best_gpu_trellis_depth(int(bits))
     qm = quantize_matrix(
         weight_f32,
         bits=int(bits),
-        trellis_depth=int(trellis_depth),
+        trellis_depth=eff_depth,
         mode="mse",
         seed=int(seed),
         role=role,
@@ -1682,6 +2387,9 @@ def _build_inkling_moe_layer(
     gate_cap: float = 4.0,
     up_cap: float = 25.0,
     interleaved_w13: bool = False,
+    down_bits: int | None = None,
+    down_trellis_depth: int | None = None,
+    scale_dtype: torch.dtype = torch.float16,
 ) -> _LivePackedTrellisMoE | _LiveNativeNVFP4MoE | _LiveNativeMXFP8MoE:
     """Build native zero-copy NVFP4/MXFP8 MoE slabs or stream-quantize into GPU trellis slabs."""
     from mate.quantize import quantize_matrix
@@ -1825,7 +2533,15 @@ def _build_inkling_moe_layer(
                 deterministic_psr=True,
             )
 
-    eff_bits = int(max(2, min(4, expert_bits)))
+    eff_gu_bits = int(max(2, min(4, expert_bits)))
+    eff_dn_bits = eff_gu_bits if down_bits is None else int(max(2, min(4, down_bits)))
+    eff_gu_depth = int(trellis_depth) if int(trellis_depth) > 0 else _best_gpu_trellis_depth(eff_gu_bits)
+    if down_trellis_depth is not None and int(down_trellis_depth) > 0:
+        eff_dn_depth = int(down_trellis_depth)
+    elif eff_dn_bits == eff_gu_bits:
+        eff_dn_depth = eff_gu_depth
+    else:
+        eff_dn_depth = _best_gpu_trellis_depth(eff_dn_bits)
     shared_in_seed = int(seed) + layer_idx * 1009
 
     gu_packed_slab: torch.Tensor | None = None
@@ -1835,11 +2551,14 @@ def _build_inkling_moe_layer(
     dn_signs_slab: torch.Tensor | None = None
     input_signs_in: torch.Tensor | None = None
     lut_f32: torch.Tensor | None = None
+    dn_lut_f32: torch.Tensor | None = None
     sub_dim = 128
     padded_in = hidden_size
     padded_ff = inter_size
     a0 = 0
     a1 = 0
+    dn_a0 = 0
+    dn_a1 = 0
     eff_inter = inter_size
 
     def _slice_opt(t: torch.Tensor | None, eid: int) -> torch.Tensor | None:
@@ -1887,8 +2606,8 @@ def _build_inkling_moe_layer(
 
         qm_g = quantize_matrix(
             w_gate,
-            bits=eff_bits,
-            trellis_depth=trellis_depth,
+            bits=eff_gu_bits,
+            trellis_depth=eff_gu_depth,
             mode="mse",
             seed=shared_in_seed,
             role="routed_expert",
@@ -1896,8 +2615,8 @@ def _build_inkling_moe_layer(
         del w_gate
         qm_u = quantize_matrix(
             w_up,
-            bits=eff_bits,
-            trellis_depth=trellis_depth,
+            bits=eff_gu_bits,
+            trellis_depth=eff_gu_depth,
             mode="mse",
             seed=shared_in_seed,
             role="routed_expert",
@@ -1906,8 +2625,8 @@ def _build_inkling_moe_layer(
         del w_up
         qm_d = quantize_matrix(
             w_down,
-            bits=eff_bits,
-            trellis_depth=trellis_depth,
+            bits=eff_dn_bits,
+            trellis_depth=eff_dn_depth,
             mode="mse",
             seed=shared_in_seed + eid + 1,
             role="routed_expert",
@@ -1916,9 +2635,9 @@ def _build_inkling_moe_layer(
         del w_down
 
         gu_p = torch.cat([qm_g.packed.reshape(-1), qm_u.packed.reshape(-1)], dim=0)
-        gu_s = torch.cat([qm_g.tile_scales.reshape(-1), qm_u.tile_scales.reshape(-1)], dim=0)
+        gu_s = torch.cat([qm_g.tile_scales.reshape(-1), qm_u.tile_scales.reshape(-1)], dim=0).to(dtype=scale_dtype)
         dn_p = qm_d.packed.reshape(-1)
-        dn_s = qm_d.tile_scales.reshape(-1)
+        dn_s = qm_d.tile_scales.reshape(-1).to(dtype=scale_dtype)
         dn_sg = qm_d.signs_in.to(dtype=torch.int8).reshape(-1)
 
         if gu_packed_slab is None:
@@ -1927,12 +2646,15 @@ def _build_inkling_moe_layer(
             padded_ff = int(qm_d.padded_in)
             a0 = int(qm_g.a0)
             a1 = int(qm_g.a1)
+            dn_a0 = int(qm_d.a0)
+            dn_a1 = int(qm_d.a1)
             input_signs_in = qm_g.signs_in.to(device=device, dtype=torch.int8).contiguous()
             lut_f32 = qm_g.lut_f32.to(device=device, dtype=torch.float32).contiguous()
+            dn_lut_f32 = qm_d.lut_f32.to(device=device, dtype=torch.float32).contiguous()
             gu_packed_slab = torch.empty((eff_num_experts, gu_p.numel()), dtype=torch.uint8, device=device)
-            gu_scales_slab = torch.empty((eff_num_experts, gu_s.numel()), dtype=torch.float32, device=device)
+            gu_scales_slab = torch.empty((eff_num_experts, gu_s.numel()), dtype=scale_dtype, device=device)
             dn_packed_slab = torch.empty((eff_num_experts, dn_p.numel()), dtype=torch.uint8, device=device)
-            dn_scales_slab = torch.empty((eff_num_experts, dn_s.numel()), dtype=torch.float32, device=device)
+            dn_scales_slab = torch.empty((eff_num_experts, dn_s.numel()), dtype=scale_dtype, device=device)
             dn_signs_slab = torch.empty((eff_num_experts, dn_sg.numel()), dtype=torch.int8, device=device)
 
         assert gu_scales_slab is not None and dn_packed_slab is not None
@@ -1950,6 +2672,7 @@ def _build_inkling_moe_layer(
     assert gu_packed_slab is not None and gu_scales_slab is not None
     assert dn_packed_slab is not None and dn_scales_slab is not None
     assert dn_signs_slab is not None and input_signs_in is not None and lut_f32 is not None
+    assert dn_lut_f32 is not None
 
     slabs: dict[str, Any] = {
         "gate_up_packed": gu_packed_slab.contiguous(),
@@ -1959,15 +2682,20 @@ def _build_inkling_moe_layer(
         "down_signs_in": dn_signs_slab.contiguous(),
         "input_signs_in": input_signs_in,
         "lut_f32": lut_f32,
+        "down_lut_f32": dn_lut_f32,
         "hidden_size": hidden_size,
         "inter_size": eff_inter,
         "padded_in": padded_in,
         "padded_ff": padded_ff,
         "subspace_dim": sub_dim,
-        "bits": eff_bits,
-        "trellis_depth": int(trellis_depth),
+        "bits": eff_gu_bits,
+        "trellis_depth": eff_gu_depth,
+        "down_bits": eff_dn_bits,
+        "down_trellis_depth": eff_dn_depth,
         "a0": a0,
         "a1": a1,
+        "down_a0": dn_a0,
+        "down_a1": dn_a1,
     }
     slot_table = torch.arange(eff_num_experts, dtype=torch.int32, device=device)
     return _LivePackedTrellisMoE(
@@ -2052,13 +2780,16 @@ def _load_live_inkling_from_safetensors(
     block_size = int(raw_lc.get("block_size", 6))
 
     load_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
-    dense_bits = (
-        3
-        if variant.name in ("L4-8.3GB", "CPTC-8.3GB")
-        else (16 if variant.use_native_source else int(prof.dense_bits))
+    qplan = _build_inkling_quant_plan(
+        variant,
+        num_layers=num_layers,
+        loop_start=core_start,
+        loop_end=core_end,
+        prof=prof,
     )
-    head_bits = 16 if variant.use_native_source else int(prof.head_bits)
-    trellis_depth = int(prof.trellis_depth)
+    dense_bits = qplan.dense_bits
+    head_bits = qplan.head_bits
+    trellis_depth = qplan.dense_depth
 
     reader = _SafetensorsShardReader(snap_dir)
     try:
@@ -2094,7 +2825,7 @@ def _load_live_inkling_from_safetensors(
         lm_head = _quantize_or_linear(
             unembed_w,
             bits=head_bits,
-            trellis_depth=trellis_depth,
+            trellis_depth=qplan.head_depth,
             seed=seed + 99991,
             role="head",
             device=device,
@@ -2319,7 +3050,7 @@ def _load_live_inkling_from_safetensors(
                 gate_rank = int(w_down_4.shape[1])
             del ctrl_downs, ctrl_forgets, ctrl_gains
 
-            layer_exp_bits = 4 if variant.use_native_source else int(prof.bits_for_layer_expert(lid))
+            lplan = qplan.layers[lid]
             moe_mod = _build_inkling_moe_layer(
                 reader,
                 lid,
@@ -2327,18 +3058,21 @@ def _load_live_inkling_from_safetensors(
                 inter_size=inter_size,
                 num_experts=num_experts,
                 top_k=top_k,
-                expert_bits=layer_exp_bits,
-                trellis_depth=trellis_depth,
+                expert_bits=lplan.gu_bits,
+                trellis_depth=lplan.gu_depth,
                 seed=seed,
                 device=device,
                 dtype=load_dtype,
                 scoring_func=scoring_func,
-                use_native_nvfp4=bool(variant.use_native_source),
+                use_native_nvfp4=lplan.use_native,
                 route_scale=route_scale,
                 act_kind=3,
                 gate_cap=mlp_gate_softcap,
                 up_cap=mlp_up_softcap,
                 interleaved_w13=True,
+                down_bits=lplan.dn_bits,
+                down_trellis_depth=lplan.dn_depth,
+                scale_dtype=qplan.scale_dtype,
             )
 
             layers.append(
@@ -2425,6 +3159,33 @@ def _load_live_inkling_from_safetensors(
         reader.close()
 
 
+def _resolve_inkling_snapshot_and_tokenizer(model_id: str) -> tuple[Path, dict[str, Any], Any]:
+    """Resolve local or HuggingFace Inkling-2-Mini snapshot directory, config.json, and tokenizer."""
+    from transformers import AutoTokenizer
+
+    local_path = Path(model_id)
+    if local_path.exists():
+        snap_dir = local_path
+    else:
+        from huggingface_hub import snapshot_download
+
+        snap_str = snapshot_download(
+            repo_id=model_id,
+            allow_patterns=["*.json", "*.safetensors"],
+        )
+        snap_dir = Path(snap_str)
+
+    tok = AutoTokenizer.from_pretrained(
+        str(snap_dir) if snap_dir.is_dir() else model_id,
+        trust_remote_code=True,
+    )
+    cfg_raw: dict[str, Any] = {}
+    cfg_path = (snap_dir.parent if snap_dir.is_file() else snap_dir) / "config.json"
+    if cfg_path.is_file():
+        cfg_raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    return snap_dir, cfg_raw, tok
+
+
 def load_inkling2_exact_from_safetensors(
     *,
     model_id: str,
@@ -2448,9 +3209,16 @@ def load_inkling2_exact_from_safetensors(
     snap_dir, cfg_raw, tok = _resolve_inkling_snapshot_and_tokenizer(model_id)
     cfg = Inkling2ExactConfig.from_hf_dict(cfg_raw)
     load_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
-    dense_bits = 16 if variant.use_native_source else int(prof.dense_bits)
-    head_bits = 16 if variant.use_native_source else int(prof.head_bits)
-    trellis_depth = 8
+    qplan = _build_inkling_quant_plan(
+        variant,
+        num_layers=cfg.num_hidden_layers,
+        loop_start=cfg.loop_start,
+        loop_end=cfg.loop_end,
+        prof=prof,
+    )
+    dense_bits = qplan.dense_bits
+    head_bits = qplan.head_bits
+    trellis_depth = qplan.dense_depth
 
     def _orient_2d(w: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
         if tuple(w.shape) == (rows, cols):
@@ -2464,9 +3232,13 @@ def load_inkling2_exact_from_safetensors(
         emb_w = _load_inkling_weight_f32(reader, "model.llm.embed.weight", device)
         if emb_w is None:
             raise KeyError("missing model.llm.embed.weight in Inkling safetensors")
-        embed_tokens = nn.Embedding(int(emb_w.shape[0]), cfg.hidden_size, device=device, dtype=load_dtype)
-        with torch.no_grad():
-            embed_tokens.weight.copy_(emb_w.to(device=device, dtype=load_dtype))
+        embed_tokens: nn.Module
+        if qplan.embed_mode == "int8":
+            embed_tokens = _RowwiseInt8Embedding.from_weight(emb_w, device=device, dtype=load_dtype)
+        else:
+            embed_tokens = nn.Embedding(int(emb_w.shape[0]), cfg.hidden_size, device=device, dtype=load_dtype)
+            with torch.no_grad():
+                embed_tokens.weight.copy_(emb_w.to(device=device, dtype=load_dtype))
         del emb_w
 
         emb_norm_w = _load_inkling_weight_f32(reader, "model.llm.embed_norm.weight", device)
@@ -2485,7 +3257,7 @@ def load_inkling2_exact_from_safetensors(
         lm_head = _quantize_or_linear(
             unembed_w,
             bits=head_bits,
-            trellis_depth=trellis_depth,
+            trellis_depth=qplan.head_depth,
             seed=seed + 99991,
             role="head",
             device=device,
@@ -2637,7 +3409,7 @@ def load_inkling2_exact_from_safetensors(
                     gates_out.append(Inkling2ExactMessageGate(dw, fw, gw, eps=cfg.rms_norm_eps).to(device=device))
                 q_mg, k_mg, v_mg, mlp_mg = gates_out
 
-            layer_exp_bits = 4 if variant.use_native_source else int(prof.bits_for_layer_expert(lid))
+            lplan = qplan.layers[lid]
             moe_mod = _build_inkling_moe_layer(
                 reader,
                 lid,
@@ -2645,18 +3417,21 @@ def load_inkling2_exact_from_safetensors(
                 inter_size=cfg.intermediate_size,
                 num_experts=cfg.n_routed_experts,
                 top_k=cfg.num_experts_per_tok,
-                expert_bits=layer_exp_bits,
-                trellis_depth=trellis_depth,
+                expert_bits=lplan.gu_bits,
+                trellis_depth=lplan.gu_depth,
                 seed=seed,
                 device=device,
                 dtype=load_dtype,
                 scoring_func="sigmoid",
-                use_native_nvfp4=bool(variant.use_native_source),
+                use_native_nvfp4=lplan.use_native,
                 route_scale=cfg.route_scale,
                 act_kind=3,
                 gate_cap=cfg.mlp_gate_softcap,
                 up_cap=cfg.mlp_up_softcap,
                 interleaved_w13=True,
+                down_bits=lplan.dn_bits,
+                down_trellis_depth=lplan.dn_depth,
+                scale_dtype=qplan.scale_dtype,
             )
 
             layers.append(
@@ -2700,20 +3475,34 @@ def load_inkling2_exact_from_safetensors(
         mtp_path = snap_root / "mtp.safetensors"
         n_nvfp4 = sum(1 for lyr in layers if isinstance(getattr(lyr, "mlp", None), _LiveNativeNVFP4MoE))
         n_mxfp8 = sum(1 for lyr in layers if isinstance(getattr(lyr, "mlp", None), _LiveNativeMXFP8MoE))
+        n_mixed_proj = sum(
+            1 for lp_i in qplan.layers if (not lp_i.use_native and lp_i.gu_bits != lp_i.dn_bits)
+        )
+        plan_est = _estimate_inkling_exact_plan_bytes(variant.name, cfg)
         extra_meta = {
             "logical_visits": cfg.total_visits,
             "loaded_layers": cfg.num_hidden_layers,
+            "embed_mode": qplan.embed_mode,
             "dense_bits": dense_bits,
             "head_bits": head_bits,
-            "routed_bits_l0": 4 if variant.use_native_source else int(prof.bits_for_layer_expert(0)),
+            "routed_bits_l0": 4 if qplan.layers[0].use_native else qplan.layers[0].gu_bits,
             "routed_bits_last": (
-                8 if n_mxfp8 > 0 else (4 if variant.use_native_source else int(prof.bits_for_layer_expert(cfg.num_hidden_layers - 1)))
+                8
+                if n_mxfp8 > 0
+                else (4 if qplan.layers[-1].use_native else qplan.layers[-1].gu_bits)
             ),
             "native_nvfp4_layers": n_nvfp4,
             "native_mxfp8_layers": n_mxfp8,
+            "mixed_proj_layers": n_mixed_proj,
+            "estimated_weight_gb_dec": plan_est["total_gb_dec"],
+            "estimated_weight_gib": plan_est["total_gib"],
             "snap_dir": str(snap_root),
             "mtp_safetensors": str(mtp_path) if mtp_path.is_file() else None,
-            "loader": "mate_inkling2_exact_zero_copy" if (n_nvfp4 > 0 or n_mxfp8 > 0) else "mate_inkling2_exact_cptc",
+            "loader": (
+                "mate_inkling2_exact_zero_copy"
+                if (n_nvfp4 == cfg.num_hidden_layers or n_mxfp8 > 0)
+                else ("mate_inkling2_exact_hybrid_cptc" if n_nvfp4 > 0 else "mate_inkling2_exact_cptc")
+            ),
         }
         return model, tok, extra_meta
     finally:
@@ -4269,6 +5058,10 @@ def _try_load_inkling_mtp_drafter(
         embed_mod = getattr(inner, "embed", None)
     embed_weight = getattr(embed_mod, "weight", embed_mod)
     embed_norm = getattr(inner, "embed_norm", None) if inner is not None else None
+    if embed_norm is None:
+        embed_norm = getattr(model, "embed_norm_w", None)
+    if embed_norm is None:
+        embed_norm = getattr(model, "embed_norm", None)
     if embed_norm is None and embed_mod is not None:
         embed_norm = getattr(embed_mod, "norm_weight", None)
     lm_head = getattr(model, "lm_head", None)
