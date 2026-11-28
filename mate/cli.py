@@ -214,6 +214,133 @@ def _cmd_chat(args: argparse.Namespace) -> None:
     )
 
 
+def _resolve_cli_hardware(args: argparse.Namespace):
+    from .auto_fit import apply_hardware_overrides, detect_hardware
+
+    hw = detect_hardware()
+    return apply_hardware_overrides(
+        hw,
+        vram_gb=getattr(args, "vram_gb", None),
+        ram_gb=getattr(args, "ram_gb", None),
+        compute_capability=getattr(args, "compute_cap", None),
+    )
+
+
+def _cmd_fit(args: argparse.Namespace) -> None:
+    from .auto_fit import plan_model_fit
+
+    hw = _resolve_cli_hardware(args)
+    plan = plan_model_fit(
+        args.model,
+        hw,
+        target_ctx=args.ctx,
+        prefer_quality=args.prefer_quality,
+    )
+    if args.json:
+        print(json.dumps(plan.to_dict(), indent=2))
+    else:
+        print(plan.format_table())
+
+
+def _cmd_run(args: argparse.Namespace) -> None:
+    from .auto_fit import plan_model_fit
+
+    hw = _resolve_cli_hardware(args)
+    plan = plan_model_fit(
+        args.model,
+        hw,
+        target_ctx=args.ctx,
+        prefer_quality=args.prefer_quality,
+    )
+    flags = plan.to_cli_flags()
+    mode = "serve" if args.serve else ("one_shot" if args.prompt is not None else "interactive")
+    resolved_launch = {
+        "mode": mode,
+        "model": args.model,
+        "resolved_model": plan.model_name,
+        "host": args.host,
+        "port": args.port,
+        "prompt": args.prompt,
+        "max_tokens": args.max_tokens,
+        "temperature": args.temperature,
+        "launch_flags": flags,
+        "fit_plan": plan.to_dict(),
+    }
+
+    if args.dry_run:
+        if args.json:
+            print(json.dumps(resolved_launch, indent=2))
+            return
+        print(plan.format_table())
+        print()
+        print("Resolved launch config:")
+        compact = {k: v for k, v in resolved_launch.items() if k != "fit_plan"}
+        print(json.dumps(compact, indent=2))
+        return
+
+    print(plan.format_table(), flush=True)
+
+    if args.serve:
+        from .server import serve_model
+
+        serve_model(
+            model_id_or_path=args.model,
+            host=args.host,
+            port=args.port,
+            use_isoquant_kv=bool(flags["use_isoquant_kv"]),
+            max_seq_len=int(flags["max_seq_len"]),
+            quantize_bits=flags["quantize_bits"],
+            device=flags["device"],
+            kv_backend=str(flags["kv_backend"]),
+            backend=str(flags["backend"]),
+            speculative=flags["speculative"],
+            draft_model=flags["draft_model"],
+        )
+        return
+
+    from .server import MateEngine, _load_model_and_tokenizer, run_interactive_chat
+
+    model, tokenizer = _load_model_and_tokenizer(
+        args.model,
+        quantize_bits=flags["quantize_bits"],
+        device=flags["device"],
+    )
+    engine = MateEngine(
+        model=model,
+        tokenizer=tokenizer,
+        model_name=args.model,
+        use_isoquant_kv=bool(flags["use_isoquant_kv"]),
+        max_seq_len=int(flags["max_seq_len"]),
+        kv_backend=str(flags["kv_backend"]),
+        speculative=flags["speculative"],
+        backend=str(flags["backend"]),
+        draft_model=flags["draft_model"],
+    )
+
+    if args.prompt is not None:
+        messages: list[dict[str, str]] = []
+        if args.system:
+            messages.append({"role": "system", "content": args.system})
+        messages.append({"role": "user", "content": args.prompt})
+        for chunk in engine.stream_chat(
+            messages,
+            max_tokens=args.max_tokens,
+            temperature=args.temperature,
+        ):
+            if chunk.text:
+                sys.stdout.write(chunk.text)
+                sys.stdout.flush()
+        print()
+        return
+
+    run_interactive_chat(
+        engine,
+        system_prompt=args.system,
+        max_tokens=args.max_tokens,
+        temperature=args.temperature,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="mate",
@@ -227,6 +354,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_ins = sub.add_parser("inspect", help="Inspect a MATE Safetensors checkpoint")
     p_ins.add_argument("checkpoint", type=Path)
     p_ins.set_defaults(func=_cmd_inspect)
+
+    p_fit = sub.add_parser(
+        "fit",
+        help="Compute an offline hardware auto-fit plan and memory budget without downloading weights",
+    )
+    p_fit.add_argument("model", help="Model name/alias or local path containing config.json")
+    p_fit.add_argument("--ctx", type=int, default=8192, help="Target context length in tokens (default: 8192)")
+    p_fit.add_argument("--vram-gb", type=float, default=None, help="Override detected GPU VRAM in GB (0 for CPU-only)")
+    p_fit.add_argument("--ram-gb", type=float, default=None, help="Override detected host RAM in GB")
+    p_fit.add_argument("--compute-cap", default=None, help="Override GPU compute capability (e.g. sm_89, sm_120a)")
+    p_fit.add_argument("--prefer-quality", action="store_true", help="Prefer higher KV/weight precision over margin")
+    p_fit.add_argument("--json", action="store_true", help="Emit the fit plan as JSON")
+    p_fit.set_defaults(func=_cmd_fit)
+
+    p_run = sub.add_parser(
+        "run",
+        help="Auto-fit a model to local hardware and run interactive chat, one-shot prompt, or HTTP server",
+    )
+    p_run.add_argument("model", help="Model name/alias, HF repo ID, or local model directory")
+    p_run.add_argument("--prompt", default=None, help="Run a single non-interactive prompt and exit")
+    p_run.add_argument("--serve", action="store_true", help="Launch OpenAI-compatible HTTP server instead of chat")
+    p_run.add_argument("--host", default="127.0.0.1", help="Bind host when --serve is set (default: 127.0.0.1)")
+    p_run.add_argument("--port", type=int, default=8000, help="Bind port when --serve is set (default: 8000)")
+    p_run.add_argument("--ctx", type=int, default=8192, help="Target context length in tokens (default: 8192)")
+    p_run.add_argument("--max-tokens", type=int, default=256, help="Maximum generated tokens per turn (default: 256)")
+    p_run.add_argument("--temperature", type=float, default=0.7, help="Sampling temperature (default: 0.7)")
+    p_run.add_argument("--system", default=None, help="Optional system prompt for chat or one-shot runs")
+    p_run.add_argument("--vram-gb", type=float, default=None, help="Override detected GPU VRAM in GB (0 for CPU-only)")
+    p_run.add_argument("--ram-gb", type=float, default=None, help="Override detected host RAM in GB")
+    p_run.add_argument("--compute-cap", default=None, help="Override GPU compute capability (e.g. sm_89, sm_120a)")
+    p_run.add_argument("--prefer-quality", action="store_true", help="Prefer higher KV/weight precision over margin")
+    p_run.add_argument("--json", action="store_true", help="Emit JSON output when combined with --dry-run")
+    p_run.add_argument("--dry-run", action="store_true", help="Print resolved auto-fit launch config and exit 0")
+    p_run.set_defaults(func=_cmd_run)
 
     p_q = sub.add_parser(
         "quantize",
