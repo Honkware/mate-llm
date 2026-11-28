@@ -118,7 +118,7 @@ def _independent_act_mul(
     if act_kind == 3:
         gc = (gate_cap * torch.tanh(g / gate_cap)) if gate_cap > 0.0 else g
         uc = (up_cap * torch.tanh(u / up_cap)) if up_cap > 0.0 else u
-        return F.silu(gc) * uc
+        return gc * torch.sigmoid(g) * uc
     raise ValueError(f"unexpected act_kind {act_kind}")
 
 

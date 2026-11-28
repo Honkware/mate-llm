@@ -427,9 +427,9 @@ __device__ __forceinline__ float moe_situ_clamp_mul_f32(
 
 __device__ __forceinline__ float moe_situ_tanh_mul_f32(
     float g, float u, float gate_cap, float up_cap) {
-    const float gc = gate_cap * tanhf(g / gate_cap);
-    const float uc = up_cap * tanhf(u / up_cap);
-    return (gc / (1.0f + expf(-gc))) * uc;
+    const float gc = (gate_cap > 0.0f) ? (gate_cap * tanhf(g / gate_cap)) : g;
+    const float uc = (up_cap > 0.0f) ? (up_cap * tanhf(u / up_cap)) : u;
+    return (gc / (1.0f + expf(-g))) * uc;
 }
 
 template <int ACT_KIND>

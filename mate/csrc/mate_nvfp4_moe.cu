@@ -500,7 +500,7 @@ __device__ __forceinline__ float apply_act_mul(
     } else {
         const float gc = (gate_cap > 0.0f) ? (gate_cap * tanhf(g / gate_cap)) : g;
         const float uc = (up_cap > 0.0f) ? (up_cap * tanhf(u / up_cap)) : u;
-        return moe_silu_f32(gc) * uc;
+        return (gc / (1.0f + expf(-g))) * uc;
     }
 }
 

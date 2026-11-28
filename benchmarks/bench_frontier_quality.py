@@ -1068,13 +1068,33 @@ def _evaluate_inkling_target(
             ref_cache.close()
         return results
 
-    # Live Inkling-2-Mini evaluation via stream-loaded NVFP4 safetensors and HybridFastDecodeRunner.
-    from benchmarks.bench_inkling2_mini import VARIANT_SPECS, _load_live_inkling_from_safetensors
+    # Live Inkling-2-Mini evaluation via exact Inkling2LoopForCausalLM loader and runner.
+    from benchmarks.bench_inkling2_mini import VARIANT_SPECS, load_inkling2_exact_from_safetensors
+    from mate.inkling2_exact import Inkling2ExactRunner
     from mate.stream_quant import QUANT_PROFILES
+
+    def _make_exact_inkling_logits_fn(exact_model: nn.Module) -> Any:
+        runner = Inkling2ExactRunner(
+            exact_model,
+            max_seq_len=int(window_len) + 32,
+            device=device,
+            dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
+        )
+
+        @torch.inference_mode()
+        def _fn(batch_ids: torch.Tensor) -> torch.Tensor:
+            outs = []
+            for row_i in range(int(batch_ids.shape[0])):
+                row = batch_ids[row_i : row_i + 1].to(device=device, dtype=torch.long)
+                lg = runner.prefill(row, chunk_size=int(window_len), return_all_logits=True)
+                outs.append(lg.float())
+            return torch.cat(outs, dim=0)
+
+        return _fn
 
     ref_spec = VARIANT_SPECS[INKLING_REF_VARIANT]
     ref_prof = QUANT_PROFILES[ref_spec.quant_profile]
-    ref_model, tok, _ = _load_live_inkling_from_safetensors(
+    ref_model, tok, _ = load_inkling2_exact_from_safetensors(
         model_id=model_id,
         variant=ref_spec,
         prof=ref_prof,
@@ -1085,9 +1105,7 @@ def _evaluate_inkling_target(
     windows, wrapped = build_eval_windows(
         token_ids, num_windows=num_windows, window_len=window_len, stride=stride
     )
-    ref_fn = _make_hybrid_runner_logits_fn(
-        ref_model, tok, window_len=window_len, kv_mode="bf16"
-    )
+    ref_fn = _make_exact_inkling_logits_fn(ref_model)
     ref_cache = _collect_reference_cache(ref_fn, windows, device=device, batch_size=1)
     del ref_fn, ref_model
     _clear_mem(device)
@@ -1102,16 +1120,14 @@ def _evaluate_inkling_target(
                 )
             vspec = VARIANT_SPECS[canon]
             vprof = QUANT_PROFILES[vspec.quant_profile]
-            cand_model, _tok_v, _ = _load_live_inkling_from_safetensors(
+            cand_model, _tok_v, _ = load_inkling2_exact_from_safetensors(
                 model_id=model_id,
                 variant=vspec,
                 prof=vprof,
                 device=device,
                 seed=seed,
             )
-            cand_fn = _make_hybrid_runner_logits_fn(
-                cand_model, tok, window_len=window_len, kv_mode=vspec.kv_mode
-            )
+            cand_fn = _make_exact_inkling_logits_fn(cand_model)
             res = _evaluate_candidate_against_cache(
                 cand_fn,
                 windows,

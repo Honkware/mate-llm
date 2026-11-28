@@ -243,7 +243,7 @@ def test_moe_activation_mul_silu_gelu_and_situ():
     assert torch.isclose(y_situ[-1], F.silu(torch.tensor(4.0)) * 25.0, atol=1e-6)
 
     y_situ_tanh = _ops_moe.moe_activation_mul(gate, up, act_kind=3, gate_cap=4.0, up_cap=25.0)
-    expected_tanh = F.silu(4.0 * torch.tanh(gate / 4.0)) * (25.0 * torch.tanh(up / 25.0))
+    expected_tanh = (4.0 * torch.tanh(gate / 4.0)) * torch.sigmoid(gate) * (25.0 * torch.tanh(up / 25.0))
     assert torch.allclose(y_situ_tanh, expected_tanh, atol=1e-6)
 
 

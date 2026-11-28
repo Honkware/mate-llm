@@ -846,7 +846,14 @@ class _LiveNativeNVFP4MoE(nn.Module):
 
         orig_shape = x.shape
         x_2d = x.reshape(-1, self.hidden_dim)
-        router_logits = self.gate(x_2d)
+        if self.routing_mode == 1:
+            router_logits = F.linear(
+                x_2d.float(),
+                self.gate.weight.float(),
+                self.gate.bias.float() if self.gate.bias is not None else None,
+            )
+        else:
+            router_logits = self.gate(x_2d)
         topk_ids, topk_weights = moe_route_topk(
             router_logits,
             self.top_k,
@@ -1001,7 +1008,14 @@ class _LiveNativeMXFP8MoE(nn.Module):
 
         orig_shape = x.shape
         x_2d = x.reshape(-1, self.hidden_dim)
-        router_logits = self.gate(x_2d)
+        if self.routing_mode == 1:
+            router_logits = F.linear(
+                x_2d.float(),
+                self.gate.weight.float(),
+                self.gate.bias.float() if self.gate.bias is not None else None,
+            )
+        else:
+            router_logits = self.gate(x_2d)
         topk_ids, topk_weights = moe_route_topk(
             router_logits,
             self.top_k,
@@ -2371,6 +2385,301 @@ def _load_live_inkling_from_safetensors(
                 if (n_nvfp4 > 0 or n_mxfp8 > 0)
                 else "mate_nvfp4_streaming_safetensors"
             ),
+        }
+        return model, tok, extra_meta
+    finally:
+        reader.close()
+
+
+def load_inkling2_exact_from_safetensors(
+    *,
+    model_id: str,
+    variant: VariantSpec,
+    prof: Any,
+    device: torch.device,
+    seed: int,
+) -> tuple[nn.Module, Any, dict[str, Any]]:
+    """Load thinkingmachines/Inkling-2-Mini into exact Inkling2ExactModel with native NVFP4/MXFP8 or CPTC layers."""
+    from mate.inkling2_exact import (
+        Inkling2ExactAttention,
+        Inkling2ExactConfig,
+        Inkling2ExactDecoderLayer,
+        Inkling2ExactDynamicShortConv,
+        Inkling2ExactMessageGate,
+        Inkling2ExactModel,
+        Inkling2ExactStaticShortConv,
+        merge_inkling_message_queries,
+    )
+
+    snap_dir, cfg_raw, tok = _resolve_inkling_snapshot_and_tokenizer(model_id)
+    cfg = Inkling2ExactConfig.from_hf_dict(cfg_raw)
+    load_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    dense_bits = 16 if variant.use_native_source else int(prof.dense_bits)
+    head_bits = 16 if variant.use_native_source else int(prof.head_bits)
+    trellis_depth = 8
+
+    def _orient_2d(w: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
+        if tuple(w.shape) == (rows, cols):
+            return w.contiguous()
+        if tuple(w.shape) == (cols, rows):
+            return w.transpose(0, 1).contiguous()
+        return w.reshape(rows, cols).contiguous()
+
+    reader = _SafetensorsShardReader(snap_dir)
+    try:
+        emb_w = _load_inkling_weight_f32(reader, "model.llm.embed.weight", device)
+        if emb_w is None:
+            raise KeyError("missing model.llm.embed.weight in Inkling safetensors")
+        embed_tokens = nn.Embedding(int(emb_w.shape[0]), cfg.hidden_size, device=device, dtype=load_dtype)
+        with torch.no_grad():
+            embed_tokens.weight.copy_(emb_w.to(device=device, dtype=load_dtype))
+        del emb_w
+
+        emb_norm_w = _load_inkling_weight_f32(reader, "model.llm.embed_norm.weight", device)
+        if emb_norm_w is None:
+            emb_norm_w = torch.ones((cfg.hidden_size,), device=device, dtype=torch.float32)
+
+        final_norm_w = _load_inkling_weight_f32(reader, "model.llm.norm.weight", device)
+        if final_norm_w is None:
+            final_norm_w = torch.ones((cfg.hidden_size,), device=device, dtype=torch.float32)
+
+        unembed_w = _load_inkling_weight_f32(reader, "model.llm.unembed.weight", device)
+        if unembed_w is None:
+            raise KeyError("missing model.llm.unembed.weight in Inkling safetensors")
+        if int(unembed_w.shape[0]) > cfg.unpadded_vocab_size:
+            unembed_w = unembed_w[: cfg.unpadded_vocab_size].contiguous()
+        lm_head = _quantize_or_linear(
+            unembed_w,
+            bits=head_bits,
+            trellis_depth=trellis_depth,
+            seed=seed + 99991,
+            role="head",
+            device=device,
+            dtype=load_dtype,
+        )
+        del unembed_w
+
+        final_res_q = _load_inkling_weight_f32(reader, "model.llm.attn_res.output_query", device)
+        if final_res_q is None:
+            final_res_q = torch.zeros((cfg.hidden_size,), device=device, dtype=torch.float32)
+
+        mc_q = _load_inkling_weight_f32(reader, "model.llm.middle_cycle_cross_pass_queries", device)
+        mc_kv = _load_inkling_weight_f32(reader, "model.llm.middle_cycle_cross_pass_kv_queries", device)
+        if mc_q is not None and mc_kv is not None:
+            message_queries = merge_inkling_message_queries(mc_q, mc_kv)
+        else:
+            message_queries = torch.zeros(
+                (cfg.num_loop_layers, 4, cfg.hidden_size), device=device, dtype=torch.float32
+            )
+        del mc_q, mc_kv
+
+        layers: list[Inkling2ExactDecoderLayer] = []
+        for lid in range(cfg.num_hidden_layers):
+            lp = f"model.llm.layers.{lid}"
+            ap = f"{lp}.attn"
+            is_sliding = cfg.is_sliding(lid)
+            qkv_seed = seed + lid * 97 + 1
+
+            wq = _load_inkling_weight_f32(reader, f"{ap}.wq_du.weight", device)
+            wk = _load_inkling_weight_f32(reader, f"{ap}.wk_dv.weight", device)
+            wv = _load_inkling_weight_f32(reader, f"{ap}.wv_dv.weight", device)
+            wo = _load_inkling_weight_f32(reader, f"{ap}.wo_ud.weight", device)
+            wg = _load_inkling_weight_f32(reader, f"{ap}.gate_attn.weight", device)
+            wsink = _load_inkling_weight_f32(reader, f"{ap}.attn_sink_proj.weight", device)
+            wr = _load_inkling_weight_f32(reader, f"{ap}.wr_du.weight", device)
+            rproj = _load_inkling_weight_f32(reader, f"{ap}.rel_logits_proj.proj", device)
+            if wq is None or wk is None or wv is None or wo is None or wg is None or wsink is None or wr is None or rproj is None:
+                raise KeyError(f"missing exact attention tensors under {ap}")
+
+            q_proj = _quantize_or_linear(wq, bits=dense_bits, trellis_depth=trellis_depth, seed=qkv_seed, role="attn_qkv", device=device, dtype=load_dtype)
+            k_proj = _quantize_or_linear(wk, bits=dense_bits, trellis_depth=trellis_depth, seed=qkv_seed, role="attn_qkv", device=device, dtype=load_dtype)
+            v_proj = _quantize_or_linear(wv, bits=dense_bits, trellis_depth=trellis_depth, seed=qkv_seed, role="attn_qkv", device=device, dtype=load_dtype)
+            o_proj = _quantize_or_linear(wo, bits=dense_bits, trellis_depth=trellis_depth, seed=qkv_seed + 7, role="attn_o", device=device, dtype=load_dtype)
+            gate_proj = _quantize_or_linear(wg, bits=dense_bits, trellis_depth=trellis_depth, seed=qkv_seed + 11, role="attn_qkv", device=device, dtype=load_dtype)
+            sink_proj = _quantize_or_linear(wsink, bits=16, trellis_depth=trellis_depth, seed=qkv_seed + 13, role="attn_qkv", device=device, dtype=load_dtype)
+            rel_proj_linear = _quantize_or_linear(wr, bits=dense_bits, trellis_depth=trellis_depth, seed=qkv_seed + 17, role="attn_qkv", device=device, dtype=load_dtype)
+            rel_ext_l = cfg.sliding_window_size if is_sliding else cfg.rel_extent
+            rel_table = _orient_2d(rproj, cfg.d_rel, rel_ext_l)
+            del wq, wk, wv, wo, wg, wsink, wr, rproj
+
+            q_clip = _load_inkling_weight_f32(reader, f"{ap}.q_l2_clip.scale", device)
+            if q_clip is None:
+                q_clip = torch.ones((cfg.num_attention_heads, cfg.head_dim), device=device, dtype=torch.float32)
+            else:
+                q_clip = q_clip.reshape(cfg.num_attention_heads, cfg.head_dim)
+            rel_clip = _load_inkling_weight_f32(reader, f"{ap}.rel_l2_clip.scale", device)
+            if rel_clip is None:
+                rel_clip = torch.ones((cfg.num_attention_heads, cfg.d_rel), device=device, dtype=torch.float32)
+            else:
+                rel_clip = rel_clip.reshape(cfg.num_attention_heads, cfg.d_rel)
+
+            def _build_kv_sconv(sub_prefix: str) -> nn.Module:
+                if is_sliding:
+                    sw_t = _load_inkling_weight_f32(reader, f"{sub_prefix}.weight", device)
+                    if sw_t is None:
+                        raise KeyError(f"missing {sub_prefix}.weight")
+                    return Inkling2ExactStaticShortConv(sw_t).to(device=device)
+                st_w = _load_inkling_weight_f32(reader, f"{sub_prefix}.static_w", device)
+                wp_w = _load_inkling_weight_f32(reader, f"{sub_prefix}.weight_proj", device)
+                if wp_w is None:
+                    wp_w = _load_inkling_weight_f32(reader, f"{sub_prefix}.weight_proj.weight", device)
+                if st_w is None or wp_w is None:
+                    raise KeyError(f"missing dynamic sconv weights under {sub_prefix}")
+                wp_2d = _orient_2d(wp_w, cfg.num_key_value_heads * cfg.conv_kernel_size, cfg.hidden_size)
+                wp_lin = nn.Linear(cfg.hidden_size, cfg.num_key_value_heads * cfg.conv_kernel_size, bias=False, device=device, dtype=load_dtype)
+                with torch.no_grad():
+                    wp_lin.weight.copy_(wp_2d.to(device=device, dtype=load_dtype))
+                return Inkling2ExactDynamicShortConv(st_w, wp_lin, cfg.num_key_value_heads).to(device=device)
+
+            k_sconv = _build_kv_sconv(f"{ap}.k_sconv")
+            v_sconv = _build_kv_sconv(f"{ap}.v_sconv")
+            attn_sconv_w = _load_inkling_weight_f32(reader, f"{lp}.attn_sconv.weight", device)
+            mlp_sconv_w = _load_inkling_weight_f32(reader, f"{lp}.mlp_sconv.weight", device)
+            if attn_sconv_w is None or mlp_sconv_w is None:
+                raise KeyError(f"missing attn_sconv/mlp_sconv weights under {lp}")
+            post_attn_sconv = Inkling2ExactStaticShortConv(attn_sconv_w).to(device=device)
+            post_mlp_sconv = Inkling2ExactStaticShortConv(mlp_sconv_w).to(device=device)
+            del attn_sconv_w, mlp_sconv_w
+
+            attn_mod = Inkling2ExactAttention(
+                cfg,
+                lid,
+                q_proj=q_proj,
+                k_proj=k_proj,
+                v_proj=v_proj,
+                o_proj=o_proj,
+                gate_proj=gate_proj,
+                sink_proj=sink_proj,
+                rel_proj_linear=rel_proj_linear,
+                rel_proj_table=rel_table,
+                q_clip_scale=q_clip,
+                rel_clip_scale=rel_clip,
+                k_sconv=k_sconv,
+                v_sconv=v_sconv,
+            )
+
+            attn_res_q: torch.Tensor | None = None
+            if lid > 0:
+                aq = _load_inkling_weight_f32(reader, f"model.llm.attn_res.attn_queries.{lid - 1}", device)
+                if aq is None:
+                    raise KeyError(f"missing model.llm.attn_res.attn_queries.{lid - 1}")
+                attn_res_q = aq.reshape(cfg.hidden_size) if is_sliding else aq.reshape(3, cfg.hidden_size)
+            mlp_res_q = _load_inkling_weight_f32(reader, f"model.llm.attn_res.mlp_queries.{lid}", device)
+            if mlp_res_q is None:
+                raise KeyError(f"missing model.llm.attn_res.mlp_queries.{lid}")
+            mlp_res_q = mlp_res_q.reshape(cfg.hidden_size)
+
+            input_norm_w: torch.Tensor | None = None
+            q_norm_w: torch.Tensor | None = None
+            k_norm_w: torch.Tensor | None = None
+            v_norm_w: torch.Tensor | None = None
+            if is_sliding:
+                input_norm_w = _load_inkling_weight_f32(reader, f"{lp}.attn_norm.weight", device)
+                if input_norm_w is None:
+                    raise KeyError(f"missing {lp}.attn_norm.weight")
+            else:
+                q_norm_w = _load_inkling_weight_f32(reader, f"{lp}.q_input_norm.weight", device)
+                k_norm_w = _load_inkling_weight_f32(reader, f"{lp}.k_input_norm.weight", device)
+                v_norm_w = _load_inkling_weight_f32(reader, f"{lp}.v_input_norm.weight", device)
+                if q_norm_w is None or k_norm_w is None or v_norm_w is None:
+                    raise KeyError(f"missing q/k/v_input_norm.weight under {lp}")
+            post_attn_norm_w = _load_inkling_weight_f32(reader, f"{lp}.mlp_norm.weight", device)
+            if post_attn_norm_w is None:
+                raise KeyError(f"missing {lp}.mlp_norm.weight")
+
+            q_mg = k_mg = v_mg = mlp_mg = None
+            if cfg.is_loop_layer(lid):
+                gates_out: list[Inkling2ExactMessageGate] = []
+                for cname in ("attn", "k", "v", "mlp"):
+                    cp = f"{lp}.controllers.{cname}"
+                    dw = _load_inkling_weight_f32(reader, f"{cp}.down_weight", device)
+                    fw = _load_inkling_weight_f32(reader, f"{cp}.forget_weight", device)
+                    gw = _load_inkling_weight_f32(reader, f"{cp}.gain_weight", device)
+                    if dw is None or fw is None or gw is None:
+                        raise KeyError(f"missing controller weights under {cp}")
+                    dw = _orient_2d(dw, cfg.loop_gate_rank, 2 * cfg.hidden_size).to(dtype=load_dtype)
+                    fw = _orient_2d(fw, cfg.hidden_size, cfg.loop_gate_rank)
+                    gw = _orient_2d(gw, cfg.hidden_size, cfg.loop_gate_rank)
+                    gates_out.append(Inkling2ExactMessageGate(dw, fw, gw, eps=cfg.rms_norm_eps).to(device=device))
+                q_mg, k_mg, v_mg, mlp_mg = gates_out
+
+            layer_exp_bits = 4 if variant.use_native_source else int(prof.bits_for_layer_expert(lid))
+            moe_mod = _build_inkling_moe_layer(
+                reader,
+                lid,
+                hidden_size=cfg.hidden_size,
+                inter_size=cfg.intermediate_size,
+                num_experts=cfg.n_routed_experts,
+                top_k=cfg.num_experts_per_tok,
+                expert_bits=layer_exp_bits,
+                trellis_depth=trellis_depth,
+                seed=seed,
+                device=device,
+                dtype=load_dtype,
+                scoring_func="sigmoid",
+                use_native_nvfp4=bool(variant.use_native_source),
+                route_scale=cfg.route_scale,
+                act_kind=3,
+                gate_cap=cfg.mlp_gate_softcap,
+                up_cap=cfg.mlp_up_softcap,
+                interleaved_w13=True,
+            )
+
+            layers.append(
+                Inkling2ExactDecoderLayer(
+                    cfg,
+                    lid,
+                    self_attn=attn_mod,
+                    mlp=moe_mod,
+                    attn_res_query=attn_res_q,
+                    mlp_res_query=mlp_res_q,
+                    post_attn_sconv=post_attn_sconv,
+                    post_mlp_sconv=post_mlp_sconv,
+                    input_norm_w=input_norm_w,
+                    q_norm_w=q_norm_w,
+                    k_norm_w=k_norm_w,
+                    v_norm_w=v_norm_w,
+                    post_attn_norm_w=post_attn_norm_w,
+                    q_msg_gate=q_mg,
+                    k_msg_gate=k_mg,
+                    v_msg_gate=v_mg,
+                    mlp_msg_gate=mlp_mg,
+                )
+            )
+            if (lid + 1) % 4 == 0:
+                _clear_memory(device)
+
+        model = Inkling2ExactModel(
+            cfg,
+            embed_tokens=embed_tokens,
+            embed_norm_w=emb_norm_w,
+            layers=layers,
+            message_queries=message_queries,
+            final_res_query=final_res_q,
+            final_norm_w=final_norm_w,
+            lm_head=lm_head,
+        )
+        model.eval()
+        _clear_memory(device)
+
+        snap_root = snap_dir.parent if snap_dir.is_file() else snap_dir
+        mtp_path = snap_root / "mtp.safetensors"
+        n_nvfp4 = sum(1 for lyr in layers if isinstance(getattr(lyr, "mlp", None), _LiveNativeNVFP4MoE))
+        n_mxfp8 = sum(1 for lyr in layers if isinstance(getattr(lyr, "mlp", None), _LiveNativeMXFP8MoE))
+        extra_meta = {
+            "logical_visits": cfg.total_visits,
+            "loaded_layers": cfg.num_hidden_layers,
+            "dense_bits": dense_bits,
+            "head_bits": head_bits,
+            "routed_bits_l0": 4 if variant.use_native_source else int(prof.bits_for_layer_expert(0)),
+            "routed_bits_last": (
+                8 if n_mxfp8 > 0 else (4 if variant.use_native_source else int(prof.bits_for_layer_expert(cfg.num_hidden_layers - 1)))
+            ),
+            "native_nvfp4_layers": n_nvfp4,
+            "native_mxfp8_layers": n_mxfp8,
+            "snap_dir": str(snap_root),
+            "mtp_safetensors": str(mtp_path) if mtp_path.is_file() else None,
+            "loader": "mate_inkling2_exact_zero_copy" if (n_nvfp4 > 0 or n_mxfp8 > 0) else "mate_inkling2_exact_cptc",
         }
         return model, tok, extra_meta
     finally:
@@ -4447,19 +4756,29 @@ def _run_section_1b_cell(
     wl = generate_workload(cell.workload, seed=seed, target_ctx=eff_depth, batch_size=1)
     prompt_ids = _tokenize_prompt(tokenizer, wl.prompts[0], max_tokens=eff_depth, vocab_size=vocab)
 
-    runner: HybridFastDecodeRunner | None = None
+    from mate.inkling2_exact import Inkling2ExactModel, Inkling2ExactRunner
+
+    runner: Any = None
     try:
         _reset_peak_vram(device)
-        runner = HybridFastDecodeRunner(
-            model,
-            tokenizer=tokenizer,
-            max_seq_len=max_seq,
-            kv_mode=variant.kv_mode,
-            use_cuda_graph=(device.type == "cuda"),
-            seed=seed,
-        )
-        if device.type == "cuda":
-            runner.capture_cuda_graphs(widths=(1, 2, 4, 6, 8))
+        if isinstance(model, Inkling2ExactModel):
+            runner = Inkling2ExactRunner(
+                model,
+                max_seq_len=max_seq,
+                device=device,
+                dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
+            )
+        else:
+            runner = HybridFastDecodeRunner(
+                model,
+                tokenizer=tokenizer,
+                max_seq_len=max_seq,
+                kv_mode=variant.kv_mode,
+                use_cuda_graph=(device.type == "cuda"),
+                seed=seed,
+            )
+            if device.type == "cuda":
+                runner.capture_cuda_graphs(widths=(1, 2, 4, 6, 8))
 
         router, dflash, dspark = _build_inkling_speculators(
             model,
@@ -5303,22 +5622,34 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     done_ids = _completed_cell_ids(args.out_json) if args.resume else set()
-    model, tokenizer, meta = _load_model_and_tokenizer(
-        model_id=args.model_id,
-        variant=variant,
-        device=device,
-        synthetic=bool(args.synthetic),
-        seed=int(args.seed),
+    cells_1a = [c for c in single_cells if c.section == "1A"]
+    cells_1b = [c for c in single_cells if c.section != "1A"]
+    pending_fast = any(c.cell_id not in done_ids for c in cells_1a) or any(
+        b.cell_id not in done_ids for b in batched_cells
     )
-    meta["cli_hw_tier"] = cli_hw_tier
-    meta["device"] = str(device)
+    pending_1b = any(c.cell_id not in done_ids for c in cells_1b)
 
     executed = 0
     skipped = 0
     oom_count = 0
     gate_fail_count = 0
 
-    for cell in single_cells:
+    model: nn.Module | None = None
+    tokenizer: Any = None
+    meta: dict[str, Any] = {}
+
+    if pending_fast or (bool(args.synthetic) and pending_1b):
+        model, tokenizer, meta = _load_model_and_tokenizer(
+            model_id=args.model_id,
+            variant=variant,
+            device=device,
+            synthetic=bool(args.synthetic),
+            seed=int(args.seed),
+        )
+        meta["cli_hw_tier"] = cli_hw_tier
+        meta["device"] = str(device)
+
+    for cell in cells_1a:
         if cell.cell_id in done_ids:
             skipped += 1
             continue
@@ -5326,33 +5657,19 @@ def main(argv: list[str] | None = None) -> int:
             _maybe_cooldown(cooldown_s)
 
         cell_variant = VARIANT_SPECS.get(cell.variant, variant)
-        if cell.section == "1A":
-            res_cell = _run_section_1a_cell(
-                cell,
-                model=model,
-                tokenizer=tokenizer,
-                variant=cell_variant,
-                device=device,
-                synthetic=bool(args.synthetic),
-                warmup=int(args.warmup),
-                trials=int(args.trials),
-                seed=int(args.seed),
-                meta=meta,
-            )
-        else:
-            res_cell = _run_section_1b_cell(
-                cell,
-                model=model,
-                tokenizer=tokenizer,
-                variant=cell_variant,
-                device=device,
-                synthetic=bool(args.synthetic),
-                warmup=int(args.warmup),
-                trials=int(args.trials),
-                seed=int(args.seed),
-                meta=meta,
-            )
-
+        assert model is not None
+        res_cell = _run_section_1a_cell(
+            cell,
+            model=model,
+            tokenizer=tokenizer,
+            variant=cell_variant,
+            device=device,
+            synthetic=bool(args.synthetic),
+            warmup=int(args.warmup),
+            trials=int(args.trials),
+            seed=int(args.seed),
+            meta=meta,
+        )
         record_cell_checkpoint(args.out_json, lane_id, proto_hw, res_cell)
         executed += 1
         if res_cell.status == "oom":
@@ -5370,6 +5687,7 @@ def main(argv: list[str] | None = None) -> int:
         if executed > 0:
             _maybe_cooldown(cooldown_s)
 
+        assert model is not None
         res_b = _run_section_2_cell(
             bcell,
             model=model,
@@ -5394,13 +5712,69 @@ def main(argv: list[str] | None = None) -> int:
             b64_completed_cells.append(res_b)
         elif res_b.batch_size >= 64 and max_b64_ctx_seen is not None:
             res_b.max_ctx_at_b64 = max_b64_ctx_seen
-
         record_cell_checkpoint(args.out_json, lane_id, proto_hw, res_b)
         executed += 1
         if res_b.status == "oom":
             oom_count += 1
         elif res_b.status == "failed_gate":
             gate_fail_count += 1
+
+    if cells_1b:
+        if not bool(args.synthetic) and pending_1b:
+            if model is not None:
+                del model
+                model = None
+                _clear_memory(device)
+            prof = get_quant_profile(variant.quant_profile)
+            budget = estimate_profile_byte_budget(
+                variant.quant_profile,
+                "inkling2_mini",
+                use_native_source=variant.use_native_source,
+            )
+            model, tokenizer, extra_exact = load_inkling2_exact_from_safetensors(
+                model_id=args.model_id,
+                variant=variant,
+                prof=prof,
+                device=device,
+                seed=int(args.seed),
+            )
+            meta = {
+                "quant_profile": prof.name,
+                "profile_backbone_gb": round(budget.backbone_gb, 3),
+                "profile_total_gb": round(budget.total_gb, 3),
+                "synthetic": False,
+                **extra_exact,
+                "cli_hw_tier": cli_hw_tier,
+                "device": str(device),
+            }
+
+        for cell in cells_1b:
+            if cell.cell_id in done_ids:
+                skipped += 1
+                continue
+            if executed > 0:
+                _maybe_cooldown(cooldown_s)
+
+            cell_variant = VARIANT_SPECS.get(cell.variant, variant)
+            assert model is not None
+            res_cell = _run_section_1b_cell(
+                cell,
+                model=model,
+                tokenizer=tokenizer,
+                variant=cell_variant,
+                device=device,
+                synthetic=bool(args.synthetic),
+                warmup=int(args.warmup),
+                trials=int(args.trials),
+                seed=int(args.seed),
+                meta=meta,
+            )
+            record_cell_checkpoint(args.out_json, lane_id, proto_hw, res_cell)
+            executed += 1
+            if res_cell.status == "oom":
+                oom_count += 1
+            elif res_cell.status == "failed_gate":
+                gate_fail_count += 1
 
     # Propagate final verified max_ctx_at_b64 across all completed B=64 cells.
     if max_b64_ctx_seen is not None:

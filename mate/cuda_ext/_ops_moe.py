@@ -64,9 +64,9 @@ def moe_activation_mul(
     if kind == 3:
         g_cap = float(gate_cap)
         u_cap = float(up_cap)
-        gc = g_cap * torch.tanh(g / g_cap)
-        uc = u_cap * torch.tanh(u / u_cap)
-        return F.silu(gc) * uc
+        gc = g_cap * torch.tanh(g / g_cap) if g_cap > 0.0 else g
+        uc = u_cap * torch.tanh(u / u_cap) if u_cap > 0.0 else u
+        return gc * torch.sigmoid(g) * uc
     raise ValueError(f"unsupported act_kind {act_kind}; expected 0, 1, 2, or 3")
 
 
@@ -1180,7 +1180,7 @@ def _apply_moe_act_mul_optcap(
         u_cap = float(up_cap)
         gc = (g_cap * torch.tanh(g / g_cap)) if g_cap > 0.0 else g
         uc = (u_cap * torch.tanh(u / u_cap)) if u_cap > 0.0 else u
-        return F.silu(gc) * uc
+        return gc * torch.sigmoid(g) * uc
     raise ValueError(f"unsupported act_kind {act_kind}; expected 0, 1, 2, or 3")
 
 
