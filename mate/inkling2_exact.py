@@ -1346,7 +1346,9 @@ class Inkling2FusedRunner:
         self.release_bf16_dense = bool(release_bf16_dense)
         self.embed_offload_cpu = bool(embed_offload_cpu)
         self.conv_cap = max(int(conv_history_cap), self.cfg.conv_kernel_size + 8)
-        self.sliding_ring_cap = int(self.cfg.sliding_window_size) + max(8, int(sliding_ring_pad))
+        full_ring_cap = int(self.cfg.sliding_window_size) + max(8, int(sliding_ring_pad))
+        self._sliding_uses_ring = self.max_seq_len > int(self.cfg.sliding_window_size)
+        self.sliding_ring_cap = full_ring_cap if self._sliding_uses_ring else max(1, self.max_seq_len)
 
         eff_sliding_str = (
             sliding_kv_mode
@@ -1392,7 +1394,8 @@ class Inkling2FusedRunner:
             k_proj_w = None
             v_proj_w = None
             if can_fuse_all:
-                if lyr.is_sliding and not (self.dense_fp8 and self.cfg.is_loop_layer(lid)):
+                skip_dup_all = (self.dense_fp8 or self.release_bf16_dense) and self.cfg.is_loop_layer(lid)
+                if lyr.is_sliding and not skip_dup_all:
                     fused_all_w = torch.cat(
                         [
                             attn.q_proj.weight.detach(),
@@ -1487,6 +1490,19 @@ class Inkling2FusedRunner:
                         _release_linear_weight(attn.sink_proj)
                     if o_proj_fp8 is not None:
                         _release_linear_weight(attn.o_proj)
+            elif self.release_bf16_dense:
+                if can_fuse_all and (
+                    fused_all_w is not None
+                    or (fused_q_w is not None and k_proj_w is not None and v_proj_w is not None)
+                ):
+                    _release_linear_weight(attn.q_proj)
+                    _release_linear_weight(attn.k_proj)
+                    _release_linear_weight(attn.v_proj)
+                    _release_linear_weight(attn.rel_proj_linear)
+                    _release_linear_weight(attn.gate_proj)
+                    _release_linear_weight(attn.sink_proj)
+                if o_proj_w is not None:
+                    _release_linear_weight(attn.o_proj)
 
             msg_down_3 = None
             msg_forget_3 = None
@@ -1938,6 +1954,24 @@ class Inkling2FusedRunner:
                 rel_raw = fused_out[:, o2:o3]
                 gate_raw = fused_out[:, o3:o4]
                 sinks = fused_out[:, o4 : o4 + n_h]
+            elif lc["fused_q_w"] is not None:
+                wk = lc["k_proj_w_fused"] if lc["k_proj_w_fused"] is not None else lc["k_proj_w"]
+                wv = lc["v_proj_w_fused"] if lc["v_proj_w_fused"] is not None else lc["v_proj_w"]
+                fq, fk, fv = inkling_bf16_gemv_qkv3(q_in, lc["fused_q_w"], k_in, wk, v_in, wv)
+                q_raw = fq[:, :n_q]
+                rel_raw = fq[:, n_q : n_q + n_rel]
+                gate_raw = fq[:, n_q + n_rel : n_q + n_rel + n_q]
+                sinks = fq[:, n_q + n_rel + n_q : n_q + n_rel + n_q + n_h]
+                if lc["k_proj_w_fused"] is not None:
+                    k_raw = fk[:, :n_kv]
+                    k_dyn_w = fk[:, n_kv:]
+                else:
+                    k_raw = fk
+                if lc["v_proj_w_fused"] is not None:
+                    v_raw = fv[:, :n_kv]
+                    v_dyn_w = fv[:, n_kv:]
+                else:
+                    v_raw = fv
             else:
                 q_raw = attn.q_proj(q_in)
                 k_raw = attn.k_proj(q_in)
@@ -2000,6 +2034,7 @@ class Inkling2FusedRunner:
         use_r4k_r2v_cpu_ref = kv_mode == KV_MODE_R4K_R2V and not (
             q_raw.is_cuda and _use_direct_ext() and has_inkling_engine_ops()
         )
+        is_ring = bool(is_sl and self._sliding_uses_ring)
         if use_r4k_r2v_cpu_ref:
             q_ready, rel_ready = _r4k_r2v_qkv_sconv_clip_write_ref(
                 q_raw,
@@ -2021,7 +2056,7 @@ class Inkling2FusedRunner:
                 k_scales=self._k_scales[visit_idx],
                 v_scales=self._v_scales[visit_idx],
                 is_sliding=is_sl,
-                is_ring_cache=is_sl,
+                is_ring_cache=is_ring,
                 update_cache=update_cache,
                 use_r4_fwht=use_fwht,
                 qk_clip_threshold=cfg.qk_l2_clip_threshold,
@@ -2052,7 +2087,7 @@ class Inkling2FusedRunner:
                 v_scales=self._v_scales[visit_idx],
                 kv_mode=kv_mode,
                 is_sliding=is_sl,
-                is_ring_cache=is_sl,
+                is_ring_cache=is_ring,
                 update_cache=update_cache,
                 use_r4_fwht=use_fwht,
                 qk_clip_threshold=cfg.qk_l2_clip_threshold,
@@ -2080,7 +2115,7 @@ class Inkling2FusedRunner:
                 k_scales=self._k_scales[visit_idx],
                 v_scales=self._v_scales[visit_idx],
                 sliding_window=cfg.sliding_window_size if is_sl else 0,
-                is_ring_cache=is_sl,
+                is_ring_cache=is_ring,
                 rel_table_transposed=True,
                 use_r4_fwht=use_fwht,
                 out_dtype=self.dtype,
@@ -2100,7 +2135,7 @@ class Inkling2FusedRunner:
                 v_scales=self._v_scales[visit_idx],
                 kv_mode=kv_mode,
                 sliding_window=cfg.sliding_window_size if is_sl else 0,
-                is_ring_cache=is_sl,
+                is_ring_cache=is_ring,
                 rel_table_transposed=True,
                 use_r4_fwht=use_fwht,
                 num_splits=n_sp,
@@ -2180,6 +2215,8 @@ class Inkling2FusedRunner:
         slots_grouped: bool = True,
         max_tokens_per_slot: int = 0,
         embed_raw_in: torch.Tensor | None = None,
+        skip_lm_head: bool = False,
+        lm_head_rows: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Graph-safe zero-host-sync 48-visit forward for M tokens across arbitrary slots."""
         from .cuda_ext._ops_inkling import (
@@ -2332,25 +2369,29 @@ class Inkling2FusedRunner:
         if last_visit_idx in tap_pos_map and taps_out_buf is not None:
             taps_out_buf[:, tap_pos_map[last_visit_idx], :].copy_(h_norm)
 
-        if self._lm_head_fp8_w_pad is not None and self._lm_head_fp8_scale_pad is not None:
-            logits_raw = inkling_fp8_gemv_fused(h_norm, self._lm_head_fp8_w_pad, self._lm_head_fp8_scale_pad)
-            eff_vocab = min(self._lm_head_vocab_n, int(cfg.unpadded_vocab_size))
-            if int(logits_raw.shape[-1]) > eff_vocab:
-                logits_raw = logits_raw[..., :eff_vocab]
-            if raw_logits:
-                logits = logits_raw.contiguous()
-            else:
-                logits = _softcap(logits_raw.float(), cfg.final_logit_softcapping)
-        elif self._lm_head_bf16_w is not None:
-            logits_raw = inkling_bf16_gemv_fused(h_norm, self._lm_head_bf16_w)
-            if int(logits_raw.shape[-1]) > cfg.unpadded_vocab_size:
-                logits_raw = logits_raw[..., : cfg.unpadded_vocab_size]
-            if raw_logits:
-                logits = logits_raw.contiguous()
-            else:
-                logits = _softcap(logits_raw.float(), cfg.final_logit_softcapping)
+        if skip_lm_head:
+            logits = torch.empty((0, int(cfg.unpadded_vocab_size)), device=self.device, dtype=torch.float32)
         else:
-            logits = m_mod.project_logits(h_norm)
+            h_lm = h_norm.index_select(0, lm_head_rows) if lm_head_rows is not None else h_norm
+            if self._lm_head_fp8_w_pad is not None and self._lm_head_fp8_scale_pad is not None:
+                logits_raw = inkling_fp8_gemv_fused(h_lm, self._lm_head_fp8_w_pad, self._lm_head_fp8_scale_pad)
+                eff_vocab = min(self._lm_head_vocab_n, int(cfg.unpadded_vocab_size))
+                if int(logits_raw.shape[-1]) > eff_vocab:
+                    logits_raw = logits_raw[..., :eff_vocab]
+                if raw_logits:
+                    logits = logits_raw.contiguous()
+                else:
+                    logits = _softcap(logits_raw.float(), cfg.final_logit_softcapping)
+            elif self._lm_head_bf16_w is not None:
+                logits_raw = inkling_bf16_gemv_fused(h_lm, self._lm_head_bf16_w)
+                if int(logits_raw.shape[-1]) > cfg.unpadded_vocab_size:
+                    logits_raw = logits_raw[..., : cfg.unpadded_vocab_size]
+                if raw_logits:
+                    logits = logits_raw.contiguous()
+                else:
+                    logits = _softcap(logits_raw.float(), cfg.final_logit_softcapping)
+            else:
+                logits = m_mod.project_logits(h_lm)
 
         return logits, (h_norm if capture_hidden else None), taps_out_buf
 
@@ -2515,6 +2556,8 @@ class Inkling2FusedRunner:
         update_cache: bool = True,
         slots_grouped: bool = True,
         max_tokens_per_slot: int = 0,
+        skip_lm_head: bool = False,
+        lm_head_rows: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Zero-host-sync GPU forward for M tokens across arbitrary slots; uses CUDA Graph when captured."""
         m_i = int(token_ids.shape[0])
@@ -2523,7 +2566,7 @@ class Inkling2FusedRunner:
         eff_per_slot = int(max_tokens_per_slot) if int(max_tokens_per_slot) > 0 else m_i
         inline_conv = eff_per_slot <= (self.conv_cap - self.cfg.conv_kernel_size)
         key = (m_i, bool(capture_hidden), bool(raw_logits), n_splits, s_splits, bool(slots_grouped), inline_conv)
-        entry = self._graphs.get(key)
+        entry = None if (skip_lm_head or lm_head_rows is not None) else self._graphs.get(key)
         if entry is not None and update_cache:
             if entry.get("embed_in") is not None:
                 self._copy_embed_raw_into(token_ids, entry["embed_in"])
@@ -2548,6 +2591,8 @@ class Inkling2FusedRunner:
             update_cache=update_cache,
             slots_grouped=slots_grouped,
             max_tokens_per_slot=max_tokens_per_slot,
+            skip_lm_head=skip_lm_head,
+            lm_head_rows=lm_head_rows,
         )
         if capture_hidden:
             self._last_hidden_tap = h_out
@@ -2586,7 +2631,12 @@ class Inkling2FusedRunner:
         all_taps: dict[int, list[torch.Tensor]] = {t: [] for t in self._tap_indices}
 
         # Cap chunk_size to sliding_ring_pad so in-batch sliding ring writes never clobber unread slots.
-        safe_chunk = max(1, min(int(chunk_size), self.sliding_ring_cap - self.cfg.sliding_window_size))
+        ring_pad = (
+            (self.sliding_ring_cap - self.cfg.sliding_window_size)
+            if self._sliding_uses_ring
+            else int(chunk_size)
+        )
+        safe_chunk = max(1, min(int(chunk_size), ring_pad))
         for s0 in range(0, seq_len, safe_chunk):
             s1 = min(s0 + safe_chunk, seq_len)
             m_c = s1 - s0
@@ -2999,8 +3049,14 @@ def run_inkling_fused_batch_gpu(
         torch.cuda.synchronize(dev)
     t_pre0 = time.perf_counter()
 
-    # Process prompts in position-aligned chunks across all active slots.
-    safe_chunk = max(1, min(int(prefill_chunk), runner.sliding_ring_cap - runner.cfg.sliding_window_size))
+    # Process prompts in position-aligned chunks; skip lm_head on non-terminal tokens to save ~6 GB and speed up prefill.
+    ring_pad = (
+        (runner.sliding_ring_cap - runner.cfg.sliding_window_size)
+        if getattr(runner, "_sliding_uses_ring", True)
+        else int(prefill_chunk)
+    )
+    max_chunk_by_vram = max(1, 2048 // max(1, bsz))
+    safe_chunk = max(1, min(int(prefill_chunk), ring_pad, max_chunk_by_vram))
     p_lens_list = [len(p) for p in prompts_tok]
     for s0 in range(0, max_p_len, safe_chunk):
         s1 = min(s0 + safe_chunk, max_p_len)
@@ -3022,6 +3078,11 @@ def run_inkling_fused_batch_gpu(
                 last_pos_map.append((b_i, len(toks_flat) - 1))
         if not toks_flat:
             continue
+        lm_rows_t = (
+            torch.tensor([row_idx for _, row_idx in last_pos_map], device=dev, dtype=torch.long)
+            if last_pos_map
+            else None
+        )
         lg_c, taps_c = runner.forward_tokens_gpu(
             torch.tensor(toks_flat, device=dev, dtype=torch.long),
             torch.tensor(slots_flat, device=dev, dtype=torch.int32),
@@ -3032,9 +3093,11 @@ def run_inkling_fused_batch_gpu(
             update_cache=True,
             slots_grouped=True,
             max_tokens_per_slot=chunk_len,
+            skip_lm_head=(not last_pos_map),
+            lm_head_rows=lm_rows_t,
         )
-        for b_i, row_idx in last_pos_map:
-            first_logits_b[b_i].copy_(lg_c[row_idx].float())
+        for out_i, (b_i, _) in enumerate(last_pos_map):
+            first_logits_b[b_i].copy_(lg_c[out_i].float())
         if use_dspark and taps_c is not None and n_taps > 0:
             chunk_pos_2d = torch.arange(s0, s1, device=dev, dtype=torch.long).unsqueeze(0).expand(bsz, chunk_len)
             if len(toks_flat) == bsz * chunk_len:
