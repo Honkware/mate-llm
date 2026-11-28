@@ -444,3 +444,122 @@ def test_track_c_cleanup_all_only_terminates_matching_prefix(
     rc = runner.main(["--cleanup-all", "--config", str(cfg), "--json"])
     assert rc == 0
     assert deleted == ["pod-track-c-1"]
+
+
+def test_track_c_dry_run_install_rivals_and_frontier_quality_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runner = _load_track_c_module()
+
+    cfg = tmp_path / "config.toml"
+    dummy_secret = "rpa_DRYRUN_UNIT_TEST_SECRET_NEVER_LEAK_999"
+    cfg.write_text(f'[default]\napi_key = "{dummy_secret}"\n', encoding="ascii")
+
+    tarball = tmp_path / "mate_sync_waveabc.tar.gz"
+    libmate = tmp_path / "libmate.so"
+    rt_dir = tmp_path / "mojo_rt"
+    rt_dir.mkdir()
+    for lib_name in runner.MOJO_RT_LIBS:
+        (rt_dir / lib_name).write_bytes(b"rt")
+    prebuilt = tmp_path / "mate_cuda_ext_native.so"
+    manifest = tmp_path / "mate_lane_5090_burst.json"
+    ssh_key = tmp_path / "id_ed25519"
+    results_dir = tmp_path / "f2_results"
+    tarball.write_bytes(b"tar")
+    libmate.write_bytes(b"so")
+    prebuilt.write_bytes(b"cuda")
+    manifest.write_text(
+        json.dumps({"lane_id": "mate_lane_5090_burst", "cells": [], "batched_cells": []}),
+        encoding="ascii",
+    )
+    ssh_key.write_text("dummy-private", encoding="ascii")
+
+    monkeypatch.setattr(runner, "_which", lambda _name: None)
+
+    base_argv = [
+        "--dry-run",
+        "--json",
+        "--config",
+        str(cfg),
+        "--tarball",
+        str(tarball),
+        "--libmate",
+        str(libmate),
+        "--mojo-rt-dir",
+        str(rt_dir),
+        "--prebuilt-cuda-so",
+        str(prebuilt),
+        "--manifest",
+        str(manifest),
+        "--results-dir",
+        str(results_dir),
+        "--ssh-key",
+        str(ssh_key),
+    ]
+
+    # Default flags enable both --install-rivals and --run-frontier-quality.
+    rc = runner.main(base_argv)
+    assert rc == 0
+    raw_out = capsys.readouterr().out
+    assert dummy_secret not in raw_out
+    plan = json.loads(raw_out)
+    assert plan["pod_created"] is False
+    assert plan["install_rivals"] is True
+    assert plan["run_frontier_quality"] is True
+
+    remote_cmd = plan["remote_command"]
+    for token in (
+        "timeout 300",
+        "pip install -q vllm",
+        "exllamav3",
+        "exllamav2",
+        "llama.cpp",
+        "-DGGML_CUDA=ON",
+        "-DCMAKE_CUDA_ARCHITECTURES=120",
+        "llama-bench",
+        "llama-cli",
+        "WARN: rival install skipped",
+        "benchmarks/bench_frontier_quality.py",
+        "--target inkling --out-json /workspace/frontier_quality_inkling_5090.json",
+        "--target qwen38_27b --out-json /workspace/frontier_quality_qwen38_5090.json",
+    ):
+        assert token in remote_cmd, f"missing expected token {token!r} in remote_command"
+
+    # Validate generated bash script parses cleanly without executing it.
+    syntax_check = subprocess.run(
+        ["bash", "-n", "-c", remote_cmd],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert syntax_check.returncode == 0, f"bash -n failed: {syntax_check.stderr}"
+
+    downloads_joined = "\n".join(plan["download_commands"])
+    assert "/workspace/frontier_quality_inkling_5090.json" in downloads_joined
+    assert "/workspace/frontier_quality_qwen38_5090.json" in downloads_joined
+    assert str(results_dir / "frontier_quality_inkling_5090.json") in downloads_joined
+    assert str(results_dir / "frontier_quality_qwen38_5090.json") in downloads_joined
+
+    # Opt-out flags cleanly disable rival installation and frontier quality steps.
+    rc_off = runner.main([*base_argv, "--no-install-rivals", "--no-run-frontier-quality"])
+    assert rc_off == 0
+    raw_off = capsys.readouterr().out
+    assert dummy_secret not in raw_off
+    plan_off = json.loads(raw_off)
+    assert plan_off["install_rivals"] is False
+    assert plan_off["run_frontier_quality"] is False
+    assert "pip install -q vllm" not in plan_off["remote_command"]
+    assert "exllamav3" not in plan_off["remote_command"]
+    assert "-DGGML_CUDA=ON" not in plan_off["remote_command"]
+    assert "bench_frontier_quality.py" not in plan_off["remote_command"]
+    downloads_off = "\n".join(plan_off["download_commands"])
+    assert "frontier_quality_inkling_5090.json" not in downloads_off
+    assert "frontier_quality_qwen38_5090.json" not in downloads_off
+
+    syntax_check_off = subprocess.run(
+        ["bash", "-n", "-c", plan_off["remote_command"]],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert syntax_check_off.returncode == 0, f"bash -n failed: {syntax_check_off.stderr}"

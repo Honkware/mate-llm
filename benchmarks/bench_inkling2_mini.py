@@ -3879,10 +3879,24 @@ def _try_load_inkling_mtp_drafter(
     sig = inspect.signature(from_st)
     has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
     inner = getattr(model, "model", None)
+    embed_mod = (
+        getattr(inner, "embed_tokens", None)
+        if inner is not None
+        else getattr(model, "embed_tokens", None)
+    )
+    if embed_mod is None and inner is not None:
+        embed_mod = getattr(inner, "embed", None)
+    embed_weight = getattr(embed_mod, "weight", embed_mod)
+    embed_norm = getattr(inner, "embed_norm", None) if inner is not None else None
+    lm_head = getattr(model, "lm_head", None)
+    if embed_weight is None or lm_head is None:
+        return None
     all_kwargs: dict[str, Any] = {
         "model": model,
-        "lm_head": getattr(model, "lm_head", None),
-        "embed_tokens": getattr(inner, "embed_tokens", None) if inner is not None else None,
+        "lm_head": lm_head,
+        "embed_weight": embed_weight,
+        "embed_tokens": embed_mod,
+        "embed_norm": embed_norm,
         "config": getattr(model, "config", None),
         "device": device,
         "dtype": dtype,
@@ -3904,7 +3918,7 @@ def _build_inkling_speculators(
     device: torch.device,
     dtype: torch.dtype,
     meta: dict[str, Any] | None = None,
-) -> tuple[UnifiedSpeculatorRouter, DFlash2Drafter | None, Any | None]:
+) -> tuple[Any, DFlash2Drafter | None, Any | None]:
     cfg = model.config
     hidden = int(getattr(cfg, "hidden_size", 64))
     vocab = int(getattr(cfg, "vocab_size", 64))
@@ -3918,6 +3932,25 @@ def _build_inkling_speculators(
 
     want_dflash = ("dflash" in spec_method.lower()) or ("dspark" not in spec_method.lower())
     want_dspark = ("dspark" in spec_method.lower()) or ("dflash" not in spec_method.lower())
+
+    dspark: Any | None = None
+    if want_dspark:
+        dspark = _try_load_inkling_mtp_drafter(
+            model,
+            meta=meta,
+            device=device,
+            dtype=dtype,
+        )
+        if dspark is not None:
+            import mate.inkling_mtp as _mtp_mod
+
+            adapter_cls = getattr(_mtp_mod, "InklingMtpSpeculatorAdapter", None)
+            if adapter_cls is not None and hasattr(dspark, "draft_step"):
+                adapter = adapter_cls(
+                    dspark,
+                    max_draft_tokens=max(1, min(7, int(spec_width) - 1)),
+                )
+                return adapter, None, dspark
 
     dflash: DFlash2Drafter | None = None
     if want_dflash:
@@ -3942,33 +3975,25 @@ def _build_inkling_speculators(
             dtype=dtype,
         )
 
-    dspark: Any | None = None
-    if want_dspark:
-        dspark = _try_load_inkling_mtp_drafter(
-            model,
-            meta=meta,
+    if want_dspark and dspark is None:
+        dspark_cfg = DSparkConfig(
+            hidden_size=hidden,
+            vocab_size=vocab,
+            num_layers=3,
+            num_attention_heads=drafter_heads,
+            num_key_value_heads=drafter_kv,
+            intermediate_size=hidden * 2,
+            block_size=max(4, min(8, spec_width)),
+            markov_rank=min(256, max(32, hidden)),
+            tap_visit_indices=(5, 23, 41, 48),
+        )
+        dspark = DSparkDrafter.from_random_init(
+            dspark_cfg,
+            model=model,
+            seed=seed + 23,
             device=device,
             dtype=dtype,
         )
-        if dspark is None:
-            dspark_cfg = DSparkConfig(
-                hidden_size=hidden,
-                vocab_size=vocab,
-                num_layers=3,
-                num_attention_heads=drafter_heads,
-                num_key_value_heads=drafter_kv,
-                intermediate_size=hidden * 2,
-                block_size=max(4, min(8, spec_width)),
-                markov_rank=min(256, max(32, hidden)),
-                tap_visit_indices=(5, 23, 41, 48),
-            )
-            dspark = DSparkDrafter.from_random_init(
-                dspark_cfg,
-                model=model,
-                seed=seed + 23,
-                device=device,
-                dtype=dtype,
-            )
 
     budget_ctrl = AdaptiveMBudgetController(
         AdaptiveMBudgetConfig(
@@ -4039,20 +4064,43 @@ def _run_m1_sequence(
     return out, prefill_s, decode_s
 
 
+def _slice_layer_taps(taps: Any, keep_n: int | None = None) -> Any:
+    if taps is None:
+        return None
+    if isinstance(taps, (list, tuple)):
+        out = []
+        for t in taps:
+            if isinstance(t, torch.Tensor) and t.ndim == 3 and keep_n is not None:
+                out.append(t[:, : min(int(t.shape[1]), int(keep_n)), :])
+            else:
+                out.append(t)
+        return tuple(out)
+    if isinstance(taps, torch.Tensor) and taps.ndim == 3 and keep_n is not None:
+        return taps[:, : min(int(taps.shape[1]), int(keep_n)), :]
+    return taps
+
+
 def _run_speculative_sequence(
     runner: HybridFastDecodeRunner,
-    router: UnifiedSpeculatorRouter,
+    router: Any,
     prompt_ids: Sequence[int],
     n_new_tokens: int,
     *,
     temperature: float,
     seed: int,
 ) -> dict[str, Any]:
-    """Run lossless speculative decoding over HybridFastDecodeRunner using UnifiedSpeculatorRouter."""
+    """Run lossless speculative decoding over HybridFastDecodeRunner using UnifiedSpeculatorRouter or InklingMtpSpeculatorAdapter."""
     dev = runner.device
     p_tensor = torch.tensor([list(prompt_ids)], dtype=torch.long, device=dev)
     p_len = len(prompt_ids)
     rng = torch.Generator().manual_seed(int(seed))
+
+    tap_ids = getattr(router, "target_tap_indices", None)
+    if tap_ids is None:
+        tap_ids = getattr(router, "target_layer_ids", None)
+    need_taps = tap_ids is not None or bool(getattr(router, "needs_hidden_tap", False))
+    if tap_ids is not None and hasattr(runner, "set_tap_layers"):
+        runner.set_tap_layers(tap_ids)
 
     # Capture normalized hidden states from runner._norm for drafter conditioning.
     captured_h: list[torch.Tensor | None] = [None]
@@ -4067,13 +4115,21 @@ def _run_speculative_sequence(
 
         _sync_device(dev)
         t_pre0 = time.perf_counter()
-        lg0 = runner.prefill(p_tensor, chunk_size=512)
+        lg0 = runner.prefill(p_tensor, chunk_size=512, capture_hidden=need_taps)
         _sync_device(dev)
         prefill_s = max(1e-9, time.perf_counter() - t_pre0)
 
-        h0 = captured_h[0]
-        if h0 is not None:
-            router.observe_tokens([], hidden=h0[:, -1:, :], target_features=h0, target_visits=h0)
+        h0 = getattr(runner, "_last_hidden_tap", None) if need_taps else captured_h[0]
+        if h0 is None:
+            h0 = captured_h[0]
+        taps0 = getattr(runner, "_last_layer_taps", None) if need_taps else None
+        if h0 is not None or taps0 is not None:
+            router.observe_tokens(
+                [],
+                hidden=h0 if (need_taps and taps0 is not None) else (h0[:, -1:, :] if h0 is not None else None),
+                target_features=taps0 if taps0 is not None else h0,
+                target_visits=taps0 if taps0 is not None else h0,
+            )
 
         if temperature <= 0.0:
             first_tok = int(torch.argmax(lg0[0]).item())
@@ -4104,7 +4160,14 @@ def _run_speculative_sequence(
             )
 
             if not prop.draft_tokens:
-                lg = runner.decode_one(pending_tok, pos=pos)
+                if need_taps:
+                    lg = runner.verify_tokens(
+                        torch.tensor([[pending_tok]], dtype=torch.long, device=dev),
+                        start_pos=pos,
+                        capture_hidden=True,
+                    )[0]
+                else:
+                    lg = runner.decode_one(pending_tok, pos=pos)
                 pos += 1
                 m1_steps += 1
                 if temperature <= 0.0:
@@ -4116,19 +4179,22 @@ def _run_speculative_sequence(
                     nxt = int(torch.multinomial(probs, 1, generator=rng).item())
                 generated.append(nxt)
                 total_emitted_after_first += 1
-                h_cur = captured_h[0]
+                h_cur = getattr(runner, "_last_hidden_tap", None) if need_taps else captured_h[0]
+                if h_cur is None:
+                    h_cur = captured_h[0]
+                taps_cur = getattr(runner, "_last_layer_taps", None) if need_taps else None
                 router.observe_tokens(
                     [nxt],
-                    hidden=h_cur[:, -1:, :] if h_cur is not None else None,
-                    target_features=h_cur,
-                    target_visits=h_cur,
+                    hidden=h_cur if (need_taps and taps_cur is not None) else (h_cur[:, -1:, :] if h_cur is not None else None),
+                    target_features=taps_cur if taps_cur is not None else h_cur,
+                    target_visits=taps_cur if taps_cur is not None else h_cur,
                 )
                 pending_tok = nxt
                 continue
 
             verify_steps += 1
             v_ids = torch.tensor([[pending_tok, *prop.draft_tokens]], dtype=torch.long, device=dev)
-            v_logits = runner.verify_tokens(v_ids, start_pos=pos)
+            v_logits = runner.verify_tokens(v_ids, start_pos=pos, capture_hidden=need_taps)
             ver = router.verify_and_update(
                 prop,
                 v_logits[0],
@@ -4145,15 +4211,23 @@ def _run_speculative_sequence(
             generated.extend(emitted)
             total_emitted_after_first += len(emitted)
 
-            h_cur = captured_h[0]
-            if h_cur is not None:
-                keep_n = min(h_cur.shape[1], 1 + ver.n_accepted)
-                h_keep = h_cur[:, :keep_n, :]
+            h_cur = getattr(runner, "_last_hidden_tap", None) if need_taps else captured_h[0]
+            if h_cur is None:
+                h_cur = captured_h[0]
+            taps_cur = getattr(runner, "_last_layer_taps", None) if need_taps else None
+            keep_n = 1 + int(ver.n_accepted)
+            if h_cur is not None or taps_cur is not None:
+                h_keep = (
+                    h_cur[:, : min(int(h_cur.shape[1]), keep_n), :]
+                    if h_cur is not None
+                    else None
+                )
+                taps_keep = _slice_layer_taps(taps_cur, keep_n) if taps_cur is not None else h_keep
                 router.observe_tokens(
                     emitted,
-                    hidden=h_keep[:, -1:, :],
-                    target_features=h_keep,
-                    target_visits=h_keep,
+                    hidden=h_keep if (need_taps and taps_cur is not None) else (h_keep[:, -1:, :] if h_keep is not None else None),
+                    target_features=taps_keep,
+                    target_visits=taps_keep,
                 )
             else:
                 router.observe_tokens(emitted)
@@ -4162,6 +4236,10 @@ def _run_speculative_sequence(
         _sync_device(dev)
         decode_s = max(1e-9, time.perf_counter() - t_dec0)
         steps_total = max(1, verify_steps + m1_steps)
+        bc = getattr(router, "budget_controller", None)
+        ema_acc = float(getattr(bc, "ema_accept_rate", 0.0)) if bc is not None else (
+            float(total_emitted_after_first - steps_total) / float(max(1, getattr(router, "total_drafted", 1)))
+        )
         return {
             "token_ids": generated[:n_new_tokens],
             "prefill_s": prefill_s,
@@ -4170,9 +4248,9 @@ def _run_speculative_sequence(
             "acceptance_len": float(total_emitted_after_first) / float(steps_total),
             "verify_steps": verify_steps,
             "m1_steps": m1_steps,
-            "tier_counts": dict(router.tier_counts),
-            "neural_bypass_count": router.neural_bypass_count,
-            "ema_accept_rate": round(router.budget_controller.ema_accept_rate, 4),
+            "tier_counts": dict(getattr(router, "tier_counts", {"inkling_mtp": verify_steps})),
+            "neural_bypass_count": int(getattr(router, "neural_bypass_count", 0)),
+            "ema_accept_rate": round(ema_acc, 4),
             "prefill_logits": lg0[0].detach().clone(),
         }
     finally:

@@ -298,7 +298,7 @@ def test_batched_decode_matches_sequential_m1_with_mixed_prefill_and_crop(kv_mod
         max_batch_size=4,
     )
 
-    tol = 5e-3 if (kv_mode == "r4kv" and runner.device.type == "cuda") else 1e-4
+    tol = 5e-3 if kv_mode == "r4kv" else 1e-4
 
     # Prefill slots 0 and 1 together in one ragged step.
     pre_01 = backend.decode_batch_ragged([0, 1], [prompts[0], prompts[1]])

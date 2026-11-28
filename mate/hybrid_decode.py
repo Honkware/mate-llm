@@ -2448,8 +2448,12 @@ class HybridFastDecodeRunner:
             return set()
         if self._custom_tap_layer_ids:
             resolved: set[int] = set()
+            is_one_based = any(lid == n_l for lid in self._custom_tap_layer_ids) and all(
+                lid >= 1 for lid in self._custom_tap_layer_ids
+            )
             for lid in self._custom_tap_layer_ids:
-                idx = (lid % n_l) if lid < 0 else min(n_l - 1, lid)
+                adj = (lid - 1) if is_one_based else lid
+                idx = (adj % n_l) if adj < 0 else min(n_l - 1, adj)
                 resolved.add(idx)
             return resolved
         if n_l <= num_taps:

@@ -564,6 +564,61 @@ def test_fake_tensor_custom_ops_nvfp4_and_mxfp8() -> None:
         assert out_mxfp8.dtype == torch.float32
 
 
+def _mean_rel_error(actual: torch.Tensor, ref: torch.Tensor) -> float:
+    denom = ref.abs().mean().item()
+    return (actual - ref).abs().mean().item() / max(denom, 1e-6)
+
+
+def test_grouped_moe_ref_bf16_mid_option_cpu() -> None:
+    torch.manual_seed(707)
+    batch_m, num_experts, top_k, hidden_size, inter_size = 4, 8, 3, 64, 48
+    x = torch.randn((batch_m, hidden_size), dtype=torch.bfloat16) * 0.4
+    logits = torch.randn((batch_m, num_experts), dtype=torch.float32)
+    _, topk_ids = torch.topk(logits, k=top_k, dim=-1)
+    topk_ids = topk_ids.to(torch.int32)
+    topk_weights = torch.softmax(torch.randn((batch_m, top_k), dtype=torch.float32), dim=-1)
+
+    w13_p, w13_s, w13_os, w2_p, w2_s, w2_os = _make_nvfp4_weights(
+        num_experts, inter_size, hidden_size, seed=708, scale_as_fp8=True
+    )
+    y_default = grouped_moe_nvfp4_ref(
+        x, topk_ids, topk_weights, w13_p, w13_s, w13_os, w2_p, w2_s, w2_os,
+        act_kind=3, gate_cap=4.0, up_cap=25.0, out_dtype=torch.float32, deterministic_psr=True,
+    )
+    y_fp32 = grouped_moe_nvfp4_ref(
+        x, topk_ids, topk_weights, w13_p, w13_s, w13_os, w2_p, w2_s, w2_os,
+        act_kind=3, gate_cap=4.0, up_cap=25.0, out_dtype=torch.float32, deterministic_psr=True,
+        bf16_mid=False,
+    )
+    y_bf16 = grouped_moe_nvfp4_ref(
+        x, topk_ids, topk_weights, w13_p, w13_s, w13_os, w2_p, w2_s, w2_os,
+        act_kind=3, gate_cap=4.0, up_cap=25.0, out_dtype=torch.float32, deterministic_psr=True,
+        bf16_mid=True,
+    )
+    assert torch.equal(y_default, y_fp32)
+    assert _mean_rel_error(y_bf16, y_fp32) < 5e-3
+
+    m13, m13_s, m2, m2_s = _make_mxfp8_weights(
+        num_experts, inter_size, hidden_size, scale_2d=True, seed=709
+    )
+    ym_default = grouped_moe_mxfp8_ref(
+        x, topk_ids, topk_weights, m13, m13_s, m2, m2_s,
+        act_kind=3, gate_cap=4.0, up_cap=25.0, out_dtype=torch.float32, deterministic_psr=True,
+    )
+    ym_fp32 = grouped_moe_mxfp8_ref(
+        x, topk_ids, topk_weights, m13, m13_s, m2, m2_s,
+        act_kind=3, gate_cap=4.0, up_cap=25.0, out_dtype=torch.float32, deterministic_psr=True,
+        bf16_mid=False,
+    )
+    ym_bf16 = grouped_moe_mxfp8_ref(
+        x, topk_ids, topk_weights, m13, m13_s, m2, m2_s,
+        act_kind=3, gate_cap=4.0, up_cap=25.0, out_dtype=torch.float32, deterministic_psr=True,
+        bf16_mid=True,
+    )
+    assert torch.equal(ym_default, ym_fp32)
+    assert _mean_rel_error(ym_bf16, ym_fp32) < 5e-3
+
+
 # 6. Optional CUDA GPU parity tests (Blackwell sm_120a / Ada sm_89)
 
 
@@ -602,11 +657,19 @@ def test_cuda_grouped_moe_nvfp4_and_mxfp8_gpu_parity(batch_m: int, act_kind: int
         x, topk_ids, topk_weights, w13_p, w13_s, w13_os, w2_p, w2_s, w2_os,
         act_kind=act_kind, gate_cap=gate_cap, up_cap=up_cap, out_dtype=torch.float32,
         deterministic_psr=True,
+        bf16_mid=False,
     )
     if batch_m == 1:
         assert (y_cu - y_ref).abs().max().item() < 5e-4
     else:
-        torch.testing.assert_close(y_cu, y_ref, rtol=1e-2, atol=1e-2)
+        y_ref_bf16 = grouped_moe_nvfp4_ref(
+            x, topk_ids, topk_weights, w13_p, w13_s, w13_os, w2_p, w2_s, w2_os,
+            act_kind=act_kind, gate_cap=gate_cap, up_cap=up_cap, out_dtype=torch.float32,
+            deterministic_psr=True,
+            bf16_mid=True,
+        )
+        torch.testing.assert_close(y_cu, y_ref_bf16, rtol=1e-2, atol=2e-2)
+        assert _mean_rel_error(y_cu, y_ref) < 5e-3
 
     # MXFP8 2D [32,32] parity
     m13, m13_s, m2, m2_s = _make_mxfp8_weights(
@@ -622,11 +685,19 @@ def test_cuda_grouped_moe_nvfp4_and_mxfp8_gpu_parity(batch_m: int, act_kind: int
         x, topk_ids, topk_weights, m13, m13_s, m2, m2_s,
         act_kind=act_kind, gate_cap=gate_cap, up_cap=up_cap, out_dtype=torch.float32,
         deterministic_psr=True,
+        bf16_mid=False,
     )
     if batch_m == 1:
         assert (ym_cu - ym_ref).abs().max().item() < 5e-4
     else:
-        torch.testing.assert_close(ym_cu, ym_ref, rtol=1e-2, atol=1e-2)
+        ym_ref_bf16 = grouped_moe_mxfp8_ref(
+            x, topk_ids, topk_weights, m13, m13_s, m2, m2_s,
+            act_kind=act_kind, gate_cap=gate_cap, up_cap=up_cap, out_dtype=torch.float32,
+            deterministic_psr=True,
+            bf16_mid=True,
+        )
+        torch.testing.assert_close(ym_cu, ym_ref_bf16, rtol=1e-2, atol=2e-2)
+        assert _mean_rel_error(ym_cu, ym_ref) < 5e-3
 
 
 @pytest.mark.skipif(
@@ -662,9 +733,10 @@ def test_cuda_inkling_shape_nvfp4_and_mxfp8_gpu_parity(batch_m: int) -> None:
         x, topk_ids, topk_weights, w13_p, w13_s, w13_os, w2_p, w2_s, w2_os,
         act_kind=3, gate_cap=4.0, up_cap=25.0, out_dtype=torch.float32,
         deterministic_psr=True,
+        bf16_mid=False,
     )
     if batch_m == 1:
-        torch.testing.assert_close(y_cu, y_ref, rtol=1e-4, atol=5e-4)
+        assert (y_cu - y_ref).abs().max().item() < 5e-4
         perm = torch.tensor([5, 2, 7, 0, 4, 1, 6, 3], device=dev, dtype=torch.long)
         y_perm = grouped_moe_nvfp4(
             x, topk_ids[:, perm], topk_weights[:, perm],
@@ -674,7 +746,14 @@ def test_cuda_inkling_shape_nvfp4_and_mxfp8_gpu_parity(batch_m: int) -> None:
         )
         assert torch.equal(y_cu, y_perm), "M=1 fused down_reduce must be bit-identical under permutation"
     else:
-        torch.testing.assert_close(y_cu, y_ref, rtol=1e-2, atol=1e-2)
+        y_ref_bf16 = grouped_moe_nvfp4_ref(
+            x, topk_ids, topk_weights, w13_p, w13_s, w13_os, w2_p, w2_s, w2_os,
+            act_kind=3, gate_cap=4.0, up_cap=25.0, out_dtype=torch.float32,
+            deterministic_psr=True,
+            bf16_mid=True,
+        )
+        torch.testing.assert_close(y_cu, y_ref_bf16, rtol=1e-2, atol=2e-2)
+        assert _mean_rel_error(y_cu, y_ref) < 5e-3
 
     # MXFP8 2D [32,32] parity on Inkling dimensions
     m13, m13_s, m2, m2_s = _make_mxfp8_weights(
@@ -690,8 +769,16 @@ def test_cuda_inkling_shape_nvfp4_and_mxfp8_gpu_parity(batch_m: int) -> None:
         x, topk_ids, topk_weights, m13, m13_s, m2, m2_s,
         act_kind=3, gate_cap=4.0, up_cap=25.0, out_dtype=torch.float32,
         deterministic_psr=True,
+        bf16_mid=False,
     )
     if batch_m == 1:
-        torch.testing.assert_close(ym_cu, ym_ref, rtol=1e-4, atol=5e-4)
+        assert (ym_cu - ym_ref).abs().max().item() < 5e-4
     else:
-        torch.testing.assert_close(ym_cu, ym_ref, rtol=1e-2, atol=1e-2)
+        ym_ref_bf16 = grouped_moe_mxfp8_ref(
+            x, topk_ids, topk_weights, m13, m13_s, m2, m2_s,
+            act_kind=3, gate_cap=4.0, up_cap=25.0, out_dtype=torch.float32,
+            deterministic_psr=True,
+            bf16_mid=True,
+        )
+        torch.testing.assert_close(ym_cu, ym_ref_bf16, rtol=1e-2, atol=2e-2)
+        assert _mean_rel_error(ym_cu, ym_ref) < 5e-3

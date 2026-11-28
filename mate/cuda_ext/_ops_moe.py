@@ -1298,6 +1298,7 @@ def grouped_moe_nvfp4_ref(
     up_cap: float = 0.0,
     out_dtype: torch.dtype | None = None,
     deterministic_psr: bool = True,
+    bf16_mid: bool = False,
 ) -> torch.Tensor:
     """Exact pure-PyTorch reference for grouped top-k NVFP4 MoE FFN (CPU/GPU)."""
     orig_shape = x.shape
@@ -1351,6 +1352,8 @@ def grouped_moe_nvfp4_ref(
         mid = _apply_moe_act_mul_optcap(
             gu[:, :inter_size], gu[:, inter_size:], int(act_kind), float(gate_cap), float(up_cap)
         )
+        if bf16_mid:
+            mid = mid.to(torch.bfloat16).to(torch.float32)
         dn = F.linear(mid, w2_e)
         job_idx_t = torch.tensor(jobs, dtype=torch.long, device=device)
         job_out.index_copy_(0, job_idx_t, dn)
@@ -1378,6 +1381,7 @@ def grouped_moe_mxfp8_ref(
     up_cap: float = 0.0,
     out_dtype: torch.dtype | None = None,
     deterministic_psr: bool = True,
+    bf16_mid: bool = False,
 ) -> torch.Tensor:
     """Exact pure-PyTorch reference for grouped top-k MXFP8 MoE FFN (2D [32,32] and 1D [1,32] scales)."""
     orig_shape = x.shape
@@ -1419,6 +1423,8 @@ def grouped_moe_mxfp8_ref(
         mid = _apply_moe_act_mul_optcap(
             gu[:, :inter_size], gu[:, inter_size:], int(act_kind), float(gate_cap), float(up_cap)
         )
+        if bf16_mid:
+            mid = mid.to(torch.bfloat16).to(torch.float32)
         dn = F.linear(mid, w2_e)
         job_idx_t = torch.tensor(jobs, dtype=torch.long, device=device)
         job_out.index_copy_(0, job_idx_t, dn)
