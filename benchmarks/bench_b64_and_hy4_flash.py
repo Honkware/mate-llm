@@ -16,10 +16,13 @@ import argparse
 from collections.abc import Sequence
 from dataclasses import dataclass
 import gc
+import inspect
 import json
 import math
+import mmap
 import os
 from pathlib import Path
+import re
 import resource
 import statistics
 import sys
@@ -29,6 +32,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
+from safetensors import safe_open
 from safetensors.torch import save_file
 import torch
 import torch.nn as nn
@@ -67,17 +71,26 @@ from mate.cuda_ext._ops_gemv import (
 from mate.cuda_ext._ops_hyper import HYPER_IHC4, hyper_ihc4
 from mate.engram import (
     ENGRAM_FMT_NGQ2,
+    ENGRAM_MAGIC,
     EngramPrefetchEngine,
     NGQ2Table,
     format_bits_per_param,
 )
+from mate.hf import DEFAULT_SKIP_NAMES, _set_submodule
 from mate.hybrid_decode import (
     HybridFastDecodeRunner,
     _fwht_quantize_i8_cpu,
     is_hybrid_supported_model,
 )
 from mate.linear import TrellisLinear
-from mate.moe import RoleQuantPolicy
+from mate.quantize import (
+    SUBSPACE_DIM,
+    TILE_LEN,
+    CPTCTQIRCodec,
+    QuantizedMatrix,
+    dequantize_matrix,
+    quantize_matrix,
+)
 from mate.server import (
     BasinAdmissionController,
     BatchTelemetry,
@@ -110,6 +123,7 @@ from mate.speculative import (
 from mate.static_kv import StaticR4KVCache
 from mate.stream_quant import (
     FRONTIER_MODEL_SPECS,
+    NGQ2_MAGIC,
     estimate_profile_byte_budget,
     read_ngq2_index,
     stream_quantize_hf_repo,
@@ -264,15 +278,25 @@ class _AsciiTokenizer:
             ids = ids[:max_len]
         return ids
 
-    def __call__(self, text: str, return_tensors: str = "pt") -> dict[str, torch.Tensor]:
+    def __call__(
+        self,
+        text: str,
+        return_tensors: str = "pt",
+        truncation: bool = False,
+        max_length: int | None = None,
+    ) -> dict[str, torch.Tensor]:
         del return_tensors
-        return {"input_ids": torch.tensor([self.encode_ids(text)], dtype=torch.long)}
+        cap = max_length if (truncation and max_length is not None) else None
+        return {"input_ids": torch.tensor([self.encode_ids(text, max_len=cap)], dtype=torch.long)}
 
     def decode(self, token_ids: Any, skip_special_tokens: bool = True) -> str:
         del skip_special_tokens
         if isinstance(token_ids, torch.Tensor):
             token_ids = token_ids.detach().cpu().tolist()
         return " ".join(str(int(t)) for t in token_ids)
+
+
+_ByteTokenizer = _AsciiTokenizer
 
 
 class _RMSNorm(nn.Module):
@@ -677,24 +701,212 @@ def _load_live_qwen38_27b(
     bits: int,
     device: torch.device,
 ) -> tuple[nn.Module, Any]:
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-    from mate.hf import quantize_model
+    """Stream-load Qwen3.8-27B onto device one safetensors shard at a time (< 8 GB host RAM)."""
+    from huggingface_hub import snapshot_download
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
-    load_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
-    model = AutoModelForCausalLM.from_pretrained(
-        model_id,
-        torch_dtype=load_dtype,
-        low_cpu_mem_usage=True,
-        trust_remote_code=True,
-    )
-    policy = RoleQuantPolicy(dense_bits=bits, trellis_depth=10)
-    quantize_model(model, policy=policy, mode="mse", seed=0)
-    if isinstance(getattr(model, "lm_head", None), nn.Linear):
-        model.lm_head = TrellisLinear.from_linear(
-            model.lm_head, bits=bits, trellis_depth=10, mode="mse", seed=17, role="lm_head"
+    local_candidate = Path(model_id)
+    if local_candidate.exists():
+        local_dir = local_candidate
+    else:
+        local_dir = Path(
+            snapshot_download(repo_id=model_id, allow_patterns=["*.json", "*.safetensors"])
         )
-    return model.to(device=device).eval(), tok
+
+    cfg = AutoConfig.from_pretrained(str(local_dir), trust_remote_code=True)
+    text_cfg = getattr(cfg, "text_config", cfg)
+    mtype_low = str(getattr(text_cfg, "model_type", "")).lower()
+
+    model_cls: Any = None
+    if "qwen3_5" in mtype_low or "qwen3_8" in mtype_low:
+        try:
+            from transformers import Qwen3_5ForCausalLM
+
+            model_cls = Qwen3_5ForCausalLM
+        except ImportError:
+            model_cls = None
+
+    def _init_meta_skeleton() -> nn.Module:
+        if model_cls is not None:
+            return model_cls(text_cfg)
+        return AutoModelForCausalLM.from_config(text_cfg, trust_remote_code=True)
+
+    try:
+        with torch.device("meta"):
+            model = _init_meta_skeleton()
+    except Exception:
+        from accelerate import init_empty_weights
+
+        with init_empty_weights():
+            model = _init_meta_skeleton()
+    model.eval()
+
+    idx_path = local_dir / "model.safetensors.index.json"
+    if not idx_path.is_file():
+        idx_cands = sorted(local_dir.glob("*.safetensors.index.json"))
+        idx_path = idx_cands[0] if idx_cands else idx_path
+    if idx_path.is_file():
+        weight_map: dict[str, str] = json.loads(idx_path.read_text(encoding="utf-8"))["weight_map"]
+    else:
+        single = next(local_dir.glob("*.safetensors"))
+        with safe_open(str(single), framework="pt", device="cpu") as f:
+            weight_map = {k: single.name for k in f.keys()}
+
+    def find_key(name: str) -> str | None:
+        if name in weight_map:
+            return name
+        if name.startswith("model."):
+            alt = name.replace("model.", "model.language_model.", 1)
+            if alt in weight_map:
+                return alt
+        alt2 = f"language_model.{name}"
+        if alt2 in weight_map:
+            return alt2
+        return None
+
+    active_shard: list[Any] = [None, None]  # [shard_name, safe_open_handle]
+
+    def _close_active_shard() -> None:
+        if active_shard[1] is not None:
+            active_shard[1] = None
+            active_shard[0] = None
+            gc.collect()
+
+    def get_tensor(key: str) -> torch.Tensor | None:
+        rk = find_key(key)
+        if rk is None:
+            return None
+        fname = weight_map[rk]
+        if active_shard[0] != fname or active_shard[1] is None:
+            _close_active_shard()
+            active_shard[1] = safe_open(str(local_dir / fname), framework="pt", device="cpu")
+            active_shard[0] = fname
+        return active_shard[1].get_tensor(rk)
+
+    load_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    skip_tokens = set(DEFAULT_SKIP_NAMES)
+    trellis_depth = 10
+    lm_head_bits = max(int(bits), 4)
+
+    linear_items: list[tuple[str, int, str, nn.Linear]] = []
+    for idx_m, (name, mod) in enumerate(list(model.named_modules())):
+        if not isinstance(mod, nn.Linear):
+            continue
+        rk = find_key(f"{name}.weight")
+        if rk is None and name == "lm_head":
+            rk = find_key("model.embed_tokens.weight")
+        sname = weight_map.get(rk, "") if rk is not None else ""
+        linear_items.append((sname, idx_m, name, mod))
+    linear_items.sort(key=lambda item: (item[0], item[1]))
+
+    for _sname, _idx_m, name, mod in linear_items:
+        parts = set(name.split("."))
+        w = get_tensor(f"{name}.weight")
+        b = get_tensor(f"{name}.bias")
+        if w is None and name == "lm_head":
+            w = get_tensor("model.embed_tokens.weight")
+        if w is None:
+            continue
+        b_dev = b.to(device=device, dtype=load_dtype) if b is not None else None
+        if name == "lm_head":
+            w_src = (
+                w
+                if (device.type != "cuda" or w.numel() > 100_000_000)
+                else w.to(device=device, dtype=load_dtype)
+            )
+            qm = quantize_matrix(
+                w_src,
+                bits=lm_head_bits,
+                trellis_depth=trellis_depth,
+                mode="mse",
+                seed=7,
+                role="lm_head",
+            )
+            _set_submodule(model, name, TrellisLinear(qm, bias=b_dev).to(device))
+            del w_src, qm
+        elif (parts & skip_tokens) or min(w.shape) < 128:
+            w_dev = w.to(device=device, dtype=load_dtype)
+            mod._parameters["weight"] = nn.Parameter(w_dev, requires_grad=False)
+            mod._parameters["bias"] = (
+                nn.Parameter(b_dev, requires_grad=False) if b_dev is not None else None
+            )
+            del w_dev
+        else:
+            w_src = (
+                w
+                if (device.type != "cuda" or w.numel() > 100_000_000)
+                else w.to(device=device, dtype=load_dtype)
+            )
+            qm = quantize_matrix(
+                w_src,
+                bits=int(bits),
+                trellis_depth=trellis_depth,
+                mode="mse",
+                seed=7,
+            )
+            _set_submodule(model, name, TrellisLinear(qm, bias=b_dev).to(device))
+            del w_src, qm
+        del w, b, b_dev
+
+    meta_params: list[tuple[str, int, str, nn.Parameter]] = []
+    for idx_p, (pname, param) in enumerate(list(model.named_parameters())):
+        if param.device.type != "meta":
+            continue
+        rk = find_key(pname)
+        sname = weight_map.get(rk, "") if rk is not None else ""
+        meta_params.append((sname, idx_p, pname, param))
+    meta_params.sort(key=lambda item: (item[0], item[1]))
+
+    for _sname, _idx_p, pname, param in meta_params:
+        t = get_tensor(pname)
+        if t is None:
+            t = torch.ones(param.shape, dtype=load_dtype)
+        dt = (
+            torch.float32
+            if (t.dtype == torch.float32 and ("A_log" in pname or "dt_bias" in pname))
+            else load_dtype
+        )
+        parent_name, attr = pname.rsplit(".", 1) if "." in pname else ("", pname)
+        parent = model.get_submodule(parent_name) if parent_name else model
+        parent._parameters[attr] = nn.Parameter(t.to(device=device, dtype=dt), requires_grad=False)
+        del t
+
+    for _mname, mod in model.named_modules():
+        if hasattr(mod, "rope_init_fn") and hasattr(mod, "inv_freq"):
+            inv_freq, attention_scaling = mod.rope_init_fn(mod.config, device=device)
+            mod._buffers["inv_freq"] = inv_freq
+            if hasattr(mod, "original_inv_freq"):
+                mod._buffers["original_inv_freq"] = inv_freq.clone()
+            if hasattr(mod, "attention_scaling"):
+                mod.attention_scaling = attention_scaling
+        elif hasattr(mod, "inv_freq") and hasattr(mod, "config"):
+            fresh_rope = type(mod)(mod.config)
+            inv_freq = fresh_rope.inv_freq.detach().to(device=device)
+            mod._buffers["inv_freq"] = inv_freq
+            if "original_inv_freq" in mod._buffers:
+                mod._buffers["original_inv_freq"] = inv_freq.clone()
+            if hasattr(fresh_rope, "attention_scaling"):
+                mod.attention_scaling = fresh_rope.attention_scaling
+            del fresh_rope
+
+    for bname, buf in list(model.named_buffers()):
+        if buf.device.type != "meta":
+            continue
+        t = get_tensor(bname)
+        parent_name, attr = bname.rsplit(".", 1) if "." in bname else ("", bname)
+        parent = model.get_submodule(parent_name) if parent_name else model
+        if t is not None:
+            parent._buffers[attr] = t.to(device=device)
+        else:
+            parent._buffers[attr] = torch.zeros(buf.shape, dtype=buf.dtype, device=device)
+        del t
+
+    _close_active_shard()
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    return model.eval(), tok
 
 
 def _verify_hy4_stream_quant(
@@ -714,6 +926,9 @@ def _verify_hy4_stream_quant(
             f"{HY4_RESIDENT_PROFILE} budget {budget.total_gb:.2f} GB exceeds {HY4_RESIDENT_CEILING_GB:.1f} GB ceiling"
         )
 
+    sq_params = inspect.signature(stream_quantize_hf_repo).parameters
+    extra_sq_kwargs: dict[str, Any] = {"skip_vision": True} if "skip_vision" in sq_params else {}
+
     summary: dict[str, Any] = {
         "hy4_source_id": hy4_id,
         "profile": HY4_RESIDENT_PROFILE,
@@ -723,6 +938,7 @@ def _verify_hy4_stream_quant(
         "analytical_total_gb": round(budget.total_gb, 3),
         "fits_80gb_ceiling": bool(budget.total_gb <= HY4_RESIDENT_CEILING_GB),
         "engram_target_gb": HY4_ENGRAM_NGQ2_TARGET_GB,
+        "skip_vision_enabled": bool(extra_sq_kwargs.get("skip_vision", False)),
     }
 
     if synthetic:
@@ -786,6 +1002,7 @@ def _verify_hy4_stream_quant(
                 emit_experts_mate=False,
                 emit_engram_ngq2=True,
                 trellis_depth=8,
+                **extra_sq_kwargs,
             )
             elapsed = time.perf_counter() - t0
             ngq2_idx = read_ngq2_index(out_dir / "engram.ngq2") if report.engram_ngq2_path else {}
@@ -817,6 +1034,7 @@ def _verify_hy4_stream_quant(
             delete_shard_after_quant=True,
             emit_experts_mate=False,
             emit_engram_ngq2=True,
+            **extra_sq_kwargs,
         )
         elapsed = time.perf_counter() - t0
         summary.update(
@@ -848,6 +1066,1104 @@ def _verify_hy4_stream_quant(
             }
         )
     return summary
+
+
+class _NGQ2SlabTable:
+    """Zero-copy mmap/pread adapter exposing an NGQ2SlabWriter engram.ngq2 slab to EngramPrefetchEngine."""
+
+    def __init__(self, path: str | Path, table_name: str | None = None, mode: str = "mmap") -> None:
+        p = Path(path)
+        idx = read_ngq2_index(p)
+        tables = list(idx.get("tables", []))
+        if not tables:
+            raise ValueError(f"engram.ngq2 slab {p} contains no tables")
+        if table_name is not None:
+            selected = next((t for t in tables if t.get("name") == table_name), None)
+            if selected is None:
+                raise KeyError(f"table {table_name!r} not found in {p}")
+        else:
+            selected = max(tables, key=lambda t: int(t.get("rows", 0)) * int(t.get("dim", 0)))
+
+        self.path = p
+        self.table_name = str(selected["name"])
+        self.fmt = ENGRAM_FMT_NGQ2
+        self.num_rows = int(selected["rows"])
+        self.row_dim = int(selected["dim"])
+        self.padded_dim = int(selected["padded_dim"])
+        self.tile_len = int(selected.get("tile_len", TILE_LEN))
+        self.tiles_per_row = max(1, self.padded_dim // self.tile_len)
+        self.row_stride = 2 + self.tiles_per_row * (2 + 64)
+        self.data_offset = int(selected["offset"])
+        self.trellis_depth = int(selected.get("trellis_depth", 8))
+        self._effective_bpw = float(
+            selected.get("effective_bpw", (self.row_stride * 8.0) / max(1, self.row_dim))
+        )
+        self._codec = CPTCTQIRCodec(bits=2, trellis_depth=self.trellis_depth)
+        self._closed = False
+        self._mmap: mmap.mmap | None = None
+        self._data: np.ndarray | None = None
+        self._fd = os.open(str(p), os.O_RDONLY)
+        self.mode = mode
+
+        expected_bytes = self.num_rows * self.row_stride
+        if mode == "mmap":
+            try:
+                mm = mmap.mmap(self._fd, 0, access=mmap.ACCESS_READ)
+                os.close(self._fd)
+                self._fd = -1
+                self._mmap = mm
+                self._data = np.frombuffer(
+                    mm, dtype=np.uint8, count=expected_bytes, offset=self.data_offset
+                ).reshape(self.num_rows, self.row_stride)
+            except OSError:
+                self.mode = "pread"
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (self.num_rows, self.row_dim)
+
+    @property
+    def bits_per_param(self) -> float:
+        return self._effective_bpw
+
+    @property
+    def compression_ratio_vs_bf16(self) -> float:
+        return 16.0 / max(self._effective_bpw, 1e-6)
+
+    def _read_raw_rows(self, idx: np.ndarray) -> np.ndarray:
+        n_sel = int(idx.shape[0])
+        if n_sel == 0:
+            return np.empty((0, self.row_stride), dtype=np.uint8)
+        if self._data is not None:
+            return np.ascontiguousarray(self._data[idx], dtype=np.uint8)
+        if self._fd >= 0:
+            out = np.empty((n_sel, self.row_stride), dtype=np.uint8)
+            for i in range(n_sel):
+                r = int(idx[i])
+                chunk = os.pread(self._fd, self.row_stride, self.data_offset + r * self.row_stride)
+                out[i] = np.frombuffer(chunk, dtype=np.uint8, count=self.row_stride)
+            return out
+        raise RuntimeError("_NGQ2SlabTable is closed")
+
+    def gather_f32(
+        self,
+        row_indices: Sequence[int] | np.ndarray | torch.Tensor,
+        out: np.ndarray | None = None,
+    ) -> np.ndarray:
+        if isinstance(row_indices, torch.Tensor):
+            idx = np.ascontiguousarray(row_indices.detach().cpu().numpy(), dtype=np.int64).reshape(-1)
+        else:
+            idx = np.ascontiguousarray(np.asarray(row_indices, dtype=np.int64)).reshape(-1)
+        idx = np.mod(idx, self.num_rows)
+        n_sel = int(idx.shape[0])
+        if n_sel == 0:
+            res = np.empty((0, self.row_dim), dtype=np.float32)
+            return out[:0] if out is not None else res
+        raw_rows = self._read_raw_rows(idx)
+        row_scales = raw_rows[:, :2].copy().view("<f2").astype(np.float32).reshape(n_sel, 1)
+        ts_end = 2 + self.tiles_per_row * 2
+        tile_scales = (
+            raw_rows[:, 2:ts_end].copy().view("<f2").astype(np.float32).reshape(n_sel * self.tiles_per_row)
+        )
+        packed = np.ascontiguousarray(
+            raw_rows[:, ts_end:].reshape(n_sel * self.tiles_per_row, 64), dtype=np.uint8
+        )
+        dec = self._codec.decode_tiles(packed, tile_scales).reshape(n_sel, self.padded_dim)
+        res = np.ascontiguousarray((dec * row_scales)[:, : self.row_dim], dtype=np.float32)
+        if out is not None:
+            out[:n_sel, : self.row_dim] = res
+            return out
+        return res
+
+    def gather_bf16(
+        self,
+        row_indices: Sequence[int] | np.ndarray | torch.Tensor,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        arr = self.gather_f32(row_indices)
+        t_bf16 = torch.from_numpy(arr).to(dtype=torch.bfloat16)
+        if out is not None:
+            out[: int(t_bf16.shape[0]), : self.row_dim].copy_(t_bf16)
+            return out
+        return t_bf16
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._data = None
+        if self._mmap is not None:
+            self._mmap.close()
+            self._mmap = None
+        if self._fd >= 0:
+            os.close(self._fd)
+            self._fd = -1
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def _open_engram_engine_from_mate_dir(
+    mate_dir: Path,
+    device: torch.device,
+    *,
+    fallback_row_dim: int = 768,
+    min_order: int = 2,
+    max_order: int = 3,
+    num_heads: int = 8,
+) -> EngramPrefetchEngine:
+    """Open real engram.ngq2 (NGQ2Table or NGQ2SlabWriter format) into an EngramPrefetchEngine."""
+    dt = torch.bfloat16 if device.type == "cuda" else torch.float32
+    ngq2_path = mate_dir / "engram.ngq2"
+    if ngq2_path.is_file() and ngq2_path.stat().st_size >= 16:
+        with ngq2_path.open("rb") as f:
+            magic = f.read(8)
+        table: Any
+        if magic == ENGRAM_MAGIC:
+            table = NGQ2Table.open(ngq2_path, mode="mmap")
+        elif magic == NGQ2_MAGIC:
+            table = _NGQ2SlabTable(ngq2_path, mode="mmap")
+        else:
+            raise ValueError(f"unrecognized engram.ngq2 magic {magic!r} in {ngq2_path}")
+        return EngramPrefetchEngine(
+            table,
+            device=device,
+            dtype=dt,
+            cache_max_rows=min(4096, max(64, int(table.num_rows))),
+            min_order=min_order,
+            max_order=max(min_order, max_order),
+            num_heads=max(1, num_heads),
+            combine_mode="mean",
+        )
+    return _make_engram_engine(row_dim=fallback_row_dim, device=device, seed=89)
+
+
+def _make_dense_linear(
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> nn.Linear:
+    out_f, in_f = int(weight.shape[0]), int(weight.shape[1])
+    lin = nn.Linear(in_f, out_f, bias=(bias is not None), device="meta")
+    lin._parameters["weight"] = nn.Parameter(
+        weight.detach().to(device=device, dtype=dtype).contiguous(), requires_grad=False
+    )
+    if bias is not None:
+        lin._parameters["bias"] = nn.Parameter(
+            bias.detach().to(device=device, dtype=dtype).contiguous(), requires_grad=False
+        )
+    else:
+        lin._parameters["bias"] = None
+    return lin
+
+
+def _make_rmsnorm_from_weight(
+    weight: torch.Tensor | None,
+    dim: int,
+    eps: float,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> _RMSNorm:
+    norm = _RMSNorm(dim, eps=eps)
+    w = (
+        weight.detach().to(device=device, dtype=dtype).contiguous()
+        if weight is not None
+        else torch.ones((dim,), dtype=dtype, device=device)
+    )
+    norm._parameters["weight"] = nn.Parameter(w, requires_grad=False)
+    return norm
+
+
+def _build_live_ihc4(
+    hidden: int,
+    n_branches: int,
+    raw: dict[str, torch.Tensor],
+    *,
+    eps: float,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> nn.Module:
+    mod = nn.Module()
+    mod.mode = HYPER_IHC4  # type: ignore[attr-defined]
+    mod.num_branches = int(n_branches)  # type: ignore[attr-defined]
+    mod.eps = float(eps)  # type: ignore[attr-defined]
+    mod.sinkhorn_iters = 8  # type: ignore[attr-defined]
+    mod.convex_pre = True  # type: ignore[attr-defined]
+
+    phi_width = torch.zeros((hidden, n_branches), dtype=dtype, device=device)
+    phi_pre = torch.zeros((hidden,), dtype=dtype, device=device)
+    phi_post = torch.zeros((hidden,), dtype=dtype, device=device)
+    b_width = torch.eye(n_branches, dtype=torch.float32, device=device)
+    b_pre = torch.full((n_branches,), 1.0 / float(max(1, n_branches)), dtype=torch.float32, device=device)
+    b_post = torch.full((n_branches,), 1.0 / float(max(1, n_branches)), dtype=torch.float32, device=device)
+    alpha_scales = torch.tensor([0.1, 0.1, 0.1], dtype=torch.float32, device=device)
+
+    fn_t = raw.get("hc_fn")
+    if fn_t is None:
+        fn_t = raw.get("ihc_mix")
+    if fn_t is not None:
+        t = fn_t.detach().to(device=device, dtype=dtype)
+        if t.ndim == 2:
+            if int(t.shape[0]) != hidden and int(t.shape[1]) == hidden:
+                t = t.transpose(0, 1).contiguous()
+            if int(t.shape[0]) == hidden:
+                cols = int(t.shape[1])
+                take_w = min(cols, n_branches)
+                phi_width[:, :take_w] = t[:, :take_w]
+                if cols > n_branches:
+                    phi_pre = t[:, n_branches].contiguous()
+                if cols > n_branches + 1:
+                    phi_post = t[:, n_branches + 1].contiguous()
+                elif cols >= 1:
+                    phi_post = t[:, 0].contiguous()
+
+    base_t = raw.get("hc_base")
+    if base_t is not None:
+        tb = base_t.detach().to(device=device, dtype=torch.float32)
+        if tb.ndim == 2 and min(tb.shape) >= n_branches:
+            if int(tb.shape[0]) == n_branches:
+                b_width = tb[:n_branches, :n_branches].contiguous()
+                if int(tb.shape[1]) > n_branches:
+                    b_pre = tb[:n_branches, n_branches].contiguous()
+                if int(tb.shape[1]) > n_branches + 1:
+                    b_post = tb[:n_branches, n_branches + 1].contiguous()
+            elif int(tb.shape[1]) == n_branches:
+                b_width = tb[:n_branches, :n_branches].contiguous()
+                if int(tb.shape[0]) > n_branches:
+                    b_pre = tb[n_branches, :n_branches].contiguous()
+                if int(tb.shape[0]) > n_branches + 1:
+                    b_post = tb[n_branches + 1, :n_branches].contiguous()
+
+    scale_t = raw.get("hc_scale")
+    if scale_t is not None:
+        ts = scale_t.detach().to(device=device, dtype=torch.float32).reshape(-1)
+        if int(ts.numel()) >= 3:
+            alpha_scales = ts[:3].contiguous()
+        elif int(ts.numel()) > 0:
+            alpha_scales = ts[0].expand(3).clone()
+
+    mod.phi_width = nn.Parameter(phi_width, requires_grad=False)
+    mod.phi_pre = nn.Parameter(phi_pre, requires_grad=False)
+    mod.phi_post = nn.Parameter(phi_post, requires_grad=False)
+    mod.b_width = nn.Parameter(b_width, requires_grad=False)
+    mod.b_pre = nn.Parameter(b_pre, requires_grad=False)
+    mod.b_post = nn.Parameter(b_post, requires_grad=False)
+    mod.alpha_scales = nn.Parameter(alpha_scales, requires_grad=False)
+    return mod
+
+
+class _LiveHy4QSplitCore(nn.Module):
+    """Shared q_a -> q_a_norm -> q_b + absorbed K_nope core with single-pass split caching."""
+
+    def __init__(
+        self,
+        q_a_proj: nn.Module,
+        q_a_norm: nn.Module | None,
+        q_b_proj: nn.Module,
+        w_uk: torch.Tensor,
+        num_heads: int,
+        d_nope: int,
+        d_rope: int,
+        d_c: int,
+    ) -> None:
+        super().__init__()
+        self.q_a_proj = q_a_proj
+        self.q_a_norm = q_a_norm
+        self.q_b_proj = q_b_proj
+        self.register_buffer("w_uk", w_uk)
+        self.num_heads = int(num_heads)
+        self.d_nope = int(d_nope)
+        self.d_rope = int(d_rope)
+        self.d_c = int(d_c)
+        self._cached_ptr: int = -1
+        self._cached_shape: tuple[int, ...] = ()
+        self._cached_q_pe: torch.Tensor | None = None
+
+    def compute_q_nope(self, x: torch.Tensor) -> torch.Tensor:
+        q_lat = self.q_a_proj(x)
+        if self.q_a_norm is not None:
+            q_lat = self.q_a_norm(q_lat)
+        q_full = self.q_b_proj(q_lat)
+        prefix = q_full.shape[:-1]
+        q_4d = q_full.view(*prefix, self.num_heads, self.d_nope + self.d_rope)
+        q_nope_raw = q_4d[..., : self.d_nope]
+        q_pe_raw = q_4d[..., self.d_nope : self.d_nope + self.d_rope].reshape(
+            *prefix, self.num_heads * self.d_rope
+        )
+        self._cached_ptr = int(x.data_ptr())
+        self._cached_shape = tuple(x.shape)
+        self._cached_q_pe = q_pe_raw
+        w_uk = self.w_uk.to(device=q_nope_raw.device, dtype=q_nope_raw.dtype)
+        q_abs = torch.einsum("...hn,hnc->...hc", q_nope_raw, w_uk)
+        return q_abs.reshape(*prefix, self.num_heads * self.d_c)
+
+    def compute_q_pe(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            self._cached_q_pe is not None
+            and self._cached_ptr == int(x.data_ptr())
+            and self._cached_shape == tuple(x.shape)
+        ):
+            out = self._cached_q_pe
+            self._cached_q_pe = None
+            return out
+        q_lat = self.q_a_proj(x)
+        if self.q_a_norm is not None:
+            q_lat = self.q_a_norm(q_lat)
+        q_full = self.q_b_proj(q_lat)
+        prefix = q_full.shape[:-1]
+        q_4d = q_full.view(*prefix, self.num_heads, self.d_nope + self.d_rope)
+        return q_4d[..., self.d_nope : self.d_nope + self.d_rope].reshape(
+            *prefix, self.num_heads * self.d_rope
+        )
+
+
+class _LiveHy4QNopeAdapter(nn.Module):
+    def __init__(self, core: _LiveHy4QSplitCore) -> None:
+        super().__init__()
+        self.core = core
+        self.out_features = core.num_heads * core.d_c
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.core.compute_q_nope(x)
+
+
+class _LiveHy4QPeAdapter(nn.Module):
+    def __init__(self, core: _LiveHy4QSplitCore) -> None:
+        super().__init__()
+        self._core_ref = [core]
+        self.out_features = core.num_heads * core.d_rope
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self._core_ref[0].compute_q_pe(x)
+
+
+class _LiveHy4KVSplitCore(nn.Module):
+    """Shared kv_a_proj_with_mqa splitter exposing c_kv [d_c] and k_pe [d_rope]."""
+
+    def __init__(self, kv_a_proj: nn.Module, d_c: int, d_rope: int) -> None:
+        super().__init__()
+        self.kv_a_proj = kv_a_proj
+        self.d_c = int(d_c)
+        self.d_rope = int(d_rope)
+        self._cached_ptr: int = -1
+        self._cached_shape: tuple[int, ...] = ()
+        self._cached_k_pe: torch.Tensor | None = None
+
+    def compute_c_kv(self, x: torch.Tensor) -> torch.Tensor:
+        kv = self.kv_a_proj(x)
+        self._cached_ptr = int(x.data_ptr())
+        self._cached_shape = tuple(x.shape)
+        self._cached_k_pe = kv[..., self.d_c : self.d_c + self.d_rope].contiguous()
+        return kv[..., : self.d_c].contiguous()
+
+    def compute_k_pe(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            self._cached_k_pe is not None
+            and self._cached_ptr == int(x.data_ptr())
+            and self._cached_shape == tuple(x.shape)
+        ):
+            out = self._cached_k_pe
+            self._cached_k_pe = None
+            return out
+        return self.kv_a_proj(x)[..., self.d_c : self.d_c + self.d_rope].contiguous()
+
+
+class _LiveHy4CKVAdapter(nn.Module):
+    def __init__(self, core: _LiveHy4KVSplitCore) -> None:
+        super().__init__()
+        self.core = core
+        self.out_features = core.d_c
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.core.compute_c_kv(x)
+
+
+class _LiveHy4KPeAdapter(nn.Module):
+    def __init__(self, core: _LiveHy4KVSplitCore) -> None:
+        super().__init__()
+        self._core_ref = [core]
+        self.out_features = core.d_rope
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self._core_ref[0].compute_k_pe(x)
+
+
+class _LiveHy4VUpProj(nn.Module):
+    """Per-head MLA value up-projection [..., H_q, d_c] -> [..., H_q, v_head_dim]."""
+
+    def __init__(self, w_uv: torch.Tensor, d_c: int) -> None:
+        super().__init__()
+        self.register_buffer("w_uv", w_uv)
+        self.in_features = int(d_c)
+        self.out_features = int(w_uv.shape[0] * w_uv.shape[1])
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = self.w_uv.to(device=x.device, dtype=x.dtype)
+        return torch.einsum("...hc,hvc->...hv", x, w)
+
+
+class _LiveHy4EngramProj(nn.Module):
+    """Shape-safe wrapper around Hy4 engram_layer.value_proj."""
+
+    def __init__(self, proj: nn.Module, in_dim: int, out_dim: int) -> None:
+        super().__init__()
+        self.proj = proj
+        self.in_features = int(in_dim)
+        self.out_features = int(out_dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        d = int(x.shape[-1])
+        if d > self.in_features:
+            x = x[..., : self.in_features]
+        elif d < self.in_features:
+            x = F.pad(x, (0, self.in_features - d))
+        return self.proj(x)
+
+
+class _LiveHy4DenseMLP(nn.Module):
+    def __init__(self, gate_proj: nn.Module, up_proj: nn.Module, down_proj: nn.Module) -> None:
+        super().__init__()
+        self.gate_proj = gate_proj
+        self.up_proj = up_proj
+        self.down_proj = down_proj
+        self.act_fn = F.silu
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+
+
+class _LiveHy4LatentMoE(nn.Module):
+    """Real Hy4-Flash LatentMoE block backed by resident CPTC trellis_slabs or per-expert TrellisLinears."""
+
+    def __init__(
+        self,
+        *,
+        router: nn.Module,
+        num_experts: int,
+        top_k: int,
+        router_bias: torch.Tensor | None,
+        routing_mode: int,
+        route_scale: float,
+        renorm: bool,
+        latent_pre_proj: nn.Module | None,
+        latent_post_proj: nn.Module | None,
+        shared_expert: nn.Module | None,
+        trellis_slabs: dict[str, Any] | None = None,
+        slot_table: torch.Tensor | None = None,
+        routed_experts: nn.ModuleList | None = None,
+    ) -> None:
+        super().__init__()
+        self.router = router
+        self.num_experts = int(num_experts)
+        self.top_k = int(top_k)
+        self.act_kind = 0
+        self.routing_mode = int(routing_mode)
+        self.route_scale = float(route_scale)
+        self.renorm = bool(renorm)
+        self.deterministic_psr = True
+        if router_bias is not None:
+            self.router_bias = nn.Parameter(router_bias, requires_grad=False)
+        else:
+            self.router_bias = None
+        if latent_pre_proj is not None:
+            self.latent_pre_proj = latent_pre_proj
+        if latent_post_proj is not None:
+            self.latent_post_proj = latent_post_proj
+        if shared_expert is not None:
+            self.shared_expert = shared_expert
+        self.trellis_slabs = trellis_slabs
+        if slot_table is not None:
+            self.register_buffer("slot_table", slot_table)
+        if trellis_slabs is not None and "input_signs_in" in trellis_slabs:
+            self.register_buffer("input_signs_in", trellis_slabs["input_signs_in"])
+        if routed_experts is not None:
+            self.routed_experts = routed_experts
+
+
+def _load_qm_from_safe_open(
+    sf: Any,
+    name: str,
+    info: dict[str, Any],
+    device: torch.device,
+) -> QuantizedMatrix:
+    return QuantizedMatrix(
+        out_features=int(info["out_features"]),
+        in_features=int(info["in_features"]),
+        padded_in=int(info["padded_in"]),
+        bits=int(info["bits"]),
+        trellis_depth=int(info["trellis_depth"]),
+        a0=int(info["a0"]),
+        a1=int(info["a1"]),
+        i8_scale=float(info["i8_scale"]),
+        packed=sf.get_tensor(f"{name}.packed").to(device=device),
+        tile_scales=sf.get_tensor(f"{name}.tile_scales").to(device=device),
+        lut_f32=sf.get_tensor(f"{name}.lut_f32").to(device=device),
+        lut_i8=sf.get_tensor(f"{name}.lut_i8").to(device=device),
+        lut_e2m5=sf.get_tensor(f"{name}.lut_e2m5").to(device=device),
+        signs_in=sf.get_tensor(f"{name}.signs_in").to(device=device),
+        role=str(info.get("role", "dense")),
+        codec=str(info.get("codec", CPTCTQIRCodec.name)),
+        subspace_dim=int(info.get("subspace_dim", SUBSPACE_DIM)),
+    )
+
+
+def _load_live_hy4_from_mate_dir(
+    mate_dir: Path,
+    hy4_id: str,
+    bits: int,
+    device: torch.device,
+) -> tuple[nn.Module, Any, EngramPrefetchEngine]:
+    """Load real 42-layer Hy4-Flash from a stream-quantized MATE dir directly onto device shard-by-shard."""
+    index_path = mate_dir / "mate_index.json"
+    if not index_path.is_file():
+        raise FileNotFoundError(f"missing mate_index.json in {mate_dir}")
+    mate_idx = json.loads(index_path.read_text(encoding="utf-8"))
+
+    cfg_path = mate_dir / "config.json"
+    raw_cfg: dict[str, Any] = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+    tc = raw_cfg.get("text_config", raw_cfg) if isinstance(raw_cfg, dict) else {}
+
+    hidden_size = int(tc.get("hidden_size", 3072))
+    num_layers = int(tc.get("num_hidden_layers", 42))
+    num_heads = int(tc.get("num_attention_heads", 32))
+    swa_num_heads = int(tc.get("swa_num_attention_heads", num_heads))
+    kv_lora_rank = int(tc.get("kv_lora_rank", 512))
+    q_lora_rank = int(tc.get("q_lora_rank", 1024))
+    qk_nope_head_dim = int(tc.get("qk_nope_head_dim", 192))
+    qk_rope_head_dim = int(tc.get("qk_rope_head_dim", 64))
+    v_head_dim = int(tc.get("v_head_dim", 256))
+    vocab_size = int(tc.get("vocab_size", 120832))
+    intermediate_size = int(tc.get("intermediate_size", 13824))
+    moe_inter = int(tc.get("moe_intermediate_size", 1536))
+    latent_dim = int(tc.get("routed_expert_hidden_size", 1536))
+    n_routed_experts = int(tc.get("n_routed_experts", 512))
+    num_experts_per_tok = int(tc.get("num_experts_per_tok", 16))
+    routed_scaling_factor = float(tc.get("routed_scaling_factor", 3.998))
+    norm_topk_prob = bool(tc.get("norm_topk_prob", True))
+    moe_use_sigmoid = bool(tc.get("moe_router_use_sigmoid", True))
+    rms_eps = float(tc.get("rms_norm_eps", 1e-5))
+    hc_mult = int(tc.get("hc_mult", 4))
+    hc_eps = float(tc.get("hc_eps", 1e-6))
+    first_k_dense = int(tc.get("first_k_dense_replace", 1))
+    mlp_layer_types = tc.get("mlp_layer_types")
+    swa_pattern = tc.get("swa_pattern")
+    raw_engram_ids = [int(i) for i in tc.get("engram_layer_ids", [2, 12, 22, 32])]
+    engram_n_embed = int(tc.get("engram_n_embed_per_ngram", 768))
+    engram_max_ngram = int(tc.get("engram_max_ngram_size", 3))
+    engram_n_head = int(tc.get("engram_n_head_per_ngram", 8))
+    max_pos = min(int(tc.get("max_position_embeddings", 131584)), 131584)
+
+    load_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    engram_engine = _open_engram_engine_from_mate_dir(
+        mate_dir,
+        device=device,
+        fallback_row_dim=engram_n_embed,
+        min_order=2,
+        max_order=max(2, engram_max_ngram),
+        num_heads=max(1, engram_n_head),
+    )
+
+    try:
+        from transformers import AutoTokenizer
+
+        tok: Any = AutoTokenizer.from_pretrained(hy4_id, trust_remote_code=True)
+    except Exception:
+        tok = _ByteTokenizer(vocab_size=vocab_size)
+
+    layer_re = re.compile(r"^model\.layers\.(\d+)\.(.+)$")
+    per_exp_re = re.compile(r"^mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)(?:\.weight)?$")
+
+    root_store: dict[str, Any] = {}
+    layer_store: list[dict[str, Any]] = [
+        {
+            "mods": {},
+            "tensors": {},
+            "hc_attn": {},
+            "hc_mlp": {},
+            "moe_3d_qm": {},
+            "moe_3d_shapes": {},
+            "per_experts": {},
+            "has_engram": False,
+        }
+        for _ in range(num_layers)
+    ]
+
+    output_shards = list(mate_idx.get("output_shards", []))
+    if not output_shards:
+        output_shards = sorted(p.name for p in mate_dir.glob("mate-*.safetensors"))
+
+    for shard_name in output_shards:
+        shard_path = mate_dir / shard_name
+        if not shard_path.is_file():
+            continue
+        with safe_open(str(shard_path), framework="pt", device="cpu") as sf:
+            raw_meta = sf.metadata() or {}
+            layers_meta = json.loads(raw_meta.get("layers", "{}"))
+            model_meta = json.loads(raw_meta.get("model", "{}"))
+            moe_3d_shapes = model_meta.get("moe_3d_shapes", {})
+            sf_keys = list(sf.keys())
+
+            for qname, qinfo in layers_meta.items():
+                if qname.startswith(("vit.", "model.dfly_layers.", "dfly_layers.")):
+                    continue
+                if qname == "lm_head":
+                    qm = _load_qm_from_safe_open(sf, qname, qinfo, device)
+                    root_store["lm_head"] = TrellisLinear(qm).to(device)
+                    del qm
+                    continue
+                m_l = layer_re.match(qname)
+                if m_l is None:
+                    continue
+                l_idx = int(m_l.group(1))
+                if not (0 <= l_idx < num_layers):
+                    continue
+                sub = m_l.group(2)
+                ls = layer_store[l_idx]
+                if sub in ("mlp.experts.gate_up_proj", "mlp.experts.down_proj"):
+                    qm = _load_qm_from_safe_open(sf, qname, qinfo, device)
+                    ls["moe_3d_qm"][sub] = qm
+                    if qname in moe_3d_shapes:
+                        ls["moe_3d_shapes"][sub] = [int(v) for v in moe_3d_shapes[qname]]
+                    continue
+                m_e = per_exp_re.match(sub)
+                if m_e is not None:
+                    e_idx, proj_k = int(m_e.group(1)), m_e.group(2)
+                    qm = _load_qm_from_safe_open(sf, qname, qinfo, device)
+                    ls["per_experts"].setdefault(e_idx, {})[proj_k] = TrellisLinear(qm).to(device)
+                    del qm
+                    continue
+                if sub == "self_attn.kv_b_proj":
+                    qm = _load_qm_from_safe_open(sf, qname, qinfo, torch.device("cpu"))
+                    w_kv_b = dequantize_matrix(qm).to(device=device, dtype=load_dtype)
+                    ls["tensors"]["self_attn.kv_b_proj.weight"] = w_kv_b
+                    del qm
+                    continue
+                if sub.startswith("engram_layer."):
+                    ls["has_engram"] = True
+                qm = _load_qm_from_safe_open(sf, qname, qinfo, device)
+                ls["mods"][sub] = TrellisLinear(qm).to(device)
+                del qm
+
+            prefix = "__extra__."
+            for k in sf_keys:
+                if not k.startswith(prefix):
+                    continue
+                orig = k[len(prefix) :]
+                if orig.startswith(("vit.", "model.dfly_layers.", "dfly_layers.")):
+                    continue
+                if orig in (
+                    "model.embed_tokens.weight",
+                    "model.embed_tokens.int8_qweight",
+                    "model.embed_tokens.int8_scales",
+                    "model.norm.weight",
+                    "lm_head.weight",
+                    "lm_head.bias",
+                ):
+                    t = sf.get_tensor(k)
+                    dt = load_dtype if t.is_floating_point() else t.dtype
+                    root_store[orig] = t.to(device=device, dtype=dt)
+                    del t
+                    continue
+                m_l = layer_re.match(orig)
+                if m_l is None:
+                    continue
+                l_idx = int(m_l.group(1))
+                if not (0 <= l_idx < num_layers):
+                    continue
+                sub = m_l.group(2)
+                ls = layer_store[l_idx]
+                t = sf.get_tensor(k)
+                if sub.startswith("hc_attn_layer."):
+                    tag = sub.rsplit(".", 1)[-1]
+                    ls["hc_attn"][tag] = t.to(device=device)
+                elif sub.startswith("hc_mlp_layer."):
+                    tag = sub.rsplit(".", 1)[-1]
+                    ls["hc_mlp"][tag] = t.to(device=device)
+                elif sub.startswith("ihc_mix"):
+                    ls["hc_attn"]["ihc_mix"] = t.to(device=device)
+                else:
+                    if sub.startswith("engram_layer."):
+                        ls["has_engram"] = True
+                    dt = (
+                        torch.float32
+                        if "e_score_correction_bias" in sub
+                        else (load_dtype if t.is_floating_point() else t.dtype)
+                    )
+                    ls["tensors"][sub] = t.to(device=device, dtype=dt)
+                del t
+
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    def _get_proj(
+        ls: dict[str, Any],
+        key: str,
+        in_f: int,
+        out_f: int,
+        *,
+        fallback_zero: bool = False,
+    ) -> nn.Module:
+        mod = ls["mods"].get(key)
+        bias_t = ls["tensors"].get(f"{key}.bias")
+        if mod is not None:
+            if bias_t is not None and isinstance(mod, TrellisLinear) and mod.bias is None:
+                mod.bias = nn.Parameter(
+                    bias_t.to(device=device, dtype=load_dtype).contiguous(), requires_grad=False
+                )
+            return mod
+        w_t = ls["tensors"].get(f"{key}.weight")
+        if w_t is None:
+            w_t = ls["tensors"].get(key)
+        if w_t is not None and w_t.ndim == 2:
+            return _make_dense_linear(w_t, bias_t, device, load_dtype)
+        w_fb = (
+            torch.zeros((out_f, in_f), dtype=load_dtype, device=device)
+            if fallback_zero
+            else (torch.randn((out_f, in_f), dtype=torch.float32, device=device) * 0.02).to(load_dtype)
+        )
+        return _make_dense_linear(w_fb, None, device, load_dtype)
+
+    built_layers: list[nn.Module] = []
+    detected_engram_layers: list[int] = []
+
+    for l_idx in range(num_layers):
+        ls = layer_store[l_idx]
+        is_swa = bool(swa_pattern[l_idx]) if (isinstance(swa_pattern, list) and l_idx < len(swa_pattern)) else False
+        layer_heads = swa_num_heads if is_swa else num_heads
+        csa2_mode = "reuse" if is_swa else "indexpool"
+
+        # Build MLA self-attention module from real loaded weights.
+        has_raw_mla = (
+            "self_attn.q_a_proj" in ls["mods"]
+            or "self_attn.q_a_proj.weight" in ls["tensors"]
+            or "self_attn.kv_a_proj_with_mqa" in ls["mods"]
+            or "self_attn.kv_a_proj_with_mqa.weight" in ls["tensors"]
+        )
+        attn = nn.Module()
+        attn.is_mla = True  # type: ignore[attr-defined]
+        attn.csa2_mode = csa2_mode  # type: ignore[attr-defined]
+
+        if has_raw_mla:
+            q_a_proj = _get_proj(ls, "self_attn.q_a_proj", hidden_size, q_lora_rank)
+            eff_q_rank = int(getattr(q_a_proj, "out_features", q_lora_rank))
+            q_a_norm = _make_rmsnorm_from_weight(
+                ls["tensors"].get("self_attn.q_a_layernorm.weight"),
+                eff_q_rank,
+                rms_eps,
+                device,
+                load_dtype,
+            )
+            q_b_proj = _get_proj(
+                ls, "self_attn.q_b_proj", eff_q_rank, layer_heads * (qk_nope_head_dim + qk_rope_head_dim)
+            )
+            eff_qb_out = int(getattr(q_b_proj, "out_features", layer_heads * (qk_nope_head_dim + qk_rope_head_dim)))
+            q_head_total = qk_nope_head_dim + qk_rope_head_dim
+            eff_heads = max(1, eff_qb_out // q_head_total) if (eff_qb_out % q_head_total == 0) else layer_heads
+
+            kv_a_proj = _get_proj(ls, "self_attn.kv_a_proj_with_mqa", hidden_size, kv_lora_rank + qk_rope_head_dim)
+            eff_kva_out = int(getattr(kv_a_proj, "out_features", kv_lora_rank + qk_rope_head_dim))
+            eff_d_c = max(1, eff_kva_out - qk_rope_head_dim) if eff_kva_out > qk_rope_head_dim else kv_lora_rank
+            eff_d_rope = eff_kva_out - eff_d_c if eff_kva_out > eff_d_c else qk_rope_head_dim
+
+            kv_a_norm = _make_rmsnorm_from_weight(
+                ls["tensors"].get("self_attn.kv_a_layernorm.weight"),
+                eff_d_c,
+                rms_eps,
+                device,
+                load_dtype,
+            )
+            w_kv_b = ls["tensors"].get("self_attn.kv_b_proj.weight")
+            eff_v_dim = v_head_dim
+            if w_kv_b is not None and w_kv_b.ndim == 2 and int(w_kv_b.shape[1]) == eff_d_c:
+                per_h = int(w_kv_b.shape[0]) // eff_heads
+                if per_h > qk_nope_head_dim and per_h * eff_heads == int(w_kv_b.shape[0]):
+                    eff_v_dim = per_h - qk_nope_head_dim
+                w_kv_b_3d = w_kv_b.view(eff_heads, qk_nope_head_dim + eff_v_dim, eff_d_c)
+                w_uk = w_kv_b_3d[:, :qk_nope_head_dim, :].contiguous()
+                w_uv = w_kv_b_3d[:, qk_nope_head_dim : qk_nope_head_dim + eff_v_dim, :].contiguous()
+            else:
+                w_uk = torch.zeros((eff_heads, qk_nope_head_dim, eff_d_c), dtype=load_dtype, device=device)
+                w_uv = torch.zeros((eff_heads, eff_v_dim, eff_d_c), dtype=load_dtype, device=device)
+
+            o_proj = _get_proj(ls, "self_attn.o_proj", eff_heads * eff_v_dim, hidden_size)
+            q_core = _LiveHy4QSplitCore(
+                q_a_proj, q_a_norm, q_b_proj, w_uk, eff_heads, qk_nope_head_dim, eff_d_rope, eff_d_c
+            )
+            kv_core = _LiveHy4KVSplitCore(kv_a_proj, eff_d_c, eff_d_rope)
+            attn.num_heads = eff_heads  # type: ignore[attr-defined]
+            attn.mla_d_c = eff_d_c  # type: ignore[attr-defined]
+            attn.d_c = eff_d_c  # type: ignore[attr-defined]
+            attn.mla_d_rope = eff_d_rope  # type: ignore[attr-defined]
+            attn.d_rope = eff_d_rope  # type: ignore[attr-defined]
+            attn.scaling = float((qk_nope_head_dim + eff_d_rope) ** -0.5)  # type: ignore[attr-defined]
+            attn.q_nope_proj = _LiveHy4QNopeAdapter(q_core)
+            attn.q_pe_proj = _LiveHy4QPeAdapter(q_core)
+            attn.c_kv_proj = _LiveHy4CKVAdapter(kv_core)
+            attn.k_pe_proj = _LiveHy4KPeAdapter(kv_core)
+            attn.kv_a_norm = kv_a_norm
+            attn.v_up_proj = _LiveHy4VUpProj(w_uv, eff_d_c)
+            attn.o_proj = o_proj
+            lin_gate = ls["mods"].get("self_attn.linear_gate")
+            if lin_gate is not None and int(getattr(lin_gate, "out_features", -1)) == eff_heads * eff_d_c:
+                attn.attn_gate_proj = lin_gate
+        else:
+            attn.num_heads = layer_heads  # type: ignore[attr-defined]
+            attn.mla_d_c = kv_lora_rank  # type: ignore[attr-defined]
+            attn.d_c = kv_lora_rank  # type: ignore[attr-defined]
+            attn.mla_d_rope = qk_rope_head_dim  # type: ignore[attr-defined]
+            attn.d_rope = qk_rope_head_dim  # type: ignore[attr-defined]
+            attn.scaling = float((kv_lora_rank + qk_rope_head_dim) ** -0.5)  # type: ignore[attr-defined]
+            attn.q_nope_proj = _get_proj(ls, "self_attn.q_nope_proj", hidden_size, layer_heads * kv_lora_rank)
+            attn.q_pe_proj = _get_proj(ls, "self_attn.q_pe_proj", hidden_size, layer_heads * qk_rope_head_dim)
+            attn.c_kv_proj = _get_proj(ls, "self_attn.c_kv_proj", hidden_size, kv_lora_rank)
+            attn.kv_a_norm = _make_rmsnorm_from_weight(
+                ls["tensors"].get("self_attn.kv_a_norm.weight")
+                or ls["tensors"].get("self_attn.kv_a_layernorm.weight"),
+                kv_lora_rank,
+                rms_eps,
+                device,
+                load_dtype,
+            )
+            attn.k_pe_proj = _get_proj(ls, "self_attn.k_pe_proj", hidden_size, qk_rope_head_dim)
+            attn.v_up_proj = _get_proj(ls, "self_attn.v_up_proj", kv_lora_rank, kv_lora_rank)
+            attn.o_proj = _get_proj(ls, "self_attn.o_proj", layer_heads * kv_lora_rank, hidden_size)
+
+        # Build Dense MLP (layer 0) or LatentMoE (layers 1..41).
+        is_dense_layer = (
+            (isinstance(mlp_layer_types, list) and l_idx < len(mlp_layer_types) and mlp_layer_types[l_idx] == "dense")
+            or (mlp_layer_types is None and l_idx < first_k_dense)
+            or (not ls["moe_3d_qm"] and not ls["per_experts"] and "mlp.gate_proj" in ls["mods"])
+        )
+        mlp_mod: nn.Module
+        if is_dense_layer:
+            mlp_mod = _LiveHy4DenseMLP(
+                _get_proj(ls, "mlp.gate_proj", hidden_size, intermediate_size),
+                _get_proj(ls, "mlp.up_proj", hidden_size, intermediate_size),
+                _get_proj(ls, "mlp.down_proj", intermediate_size, hidden_size),
+            )
+        else:
+            router_mod = _get_proj(ls, "mlp.gate", hidden_size, n_routed_experts)
+            router_bias = ls["tensors"].get("mlp.gate.e_score_correction_bias")
+            lat_pre = (
+                ls["mods"].get("mlp.routed_expert_down_proj")
+                or ls["mods"].get("mlp.latent_pre_proj")
+                or (
+                    _make_dense_linear(ls["tensors"]["mlp.routed_expert_down_proj.weight"], None, device, load_dtype)
+                    if "mlp.routed_expert_down_proj.weight" in ls["tensors"]
+                    else None
+                )
+            )
+            lat_post = (
+                ls["mods"].get("mlp.routed_expert_up_proj")
+                or ls["mods"].get("mlp.latent_post_proj")
+                or (
+                    _make_dense_linear(ls["tensors"]["mlp.routed_expert_up_proj.weight"], None, device, load_dtype)
+                    if "mlp.routed_expert_up_proj.weight" in ls["tensors"]
+                    else None
+                )
+            )
+            sh_g = ls["mods"].get("mlp.shared_experts.gate_proj") or ls["mods"].get("mlp.shared_expert.gate_proj")
+            sh_u = ls["mods"].get("mlp.shared_experts.up_proj") or ls["mods"].get("mlp.shared_expert.up_proj")
+            sh_d = ls["mods"].get("mlp.shared_experts.down_proj") or ls["mods"].get("mlp.shared_expert.down_proj")
+            shared_mlp = _LiveHy4DenseMLP(sh_g, sh_u, sh_d) if (sh_g and sh_u and sh_d) else None
+
+            slabs: dict[str, Any] | None = None
+            slot_table: torch.Tensor | None = None
+            routed_list: nn.ModuleList | None = None
+            eff_n_exp = n_routed_experts
+
+            qm_gu = ls["moe_3d_qm"].pop("mlp.experts.gate_up_proj", None)
+            qm_dn = ls["moe_3d_qm"].pop("mlp.experts.down_proj", None)
+            if qm_gu is not None and qm_dn is not None:
+                gu_shape = ls["moe_3d_shapes"].get("mlp.experts.gate_up_proj")
+                dn_shape = ls["moe_3d_shapes"].get("mlp.experts.down_proj")
+                eff_n_exp = int(gu_shape[0]) if gu_shape else n_routed_experts
+                eff_inter = int(gu_shape[1] // 2) if gu_shape else (int(qm_gu.out_features) // (2 * eff_n_exp))
+                eff_lat = int(dn_shape[1]) if dn_shape else (int(qm_dn.out_features) // eff_n_exp)
+                slabs = {
+                    "gate_up_packed": qm_gu.packed.reshape(eff_n_exp, -1).contiguous(),
+                    "gate_up_scales": qm_gu.tile_scales.reshape(eff_n_exp, -1).to(torch.float32).contiguous(),
+                    "down_packed": qm_dn.packed.reshape(eff_n_exp, -1).contiguous(),
+                    "down_scales": qm_dn.tile_scales.reshape(eff_n_exp, -1).to(torch.float32).contiguous(),
+                    "down_signs_in": qm_dn.signs_in.to(torch.int8).reshape(1, -1).expand(eff_n_exp, -1).contiguous(),
+                    "input_signs_in": qm_gu.signs_in.to(torch.int8).contiguous(),
+                    "lut_f32": qm_gu.lut_f32.to(torch.float32).contiguous(),
+                    "hidden_size": eff_lat,
+                    "inter_size": eff_inter,
+                    "padded_in": int(qm_gu.padded_in),
+                    "padded_ff": int(qm_dn.padded_in),
+                    "subspace_dim": int(qm_gu.subspace_dim),
+                    "bits": int(qm_gu.bits),
+                    "trellis_depth": int(qm_gu.trellis_depth),
+                    "a0": int(qm_gu.a0),
+                    "a1": int(qm_gu.a1),
+                }
+                slot_table = torch.arange(eff_n_exp, dtype=torch.int32, device=device)
+                del qm_gu, qm_dn
+            elif ls["per_experts"]:
+                sorted_eids = sorted(ls["per_experts"].keys())
+                eff_n_exp = len(sorted_eids)
+                exp_mods: list[nn.Module] = []
+                for eid in sorted_eids:
+                    ep = ls["per_experts"][eid]
+                    em = nn.Module()
+                    em.gate_proj = ep["gate_proj"]
+                    em.up_proj = ep["up_proj"]
+                    em.down_proj = ep["down_proj"]
+                    exp_mods.append(em)
+                routed_list = nn.ModuleList(exp_mods)
+            else:
+                eff_n_exp = max(1, min(n_routed_experts, 4))
+                eff_lat = int(getattr(lat_pre, "out_features", latent_dim)) if lat_pre is not None else hidden_size
+                fb_exps: list[nn.Module] = []
+                for _ in range(eff_n_exp):
+                    em = nn.Module()
+                    em.gate_proj = _make_dense_linear(
+                        torch.zeros((moe_inter, eff_lat), dtype=load_dtype, device=device), None, device, load_dtype
+                    )
+                    em.up_proj = _make_dense_linear(
+                        torch.zeros((moe_inter, eff_lat), dtype=load_dtype, device=device), None, device, load_dtype
+                    )
+                    em.down_proj = _make_dense_linear(
+                        torch.zeros((eff_lat, moe_inter), dtype=load_dtype, device=device), None, device, load_dtype
+                    )
+                    fb_exps.append(em)
+                routed_list = nn.ModuleList(fb_exps)
+
+            mlp_mod = _LiveHy4LatentMoE(
+                router=router_mod,
+                num_experts=eff_n_exp,
+                top_k=min(num_experts_per_tok, eff_n_exp),
+                router_bias=router_bias,
+                routing_mode=1 if moe_use_sigmoid else 0,
+                route_scale=routed_scaling_factor,
+                renorm=norm_topk_prob,
+                latent_pre_proj=lat_pre,
+                latent_post_proj=lat_post,
+                shared_expert=shared_mlp,
+                trellis_slabs=slabs,
+                slot_table=slot_table,
+                routed_experts=routed_list,
+            )
+
+        pre_h = _build_live_ihc4(
+            hidden_size, hc_mult, ls["hc_attn"], eps=hc_eps, device=device, dtype=load_dtype
+        )
+        post_h = _build_live_ihc4(
+            hidden_size, hc_mult, ls["hc_mlp"], eps=hc_eps, device=device, dtype=load_dtype
+        )
+
+        engram_proj: nn.Module | None = None
+        if ls["has_engram"]:
+            detected_engram_layers.append(l_idx)
+            vp_mod = ls["mods"].get("engram_layer.value_proj")
+            vp_w = ls["tensors"].get("engram_layer.value_proj.weight")
+            vp_b = ls["tensors"].get("engram_layer.value_proj.bias")
+            if vp_mod is not None:
+                if vp_b is not None and isinstance(vp_mod, TrellisLinear) and vp_mod.bias is None:
+                    vp_mod.bias = nn.Parameter(
+                        vp_b.to(device=device, dtype=load_dtype).contiguous(), requires_grad=False
+                    )
+                engram_proj = _LiveHy4EngramProj(
+                    vp_mod, int(vp_mod.in_features), int(vp_mod.out_features)
+                )
+            elif vp_w is not None and vp_w.ndim == 2:
+                lin_vp = _make_dense_linear(vp_w, vp_b, device, load_dtype)
+                engram_proj = _LiveHy4EngramProj(lin_vp, int(vp_w.shape[1]), int(vp_w.shape[0]))
+
+        layer = _HybridLayer(
+            hidden_size,
+            layer_type="full_attention",
+            attn=attn,
+            mlp=mlp_mod,
+            pre_attn_hyper=pre_h,
+            post_attn_hyper=post_h,
+            engram_proj=engram_proj,
+        )
+        layer.input_layernorm = _make_rmsnorm_from_weight(
+            ls["tensors"].get("input_layernorm.weight"), hidden_size, rms_eps, device, load_dtype
+        )
+        layer.post_attention_layernorm = _make_rmsnorm_from_weight(
+            ls["tensors"].get("post_attention_layernorm.weight"), hidden_size, rms_eps, device, load_dtype
+        )
+        built_layers.append(layer)
+        ls.clear()
+
+    if not detected_engram_layers:
+        detected_engram_layers = [
+            i for i in raw_engram_ids if 0 <= i < num_layers
+        ] or [min(1, num_layers - 1)]
+
+    emb_w = root_store.get("model.embed_tokens.weight")
+    if emb_w is None and "model.embed_tokens.int8_qweight" in root_store:
+        qw = root_store["model.embed_tokens.int8_qweight"].to(torch.float32)
+        sc = root_store["model.embed_tokens.int8_scales"].to(torch.float32).unsqueeze(1)
+        emb_w = (qw * sc).to(device=device, dtype=load_dtype)
+    if emb_w is None:
+        emb_w = (torch.randn((vocab_size, hidden_size), dtype=torch.float32, device=device) * 0.02).to(load_dtype)
+    else:
+        vocab_size = int(emb_w.shape[0])
+        hidden_size = int(emb_w.shape[1])
+
+    embed_tokens = nn.Embedding(vocab_size, hidden_size, device="meta")
+    embed_tokens._parameters["weight"] = nn.Parameter(
+        emb_w.to(device=device, dtype=load_dtype).contiguous(), requires_grad=False
+    )
+
+    final_norm = _make_rmsnorm_from_weight(
+        root_store.get("model.norm.weight"), hidden_size, rms_eps, device, load_dtype
+    )
+
+    lm_head: nn.Module
+    if "lm_head" in root_store:
+        lm_head = root_store["lm_head"]
+    elif "lm_head.weight" in root_store:
+        lm_head = _make_dense_linear(
+            root_store["lm_head.weight"], root_store.get("lm_head.bias"), device, load_dtype
+        )
+    else:
+        lm_head = _make_dense_linear(emb_w, None, device, load_dtype)
+
+    inner = nn.Module()
+    inner.embed_tokens = embed_tokens
+    inner.layers = nn.ModuleList(built_layers)
+    inner.norm = final_norm
+    inner.rotary_emb = _RotaryEmb(qk_rope_head_dim, max_pos=max_pos).to(device=device)
+
+    model = nn.Module()
+    model.config = SimpleNamespace(  # type: ignore[attr-defined]
+        model_type="hy4_flash",
+        source_model_type=str(tc.get("model_type", "hy_v4_flash")),
+        vocab_size=vocab_size,
+        hidden_size=hidden_size,
+        num_hidden_layers=num_layers,
+        num_attention_heads=num_heads,
+        num_key_value_heads=num_heads,
+        head_dim=qk_rope_head_dim,
+        kv_lora_rank=kv_lora_rank,
+        q_lora_rank=q_lora_rank,
+        qk_nope_head_dim=qk_nope_head_dim,
+        qk_rope_head_dim=qk_rope_head_dim,
+        v_head_dim=v_head_dim,
+        n_routed_experts=n_routed_experts,
+        num_experts_per_tok=num_experts_per_tok,
+        engram_layer_ids=detected_engram_layers,
+        quant_bits=int(bits),
+    )
+    model.model = inner
+    model.lm_head = lm_head
+
+    root_store.clear()
+    layer_store.clear()
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    return model.eval(), tok, engram_engine
 
 
 def _seed_runner_to_depth(
@@ -1037,7 +2353,7 @@ def _run_speculative_loop(
             )
             ver = router.verify_and_update(
                 prop,
-                v_logits[0].detach().to(device="cpu"),
+                v_logits[0].detach(),
                 target_kv_len_before=start_pos,
                 temperature=temperature,
                 rng=rng,
@@ -1050,7 +2366,7 @@ def _run_speculative_loop(
             v_logits = runner.verify_tokens(v_ids, start_pos=start_pos)
             ver = router.verify_and_update(
                 prop,
-                v_logits[0].detach().to(device="cpu"),
+                v_logits[0].detach(),
                 target_kv_len_before=start_pos,
                 temperature=temperature,
                 rng=rng,
@@ -1062,7 +2378,7 @@ def _run_speculative_loop(
             if temperature <= 0.0:
                 bonus = int(torch.argmax(lg[0], dim=-1).item())
             else:
-                pr = F.softmax(lg[0].detach().to(device="cpu", dtype=torch.float32) / float(temperature), dim=-1)
+                pr = F.softmax(lg[0].detach().to(dtype=torch.float32) / float(temperature), dim=-1).cpu()
                 bonus = int(torch.multinomial(pr, 1, generator=rng).item())
             emitted = [bonus]
 
@@ -1111,7 +2427,12 @@ def _audit_t1_rejection_sampling(
 
     rng = torch.Generator(device="cpu").manual_seed(int(seed))
     drafter.reset()
-    feat = torch.randn((1, 2, hidden_size), generator=rng, dtype=torch.float32)
+    d_param = next(drafter.parameters(), None)
+    feat_dev = d_param.device if d_param is not None else torch.device("cpu")
+    feat_dt = d_param.dtype if d_param is not None else torch.float32
+    feat = torch.randn((1, 2, hidden_size), generator=rng, dtype=torch.float32).to(
+        device=feat_dev, dtype=feat_dt
+    )
     if isinstance(drafter, DSpineB16Drafter):
         _, init_dists, _ = drafter.propose_with_dists(
             last_token_id=anchor_tok, target_features=feat, k=1, temperature=1.0, rng=rng
@@ -1424,9 +2745,16 @@ class _Hy4FlashBatchedRaggedBackend:
 
         layer0 = model.model.layers[0]
         self.ihc4 = getattr(layer0, "pre_attn_hyper", None)
-        self.d_c = 32
-        self.d_rope = 16
-        self.num_heads = 4
+        attn0 = getattr(layer0, "self_attn", None)
+        self.d_c = min(
+            self.hidden_size,
+            int(getattr(attn0, "mla_d_c", getattr(cfg, "kv_lora_rank", 32))),
+        )
+        self.d_rope = min(
+            self.hidden_size,
+            int(getattr(attn0, "mla_d_rope", getattr(cfg, "qk_rope_head_dim", 16))),
+        )
+        self.num_heads = int(getattr(attn0, "num_heads", getattr(cfg, "num_attention_heads", 4)))
         kv_alloc_len = min(self.max_ctx, 256) if synthetic else self.max_ctx
         self.mla_kv = MLALatentFP4Cache(
             num_layers=1,
@@ -1506,10 +2834,11 @@ class _Hy4FlashBatchedRaggedBackend:
                 cursor += ln
 
             eg_vec = self.engram_engine.resolve_prefetch(eg_handle).to(device=self.device, dtype=h.dtype)
+            eg_dim = min(self.hidden_size, int(eg_vec.shape[-1]))
             # Fold Engram embedding into anchor positions.
             cursor = 0
             for bi, ln in enumerate(lengths):
-                h[cursor + ln - 1] = h[cursor + ln - 1] + 0.02 * eg_vec[bi, : self.hidden_size]
+                h[cursor + ln - 1, :eg_dim] = h[cursor + ln - 1, :eg_dim] + 0.02 * eg_vec[bi, :eg_dim]
                 cursor += ln
 
             h_norm = self.norm(h)
@@ -1723,6 +3052,16 @@ def _cooldown(seconds: float) -> None:
         time.sleep(seconds)
 
 
+def _resolve_engram_layer_ids(model: nn.Module) -> list[int]:
+    n_layers = len(getattr(getattr(model, "model", None), "layers", []))
+    raw = getattr(getattr(model, "config", None), "engram_layer_ids", None)
+    if isinstance(raw, (list, tuple)) and raw:
+        valid = [int(i) for i in raw if 0 <= int(i) < n_layers]
+        if valid:
+            return valid
+    return [min(1, max(0, n_layers - 1))]
+
+
 def _run_section_1a_for_model(
     *,
     model_name: str,
@@ -1757,7 +3096,7 @@ def _run_section_1a_for_model(
         gdn_state_mode="bf16_sr" if device.type == "cuda" else "fp32",
         use_screened_head=False,
         engram_engine=engram_engine,
-        engram_layer_ids=[1] if engram_engine is not None else None,
+        engram_layer_ids=_resolve_engram_layer_ids(model) if engram_engine is not None else None,
         sparse_page_size=4,
         sparse_top_k_blocks=64 if synthetic else 512,
         sparse_n_sink_blocks=4,
@@ -2134,7 +3473,7 @@ def _run_section_1b_hy4(
         kv_mode="r4kv",
         use_cuda_graph=False,
         engram_engine=engram_engine,
-        engram_layer_ids=[1],
+        engram_layer_ids=_resolve_engram_layer_ids(model),
         sparse_page_size=4,
         sparse_top_k_blocks=64 if synthetic else 512,
         sparse_n_sink_blocks=4,
@@ -2142,6 +3481,8 @@ def _run_section_1b_hy4(
     )
     drafter = _build_hy4_drafter(model, device, synthetic=synthetic)
     est_gb = float(estimate_profile_byte_budget(HY4_RESIDENT_PROFILE, "hy4_flash").total_gb)
+    cfg_n_exp = int(getattr(model.config, "n_routed_experts", 512))
+    cfg_top_k = int(getattr(model.config, "num_experts_per_tok", 16))
 
     cells: list[ShowdownCell] = []
     for wl_idx, wl in enumerate(WORKLOAD_KINDS):
@@ -2171,8 +3512,8 @@ def _run_section_1b_hy4(
                 budget_controller=AdaptiveMBudgetController(
                     AdaptiveMBudgetConfig(
                         allowed_m=(1, 2, 4, 6),
-                        num_experts=512,
-                        top_k_experts=8,
+                        num_experts=cfg_n_exp,
+                        top_k_experts=cfg_top_k,
                         init_accept_rate=0.75,
                         ema_decay=0.95,
                     )
@@ -2635,17 +3976,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.synthetic:
             h_model, h_tok, engram_engine = _build_synthetic_hy4_flash(args.bits, device)
         else:
-            from transformers import AutoModelForCausalLM, AutoTokenizer
-
-            h_tok = AutoTokenizer.from_pretrained(args.hy4_id, trust_remote_code=True)
-            load_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
-            h_model = AutoModelForCausalLM.from_pretrained(
-                args.hy4_id,
-                torch_dtype=load_dtype,
-                low_cpu_mem_usage=True,
-                trust_remote_code=True,
-            ).to(device=device).eval()
-            engram_engine = _make_engram_engine(row_dim=128, device=device, seed=89)
+            mate_dir = Path(str(hy4_sq_summary["output_dir"]))
+            h_model, h_tok, engram_engine = _load_live_hy4_from_mate_dir(
+                mate_dir, args.hy4_id, args.bits, device
+            )
 
         if not is_hybrid_supported_model(h_model):
             raise RuntimeError("Hy4-Flash model is not recognized by is_hybrid_supported_model()")
@@ -2720,6 +4054,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 total_batched += len(c2_h)
         finally:
             engram_engine.close()
+            close_tbl = getattr(getattr(engram_engine, "table", None), "close", None)
+            if callable(close_tbl):
+                close_tbl()
 
         del h_model
         gc.collect()

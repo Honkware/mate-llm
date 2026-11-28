@@ -544,6 +544,1283 @@ class _SyntheticInkling2Mini(nn.Module):
             self.lm_head.weight.normal_(0.0, 0.08, generator=gen)
 
 
+class _NormedEmbedding(nn.Module):
+    """Token embedding with optional post-lookup RMSNorm (Inkling-2-Mini embed_norm)."""
+
+    def __init__(
+        self,
+        weight: torch.Tensor,
+        norm_weight: torch.Tensor | None = None,
+        eps: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(weight.contiguous(), requires_grad=False)
+        self.padding_idx: int | None = None
+        self.eps = float(eps)
+        if norm_weight is not None:
+            self.norm_weight: nn.Parameter | None = nn.Parameter(
+                norm_weight.to(device=weight.device, dtype=weight.dtype).contiguous(),
+                requires_grad=False,
+            )
+        else:
+            self.register_parameter("norm_weight", None)
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        out = F.embedding(input_ids, self.weight)
+        if self.norm_weight is not None:
+            out = F.rms_norm(out, (out.shape[-1],), self.norm_weight.to(out.dtype), self.eps)
+        return out
+
+
+class _BroadcastHeadGate(nn.Module):
+    """Adapter when gate_attn projects to [num_heads] instead of [num_heads * head_dim]."""
+
+    def __init__(self, proj: nn.Module, num_heads: int, head_dim: int) -> None:
+        super().__init__()
+        self.proj = proj
+        self.num_heads = int(num_heads)
+        self.head_dim = int(head_dim)
+        self.in_features = int(getattr(proj, "in_features", 0))
+        self.out_features = self.num_heads * self.head_dim
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        g = self.proj(x)
+        return g.unsqueeze(-1).expand(*g.shape[:-1], self.num_heads, self.head_dim).reshape(
+            *g.shape[:-1], self.out_features
+        )
+
+
+class _StaticSlabPSRCache:
+    """Single-copy GPU slab cache avoiding duplicate expert storage in VRAM."""
+
+    def __init__(
+        self,
+        slabs: dict[str, Any],
+        slot_table: torch.Tensor,
+        device: torch.device,
+    ) -> None:
+        self.slabs = slabs
+        self.slot_table = slot_table
+        self.device = torch.device(device)
+
+    def to(self, device: str | torch.device) -> "_StaticSlabPSRCache":
+        dev = torch.device(device)
+        if dev != self.device:
+            self.device = dev
+            self.slot_table = self.slot_table.to(device=dev)
+            for k, v in list(self.slabs.items()):
+                if isinstance(v, torch.Tensor):
+                    self.slabs[k] = v.to(device=dev)
+        return self
+
+
+from mate.moe import TrellisMoEBlock  # noqa: E402
+
+
+class _LivePackedTrellisMoE(TrellisMoEBlock):
+    """Single-copy packed TrellisMoEBlock compatible with HybridFastDecodeRunner."""
+
+    def __init__(
+        self,
+        *,
+        hidden_dim: int,
+        expert_dim: int,
+        num_experts: int,
+        top_k: int,
+        router: nn.Module,
+        slabs: dict[str, Any],
+        slot_table: torch.Tensor,
+        device: torch.device,
+        router_bias: torch.Tensor | None = None,
+        routing_mode: int = 0,
+        act_kind: int = 2,
+        gate_cap: float = 7.0,
+        up_cap: float = 7.0,
+    ) -> None:
+        nn.Module.__init__(self)
+        self.hidden_dim = int(hidden_dim)
+        self.expert_dim = int(expert_dim)
+        self.num_experts = int(num_experts)
+        self.top_k = int(top_k)
+        self.act_kind = int(act_kind)
+        self.gate_cap = float(gate_cap)
+        self.up_cap = float(up_cap)
+        self.routing_mode = int(routing_mode)
+        self.route_scale = 1.0
+        self.renorm = True
+        self.deterministic_psr = True
+        self.mixed_slot_table = False
+        self.router = router
+        if router_bias is not None:
+            self.register_buffer(
+                "router_bias",
+                router_bias.detach().to(device=device, dtype=torch.float32).contiguous(),
+            )
+        else:
+            self.router_bias = None
+        self.shared_expert = None
+        self.shared_expert_gate = None
+        self.routed_experts = None
+        self._has_lora = False
+        self._offload_engine = None
+        self._offload_layer_id = 0
+        self.trellis_slabs = slabs
+        self.register_buffer("slot_table", slot_table.to(device=device, dtype=torch.int32).contiguous())
+        self.slot_bits = None
+        self.input_signs_in = slabs["input_signs_in"]
+        self.psr_cache = _StaticSlabPSRCache(slabs, self.slot_table, device)
+
+    def _ensure_psr_cache(self, device: torch.device) -> _StaticSlabPSRCache:
+        return self.psr_cache.to(device)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        from mate.cuda_ext._ops_moe import grouped_moe_trellis_i8, moe_route_topk
+        from mate.hybrid_decode import _fwht_quantize_i8_cpu
+
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, self.hidden_dim)
+        router_logits = self.router(x_2d)
+        topk_ids, topk_weights = moe_route_topk(
+            router_logits,
+            self.top_k,
+            routing_mode=self.routing_mode,
+            router_bias=self.router_bias,
+            route_scale=self.route_scale,
+            renorm=self.renorm,
+        )
+        slabs = self.trellis_slabs
+        x_rot_i8, x_sc = _fwht_quantize_i8_cpu(
+            x_2d,
+            slabs["input_signs_in"],
+            int(slabs["padded_in"]),
+            int(slabs["subspace_dim"]),
+        )
+        y_2d = grouped_moe_trellis_i8(
+            x_rot_i8,
+            x_sc,
+            topk_ids,
+            topk_weights,
+            self.slot_table,
+            slabs["gate_up_packed"],
+            slabs["gate_up_scales"],
+            slabs["down_packed"],
+            slabs["down_scales"],
+            slabs["down_signs_in"],
+            slabs["lut_f32"],
+            int(slabs["hidden_size"]),
+            int(slabs["inter_size"]),
+            int(slabs["subspace_dim"]),
+            int(slabs["bits"]),
+            int(slabs["trellis_depth"]),
+            int(slabs["a0"]),
+            int(slabs["a1"]),
+            act_kind=self.act_kind,
+            gate_cap=self.gate_cap,
+            up_cap=self.up_cap,
+            out_dtype=x.dtype,
+            deterministic_psr=self.deterministic_psr,
+            mixed_slot_table=False,
+        )
+        return y_2d.reshape(orig_shape)
+
+
+class _LiveInklingBlockAttnRes(nn.Module):
+    def __init__(
+        self,
+        q_proj: torch.Tensor,
+        *,
+        block_size: int,
+        key_norm_weight: torch.Tensor | None = None,
+        eps: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        q_f32 = q_proj.detach().to(dtype=torch.float32).reshape(-1).contiguous()
+        hidden = int(q_f32.numel())
+        self.mode = HYPER_INKLING_CTRL
+        self.block_size = int(block_size)
+        self.eps = float(eps)
+        self.attn_scale = float(hidden**-0.5)
+        self.q_proj = nn.Parameter(q_f32, requires_grad=False)
+        kn = (
+            key_norm_weight.detach().to(device=q_f32.device, dtype=torch.float32).reshape(-1).contiguous()
+            if key_norm_weight is not None
+            else torch.ones(hidden, dtype=torch.float32, device=q_f32.device)
+        )
+        self.key_norm_weight = nn.Parameter(kn, requires_grad=False)
+
+
+class _LiveInklingCrossPassCtrl(nn.Module):
+    def __init__(
+        self,
+        w_f_down: torch.Tensor,
+        w_f_up: torch.Tensor,
+        w_g_down: torch.Tensor,
+        w_g_up: torch.Tensor,
+        *,
+        gate_rank: int,
+        b_f_down: torch.Tensor | None = None,
+        b_f_up: torch.Tensor | None = None,
+        b_g_down: torch.Tensor | None = None,
+        b_g_up: torch.Tensor | None = None,
+        eps: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        self.mode = HYPER_INKLING_CTRL
+        self.gate_rank = int(gate_rank)
+        self.eps = float(eps)
+        self.w_f_down = nn.Parameter(w_f_down.detach().to(dtype=torch.float32).contiguous(), requires_grad=False)
+        self.w_f_up = nn.Parameter(w_f_up.detach().to(dtype=torch.float32).contiguous(), requires_grad=False)
+        self.w_g_down = nn.Parameter(w_g_down.detach().to(dtype=torch.float32).contiguous(), requires_grad=False)
+        self.w_g_up = nn.Parameter(w_g_up.detach().to(dtype=torch.float32).contiguous(), requires_grad=False)
+        self.b_f_down = (
+            nn.Parameter(b_f_down.detach().to(dtype=torch.float32).contiguous(), requires_grad=False)
+            if b_f_down is not None
+            else None
+        )
+        self.b_f_up = (
+            nn.Parameter(b_f_up.detach().to(dtype=torch.float32).contiguous(), requires_grad=False)
+            if b_f_up is not None
+            else None
+        )
+        self.b_g_down = (
+            nn.Parameter(b_g_down.detach().to(dtype=torch.float32).contiguous(), requires_grad=False)
+            if b_g_down is not None
+            else None
+        )
+        self.b_g_up = (
+            nn.Parameter(b_g_up.detach().to(dtype=torch.float32).contiguous(), requires_grad=False)
+            if b_g_up is not None
+            else None
+        )
+
+
+class _LiveInklingAttn(nn.Module):
+    """Live Inkling-2-Mini no-RoPE attention module populated from HF safetensors."""
+
+    def __init__(
+        self,
+        *,
+        num_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        q_proj: nn.Module,
+        k_proj: nn.Module,
+        v_proj: nn.Module,
+        o_proj: nn.Module,
+        q_norm: nn.Module | None = None,
+        k_norm: nn.Module | None = None,
+        v_norm: nn.Module | None = None,
+        q_rel_proj: nn.Module | None = None,
+        rel_table: torch.Tensor | None = None,
+        sink_logit: torch.Tensor | None = None,
+        attn_gate_proj: nn.Module | None = None,
+        dyn_conv4_k_proj: nn.Module | None = None,
+        dyn_conv4_v_proj: nn.Module | None = None,
+        dyn_conv4_k_taps: torch.Tensor | None = None,
+        dyn_conv4_v_taps: torch.Tensor | None = None,
+        qk_l2_clip: float = 22.627416997969522,
+        rel_l2_clip: float = 8.0,
+        v_norm_eps: float = 1e-6,
+        log_scale_n_floor: int = 8192,
+        log_scale_alpha: float = 0.1,
+    ) -> None:
+        super().__init__()
+        self.is_inkling_attn = True
+        self.no_rope = True
+        self.num_heads = int(num_heads)
+        self.num_kv_heads = int(num_kv_heads)
+        self.head_dim = int(head_dim)
+        self.scaling = float(head_dim**-0.5)
+        self.qk_l2_clip = float(qk_l2_clip)
+        self.rel_l2_clip = float(rel_l2_clip)
+        self.v_norm_eps = float(v_norm_eps)
+        self.log_scale_n_floor = int(log_scale_n_floor)
+        self.log_scale_alpha = float(log_scale_alpha)
+        self.q_proj = q_proj
+        self.k_proj = k_proj
+        self.v_proj = v_proj
+        self.o_proj = o_proj
+        self.q_norm = q_norm
+        self.k_norm = k_norm
+        self.v_norm = v_norm
+        self.q_rel_proj = q_rel_proj
+        if rel_table is not None:
+            rt = rel_table.detach().to(dtype=torch.float32).contiguous()
+            self.rel_table: nn.Parameter | None = nn.Parameter(rt, requires_grad=False)
+            self.rel_extent = int(rt.shape[-2])
+            self.d_rel_dim = int(rt.shape[-1])
+        else:
+            self.register_parameter("rel_table", None)
+            self.rel_extent = 1024
+            self.d_rel_dim = 0
+        if sink_logit is not None:
+            self.sink_logit: nn.Parameter | None = nn.Parameter(
+                sink_logit.detach().to(dtype=torch.float32).contiguous(),
+                requires_grad=False,
+            )
+        else:
+            self.register_parameter("sink_logit", None)
+        self.attn_gate_proj = attn_gate_proj
+        self.dyn_conv4_k_proj = dyn_conv4_k_proj
+        self.dyn_conv4_v_proj = dyn_conv4_v_proj
+        if dyn_conv4_k_taps is not None:
+            self.register_buffer(
+                "dyn_conv4_k_taps",
+                dyn_conv4_k_taps.detach().to(dtype=torch.float32).contiguous(),
+            )
+        else:
+            self.dyn_conv4_k_taps = None
+        if dyn_conv4_v_taps is not None:
+            self.register_buffer(
+                "dyn_conv4_v_taps",
+                dyn_conv4_v_taps.detach().to(dtype=torch.float32).contiguous(),
+            )
+        else:
+            self.dyn_conv4_v_taps = None
+        self.dyn_conv4_residual = True
+
+
+class _LiveInklingLayer(nn.Module):
+    def __init__(
+        self,
+        *,
+        input_layernorm: nn.Module,
+        post_attention_layernorm: nn.Module,
+        attn: nn.Module,
+        mlp: nn.Module,
+        block_attn_res: nn.Module | None = None,
+        cross_pass_ctrl: nn.Module | None = None,
+    ) -> None:
+        super().__init__()
+        self.layer_type = "full_attention"
+        self.input_layernorm = input_layernorm
+        self.post_attention_layernorm = post_attention_layernorm
+        self.self_attn = attn
+        self.mlp = mlp
+        if block_attn_res is not None:
+            self.block_attn_res = block_attn_res
+        if cross_pass_ctrl is not None:
+            self.cross_pass_ctrl = cross_pass_ctrl
+
+
+class _LiveInkling2Mini(nn.Module):
+    """Real 24-layer / 48-visit Inkling-2-Mini module loaded from HF safetensors."""
+
+    def __init__(
+        self,
+        *,
+        config: SimpleNamespace,
+        embed_tokens: nn.Module,
+        layers: list[nn.Module],
+        norm: nn.Module,
+        lm_head: nn.Module,
+        rotary_emb: nn.Module,
+        output_attn_res_query: torch.Tensor | None = None,
+    ) -> None:
+        super().__init__()
+        self.config = config
+        inner = nn.Module()
+        inner.embed_tokens = embed_tokens
+        inner.layers = nn.ModuleList(layers)
+        inner.norm = norm
+        inner.rotary_emb = rotary_emb
+        self.model = inner
+        self.lm_head = lm_head
+        if output_attn_res_query is not None:
+            self.register_buffer(
+                "output_attn_res_query",
+                output_attn_res_query.detach().to(dtype=torch.float32).contiguous(),
+            )
+
+
+class _SafetensorsShardReader:
+    """Lazy safetensors reader skipping model.visual.* and bounding host RAM."""
+
+    def __init__(self, root_dir: Path) -> None:
+        from safetensors import safe_open
+
+        self.root_dir = Path(root_dir)
+        self._handles: dict[str, Any] = {}
+        self.key_to_file: dict[str, str] = {}
+
+        if self.root_dir.is_file() and self.root_dir.suffix == ".safetensors":
+            shard_files = [self.root_dir]
+        else:
+            idx_path = self.root_dir / "model.safetensors.index.json"
+            if idx_path.is_file():
+                idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
+                wmap = idx_data.get("weight_map", {})
+                for k, fname in wmap.items():
+                    if k.startswith("model.visual.") or k.startswith("visual."):
+                        continue
+                    self.key_to_file[str(k)] = str(self.root_dir / str(fname))
+                shard_files = []
+            else:
+                shard_files = sorted(self.root_dir.glob("*.safetensors"))
+
+        for sp in shard_files:
+            with safe_open(str(sp), framework="pt", device="cpu") as sf:
+                for k in sf.keys():
+                    if k.startswith("model.visual.") or k.startswith("visual."):
+                        continue
+                    self.key_to_file[str(k)] = str(sp)
+
+        if not self.key_to_file:
+            raise FileNotFoundError(f"no LLM tensors found in safetensors under {self.root_dir}")
+
+    def has(self, key: str) -> bool:
+        return key in self.key_to_file
+
+    def _open(self, filepath: str) -> Any:
+        from safetensors import safe_open
+
+        h = self._handles.get(filepath)
+        if h is None:
+            h = safe_open(filepath, framework="pt", device="cpu")
+            self._handles[filepath] = h
+        return h
+
+    def get(self, key: str) -> torch.Tensor | None:
+        fp = self.key_to_file.get(key)
+        if fp is None:
+            return None
+        return self._open(fp).get_tensor(key)
+
+    def close(self) -> None:
+        self._handles.clear()
+
+
+def _dequantize_inkling_tensor(
+    w: torch.Tensor,
+    *,
+    scale: torch.Tensor | None = None,
+    outer_denom: torch.Tensor | None = None,
+    scale_2: torch.Tensor | None = None,
+    scale_inv: torch.Tensor | None = None,
+    amax: torch.Tensor | None = None,
+    device: torch.device,
+) -> torch.Tensor:
+    """Dequantize ModelOpt NVFP4, MXFP8, block-FP8, or dense tensor to FP32 on device."""
+    from mate.mlx_import import dequantize_fp8_block_scaled, dequantize_nvfp4
+    from mate.stream_quant import dequantize_mxfp8
+
+    w_dev = w.to(device=device, non_blocking=True)
+    if scale_inv is not None:
+        return dequantize_fp8_block_scaled(
+            w_dev, scale_inv.to(device=device, non_blocking=True), block_size=(128, 128)
+        )
+
+    s2: torch.Tensor | None = None
+    if outer_denom is not None:
+        od = outer_denom.to(device=device, dtype=torch.float32, non_blocking=True)
+        s2 = torch.where(od.abs() > 1e-30, 1.0 / od, torch.ones_like(od))
+    elif scale_2 is not None:
+        s2 = scale_2.to(device=device, dtype=torch.float32, non_blocking=True)
+    elif amax is not None and scale is not None and w_dev.dtype in (torch.uint8, torch.int8):
+        am = amax.to(device=device, dtype=torch.float32, non_blocking=True)
+        s2 = am / (6.0 * 448.0)
+
+    if scale is not None:
+        sc_dev = scale.to(device=device, non_blocking=True)
+        if w_dev.dtype in (torch.uint8, torch.int8) and w_dev.shape[-1] == sc_dev.shape[-1] * 8:
+            if s2 is not None and s2.ndim == 1 and s2.numel() == 2 and w_dev.ndim == 2 and (w_dev.shape[0] % 2 == 0):
+                half = w_dev.shape[0] // 2
+                top = dequantize_nvfp4(w_dev[:half], sc_dev[:half], s2[0])
+                bot = dequantize_nvfp4(w_dev[half:], sc_dev[half:], s2[1])
+                return torch.cat([top, bot], dim=0)
+            return dequantize_nvfp4(w_dev, sc_dev, s2)
+        if w_dev.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+            return dequantize_mxfp8(w_dev, sc_dev, block_size=32, weight_scale_2=s2)
+        out = w_dev.to(dtype=torch.float32)
+        if sc_dev.ndim == out.ndim and sc_dev.shape[-1] == out.shape[-1]:
+            out = out * sc_dev.to(dtype=torch.float32)
+        elif sc_dev.numel() == 1:
+            out = out * sc_dev.to(dtype=torch.float32).reshape(())
+        if s2 is not None:
+            out = out * (s2.reshape(()) if s2.numel() == 1 else s2)
+        return out.contiguous()
+
+    if w_dev.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        out = w_dev.to(dtype=torch.float32)
+        if s2 is not None:
+            out = out * (s2.reshape(()) if s2.numel() == 1 else s2)
+        return out.contiguous()
+    return w_dev.to(dtype=torch.float32).contiguous()
+
+
+def _load_inkling_weight_f32(
+    reader: _SafetensorsShardReader,
+    key: str,
+    device: torch.device,
+) -> torch.Tensor | None:
+    w = reader.get(key)
+    if w is None:
+        return None
+    base = key[:-7] if key.endswith(".weight") else key
+    sc = reader.get(f"{base}.weight_scale")
+    if sc is None:
+        sc = reader.get(f"{key}_scale")
+    od = reader.get(f"{base}.weight_outer_scale_denominator")
+    if od is None:
+        od = reader.get(f"{key}_outer_scale_denominator")
+    s2 = reader.get(f"{base}.weight_scale_2")
+    if s2 is None:
+        s2 = reader.get(f"{key}_scale_2")
+    sinv = reader.get(f"{key}_scale_inv")
+    if sinv is None:
+        sinv = reader.get(f"{base}.weight_scale_inv")
+    am = reader.get(f"{base}.weight_amax")
+    if am is None:
+        am = reader.get(f"{key}_amax")
+    out = _dequantize_inkling_tensor(
+        w, scale=sc, outer_denom=od, scale_2=s2, scale_inv=sinv, amax=am, device=device
+    )
+    del w, sc, od, s2, sinv, am
+    return out
+
+
+def _quantize_or_linear(
+    weight_f32: torch.Tensor,
+    *,
+    bits: int,
+    trellis_depth: int,
+    seed: int,
+    role: str,
+    device: torch.device,
+    dtype: torch.dtype,
+    bias: torch.Tensor | None = None,
+) -> nn.Module:
+    from mate.linear import TrellisLinear
+    from mate.quantize import quantize_matrix
+
+    out_f, in_f = int(weight_f32.shape[0]), int(weight_f32.shape[1])
+    if bits >= 16 or min(out_f, in_f) < 64:
+        lin = nn.Linear(in_f, out_f, bias=(bias is not None), device=device, dtype=dtype)
+        with torch.no_grad():
+            lin.weight.copy_(weight_f32.to(device=device, dtype=dtype))
+            if bias is not None and lin.bias is not None:
+                lin.bias.copy_(bias.to(device=device, dtype=dtype))
+        return lin
+
+    qm = quantize_matrix(
+        weight_f32,
+        bits=int(bits),
+        trellis_depth=int(trellis_depth),
+        mode="mse",
+        seed=int(seed),
+        role=role,
+    )
+    b_dev = bias.to(device=device, dtype=dtype) if bias is not None else None
+    mod = TrellisLinear(qm, bias=b_dev).to(device=device)
+    return mod
+
+
+def _build_inkling_sconv_wiring(
+    reader: _SafetensorsShardReader,
+    sconv_prefix: str,
+    *,
+    hidden_size: int,
+    num_kv_heads: int,
+    head_dim: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[nn.Module | None, torch.Tensor | None]:
+    """Wire Inkling k_sconv / v_sconv keys into dyn_conv4 proj or static taps."""
+    wp = _load_inkling_weight_f32(reader, f"{sconv_prefix}.weight_proj.weight", device)
+    if wp is None:
+        wp = _load_inkling_weight_f32(reader, f"{sconv_prefix}.weight_proj", device)
+    static_w = _load_inkling_weight_f32(reader, f"{sconv_prefix}.static_w", device)
+    raw_w = _load_inkling_weight_f32(reader, f"{sconv_prefix}.weight", device)
+
+    proj_mod: nn.Module | None = None
+    if wp is not None:
+        w2d: torch.Tensor | None = None
+        if wp.ndim == 2:
+            if wp.shape == (num_kv_heads * 4, hidden_size):
+                w2d = wp
+            elif wp.shape == (hidden_size, num_kv_heads * 4):
+                w2d = wp.transpose(0, 1).contiguous()
+            elif wp.shape[1] == hidden_size and (wp.shape[0] % num_kv_heads == 0):
+                k_taps = wp.shape[0] // num_kv_heads
+                if 1 <= k_taps < 4:
+                    w3 = wp.view(num_kv_heads, k_taps, hidden_size)
+                    pad = torch.zeros(
+                        (num_kv_heads, 4 - k_taps, hidden_size),
+                        dtype=wp.dtype,
+                        device=wp.device,
+                    )
+                    w2d = torch.cat([w3, pad], dim=1).reshape(num_kv_heads * 4, hidden_size)
+            elif wp.shape[0] == hidden_size and (wp.shape[1] % num_kv_heads == 0):
+                k_taps = wp.shape[1] // num_kv_heads
+                if 1 <= k_taps < 4:
+                    w3 = wp.transpose(0, 1).contiguous().view(num_kv_heads, k_taps, hidden_size)
+                    pad = torch.zeros(
+                        (num_kv_heads, 4 - k_taps, hidden_size),
+                        dtype=wp.dtype,
+                        device=wp.device,
+                    )
+                    w2d = torch.cat([w3, pad], dim=1).reshape(num_kv_heads * 4, hidden_size)
+        elif wp.ndim == 3 and wp.shape[0] == num_kv_heads and wp.shape[2] == hidden_size and wp.shape[1] <= 4:
+            if wp.shape[1] < 4:
+                pad = torch.zeros(
+                    (num_kv_heads, 4 - wp.shape[1], hidden_size),
+                    dtype=wp.dtype,
+                    device=wp.device,
+                )
+                wp = torch.cat([wp, pad], dim=1)
+            w2d = wp.reshape(num_kv_heads * 4, hidden_size)
+
+        if w2d is not None:
+            bias_vec: torch.Tensor | None = None
+            src_b = static_w if static_w is not None else raw_w
+            if src_b is not None:
+                if src_b.numel() == num_kv_heads * 4:
+                    bias_vec = src_b.reshape(num_kv_heads * 4)
+                elif src_b.ndim == 2 and src_b.shape[0] == num_kv_heads and src_b.shape[1] < 4:
+                    pad_b = torch.zeros(
+                        (num_kv_heads, 4 - src_b.shape[1]), dtype=src_b.dtype, device=src_b.device
+                    )
+                    bias_vec = torch.cat([src_b, pad_b], dim=1).reshape(num_kv_heads * 4)
+            lin = nn.Linear(hidden_size, num_kv_heads * 4, bias=(bias_vec is not None), device=device, dtype=dtype)
+            with torch.no_grad():
+                lin.weight.copy_(w2d.to(device=device, dtype=dtype))
+                if bias_vec is not None and lin.bias is not None:
+                    lin.bias.copy_(bias_vec.to(device=device, dtype=dtype))
+            proj_mod = lin
+
+    if proj_mod is not None:
+        return proj_mod, None
+
+    taps_src = static_w if static_w is not None else raw_w
+    if taps_src is None:
+        return None, None
+
+    taps = taps_src.to(device=device, dtype=torch.float32)
+    if taps.ndim == 2 and taps.shape[0] == num_kv_heads and 1 <= taps.shape[1] <= 4:
+        if taps.shape[1] < 4:
+            taps = torch.cat([taps, torch.zeros((num_kv_heads, 4 - taps.shape[1]), device=device)], dim=1)
+        return None, taps.contiguous()
+    if taps.ndim == 3 and taps.shape[0] == num_kv_heads and taps.shape[1] == head_dim and 1 <= taps.shape[2] <= 4:
+        if taps.shape[2] < 4:
+            taps = torch.cat(
+                [taps, torch.zeros((num_kv_heads, head_dim, 4 - taps.shape[2]), device=device)], dim=2
+            )
+        return None, taps.contiguous()
+    if taps.ndim == 3 and taps.shape[0] == num_kv_heads * head_dim and taps.shape[1] == 1 and 1 <= taps.shape[2] <= 4:
+        t3 = taps.view(num_kv_heads, head_dim, taps.shape[2])
+        if t3.shape[2] < 4:
+            t3 = torch.cat([t3, torch.zeros((num_kv_heads, head_dim, 4 - t3.shape[2]), device=device)], dim=2)
+        return None, t3.contiguous()
+    if taps.ndim == 1 and 1 <= taps.numel() <= 4:
+        t1 = taps
+        if t1.numel() < 4:
+            t1 = torch.cat([t1, torch.zeros((4 - t1.numel(),), device=device)], dim=0)
+        return None, t1.unsqueeze(0).expand(num_kv_heads, 4).contiguous()
+    return None, None
+
+
+def _build_inkling_moe_layer(
+    reader: _SafetensorsShardReader,
+    layer_idx: int,
+    *,
+    hidden_size: int,
+    inter_size: int,
+    num_experts: int,
+    top_k: int,
+    expert_bits: int,
+    trellis_depth: int,
+    seed: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    scoring_func: str = "",
+) -> _LivePackedTrellisMoE:
+    """Stream-dequantize NVFP4 MoE experts one by one into single-copy GPU trellis slabs."""
+    from mate.quantize import quantize_matrix
+
+    prefix = f"model.llm.layers.{layer_idx}.mlp"
+    gate_w = _load_inkling_weight_f32(reader, f"{prefix}.gate.weight", device)
+    if gate_w is None:
+        raise KeyError(f"missing Inkling MoE router weight {prefix}.gate.weight")
+    gate_b = _load_inkling_weight_f32(reader, f"{prefix}.gate.bias", device)
+
+    eff_num_experts = int(gate_w.shape[0])
+    router_has_bias = gate_b is not None and scoring_func == "softmax"
+    router = nn.Linear(hidden_size, eff_num_experts, bias=router_has_bias, device=device, dtype=dtype)
+    with torch.no_grad():
+        router.weight.copy_(gate_w.to(device=device, dtype=dtype))
+        if router_has_bias and gate_b is not None and router.bias is not None:
+            router.bias.copy_(gate_b.to(device=device, dtype=dtype))
+    del gate_w
+
+    router_bias = gate_b if (gate_b is not None and not router_has_bias) else None
+    routing_mode = 1 if router_bias is not None else 0
+
+    exp_prefix = f"{prefix}.experts"
+    w13_raw = reader.get(f"{exp_prefix}.w13_weight")
+    w13_sc = reader.get(f"{exp_prefix}.w13_weight_scale")
+    w13_od = reader.get(f"{exp_prefix}.w13_weight_outer_scale_denominator")
+    w13_s2 = reader.get(f"{exp_prefix}.w13_weight_scale_2")
+    w13_am = reader.get(f"{exp_prefix}.w13_weight_amax")
+
+    w2_raw = reader.get(f"{exp_prefix}.w2_weight")
+    w2_sc = reader.get(f"{exp_prefix}.w2_weight_scale")
+    w2_od = reader.get(f"{exp_prefix}.w2_weight_outer_scale_denominator")
+    w2_s2 = reader.get(f"{exp_prefix}.w2_weight_scale_2")
+    w2_am = reader.get(f"{exp_prefix}.w2_weight_amax")
+
+    eff_bits = int(max(2, min(4, expert_bits)))
+    shared_in_seed = int(seed) + layer_idx * 1009
+
+    gu_packed_slab: torch.Tensor | None = None
+    gu_scales_slab: torch.Tensor | None = None
+    dn_packed_slab: torch.Tensor | None = None
+    dn_scales_slab: torch.Tensor | None = None
+    dn_signs_slab: torch.Tensor | None = None
+    input_signs_in: torch.Tensor | None = None
+    lut_f32: torch.Tensor | None = None
+    sub_dim = 128
+    padded_in = hidden_size
+    padded_ff = inter_size
+    a0 = 0
+    a1 = 0
+    eff_inter = inter_size
+
+    def _slice_opt(t: torch.Tensor | None, eid: int) -> torch.Tensor | None:
+        if t is None:
+            return None
+        if t.ndim == 0 or t.numel() == 1:
+            return t
+        if t.shape[0] == eff_num_experts:
+            return t[eid]
+        return t
+
+    for eid in range(eff_num_experts):
+        if w13_raw is not None and w2_raw is not None:
+            w13_e = _dequantize_inkling_tensor(
+                w13_raw[eid],
+                scale=_slice_opt(w13_sc, eid),
+                outer_denom=_slice_opt(w13_od, eid),
+                scale_2=_slice_opt(w13_s2, eid),
+                amax=_slice_opt(w13_am, eid),
+                device=device,
+            )
+            eff_inter = int(w13_e.shape[0]) // 2
+            w_gate = w13_e[:eff_inter].contiguous()
+            w_up = w13_e[eff_inter:].contiguous()
+            del w13_e
+            w_down = _dequantize_inkling_tensor(
+                w2_raw[eid],
+                scale=_slice_opt(w2_sc, eid),
+                outer_denom=_slice_opt(w2_od, eid),
+                scale_2=_slice_opt(w2_s2, eid),
+                amax=_slice_opt(w2_am, eid),
+                device=device,
+            )
+        else:
+            w_gate = _load_inkling_weight_f32(reader, f"{exp_prefix}.{eid}.gate_proj.weight", device)
+            w_up = _load_inkling_weight_f32(reader, f"{exp_prefix}.{eid}.up_proj.weight", device)
+            w_down = _load_inkling_weight_f32(reader, f"{exp_prefix}.{eid}.down_proj.weight", device)
+            if w_gate is None or w_up is None or w_down is None:
+                raise KeyError(f"missing expert {eid} weights under {exp_prefix}")
+            eff_inter = int(w_gate.shape[0])
+
+        qm_g = quantize_matrix(
+            w_gate,
+            bits=eff_bits,
+            trellis_depth=trellis_depth,
+            mode="mse",
+            seed=shared_in_seed,
+            role="routed_expert",
+        )
+        del w_gate
+        qm_u = quantize_matrix(
+            w_up,
+            bits=eff_bits,
+            trellis_depth=trellis_depth,
+            mode="mse",
+            seed=shared_in_seed,
+            role="routed_expert",
+            subspace_dim=int(qm_g.subspace_dim),
+        )
+        del w_up
+        qm_d = quantize_matrix(
+            w_down,
+            bits=eff_bits,
+            trellis_depth=trellis_depth,
+            mode="mse",
+            seed=shared_in_seed + eid + 1,
+            role="routed_expert",
+            subspace_dim=int(qm_g.subspace_dim),
+        )
+        del w_down
+
+        gu_p = torch.cat([qm_g.packed.reshape(-1), qm_u.packed.reshape(-1)], dim=0)
+        gu_s = torch.cat([qm_g.tile_scales.reshape(-1), qm_u.tile_scales.reshape(-1)], dim=0)
+        dn_p = qm_d.packed.reshape(-1)
+        dn_s = qm_d.tile_scales.reshape(-1)
+        dn_sg = qm_d.signs_in.to(dtype=torch.int8).reshape(-1)
+
+        if gu_packed_slab is None:
+            sub_dim = int(qm_g.subspace_dim)
+            padded_in = int(qm_g.padded_in)
+            padded_ff = int(qm_d.padded_in)
+            a0 = int(qm_g.a0)
+            a1 = int(qm_g.a1)
+            input_signs_in = qm_g.signs_in.to(device=device, dtype=torch.int8).contiguous()
+            lut_f32 = qm_g.lut_f32.to(device=device, dtype=torch.float32).contiguous()
+            gu_packed_slab = torch.empty((eff_num_experts, gu_p.numel()), dtype=torch.uint8, device=device)
+            gu_scales_slab = torch.empty((eff_num_experts, gu_s.numel()), dtype=torch.float32, device=device)
+            dn_packed_slab = torch.empty((eff_num_experts, dn_p.numel()), dtype=torch.uint8, device=device)
+            dn_scales_slab = torch.empty((eff_num_experts, dn_s.numel()), dtype=torch.float32, device=device)
+            dn_signs_slab = torch.empty((eff_num_experts, dn_sg.numel()), dtype=torch.int8, device=device)
+
+        assert gu_scales_slab is not None and dn_packed_slab is not None
+        assert dn_scales_slab is not None and dn_signs_slab is not None
+        gu_packed_slab[eid].copy_(gu_p, non_blocking=True)
+        gu_scales_slab[eid].copy_(gu_s, non_blocking=True)
+        dn_packed_slab[eid].copy_(dn_p, non_blocking=True)
+        dn_scales_slab[eid].copy_(dn_s, non_blocking=True)
+        dn_signs_slab[eid].copy_(dn_sg, non_blocking=True)
+        del qm_g, qm_u, qm_d, gu_p, gu_s, dn_p, dn_s, dn_sg
+
+    del w13_raw, w13_sc, w13_od, w13_s2, w13_am
+    del w2_raw, w2_sc, w2_od, w2_s2, w2_am
+
+    assert gu_packed_slab is not None and gu_scales_slab is not None
+    assert dn_packed_slab is not None and dn_scales_slab is not None
+    assert dn_signs_slab is not None and input_signs_in is not None and lut_f32 is not None
+
+    slabs: dict[str, Any] = {
+        "gate_up_packed": gu_packed_slab.contiguous(),
+        "gate_up_scales": gu_scales_slab.contiguous(),
+        "down_packed": dn_packed_slab.contiguous(),
+        "down_scales": dn_scales_slab.contiguous(),
+        "down_signs_in": dn_signs_slab.contiguous(),
+        "input_signs_in": input_signs_in,
+        "lut_f32": lut_f32,
+        "hidden_size": hidden_size,
+        "inter_size": eff_inter,
+        "padded_in": padded_in,
+        "padded_ff": padded_ff,
+        "subspace_dim": sub_dim,
+        "bits": eff_bits,
+        "trellis_depth": int(trellis_depth),
+        "a0": a0,
+        "a1": a1,
+    }
+    slot_table = torch.arange(eff_num_experts, dtype=torch.int32, device=device)
+    return _LivePackedTrellisMoE(
+        hidden_dim=hidden_size,
+        expert_dim=eff_inter,
+        num_experts=eff_num_experts,
+        top_k=top_k,
+        router=router,
+        slabs=slabs,
+        slot_table=slot_table,
+        device=device,
+        router_bias=router_bias,
+        routing_mode=routing_mode,
+        act_kind=2,
+        gate_cap=7.0,
+        up_cap=7.0,
+    )
+
+
+def _load_live_inkling_from_safetensors(
+    *,
+    model_id: str,
+    variant: VariantSpec,
+    prof: Any,
+    device: torch.device,
+    seed: int,
+) -> tuple[nn.Module, Any, dict[str, Any]]:
+    """Stream-load thinkingmachines/Inkling-2-Mini NVFP4 safetensors directly into MATE."""
+    from transformers import AutoTokenizer
+
+    local_path = Path(model_id)
+    if local_path.exists():
+        snap_dir = local_path
+    else:
+        from huggingface_hub import snapshot_download
+
+        snap_str = snapshot_download(
+            repo_id=model_id,
+            allow_patterns=["*.json", "*.safetensors"],
+        )
+        snap_dir = Path(snap_str)
+
+    tok = AutoTokenizer.from_pretrained(str(snap_dir) if snap_dir.is_dir() else model_id, trust_remote_code=True)
+
+    cfg_raw: dict[str, Any] = {}
+    cfg_path = (snap_dir.parent if snap_dir.is_file() else snap_dir) / "config.json"
+    if cfg_path.is_file():
+        cfg_raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    tcfg = cfg_raw.get("text_config") or cfg_raw.get("llm_config") or cfg_raw
+    if not isinstance(tcfg, dict):
+        tcfg = cfg_raw
+
+    num_layers = int(tcfg.get("num_hidden_layers", tcfg.get("num_layers", 24)))
+    hidden_size = int(tcfg.get("hidden_size", 2304))
+    num_heads = int(tcfg.get("num_attention_heads", 24))
+    num_kv_heads = int(tcfg.get("num_key_value_heads", 8))
+    head_dim = int(tcfg.get("head_dim", 128))
+    inter_size = int(tcfg.get("moe_intermediate_size", tcfg.get("intermediate_size", 1152)))
+    num_experts = int(tcfg.get("n_routed_experts", tcfg.get("num_experts", 128)))
+    top_k = int(tcfg.get("num_experts_per_tok", 8))
+    vocab_size = int(tcfg.get("vocab_size", 201024))
+    rms_norm_eps = float(tcfg.get("rms_norm_eps", 1e-6))
+    scoring_func = str(tcfg.get("scoring_func", "")).strip().lower()
+
+    raw_lc = tcfg.get("loop_config") or cfg_raw.get("loop_config") or {}
+    if not isinstance(raw_lc, dict):
+        raw_lc = {}
+    core_start = int(raw_lc.get("core_start", raw_lc.get("loop_start", 6)))
+    core_end = int(raw_lc.get("core_end", raw_lc.get("loop_end", 18)))
+    num_passes = int(raw_lc.get("num_passes", raw_lc.get("num_loops", 3)))
+    gate_rank = int(raw_lc.get("gate_rank", 64))
+    block_size = int(raw_lc.get("block_size", 6))
+
+    load_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    dense_bits = (
+        3
+        if variant.name in ("L4-8.3GB", "CPTC-8.3GB")
+        else (16 if variant.use_native_source else int(prof.dense_bits))
+    )
+    head_bits = 16 if variant.use_native_source else int(prof.head_bits)
+    trellis_depth = int(prof.trellis_depth)
+
+    reader = _SafetensorsShardReader(snap_dir)
+    try:
+        emb_w = _load_inkling_weight_f32(reader, "model.llm.embed.weight", device)
+        if emb_w is None:
+            emb_w = _load_inkling_weight_f32(reader, "model.embed_tokens.weight", device)
+        if emb_w is None:
+            raise KeyError("missing Inkling embedding tensor model.llm.embed.weight")
+        vocab_size = int(emb_w.shape[0])
+        hidden_size = int(emb_w.shape[1])
+        emb_norm_w = _load_inkling_weight_f32(reader, "model.llm.embed_norm.weight", device)
+        embed_tokens = _NormedEmbedding(
+            emb_w.to(device=device, dtype=load_dtype),
+            norm_weight=emb_norm_w,
+            eps=rms_norm_eps,
+        )
+        del emb_w, emb_norm_w
+
+        norm_w = _load_inkling_weight_f32(reader, "model.llm.norm.weight", device)
+        if norm_w is None:
+            norm_w = _load_inkling_weight_f32(reader, "model.norm.weight", device)
+        final_norm = _RMSNorm(hidden_size, eps=rms_norm_eps).to(device=device, dtype=load_dtype)
+        if norm_w is not None:
+            with torch.no_grad():
+                final_norm.weight.copy_(norm_w.to(device=device, dtype=load_dtype))
+        del norm_w
+
+        unembed_w = _load_inkling_weight_f32(reader, "model.llm.unembed.weight", device)
+        if unembed_w is None:
+            unembed_w = _load_inkling_weight_f32(reader, "lm_head.weight", device)
+        if unembed_w is None:
+            unembed_w = embed_tokens.weight.detach().to(device=device, dtype=torch.float32)
+        lm_head = _quantize_or_linear(
+            unembed_w,
+            bits=head_bits,
+            trellis_depth=trellis_depth,
+            seed=seed + 99991,
+            role="head",
+            device=device,
+            dtype=load_dtype,
+        )
+        del unembed_w
+
+        attn_queries_all = _load_inkling_weight_f32(reader, "model.llm.attn_res.attn_queries", device)
+        output_res_q = _load_inkling_weight_f32(reader, "model.llm.attn_res.output_query", device)
+
+        detected_d_rel = 0
+        detected_rel_extent = 1024
+        layers: list[nn.Module] = []
+
+        for lid in range(num_layers):
+            lp = f"model.llm.layers.{lid}"
+            ap = f"{lp}.attn"
+
+            in_norm_w = _load_inkling_weight_f32(reader, f"{lp}.attn_norm.weight", device)
+            if in_norm_w is None:
+                in_norm_w = _load_inkling_weight_f32(reader, f"{lp}.q_input_norm.weight", device)
+            in_norm = _RMSNorm(hidden_size, eps=rms_norm_eps).to(device=device, dtype=load_dtype)
+            if in_norm_w is not None and in_norm_w.numel() == hidden_size:
+                with torch.no_grad():
+                    in_norm.weight.copy_(in_norm_w.reshape(-1).to(device=device, dtype=load_dtype))
+            del in_norm_w
+
+            post_norm_w = _load_inkling_weight_f32(reader, f"{lp}.mlp_norm.weight", device)
+            post_norm = _RMSNorm(hidden_size, eps=rms_norm_eps).to(device=device, dtype=load_dtype)
+            if post_norm_w is not None and post_norm_w.numel() == hidden_size:
+                with torch.no_grad():
+                    post_norm.weight.copy_(post_norm_w.reshape(-1).to(device=device, dtype=load_dtype))
+            del post_norm_w
+
+            qkv_seed = seed + lid * 97 + 1
+            wq = _load_inkling_weight_f32(reader, f"{ap}.wq_du.weight", device)
+            wk = _load_inkling_weight_f32(reader, f"{ap}.wk_dv.weight", device)
+            wv = _load_inkling_weight_f32(reader, f"{ap}.wv_dv.weight", device)
+            wo = _load_inkling_weight_f32(reader, f"{ap}.wo_ud.weight", device)
+            if wq is None or wk is None or wv is None or wo is None:
+                raise KeyError(f"missing attention projection weights under {ap}")
+
+            q_proj = _quantize_or_linear(
+                wq, bits=dense_bits, trellis_depth=trellis_depth, seed=qkv_seed,
+                role="attn_qkv", device=device, dtype=load_dtype,
+            )
+            k_proj = _quantize_or_linear(
+                wk, bits=dense_bits, trellis_depth=trellis_depth, seed=qkv_seed,
+                role="attn_qkv", device=device, dtype=load_dtype,
+            )
+            v_proj = _quantize_or_linear(
+                wv, bits=dense_bits, trellis_depth=trellis_depth, seed=qkv_seed,
+                role="attn_qkv", device=device, dtype=load_dtype,
+            )
+            o_proj = _quantize_or_linear(
+                wo, bits=dense_bits, trellis_depth=trellis_depth, seed=qkv_seed + 7,
+                role="attn_o", device=device, dtype=load_dtype,
+            )
+            del wq, wk, wv, wo
+
+            q_norm_mod: nn.Module | None = None
+            k_norm_mod: nn.Module | None = None
+            v_norm_mod: nn.Module | None = None
+            for n_attr, n_key in (
+                ("q", f"{lp}.q_input_norm.weight"),
+                ("k", f"{lp}.k_input_norm.weight"),
+                ("v", f"{lp}.v_input_norm.weight"),
+            ):
+                nw = _load_inkling_weight_f32(reader, n_key, device)
+                if nw is not None and nw.numel() == head_dim:
+                    nm = _RMSNorm(head_dim, eps=rms_norm_eps).to(device=device, dtype=load_dtype)
+                    with torch.no_grad():
+                        nm.weight.copy_(nw.reshape(-1).to(device=device, dtype=load_dtype))
+                    if n_attr == "q":
+                        q_norm_mod = nm
+                    elif n_attr == "k":
+                        k_norm_mod = nm
+                    else:
+                        v_norm_mod = nm
+                del nw
+
+            attn_gate_mod: nn.Module | None = None
+            wg_attn = _load_inkling_weight_f32(reader, f"{ap}.gate_attn.weight", device)
+            if wg_attn is not None:
+                if int(wg_attn.shape[0]) == num_heads * head_dim:
+                    attn_gate_mod = _quantize_or_linear(
+                        wg_attn, bits=dense_bits, trellis_depth=trellis_depth, seed=qkv_seed,
+                        role="attn_qkv", device=device, dtype=load_dtype,
+                    )
+                elif int(wg_attn.shape[0]) == num_heads:
+                    base_g = _quantize_or_linear(
+                        wg_attn, bits=16, trellis_depth=trellis_depth, seed=qkv_seed,
+                        role="attn_qkv", device=device, dtype=load_dtype,
+                    )
+                    attn_gate_mod = _BroadcastHeadGate(base_g, num_heads, head_dim)
+                del wg_attn
+
+            q_rel_mod: nn.Module | None = None
+            rel_table_t: torch.Tensor | None = None
+            wr = _load_inkling_weight_f32(reader, f"{ap}.wr_du.weight", device)
+            rproj = _load_inkling_weight_f32(reader, f"{ap}.rel_logits_proj.proj", device)
+            if wr is not None and int(wr.shape[0]) % num_heads == 0:
+                d_rel_l = int(wr.shape[0]) // num_heads
+                q_rel_mod = _quantize_or_linear(
+                    wr, bits=dense_bits, trellis_depth=trellis_depth, seed=qkv_seed,
+                    role="attn_qkv", device=device, dtype=load_dtype,
+                )
+                if rproj is not None:
+                    if rproj.ndim == 2:
+                        if int(rproj.shape[1]) == d_rel_l:
+                            rel_table_t = rproj.contiguous()
+                        elif int(rproj.shape[0]) == d_rel_l:
+                            rel_table_t = rproj.transpose(0, 1).contiguous()
+                    elif rproj.ndim == 3:
+                        if int(rproj.shape[2]) == d_rel_l:
+                            rel_table_t = rproj.contiguous()
+                        elif int(rproj.shape[1]) == d_rel_l:
+                            rel_table_t = rproj.transpose(1, 2).contiguous()
+                if rel_table_t is not None:
+                    detected_d_rel = int(rel_table_t.shape[-1])
+                    detected_rel_extent = int(rel_table_t.shape[-2])
+            del wr, rproj
+
+            sink_logit_t: torch.Tensor | None = None
+            wsink = _load_inkling_weight_f32(reader, f"{ap}.attn_sink_proj.weight", device)
+            if wsink is not None:
+                if wsink.numel() == num_heads:
+                    sink_logit_t = wsink.reshape(num_heads).contiguous()
+                elif wsink.ndim == 2 and int(wsink.shape[0]) == num_heads:
+                    sink_logit_t = wsink.mean(dim=-1).contiguous()
+                elif wsink.ndim == 2 and int(wsink.shape[1]) == num_heads:
+                    sink_logit_t = wsink.mean(dim=0).contiguous()
+                del wsink
+
+            k_sconv_proj, k_sconv_taps = _build_inkling_sconv_wiring(
+                reader, f"{ap}.k_sconv",
+                hidden_size=hidden_size, num_kv_heads=num_kv_heads, head_dim=head_dim,
+                device=device, dtype=load_dtype,
+            )
+            v_sconv_proj, v_sconv_taps = _build_inkling_sconv_wiring(
+                reader, f"{ap}.v_sconv",
+                hidden_size=hidden_size, num_kv_heads=num_kv_heads, head_dim=head_dim,
+                device=device, dtype=load_dtype,
+            )
+
+            attn_mod = _LiveInklingAttn(
+                num_heads=num_heads,
+                num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
+                q_proj=q_proj,
+                k_proj=k_proj,
+                v_proj=v_proj,
+                o_proj=o_proj,
+                q_norm=q_norm_mod,
+                k_norm=k_norm_mod,
+                v_norm=v_norm_mod,
+                q_rel_proj=q_rel_mod,
+                rel_table=rel_table_t,
+                sink_logit=sink_logit_t,
+                attn_gate_proj=attn_gate_mod,
+                dyn_conv4_k_proj=k_sconv_proj,
+                dyn_conv4_v_proj=v_sconv_proj,
+                dyn_conv4_k_taps=k_sconv_taps,
+                dyn_conv4_v_taps=v_sconv_taps,
+                v_norm_eps=rms_norm_eps,
+            )
+
+            block_res_mod: nn.Module | None = None
+            aq = _load_inkling_weight_f32(reader, f"model.llm.attn_res.attn_queries.{lid}", device)
+            if aq is None and attn_queries_all is not None and attn_queries_all.ndim == 2 and lid < int(attn_queries_all.shape[0]):
+                aq = attn_queries_all[lid]
+            if aq is None and (lid % max(1, block_size) == 0):
+                aq = _load_inkling_weight_f32(
+                    reader, f"model.llm.attn_res.attn_queries.{lid // max(1, block_size)}", device
+                )
+            if aq is not None and aq.numel() == hidden_size:
+                block_res_mod = _LiveInklingBlockAttnRes(aq, block_size=block_size, eps=rms_norm_eps)
+            del aq
+
+            ctrl_mod: nn.Module | None = None
+            ctrl_downs: list[torch.Tensor] = []
+            ctrl_forgets: list[torch.Tensor] = []
+            ctrl_gains: list[torch.Tensor] = []
+            for cname in ("attn", "k", "v", "mlp"):
+                cp = f"{lp}.controllers.{cname}"
+                dw = _load_inkling_weight_f32(reader, f"{cp}.down_weight", device)
+                fw = _load_inkling_weight_f32(reader, f"{cp}.forget_weight", device)
+                gw = _load_inkling_weight_f32(reader, f"{cp}.gain_weight", device)
+                if dw is None or fw is None or gw is None:
+                    ctrl_downs.clear()
+                    break
+                if dw.ndim == 2 and int(dw.shape[0]) in (hidden_size, 2 * hidden_size) and int(dw.shape[1]) < int(dw.shape[0]):
+                    dw = dw.transpose(0, 1).contiguous()
+                rank_c = int(dw.shape[0])
+                if fw.ndim == 2 and int(fw.shape[0]) == hidden_size and int(fw.shape[1]) == rank_c:
+                    fw = fw.transpose(0, 1).contiguous()
+                if gw.ndim == 2 and int(gw.shape[0]) == hidden_size and int(gw.shape[1]) == rank_c:
+                    gw = gw.transpose(0, 1).contiguous()
+                ctrl_downs.append(dw)
+                ctrl_forgets.append(fw)
+                ctrl_gains.append(gw)
+            if len(ctrl_downs) == 4:
+                w_down_4 = torch.stack(ctrl_downs, dim=0)
+                w_f_up_4 = torch.stack(ctrl_forgets, dim=0)
+                w_g_up_4 = torch.stack(ctrl_gains, dim=0)
+                ctrl_mod = _LiveInklingCrossPassCtrl(
+                    w_down_4, w_f_up_4, w_down_4.clone(), w_g_up_4,
+                    gate_rank=int(w_down_4.shape[1]),
+                    eps=rms_norm_eps,
+                )
+                gate_rank = int(w_down_4.shape[1])
+            del ctrl_downs, ctrl_forgets, ctrl_gains
+
+            layer_exp_bits = 4 if variant.use_native_source else int(prof.bits_for_layer_expert(lid))
+            moe_mod = _build_inkling_moe_layer(
+                reader,
+                lid,
+                hidden_size=hidden_size,
+                inter_size=inter_size,
+                num_experts=num_experts,
+                top_k=top_k,
+                expert_bits=layer_exp_bits,
+                trellis_depth=trellis_depth,
+                seed=seed,
+                device=device,
+                dtype=load_dtype,
+                scoring_func=scoring_func,
+            )
+
+            layers.append(
+                _LiveInklingLayer(
+                    input_layernorm=in_norm,
+                    post_attention_layernorm=post_norm,
+                    attn=attn_mod,
+                    mlp=moe_mod,
+                    block_attn_res=block_res_mod,
+                    cross_pass_ctrl=ctrl_mod,
+                )
+            )
+            if (lid + 1) % 4 == 0:
+                _clear_memory(device)
+
+        cfg_ns = SimpleNamespace(
+            model_type="inkling2_loop",
+            vocab_size=vocab_size,
+            hidden_size=hidden_size,
+            num_hidden_layers=num_layers,
+            num_attention_heads=num_heads,
+            num_key_value_heads=num_kv_heads,
+            head_dim=head_dim,
+            intermediate_size=inter_size,
+            num_experts=num_experts,
+            num_experts_per_tok=top_k,
+            rms_norm_eps=rms_norm_eps,
+            loop_config={
+                "core_start": core_start,
+                "core_end": core_end,
+                "num_passes": num_passes,
+                "gate_rank": gate_rank,
+                "block_size": block_size,
+                "d_rel": detected_d_rel,
+                "rel_extent": detected_rel_extent,
+                "qk_l2_clip": 22.627416997969522,
+                "no_rope": True,
+                "use_dyn_conv4": True,
+            },
+        )
+        rotary = _RotaryEmb(head_dim, max_pos=2048).to(device=device)
+        model = _LiveInkling2Mini(
+            config=cfg_ns,
+            embed_tokens=embed_tokens,
+            layers=layers,
+            norm=final_norm,
+            lm_head=lm_head,
+            rotary_emb=rotary,
+            output_attn_res_query=output_res_q,
+        )
+        model.eval()
+        _clear_memory(device)
+
+        lc = LoopExecutionConfig.from_model_config(model.config, num_layers)
+        if not is_hybrid_supported_model(model):
+            raise RuntimeError("loaded Inkling-2-Mini module rejected by is_hybrid_supported_model")
+        extra_meta = {
+            "logical_visits": lc.total_visits(num_layers) if lc is not None else num_layers,
+            "loaded_layers": num_layers,
+            "dense_bits": dense_bits,
+            "head_bits": head_bits,
+            "routed_bits_l0": 4 if variant.use_native_source else int(prof.bits_for_layer_expert(0)),
+            "routed_bits_last": 4 if variant.use_native_source else int(prof.bits_for_layer_expert(num_layers - 1)),
+            "loader": "mate_nvfp4_streaming_safetensors",
+        }
+        return model, tok, extra_meta
+    finally:
+        reader.close()
+
+
 def _load_model_and_tokenizer(
     *,
     model_id: str,
@@ -579,32 +1856,14 @@ def _load_model_and_tokenizer(
         meta["logical_visits"] = lc.total_visits(24)
         return model, tok, meta
 
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
-    tok = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
-    load_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
-    model = AutoModelForCausalLM.from_pretrained(
-        model_id,
-        trust_remote_code=True,
-        torch_dtype=load_dtype,
+    model, tok, live_meta = _load_live_inkling_from_safetensors(
+        model_id=model_id,
+        variant=variant,
+        prof=prof,
+        device=device,
+        seed=seed,
     )
-    if not variant.use_native_source:
-        from mate.hf import quantize_model
-        from mate.moe import RoleQuantPolicy
-
-        policy = RoleQuantPolicy(
-            dense_bits=prof.dense_bits,
-            routed_expert_bits=prof.routed_expert_bits,
-            shared_expert_bits=prof.shared_expert_bits,
-            trellis_depth=prof.trellis_depth,
-        )
-        quantize_model(model, policy=policy, mode="mse", seed=seed)
-
-    model = model.to(device=device)
-    model.eval()
-    num_layers = int(getattr(model.config, "num_hidden_layers", 24))
-    lc = LoopExecutionConfig.from_model_config(model.config, num_layers)
-    meta["logical_visits"] = lc.total_visits(num_layers) if lc is not None else num_layers
+    meta.update(live_meta)
     return model, tok, meta
 
 

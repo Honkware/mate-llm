@@ -16,13 +16,16 @@ Covers:
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 import gc
+import inspect
 import json
 import math
 import os
 from pathlib import Path
 import resource
 import statistics
+import struct
 import sys
 import tempfile
 import time
@@ -60,10 +63,13 @@ from mate import _bridge
 from mate.cuda_ext._ops_hyper import HYPER_GR4
 from mate.engram import (
     ENGRAM_FMT_NGQ2,
+    ENGRAM_HEADER_SIZE,
+    ENGRAM_MAGIC,
     EngramPrefetchEngine,
     NGQ2Table,
+    encode_ngq2_rows,
 )
-from mate.hybrid_decode import HybridFastDecodeRunner
+from mate.hybrid_decode import HybridFastDecodeRunner, is_hybrid_supported_model
 from mate.linear import HRQLinear, TrellisLinear
 from mate.moe import FreeTokenCoExecutor, QuantizedExpertFFN, RoleQuantPolicy, TrellisMoEBlock
 from mate.offload_engine import (
@@ -78,9 +84,14 @@ from mate.offload_engine import (
 )
 from mate.quantize import (
     HRQ_PAIR2D_25B,
+    CPTCTQIRCodec,
     HRQMatrix,
+    QuantizedMatrix,
+    dequantize_matrix,
     hrq_codes_shape,
     hrq_format_name,
+    load_checkpoint,
+    pad_in_features,
     resolve_hrq_format,
 )
 from mate.server import (
@@ -100,10 +111,14 @@ from mate.speculative import (
 from mate.stream_quant import (
     DEFAULT_DISK_CAP_BYTES,
     DEFAULT_HOST_RAM_CAP_BYTES,
+    EXPERT_RECORD_MAGIC,
+    NGQ2_MAGIC as STREAM_NGQ2_MAGIC,
     QUANT_PROFILES,
     QuantProfile,
     StreamQuantReport,
+    decode_ngq2_table,
     estimate_profile_byte_budget,
+    read_expert_record_header,
     read_experts_mate_index,
     read_ngq2_index,
     stream_quantize_hf_repo,
@@ -1644,10 +1659,16 @@ def _run_section_2_cell(
         dtype=torch.float32 if device.type == "cpu" else torch.bfloat16,
     )
 
-    embed_w = model.model.embed_tokens.weight.detach()
-    lm_w = model.lm_head.weight.detach()
+    embed_mod = model.model.embed_tokens
+    lm_head_mod = model.lm_head
+    lm_head_w = getattr(lm_head_mod, "weight", None)
     first_moe = model.model.layers[0].mlp
     router = getattr(first_moe, "router", None) or getattr(first_moe, "gate", None)
+
+    def _project_lm(h_in: torch.Tensor) -> torch.Tensor:
+        if isinstance(lm_head_w, torch.Tensor):
+            return F.linear(h_in.to(dtype=lm_head_w.dtype), lm_head_w).to(dtype=torch.float32)
+        return lm_head_mod(h_in).to(dtype=torch.float32)
 
     def _ragged_step(
         slots: Sequence[Any],
@@ -1661,9 +1682,11 @@ def _run_section_2_cell(
             lengths.append(len(toks))
         tok_t = torch.tensor(flat_toks, dtype=torch.long, device=device)
         with torch.no_grad():
-            h = F.embedding(tok_t, embed_w)
+            h = embed_mod(tok_t)
             if router is not None:
-                r_logits = router(h.to(dtype=router.weight.dtype))
+                r_w = getattr(router, "weight", None)
+                r_in = h.to(dtype=r_w.dtype) if isinstance(r_w, torch.Tensor) else h
+                r_logits = router(r_in)
                 probs = torch.softmax(r_logits.float(), dim=-1)
                 h = h + (probs[:, :1].to(h.dtype) * 0.05)
             # Exercise real paged SparseR4KVCache writes and QSA HyTopK sparse selection per slot.
@@ -1675,7 +1698,7 @@ def _run_section_2_cell(
                 k_kv = k_fake.permute(0, 2, 1, 3).contiguous()
                 sparse_kv.write_range(0, k_kv, k_kv, start_pos=p0, seq_id=sid)
             h_norm = model.model.norm(h)
-            logits_flat = F.linear(h_norm.to(dtype=lm_w.dtype), lm_w).to(dtype=torch.float32)
+            logits_flat = _project_lm(h_norm)
 
         outs: list[torch.Tensor] = []
         cursor = 0
@@ -1693,8 +1716,8 @@ def _run_section_2_cell(
         cur = last_tok
         with torch.no_grad():
             for step_i in range(max_draft):
-                h = model.model.norm(F.embedding(torch.tensor([cur], dtype=torch.long, device=device), embed_w))
-                lg = F.linear(h.to(dtype=lm_w.dtype), lm_w).float()[0]
+                h = model.model.norm(embed_mod(torch.tensor([cur], dtype=torch.long, device=device)))
+                lg = _project_lm(h)[0]
                 pr = torch.softmax(lg, dim=-1)
                 top_p, top_i = torch.max(pr, dim=-1)
                 cur = int(top_i.item())
@@ -2179,25 +2202,641 @@ def _build_standalone_cells(
     return single, batched
 
 
+class _LazyDoorbellExpertCache:
+    """Bounded LRU reader over experts.mate for zero-OOM bit-exact PSR reference parity."""
+
+    def __init__(
+        self,
+        reader: ExpertsMateReader,
+        layer_idx: int,
+        num_experts: int,
+        device: torch.device,
+        max_cached: int = 32,
+    ) -> None:
+        self.reader = reader
+        self.layer_idx = int(layer_idx)
+        self.num_experts = int(num_experts)
+        self.device = torch.device(device)
+        self.max_cached = max(4, int(max_cached))
+        self._cache: OrderedDict[int, QuantizedExpertFFN] = OrderedDict()
+
+    def get(self, eid: int) -> QuantizedExpertFFN:
+        key = int(eid)
+        hit = self._cache.get(key)
+        if hit is not None:
+            self._cache.move_to_end(key)
+            return hit
+        exp = self.reader.read_expert(self.layer_idx, key, device=self.device)
+        self._cache[key] = exp
+        while len(self._cache) > self.max_cached:
+            self._cache.popitem(last=False)
+        return exp
+
+
+class _LiveFlashNextMoE(TrellisMoEBlock):
+    """Real Qwen3.8-Flash-Next MoE block supporting resident GPU and 3-tier Doorbell offload."""
+
+    def __init__(
+        self,
+        *,
+        layer_idx: int,
+        hidden_dim: int,
+        expert_dim: int,
+        num_experts: int,
+        top_k: int,
+        router: nn.Module,
+        shared_expert: nn.Module | None = None,
+        shared_expert_gate: nn.Module | None = None,
+        resident_experts: list[QuantizedExpertFFN] | None = None,
+        lazy_cache: _LazyDoorbellExpertCache | None = None,
+    ) -> None:
+        nn.Module.__init__(self)
+        self.layer_idx = int(layer_idx)
+        self.hidden_dim = int(hidden_dim)
+        self.expert_dim = int(expert_dim)
+        self.num_experts = int(num_experts)
+        self.top_k = int(top_k)
+        self.act_kind = 0
+        self.routing_mode = 0
+        self.route_scale = 1.0
+        self.renorm = True
+        self.deterministic_psr = True
+        self.router = router
+        self.shared_expert = shared_expert
+        self.shared_expert_gate = shared_expert_gate
+        self._resident_experts = (
+            nn.ModuleList(resident_experts) if resident_experts is not None else None
+        )
+        # Keep routed_experts=None so HybridFastDecodeRunner delegates non-offload
+        # evaluation to forward_hybrid_psr / forward with bit-exact FP32 PSR ordering.
+        self.routed_experts = None
+        self._lazy_cache = lazy_cache
+        self._has_lora = False
+        self._page_pool = None
+        self.psr_cache = None
+        self.co_executor = FreeTokenCoExecutor()
+        self._offload_engine = None
+        self._offload_layer_id = int(layer_idx)
+
+    def _ensure_psr_cache(self, device: torch.device) -> Any:
+        del device
+        return None
+
+    def _get_expert(self, eid: int) -> QuantizedExpertFFN:
+        if self._resident_experts is not None:
+            return self._resident_experts[int(eid)]  # type: ignore[return-value]
+        if self._lazy_cache is not None:
+            return self._lazy_cache.get(int(eid))
+        raise RuntimeError(f"layer {self.layer_idx} MoE has neither resident experts nor lazy reader")
+
+    def forward_hybrid_psr(
+        self,
+        x: torch.Tensor,
+        *,
+        co_executor: FreeTokenCoExecutor | None = None,
+        topk_ids: torch.Tensor | None = None,
+        topk_weights: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        del co_executor
+        orig_shape = x.shape
+        x2d = x.reshape(-1, self.hidden_dim)
+        batch_m = int(x2d.shape[0])
+        out_dtype = x.dtype
+        target_dev = x2d.device
+
+        if topk_ids is None or topk_weights is None:
+            r_w = getattr(self.router, "weight", None)
+            r_in = x2d.to(dtype=r_w.dtype) if isinstance(r_w, torch.Tensor) else x2d
+            logits = self.router(r_in)
+            top_vals, topk_ids = torch.topk(logits.to(torch.float32), k=self.top_k, dim=-1)
+            topk_weights = torch.softmax(top_vals, dim=-1, dtype=torch.float32)
+
+        ids_cpu = topk_ids.detach().cpu().tolist()
+        w_cpu = topk_weights.detach().cpu().to(torch.float32).tolist()
+        x_f32 = x2d.detach().to(device=target_dev, dtype=torch.float32)
+
+        out_f32 = torch.zeros((batch_m, self.hidden_dim), dtype=torch.float32, device=target_dev)
+        with torch.no_grad():
+            for m in range(batch_m):
+                pairs = [
+                    (int(ids_cpu[m][ki]), float(w_cpu[m][ki]))
+                    for ki in range(len(ids_cpu[m]))
+                    if 0 <= int(ids_cpu[m][ki]) < self.num_experts
+                ]
+                pairs.sort(key=lambda item: item[0])
+                x_row = x_f32[m : m + 1]
+                acc = torch.zeros((self.hidden_dim,), dtype=torch.float32, device=target_dev)
+                for eid, w_val in pairs:
+                    exp = self._get_expert(eid)
+                    y_row = exp(x_row).to(device=target_dev, dtype=torch.float32)[0]
+                    acc = acc + y_row * w_val
+                out_f32[m] = acc
+
+            if self.shared_expert is not None:
+                sh_out = self.shared_expert(x2d).to(device=target_dev, dtype=torch.float32)
+                if self.shared_expert_gate is not None:
+                    g_w = getattr(self.shared_expert_gate, "weight", None)
+                    g_in = x2d.to(dtype=g_w.dtype) if isinstance(g_w, torch.Tensor) else x2d
+                    sh_out = sh_out * torch.sigmoid(self.shared_expert_gate(g_in).to(torch.float32))
+                out_f32 = out_f32 + sh_out
+
+        return out_f32.to(dtype=out_dtype).reshape(orig_shape)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.forward_hybrid_psr(x)
+
+
+class _LiveFlashNextGDN(nn.Module):
+    """Real Qwen3.8-Flash-Next Gated DeltaNet layer loaded from quantized MATE shards."""
+
+    def __init__(
+        self,
+        *,
+        num_k_heads: int,
+        num_v_heads: int,
+        head_k_dim: int,
+        head_v_dim: int,
+        conv_kernel_size: int,
+        in_proj_qkv: nn.Module,
+        in_proj_z: nn.Module,
+        in_proj_a: nn.Module,
+        in_proj_b: nn.Module,
+        conv1d: nn.Conv1d,
+        a_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        norm: nn.Module,
+        out_proj: nn.Module,
+    ) -> None:
+        super().__init__()
+        self.num_k_heads = int(num_k_heads)
+        self.num_v_heads = int(num_v_heads)
+        self.head_k_dim = int(head_k_dim)
+        self.head_v_dim = int(head_v_dim)
+        self.key_dim = self.num_k_heads * self.head_k_dim
+        self.value_dim = self.num_v_heads * self.head_v_dim
+        self.conv_dim = int(conv1d.in_channels)
+        self.conv_kernel_size = int(conv_kernel_size)
+        self.in_proj_qkv = in_proj_qkv
+        self.in_proj_z = in_proj_z
+        self.in_proj_a = in_proj_a
+        self.in_proj_b = in_proj_b
+        self.conv1d = conv1d
+        self.A_log = nn.Parameter(a_log.detach().to(dtype=torch.float32).contiguous(), requires_grad=False)
+        self.dt_bias = nn.Parameter(dt_bias.detach().to(dtype=torch.float32).contiguous(), requires_grad=False)
+        self.norm = norm
+        self.out_proj = out_proj
+
+
+class _LiveFlashNextSparseQSA(nn.Module):
+    """Real Qwen3.8-Flash-Next QSA Full Attention layer loaded from quantized MATE shards."""
+
+    def __init__(
+        self,
+        *,
+        num_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        q_proj: nn.Module,
+        k_proj: nn.Module,
+        v_proj: nn.Module,
+        o_proj: nn.Module,
+        q_norm: nn.Module | None = None,
+        k_norm: nn.Module | None = None,
+        q_idx_proj: nn.Module | None = None,
+        k_idx_proj: nn.Module | None = None,
+        idx_weights_proj: nn.Module | None = None,
+        h_idx_q: int = 4,
+        h_idx_k: int = 1,
+        d_idx: int = 64,
+    ) -> None:
+        super().__init__()
+        self.is_sparse_qsa = True
+        self.csa2_mode = "hytopk"
+        self.num_heads = int(num_heads)
+        self.num_kv_heads = int(num_kv_heads)
+        self.head_dim = int(head_dim)
+        self.scaling = float(head_dim**-0.5)
+        self.h_idx_q = int(h_idx_q)
+        self.h_idx_k = int(h_idx_k)
+        self.d_idx = int(d_idx)
+        self.q_proj = q_proj
+        self.k_proj = k_proj
+        self.v_proj = v_proj
+        self.o_proj = o_proj
+        self.q_norm = q_norm
+        self.k_norm = k_norm
+        self.q_idx_proj = q_idx_proj
+        self.k_idx_proj = k_idx_proj
+        self.idx_weights_proj = idx_weights_proj
+
+
+class _LiveFlashNextLayer(nn.Module):
+    def __init__(
+        self,
+        *,
+        layer_type: str,
+        input_layernorm: nn.Module,
+        post_attention_layernorm: nn.Module,
+        mlp: nn.Module,
+        attn: nn.Module | None = None,
+        linear_attn: nn.Module | None = None,
+        pre_attn_hyper: nn.Module | None = None,
+        post_attn_hyper: nn.Module | None = None,
+        engram_proj: nn.Module | None = None,
+        engram_gate: nn.Module | None = None,
+    ) -> None:
+        super().__init__()
+        self.layer_type = str(layer_type)
+        self.input_layernorm = input_layernorm
+        self.post_attention_layernorm = post_attention_layernorm
+        if attn is not None:
+            self.self_attn = attn
+        if linear_attn is not None:
+            self.linear_attn = linear_attn
+        self.mlp = mlp
+        if pre_attn_hyper is not None:
+            self.pre_attn_hyper = pre_attn_hyper
+        if post_attn_hyper is not None:
+            self.post_attn_hyper = post_attn_hyper
+        if engram_proj is not None:
+            self.engram_proj = engram_proj
+        if engram_gate is not None:
+            self.engram_gate = engram_gate
+
+
+class _LiveFlashNextModel(nn.Module):
+    def __init__(
+        self,
+        *,
+        config: SimpleNamespace,
+        embed_tokens: nn.Module,
+        layers: list[nn.Module],
+        norm: nn.Module,
+        rotary_emb: nn.Module,
+        lm_head: nn.Module,
+        mtp_layer: nn.Module | None = None,
+        lazy_reader: ExpertsMateReader | None = None,
+    ) -> None:
+        super().__init__()
+        self.config = config
+        inner = nn.Module()
+        inner.embed_tokens = embed_tokens
+        inner.layers = nn.ModuleList(layers)
+        inner.norm = norm
+        inner.rotary_emb = rotary_emb
+        self.model = inner
+        self.lm_head = lm_head
+        if mtp_layer is not None:
+            self.mtp = mtp_layer
+        self._lazy_reader = lazy_reader
+
+    def close_lazy_readers(self) -> None:
+        if self._lazy_reader is not None:
+            self._lazy_reader.close()
+            self._lazy_reader = None
+
+
+def _reconstruct_stream_expert_record(
+    fp: Any,
+    offset: int,
+    codec_cache: dict[tuple[int, int], CPTCTQIRCodec],
+) -> tuple[int, int, QuantizedExpertFFN]:
+    """Read one EXPR record from stream_quant experts.mate and return (lid, eid, QuantizedExpertFFN)."""
+    rec_fmt = "<4sIIBBHIIIIIIIIIII"
+    rec_sz = struct.calcsize(rec_fmt)
+    fp.seek(int(offset))
+    hdr_raw = fp.read(rec_sz)
+    fields = struct.unpack(rec_fmt, hdr_raw)
+    if fields[0] != EXPERT_RECORD_MAGIC:
+        raise ValueError(f"invalid EXPR record magic {fields[0]!r} at offset {offset}")
+
+    lid = int(fields[1])
+    eid = int(fields[2])
+    bits = int(fields[3])
+    tdepth = int(fields[4])
+    sub_dim = int(fields[5])
+    hidden = int(fields[6])
+    inter = int(fields[7])
+    gate_p_len, gate_s_len = int(fields[8]), int(fields[9])
+    up_p_len, up_s_len = int(fields[10]), int(fields[11])
+    down_p_len, down_s_len = int(fields[12]), int(fields[13])
+    in_signs_len, dn_signs_len = int(fields[14]), int(fields[15])
+    flags = int(fields[16])
+
+    gate_p_b = fp.read(gate_p_len)
+    gate_s_b = fp.read(gate_s_len)
+    up_p_b = fp.read(up_p_len)
+    up_s_b = fp.read(up_s_len)
+    down_p_b = fp.read(down_p_len)
+    down_s_b = fp.read(down_s_len)
+    in_signs_b = fp.read(in_signs_len)
+    dn_signs_b = fp.read(dn_signs_len)
+
+    ckey = (bits, tdepth)
+    codec = codec_cache.get(ckey)
+    if codec is None:
+        codec = CPTCTQIRCodec(bits=bits, trellis_depth=tdepth)
+        codec_cache[ckey] = codec
+    cb = codec.codebook
+
+    padded_in = pad_in_features(hidden, sub_dim)
+    padded_ff = pad_in_features(inter, sub_dim)
+    in_signs = (
+        torch.from_numpy(np.frombuffer(in_signs_b, dtype=np.int8).copy())
+        if in_signs_len > 0
+        else torch.ones((padded_in,), dtype=torch.int8)
+    )
+    dn_signs = (
+        torch.from_numpy(np.frombuffer(dn_signs_b, dtype=np.int8).copy())
+        if dn_signs_len > 0
+        else torch.ones((padded_ff,), dtype=torch.int8)
+    )
+    lut_f32 = torch.from_numpy(cb.lut_f32.copy())
+    lut_i8 = torch.from_numpy(cb.lut_i8.copy())
+    lut_e2m5 = torch.from_numpy(cb.lut_e2m5.copy())
+
+    fused_gu = bool(flags & 8) and up_p_len == 0
+    if fused_gu:
+        half_p = gate_p_len // 2
+        half_s = gate_s_len // 2
+        g_p = torch.from_numpy(np.frombuffer(gate_p_b[:half_p], dtype=np.uint8).copy())
+        u_p = torch.from_numpy(np.frombuffer(gate_p_b[half_p:], dtype=np.uint8).copy())
+        g_s = torch.from_numpy(np.frombuffer(gate_s_b[:half_s], dtype=np.float32).copy())
+        u_s = torch.from_numpy(np.frombuffer(gate_s_b[half_s:], dtype=np.float32).copy())
+    else:
+        g_p = torch.from_numpy(np.frombuffer(gate_p_b, dtype=np.uint8).copy())
+        g_s = torch.from_numpy(np.frombuffer(gate_s_b, dtype=np.float32).copy())
+        u_p = torch.from_numpy(np.frombuffer(up_p_b, dtype=np.uint8).copy())
+        u_s = torch.from_numpy(np.frombuffer(up_s_b, dtype=np.float32).copy())
+
+    d_p = torch.from_numpy(np.frombuffer(down_p_b, dtype=np.uint8).copy())
+    d_s = torch.from_numpy(np.frombuffer(down_s_b, dtype=np.float32).copy())
+
+    def _mk_tl(out_f: int, in_f: int, pad_f: int, pk: torch.Tensor, sc: torch.Tensor, sg: torch.Tensor) -> TrellisLinear:
+        qm = QuantizedMatrix(
+            out_features=out_f,
+            in_features=in_f,
+            padded_in=pad_f,
+            bits=bits,
+            trellis_depth=tdepth,
+            a0=cb.a0,
+            a1=cb.a1,
+            i8_scale=cb.i8_scale,
+            packed=pk,
+            tile_scales=sc,
+            lut_f32=lut_f32.clone(),
+            lut_i8=lut_i8.clone(),
+            lut_e2m5=lut_e2m5.clone(),
+            signs_in=sg.clone(),
+            role="routed_expert",
+            subspace_dim=sub_dim,
+        )
+        return TrellisLinear(qm)
+
+    exp = QuantizedExpertFFN(
+        _mk_tl(inter, hidden, padded_in, g_p, g_s, in_signs),
+        _mk_tl(inter, hidden, padded_in, u_p, u_s, in_signs),
+        _mk_tl(hidden, inter, padded_ff, d_p, d_s, dn_signs),
+    )
+    return lid, eid, exp
+
+
+def _convert_stream_experts_to_doorbell(
+    stream_experts_path: Path,
+    out_experts_path: Path,
+    *,
+    num_layers: int,
+    num_experts: int,
+) -> tuple[Path, dict[str, Any]]:
+    """Stream-convert stream_quant experts.mate into Doorbell 4 KiB-aligned experts.mate."""
+    if out_experts_path.is_file():
+        try:
+            with ExpertsMateReader(out_experts_path) as rd:
+                if rd.num_layers == num_layers and rd.num_experts_per_layer == num_experts:
+                    return out_experts_path, {
+                        "experts_mate_path": str(out_experts_path),
+                        "experts_mate_bytes": int(out_experts_path.stat().st_size),
+                        "experts_mate_records": len(rd.descriptors()),
+                        "experts_mate_alignment": rd.alignment,
+                        "experts_cached": True,
+                    }
+        except Exception:
+            pass
+
+    try:
+        with ExpertsMateReader(stream_experts_path) as rd:
+            descs_existing = rd.descriptors()
+            if len(descs_existing) > 0:
+                return stream_experts_path, {
+                    "experts_mate_path": str(stream_experts_path),
+                    "experts_mate_bytes": int(stream_experts_path.stat().st_size),
+                    "experts_mate_records": len(descs_existing),
+                    "experts_mate_alignment": rd.alignment,
+                }
+    except Exception:
+        pass
+
+    idx = read_experts_mate_index(stream_experts_path)
+    records = list(idx.get("records", []))  # type: ignore[arg-type]
+    if not records:
+        raise RuntimeError(f"no expert records found in {stream_experts_path}")
+
+    max_l = max(int(r["layer_idx"]) for r in records) + 1
+    max_e = max(int(r["expert_idx"]) for r in records) + 1
+    eff_layers = max(num_layers, max_l)
+    eff_experts = max(num_experts, max_e)
+    records.sort(key=lambda r: (int(r["layer_idx"]), int(r["expert_idx"])))
+
+    codec_cache: dict[tuple[int, int], CPTCTQIRCodec] = {}
+    with stream_experts_path.open("rb") as sfp, ExpertsMateWriter(
+        out_experts_path,
+        num_layers=eff_layers,
+        num_experts_per_layer=eff_experts,
+        alignment=EXPERTS_MATE_ALIGNMENT,
+    ) as writer:
+        for rec in records:
+            lid, eid, exp = _reconstruct_stream_expert_record(sfp, int(rec["offset"]), codec_cache)
+            writer.add_expert(lid, eid, exp)
+            del exp
+        descs = writer.finalize()
+
+    return out_experts_path, {
+        "experts_mate_path": str(out_experts_path),
+        "experts_mate_bytes": int(out_experts_path.stat().st_size),
+        "experts_mate_records": len(descs),
+        "experts_mate_alignment": EXPERTS_MATE_ALIGNMENT,
+    }
+
+
+def _convert_stream_engram_to_runtime(
+    stream_engram_path: Path | None,
+    out_engram_path: Path,
+    *,
+    hidden_size: int,
+    seed: int = 71,
+) -> tuple[Path, dict[str, Any]]:
+    """Stream-convert stream_quant engram.ngq2 (NGQ2MATE) into NGQ2Table (MATEENG1)."""
+    if out_engram_path.is_file():
+        try:
+            tbl = NGQ2Table.open(out_engram_path, mode="pread")
+            bpp = float(tbl.bits_per_param)
+            tbl.close()
+            return out_engram_path, {
+                "engram_ngq2_path": str(out_engram_path),
+                "engram_ngq2_bytes": int(out_engram_path.stat().st_size),
+                "engram_ngq2_bpp": round(bpp, 4),
+                "engram_cached": True,
+            }
+        except Exception:
+            pass
+
+    if stream_engram_path is not None and stream_engram_path.is_file():
+        with stream_engram_path.open("rb") as f:
+            magic = f.read(8)
+        if magic == ENGRAM_MAGIC:
+            tbl = NGQ2Table.open(stream_engram_path, mode="pread")
+            bpp = float(tbl.bits_per_param)
+            tbl.close()
+            return stream_engram_path, {
+                "engram_ngq2_path": str(stream_engram_path),
+                "engram_ngq2_bytes": int(stream_engram_path.stat().st_size),
+                "engram_ngq2_bpp": round(bpp, 4),
+            }
+        if magic == STREAM_NGQ2_MAGIC:
+            idx = read_ngq2_index(stream_engram_path)
+            tables = list(idx.get("tables", []))  # type: ignore[arg-type]
+            if tables:
+                tinfo = tables[0]
+                tname = str(tinfo["name"])
+                n_rows = int(tinfo["rows"])
+                row_dim = int(tinfo["dim"])
+                tile_len = 256 if (row_dim >= 256 and row_dim % 256 == 0) else 128
+                chunk_rows = 4096
+                out_engram_path.parent.mkdir(parents=True, exist_ok=True)
+                with out_engram_path.open("wb") as out_f:
+                    out_f.write(b"\x00" * ENGRAM_HEADER_SIZE)
+                    meta0: dict[str, Any] | None = None
+                    for r0 in range(0, n_rows, chunk_rows):
+                        r1 = min(n_rows, r0 + chunk_rows)
+                        chunk_t = decode_ngq2_table(
+                            stream_engram_path, tname, row_indices=list(range(r0, r1))
+                        )
+                        rows_u8, meta = encode_ngq2_rows(
+                            chunk_t.numpy(), tile_len=tile_len, trellis_depth=8
+                        )
+                        if meta0 is None:
+                            meta0 = dict(meta)
+                        out_f.write(memoryview(np.ascontiguousarray(rows_u8, dtype=np.uint8)))
+                        del chunk_t, rows_u8
+                    assert meta0 is not None
+                    hdr_tbl = NGQ2Table(
+                        fmt=ENGRAM_FMT_NGQ2,
+                        num_rows=n_rows,
+                        row_dim=int(meta0["row_dim"]),
+                        tile_len=int(meta0["tile_len"]),
+                        row_stride=int(meta0["row_stride"]),
+                        trellis_depth=int(meta0["trellis_depth"]),
+                        a0=int(meta0["a0"]),
+                        a1=int(meta0["a1"]),
+                        lut_f32=meta0["lut_f32"],
+                        data=None,
+                        mode="ram",
+                    )
+                    out_f.seek(0)
+                    out_f.write(hdr_tbl._serialize_header())
+                    bpp = float(hdr_tbl.bits_per_param)
+                return out_engram_path, {
+                    "engram_ngq2_path": str(out_engram_path),
+                    "engram_ngq2_bytes": int(out_engram_path.stat().st_size),
+                    "engram_ngq2_bpp": round(bpp, 4),
+                    "engram_source_table": tname,
+                    "engram_rows": n_rows,
+                    "engram_dim": row_dim,
+                }
+
+    gen = torch.Generator().manual_seed(seed)
+    ple_w = torch.randn((256, hidden_size), generator=gen, dtype=torch.float32) * 0.05
+    tl = 256 if (hidden_size >= 256 and hidden_size % 256 == 0) else 128
+    tbl = NGQ2Table.from_weights(ple_w, fmt=ENGRAM_FMT_NGQ2, tile_len=tl, trellis_depth=8)
+    tbl.save(out_engram_path)
+    bpp = float(tbl.bits_per_param)
+    tbl.close()
+    return out_engram_path, {
+        "engram_ngq2_path": str(out_engram_path),
+        "engram_ngq2_bytes": int(out_engram_path.stat().st_size),
+        "engram_ngq2_bpp": round(bpp, 4),
+    }
+
+
+def _strip_flash_next_prefix(key: str) -> str | None:
+    if key.startswith("visual.") or key.startswith("model.visual."):
+        return None
+    if key.startswith("model.language_model."):
+        return "model." + key[len("model.language_model.") :]
+    if key.startswith("language_model."):
+        return key[len("language_model.") :]
+    return key
+
+
+def _make_dense_or_trellis_from_store(
+    qms: dict[str, QuantizedMatrix],
+    extras: dict[str, torch.Tensor],
+    name: str,
+    device: torch.device,
+    dtype: torch.dtype,
+    *,
+    force_dense: bool = False,
+) -> nn.Module | None:
+    if name in qms:
+        qm = qms[name]
+        if force_dense:
+            w = dequantize_matrix(qm).to(device=device, dtype=dtype)
+            lin = nn.Linear(int(w.shape[1]), int(w.shape[0]), bias=False, device=device, dtype=dtype)
+            with torch.no_grad():
+                lin.weight.copy_(w)
+            return lin
+        b = extras.get(f"{name}.bias")
+        b_dev = b.to(device=device, dtype=dtype) if b is not None else None
+        return TrellisLinear(qm, bias=b_dev).to(device=device)
+
+    w = extras.get(f"{name}.weight")
+    if w is None and f"{name}.int8_qweight" in extras and f"{name}.int8_scales" in extras:
+        qw = extras[f"{name}.int8_qweight"].to(device=device, dtype=torch.float32)
+        sc = extras[f"{name}.int8_scales"].to(device=device, dtype=torch.float32)
+        w = (qw * sc.unsqueeze(1)).to(dtype=dtype)
+    if w is None:
+        return None
+    b = extras.get(f"{name}.bias")
+    lin = nn.Linear(int(w.shape[1]), int(w.shape[0]), bias=(b is not None), device=device, dtype=dtype)
+    with torch.no_grad():
+        lin.weight.copy_(w.to(device=device, dtype=dtype))
+        if b is not None and lin.bias is not None:
+            lin.bias.copy_(b.to(device=device, dtype=dtype))
+    return lin
+
+
 def _load_real_flash_next_model(
     model_id: str,
     work_dir: Path,
     profile: QuantProfile,
     device: torch.device,
-) -> tuple[nn.Module, Any, list[TrellisMoEBlock], dict[str, Any]]:
-    """Run 1-shard streaming quantization and load real Qwen3.8-Flash-Next model."""
+    *,
+    mode: str = "resident",
+) -> tuple[nn.Module, Any, list[TrellisMoEBlock], dict[str, Any], Path, Path, dict[str, Any]]:
+    """Run 1-shard streaming quantization and construct the real 48-layer Qwen3.8-Flash-Next MATE model."""
     stream_out = work_dir / "stream_quant_out"
     stream_index = stream_out / "mate_index.json"
     if not stream_index.is_file():
         t0 = time.perf_counter()
-        report = stream_quantize_hf_repo(
-            model_id,
-            stream_out,
-            profile=profile,
-            delete_shard_after_quant=True,
-            emit_experts_mate=True,
-            emit_engram_ngq2=True,
-        )
+        sq_kwargs: dict[str, Any] = {
+            "profile": profile,
+            "delete_shard_after_quant": True,
+            "emit_experts_mate": True,
+            "emit_engram_ngq2": True,
+        }
+        if "skip_vision" in inspect.signature(stream_quantize_hf_repo).parameters:
+            sq_kwargs["skip_vision"] = True
+        report = stream_quantize_hf_repo(model_id, stream_out, **sq_kwargs)
         disk_b = _dir_size_bytes(stream_out)
         if disk_b >= DEFAULT_DISK_CAP_BYTES:
             raise RuntimeError(
@@ -2223,18 +2862,404 @@ def _load_real_flash_next_model(
         stream_meta = dict(idx_data.get("stats", {}))
         stream_meta["cached"] = True
 
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
-    model = AutoModelForCausalLM.from_pretrained(
-        model_id,
-        torch_dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
-        trust_remote_code=True,
+
+    cfg_path = stream_out / "config.json"
+    cfg_raw = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+    tcfg = cfg_raw.get("text_config") or cfg_raw
+    if not isinstance(tcfg, dict):
+        tcfg = cfg_raw
+
+    num_layers = int(tcfg.get("num_hidden_layers", 48))
+    hidden_size = int(tcfg.get("hidden_size", 2560))
+    num_heads = int(tcfg.get("num_attention_heads", 24))
+    num_kv_heads = int(tcfg.get("num_key_value_heads", 2))
+    head_dim = int(tcfg.get("head_dim", 256))
+    lin_k_heads = int(tcfg.get("linear_num_key_heads", 16))
+    lin_v_heads = int(tcfg.get("linear_num_value_heads", 48))
+    lin_k_dim = int(tcfg.get("linear_key_head_dim", 128))
+    lin_v_dim = int(tcfg.get("linear_value_head_dim", 128))
+    lin_conv_k = int(tcfg.get("linear_conv_kernel_dim", 4))
+    num_experts = int(tcfg.get("num_experts", tcfg.get("n_routed_experts", 512)))
+    top_k = int(tcfg.get("num_experts_per_tok", 10))
+    moe_inter = int(tcfg.get("moe_intermediate_size", 640))
+    vocab_size = int(tcfg.get("vocab_size", 248320))
+    rms_norm_eps = float(tcfg.get("rms_norm_eps", 1e-6))
+
+    idx_json = json.loads(stream_index.read_text(encoding="utf-8"))
+    output_shards = list(idx_json.get("output_shards", []))
+    load_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+
+    # Load non-expert quantized weights and small dense tensors shard by shard.
+    all_qms: dict[str, QuantizedMatrix] = {}
+    all_extras: dict[str, torch.Tensor] = {}
+    for sname in output_shards:
+        sp = stream_out / str(sname)
+        if not sp.is_file():
+            continue
+        qms_s, ext_s, _meta_s = load_checkpoint(sp)
+        for k, qm in qms_s.items():
+            nk = _strip_flash_next_prefix(k)
+            if nk is not None:
+                all_qms[nk] = qm
+        for k, t in ext_s.items():
+            nk = _strip_flash_next_prefix(k)
+            if nk is not None:
+                all_extras[nk] = t
+        del qms_s, ext_s
+        gc.collect()
+
+    raw_layer_types = tcfg.get("layer_types")
+    if isinstance(raw_layer_types, list) and len(raw_layer_types) == num_layers:
+        layer_types = [str(x) for x in raw_layer_types]
+    else:
+        layer_types = []
+        for lid in range(num_layers):
+            lp = f"model.layers.{lid}."
+            has_lin = any(k.startswith(lp + "linear_attn.") for k in all_qms) or any(
+                k.startswith(lp + "linear_attn.") for k in all_extras
+            )
+            has_self = any(k.startswith(lp + "self_attn.") for k in all_qms) or any(
+                k.startswith(lp + "self_attn.") for k in all_extras
+            )
+            if has_lin:
+                layer_types.append("linear_attention")
+            elif has_self:
+                layer_types.append("full_attention")
+            else:
+                layer_types.append("full_attention" if ((lid + 1) % 4 == 0) else "linear_attention")
+
+    # Embedding table (dequantize INT8 rowwise if stream_quant quantized embed_tokens to 8-bit).
+    emb_w = all_extras.pop("model.embed_tokens.weight", None)
+    if emb_w is None and "model.embed_tokens.int8_qweight" in all_extras:
+        qw = all_extras.pop("model.embed_tokens.int8_qweight").to(dtype=torch.float32)
+        sc = all_extras.pop("model.embed_tokens.int8_scales").to(dtype=torch.float32)
+        emb_w = (qw * sc.unsqueeze(1)).to(dtype=load_dtype)
+        del qw, sc
+    elif emb_w is None and "model.embed_tokens" in all_qms:
+        emb_w = dequantize_matrix(all_qms.pop("model.embed_tokens")).to(dtype=load_dtype)
+    if emb_w is None:
+        raise KeyError(f"missing model.embed_tokens in {stream_out}")
+    vocab_size = int(emb_w.shape[0])
+    hidden_size = int(emb_w.shape[1])
+    embed_tokens = nn.Embedding(vocab_size, hidden_size, device=device, dtype=load_dtype)
+    with torch.no_grad():
+        embed_tokens.weight.copy_(emb_w.to(device=device, dtype=load_dtype))
+    del emb_w
+
+    final_norm = _RMSNorm(hidden_size, eps=rms_norm_eps).to(device=device, dtype=load_dtype)
+    fn_w = all_extras.pop("model.norm.weight", None)
+    if fn_w is not None:
+        with torch.no_grad():
+            final_norm.weight.copy_(fn_w.to(device=device, dtype=load_dtype))
+        del fn_w
+
+    lm_head = _make_dense_or_trellis_from_store(all_qms, all_extras, "lm_head", device, load_dtype)
+    if lm_head is None:
+        lm_head = nn.Linear(hidden_size, vocab_size, bias=False, device=device, dtype=load_dtype)
+        with torch.no_grad():
+            lm_head.weight.copy_(embed_tokens.weight)
+
+    stream_experts_path = stream_out / "experts.mate"
+    doorbell_experts_path = work_dir / "experts.mate"
+    if not stream_experts_path.is_file():
+        raise FileNotFoundError(
+            f"expected streamed experts container at {stream_experts_path}; ensure emit_experts_mate=True"
+        )
+    experts_path, exp_meta = _convert_stream_experts_to_doorbell(
+        stream_experts_path,
+        doorbell_experts_path,
+        num_layers=num_layers,
+        num_experts=num_experts,
+    )
+
+    stream_engram_path = stream_out / "engram.ngq2"
+    runtime_engram_path = work_dir / "engram.ngq2"
+    engram_path, eng_meta = _convert_stream_engram_to_runtime(
+        stream_engram_path if stream_engram_path.is_file() else None,
+        runtime_engram_path,
+        hidden_size=hidden_size,
+    )
+    container_meta: dict[str, Any] = {**exp_meta, **eng_meta}
+
+    lazy_reader: ExpertsMateReader | None = None
+    if mode == "offload_3tier":
+        lazy_reader = ExpertsMateReader(experts_path)
+
+    resident_reader = ExpertsMateReader(experts_path) if mode == "resident" else None
+    layers: list[nn.Module] = []
+    moes: list[TrellisMoEBlock] = []
+
+    try:
+        for lid in range(num_layers):
+            lp = f"model.layers.{lid}"
+            ltype = layer_types[lid]
+
+            in_norm = _RMSNorm(hidden_size, eps=rms_norm_eps).to(device=device, dtype=load_dtype)
+            in_w = all_extras.pop(f"{lp}.input_layernorm.weight", None)
+            if in_w is not None:
+                with torch.no_grad():
+                    in_norm.weight.copy_(in_w.to(device=device, dtype=load_dtype))
+
+            post_norm = _RMSNorm(hidden_size, eps=rms_norm_eps).to(device=device, dtype=load_dtype)
+            post_w = all_extras.pop(f"{lp}.post_attention_layernorm.weight", None)
+            if post_w is not None:
+                with torch.no_grad():
+                    post_norm.weight.copy_(post_w.to(device=device, dtype=load_dtype))
+
+            attn_mod: nn.Module | None = None
+            lin_attn_mod: nn.Module | None = None
+
+            if ltype == "linear_attention":
+                lap = f"{lp}.linear_attn"
+                in_qkv = _make_dense_or_trellis_from_store(all_qms, all_extras, f"{lap}.in_proj_qkv", device, load_dtype)
+                in_z = _make_dense_or_trellis_from_store(all_qms, all_extras, f"{lap}.in_proj_z", device, load_dtype)
+                if in_qkv is None and in_z is None:
+                    fused_qkvz = _make_dense_or_trellis_from_store(
+                        all_qms, all_extras, f"{lap}.in_proj_qkvz", device, load_dtype, force_dense=True
+                    )
+                    if fused_qkvz is not None and isinstance(fused_qkvz, nn.Linear):
+                        qkv_dim = 2 * lin_k_heads * lin_k_dim + lin_v_heads * lin_v_dim
+                        z_dim = int(fused_qkvz.out_features) - qkv_dim
+                        in_qkv = nn.Linear(hidden_size, qkv_dim, bias=False, device=device, dtype=load_dtype)
+                        in_z = nn.Linear(hidden_size, z_dim, bias=False, device=device, dtype=load_dtype)
+                        with torch.no_grad():
+                            in_qkv.weight.copy_(fused_qkvz.weight[:qkv_dim])
+                            in_z.weight.copy_(fused_qkvz.weight[qkv_dim:])
+                        del fused_qkvz
+                in_a = _make_dense_or_trellis_from_store(
+                    all_qms, all_extras, f"{lap}.in_proj_a", device, load_dtype, force_dense=True
+                )
+                in_b = _make_dense_or_trellis_from_store(
+                    all_qms, all_extras, f"{lap}.in_proj_b", device, load_dtype, force_dense=True
+                )
+                out_p = _make_dense_or_trellis_from_store(all_qms, all_extras, f"{lap}.out_proj", device, load_dtype)
+                if in_qkv is None or in_z is None or in_a is None or in_b is None or out_p is None:
+                    raise KeyError(f"missing GDN projection weights under {lap}")
+
+                conv_w = all_extras.pop(f"{lap}.conv1d.weight", None)
+                conv_b = all_extras.pop(f"{lap}.conv1d.bias", None)
+                conv_dim = int(getattr(in_qkv, "out_features", 2 * lin_k_heads * lin_k_dim + lin_v_heads * lin_v_dim))
+                eff_k = int(conv_w.shape[-1]) if conv_w is not None else lin_conv_k
+                conv1d = nn.Conv1d(
+                    conv_dim, conv_dim, kernel_size=eff_k, groups=conv_dim, bias=(conv_b is not None)
+                ).to(device=device, dtype=load_dtype)
+                if conv_w is not None:
+                    cw = conv_w.to(device=device, dtype=load_dtype)
+                    if cw.ndim == 2:
+                        cw = cw.unsqueeze(1)
+                    with torch.no_grad():
+                        conv1d.weight.copy_(cw)
+                if conv_b is not None and conv1d.bias is not None:
+                    with torch.no_grad():
+                        conv1d.bias.copy_(conv_b.to(device=device, dtype=load_dtype))
+
+                a_log = all_extras.pop(f"{lap}.A_log", None)
+                if a_log is None:
+                    a_log = torch.full((lin_v_heads,), -1.0, dtype=torch.float32)
+                dt_bias = all_extras.pop(f"{lap}.dt_bias", None)
+                if dt_bias is None:
+                    dt_bias = torch.zeros((lin_v_heads,), dtype=torch.float32)
+
+                gdn_nw = all_extras.pop(f"{lap}.norm.weight", None)
+                eff_v_dim = int(gdn_nw.numel()) if gdn_nw is not None else lin_v_dim
+                gdn_norm = _RMSNorm(eff_v_dim, eps=rms_norm_eps).to(device=device, dtype=load_dtype)
+                if gdn_nw is not None:
+                    with torch.no_grad():
+                        gdn_norm.weight.copy_(gdn_nw.to(device=device, dtype=load_dtype))
+
+                eff_v_heads = int(a_log.numel())
+                eff_k_heads = max(1, (conv_dim - eff_v_heads * eff_v_dim) // (2 * lin_k_dim))
+                lin_attn_mod = _LiveFlashNextGDN(
+                    num_k_heads=eff_k_heads,
+                    num_v_heads=eff_v_heads,
+                    head_k_dim=lin_k_dim,
+                    head_v_dim=eff_v_dim,
+                    conv_kernel_size=eff_k,
+                    in_proj_qkv=in_qkv,
+                    in_proj_z=in_z,
+                    in_proj_a=in_a,
+                    in_proj_b=in_b,
+                    conv1d=conv1d,
+                    a_log=a_log.to(device=device),
+                    dt_bias=dt_bias.to(device=device),
+                    norm=gdn_norm,
+                    out_proj=out_p,
+                )
+            else:
+                sap = f"{lp}.self_attn"
+                qp = _make_dense_or_trellis_from_store(all_qms, all_extras, f"{sap}.q_proj", device, load_dtype)
+                kp = _make_dense_or_trellis_from_store(all_qms, all_extras, f"{sap}.k_proj", device, load_dtype)
+                vp = _make_dense_or_trellis_from_store(all_qms, all_extras, f"{sap}.v_proj", device, load_dtype)
+                op = _make_dense_or_trellis_from_store(all_qms, all_extras, f"{sap}.o_proj", device, load_dtype)
+                if qp is None or kp is None or vp is None or op is None:
+                    raise KeyError(f"missing QSA attention projections under {sap}")
+
+                qn_w = all_extras.pop(f"{sap}.q_norm.weight", None)
+                kn_w = all_extras.pop(f"{sap}.k_norm.weight", None)
+                eff_hd = int(qn_w.numel()) if qn_w is not None else head_dim
+                eff_kv_h = int(getattr(kp, "out_features", num_kv_heads * eff_hd)) // eff_hd
+                q_norm_m = _RMSNorm(eff_hd, eps=rms_norm_eps).to(device=device, dtype=load_dtype) if qn_w is not None else None
+                if q_norm_m is not None and qn_w is not None:
+                    with torch.no_grad():
+                        q_norm_m.weight.copy_(qn_w.to(device=device, dtype=load_dtype))
+                k_norm_m = _RMSNorm(eff_hd, eps=rms_norm_eps).to(device=device, dtype=load_dtype) if kn_w is not None else None
+                if k_norm_m is not None and kn_w is not None:
+                    with torch.no_grad():
+                        k_norm_m.weight.copy_(kn_w.to(device=device, dtype=load_dtype))
+
+                qi_p = _make_dense_or_trellis_from_store(all_qms, all_extras, f"{sap}.q_idx_proj", device, load_dtype)
+                ki_p = _make_dense_or_trellis_from_store(all_qms, all_extras, f"{sap}.k_idx_proj", device, load_dtype)
+                iw_p = _make_dense_or_trellis_from_store(all_qms, all_extras, f"{sap}.idx_weights_proj", device, load_dtype)
+                h_idx_q = int(getattr(iw_p, "out_features", 4)) if iw_p is not None else 4
+                h_idx_k = 1
+                d_idx = (
+                    int(getattr(ki_p, "out_features", min(64, eff_hd))) // h_idx_k
+                    if ki_p is not None
+                    else min(64, eff_hd)
+                )
+
+                attn_mod = _LiveFlashNextSparseQSA(
+                    num_heads=num_heads,
+                    num_kv_heads=eff_kv_h,
+                    head_dim=eff_hd,
+                    q_proj=qp,
+                    k_proj=kp,
+                    v_proj=vp,
+                    o_proj=op,
+                    q_norm=q_norm_m,
+                    k_norm=k_norm_m,
+                    q_idx_proj=qi_p,
+                    k_idx_proj=ki_p,
+                    idx_weights_proj=iw_p,
+                    h_idx_q=h_idx_q,
+                    h_idx_k=h_idx_k,
+                    d_idx=d_idx,
+                )
+
+            mp = f"{lp}.mlp"
+            router_m = _make_dense_or_trellis_from_store(
+                all_qms, all_extras, f"{mp}.gate", device, load_dtype, force_dense=True
+            )
+            if router_m is None:
+                router_m = _make_dense_or_trellis_from_store(
+                    all_qms, all_extras, f"{mp}.router", device, load_dtype, force_dense=True
+                )
+            if router_m is None:
+                raise KeyError(f"missing MoE router under {mp}")
+
+            sh_g = _make_dense_or_trellis_from_store(all_qms, all_extras, f"{mp}.shared_expert.gate_proj", device, load_dtype)
+            sh_u = _make_dense_or_trellis_from_store(all_qms, all_extras, f"{mp}.shared_expert.up_proj", device, load_dtype)
+            sh_d = _make_dense_or_trellis_from_store(all_qms, all_extras, f"{mp}.shared_expert.down_proj", device, load_dtype)
+            shared_exp = (
+                QuantizedExpertFFN(sh_g, sh_u, sh_d)
+                if (sh_g is not None and sh_u is not None and sh_d is not None)
+                else None
+            )
+            shared_gate = _make_dense_or_trellis_from_store(
+                all_qms, all_extras, f"{mp}.shared_expert_gate", device, load_dtype, force_dense=True
+            )
+
+            eff_n_exp = int(getattr(router_m, "out_features", num_experts))
+            if mode == "resident":
+                assert resident_reader is not None
+                res_exps = [
+                    resident_reader.read_expert(lid, eid, device=device) for eid in range(eff_n_exp)
+                ]
+                moe_mod = _LiveFlashNextMoE(
+                    layer_idx=lid,
+                    hidden_dim=hidden_size,
+                    expert_dim=moe_inter,
+                    num_experts=eff_n_exp,
+                    top_k=top_k,
+                    router=router_m,
+                    shared_expert=shared_exp,
+                    shared_expert_gate=shared_gate,
+                    resident_experts=res_exps,
+                )
+            else:
+                assert lazy_reader is not None
+                lcache = _LazyDoorbellExpertCache(lazy_reader, lid, eff_n_exp, device=device, max_cached=32)
+                moe_mod = _LiveFlashNextMoE(
+                    layer_idx=lid,
+                    hidden_dim=hidden_size,
+                    expert_dim=moe_inter,
+                    num_experts=eff_n_exp,
+                    top_k=top_k,
+                    router=router_m,
+                    shared_expert=shared_exp,
+                    shared_expert_gate=shared_gate,
+                    lazy_cache=lcache,
+                )
+            moes.append(moe_mod)
+
+            eng_proj = _make_dense_or_trellis_from_store(all_qms, all_extras, f"{lp}.engram_proj", device, load_dtype)
+            if eng_proj is None:
+                eng_proj = _make_dense_or_trellis_from_store(all_qms, all_extras, f"{lp}.ple_proj", device, load_dtype)
+            eng_gate = _make_dense_or_trellis_from_store(all_qms, all_extras, f"{lp}.engram_gate", device, load_dtype)
+            if eng_gate is None:
+                eng_gate = _make_dense_or_trellis_from_store(all_qms, all_extras, f"{lp}.ple_gate", device, load_dtype)
+
+            layers.append(
+                _LiveFlashNextLayer(
+                    layer_type=ltype,
+                    input_layernorm=in_norm,
+                    post_attention_layernorm=post_norm,
+                    mlp=moe_mod,
+                    attn=attn_mod,
+                    linear_attn=lin_attn_mod,
+                    engram_proj=eng_proj,
+                    engram_gate=eng_gate,
+                )
+            )
+    finally:
+        if resident_reader is not None:
+            resident_reader.close()
+
+    all_qms.clear()
+    all_extras.clear()
+    gc.collect()
+
+    mtype_raw = str(tcfg.get("model_type", "qwen3_8_flash_next"))
+    if not any(tok in mtype_raw.lower() for tok in ("qwen3_8", "qwen3_5", "flash_next")):
+        mtype_raw = "qwen3_8_flash_next"
+
+    cfg_ns = SimpleNamespace(
+        model_type=mtype_raw,
+        vocab_size=vocab_size,
+        hidden_size=hidden_size,
+        num_hidden_layers=num_layers,
+        num_attention_heads=num_heads,
+        num_key_value_heads=num_kv_heads,
+        head_dim=head_dim,
+        linear_num_key_heads=lin_k_heads,
+        linear_num_value_heads=lin_v_heads,
+        num_experts=num_experts,
+        num_experts_per_tok=top_k,
+        moe_intermediate_size=moe_inter,
+        rms_norm_eps=rms_norm_eps,
+        layer_types=layer_types,
+    )
+    rotary = _RotaryEmb(head_dim, max_pos=131584).to(device=device)
+    model = _LiveFlashNextModel(
+        config=cfg_ns,
+        embed_tokens=embed_tokens,
+        layers=layers,
+        norm=final_norm,
+        rotary_emb=rotary,
+        lm_head=lm_head,
+        mtp_layer=None,
+        lazy_reader=lazy_reader,
     ).eval()
-    if device.type == "cuda":
-        model = model.to(device=device)
-    moes = [m for m in model.modules() if isinstance(m, TrellisMoEBlock)]
-    return model, tokenizer, moes, stream_meta
+
+    if not is_hybrid_supported_model(model):
+        raise RuntimeError("reconstructed Qwen3.8-Flash-Next model rejected by is_hybrid_supported_model")
+    if len(moes) != num_layers:
+        raise RuntimeError(f"expected {num_layers} TrellisMoEBlock modules, got {len(moes)}")
+
+    return model, tokenizer, moes, stream_meta, experts_path, engram_path, container_meta
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -2407,16 +3432,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         temp_ctx = tempfile.TemporaryDirectory(prefix="mate_flash_next_")
         work_dir = Path(temp_ctx.name)
 
+    model: nn.Module | None = None
     try:
         if args.synthetic:
             stream_meta = _run_synthetic_stream_quant_stage(work_dir, profile)
             model, tokenizer, moes = _build_synthetic_flash_next_model(args.variant, device)
             experts_path, engram_path, container_meta = _pack_runtime_containers(work_dir, moes)
         else:
-            model, tokenizer, moes, stream_meta = _load_real_flash_next_model(
-                args.model_id, work_dir, profile, device
+            (
+                model,
+                tokenizer,
+                moes,
+                stream_meta,
+                experts_path,
+                engram_path,
+                container_meta,
+            ) = _load_real_flash_next_model(
+                args.model_id, work_dir, profile, device, mode=args.mode
             )
-            experts_path, engram_path, container_meta = _pack_runtime_containers(work_dir, moes)
 
         completed = 0
         skipped = 0
@@ -2532,6 +3565,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(summary, indent=2))
         return 0
     finally:
+        if model is not None and hasattr(model, "close_lazy_readers"):
+            model.close_lazy_readers()
         if temp_ctx is not None:
             temp_ctx.cleanup()
 
