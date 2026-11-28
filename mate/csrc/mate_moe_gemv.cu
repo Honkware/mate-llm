@@ -1231,6 +1231,295 @@ __device__ __forceinline__ int32_t moe_b4_state_lut_dot8(
     return ia;
 }
 
+// Per-job DP4A trellis GEMV inner loop shared by uniform and single-pass mixed-bit kernels.
+template <int SUBSPACE_DIM, int BITS, int LUT_MODE, bool IS_GATE_UP>
+__device__ __forceinline__ void moe_gemv_m1_dp4a_run_job(
+    const int8_t* __restrict__ x_i8,
+    const void* __restrict__ x_scales,
+    const uint32_t* __restrict__ w_packed,
+    const void* __restrict__ w_scales,
+    const uint16_t* __restrict__ pair_smem,
+    const uint8_t* __restrict__ state_smem,
+    const float* __restrict__ sh_lut64,
+    float* __restrict__ out_f32,
+    int job_idx,
+    int slot,
+    int top_k,
+    int out_features,
+    int padded_in,
+    int n_groups,
+    int trellis_depth,
+    uint32_t a0,
+    uint32_t a1,
+    uint32_t ih4_mult,
+    bool is_ih4,
+    float w_scale_mul,
+    int64_t packed_slot_stride,
+    int64_t scale_slot_stride,
+    bool x_sc_f16,
+    bool w_sc_f16,
+    int lane,
+    int p_init,
+    int p_stride,
+    int n_row_blocks) {
+    constexpr int TILE_ROWS = 256 / SUBSPACE_DIM;
+    constexpr int LANES_PER_ROW = SUBSPACE_DIM / 8;
+    constexpr int WORDS_PER_TILE = 8 * BITS;
+    constexpr int TOTAL_BITS = 256 * BITS;
+    constexpr int SUBSPACE_U2 = SUBSPACE_DIM >> 3;
+
+    const int m_bits = trellis_depth - BITS;
+    const uint32_t depth_bits = static_cast<uint32_t>(trellis_depth);
+    const uint32_t idx_bits = static_cast<uint32_t>(trellis_depth + BITS);
+    const uint32_t u_mask = (1u << trellis_depth) - 1u;
+
+    int bit_pos0 = lane * (8 * BITS) - m_bits;
+    if (bit_pos0 < 0) bit_pos0 += TOTAL_BITS;
+    const int w0_idx = bit_pos0 >> 5;
+    const int w1_idx = (w0_idx + 1 < WORDS_PER_TILE) ? (w0_idx + 1) : 0;
+    const int w2_idx = (w1_idx + 1 < WORDS_PER_TILE) ? (w1_idx + 1) : 0;
+    const uint32_t b_off = static_cast<uint32_t>(bit_pos0 & 31);
+    const int prev_lane = (lane - 1) & 31;
+    const uint32_t shift_q6 = 24u - static_cast<uint32_t>(m_bits);
+    const uint32_t shift_q7 = 28u - static_cast<uint32_t>(m_bits);
+
+    // 4-tile coalesced indices for BITS == 3 (WORDS_PER_TILE == 24).
+    const int t1_0 = 24 + w0_idx;
+    const int t1_1 = 24 + w1_idx;
+    const int t2_0 = 16 + w0_idx;
+    const int t2_1 = 16 + w1_idx;
+    const int t3_0 = 8 + w0_idx;
+    const int t3_1 = 8 + w1_idx;
+
+    const int rr_lane = lane / LANES_PER_ROW;
+    const int x_u2_off = lane & (LANES_PER_ROW - 1);
+
+    const int x_row_idx = IS_GATE_UP ? (job_idx / top_k) : job_idx;
+    const uint2* x_row_u2 =
+        reinterpret_cast<const uint2*>(x_i8 + static_cast<int64_t>(x_row_idx) * padded_in) +
+        x_u2_off;
+    const int64_t x_sc_base = static_cast<int64_t>(x_row_idx) * n_groups;
+
+    const uint32_t* __restrict__ slot_packed =
+        w_packed + static_cast<int64_t>(slot) * packed_slot_stride;
+    const int64_t slot_sc_base = static_cast<int64_t>(slot) * scale_slot_stride;
+
+    for (int p = p_init; p < n_row_blocks; p += p_stride) {
+        const int64_t p_tile_base = static_cast<int64_t>(p) * n_groups;
+        float acc = 0.0f;
+        int g = 0;
+
+        if constexpr (LUT_MODE == 0 && BITS == 2) {
+            // 2-tile coalesced 128B load: lanes 0..15 load tile g, lanes 16..31 load tile g+1.
+            for (; g + 1 < n_groups; g += 2) {
+                const uint32_t* tile_ptr = slot_packed + (p_tile_base + g) * 16;
+                if (g + 2 < n_groups && lane == 0) {
+                    moe_prefetch_l2(tile_ptr + 32);
+                }
+                const uint32_t tw = moe_ldg_weight_u32(tile_ptr + lane);
+                {
+                    const uint32_t w0 = __shfl_sync(0xFFFFFFFFu, tw, w0_idx);
+                    const uint32_t w1 = __shfl_sync(0xFFFFFFFFu, tw, w1_idx);
+                    const uint32_t win = moe_funnelshift_r(w0, w1, b_off);
+                    const uint2 xv = moe_load_act_u2(x_row_u2 + static_cast<int64_t>(g) * SUBSPACE_U2);
+                    const int32_t ia = moe_pair_lut_dot8<2>(win, xv, idx_bits, pair_smem);
+                    const float ws = moe_load_scale(w_scales, slot_sc_base + p_tile_base + g, w_sc_f16);
+                    const float xs = moe_load_act_scale(x_scales, x_sc_base + g, x_sc_f16);
+                    acc = fmaf(static_cast<float>(ia), (ws * w_scale_mul) * xs, acc);
+                }
+                {
+                    const uint32_t w0 = __shfl_sync(0xFFFFFFFFu, tw, 16 + w0_idx);
+                    const uint32_t w1 = __shfl_sync(0xFFFFFFFFu, tw, 16 + w1_idx);
+                    const uint32_t win = moe_funnelshift_r(w0, w1, b_off);
+                    const uint2 xv = moe_load_act_u2(x_row_u2 + static_cast<int64_t>(g + 1) * SUBSPACE_U2);
+                    const int32_t ia = moe_pair_lut_dot8<2>(win, xv, idx_bits, pair_smem);
+                    const float ws = moe_load_scale(w_scales, slot_sc_base + p_tile_base + g + 1, w_sc_f16);
+                    const float xs = moe_load_act_scale(x_scales, x_sc_base + g + 1, x_sc_f16);
+                    acc = fmaf(static_cast<float>(ia), (ws * w_scale_mul) * xs, acc);
+                }
+            }
+        } else if constexpr (LUT_MODE == 0 && BITS == 3) {
+            // 4-tile coalesced 3x128B load (96 words = 3 full warp transactions).
+            for (; g + 3 < n_groups; g += 4) {
+                const uint32_t* tile_ptr = slot_packed + (p_tile_base + g) * 24;
+                if (g + 4 < n_groups && lane == 0) {
+                    moe_prefetch_l2(tile_ptr + 96);
+                }
+                const uint32_t tw0 = moe_ldg_weight_u32(tile_ptr + lane);
+                const uint32_t tw1 = moe_ldg_weight_u32(tile_ptr + 32 + lane);
+                const uint32_t tw2 = moe_ldg_weight_u32(tile_ptr + 64 + lane);
+
+                // Tile 0: tw0[0..23]
+                {
+                    const uint32_t win = moe_funnelshift_r(
+                        __shfl_sync(0xFFFFFFFFu, tw0, w0_idx),
+                        __shfl_sync(0xFFFFFFFFu, tw0, w1_idx),
+                        b_off);
+                    const uint2 xv = moe_load_act_u2(x_row_u2 + static_cast<int64_t>(g) * SUBSPACE_U2);
+                    const int32_t ia = moe_pair_lut_dot8<3>(win, xv, idx_bits, pair_smem);
+                    const float ws = moe_load_scale(w_scales, slot_sc_base + p_tile_base + g, w_sc_f16);
+                    const float xs = moe_load_act_scale(x_scales, x_sc_base + g, x_sc_f16);
+                    acc = fmaf(static_cast<float>(ia), (ws * w_scale_mul) * xs, acc);
+                }
+                // Tile 1: tw0[24..31] + tw1[0..15]
+                {
+                    const uint32_t a0l = __shfl_sync(0xFFFFFFFFu, tw0, t1_0 & 31);
+                    const uint32_t a0h = __shfl_sync(0xFFFFFFFFu, tw1, t1_0 & 31);
+                    const uint32_t a1l = __shfl_sync(0xFFFFFFFFu, tw0, t1_1 & 31);
+                    const uint32_t a1h = __shfl_sync(0xFFFFFFFFu, tw1, t1_1 & 31);
+                    const uint32_t win = moe_funnelshift_r(
+                        (t1_0 < 32) ? a0l : a0h,
+                        (t1_1 < 32) ? a1l : a1h,
+                        b_off);
+                    const uint2 xv = moe_load_act_u2(x_row_u2 + static_cast<int64_t>(g + 1) * SUBSPACE_U2);
+                    const int32_t ia = moe_pair_lut_dot8<3>(win, xv, idx_bits, pair_smem);
+                    const float ws = moe_load_scale(w_scales, slot_sc_base + p_tile_base + g + 1, w_sc_f16);
+                    const float xs = moe_load_act_scale(x_scales, x_sc_base + g + 1, x_sc_f16);
+                    acc = fmaf(static_cast<float>(ia), (ws * w_scale_mul) * xs, acc);
+                }
+                // Tile 2: tw1[16..31] + tw2[0..7]
+                {
+                    const uint32_t a0l = __shfl_sync(0xFFFFFFFFu, tw1, t2_0 & 31);
+                    const uint32_t a0h = __shfl_sync(0xFFFFFFFFu, tw2, t2_0 & 31);
+                    const uint32_t a1l = __shfl_sync(0xFFFFFFFFu, tw1, t2_1 & 31);
+                    const uint32_t a1h = __shfl_sync(0xFFFFFFFFu, tw2, t2_1 & 31);
+                    const uint32_t win = moe_funnelshift_r(
+                        (t2_0 < 32) ? a0l : a0h,
+                        (t2_1 < 32) ? a1l : a1h,
+                        b_off);
+                    const uint2 xv = moe_load_act_u2(x_row_u2 + static_cast<int64_t>(g + 2) * SUBSPACE_U2);
+                    const int32_t ia = moe_pair_lut_dot8<3>(win, xv, idx_bits, pair_smem);
+                    const float ws = moe_load_scale(w_scales, slot_sc_base + p_tile_base + g + 2, w_sc_f16);
+                    const float xs = moe_load_act_scale(x_scales, x_sc_base + g + 2, x_sc_f16);
+                    acc = fmaf(static_cast<float>(ia), (ws * w_scale_mul) * xs, acc);
+                }
+                // Tile 3: tw2[8..31]
+                {
+                    const uint32_t win = moe_funnelshift_r(
+                        __shfl_sync(0xFFFFFFFFu, tw2, t3_0),
+                        __shfl_sync(0xFFFFFFFFu, tw2, t3_1),
+                        b_off);
+                    const uint2 xv = moe_load_act_u2(x_row_u2 + static_cast<int64_t>(g + 3) * SUBSPACE_U2);
+                    const int32_t ia = moe_pair_lut_dot8<3>(win, xv, idx_bits, pair_smem);
+                    const float ws = moe_load_scale(w_scales, slot_sc_base + p_tile_base + g + 3, w_sc_f16);
+                    const float xs = moe_load_act_scale(x_scales, x_sc_base + g + 3, x_sc_f16);
+                    acc = fmaf(static_cast<float>(ia), (ws * w_scale_mul) * xs, acc);
+                }
+            }
+        } else if constexpr (LUT_MODE == 1 && BITS == 4) {
+            // 100% warp-coalesced 128B per tile with register double-buffering + L2 prefetch.
+            if (n_groups > 0) {
+                uint32_t cur_w = moe_ldg_weight_u32(slot_packed + p_tile_base * 32 + lane);
+                for (; g < n_groups; ++g) {
+                    uint32_t next_w = 0u;
+                    if (g + 1 < n_groups) {
+                        const uint32_t* next_ptr = slot_packed + (p_tile_base + g + 1) * 32;
+                        next_w = moe_ldg_weight_u32(next_ptr + lane);
+                        if (g + 2 < n_groups && lane == 0) {
+                            moe_prefetch_l2(next_ptr + 32);
+                        }
+                    }
+                    const uint32_t prev_w = __shfl_sync(0xFFFFFFFFu, cur_w, prev_lane);
+                    const uint2 xv = moe_load_act_u2(x_row_u2 + static_cast<int64_t>(g) * SUBSPACE_U2);
+                    const int32_t ia = moe_b4_state_lut_dot8(
+                        prev_w, cur_w, xv, b_off, shift_q6, shift_q7, depth_bits, state_smem);
+                    const float ws = moe_load_scale(w_scales, slot_sc_base + p_tile_base + g, w_sc_f16);
+                    const float xs = moe_load_act_scale(x_scales, x_sc_base + g, x_sc_f16);
+                    acc = fmaf(static_cast<float>(ia), (ws * w_scale_mul) * xs, acc);
+                    cur_w = next_w;
+                }
+            }
+        }
+
+        // Remainder tiles (and general LUT_MODE == 1 for BITS in {2,3}, LUT_MODE == 2).
+        for (; g < n_groups; ++g) {
+            const uint32_t* tile_ptr = slot_packed + (p_tile_base + g) * WORDS_PER_TILE;
+            if (g + 1 < n_groups && lane == 0) {
+                moe_prefetch_l2(tile_ptr + WORDS_PER_TILE);
+            }
+            const uint32_t tw =
+                (lane < WORDS_PER_TILE) ? moe_ldg_weight_u32(tile_ptr + lane) : 0u;
+            const uint32_t w0 = __shfl_sync(0xFFFFFFFFu, tw, w0_idx);
+            const uint32_t w1 = __shfl_sync(0xFFFFFFFFu, tw, w1_idx);
+            const uint32_t win_lo = moe_funnelshift_r(w0, w1, b_off);
+            const uint2 xv = moe_load_act_u2(x_row_u2 + static_cast<int64_t>(g) * SUBSPACE_U2);
+            const float ws = moe_load_scale(w_scales, slot_sc_base + p_tile_base + g, w_sc_f16);
+            const float xs = moe_load_act_scale(x_scales, x_sc_base + g, x_sc_f16);
+            const float eff_scale = (ws * w_scale_mul) * xs;
+
+            if constexpr (LUT_MODE == 0) {
+                const int32_t ia = moe_pair_lut_dot8<BITS>(win_lo, xv, idx_bits, pair_smem);
+                acc = fmaf(static_cast<float>(ia), eff_scale, acc);
+            } else if constexpr (LUT_MODE == 1) {
+                constexpr bool NEED_HI = (BITS == 3);
+                uint32_t win2 = 0u;
+                if constexpr (NEED_HI) {
+                    const uint32_t w2 = __shfl_sync(0xFFFFFFFFu, tw, w2_idx);
+                    const uint32_t win_hi = moe_funnelshift_r(w1, w2, b_off);
+                    win2 = moe_funnelshift_r(win_lo, win_hi, 4u * BITS);
+                }
+                const uint32_t b0 = static_cast<uint32_t>(state_smem[win_lo & u_mask]);
+                const uint32_t b1 = static_cast<uint32_t>(state_smem[(win_lo >> BITS) & u_mask]);
+                const uint32_t b2 = static_cast<uint32_t>(state_smem[(win_lo >> (2 * BITS)) & u_mask]);
+                const uint32_t b3 = static_cast<uint32_t>(state_smem[(win_lo >> (3 * BITS)) & u_mask]);
+                int32_t ia = moe_dp4a_s8(moe_pack_u8x4_imad(b0, b1, b2, b3), xv.x, 0);
+
+                const uint32_t hi_src = NEED_HI ? win2 : (win_lo >> (4 * BITS));
+                const uint32_t b4 = static_cast<uint32_t>(state_smem[hi_src & u_mask]);
+                const uint32_t b5 = static_cast<uint32_t>(state_smem[(hi_src >> BITS) & u_mask]);
+                const uint32_t b6 = static_cast<uint32_t>(state_smem[(hi_src >> (2 * BITS)) & u_mask]);
+                const uint32_t b7 = static_cast<uint32_t>(state_smem[(hi_src >> (3 * BITS)) & u_mask]);
+                ia = moe_dp4a_s8(moe_pack_u8x4_imad(b4, b5, b6, b7), xv.y, ia);
+                acc = fmaf(static_cast<float>(ia), eff_scale, acc);
+            } else {
+                constexpr bool NEED_HI = (BITS >= 3);
+                uint32_t win2 = 0u;
+                if constexpr (NEED_HI) {
+                    const uint32_t w2 = __shfl_sync(0xFFFFFFFFu, tw, w2_idx);
+                    const uint32_t win_hi = moe_funnelshift_r(w1, w2, b_off);
+                    win2 = moe_funnelshift_r(win_lo, win_hi, 4u * BITS);
+                }
+                float dot_f = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t qi = (win_lo >> (i * BITS)) & u_mask;
+                    const float wv = is_ih4
+                        ? moe_decode_ih4_dp4a(qi, ih4_mult)
+                        : moe_decode_cptc_lut64(qi, a0, a1, sh_lut64);
+                    const float xf = static_cast<float>(
+                        static_cast<int8_t>((xv.x >> (i * 8)) & 0xFFu));
+                    dot_f = fmaf(xf, wv, dot_f);
+                }
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t qi = NEED_HI
+                        ? ((win2 >> (i * BITS)) & u_mask)
+                        : ((win_lo >> ((i + 4) * BITS)) & u_mask);
+                    const float wv = is_ih4
+                        ? moe_decode_ih4_dp4a(qi, ih4_mult)
+                        : moe_decode_cptc_lut64(qi, a0, a1, sh_lut64);
+                    const float xf = static_cast<float>(
+                        static_cast<int8_t>((xv.y >> (i * 8)) & 0xFFu));
+                    dot_f = fmaf(xf, wv, dot_f);
+                }
+                acc = fmaf(dot_f, eff_scale, acc);
+            }
+        }
+
+        #pragma unroll
+        for (int off = LANES_PER_ROW >> 1; off >= 1; off >>= 1) {
+            acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+        }
+
+        if ((lane & (LANES_PER_ROW - 1)) == 0) {
+            const int out_row = p * TILE_ROWS + rr_lane;
+            if (out_row < out_features) {
+                out_f32[static_cast<int64_t>(job_idx) * out_features + out_row] = acc;
+            }
+        }
+    }
+}
+
 // LUT_MODE:
 //   0 = Pair-LUT uint16_t in dynamic SMEM (BITS in {2,3}, L <= 10)
 //   1 = State-LUT uint8_t in dynamic SMEM (BITS == 4 && L <= 12, or BITS in {2,3} && L in {11,12})
@@ -1265,10 +1554,6 @@ moe_gemv_m1_dp4a_kernel(
     bool x_sc_f16,
     bool w_sc_f16) {
     constexpr int TILE_ROWS = 256 / SUBSPACE_DIM;
-    constexpr int LANES_PER_ROW = SUBSPACE_DIM / 8;
-    constexpr int WORDS_PER_TILE = 8 * BITS;
-    constexpr int TOTAL_BITS = 256 * BITS;
-    constexpr int SUBSPACE_U2 = SUBSPACE_DIM >> 3;
 
     extern __shared__ uint32_t dyn_smem_u32[];
     __shared__ float sh_lut64[64];
@@ -1314,32 +1599,6 @@ moe_gemv_m1_dp4a_kernel(
     const int p_init = static_cast<int>(blockIdx.x) * MOE_WARPS_PER_BLOCK + warp_id;
     const int p_stride = static_cast<int>(gridDim.x) * MOE_WARPS_PER_BLOCK;
 
-    const int m_bits = trellis_depth - BITS;
-    const uint32_t depth_bits = static_cast<uint32_t>(trellis_depth);
-    const uint32_t idx_bits = static_cast<uint32_t>(trellis_depth + BITS);
-    const uint32_t u_mask = (1u << trellis_depth) - 1u;
-
-    int bit_pos0 = lane * (8 * BITS) - m_bits;
-    if (bit_pos0 < 0) bit_pos0 += TOTAL_BITS;
-    const int w0_idx = bit_pos0 >> 5;
-    const int w1_idx = (w0_idx + 1 < WORDS_PER_TILE) ? (w0_idx + 1) : 0;
-    const int w2_idx = (w1_idx + 1 < WORDS_PER_TILE) ? (w1_idx + 1) : 0;
-    const uint32_t b_off = static_cast<uint32_t>(bit_pos0 & 31);
-    const int prev_lane = (lane - 1) & 31;
-    const uint32_t shift_q6 = 24u - static_cast<uint32_t>(m_bits);
-    const uint32_t shift_q7 = 28u - static_cast<uint32_t>(m_bits);
-
-    // 4-tile coalesced indices for BITS == 3 (WORDS_PER_TILE == 24).
-    const int t1_0 = 24 + w0_idx;
-    const int t1_1 = 24 + w1_idx;
-    const int t2_0 = 16 + w0_idx;
-    const int t2_1 = 16 + w1_idx;
-    const int t3_0 = 8 + w0_idx;
-    const int t3_1 = 8 + w1_idx;
-
-    const int rr_lane = lane / LANES_PER_ROW;
-    const int x_u2_off = lane & (LANES_PER_ROW - 1);
-
     for (int job_idx = static_cast<int>(blockIdx.y);
          job_idx < total_jobs;
          job_idx += static_cast<int>(gridDim.y)) {
@@ -1358,229 +1617,206 @@ moe_gemv_m1_dp4a_kernel(
                 continue;
             }
         }
+        moe_gemv_m1_dp4a_run_job<SUBSPACE_DIM, BITS, LUT_MODE, IS_GATE_UP>(
+            x_i8, x_scales, w_packed, w_scales, pair_smem, state_smem, sh_lut64, out_f32,
+            job_idx, slot, top_k, out_features, padded_in, n_groups, trellis_depth,
+            a0, a1, ih4_mult, is_ih4, w_scale_mul, packed_slot_stride, scale_slot_stride,
+            x_sc_f16, w_sc_f16, lane, p_init, p_stride, n_row_blocks);
+    }
+    moe_pdl_trigger_launch_completion();
+}
 
-        const int x_row_idx = IS_GATE_UP ? (job_idx / top_k) : job_idx;
-        const uint2* x_row_u2 =
-            reinterpret_cast<const uint2*>(x_i8 + static_cast<int64_t>(x_row_idx) * padded_in) +
-            x_u2_off;
-        const int64_t x_sc_base = static_cast<int64_t>(x_row_idx) * n_groups;
+// Single-pass mixed-bit M=1 DP4A MoE kernel: each CTA inspects its uniform expert
+// slot bitwidth (2, 3, or 4) and branches directly to the matching DP4A inner loop,
+// cutting 3 sequential FILTER_BITS launches per projection down to 1 launch.
+// MIXED_LUT_REGIME:
+//   0 = L <= 10 (Pair-LUT for BITS 2/3, State-LUT for BITS 4, loaded per-CTA on demand)
+//   1 = L in {11, 12} (State-LUT uint8_t in dynamic SMEM for all BITS)
+//   2 = L >= 13 (lut64[64] in static SMEM for all BITS)
+template <int SUBSPACE_DIM, int MIXED_LUT_REGIME, bool IS_GATE_UP>
+__global__ void __launch_bounds__(MOE_BLOCK_THREADS, 4)
+moe_gemv_m1_dp4a_mixed_kernel(
+    const int8_t* __restrict__ x_i8,
+    const void* __restrict__ x_scales,
+    const int32_t* __restrict__ topk_ids,
+    const int32_t* __restrict__ slot_table,
+    const int8_t* __restrict__ slot_bits,
+    const uint32_t* __restrict__ w_packed,
+    const void* __restrict__ w_scales,
+    const float* __restrict__ lut_f32,
+    const uint16_t* __restrict__ pair_lut_b2_gmem,
+    const uint16_t* __restrict__ pair_lut_b3_gmem,
+    const uint8_t* __restrict__ state_lut_gmem,
+    float* __restrict__ out_f32,
+    int total_jobs,
+    int top_k,
+    int num_experts,
+    int n_hot_slots,
+    int default_bits,
+    int out_features,
+    int padded_in,
+    int n_groups,
+    int trellis_depth,
+    uint32_t a0,
+    uint32_t a1,
+    int64_t packed_slot_stride,
+    int64_t scale_slot_stride,
+    bool x_sc_f16,
+    bool w_sc_f16) {
+    constexpr int TILE_ROWS = 256 / SUBSPACE_DIM;
 
-        const uint32_t* __restrict__ slot_packed =
-            w_packed + static_cast<int64_t>(slot) * packed_slot_stride;
-        const int64_t slot_sc_base = static_cast<int64_t>(slot) * scale_slot_stride;
+    extern __shared__ uint32_t dyn_smem_u32[];
+    __shared__ float sh_lut64[64];
 
-        for (int p = p_init; p < n_row_blocks; p += p_stride) {
-            const int64_t p_tile_base = static_cast<int64_t>(p) * n_groups;
-            float acc = 0.0f;
-            int g = 0;
+    const int tid = static_cast<int>(threadIdx.x);
+    const uint32_t ih4_mult = (a1 << 16) | a0;
+    const float lut0_val = lut_f32[0];
+    const bool is_ih4 = (lut0_val > 0.0f);
+    const float max_abs = is_ih4 ? 510.0f : fmaxf(fabsf(lut0_val), 1e-6f);
+    const float w_scale_mul = (MIXED_LUT_REGIME == 2)
+        ? (is_ih4 ? lut0_val : 1.0f)
+        : (is_ih4 ? ((510.0f / 127.0f) * lut0_val) : (max_abs * (1.0f / 127.0f)));
 
-            if constexpr (LUT_MODE == 0 && BITS == 2) {
-                // 2-tile coalesced 128B load: lanes 0..15 load tile g, lanes 16..31 load tile g+1.
-                for (; g + 1 < n_groups; g += 2) {
-                    const uint32_t* tile_ptr = slot_packed + (p_tile_base + g) * 16;
-                    if (g + 2 < n_groups && lane == 0) {
-                        moe_prefetch_l2(tile_ptr + 32);
+    uint16_t* pair_smem = reinterpret_cast<uint16_t*>(dyn_smem_u32);
+    uint8_t* state_smem = reinterpret_cast<uint8_t*>(dyn_smem_u32);
+
+    if constexpr (MIXED_LUT_REGIME == 1) {
+        const int n_states_u4 = (1 << trellis_depth) >> 4;
+        const uint4* src_u4 = reinterpret_cast<const uint4*>(state_lut_gmem);
+        uint4* dst_u4 = reinterpret_cast<uint4*>(state_smem);
+        for (int i = tid; i < n_states_u4; i += MOE_BLOCK_THREADS) {
+            dst_u4[i] = moe_ldg_nc_u4(src_u4 + i);
+        }
+        __syncthreads();
+    } else if constexpr (MIXED_LUT_REGIME == 2) {
+        if (!is_ih4 && tid < 64) {
+            sh_lut64[tid] = lut_f32[tid];
+        }
+        __syncthreads();
+    }
+
+    moe_pdl_wait_dependents();
+
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int n_row_blocks = (out_features + TILE_ROWS - 1) / TILE_ROWS;
+    const int p_init = static_cast<int>(blockIdx.x) * MOE_WARPS_PER_BLOCK + warp_id;
+    const int p_stride = static_cast<int>(gridDim.x) * MOE_WARPS_PER_BLOCK;
+
+    int loaded_lut_kind = -1;
+
+    for (int job_idx = static_cast<int>(blockIdx.y);
+         job_idx < total_jobs;
+         job_idx += static_cast<int>(gridDim.y)) {
+        const int eid = static_cast<int>(topk_ids[job_idx]);
+        if (eid < 0 || eid >= num_experts) {
+            continue;
+        }
+        int slot_b = default_bits;
+        const int slot = moe_decode_slot_and_bits(
+            slot_table[eid], slot_bits, default_bits, n_hot_slots, slot_b);
+        if (slot < 0) {
+            continue;
+        }
+
+        if (slot_b == 2) {
+            if constexpr (MIXED_LUT_REGIME == 0) {
+                if (loaded_lut_kind != 2) {
+                    if (loaded_lut_kind != -1) {
+                        __syncthreads();
                     }
-                    const uint32_t tw = moe_ldg_weight_u32(tile_ptr + lane);
-                    {
-                        const uint32_t w0 = __shfl_sync(0xFFFFFFFFu, tw, w0_idx);
-                        const uint32_t w1 = __shfl_sync(0xFFFFFFFFu, tw, w1_idx);
-                        const uint32_t win = moe_funnelshift_r(w0, w1, b_off);
-                        const uint2 xv = moe_load_act_u2(x_row_u2 + static_cast<int64_t>(g) * SUBSPACE_U2);
-                        const int32_t ia = moe_pair_lut_dot8<2>(win, xv, idx_bits, pair_smem);
-                        const float ws = moe_load_scale(w_scales, slot_sc_base + p_tile_base + g, w_sc_f16);
-                        const float xs = moe_load_act_scale(x_scales, x_sc_base + g, x_sc_f16);
-                        acc = fmaf(static_cast<float>(ia), (ws * w_scale_mul) * xs, acc);
+                    const int n_pairs_u4 = (1 << (trellis_depth + 2)) >> 3;
+                    const uint4* src_u4 = reinterpret_cast<const uint4*>(pair_lut_b2_gmem);
+                    uint4* dst_u4 = reinterpret_cast<uint4*>(pair_smem);
+                    for (int i = tid; i < n_pairs_u4; i += MOE_BLOCK_THREADS) {
+                        dst_u4[i] = moe_ldg_nc_u4(src_u4 + i);
                     }
-                    {
-                        const uint32_t w0 = __shfl_sync(0xFFFFFFFFu, tw, 16 + w0_idx);
-                        const uint32_t w1 = __shfl_sync(0xFFFFFFFFu, tw, 16 + w1_idx);
-                        const uint32_t win = moe_funnelshift_r(w0, w1, b_off);
-                        const uint2 xv = moe_load_act_u2(x_row_u2 + static_cast<int64_t>(g + 1) * SUBSPACE_U2);
-                        const int32_t ia = moe_pair_lut_dot8<2>(win, xv, idx_bits, pair_smem);
-                        const float ws = moe_load_scale(w_scales, slot_sc_base + p_tile_base + g + 1, w_sc_f16);
-                        const float xs = moe_load_act_scale(x_scales, x_sc_base + g + 1, x_sc_f16);
-                        acc = fmaf(static_cast<float>(ia), (ws * w_scale_mul) * xs, acc);
-                    }
+                    __syncthreads();
+                    loaded_lut_kind = 2;
                 }
-            } else if constexpr (LUT_MODE == 0 && BITS == 3) {
-                // 4-tile coalesced 3x128B load (96 words = 3 full warp transactions).
-                for (; g + 3 < n_groups; g += 4) {
-                    const uint32_t* tile_ptr = slot_packed + (p_tile_base + g) * 24;
-                    if (g + 4 < n_groups && lane == 0) {
-                        moe_prefetch_l2(tile_ptr + 96);
-                    }
-                    const uint32_t tw0 = moe_ldg_weight_u32(tile_ptr + lane);
-                    const uint32_t tw1 = moe_ldg_weight_u32(tile_ptr + 32 + lane);
-                    const uint32_t tw2 = moe_ldg_weight_u32(tile_ptr + 64 + lane);
-
-                    // Tile 0: tw0[0..23]
-                    {
-                        const uint32_t win = moe_funnelshift_r(
-                            __shfl_sync(0xFFFFFFFFu, tw0, w0_idx),
-                            __shfl_sync(0xFFFFFFFFu, tw0, w1_idx),
-                            b_off);
-                        const uint2 xv = moe_load_act_u2(x_row_u2 + static_cast<int64_t>(g) * SUBSPACE_U2);
-                        const int32_t ia = moe_pair_lut_dot8<3>(win, xv, idx_bits, pair_smem);
-                        const float ws = moe_load_scale(w_scales, slot_sc_base + p_tile_base + g, w_sc_f16);
-                        const float xs = moe_load_act_scale(x_scales, x_sc_base + g, x_sc_f16);
-                        acc = fmaf(static_cast<float>(ia), (ws * w_scale_mul) * xs, acc);
-                    }
-                    // Tile 1: tw0[24..31] + tw1[0..15]
-                    {
-                        const uint32_t a0l = __shfl_sync(0xFFFFFFFFu, tw0, t1_0 & 31);
-                        const uint32_t a0h = __shfl_sync(0xFFFFFFFFu, tw1, t1_0 & 31);
-                        const uint32_t a1l = __shfl_sync(0xFFFFFFFFu, tw0, t1_1 & 31);
-                        const uint32_t a1h = __shfl_sync(0xFFFFFFFFu, tw1, t1_1 & 31);
-                        const uint32_t win = moe_funnelshift_r(
-                            (t1_0 < 32) ? a0l : a0h,
-                            (t1_1 < 32) ? a1l : a1h,
-                            b_off);
-                        const uint2 xv = moe_load_act_u2(x_row_u2 + static_cast<int64_t>(g + 1) * SUBSPACE_U2);
-                        const int32_t ia = moe_pair_lut_dot8<3>(win, xv, idx_bits, pair_smem);
-                        const float ws = moe_load_scale(w_scales, slot_sc_base + p_tile_base + g + 1, w_sc_f16);
-                        const float xs = moe_load_act_scale(x_scales, x_sc_base + g + 1, x_sc_f16);
-                        acc = fmaf(static_cast<float>(ia), (ws * w_scale_mul) * xs, acc);
-                    }
-                    // Tile 2: tw1[16..31] + tw2[0..7]
-                    {
-                        const uint32_t a0l = __shfl_sync(0xFFFFFFFFu, tw1, t2_0 & 31);
-                        const uint32_t a0h = __shfl_sync(0xFFFFFFFFu, tw2, t2_0 & 31);
-                        const uint32_t a1l = __shfl_sync(0xFFFFFFFFu, tw1, t2_1 & 31);
-                        const uint32_t a1h = __shfl_sync(0xFFFFFFFFu, tw2, t2_1 & 31);
-                        const uint32_t win = moe_funnelshift_r(
-                            (t2_0 < 32) ? a0l : a0h,
-                            (t2_1 < 32) ? a1l : a1h,
-                            b_off);
-                        const uint2 xv = moe_load_act_u2(x_row_u2 + static_cast<int64_t>(g + 2) * SUBSPACE_U2);
-                        const int32_t ia = moe_pair_lut_dot8<3>(win, xv, idx_bits, pair_smem);
-                        const float ws = moe_load_scale(w_scales, slot_sc_base + p_tile_base + g + 2, w_sc_f16);
-                        const float xs = moe_load_act_scale(x_scales, x_sc_base + g + 2, x_sc_f16);
-                        acc = fmaf(static_cast<float>(ia), (ws * w_scale_mul) * xs, acc);
-                    }
-                    // Tile 3: tw2[8..31]
-                    {
-                        const uint32_t win = moe_funnelshift_r(
-                            __shfl_sync(0xFFFFFFFFu, tw2, t3_0),
-                            __shfl_sync(0xFFFFFFFFu, tw2, t3_1),
-                            b_off);
-                        const uint2 xv = moe_load_act_u2(x_row_u2 + static_cast<int64_t>(g + 3) * SUBSPACE_U2);
-                        const int32_t ia = moe_pair_lut_dot8<3>(win, xv, idx_bits, pair_smem);
-                        const float ws = moe_load_scale(w_scales, slot_sc_base + p_tile_base + g + 3, w_sc_f16);
-                        const float xs = moe_load_act_scale(x_scales, x_sc_base + g + 3, x_sc_f16);
-                        acc = fmaf(static_cast<float>(ia), (ws * w_scale_mul) * xs, acc);
-                    }
-                }
-            } else if constexpr (LUT_MODE == 1 && BITS == 4) {
-                // 100% warp-coalesced 128B per tile with register double-buffering + L2 prefetch.
-                if (n_groups > 0) {
-                    uint32_t cur_w = moe_ldg_weight_u32(slot_packed + p_tile_base * 32 + lane);
-                    for (; g < n_groups; ++g) {
-                        uint32_t next_w = 0u;
-                        if (g + 1 < n_groups) {
-                            const uint32_t* next_ptr = slot_packed + (p_tile_base + g + 1) * 32;
-                            next_w = moe_ldg_weight_u32(next_ptr + lane);
-                            if (g + 2 < n_groups && lane == 0) {
-                                moe_prefetch_l2(next_ptr + 32);
-                            }
-                        }
-                        const uint32_t prev_w = __shfl_sync(0xFFFFFFFFu, cur_w, prev_lane);
-                        const uint2 xv = moe_load_act_u2(x_row_u2 + static_cast<int64_t>(g) * SUBSPACE_U2);
-                        const int32_t ia = moe_b4_state_lut_dot8(
-                            prev_w, cur_w, xv, b_off, shift_q6, shift_q7, depth_bits, state_smem);
-                        const float ws = moe_load_scale(w_scales, slot_sc_base + p_tile_base + g, w_sc_f16);
-                        const float xs = moe_load_act_scale(x_scales, x_sc_base + g, x_sc_f16);
-                        acc = fmaf(static_cast<float>(ia), (ws * w_scale_mul) * xs, acc);
-                        cur_w = next_w;
-                    }
-                }
+                moe_gemv_m1_dp4a_run_job<SUBSPACE_DIM, 2, 0, IS_GATE_UP>(
+                    x_i8, x_scales, w_packed, w_scales, pair_smem, state_smem, sh_lut64, out_f32,
+                    job_idx, slot, top_k, out_features, padded_in, n_groups, trellis_depth,
+                    a0, a1, ih4_mult, is_ih4, w_scale_mul, packed_slot_stride, scale_slot_stride,
+                    x_sc_f16, w_sc_f16, lane, p_init, p_stride, n_row_blocks);
+            } else if constexpr (MIXED_LUT_REGIME == 1) {
+                moe_gemv_m1_dp4a_run_job<SUBSPACE_DIM, 2, 1, IS_GATE_UP>(
+                    x_i8, x_scales, w_packed, w_scales, pair_smem, state_smem, sh_lut64, out_f32,
+                    job_idx, slot, top_k, out_features, padded_in, n_groups, trellis_depth,
+                    a0, a1, ih4_mult, is_ih4, w_scale_mul, packed_slot_stride, scale_slot_stride,
+                    x_sc_f16, w_sc_f16, lane, p_init, p_stride, n_row_blocks);
+            } else {
+                moe_gemv_m1_dp4a_run_job<SUBSPACE_DIM, 2, 2, IS_GATE_UP>(
+                    x_i8, x_scales, w_packed, w_scales, pair_smem, state_smem, sh_lut64, out_f32,
+                    job_idx, slot, top_k, out_features, padded_in, n_groups, trellis_depth,
+                    a0, a1, ih4_mult, is_ih4, w_scale_mul, packed_slot_stride, scale_slot_stride,
+                    x_sc_f16, w_sc_f16, lane, p_init, p_stride, n_row_blocks);
             }
-
-            // Remainder tiles (and general LUT_MODE == 1 for BITS in {2,3}, LUT_MODE == 2).
-            for (; g < n_groups; ++g) {
-                const uint32_t* tile_ptr = slot_packed + (p_tile_base + g) * WORDS_PER_TILE;
-                if (g + 1 < n_groups && lane == 0) {
-                    moe_prefetch_l2(tile_ptr + WORDS_PER_TILE);
+        } else if (slot_b == 3) {
+            if constexpr (MIXED_LUT_REGIME == 0) {
+                if (loaded_lut_kind != 3) {
+                    if (loaded_lut_kind != -1) {
+                        __syncthreads();
+                    }
+                    const int n_pairs_u4 = (1 << (trellis_depth + 3)) >> 3;
+                    const uint4* src_u4 = reinterpret_cast<const uint4*>(pair_lut_b3_gmem);
+                    uint4* dst_u4 = reinterpret_cast<uint4*>(pair_smem);
+                    for (int i = tid; i < n_pairs_u4; i += MOE_BLOCK_THREADS) {
+                        dst_u4[i] = moe_ldg_nc_u4(src_u4 + i);
+                    }
+                    __syncthreads();
+                    loaded_lut_kind = 3;
                 }
-                const uint32_t tw =
-                    (lane < WORDS_PER_TILE) ? moe_ldg_weight_u32(tile_ptr + lane) : 0u;
-                const uint32_t w0 = __shfl_sync(0xFFFFFFFFu, tw, w0_idx);
-                const uint32_t w1 = __shfl_sync(0xFFFFFFFFu, tw, w1_idx);
-                const uint32_t win_lo = moe_funnelshift_r(w0, w1, b_off);
-                const uint2 xv = moe_load_act_u2(x_row_u2 + static_cast<int64_t>(g) * SUBSPACE_U2);
-                const float ws = moe_load_scale(w_scales, slot_sc_base + p_tile_base + g, w_sc_f16);
-                const float xs = moe_load_act_scale(x_scales, x_sc_base + g, x_sc_f16);
-                const float eff_scale = (ws * w_scale_mul) * xs;
-
-                if constexpr (LUT_MODE == 0) {
-                    const int32_t ia = moe_pair_lut_dot8<BITS>(win_lo, xv, idx_bits, pair_smem);
-                    acc = fmaf(static_cast<float>(ia), eff_scale, acc);
-                } else if constexpr (LUT_MODE == 1) {
-                    constexpr bool NEED_HI = (BITS == 3);
-                    uint32_t win2 = 0u;
-                    if constexpr (NEED_HI) {
-                        const uint32_t w2 = __shfl_sync(0xFFFFFFFFu, tw, w2_idx);
-                        const uint32_t win_hi = moe_funnelshift_r(w1, w2, b_off);
-                        win2 = moe_funnelshift_r(win_lo, win_hi, 4u * BITS);
-                    }
-                    const uint32_t b0 = static_cast<uint32_t>(state_smem[win_lo & u_mask]);
-                    const uint32_t b1 = static_cast<uint32_t>(state_smem[(win_lo >> BITS) & u_mask]);
-                    const uint32_t b2 = static_cast<uint32_t>(state_smem[(win_lo >> (2 * BITS)) & u_mask]);
-                    const uint32_t b3 = static_cast<uint32_t>(state_smem[(win_lo >> (3 * BITS)) & u_mask]);
-                    int32_t ia = moe_dp4a_s8(moe_pack_u8x4_imad(b0, b1, b2, b3), xv.x, 0);
-
-                    const uint32_t hi_src = NEED_HI ? win2 : (win_lo >> (4 * BITS));
-                    const uint32_t b4 = static_cast<uint32_t>(state_smem[hi_src & u_mask]);
-                    const uint32_t b5 = static_cast<uint32_t>(state_smem[(hi_src >> BITS) & u_mask]);
-                    const uint32_t b6 = static_cast<uint32_t>(state_smem[(hi_src >> (2 * BITS)) & u_mask]);
-                    const uint32_t b7 = static_cast<uint32_t>(state_smem[(hi_src >> (3 * BITS)) & u_mask]);
-                    ia = moe_dp4a_s8(moe_pack_u8x4_imad(b4, b5, b6, b7), xv.y, ia);
-                    acc = fmaf(static_cast<float>(ia), eff_scale, acc);
-                } else {
-                    constexpr bool NEED_HI = (BITS >= 3);
-                    uint32_t win2 = 0u;
-                    if constexpr (NEED_HI) {
-                        const uint32_t w2 = __shfl_sync(0xFFFFFFFFu, tw, w2_idx);
-                        const uint32_t win_hi = moe_funnelshift_r(w1, w2, b_off);
-                        win2 = moe_funnelshift_r(win_lo, win_hi, 4u * BITS);
-                    }
-                    float dot_f = 0.0f;
-                    #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        const uint32_t qi = (win_lo >> (i * BITS)) & u_mask;
-                        const float wv = is_ih4
-                            ? moe_decode_ih4_dp4a(qi, ih4_mult)
-                            : moe_decode_cptc_lut64(qi, a0, a1, sh_lut64);
-                        const float xf = static_cast<float>(
-                            static_cast<int8_t>((xv.x >> (i * 8)) & 0xFFu));
-                        dot_f = fmaf(xf, wv, dot_f);
-                    }
-                    #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        const uint32_t qi = NEED_HI
-                            ? ((win2 >> (i * BITS)) & u_mask)
-                            : ((win_lo >> ((i + 4) * BITS)) & u_mask);
-                        const float wv = is_ih4
-                            ? moe_decode_ih4_dp4a(qi, ih4_mult)
-                            : moe_decode_cptc_lut64(qi, a0, a1, sh_lut64);
-                        const float xf = static_cast<float>(
-                            static_cast<int8_t>((xv.y >> (i * 8)) & 0xFFu));
-                        dot_f = fmaf(xf, wv, dot_f);
-                    }
-                    acc = fmaf(dot_f, eff_scale, acc);
-                }
+                moe_gemv_m1_dp4a_run_job<SUBSPACE_DIM, 3, 0, IS_GATE_UP>(
+                    x_i8, x_scales, w_packed, w_scales, pair_smem, state_smem, sh_lut64, out_f32,
+                    job_idx, slot, top_k, out_features, padded_in, n_groups, trellis_depth,
+                    a0, a1, ih4_mult, is_ih4, w_scale_mul, packed_slot_stride, scale_slot_stride,
+                    x_sc_f16, w_sc_f16, lane, p_init, p_stride, n_row_blocks);
+            } else if constexpr (MIXED_LUT_REGIME == 1) {
+                moe_gemv_m1_dp4a_run_job<SUBSPACE_DIM, 3, 1, IS_GATE_UP>(
+                    x_i8, x_scales, w_packed, w_scales, pair_smem, state_smem, sh_lut64, out_f32,
+                    job_idx, slot, top_k, out_features, padded_in, n_groups, trellis_depth,
+                    a0, a1, ih4_mult, is_ih4, w_scale_mul, packed_slot_stride, scale_slot_stride,
+                    x_sc_f16, w_sc_f16, lane, p_init, p_stride, n_row_blocks);
+            } else {
+                moe_gemv_m1_dp4a_run_job<SUBSPACE_DIM, 3, 2, IS_GATE_UP>(
+                    x_i8, x_scales, w_packed, w_scales, pair_smem, state_smem, sh_lut64, out_f32,
+                    job_idx, slot, top_k, out_features, padded_in, n_groups, trellis_depth,
+                    a0, a1, ih4_mult, is_ih4, w_scale_mul, packed_slot_stride, scale_slot_stride,
+                    x_sc_f16, w_sc_f16, lane, p_init, p_stride, n_row_blocks);
             }
-
-            #pragma unroll
-            for (int off = LANES_PER_ROW >> 1; off >= 1; off >>= 1) {
-                acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
-            }
-
-            if ((lane & (LANES_PER_ROW - 1)) == 0) {
-                const int out_row = p * TILE_ROWS + rr_lane;
-                if (out_row < out_features) {
-                    out_f32[static_cast<int64_t>(job_idx) * out_features + out_row] = acc;
+        } else if (slot_b == 4) {
+            if constexpr (MIXED_LUT_REGIME == 0) {
+                if (loaded_lut_kind != 4) {
+                    if (loaded_lut_kind != -1) {
+                        __syncthreads();
+                    }
+                    const int n_states_u4 = (1 << trellis_depth) >> 4;
+                    const uint4* src_u4 = reinterpret_cast<const uint4*>(state_lut_gmem);
+                    uint4* dst_u4 = reinterpret_cast<uint4*>(state_smem);
+                    for (int i = tid; i < n_states_u4; i += MOE_BLOCK_THREADS) {
+                        dst_u4[i] = moe_ldg_nc_u4(src_u4 + i);
+                    }
+                    __syncthreads();
+                    loaded_lut_kind = 4;
                 }
+                moe_gemv_m1_dp4a_run_job<SUBSPACE_DIM, 4, 1, IS_GATE_UP>(
+                    x_i8, x_scales, w_packed, w_scales, pair_smem, state_smem, sh_lut64, out_f32,
+                    job_idx, slot, top_k, out_features, padded_in, n_groups, trellis_depth,
+                    a0, a1, ih4_mult, is_ih4, w_scale_mul, packed_slot_stride, scale_slot_stride,
+                    x_sc_f16, w_sc_f16, lane, p_init, p_stride, n_row_blocks);
+            } else if constexpr (MIXED_LUT_REGIME == 1) {
+                moe_gemv_m1_dp4a_run_job<SUBSPACE_DIM, 4, 1, IS_GATE_UP>(
+                    x_i8, x_scales, w_packed, w_scales, pair_smem, state_smem, sh_lut64, out_f32,
+                    job_idx, slot, top_k, out_features, padded_in, n_groups, trellis_depth,
+                    a0, a1, ih4_mult, is_ih4, w_scale_mul, packed_slot_stride, scale_slot_stride,
+                    x_sc_f16, w_sc_f16, lane, p_init, p_stride, n_row_blocks);
+            } else {
+                moe_gemv_m1_dp4a_run_job<SUBSPACE_DIM, 4, 2, IS_GATE_UP>(
+                    x_i8, x_scales, w_packed, w_scales, pair_smem, state_smem, sh_lut64, out_f32,
+                    job_idx, slot, top_k, out_features, padded_in, n_groups, trellis_depth,
+                    a0, a1, ih4_mult, is_ih4, w_scale_mul, packed_slot_stride, scale_slot_stride,
+                    x_sc_f16, w_sc_f16, lane, p_init, p_stride, n_row_blocks);
             }
         }
     }
@@ -2342,6 +2578,87 @@ static void dispatch_m1_dp4a_one(
 }
 
 template <int SUBSPACE_DIM, bool IS_GATE_UP>
+static void dispatch_m1_dp4a_mixed(
+    const int8_t* x_i8,
+    const void* x_scales,
+    const int32_t* topk_ids,
+    const int32_t* slot_table,
+    const int8_t* slot_bits,
+    const uint32_t* w_packed,
+    const void* w_scales,
+    const torch::Tensor& lut_c,
+    float* out_f32,
+    int total_jobs,
+    int top_k,
+    int num_experts,
+    int n_hot_slots,
+    int default_bits,
+    int out_features,
+    int padded_in,
+    int n_groups,
+    int trellis_depth,
+    uint32_t a0,
+    uint32_t a1,
+    int64_t packed_slot_stride,
+    int64_t scale_slot_stride,
+    bool x_sc_f16,
+    bool w_sc_f16,
+    bool use_pdl,
+    cudaStream_t stream) {
+    constexpr int TILE_ROWS = 256 / SUBSPACE_DIM;
+    const int n_row_blocks = (out_features + TILE_ROWS - 1) / TILE_ROWS;
+    const int grid_x = (n_row_blocks + MOE_WARPS_PER_BLOCK - 1) / MOE_WARPS_PER_BLOCK;
+    const int grid_y = (total_jobs < 65535) ? total_jobs : 65535;
+    const dim3 grid(static_cast<unsigned int>(grid_x), static_cast<unsigned int>(grid_y));
+    const dim3 block(MOE_BLOCK_THREADS);
+    const float* lut_ptr = lut_c.data_ptr<float>();
+
+    if (trellis_depth <= 10) {
+        torch::Tensor pair_b2 = moe_get_pair_lut_u16(lut_c, 2, trellis_depth, a0, a1, stream);
+        torch::Tensor pair_b3 = moe_get_pair_lut_u16(lut_c, 3, trellis_depth, a0, a1, stream);
+        torch::Tensor state_tbl = moe_get_state_lut_u8(lut_c, trellis_depth, a0, a1, stream);
+        const uint16_t* pair_b2_ptr =
+            reinterpret_cast<const uint16_t*>(pair_b2.data_ptr<int16_t>());
+        const uint16_t* pair_b3_ptr =
+            reinterpret_cast<const uint16_t*>(pair_b3.data_ptr<int16_t>());
+        const uint8_t* state_ptr = state_tbl.data_ptr<uint8_t>();
+        const size_t smem_bytes =
+            (static_cast<size_t>(1) << (trellis_depth + 3)) * sizeof(uint16_t);
+        moe_launch_pdl(
+            moe_gemv_m1_dp4a_mixed_kernel<SUBSPACE_DIM, 0, IS_GATE_UP>,
+            grid, block, smem_bytes, stream, use_pdl,
+            x_i8, x_scales, topk_ids, slot_table, slot_bits, w_packed, w_scales, lut_ptr,
+            pair_b2_ptr, pair_b3_ptr, state_ptr, out_f32,
+            total_jobs, top_k, num_experts, n_hot_slots, default_bits, out_features,
+            padded_in, n_groups, trellis_depth, a0, a1, packed_slot_stride,
+            scale_slot_stride, x_sc_f16, w_sc_f16);
+    } else if (trellis_depth <= 12) {
+        torch::Tensor state_tbl = moe_get_state_lut_u8(lut_c, trellis_depth, a0, a1, stream);
+        const uint8_t* state_ptr = state_tbl.data_ptr<uint8_t>();
+        const size_t smem_bytes = static_cast<size_t>(1) << trellis_depth;
+        moe_launch_pdl(
+            moe_gemv_m1_dp4a_mixed_kernel<SUBSPACE_DIM, 1, IS_GATE_UP>,
+            grid, block, smem_bytes, stream, use_pdl,
+            x_i8, x_scales, topk_ids, slot_table, slot_bits, w_packed, w_scales, lut_ptr,
+            static_cast<const uint16_t*>(nullptr), static_cast<const uint16_t*>(nullptr),
+            state_ptr, out_f32,
+            total_jobs, top_k, num_experts, n_hot_slots, default_bits, out_features,
+            padded_in, n_groups, trellis_depth, a0, a1, packed_slot_stride,
+            scale_slot_stride, x_sc_f16, w_sc_f16);
+    } else {
+        moe_launch_pdl(
+            moe_gemv_m1_dp4a_mixed_kernel<SUBSPACE_DIM, 2, IS_GATE_UP>,
+            grid, block, 0, stream, use_pdl,
+            x_i8, x_scales, topk_ids, slot_table, slot_bits, w_packed, w_scales, lut_ptr,
+            static_cast<const uint16_t*>(nullptr), static_cast<const uint16_t*>(nullptr),
+            static_cast<const uint8_t*>(nullptr), out_f32,
+            total_jobs, top_k, num_experts, n_hot_slots, default_bits, out_features,
+            padded_in, n_groups, trellis_depth, a0, a1, packed_slot_stride,
+            scale_slot_stride, x_sc_f16, w_sc_f16);
+    }
+}
+
+template <int SUBSPACE_DIM, bool IS_GATE_UP>
 static void dispatch_m1_dp4a(
     const int8_t* x_i8,
     const void* x_scales,
@@ -2371,17 +2688,7 @@ static void dispatch_m1_dp4a(
     bool use_pdl,
     cudaStream_t stream) {
     if (is_mixed_bits) {
-        dispatch_m1_dp4a_one<SUBSPACE_DIM, 2, IS_GATE_UP, true>(
-            x_i8, x_scales, topk_ids, slot_table, slot_bits, w_packed, w_scales, lut_c, out_f32,
-            total_jobs, top_k, num_experts, n_hot_slots, default_bits, out_features, padded_in,
-            n_groups, trellis_depth, a0, a1, packed_slot_stride, scale_slot_stride,
-            x_sc_f16, w_sc_f16, use_pdl, stream);
-        dispatch_m1_dp4a_one<SUBSPACE_DIM, 3, IS_GATE_UP, true>(
-            x_i8, x_scales, topk_ids, slot_table, slot_bits, w_packed, w_scales, lut_c, out_f32,
-            total_jobs, top_k, num_experts, n_hot_slots, default_bits, out_features, padded_in,
-            n_groups, trellis_depth, a0, a1, packed_slot_stride, scale_slot_stride,
-            x_sc_f16, w_sc_f16, use_pdl, stream);
-        dispatch_m1_dp4a_one<SUBSPACE_DIM, 4, IS_GATE_UP, true>(
+        dispatch_m1_dp4a_mixed<SUBSPACE_DIM, IS_GATE_UP>(
             x_i8, x_scales, topk_ids, slot_table, slot_bits, w_packed, w_scales, lut_c, out_f32,
             total_jobs, top_k, num_experts, n_hot_slots, default_bits, out_features, padded_in,
             n_groups, trellis_depth, a0, a1, packed_slot_stride, scale_slot_stride,

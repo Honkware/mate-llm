@@ -10,6 +10,7 @@ import torch.nn.functional as F
 
 from .._hadamard import _fwht_torch_subspace
 from ._build import _use_direct_ext, code_to_dtype, dtype_to_code, get_cuda_ext, is_available
+from ._ops_gemv import bhsd_to_fwht_i8
 
 MOE_SLOT_MASK = 0x1FFFFFFF
 MOE_BITS_SHIFT = 29
@@ -1098,10 +1099,30 @@ def latent_moe_trellis_i8(
     sub_dim = int(subspace_dim)
     in_dim = int(x_lat.shape[-1])
     padded_in = ((in_dim + sub_dim - 1) // sub_dim) * sub_dim
-    x_pad = F.pad(x_lat.to(torch.float32), (0, padded_in - in_dim)) if padded_in > in_dim else x_lat.to(torch.float32)
-    signs = input_signs_in.reshape(-1)[:padded_in].to(device=x_lat.device, dtype=torch.float32)
-    x_rot = _fwht_torch_subspace(x_pad, signs, sub_dim, inverse=False)
-    x_rot_i8, x_scales = _quantize_rot_groups_i8(x_rot, sub_dim)
+    if (
+        x_lat.is_cuda
+        and is_available()
+        and sub_dim in (64, 128)
+        and x_lat.dtype in (torch.float32, torch.float16, torch.bfloat16)
+        and padded_in > 0
+        and input_signs_in.numel() >= padded_in
+    ):
+        signs_1d = input_signs_in.reshape(-1)[:padded_in]
+        if signs_1d.device != x_lat.device or signs_1d.dtype not in (torch.int8, torch.float32):
+            signs_1d = signs_1d.to(device=x_lat.device, dtype=torch.float32)
+        x_i8_3d, x_sc_3d = bhsd_to_fwht_i8(
+            x_lat.unsqueeze(0).unsqueeze(0),
+            signs_1d,
+            padded_in,
+            sub_dim,
+        )
+        x_rot_i8 = x_i8_3d.squeeze(0)
+        x_scales = x_sc_3d.squeeze(0)
+    else:
+        x_pad = F.pad(x_lat.to(torch.float32), (0, padded_in - in_dim)) if padded_in > in_dim else x_lat.to(torch.float32)
+        signs = input_signs_in.reshape(-1)[:padded_in].to(device=x_lat.device, dtype=torch.float32)
+        x_rot = _fwht_torch_subspace(x_pad, signs, sub_dim, inverse=False)
+        x_rot_i8, x_scales = _quantize_rot_groups_i8(x_rot, sub_dim)
 
     y_2d = grouped_moe_trellis_i8(
         x_rot_i8,

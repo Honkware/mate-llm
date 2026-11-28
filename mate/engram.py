@@ -1293,6 +1293,15 @@ class EngramHotRowCache:
             self._row_to_slot_arr = None
             self._row_to_slot_dict = {}
 
+        self._use_cuda_pin = bool(self.device.type == "cuda" and torch.cuda.is_available())
+        self._pinned_slot_cap = 256
+        self._pinned_slot_ring: torch.Tensor | None = (
+            torch.empty((4, self._pinned_slot_cap), dtype=torch.long, device="cpu", pin_memory=True)
+            if self._use_cuda_pin
+            else None
+        )
+        self._pinned_slot_cursor = 0
+
         self.hits = 0
         self.misses = 0
         self.evictions = 0
@@ -1459,7 +1468,14 @@ class EngramHotRowCache:
         if overflow_map is None or not overflow_map:
             if np.any(slots < 0):
                 raise RuntimeError("cache miss during gather_from_cache without staging fallback")
-            slot_t = torch.from_numpy(slots).to(device=self.device, dtype=torch.long)
+            if self._pinned_slot_ring is not None and n <= self._pinned_slot_cap:
+                r_idx = self._pinned_slot_cursor & 3
+                self._pinned_slot_cursor += 1
+                pin_row = self._pinned_slot_ring[r_idx, :n]
+                pin_row.copy_(torch.from_numpy(slots))
+                slot_t = pin_row.to(device=self.device, non_blocking=True)
+            else:
+                slot_t = torch.from_numpy(slots).to(device=self.device, dtype=torch.long)
             return self.values.index_select(0, slot_t)
 
         out = torch.empty((n, self.row_dim), dtype=self.dtype, device=self.device)
@@ -1681,10 +1697,9 @@ class EngramPrefetchEngine:
         with self._lock:
             self.prefetches_launched += 1
             hit_slots, miss_rows = self.cache.lookup_and_pin(unique_rows)
-            hit_set = set(unique_rows.tolist()) - set(miss_rows.tolist())
-            self.cache.record_access_stats(all_rows, hit_set)
 
             if miss_rows.size == 0:
+                self.cache.hits += int(all_rows.size)
                 return PrefetchHandle(
                     all_row_ids=all_rows,
                     n_query=n_query,
@@ -1696,6 +1711,9 @@ class EngramPrefetchEngine:
                     future=None,
                     dma_event=None,
                 )
+
+            hit_set = set(unique_rows.tolist()) - set(miss_rows.tolist())
+            self.cache.record_access_stats(all_rows, hit_set)
 
             ring_idx = self._ring_cursor % self.num_buffers
             self._ring_cursor += 1

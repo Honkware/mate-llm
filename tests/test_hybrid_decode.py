@@ -762,3 +762,363 @@ def test_decode_one_greedy_and_steps_replay_greedy_graph() -> None:
     assert replays == [(17, 5), (27, 6), (37, 7)]
 
 
+def test_latent_moe_trellis_i8_uses_fused_bhsd_to_fwht_i8(monkeypatch) -> None:
+    """latent_moe_trellis_i8 uses fused bhsd_to_fwht_i8 on CUDA with exact parity."""
+    import torch.nn.functional as F
+    from mate.cuda_ext import _ops_moe
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    torch.manual_seed(11)
+    m_tok, d_in, d_pad, sub_dim = 3, 96, 128, 64
+    x_lat = torch.randn(m_tok, d_in, dtype=torch.float32)
+    signs = torch.where(torch.randn(d_pad) >= 0, 1.0, -1.0).to(torch.int8)
+
+    x_pad = F.pad(x_lat, (0, d_pad - d_in))
+    ref_rot = _ops_moe._fwht_torch_subspace(x_pad, signs.to(torch.float32), sub_dim, inverse=False)
+    ref_q, ref_sc = _ops_moe._quantize_rot_groups_i8(ref_rot, sub_dim)
+
+    calls: list[tuple[tuple[int, ...], int, int]] = []
+
+    def _fake_bhsd_to_fwht_i8(x_bhsd: torch.Tensor, s_1d: torch.Tensor, p_in: int, s_dim: int):
+        calls.append((tuple(x_bhsd.shape), int(p_in), int(s_dim)))
+        x_2d = x_bhsd.as_subclass(torch.Tensor).reshape(-1, x_bhsd.shape[-1])
+        xp = F.pad(x_2d, (0, p_in - x_2d.shape[-1])) if p_in > x_2d.shape[-1] else x_2d
+        rot = _ops_moe._fwht_torch_subspace(
+            xp, s_1d.as_subclass(torch.Tensor).to(torch.float32), s_dim, inverse=False
+        )
+        q_i8, sc = _ops_moe._quantize_rot_groups_i8(rot, s_dim)
+        return q_i8.unsqueeze(0), sc.unsqueeze(0)
+
+    captured_q: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    def _fake_grouped_i8(x_i8, x_scales, *args, **kwargs):
+        captured_q.append((x_i8.clone(), x_scales.clone()))
+        return torch.zeros((x_i8.shape[0], 16), dtype=torch.float32)
+
+    monkeypatch.setattr(_ops_moe, "is_available", lambda: True)
+    monkeypatch.setattr(_ops_moe, "bhsd_to_fwht_i8", _fake_bhsd_to_fwht_i8)
+    monkeypatch.setattr(_ops_moe, "grouped_moe_trellis_i8", _fake_grouped_i8)
+
+    dummy = torch.zeros(1)
+    out = _ops_moe.latent_moe_trellis_i8(
+        x_lat.as_subclass(_FakeCudaTensor),
+        signs.as_subclass(_FakeCudaTensor),
+        dummy,
+        dummy,
+        dummy,
+        dummy,
+        dummy,
+        dummy,
+        dummy,
+        16,
+        32,
+        sub_dim,
+        4,
+        10,
+        0x67B1,
+        0x1656,
+        topk_ids=torch.zeros((m_tok, 2), dtype=torch.int32),
+        topk_weights=torch.full((m_tok, 2), 0.5, dtype=torch.float32),
+    )
+    assert out.shape == (m_tok, 16)
+    assert calls == [((1, 1, m_tok, d_in), d_pad, sub_dim)]
+    assert len(captured_q) == 1
+    assert torch.equal(captured_q[0][0], ref_q)
+    assert torch.allclose(captured_q[0][1], ref_sc)
+
+
+def test_sparse_kv_host_seq_lens_and_incremental_summaries() -> None:
+    """SparseR4KVCache and MLALatentFP4Cache maintain exact host seq_lens and block summaries."""
+    from mate.sparse_kv import MLALatentFP4Cache, SparseR4KVCache
+
+    torch.manual_seed(17)
+    r4 = SparseR4KVCache(
+        num_layers=1,
+        n_kv_heads=2,
+        head_dim=16,
+        max_seq_len=32,
+        page_size=4,
+        top_k_blocks=4,
+        h_idx_k=1,
+        d_idx=8,
+        max_batch_size=2,
+        device="cpu",
+        dtype=torch.float32,
+        summary_dtype=torch.float32,
+    )
+    k_all = torch.randn(1, 2, 7, 16)
+    v_all = torch.randn(1, 2, 7, 16)
+    k_idx_all = torch.randn(1, 7, 1, 8)
+    # Write 5 tokens in one batch, then 1 token twice (exercises m_tok>1 and m_tok==1 fast paths).
+    r4.write_range(0, k_all[:, :, :5, :], v_all[:, :, :5, :], start_pos=0, seq_id=0, k_idx=k_idx_all[:, :5])
+    assert r4._host_seq_lens[0] == 5 and int(r4.seq_lens[0].item()) == 5
+    r4.write_range(0, k_all[:, :, 5:6, :], v_all[:, :, 5:6, :], start_pos=5, seq_id=0, k_idx=k_idx_all[:, 5:6])
+    r4.write_range(0, k_all[:, :, 6:7, :], v_all[:, :, 6:7, :], start_pos=6, seq_id=0, k_idx=k_idx_all[:, 6:7])
+    assert r4._host_seq_lens[0] == 7 and int(r4.seq_lens[0].item()) == 7
+
+    # Logical block 0 covers [0:4], logical block 1 covers [4:7].
+    assert torch.allclose(r4.k_blk_summary[0][0, 0], k_idx_all[0, 0:4].mean(dim=0), atol=1e-4)
+    assert torch.allclose(r4.k_blk_summary[0][0, 1], k_idx_all[0, 4:7].mean(dim=0), atol=1e-4)
+
+    # Crop back to 5 tokens and confirm summary & host seq_len match [4:5].
+    r4.crop(5, seq_id=0)
+    assert r4._host_seq_lens[0] == 5 and int(r4.seq_lens[0].item()) == 5
+    assert torch.allclose(r4.k_blk_summary[0][0, 1], k_idx_all[0, 4:5].mean(dim=0), atol=1e-4)
+
+    mla = MLALatentFP4Cache(
+        num_layers=1,
+        d_c=32,
+        d_rope=8,
+        max_seq_len=32,
+        d_pool=16,
+        page_size=4,
+        top_k_blocks=4,
+        max_batch_size=2,
+        store_k_pe_summary=True,
+        device="cpu",
+        k_pe_dtype=torch.float32,
+        summary_dtype=torch.float32,
+    )
+    c_all = torch.randn(1, 6, 32)
+    kpe_all = torch.randn(1, 6, 8)
+    mla.write_range(0, c_all[:, :5, :], kpe_all[:, :5, :], start_pos=0, seq_id=0)
+    assert mla._host_seq_lens[0] == 5 and int(mla.seq_lens[0].item()) == 5
+    mla.write_range(0, c_all[:, 5:6, :], kpe_all[:, 5:6, :], start_pos=5, seq_id=0)
+    assert mla._host_seq_lens[0] == 6 and int(mla.seq_lens[0].item()) == 6
+
+    assert torch.allclose(mla.k_pool_summary[0][0, 0], c_all[0, 0:4, :16].mean(dim=0), atol=1e-4)
+    assert torch.allclose(mla.k_pool_summary[0][0, 1], c_all[0, 4:6, :16].mean(dim=0), atol=1e-4)
+    assert torch.allclose(mla.k_pe_summary[0][0, 1], kpe_all[0, 4:6].mean(dim=0), atol=1e-4)
+
+    mla.crop(3, seq_id=0)
+    assert mla._host_seq_lens[0] == 3 and int(mla.seq_lens[0].item()) == 3
+    mla.reset()
+    assert mla._host_seq_lens[0] == 0 and int(mla.seq_lens[0].item()) == 0
+
+
+def test_hybrid_runner_defaults_telemetry_off_and_ab_bf16() -> None:
+    """MoE telemetry is opt-in (default False) and fused i8 ab projection is off by default."""
+    from types import SimpleNamespace
+
+    runner = object.__new__(HybridFastDecodeRunner)
+    runner._allow_fused_ab_i8 = False
+    runner._has_fused_conv_gdn_ab = True
+    runner._spec_uses_fused_conv_gdn = lambda _s: True
+    spec = SimpleNamespace(
+        qkvz_fused=SimpleNamespace(shared_signs=True, uses_dp4a_i8=lambda _dt: True),
+        in_norm_params=(torch.ones(16), 1e-6),
+        ab_w_rot_i8=torch.zeros((8, 16), dtype=torch.int8),
+        ab_row_sc=torch.ones(8),
+        ab_subspace_dim=64,
+    )
+    assert runner._spec_uses_fused_conv_gdn_ab(spec, torch.bfloat16) is False
+    runner._allow_fused_ab_i8 = True
+    assert runner._spec_uses_fused_conv_gdn_ab(spec, torch.bfloat16) is True
+
+
+def test_mla_and_sparse_r4_write_one_gpu_parity() -> None:
+    """CUDA-Graph-safe write_one_gpu matches write_range for both SparseR4KVCache and MLALatentFP4Cache."""
+    from mate.sparse_kv import MLALatentFP4Cache, SparseR4KVCache
+
+    torch.manual_seed(17)
+    r4_ref = SparseR4KVCache(
+        num_layers=1,
+        n_kv_heads=2,
+        head_dim=16,
+        max_seq_len=32,
+        page_size=4,
+        top_k_blocks=4,
+        h_idx_k=1,
+        d_idx=8,
+        max_batch_size=1,
+        device="cpu",
+        dtype=torch.float32,
+        summary_dtype=torch.float32,
+    )
+    r4_gpu = SparseR4KVCache(
+        num_layers=1,
+        n_kv_heads=2,
+        head_dim=16,
+        max_seq_len=32,
+        page_size=4,
+        top_k_blocks=4,
+        h_idx_k=1,
+        d_idx=8,
+        max_batch_size=1,
+        device="cpu",
+        dtype=torch.float32,
+        summary_dtype=torch.float32,
+    )
+    r4_gpu.ensure_blocks(0, 32)
+
+    k_all = torch.randn(1, 2, 7, 16)
+    v_all = torch.randn(1, 2, 7, 16)
+    k_idx_all = torch.randn(1, 7, 1, 8)
+    q = torch.randn(1, 4, 1, 16)
+    q_idx = torch.randn(1, 1, 1, 8)
+
+    r4_ref.write_range(0, k_all, v_all, start_pos=0, seq_id=0, k_idx=k_idx_all)
+    # Prefill 5 tokens via write_range, then append remaining tokens via write_one_gpu.
+    r4_gpu.write_range(0, k_all[:, :, :5, :], v_all[:, :, :5, :], start_pos=0, seq_id=0, k_idx=k_idx_all[:, :5])
+    for pos in range(5, 7):
+        pos_t = torch.tensor([pos], dtype=torch.long)
+        r4_gpu.write_one_gpu(
+            0,
+            pos_t,
+            k_all[:, :, pos : pos + 1, :],
+            v_all[:, :, pos : pos + 1, :],
+            seq_id=0,
+            k_idx=k_idx_all[:, pos : pos + 1],
+        )
+    r4_gpu.sync_host_seq_len(7, seq_id=0)
+
+    assert int(r4_gpu.seq_lens[0].item()) == 7
+    assert torch.allclose(r4_gpu.k_blk_summary[0][0, :2], r4_ref.k_blk_summary[0][0, :2], atol=1e-5)
+    assert torch.equal(r4_gpu._blk_tok_counts[0][0, :2], r4_ref._blk_tok_counts[0][0, :2])
+    out_ref = r4_ref.attend_sparse(0, q, q_idx=q_idx, seq_id=0, csa2_mode=0, graph_mode=False)
+    out_gpu = r4_gpu.attend_sparse(0, q, q_idx=q_idx, seq_id=0, csa2_mode=0, graph_mode=True)
+    assert torch.allclose(out_gpu, out_ref, atol=1e-5)
+
+    mla_ref = MLALatentFP4Cache(
+        num_layers=1,
+        d_c=32,
+        d_rope=8,
+        max_seq_len=32,
+        d_pool=16,
+        page_size=4,
+        top_k_blocks=4,
+        max_batch_size=1,
+        store_k_pe_summary=True,
+        device="cpu",
+        k_pe_dtype=torch.float32,
+        summary_dtype=torch.float32,
+    )
+    mla_gpu = MLALatentFP4Cache(
+        num_layers=1,
+        d_c=32,
+        d_rope=8,
+        max_seq_len=32,
+        d_pool=16,
+        page_size=4,
+        top_k_blocks=4,
+        max_batch_size=1,
+        store_k_pe_summary=True,
+        device="cpu",
+        k_pe_dtype=torch.float32,
+        summary_dtype=torch.float32,
+    )
+    mla_gpu.ensure_blocks(0, 32)
+
+    c_all = torch.randn(1, 6, 32)
+    kpe_all = torch.randn(1, 6, 8)
+    q_nope = torch.randn(1, 2, 1, 32)
+    q_pe = torch.randn(1, 2, 1, 8)
+    q_pool = torch.randn(1, 1, 16)
+
+    mla_ref.write_range(0, c_all, kpe_all, start_pos=0, seq_id=0)
+    mla_gpu.write_range(0, c_all[:, :5, :], kpe_all[:, :5, :], start_pos=0, seq_id=0)
+    for pos in range(5, 6):
+        pos_t = torch.tensor([pos], dtype=torch.long)
+        mla_gpu.write_one_gpu(
+            0,
+            pos_t,
+            c_all[:, pos : pos + 1, :],
+            kpe_all[:, pos : pos + 1, :],
+            seq_id=0,
+        )
+    mla_gpu.sync_host_seq_len(6, seq_id=0)
+
+    assert int(mla_gpu.seq_lens[0].item()) == 6
+    assert torch.allclose(mla_gpu.k_pool_summary[0][0, :2], mla_ref.k_pool_summary[0][0, :2], atol=1e-5)
+    assert mla_gpu.k_pe_summary is not None and mla_ref.k_pe_summary is not None
+    assert torch.allclose(mla_gpu.k_pe_summary[0][0, :2], mla_ref.k_pe_summary[0][0, :2], atol=1e-5)
+    mla_out_ref = mla_ref.attend(0, q_nope, q_pe, q_idx=q_pool, seq_id=0, graph_mode=False)
+    mla_out_gpu = mla_gpu.attend(0, q_nope, q_pe, q_idx=q_pool, seq_id=0, graph_mode=True)
+    assert torch.allclose(mla_out_gpu, mla_out_ref, atol=1e-5)
+
+
+def test_m1_static_engram_decoupled_parity() -> None:
+    """Static Engram buffer staging matches direct PrefetchHandle fusion on both hidden and h_state."""
+    torch.manual_seed(23)
+    emb_val = torch.randn(1, 1, 16)
+
+    class _DummyEngine:
+        def resolve_prefetch(self, _handle):
+            return emb_val
+
+    runner = object.__new__(HybridFastDecodeRunner)
+    runner.device = torch.device("cpu")
+    runner.dtype = torch.float32
+    runner._engram_engine = _DummyEngine()
+    runner._engram_layer_ids = {1}
+    runner._engram_layer_mods = {1: (None, None)}
+    runner._m1_static_engram = {1: torch.zeros((1, 1, 16), dtype=torch.float32)}
+    runner._launch_engram_prefetch = lambda _toks, start_pos: object()
+
+    runner._stage_m1_static_engram(tok_id=42, pos_i=3)
+    assert torch.equal(runner._m1_static_engram[1], emb_val)
+
+    hidden = torch.randn(1, 1, 16)
+    h_direct = runner._apply_engram_at_layer(1, hidden, object(), [None])
+    h_static = runner._apply_engram_at_layer(
+        1, hidden, None, [None], static_emb=runner._m1_static_engram[1]
+    )
+    assert torch.allclose(h_static, h_direct, atol=1e-6)
+
+    h_state = torch.randn(1, 1, 4, 16)
+    hd_dir, st_dir = runner._apply_engram_to_state(1, hidden, h_state, object(), [None])
+    hd_sta, st_sta = runner._apply_engram_to_state(
+        1, hidden, h_state, None, [None], static_emb=runner._m1_static_engram[1]
+    )
+    assert torch.allclose(hd_sta, hd_dir, atol=1e-6)
+    assert st_sta is not None and st_dir is not None
+    assert torch.allclose(st_sta, st_dir, atol=1e-6)
+
+
+def test_live_hy4_qsplit_and_vup_bmm_parity() -> None:
+    """_LiveHy4QSplitCore and _LiveHy4VUpProj bmm fast paths match einsum reference for M=1 and M>1."""
+    import importlib.util
+    from pathlib import Path
+
+    bench_path = Path(__file__).resolve().parent.parent / "benchmarks" / "bench_b64_and_hy4_flash.py"
+    spec = importlib.util.spec_from_file_location("bench_b64_and_hy4_flash", bench_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _LiveHy4QSplitCore = mod._LiveHy4QSplitCore
+    _LiveHy4VUpProj = mod._LiveHy4VUpProj
+
+    torch.manual_seed(31)
+    n_heads, d_nope, d_rope, d_c, v_head_dim = 4, 16, 8, 24, 12
+    w_uk = torch.randn(n_heads, d_nope, d_c)
+    w_uv = torch.randn(n_heads, v_head_dim, d_c)
+
+    q_a = torch.nn.Linear(16, 16, bias=False)
+    q_b = torch.nn.Linear(16, n_heads * (d_nope + d_rope), bias=False)
+    q_core = _LiveHy4QSplitCore(
+        q_a_proj=q_a,
+        q_a_norm=None,
+        q_b_proj=q_b,
+        w_uk=w_uk,
+        num_heads=n_heads,
+        d_nope=d_nope,
+        d_rope=d_rope,
+        d_c=d_c,
+    )
+    v_up = _LiveHy4VUpProj(w_uv=w_uv, d_c=d_c)
+
+    for m in (1, 4):
+        x = torch.randn(1, m, 16)
+        got_q = q_core.compute_q_nope(x)
+        q_full = q_b(q_a(x)).view(1, m, n_heads, d_nope + d_rope)
+        ref_q = torch.einsum("...hd,hdc->...hc", q_full[..., :d_nope], w_uk).reshape(1, m, n_heads * d_c)
+        assert torch.allclose(got_q, ref_q, atol=1e-5)
+
+        ctx_c = torch.randn(1, m, n_heads, d_c)
+        got_v = v_up(ctx_c)
+        ref_v = torch.einsum("...hc,hvc->...hv", ctx_c, w_uv)
+        assert torch.allclose(got_v, ref_v, atol=1e-5)

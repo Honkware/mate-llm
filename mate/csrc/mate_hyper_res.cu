@@ -858,73 +858,206 @@ __global__ __launch_bounds__(HYPER_THREADS, 2) void hyper_ihc4_kernel(
     const float a_post = alpha_scales[1];
     const float a_width = alpha_scales[2];
 
-    // Step 1: Per-branch RMSNorm + dynamic depth/width logits in a single pass per branch
-    for (int i = 0; i < n_branches; ++i) {
-        const int64_t br_off = state_row_off + static_cast<int64_t>(i) * hidden_size;
-        float loc_sq = 0.0f;
-        float loc_pre = 0.0f;
-        float loc_post = 0.0f;
-        float loc_w0 = 0.0f, loc_w1 = 0.0f, loc_w2 = 0.0f, loc_w3 = 0.0f;
-        float loc_w4 = 0.0f, loc_w5 = 0.0f, loc_w6 = 0.0f, loc_w7 = 0.0f;
+    if constexpr (N_BRANCH == 4) {
+        __shared__ float sh_red[HYPER_WARPS][28];
+        __shared__ float sh_tot[28];
+
+        const int64_t h_stride = static_cast<int64_t>(hidden_size);
+        const int64_t br0 = state_row_off;
+        const int64_t br1 = br0 + h_stride;
+        const int64_t br2 = br1 + h_stride;
+        const int64_t br3 = br2 + h_stride;
+
+        float sq0 = 0.0f, sq1 = 0.0f, sq2 = 0.0f, sq3 = 0.0f;
+        float pre0 = 0.0f, pre1 = 0.0f, pre2 = 0.0f, pre3 = 0.0f;
+        float post0 = 0.0f, post1 = 0.0f, post2 = 0.0f, post3 = 0.0f;
+        float w00 = 0.0f, w01 = 0.0f, w02 = 0.0f, w03 = 0.0f;
+        float w10 = 0.0f, w11 = 0.0f, w12 = 0.0f, w13 = 0.0f;
+        float w20 = 0.0f, w21 = 0.0f, w22 = 0.0f, w23 = 0.0f;
+        float w30 = 0.0f, w31 = 0.0f, w32 = 0.0f, w33 = 0.0f;
 
         for (int d = tid; d < hidden_size; d += HYPER_THREADS) {
-            const float hv = hyper_load_f32(h_state, br_off + d, state_dtype);
-            loc_sq = fmaf(hv, hv, loc_sq);
-            loc_pre = fmaf(hv, hyper_load_f32(phi_pre, d, phi_pre_dtype), loc_pre);
-            loc_post = fmaf(hv, hyper_load_f32(phi_post, d, phi_post_dtype), loc_post);
+            const float h0 = hyper_load_f32(h_state, br0 + d, state_dtype);
+            const float h1 = hyper_load_f32(h_state, br1 + d, state_dtype);
+            const float h2 = hyper_load_f32(h_state, br2 + d, state_dtype);
+            const float h3 = hyper_load_f32(h_state, br3 + d, state_dtype);
+            const float pp = hyper_load_f32(phi_pre, d, phi_pre_dtype);
+            const float po = hyper_load_f32(phi_post, d, phi_post_dtype);
+            const int64_t pw_row = static_cast<int64_t>(d) * 4;
+            const float pw0 = hyper_load_f32(phi_width, pw_row + 0, phi_w_dtype);
+            const float pw1 = hyper_load_f32(phi_width, pw_row + 1, phi_w_dtype);
+            const float pw2 = hyper_load_f32(phi_width, pw_row + 2, phi_w_dtype);
+            const float pw3 = hyper_load_f32(phi_width, pw_row + 3, phi_w_dtype);
 
-            const int64_t pw_row = static_cast<int64_t>(d) * n_branches;
-            if (0 < n_branches) loc_w0 = fmaf(hv, hyper_load_f32(phi_width, pw_row + 0, phi_w_dtype), loc_w0);
-            if (1 < n_branches) loc_w1 = fmaf(hv, hyper_load_f32(phi_width, pw_row + 1, phi_w_dtype), loc_w1);
-            if (2 < n_branches) loc_w2 = fmaf(hv, hyper_load_f32(phi_width, pw_row + 2, phi_w_dtype), loc_w2);
-            if (3 < n_branches) loc_w3 = fmaf(hv, hyper_load_f32(phi_width, pw_row + 3, phi_w_dtype), loc_w3);
-            if (4 < n_branches) loc_w4 = fmaf(hv, hyper_load_f32(phi_width, pw_row + 4, phi_w_dtype), loc_w4);
-            if (5 < n_branches) loc_w5 = fmaf(hv, hyper_load_f32(phi_width, pw_row + 5, phi_w_dtype), loc_w5);
-            if (6 < n_branches) loc_w6 = fmaf(hv, hyper_load_f32(phi_width, pw_row + 6, phi_w_dtype), loc_w6);
-            if (7 < n_branches) loc_w7 = fmaf(hv, hyper_load_f32(phi_width, pw_row + 7, phi_w_dtype), loc_w7);
+            sq0 = fmaf(h0, h0, sq0);
+            sq1 = fmaf(h1, h1, sq1);
+            sq2 = fmaf(h2, h2, sq2);
+            sq3 = fmaf(h3, h3, sq3);
+
+            pre0 = fmaf(h0, pp, pre0);
+            pre1 = fmaf(h1, pp, pre1);
+            pre2 = fmaf(h2, pp, pre2);
+            pre3 = fmaf(h3, pp, pre3);
+
+            post0 = fmaf(h0, po, post0);
+            post1 = fmaf(h1, po, post1);
+            post2 = fmaf(h2, po, post2);
+            post3 = fmaf(h3, po, post3);
+
+            w00 = fmaf(h0, pw0, w00); w01 = fmaf(h0, pw1, w01); w02 = fmaf(h0, pw2, w02); w03 = fmaf(h0, pw3, w03);
+            w10 = fmaf(h1, pw0, w10); w11 = fmaf(h1, pw1, w11); w12 = fmaf(h1, pw2, w12); w13 = fmaf(h1, pw3, w13);
+            w20 = fmaf(h2, pw0, w20); w21 = fmaf(h2, pw1, w21); w22 = fmaf(h2, pw2, w22); w23 = fmaf(h2, pw3, w23);
+            w30 = fmaf(h3, pw0, w30); w31 = fmaf(h3, pw1, w31); w32 = fmaf(h3, pw2, w32); w33 = fmaf(h3, pw3, w33);
         }
 
-        const float tot_sq = block_sum_f32(loc_sq, sh_warp, warp_id, lane);
-        const float inv_rms_i = rsqrtf(tot_sq / static_cast<float>(hidden_size) + eps);
+        const float r0 = warp_sum_f32(sq0);
+        const float r1 = warp_sum_f32(sq1);
+        const float r2 = warp_sum_f32(sq2);
+        const float r3 = warp_sum_f32(sq3);
+        const float r4 = warp_sum_f32(pre0);
+        const float r5 = warp_sum_f32(pre1);
+        const float r6 = warp_sum_f32(pre2);
+        const float r7 = warp_sum_f32(pre3);
+        const float r8 = warp_sum_f32(post0);
+        const float r9 = warp_sum_f32(post1);
+        const float r10 = warp_sum_f32(post2);
+        const float r11 = warp_sum_f32(post3);
+        const float r12 = warp_sum_f32(w00);
+        const float r13 = warp_sum_f32(w01);
+        const float r14 = warp_sum_f32(w02);
+        const float r15 = warp_sum_f32(w03);
+        const float r16 = warp_sum_f32(w10);
+        const float r17 = warp_sum_f32(w11);
+        const float r18 = warp_sum_f32(w12);
+        const float r19 = warp_sum_f32(w13);
+        const float r20 = warp_sum_f32(w20);
+        const float r21 = warp_sum_f32(w21);
+        const float r22 = warp_sum_f32(w22);
+        const float r23 = warp_sum_f32(w23);
+        const float r24 = warp_sum_f32(w30);
+        const float r25 = warp_sum_f32(w31);
+        const float r26 = warp_sum_f32(w32);
+        const float r27 = warp_sum_f32(w33);
 
-        const float tot_pre = block_sum_f32(loc_pre, sh_warp, warp_id, lane);
-        const float tot_post = block_sum_f32(loc_post, sh_warp, warp_id, lane);
+        if (lane == 0) {
+            sh_red[warp_id][0] = r0;   sh_red[warp_id][1] = r1;   sh_red[warp_id][2] = r2;   sh_red[warp_id][3] = r3;
+            sh_red[warp_id][4] = r4;   sh_red[warp_id][5] = r5;   sh_red[warp_id][6] = r6;   sh_red[warp_id][7] = r7;
+            sh_red[warp_id][8] = r8;   sh_red[warp_id][9] = r9;   sh_red[warp_id][10] = r10; sh_red[warp_id][11] = r11;
+            sh_red[warp_id][12] = r12; sh_red[warp_id][13] = r13; sh_red[warp_id][14] = r14; sh_red[warp_id][15] = r15;
+            sh_red[warp_id][16] = r16; sh_red[warp_id][17] = r17; sh_red[warp_id][18] = r18; sh_red[warp_id][19] = r19;
+            sh_red[warp_id][20] = r20; sh_red[warp_id][21] = r21; sh_red[warp_id][22] = r22; sh_red[warp_id][23] = r23;
+            sh_red[warp_id][24] = r24; sh_red[warp_id][25] = r25; sh_red[warp_id][26] = r26; sh_red[warp_id][27] = r27;
+        }
+        __syncthreads();
+
+        if (tid < 28) {
+            float acc = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < HYPER_WARPS; ++w) {
+                acc += sh_red[w][tid];
+            }
+            sh_tot[tid] = acc;
+        }
+        __syncthreads();
+
         if (tid == 0) {
-            const float bp = hyper_load_f32(b_pre, i, b_pre_dtype);
-            const float bo = hyper_load_f32(b_post, i, b_post_dtype);
-            sh_g_pre[i] = fmaf(a_pre, tot_pre * inv_rms_i, bp);
-            sh_g_post[i] = 2.0f * hyper_sigmoid(fmaf(a_post, tot_post * inv_rms_i, bo));
+            const float h_f = static_cast<float>(hidden_size);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float inv_rms_i = rsqrtf(sh_tot[i] / h_f + eps);
+                const float bp = hyper_load_f32(b_pre, i, b_pre_dtype);
+                const float bo = hyper_load_f32(b_post, i, b_post_dtype);
+                sh_g_pre[i] = fmaf(a_pre, sh_tot[4 + i] * inv_rms_i, bp);
+                sh_g_post[i] = 2.0f * hyper_sigmoid(fmaf(a_post, sh_tot[8 + i] * inv_rms_i, bo));
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int ij = i * 4 + j;
+                    const float bw = hyper_load_f32(b_width, ij, b_w_dtype);
+                    sh_m_res[ij] = fmaf(a_width, sh_tot[12 + ij] * inv_rms_i, bw);
+                }
+            }
+            if (convex_pre) {
+                hyper_vec_softmax_inplace(sh_g_pre, 4);
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    sh_g_pre[i] = hyper_sigmoid(sh_g_pre[i]);
+                }
+            }
+            if (sinkhorn_iters > 0) {
+                hyper_sinkhorn_inplace(sh_m_res, 4, sinkhorn_iters, sinkhorn_eps);
+            } else {
+                hyper_row_softmax_inplace(sh_m_res, 4);
+            }
         }
+        __syncthreads();
+    } else {
+        for (int i = 0; i < n_branches; ++i) {
+            const int64_t br_off = state_row_off + static_cast<int64_t>(i) * hidden_size;
+            float loc_sq = 0.0f;
+            float loc_pre = 0.0f;
+            float loc_post = 0.0f;
+            float loc_w0 = 0.0f, loc_w1 = 0.0f, loc_w2 = 0.0f, loc_w3 = 0.0f;
+            float loc_w4 = 0.0f, loc_w5 = 0.0f, loc_w6 = 0.0f, loc_w7 = 0.0f;
 
-        for (int j = 0; j < n_branches; ++j) {
-            const float loc_wj = hyper_select8(
-                j, loc_w0, loc_w1, loc_w2, loc_w3, loc_w4, loc_w5, loc_w6, loc_w7);
-            const float tot_wj = block_sum_f32(loc_wj, sh_warp, warp_id, lane);
+            for (int d = tid; d < hidden_size; d += HYPER_THREADS) {
+                const float hv = hyper_load_f32(h_state, br_off + d, state_dtype);
+                loc_sq = fmaf(hv, hv, loc_sq);
+                loc_pre = fmaf(hv, hyper_load_f32(phi_pre, d, phi_pre_dtype), loc_pre);
+                loc_post = fmaf(hv, hyper_load_f32(phi_post, d, phi_post_dtype), loc_post);
+
+                const int64_t pw_row = static_cast<int64_t>(d) * n_branches;
+                if (0 < n_branches) loc_w0 = fmaf(hv, hyper_load_f32(phi_width, pw_row + 0, phi_w_dtype), loc_w0);
+                if (1 < n_branches) loc_w1 = fmaf(hv, hyper_load_f32(phi_width, pw_row + 1, phi_w_dtype), loc_w1);
+                if (2 < n_branches) loc_w2 = fmaf(hv, hyper_load_f32(phi_width, pw_row + 2, phi_w_dtype), loc_w2);
+                if (3 < n_branches) loc_w3 = fmaf(hv, hyper_load_f32(phi_width, pw_row + 3, phi_w_dtype), loc_w3);
+                if (4 < n_branches) loc_w4 = fmaf(hv, hyper_load_f32(phi_width, pw_row + 4, phi_w_dtype), loc_w4);
+                if (5 < n_branches) loc_w5 = fmaf(hv, hyper_load_f32(phi_width, pw_row + 5, phi_w_dtype), loc_w5);
+                if (6 < n_branches) loc_w6 = fmaf(hv, hyper_load_f32(phi_width, pw_row + 6, phi_w_dtype), loc_w6);
+                if (7 < n_branches) loc_w7 = fmaf(hv, hyper_load_f32(phi_width, pw_row + 7, phi_w_dtype), loc_w7);
+            }
+
+            const float tot_sq = block_sum_f32(loc_sq, sh_warp, warp_id, lane);
+            const float inv_rms_i = rsqrtf(tot_sq / static_cast<float>(hidden_size) + eps);
+
+            const float tot_pre = block_sum_f32(loc_pre, sh_warp, warp_id, lane);
+            const float tot_post = block_sum_f32(loc_post, sh_warp, warp_id, lane);
             if (tid == 0) {
-                const int ij = i * n_branches + j;
-                const float bw = hyper_load_f32(b_width, ij, b_w_dtype);
-                sh_m_res[ij] = fmaf(a_width, tot_wj * inv_rms_i, bw);
+                const float bp = hyper_load_f32(b_pre, i, b_pre_dtype);
+                const float bo = hyper_load_f32(b_post, i, b_post_dtype);
+                sh_g_pre[i] = fmaf(a_pre, tot_pre * inv_rms_i, bp);
+                sh_g_post[i] = 2.0f * hyper_sigmoid(fmaf(a_post, tot_post * inv_rms_i, bo));
             }
-        }
-    }
-    __syncthreads();
 
-    // Step 2: Convex / Sinkhorn projection on width matrix and pre-combine gate
-    if (tid == 0) {
-        if (convex_pre) {
-            hyper_vec_softmax_inplace(sh_g_pre, n_branches);
-        } else {
-            for (int i = 0; i < n_branches; ++i) {
-                sh_g_pre[i] = hyper_sigmoid(sh_g_pre[i]);
+            for (int j = 0; j < n_branches; ++j) {
+                const float loc_wj = hyper_select8(
+                    j, loc_w0, loc_w1, loc_w2, loc_w3, loc_w4, loc_w5, loc_w6, loc_w7);
+                const float tot_wj = block_sum_f32(loc_wj, sh_warp, warp_id, lane);
+                if (tid == 0) {
+                    const int ij = i * n_branches + j;
+                    const float bw = hyper_load_f32(b_width, ij, b_w_dtype);
+                    sh_m_res[ij] = fmaf(a_width, tot_wj * inv_rms_i, bw);
+                }
             }
         }
-        if (sinkhorn_iters > 0) {
-            hyper_sinkhorn_inplace(sh_m_res, n_branches, sinkhorn_iters, sinkhorn_eps);
-        } else {
-            hyper_row_softmax_inplace(sh_m_res, n_branches);
+        __syncthreads();
+
+        if (tid == 0) {
+            if (convex_pre) {
+                hyper_vec_softmax_inplace(sh_g_pre, n_branches);
+            } else {
+                for (int i = 0; i < n_branches; ++i) {
+                    sh_g_pre[i] = hyper_sigmoid(sh_g_pre[i]);
+                }
+            }
+            if (sinkhorn_iters > 0) {
+                hyper_sinkhorn_inplace(sh_m_res, n_branches, sinkhorn_iters, sinkhorn_eps);
+            } else {
+                hyper_row_softmax_inplace(sh_m_res, n_branches);
+            }
         }
+        __syncthreads();
     }
-    __syncthreads();
 
     const int n_gates = 2 * n_branches + n_branches * n_branches;
     if (gates_out != nullptr && tid < n_gates) {
@@ -938,12 +1071,245 @@ __global__ __launch_bounds__(HYPER_THREADS, 2) void hyper_ihc4_kernel(
         }
     }
 
-    // Step 3: Fused width/depth combine + RMSNorm + optional FWHT-INT8
     hyper_branch_update_and_epilogue<N_BRANCH, SUBSPACE_DIM>(
         h_state, sublayer_out, h_state_out, x_norm_out,
         norm_weight, signs_in, x_i8_out, x_scales_out,
         sh_g_pre, sh_g_post, sh_m_res, sh_warp, sh_x,
         m, n_branches, hidden_size, padded_in, n_groups,
+        state_dtype, sub_dtype, norm_w_dtype, sign_is_i8,
+        eps, weight_offset, combine_after_update, use_sh_x,
+        tid, warp_id, lane);
+}
+
+// Multi-CTA stage-1 reduction for 4-branch IHC4 at small batch_m (e.g. M=1).
+// Splits the hidden_size dot products across gridDim.x CTAs so all 12+ tiles
+// of H=3072 stream in parallel across SMs instead of serializing on 1 CTA.
+__global__ __launch_bounds__(HYPER_THREADS, 4) void hyper_ihc4_reduce4_kernel(
+    const void* __restrict__ h_state,
+    const void* __restrict__ phi_width,
+    const void* __restrict__ phi_pre,
+    const void* __restrict__ phi_post,
+    float* __restrict__ partials,
+    int hidden_size,
+    int state_dtype,
+    int phi_w_dtype,
+    int phi_pre_dtype,
+    int phi_post_dtype) {
+    __shared__ float sh_red[HYPER_WARPS][28];
+
+    const int bx = static_cast<int>(blockIdx.x);
+    const int c_blocks = static_cast<int>(gridDim.x);
+    const int64_t m = static_cast<int64_t>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    const int64_t h_stride = static_cast<int64_t>(hidden_size);
+    const int64_t br0 = m * 4 * h_stride;
+    const int64_t br1 = br0 + h_stride;
+    const int64_t br2 = br1 + h_stride;
+    const int64_t br3 = br2 + h_stride;
+
+    float sq0 = 0.0f, sq1 = 0.0f, sq2 = 0.0f, sq3 = 0.0f;
+    float pre0 = 0.0f, pre1 = 0.0f, pre2 = 0.0f, pre3 = 0.0f;
+    float post0 = 0.0f, post1 = 0.0f, post2 = 0.0f, post3 = 0.0f;
+    float w00 = 0.0f, w01 = 0.0f, w02 = 0.0f, w03 = 0.0f;
+    float w10 = 0.0f, w11 = 0.0f, w12 = 0.0f, w13 = 0.0f;
+    float w20 = 0.0f, w21 = 0.0f, w22 = 0.0f, w23 = 0.0f;
+    float w30 = 0.0f, w31 = 0.0f, w32 = 0.0f, w33 = 0.0f;
+
+    const int d_stride = c_blocks * HYPER_THREADS;
+    for (int d = bx * HYPER_THREADS + tid; d < hidden_size; d += d_stride) {
+        const float h0 = hyper_load_f32(h_state, br0 + d, state_dtype);
+        const float h1 = hyper_load_f32(h_state, br1 + d, state_dtype);
+        const float h2 = hyper_load_f32(h_state, br2 + d, state_dtype);
+        const float h3 = hyper_load_f32(h_state, br3 + d, state_dtype);
+        const float pp = hyper_load_f32(phi_pre, d, phi_pre_dtype);
+        const float po = hyper_load_f32(phi_post, d, phi_post_dtype);
+        const int64_t pw_row = static_cast<int64_t>(d) * 4;
+        const float pw0 = hyper_load_f32(phi_width, pw_row + 0, phi_w_dtype);
+        const float pw1 = hyper_load_f32(phi_width, pw_row + 1, phi_w_dtype);
+        const float pw2 = hyper_load_f32(phi_width, pw_row + 2, phi_w_dtype);
+        const float pw3 = hyper_load_f32(phi_width, pw_row + 3, phi_w_dtype);
+
+        sq0 = fmaf(h0, h0, sq0);
+        sq1 = fmaf(h1, h1, sq1);
+        sq2 = fmaf(h2, h2, sq2);
+        sq3 = fmaf(h3, h3, sq3);
+
+        pre0 = fmaf(h0, pp, pre0);
+        pre1 = fmaf(h1, pp, pre1);
+        pre2 = fmaf(h2, pp, pre2);
+        pre3 = fmaf(h3, pp, pre3);
+
+        post0 = fmaf(h0, po, post0);
+        post1 = fmaf(h1, po, post1);
+        post2 = fmaf(h2, po, post2);
+        post3 = fmaf(h3, po, post3);
+
+        w00 = fmaf(h0, pw0, w00); w01 = fmaf(h0, pw1, w01); w02 = fmaf(h0, pw2, w02); w03 = fmaf(h0, pw3, w03);
+        w10 = fmaf(h1, pw0, w10); w11 = fmaf(h1, pw1, w11); w12 = fmaf(h1, pw2, w12); w13 = fmaf(h1, pw3, w13);
+        w20 = fmaf(h2, pw0, w20); w21 = fmaf(h2, pw1, w21); w22 = fmaf(h2, pw2, w22); w23 = fmaf(h2, pw3, w23);
+        w30 = fmaf(h3, pw0, w30); w31 = fmaf(h3, pw1, w31); w32 = fmaf(h3, pw2, w32); w33 = fmaf(h3, pw3, w33);
+    }
+
+    const float r0 = warp_sum_f32(sq0);
+    const float r1 = warp_sum_f32(sq1);
+    const float r2 = warp_sum_f32(sq2);
+    const float r3 = warp_sum_f32(sq3);
+    const float r4 = warp_sum_f32(pre0);
+    const float r5 = warp_sum_f32(pre1);
+    const float r6 = warp_sum_f32(pre2);
+    const float r7 = warp_sum_f32(pre3);
+    const float r8 = warp_sum_f32(post0);
+    const float r9 = warp_sum_f32(post1);
+    const float r10 = warp_sum_f32(post2);
+    const float r11 = warp_sum_f32(post3);
+    const float r12 = warp_sum_f32(w00);
+    const float r13 = warp_sum_f32(w01);
+    const float r14 = warp_sum_f32(w02);
+    const float r15 = warp_sum_f32(w03);
+    const float r16 = warp_sum_f32(w10);
+    const float r17 = warp_sum_f32(w11);
+    const float r18 = warp_sum_f32(w12);
+    const float r19 = warp_sum_f32(w13);
+    const float r20 = warp_sum_f32(w20);
+    const float r21 = warp_sum_f32(w21);
+    const float r22 = warp_sum_f32(w22);
+    const float r23 = warp_sum_f32(w23);
+    const float r24 = warp_sum_f32(w30);
+    const float r25 = warp_sum_f32(w31);
+    const float r26 = warp_sum_f32(w32);
+    const float r27 = warp_sum_f32(w33);
+
+    if (lane == 0) {
+        sh_red[warp_id][0] = r0;   sh_red[warp_id][1] = r1;   sh_red[warp_id][2] = r2;   sh_red[warp_id][3] = r3;
+        sh_red[warp_id][4] = r4;   sh_red[warp_id][5] = r5;   sh_red[warp_id][6] = r6;   sh_red[warp_id][7] = r7;
+        sh_red[warp_id][8] = r8;   sh_red[warp_id][9] = r9;   sh_red[warp_id][10] = r10; sh_red[warp_id][11] = r11;
+        sh_red[warp_id][12] = r12; sh_red[warp_id][13] = r13; sh_red[warp_id][14] = r14; sh_red[warp_id][15] = r15;
+        sh_red[warp_id][16] = r16; sh_red[warp_id][17] = r17; sh_red[warp_id][18] = r18; sh_red[warp_id][19] = r19;
+        sh_red[warp_id][20] = r20; sh_red[warp_id][21] = r21; sh_red[warp_id][22] = r22; sh_red[warp_id][23] = r23;
+        sh_red[warp_id][24] = r24; sh_red[warp_id][25] = r25; sh_red[warp_id][26] = r26; sh_red[warp_id][27] = r27;
+    }
+    __syncthreads();
+
+    if (tid < 28) {
+        float acc = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < HYPER_WARPS; ++w) {
+            acc += sh_red[w][tid];
+        }
+        partials[(m * static_cast<int64_t>(c_blocks) + bx) * 28 + tid] = acc;
+    }
+}
+
+template <int SUBSPACE_DIM>
+__global__ __launch_bounds__(HYPER_THREADS, 2) void hyper_ihc4_apply4_kernel(
+    const void* __restrict__ h_state,
+    const void* __restrict__ sublayer_out,
+    const float* __restrict__ partials,
+    const void* __restrict__ b_width,
+    const void* __restrict__ b_pre,
+    const void* __restrict__ b_post,
+    const float* __restrict__ alpha_scales,
+    const void* __restrict__ norm_weight,
+    const void* __restrict__ signs_in,
+    void* __restrict__ h_state_out,
+    void* __restrict__ x_norm_out,
+    int8_t* __restrict__ x_i8_out,
+    float* __restrict__ x_scales_out,
+    float* __restrict__ gates_out,
+    int c_blocks,
+    int hidden_size,
+    int padded_in,
+    int n_groups,
+    int state_dtype,
+    int sub_dtype,
+    int b_w_dtype,
+    int b_pre_dtype,
+    int b_post_dtype,
+    int norm_w_dtype,
+    int sign_is_i8,
+    float eps,
+    float weight_offset,
+    int sinkhorn_iters,
+    float sinkhorn_eps,
+    bool convex_pre,
+    bool combine_after_update,
+    bool use_sh_x) {
+    extern __shared__ float sh_x[];
+    __shared__ float sh_warp[HYPER_WARPS];
+    __shared__ float sh_tot[28];
+    __shared__ float sh_g_pre[4];
+    __shared__ float sh_g_post[4];
+    __shared__ float sh_m_res[16];
+
+    const int64_t m = static_cast<int64_t>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    if (tid < 28) {
+        const int64_t base = m * static_cast<int64_t>(c_blocks) * 28 + tid;
+        float acc = 0.0f;
+        for (int bx = 0; bx < c_blocks; ++bx) {
+            acc += partials[base + static_cast<int64_t>(bx) * 28];
+        }
+        sh_tot[tid] = acc;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        const float a_pre = alpha_scales[0];
+        const float a_post = alpha_scales[1];
+        const float a_width = alpha_scales[2];
+        const float h_f = static_cast<float>(hidden_size);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float inv_rms_i = rsqrtf(sh_tot[i] / h_f + eps);
+            const float bp = hyper_load_f32(b_pre, i, b_pre_dtype);
+            const float bo = hyper_load_f32(b_post, i, b_post_dtype);
+            sh_g_pre[i] = fmaf(a_pre, sh_tot[4 + i] * inv_rms_i, bp);
+            sh_g_post[i] = 2.0f * hyper_sigmoid(fmaf(a_post, sh_tot[8 + i] * inv_rms_i, bo));
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int ij = i * 4 + j;
+                const float bw = hyper_load_f32(b_width, ij, b_w_dtype);
+                sh_m_res[ij] = fmaf(a_width, sh_tot[12 + ij] * inv_rms_i, bw);
+            }
+        }
+        if (convex_pre) {
+            hyper_vec_softmax_inplace(sh_g_pre, 4);
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                sh_g_pre[i] = hyper_sigmoid(sh_g_pre[i]);
+            }
+        }
+        if (sinkhorn_iters > 0) {
+            hyper_sinkhorn_inplace(sh_m_res, 4, sinkhorn_iters, sinkhorn_eps);
+        } else {
+            hyper_row_softmax_inplace(sh_m_res, 4);
+        }
+    }
+    __syncthreads();
+
+    if (gates_out != nullptr && tid < 24) {
+        const int64_t g_off = m * 24 + tid;
+        if (tid < 4) {
+            gates_out[g_off] = sh_g_pre[tid];
+        } else if (tid < 8) {
+            gates_out[g_off] = sh_g_post[tid - 4];
+        } else {
+            gates_out[g_off] = sh_m_res[tid - 8];
+        }
+    }
+
+    hyper_branch_update_and_epilogue<4, SUBSPACE_DIM>(
+        h_state, sublayer_out, h_state_out, x_norm_out,
+        norm_weight, signs_in, x_i8_out, x_scales_out,
+        sh_g_pre, sh_g_post, sh_m_res, sh_warp, sh_x,
+        m, 4, hidden_size, padded_in, n_groups,
         state_dtype, sub_dtype, norm_w_dtype, sign_is_i8,
         eps, weight_offset, combine_after_update, use_sh_x,
         tid, warp_id, lane);
@@ -2191,7 +2557,45 @@ std::vector<torch::Tensor> mate_cuda_hyper_ihc4(
     const dim3 block(HYPER_THREADS);
 
     if (n_branches == 4) {
-        if (has_signs && subspace_dim == 64) {
+        if (batch_m <= 8 && hidden_size >= 512) {
+            const int raw_blocks = static_cast<int>((hidden_size + HYPER_THREADS - 1) / HYPER_THREADS);
+            const int c_blocks = (raw_blocks < 16) ? raw_blocks : 16;
+            torch::Tensor partials = torch::empty(
+                {batch_m, c_blocks, 28}, h_c.options().dtype(torch::kFloat32));
+            const dim3 r_grid(
+                static_cast<unsigned int>(c_blocks),
+                static_cast<unsigned int>(batch_m));
+            hyper_ihc4_reduce4_kernel<<<r_grid, block, 0, stream>>>(
+                h_c.data_ptr(), pw_c.data_ptr(), pp_c.data_ptr(), po_c.data_ptr(),
+                partials.data_ptr<float>(),
+                static_cast<int>(hidden_size),
+                state_dtype, pw_dtype, pp_dtype, po_dtype);
+            if (has_signs && subspace_dim == 64) {
+                hyper_ihc4_apply4_kernel<64><<<grid, block, smem_bytes, stream>>>(
+                    h_c.data_ptr(), sub_ptr, partials.data_ptr<float>(),
+                    bw_c.data_ptr(), bp_c.data_ptr(), bo_c.data_ptr(),
+                    alpha_c.data_ptr<float>(), nw_c.data_ptr(), signs_ptr,
+                    h_out.data_ptr(), x_norm.data_ptr(), x_i8_ptr, x_sc_ptr, gates_ptr,
+                    c_blocks, static_cast<int>(hidden_size),
+                    static_cast<int>(padded_in), static_cast<int>(n_groups),
+                    state_dtype, sub_dtype, bw_dtype, bp_dtype, bo_dtype, nw_dtype,
+                    sign_is_i8, static_cast<float>(eps), static_cast<float>(weight_offset),
+                    static_cast<int>(sinkhorn_iters), static_cast<float>(sinkhorn_eps),
+                    convex_pre, combine_after_update, use_sh_x);
+            } else {
+                hyper_ihc4_apply4_kernel<128><<<grid, block, smem_bytes, stream>>>(
+                    h_c.data_ptr(), sub_ptr, partials.data_ptr<float>(),
+                    bw_c.data_ptr(), bp_c.data_ptr(), bo_c.data_ptr(),
+                    alpha_c.data_ptr<float>(), nw_c.data_ptr(), signs_ptr,
+                    h_out.data_ptr(), x_norm.data_ptr(), x_i8_ptr, x_sc_ptr, gates_ptr,
+                    c_blocks, static_cast<int>(hidden_size),
+                    static_cast<int>(padded_in), static_cast<int>(n_groups),
+                    state_dtype, sub_dtype, bw_dtype, bp_dtype, bo_dtype, nw_dtype,
+                    sign_is_i8, static_cast<float>(eps), static_cast<float>(weight_offset),
+                    static_cast<int>(sinkhorn_iters), static_cast<float>(sinkhorn_eps),
+                    convex_pre, combine_after_update, use_sh_x);
+            }
+        } else if (has_signs && subspace_dim == 64) {
             hyper_ihc4_kernel<4, 64><<<grid, block, smem_bytes, stream>>>(
                 h_c.data_ptr(), sub_ptr, pw_c.data_ptr(), pp_c.data_ptr(), po_c.data_ptr(),
                 bw_c.data_ptr(), bp_c.data_ptr(), bo_c.data_ptr(),

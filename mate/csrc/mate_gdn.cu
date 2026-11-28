@@ -3981,7 +3981,9 @@ gdn_treewy_verify_128_kernel(
                 __syncthreads();
             }
             const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(state_ckpt);
+            const uint32_t pos_val = static_cast<uint32_t>(last_node);
             const uint32_t sr_seed =
+                (pos_val * 2654435761u) ^
                 (static_cast<uint32_t>((ptr_bits >> 6) ^ (ptr_bits >> 34)) * 0x9e3779b1u) ^
                 (static_cast<uint32_t>(bs) * 0x85ebca6bu) ^
                 (static_cast<uint32_t>(hv) << 14);
@@ -4576,7 +4578,8 @@ gdn_treewy_commit_128_kernel(
     int alog_dtype,
     int dt_dtype,
     int scale_dtype,
-    float pace_clip_alpha) {
+    float pace_clip_alpha,
+    int pos_base) {
     static constexpr bool IS_H2_FP8 = (STATE_MODE == GDN_STATE_H2_FP8);
     const int hv = static_cast<int>(blockIdx.x);
     const int bs = static_cast<int>(blockIdx.y);
@@ -4698,7 +4701,9 @@ gdn_treewy_commit_128_kernel(
     }
 
     const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(state_ptr);
+    const uint32_t pos_val = static_cast<uint32_t>(pos_base + sh_accept[alen - 1]);
     const uint32_t sr_seed =
+        (pos_val * 2654435761u) ^
         (static_cast<uint32_t>((ptr_bits >> 6) ^ (ptr_bits >> 34)) * 0x9e3779b1u) ^
         (static_cast<uint32_t>(bs) * 0x85ebca6bu) ^
         (static_cast<uint32_t>(hv) << 14);
@@ -4734,7 +4739,8 @@ gdn_treewy_commit_general_kernel(
     int alog_dtype,
     int dt_dtype,
     int scale_dtype,
-    float pace_clip_alpha) {
+    float pace_clip_alpha,
+    int pos_base) {
     const int hv = static_cast<int>(blockIdx.x);
     const int bs = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
@@ -4937,7 +4943,9 @@ gdn_treewy_commit_general_kernel(
     } else if (state_mode == GDN_STATE_BF16_SR) {
         __nv_bfloat16* s_bf16 = reinterpret_cast<__nv_bfloat16*>(state_ptr) + s_head_off;
         const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(state_ptr);
+        const uint32_t pos_val = static_cast<uint32_t>(pos_base + sh_accept[alen - 1]);
         const uint32_t sr_seed =
+            (pos_val * 2654435761u) ^
             (static_cast<uint32_t>((ptr_bits >> 6) ^ (ptr_bits >> 34)) * 0x9e3779b1u) ^
             (static_cast<uint32_t>(bs) * 0x85ebca6bu) ^
             (static_cast<uint32_t>(hv) << 14);
@@ -5976,7 +5984,7 @@ torch::Tensor mate_cuda_gdn_treewy_verify(
     return out;
 }
 
-void mate_cuda_gdn_treewy_commit(
+static void mate_cuda_gdn_treewy_commit_impl(
     torch::Tensor qkv_tree,
     torch::Tensor a_tree,
     torch::Tensor b_tree,
@@ -5990,7 +5998,8 @@ void mate_cuda_gdn_treewy_commit(
     int64_t head_k_dim,
     int64_t head_v_dim,
     int64_t state_mode,
-    double pace_clip_alpha) {
+    double pace_clip_alpha,
+    int64_t pos_base) {
     TORCH_CHECK(qkv_tree.is_cuda() && a_tree.is_cuda() && b_tree.is_cuda() &&
                 A_log.is_cuda() && dt_bias.is_cuda() && state.is_cuda() &&
                 accept_path_t.is_cuda(),
@@ -6043,6 +6052,7 @@ void mate_cuda_gdn_treewy_commit(
     const dim3 grid(static_cast<unsigned int>(num_v_heads),
                     static_cast<unsigned int>(batch_sz));
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int pos_base_i32 = static_cast<int>(pos_base);
 
     if (head_k_dim == 128 && head_v_dim == 128) {
         if (smode == GDN_STATE_H2_FP8) {
@@ -6055,7 +6065,7 @@ void mate_cuda_gdn_treewy_commit(
                 gdn_dtype_to_code(qkv_c.scalar_type()), gdn_dtype_to_code(a_c.scalar_type()),
                 gdn_dtype_to_code(b_c.scalar_type()), gdn_dtype_to_code(alog_c.scalar_type()),
                 gdn_dtype_to_code(dt_c.scalar_type()), scale_dtype,
-                static_cast<float>(pace_clip_alpha));
+                static_cast<float>(pace_clip_alpha), pos_base_i32);
         } else if (smode == GDN_STATE_BF16_SR) {
             gdn_treewy_commit_128_kernel<GDN_STATE_BF16_SR><<<grid, 512, 0, stream>>>(
                 qkv_c.data_ptr(), a_c.data_ptr(), b_c.data_ptr(),
@@ -6066,7 +6076,7 @@ void mate_cuda_gdn_treewy_commit(
                 gdn_dtype_to_code(qkv_c.scalar_type()), gdn_dtype_to_code(a_c.scalar_type()),
                 gdn_dtype_to_code(b_c.scalar_type()), gdn_dtype_to_code(alog_c.scalar_type()),
                 gdn_dtype_to_code(dt_c.scalar_type()), 0,
-                static_cast<float>(pace_clip_alpha));
+                static_cast<float>(pace_clip_alpha), pos_base_i32);
         } else {
             gdn_treewy_commit_128_kernel<GDN_STATE_FP32><<<grid, 512, 0, stream>>>(
                 qkv_c.data_ptr(), a_c.data_ptr(), b_c.data_ptr(),
@@ -6077,7 +6087,7 @@ void mate_cuda_gdn_treewy_commit(
                 gdn_dtype_to_code(qkv_c.scalar_type()), gdn_dtype_to_code(a_c.scalar_type()),
                 gdn_dtype_to_code(b_c.scalar_type()), gdn_dtype_to_code(alog_c.scalar_type()),
                 gdn_dtype_to_code(dt_c.scalar_type()), 0,
-                static_cast<float>(pace_clip_alpha));
+                static_cast<float>(pace_clip_alpha), pos_base_i32);
         }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return;
@@ -6095,8 +6105,29 @@ void mate_cuda_gdn_treewy_commit(
         gdn_dtype_to_code(qkv_c.scalar_type()), gdn_dtype_to_code(a_c.scalar_type()),
         gdn_dtype_to_code(b_c.scalar_type()), gdn_dtype_to_code(alog_c.scalar_type()),
         gdn_dtype_to_code(dt_c.scalar_type()), scale_dtype,
-        static_cast<float>(pace_clip_alpha));
+        static_cast<float>(pace_clip_alpha), pos_base_i32);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void mate_cuda_gdn_treewy_commit(
+    torch::Tensor qkv_tree,
+    torch::Tensor a_tree,
+    torch::Tensor b_tree,
+    torch::Tensor A_log,
+    torch::Tensor dt_bias,
+    torch::Tensor state,
+    c10::optional<torch::Tensor> state_row_scale_opt,
+    torch::Tensor accept_path_t,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    int64_t state_mode,
+    double pace_clip_alpha) {
+    mate_cuda_gdn_treewy_commit_impl(
+        qkv_tree, a_tree, b_tree, A_log, dt_bias, state, state_row_scale_opt,
+        accept_path_t, num_k_heads, num_v_heads, head_k_dim, head_v_dim,
+        state_mode, pace_clip_alpha, 0);
 }
 
 void mate_cuda_conv1d_ring_commit(
@@ -7706,7 +7737,7 @@ void register_gdn_ops(pybind11::module_& m) {
           pybind11::arg("norm_eps") = 1e-6,
           pybind11::arg("pace_clip_alpha") = 0.0,
           pybind11::arg("neumann_max_depth") = 8);
-    m.def("mate_cuda_gdn_treewy_commit", &mate_cuda_gdn_treewy_commit,
+    m.def("mate_cuda_gdn_treewy_commit", &mate_cuda_gdn_treewy_commit_impl,
           "In-place commit of accepted TreeWY path to GDN state",
           pybind11::arg("qkv_tree"),
           pybind11::arg("a_tree"),
@@ -7721,7 +7752,8 @@ void register_gdn_ops(pybind11::module_& m) {
           pybind11::arg("head_k_dim"),
           pybind11::arg("head_v_dim"),
           pybind11::arg("state_mode") = -1,
-          pybind11::arg("pace_clip_alpha") = 0.0);
+          pybind11::arg("pace_clip_alpha") = 0.0,
+          pybind11::arg("pos_base") = 0);
     m.def("mate_cuda_conv1d_ring_verify_rollback", &mate_cuda_conv1d_ring_verify_rollback,
           "O(1) rollback dilated conv1d ring-buffer verify over chains or trees",
           pybind11::arg("x_spec"),

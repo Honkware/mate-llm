@@ -34,8 +34,52 @@ class QuantizedExpertFFN(nn.Module):
         self.gate_proj = gate_proj
         self.up_proj = up_proj
         self.down_proj = down_proj
+        self._shared_trellis_signs = bool(
+            isinstance(gate_proj, TrellisLinear)
+            and isinstance(up_proj, TrellisLinear)
+            and gate_proj.padded_in == up_proj.padded_in
+            and gate_proj.subspace_dim == up_proj.subspace_dim
+            and gate_proj.subspace_dim in (64, 128)
+            and torch.equal(gate_proj.signs_in.detach().cpu(), up_proj.signs_in.detach().cpu())
+        )
+
+    def forward_from_rotated_i8(
+        self,
+        x_rot_i8: torch.Tensor,
+        x_scales: torch.Tensor,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Run gate_proj + up_proj + SwiGLU + down_proj directly from pre-rotated INT8 activations."""
+        assert isinstance(self.gate_proj, TrellisLinear) and isinstance(self.up_proj, TrellisLinear)
+        g = self.gate_proj.forward_from_rotated_i8(x_rot_i8, x_scales, out_dtype=out_dtype)
+        u = self.up_proj.forward_from_rotated_i8(x_rot_i8, x_scales, out_dtype=out_dtype)
+        return self.down_proj(fused_swiglu(g, u))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            self._shared_trellis_signs
+            and x.is_cuda
+            and cuda_ext.is_available()
+            and not (torch.is_grad_enabled() and x.requires_grad)
+            and isinstance(self.gate_proj, TrellisLinear)
+            and isinstance(self.up_proj, TrellisLinear)
+            and self.gate_proj.uses_dp4a_i8(x.dtype)
+            and self.up_proj.uses_dp4a_i8(x.dtype)
+        ):
+            orig_prefix = x.shape[:-1]
+            x2d = x.reshape(-1, x.shape[-1])
+            m_c, d_c = int(x2d.shape[0]), int(x2d.shape[1])
+            if m_c <= 16:
+                if not x2d.is_contiguous():
+                    x2d = x2d.contiguous()
+                pad = self.gate_proj.padded_in
+                sub = self.gate_proj.subspace_dim
+                q_3d, sc_3d = cuda_ext.bhsd_to_fwht_i8(
+                    x2d.view(1, 1, m_c, d_c), self.gate_proj.signs_in, pad, sub
+                )
+                x_i8 = q_3d.reshape(*orig_prefix, pad)
+                x_sc = sc_3d.reshape(*orig_prefix, pad // sub)
+                return self.forward_from_rotated_i8(x_i8, x_sc, out_dtype=x.dtype)
         g = self.gate_proj(x)
         u = self.up_proj(x)
         return self.down_proj(fused_swiglu(g, u))
@@ -807,12 +851,18 @@ def _pack_expert_pair_slabs(
     dn_packed_list: list[torch.Tensor] = []
     dn_scales_list: list[torch.Tensor] = []
     dn_signs_list: list[torch.Tensor] = []
+    slot_bits_list: list[int] = []
 
     for eid in hot_slot_to_expert:
         exp = experts[eid]
         g, u, d = exp.gate_proj, exp.up_proj, exp.down_proj
         if not (isinstance(g, TrellisLinear) and isinstance(u, TrellisLinear) and isinstance(d, TrellisLinear)):
             raise TypeError(f"expert {eid} projections must be TrellisLinear")
+        ebits = int(g.bits)
+        if int(u.bits) != ebits or int(d.bits) != ebits:
+            raise ValueError(
+                f"expert {eid} has mismatched projection bit-widths ({g.bits}, {u.bits}, {d.bits})"
+            )
         gu_p = torch.cat([g.packed.detach().reshape(-1), u.packed.detach().reshape(-1)], dim=0)
         gu_s = torch.cat([g.tile_scales.detach().reshape(-1), u.tile_scales.detach().reshape(-1)], dim=0)
         dn_p = d.packed.detach().reshape(-1)
@@ -823,8 +873,22 @@ def _pack_expert_pair_slabs(
         dn_packed_list.append(dn_p)
         dn_scales_list.append(dn_s)
         dn_signs_list.append(dn_sg)
+        slot_bits_list.append(ebits)
 
-    return {
+    mixed_bits = len(set(slot_bits_list)) > 1
+    if mixed_bits:
+        max_gu = max(int(t.numel()) for t in gu_packed_list)
+        max_dn = max(int(t.numel()) for t in dn_packed_list)
+        gu_packed_list = [
+            t if int(t.numel()) == max_gu else F.pad(t, (0, max_gu - int(t.numel())))
+            for t in gu_packed_list
+        ]
+        dn_packed_list = [
+            t if int(t.numel()) == max_dn else F.pad(t, (0, max_dn - int(t.numel())))
+            for t in dn_packed_list
+        ]
+
+    out_slabs: dict[str, Any] = {
         "gate_up_packed": torch.stack(gu_packed_list, dim=0).to(device=device).contiguous(),
         "gate_up_scales": torch.stack(gu_scales_list, dim=0).to(device=device, dtype=torch.float32).contiguous(),
         "down_packed": torch.stack(dn_packed_list, dim=0).to(device=device).contiguous(),
@@ -837,11 +901,14 @@ def _pack_expert_pair_slabs(
         "padded_in": padded_in,
         "padded_ff": padded_ff,
         "subspace_dim": subspace_dim,
-        "bits": bits,
+        "bits": max(slot_bits_list) if mixed_bits else bits,
         "trellis_depth": trellis_depth,
         "a0": a0,
         "a1": a1,
     }
+    if mixed_bits:
+        out_slabs["slot_bits"] = torch.tensor(slot_bits_list, dtype=torch.int8, device=device)
+    return out_slabs
 
 
 class PSRExpertCache:
