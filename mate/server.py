@@ -36,9 +36,24 @@ from ._sampling import (
     _logits_to_probs,
     _sample_next_token,
 )
+from .anthropic_api import (
+    AnthropicRequestError,
+    count_anthropic_tokens,
+    format_tools_system_prompt,
+    handle_anthropic_messages,
+    stream_anthropic_messages,
+)
 from .hf_cache import (
     IsoQuantHFCache,
     enable_fast_e8_attention,
+)
+from .stream_parser import (
+    StreamParser,
+    TextDelta,
+    ThinkDelta,
+    ToolCallDelta,
+    ToolCallEnd,
+    ToolCallStart,
 )
 
 
@@ -50,6 +65,7 @@ class StreamChunk:
     completion_tokens: int = 0
     tok_per_sec: float = 0.0
     kv_compression_ratio: float = 0.0
+    stop_sequence: str | None = None
 
 
 def compute_kv_provenance_hash(
@@ -582,7 +598,19 @@ def _format_chat_fallback(messages: list[dict[str, Any]]) -> str:
     parts: list[str] = []
     for msg in messages:
         role = str(msg.get("role", "user"))
-        content = str(msg.get("content", ""))
+        raw_content = msg.get("content", "")
+        if isinstance(raw_content, list):
+            chunks: list[str] = []
+            for item in raw_content:
+                if isinstance(item, str):
+                    chunks.append(item)
+                elif isinstance(item, dict) and item.get("type") == "text":
+                    txt = item.get("text")
+                    if isinstance(txt, str):
+                        chunks.append(txt)
+            content = "\n".join(chunks)
+        else:
+            content = str(raw_content)
         parts.append(f"{role}: {content}")
     parts.append("assistant:")
     return "\n".join(parts)
@@ -832,6 +860,7 @@ class _ActiveSlot:
     generated_ids: list[int] = field(default_factory=list)
     pending_text: str = ""
     stopped_by_seq: bool = False
+    matched_stop_seq: str | None = None
     finish_reason: str = "length"
     prefilled: bool = False
     last_token_id: int = 0
@@ -1014,14 +1043,18 @@ class ContinuousBatchScheduler:
             slot.pending_text += piece
 
         if slot.stop_seqs:
-            hits = [slot.pending_text.find(s) for s in slot.stop_seqs if s in slot.pending_text]
-            if hits:
-                clipped = slot.pending_text[: min(hits)]
+            hit_pairs = [
+                (slot.pending_text.find(s), s) for s in slot.stop_seqs if s in slot.pending_text
+            ]
+            if hit_pairs:
+                hit_pos, hit_seq = min(hit_pairs, key=lambda pair: pair[0])
+                clipped = slot.pending_text[:hit_pos]
                 if clipped:
                     slot.handle._put(StreamChunk(text=clipped))
                 slot.pending_text = ""
                 slot.finish_reason = "stop"
                 slot.stopped_by_seq = True
+                slot.matched_stop_seq = hit_seq
                 return True
             if len(slot.pending_text) > slot.holdback:
                 emit_len = len(slot.pending_text) - slot.holdback
@@ -1045,14 +1078,17 @@ class ContinuousBatchScheduler:
                     if flushed:
                         slot.pending_text += flushed
                     if slot.stop_seqs and slot.pending_text:
-                        hits = [
-                            slot.pending_text.find(s)
+                        hit_pairs = [
+                            (slot.pending_text.find(s), s)
                             for s in slot.stop_seqs
                             if s in slot.pending_text
                         ]
-                        if hits:
-                            slot.pending_text = slot.pending_text[: min(hits)]
+                        if hit_pairs:
+                            hit_pos, hit_seq = min(hit_pairs, key=lambda pair: pair[0])
+                            slot.pending_text = slot.pending_text[:hit_pos]
                             slot.finish_reason = "stop"
+                            slot.stopped_by_seq = True
+                            slot.matched_stop_seq = hit_seq
                     if slot.pending_text:
                         slot.handle._put(StreamChunk(text=slot.pending_text))
 
@@ -1073,6 +1109,7 @@ class ContinuousBatchScheduler:
                         completion_tokens=n_comp,
                         tok_per_sec=n_comp / elapsed,
                         kv_compression_ratio=slot.kv_ratio,
+                        stop_sequence=slot.matched_stop_seq,
                     )
                 )
 
@@ -4207,9 +4244,31 @@ class MateEngine:
             kv_bits=self.kv_bits,
         )
 
-    def format_chat(self, messages: list[dict[str, Any]]) -> str:
+    def format_chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        enable_thinking: bool | None = None,
+    ) -> str:
         apply_fn = getattr(self.tokenizer, "apply_chat_template", None)
         if callable(apply_fn):
+            extra_kw: dict[str, Any] = {}
+            if tools or enable_thinking is not None:
+                param_names, has_var_kw = _get_callable_signature_info(apply_fn)
+                if tools and (has_var_kw or "tools" in param_names):
+                    extra_kw["tools"] = tools
+                if enable_thinking is not None and (has_var_kw or "enable_thinking" in param_names):
+                    extra_kw["enable_thinking"] = enable_thinking
+            if extra_kw:
+                try:
+                    rendered = apply_fn(
+                        messages, tokenize=False, add_generation_prompt=True, **extra_kw
+                    )
+                    if isinstance(rendered, str):
+                        return rendered
+                except (ValueError, NotImplementedError, AttributeError, TypeError):
+                    pass
             try:
                 rendered = apply_fn(messages, tokenize=False, add_generation_prompt=True)
                 if isinstance(rendered, str):
@@ -4257,6 +4316,7 @@ class MateEngine:
         pending = ""
         holdback = max((len(s) - 1 for s in stop_seqs), default=0)
         stopped_by_seq = False
+        matched_stop_seq: str | None = None
         kept_ids: list[int] = []
         for tid in new_ids:
             kept_ids.append(int(tid))
@@ -4264,14 +4324,16 @@ class MateEngine:
             if piece:
                 pending += piece
             if stop_seqs:
-                hit = [pending.find(s) for s in stop_seqs if s in pending]
-                if hit:
-                    clipped = pending[: min(hit)]
+                hit_pairs = [(pending.find(s), s) for s in stop_seqs if s in pending]
+                if hit_pairs:
+                    hit_pos, hit_seq = min(hit_pairs, key=lambda pair: pair[0])
+                    clipped = pending[:hit_pos]
                     if clipped:
                         yield StreamChunk(text=clipped)
                     pending = ""
                     finish_reason = "stop"
                     stopped_by_seq = True
+                    matched_stop_seq = hit_seq
                     break
                 if len(pending) > holdback:
                     emit_len = len(pending) - holdback
@@ -4286,10 +4348,12 @@ class MateEngine:
             if flushed:
                 pending += flushed
             if stop_seqs and pending:
-                hit = [pending.find(s) for s in stop_seqs if s in pending]
-                if hit:
-                    pending = pending[: min(hit)]
+                hit_pairs = [(pending.find(s), s) for s in stop_seqs if s in pending]
+                if hit_pairs:
+                    hit_pos, hit_seq = min(hit_pairs, key=lambda pair: pair[0])
+                    pending = pending[:hit_pos]
                     finish_reason = "stop"
+                    matched_stop_seq = hit_seq
             if pending:
                 yield StreamChunk(text=pending)
 
@@ -4302,6 +4366,7 @@ class MateEngine:
             completion_tokens=n_comp,
             tok_per_sec=n_comp / elapsed,
             kv_compression_ratio=kv_ratio,
+            stop_sequence=matched_stop_seq,
         )
 
     def stream_generate(
@@ -4521,6 +4586,7 @@ class MateEngine:
         detok = _IncrementalDetokenizer(self.tokenizer, skip_special_tokens=True)
         pending_text = ""
         stopped_by_seq = False
+        matched_stop_seq: str | None = None
         finish_reason = "length"
         cur_ids = input_ids
 
@@ -4536,14 +4602,16 @@ class MateEngine:
                 pending_text += piece
 
             if stop_seqs:
-                hits = [pending_text.find(s) for s in stop_seqs if s in pending_text]
-                if hits:
-                    clipped = pending_text[: min(hits)]
+                hit_pairs = [(pending_text.find(s), s) for s in stop_seqs if s in pending_text]
+                if hit_pairs:
+                    hit_pos, hit_seq = min(hit_pairs, key=lambda pair: pair[0])
+                    clipped = pending_text[:hit_pos]
                     if clipped:
                         yield StreamChunk(text=clipped)
                     pending_text = ""
                     finish_reason = "stop"
                     stopped_by_seq = True
+                    matched_stop_seq = hit_seq
                     break
                 if len(pending_text) > holdback:
                     emit_len = len(pending_text) - holdback
@@ -4571,10 +4639,12 @@ class MateEngine:
             if flushed:
                 pending_text += flushed
             if stop_seqs and pending_text:
-                hits = [pending_text.find(s) for s in stop_seqs if s in pending_text]
-                if hits:
-                    pending_text = pending_text[: min(hits)]
+                hit_pairs = [(pending_text.find(s), s) for s in stop_seqs if s in pending_text]
+                if hit_pairs:
+                    hit_pos, hit_seq = min(hit_pairs, key=lambda pair: pair[0])
+                    pending_text = pending_text[:hit_pos]
                     finish_reason = "stop"
+                    matched_stop_seq = hit_seq
             if pending_text:
                 yield StreamChunk(text=pending_text)
 
@@ -4588,6 +4658,7 @@ class MateEngine:
             completion_tokens=n_comp,
             tok_per_sec=n_comp / elapsed,
             kv_compression_ratio=kv_ratio,
+            stop_sequence=matched_stop_seq,
         )
 
     def generate(
@@ -4624,6 +4695,7 @@ class MateEngine:
         return {
             "text": "".join(parts),
             "finish_reason": last.finish_reason or "stop",
+            "stop_sequence": last.stop_sequence,
             "prompt_tokens": last.prompt_tokens,
             "completion_tokens": last.completion_tokens,
             "total_tokens": last.prompt_tokens + last.completion_tokens,
@@ -4727,7 +4799,10 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
 
     def _send_cors_headers(self) -> None:
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Tenant-Id")
+        self.send_header(
+            "Access-Control-Allow-Headers",
+            "Content-Type, Authorization, X-Tenant-Id, x-api-key, anthropic-version, anthropic-beta",
+        )
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 
     def _send_json(self, status: int, payload: dict[str, Any]) -> None:
@@ -4769,6 +4844,11 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
     def _write_sse(self, data: str | dict[str, Any]) -> None:
         text = data if isinstance(data, str) else json.dumps(data)
         self.wfile.write(f"data: {text}\n\n".encode("utf-8"))
+        self.wfile.flush()
+
+    def _write_sse_event(self, event: str, data: str | dict[str, Any]) -> None:
+        text = data if isinstance(data, str) else json.dumps(data)
+        self.wfile.write(f"event: {event}\ndata: {text}\n\n".encode("utf-8"))
         self.wfile.flush()
 
     def _read_json_body(self) -> dict[str, Any] | None:
@@ -4837,7 +4917,67 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
         if path == "/v1/chat/completions":
             self._handle_chat_completions()
             return
+        if path == "/v1/messages":
+            self._handle_anthropic_messages()
+            return
+        if path == "/v1/messages/count_tokens":
+            self._handle_anthropic_count_tokens()
+            return
         self._send_error_json(404, f"unknown route: {path}")
+
+    def _handle_anthropic_messages(self) -> None:
+        body = self._read_json_body()
+        if body is None:
+            return
+        engine = self.server.engine
+        tenant_id = str(self.headers.get("X-Tenant-Id") or "")
+        stream = bool(body.get("stream", False))
+
+        if not stream:
+            try:
+                payload = handle_anthropic_messages(engine, body, default_tenant_id=tenant_id)
+            except AnthropicRequestError as exc:
+                self._send_json(exc.status_code, exc.to_payload())
+                return
+            self._send_json(200, payload)
+            return
+
+        sse_gen = stream_anthropic_messages(engine, body, default_tenant_id=tenant_id)
+        try:
+            first_pair = next(sse_gen)
+        except AnthropicRequestError as exc:
+            self._send_json(exc.status_code, exc.to_payload())
+            return
+        except StopIteration:
+            self._send_json(
+                500,
+                AnthropicRequestError("empty message stream", status_code=500, error_type="api_error").to_payload(),
+            )
+            return
+
+        self._start_sse()
+        try:
+            self._write_sse_event(first_pair[0], first_pair[1])
+            for event_name, payload in sse_gen:
+                self._write_sse_event(event_name, payload)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            if hasattr(sse_gen, "close"):
+                sse_gen.close()
+
+    def _handle_anthropic_count_tokens(self) -> None:
+        body = self._read_json_body()
+        if body is None:
+            return
+        engine = self.server.engine
+        tenant_id = str(self.headers.get("X-Tenant-Id") or "")
+        try:
+            payload = count_anthropic_tokens(engine, body, default_tenant_id=tenant_id)
+        except AnthropicRequestError as exc:
+            self._send_json(exc.status_code, exc.to_payload())
+            return
+        self._send_json(200, payload)
 
     def _handle_completions(self) -> None:
         body = self._read_json_body()
@@ -4972,10 +5112,21 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
         body = self._read_json_body()
         if body is None:
             return
-        messages = body.get("messages")
-        if not isinstance(messages, list) or not messages:
+        raw_messages = body.get("messages")
+        if not isinstance(raw_messages, list) or not raw_messages:
             self._send_error_json(400, "field 'messages' must be a non-empty list")
             return
+
+        messages = [dict(m) if isinstance(m, dict) else m for m in raw_messages]
+        raw_tools = body.get("tools")
+        if isinstance(raw_tools, list) and raw_tools:
+            tool_prompt = format_tools_system_prompt(raw_tools, body.get("tool_choice"))
+            if tool_prompt:
+                if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
+                    existing = str(messages[0].get("content", ""))
+                    messages[0]["content"] = f"{existing}\n\n{tool_prompt}" if existing else tool_prompt
+                else:
+                    messages.insert(0, {"role": "system", "content": tool_prompt})
 
         engine = self.server.engine
         model_id = str(body.get("model") or engine.model_name)
@@ -4990,6 +5141,7 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
 
         req_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
+        call_id_fn = lambda _idx: f"call_{uuid.uuid4().hex[:24]}"
 
         if not stream:
             res = engine.chat(
@@ -5002,6 +5154,37 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                 adapter_id=adapter_id,
                 session_id=str(session_id) if session_id is not None else None,
             )
+            parser = StreamParser(call_id_factory=call_id_fn)
+            events = parser.feed(res["text"])
+            events.extend(parser.flush())
+            text_parts: list[str] = []
+            think_parts: list[str] = []
+            tool_calls_out: list[dict[str, Any]] = []
+            for ev in events:
+                if isinstance(ev, TextDelta):
+                    text_parts.append(ev.text)
+                elif isinstance(ev, ThinkDelta):
+                    think_parts.append(ev.text)
+                elif isinstance(ev, ToolCallEnd):
+                    tool_calls_out.append(
+                        {
+                            "id": ev.id,
+                            "type": "function",
+                            "function": {
+                                "name": ev.name,
+                                "arguments": ev.raw_arguments,
+                            },
+                        }
+                    )
+
+            msg_payload: dict[str, Any] = {"role": "assistant", "content": "".join(text_parts)}
+            if think_parts:
+                msg_payload["reasoning_content"] = "".join(think_parts)
+            finish_reason = res["finish_reason"]
+            if tool_calls_out:
+                msg_payload["tool_calls"] = tool_calls_out
+                finish_reason = "tool_calls"
+
             self._send_json(
                 200,
                 {
@@ -5012,8 +5195,8 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                     "choices": [
                         {
                             "index": 0,
-                            "message": {"role": "assistant", "content": res["text"]},
-                            "finish_reason": res["finish_reason"],
+                            "message": msg_payload,
+                            "finish_reason": finish_reason,
                         }
                     ],
                     "usage": {
@@ -5031,6 +5214,56 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
 
         self._start_sse()
         sent_role = False
+        saw_tool_calls = False
+        parser = StreamParser(call_id_factory=call_id_fn)
+
+        def _emit_chat_events(parsed_events: list[Any]) -> None:
+            nonlocal sent_role, saw_tool_calls
+            for ev in parsed_events:
+                delta: dict[str, Any] | None = None
+                if isinstance(ev, TextDelta) and ev.text:
+                    delta = {"content": ev.text}
+                elif isinstance(ev, ThinkDelta) and ev.text:
+                    delta = {"reasoning_content": ev.text}
+                elif isinstance(ev, ToolCallStart):
+                    saw_tool_calls = True
+                    delta = {
+                        "tool_calls": [
+                            {
+                                "index": ev.index,
+                                "id": ev.id,
+                                "type": "function",
+                                "function": {"name": ev.name, "arguments": ""},
+                            }
+                        ]
+                    }
+                elif isinstance(ev, ToolCallDelta) and ev.arguments_delta:
+                    saw_tool_calls = True
+                    delta = {
+                        "tool_calls": [
+                            {
+                                "index": ev.index,
+                                "function": {"arguments": ev.arguments_delta},
+                            }
+                        ]
+                    }
+                elif isinstance(ev, ToolCallEnd):
+                    saw_tool_calls = True
+
+                if delta is not None:
+                    if not sent_role:
+                        delta["role"] = "assistant"
+                        sent_role = True
+                    self._write_sse(
+                        {
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_id,
+                            "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                        }
+                    )
+
         gen = engine.stream_chat(
             messages,
             max_tokens=max_tokens,
@@ -5044,20 +5277,9 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
         try:
             for chunk in gen:
                 if chunk.text:
-                    delta: dict[str, str] = {"content": chunk.text}
-                    if not sent_role:
-                        delta["role"] = "assistant"
-                        sent_role = True
-                    self._write_sse(
-                        {
-                            "id": req_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model_id,
-                            "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
-                        }
-                    )
+                    _emit_chat_events(parser.feed(chunk.text))
                 if chunk.finish_reason is not None:
+                    _emit_chat_events(parser.flush())
                     if not sent_role:
                         self._write_sse(
                             {
@@ -5071,13 +5293,14 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                             }
                         )
                         sent_role = True
+                    final_reason = "tool_calls" if saw_tool_calls else chunk.finish_reason
                     self._write_sse(
                         {
                             "id": req_id,
                             "object": "chat.completion.chunk",
                             "created": created,
                             "model": model_id,
-                            "choices": [{"index": 0, "delta": {}, "finish_reason": chunk.finish_reason}],
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": final_reason}],
                             "usage": {
                                 "prompt_tokens": chunk.prompt_tokens,
                                 "completion_tokens": chunk.completion_tokens,
