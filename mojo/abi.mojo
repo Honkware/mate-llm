@@ -55,6 +55,7 @@ from cptc_ih4_cpu import (
 )
 from cpu_decode import (
     cpu_argmax_f32_simd,
+    cpu_decode_step_fused_impl,
     cpu_forward_frontier_layers_m_impl,
     cpu_forward_layers_hrq_m_impl,
     cpu_gdn_step_m_impl,
@@ -62,6 +63,7 @@ from cpu_decode import (
     cpu_inkling_dyn_conv4_impl,
     cpu_inkling_loop_ctrl_impl,
     cpu_moe_route_and_ffn_m_impl,
+    cpu_norm_head_argmax_f32_impl,
     cpu_r4kv_decode_attn_m,
     cpu_r4kv_decode_attn_m_pool,
     cpu_rmsnorm_f32_fast,
@@ -2835,3 +2837,72 @@ def mate_cpu_forward_frontier_layers_m(
         global_f32,
         logits_out_addr,
     )
+
+
+@export("mate_cpu_norm_head_argmax_f32")
+def mate_cpu_norm_head_argmax_f32(
+    hidden: Pointer[Float32, ImmutAnyOrigin],
+    norm_w_addr: Int,
+    lm_head_w: Pointer[Float32, ImmutAnyOrigin],
+    lm_head_bias_addr: Int,
+    logits_out_addr: Int,
+    argmax_out_addr: Int,
+    m_tokens_i32: Int32,
+    hidden_dim_i32: Int32,
+    vocab_size_i32: Int32,
+    rms_eps: Float32,
+    weight_offset: Float32,
+    softcap: Float32,
+    n_threads_i32: Int32,
+) abi("C") -> Int32:
+    return cpu_norm_head_argmax_f32_impl(
+        hidden,
+        norm_w_addr,
+        lm_head_w,
+        lm_head_bias_addr,
+        logits_out_addr,
+        argmax_out_addr,
+        m_tokens_i32,
+        hidden_dim_i32,
+        vocab_size_i32,
+        rms_eps,
+        weight_offset,
+        softcap,
+        n_threads_i32,
+    )
+
+
+@export("mate_cpu_decode_step_fused")
+def mate_cpu_decode_step_fused(
+    embed_weight: Pointer[Float32, ImmutAnyOrigin],
+    embed_vocab_i32: Int32,
+    start_token_id: Int64,
+    pos_start_i32: Int32,
+    n_steps_i32: Int32,
+    eos_token_ids_addr: Int,
+    n_eos_i32: Int32,
+    layer_descs: Pointer[Int64, ImmutAnyOrigin],
+    layer_f32_params: Pointer[Float32, ImmutAnyOrigin],
+    global_cfg: Pointer[Int64, ImmutAnyOrigin],
+    global_f32: Pointer[Float32, ImmutAnyOrigin],
+    out_token_ids: Pointer[Int64, MutAnyOrigin],
+    out_n_emitted: Pointer[Int32, MutAnyOrigin],
+    out_last_logits_addr: Int,
+) abi("C") -> Int32:
+    return cpu_decode_step_fused_impl(
+        embed_weight,
+        embed_vocab_i32,
+        start_token_id,
+        pos_start_i32,
+        n_steps_i32,
+        eos_token_ids_addr,
+        n_eos_i32,
+        layer_descs,
+        layer_f32_params,
+        global_cfg,
+        global_f32,
+        out_token_ids,
+        out_n_emitted,
+        out_last_logits_addr,
+    )
+

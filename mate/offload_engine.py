@@ -46,6 +46,15 @@ from .cuda_ext._ops_doorbell import (
     psr_merge_partials,
     read_mailbox_misses,
 )
+from .cuda_ext._ops_offload import (
+    OFFLOAD_TIER_NONE,
+    OFFLOAD_TIER_NVME,
+    OFFLOAD_TIER_RAM,
+    OFFLOAD_TIER_VRAM,
+    MateAsyncOffloadManager,
+    create_async_offload_manager,
+    has_offload_async_ops,
+)
 from .linear import TrellisLinear
 from .moe import (
     FreeTokenCoExecutor,
@@ -2934,6 +2943,10 @@ __all__ = [
     "EXPERTS_MATE_ALIGNMENT",
     "EXPERTS_MATE_MAGIC",
     "EXPERTS_MATE_VERSION",
+    "OFFLOAD_TIER_NONE",
+    "OFFLOAD_TIER_NVME",
+    "OFFLOAD_TIER_RAM",
+    "OFFLOAD_TIER_VRAM",
     "DoorbellOffloadEngine",
     "DualHorizonOraclePrefetcher",
     "ExclusivePinnedVictimCache",
@@ -2941,13 +2954,16 @@ __all__ = [
     "ExpertsMateReader",
     "ExpertsMateWriter",
     "LearnedResidualLookaheadPredictor",
+    "MateAsyncOffloadManager",
     "ResidentExpertSelfDrafter",
     "SpecterSpeculativePrefetcher",
     "ThreeTierExpertStore",
     "align_up_4k",
     "allocate_nonuniform_vram_slots",
+    "create_async_offload_manager",
     "decode_mixed_slot_entry",
     "deserialize_expert_blob",
     "encode_mixed_slot_entry",
+    "has_offload_async_ops",
     "serialize_expert_blob",
 ]

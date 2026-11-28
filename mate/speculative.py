@@ -6055,6 +6055,38 @@ def lossless_verify_chain(
         sub = logits[: k + 1]
         if valid_vocab_size is not None and 0 < int(valid_vocab_size) < vocab_size:
             sub = sub[:, : int(valid_vocab_size)]
+        if sub.is_cuda and k > 0:
+            try:
+                from mate.cuda_ext._ops_spec import has_spec_gpu_ops, spec_verify_greedy
+
+                if has_spec_gpu_ops():
+                    d_ids = torch.tensor(
+                        [[int(x) for x in draft_tokens]],
+                        dtype=torch.int64,
+                        device=sub.device,
+                    )
+                    seq_t = torch.zeros((1,), dtype=torch.int32, device=sub.device)
+                    out_toks, out_n_acc, out_next = spec_verify_greedy(
+                        sub.detach().unsqueeze(0), d_ids, seq_t
+                    )
+                    # Single packed 2-element D2H transfer instead of two sequential .item() syncs.
+                    pair = torch.stack(
+                        (out_n_acc[0].to(dtype=torch.int64), out_next[0]), dim=0
+                    ).cpu().tolist()
+                    n_acc = int(pair[0])
+                    next_tok = int(pair[1])
+                    acc_list = [int(draft_tokens[i]) for i in range(n_acc)]
+                    path_idx = list(range(n_acc + 1))
+                    emitted = [*acc_list, next_tok]
+                    return LosslessVerifyResult(
+                        accepted_tokens=acc_list,
+                        next_token=next_tok,
+                        accepted_path_indices=path_idx,
+                        n_accepted=n_acc,
+                        emitted_tokens=emitted,
+                    )
+            except Exception:
+                pass
         argm = torch.argmax(sub.detach(), dim=-1).cpu().tolist()
         for i in range(k):
             d_tok = int(draft_tokens[i])
@@ -9883,6 +9915,14 @@ class UnifiedSpeculatorRouter:
         self.dloop_extra_stages: int = 0
         self.total_drafted: int = 0
         self.total_accepted: int = 0
+        self._cpp_suffix_trie: Any | None = None
+        try:
+            from mate.cuda_ext._ops_spec import CppSuffixTrie, has_cpp_suffix_trie
+
+            if has_cpp_suffix_trie():
+                self._cpp_suffix_trie = CppSuffixTrie()
+        except Exception:
+            self._cpp_suffix_trie = None
         self._async_lock = threading.Lock()
         self._async_thread: threading.Thread | None = None
         self._async_cached: tuple[int, list[int], float, str] | None = None
@@ -9942,6 +9982,8 @@ class UnifiedSpeculatorRouter:
         self._last_source = "none"
         self._last_k = 0
         self.suffix_speculator.reset_request(commit_to_session=commit_to_session)
+        if self._cpp_suffix_trie is not None:
+            self._cpp_suffix_trie.reset()
         if self.agspec_index is not None:
             self.agspec_index.reset_request()
         elif self.sam_speculator is not None:
@@ -10022,6 +10064,8 @@ class UnifiedSpeculatorRouter:
         ids = [int(t) for t in token_ids]
         if ids:
             self._history.extend(ids)
+            if self._cpp_suffix_trie is not None:
+                self._cpp_suffix_trie.observe(ids)
             self.suffix_speculator.update(ids)
             if self.agspec_index is not None:
                 self.agspec_index.observe_tokens(ids)
@@ -10072,6 +10116,20 @@ class UnifiedSpeculatorRouter:
                 conf = 1.0 - math.exp(-float(ag_ml) / 2.5)
                 self.sam_suffix_hits += 1
                 return ag_draft, conf, "agspec_sam"
+
+        if self._cpp_suffix_trie is not None and history_override is None:
+            cpp_draft = self._cpp_suffix_trie.propose(
+                max_k=max_draft,
+                min_match_len=self.config.suffix_min_match_len,
+                max_match_len=min(self.config.suffix_max_ngram, 32),
+            )
+            if cpp_draft:
+                est_ml = max(
+                    self.config.suffix_min_match_len,
+                    int(round(len(cpp_draft) / max(0.5, self.config.suffix_alpha))),
+                )
+                conf = 1.0 - math.exp(-float(est_ml) / 2.5)
+                return cpp_draft, conf, "suffix_cpp"
 
         if self.config.use_mojo_suffix:
             mojo_res = _try_mojo_suffix_propose(hist, max_draft=max_draft)
@@ -11075,8 +11133,17 @@ class UnifiedSpeculatorRouter:
         anchor_token: int | None = None,
     ) -> LosslessVerifyResult:
         """Run exact lossless chain/tree verification, update controller, and trigger O(1) rollback."""
+        # Avoid [M, V] topk + D2H sync in token_recycler when a neural drafter owns proposals.
+        _need_tr_obs = (
+            self.token_recycler is not None
+            and (
+                (self.block_drafter is None and self.ar_drafter is None)
+                or str(proposal.source).startswith("token_recycling")
+            )
+        )
         if proposal.tree is not None:
-            self.observe_logits(proposal.tree.token_ids, target_logits)
+            if _need_tr_obs:
+                self.observe_logits(proposal.tree.token_ids, target_logits)
             ver = lossless_verify_tree(
                 target_logits,
                 proposal.tree,
@@ -11088,7 +11155,7 @@ class UnifiedSpeculatorRouter:
             )
         else:
             root_tok = int(anchor_token) if anchor_token is not None else (int(self._history[-1]) if self._history else None)
-            if root_tok is not None:
+            if _need_tr_obs and root_tok is not None:
                 self.observe_logits([root_tok, *proposal.draft_tokens], target_logits)
             ver = lossless_verify_chain(
                 target_logits,

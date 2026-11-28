@@ -288,6 +288,7 @@ class CpuFastDecodeRunner:
         self.m_max = int(m_max)
         self.seq_len = 0
         self._lib = get_lib()
+        _configure_frontier_lib(self._lib)
 
         embed_mod = getattr(backbone, "embed_tokens", None)
         if embed_mod is None:
@@ -628,6 +629,7 @@ class CpuFastDecodeRunner:
         self._lm_head_ts: np.ndarray | None = None
         self._lm_head_signs: np.ndarray | None = None
         self._lm_head_bias: np.ndarray | None = None
+        self._lm_head_w: np.ndarray | None = None
         self._lm_head_w_t: np.ndarray | None = None
         self._lm_head_meta: tuple[int, int, int, int, float, int] | None = None
         self._lm_head_u7_luts: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
@@ -665,10 +667,13 @@ class CpuFastDecodeRunner:
         elif isinstance(lm_head, nn.Linear):
             self._lm_head_kind = "dense_f32"
             w_f32 = _as_f32_np(lm_head.weight)
-            self._lm_head_w_t = np.ascontiguousarray(w_f32.T)
+            self._lm_head_w = w_f32
             self._lm_head_bias = _as_f32_np(lm_head.bias) if lm_head.bias is not None else None
             self.vocab_size = int(lm_head.out_features)
-            self._buffers.append(self._lm_head_w_t)
+            self._buffers.append(self._lm_head_w)
+            if not hasattr(self._lib, "mate_cpu_norm_head_argmax_f32"):
+                self._lm_head_w_t = np.ascontiguousarray(w_f32.T)
+                self._buffers.append(self._lm_head_w_t)
             if self._lm_head_bias is not None:
                 self._buffers.append(self._lm_head_bias)
         else:
@@ -809,7 +814,16 @@ class CpuFastDecodeRunner:
                 logits += self._lm_head_bias
             return logits
         if self._lm_head_kind == "dense_f32":
-            assert self._lm_head_w_t is not None
+            if self.has_mojo_norm_head_argmax and self._lm_head_w is not None:
+                logits_out, _ = self._fused_norm_head_argmax(
+                    normed, apply_norm=False, return_logits=True, return_argmax=False
+                )
+                assert logits_out is not None
+                return logits_out
+            if self._lm_head_w_t is None:
+                assert self._lm_head_w is not None
+                self._lm_head_w_t = np.ascontiguousarray(self._lm_head_w.T)
+                self._buffers.append(self._lm_head_w_t)
             logits = np.ascontiguousarray(normed @ self._lm_head_w_t, dtype=np.float32)
             if self._lm_head_bias is not None:
                 logits += self._lm_head_bias
@@ -820,6 +834,34 @@ class CpuFastDecodeRunner:
                 device="cpu", dtype=torch.float32
             ).numpy()
         return np.ascontiguousarray(out.reshape(m, -1), dtype=np.float32)
+
+    @property
+    def has_mojo_norm_head_argmax(self) -> bool:
+        return bool(self._lib is not None and hasattr(self._lib, "mate_cpu_norm_head_argmax_f32"))
+
+    def _fused_norm_head_argmax(
+        self,
+        hidden: np.ndarray,
+        *,
+        apply_norm: bool = True,
+        return_logits: bool = True,
+        return_argmax: bool = False,
+    ) -> tuple[np.ndarray | None, np.ndarray | None]:
+        assert self._lm_head_w is not None
+        return cpu_norm_head_argmax_f32(
+            hidden,
+            self._final_norm_w if apply_norm else None,
+            self._lm_head_w,
+            lm_head_bias=self._lm_head_bias,
+            rms_eps=self.rms_eps,
+            weight_offset=self.weight_offset,
+            softcap=0.0,
+            num_threads=self.num_threads,
+            return_logits=return_logits,
+            return_argmax=return_argmax,
+            lib=self._lib,
+            use_mojo=True,
+        )
 
     def forward_tokens(
         self,
@@ -998,6 +1040,14 @@ class CpuFastDecodeRunner:
             else:
                 self._lib.mate_cpu_forward_layers_m(*layer_args)
             self.seq_len = pos + m
+
+        if self._lm_head_kind == "dense_f32" and self.has_mojo_norm_head_argmax and self._lm_head_w is not None:
+            target_h = np.ascontiguousarray(hidden[-1:], dtype=np.float32) if (last_only and m > 1) else hidden
+            logits_out, _ = self._fused_norm_head_argmax(
+                target_h, apply_norm=True, return_logits=True, return_argmax=False
+            )
+            assert logits_out is not None
+            return logits_out
 
         if last_only and m > 1:
             last_h = np.ascontiguousarray(hidden[-1:], dtype=np.float32)
@@ -1389,6 +1439,20 @@ def _configure_frontier_lib(lib: Any) -> None:
         ]
         lib.mate_cpu_forward_frontier_layers_m.restype = i32
 
+    if hasattr(lib, "mate_cpu_norm_head_argmax_f32"):
+        lib.mate_cpu_norm_head_argmax_f32.argtypes = [
+            vp, i64, vp, i64, i64, i64,
+            i32, i32, i32, f32, f32, f32, i32,
+        ]
+        lib.mate_cpu_norm_head_argmax_f32.restype = i32
+
+    if hasattr(lib, "mate_cpu_decode_step_fused"):
+        lib.mate_cpu_decode_step_fused.argtypes = [
+            vp, i32, i64, i32, i32, i64, i32,
+            vp, vp, vp, vp, vp, vp, i64,
+        ]
+        lib.mate_cpu_decode_step_fused.restype = i32
+
     try:
         setattr(lib, "_mate_frontier_configured", True)
     except Exception:
@@ -1402,6 +1466,88 @@ def _np_rmsnorm(x: np.ndarray, weight: np.ndarray | None, eps: float = 1e-6) -> 
     if weight is not None:
         y = y * np.asarray(weight, dtype=np.float32)
     return np.ascontiguousarray(y, dtype=np.float32)
+
+
+def cpu_norm_head_argmax_f32(
+    hidden: np.ndarray,
+    norm_w: np.ndarray | None,
+    lm_head_w: np.ndarray,
+    *,
+    lm_head_bias: np.ndarray | None = None,
+    rms_eps: float = 1e-6,
+    weight_offset: float = 0.0,
+    softcap: float = 0.0,
+    num_threads: int = 0,
+    return_logits: bool = True,
+    return_argmax: bool = True,
+    lib: Any | None = None,
+    use_mojo: bool = True,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Fused RMSNorm + FP32 lm_head + optional softcap + greedy argmax with automatic NumPy fallback."""
+    h_in = np.ascontiguousarray(hidden, dtype=np.float32)
+    if h_in.ndim == 1:
+        h_in = h_in.reshape(1, -1)
+    m_tokens, hidden_dim = int(h_in.shape[0]), int(h_in.shape[1])
+    w_in = np.ascontiguousarray(lm_head_w, dtype=np.float32)
+    vocab_size = int(w_in.shape[0])
+
+    if not return_logits and not return_argmax:
+        return None, None
+
+    eff_lib = None
+    if use_mojo:
+        if lib is not None:
+            eff_lib = lib
+        else:
+            try:
+                eff_lib = get_lib()
+            except Exception:
+                eff_lib = None
+        if eff_lib is not None:
+            _configure_frontier_lib(eff_lib)
+
+    if eff_lib is not None and hasattr(eff_lib, "mate_cpu_norm_head_argmax_f32"):
+        nw_c = np.ascontiguousarray(norm_w, dtype=np.float32) if norm_w is not None else None
+        bias_c = np.ascontiguousarray(lm_head_bias, dtype=np.float32) if lm_head_bias is not None else None
+        logits_out = np.empty((m_tokens, vocab_size), dtype=np.float32) if return_logits else None
+        argmax_out = np.empty((m_tokens,), dtype=np.int32) if return_argmax else None
+        rc = int(
+            eff_lib.mate_cpu_norm_head_argmax_f32(
+                np_ptr(h_in),
+                np_ptr(nw_c) if nw_c is not None else 0,
+                np_ptr(w_in),
+                np_ptr(bias_c) if bias_c is not None else 0,
+                np_ptr(logits_out) if logits_out is not None else 0,
+                np_ptr(argmax_out) if argmax_out is not None else 0,
+                m_tokens,
+                hidden_dim,
+                vocab_size,
+                float(rms_eps),
+                float(weight_offset),
+                float(softcap),
+                int(num_threads),
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"mate_cpu_norm_head_argmax_f32 failed with status {rc}")
+        return logits_out, argmax_out
+
+    # Automatic pure-NumPy fallback when symbol is unavailable.
+    if norm_w is not None:
+        w_eff = np.asarray(norm_w, dtype=np.float32)
+        if weight_offset != 0.0:
+            w_eff = w_eff + np.float32(weight_offset)
+        x_eff = _np_rmsnorm(h_in, w_eff, eps=rms_eps)
+    else:
+        x_eff = h_in
+    logits_np = (x_eff @ w_in.T).astype(np.float32)
+    if lm_head_bias is not None:
+        logits_np = (logits_np + np.asarray(lm_head_bias, dtype=np.float32)).astype(np.float32)
+    if softcap > 0.0:
+        cap = np.float32(softcap)
+        logits_np = (cap * np.tanh(logits_np / cap)).astype(np.float32)
+    argmax_np = np.argmax(logits_np, axis=-1).astype(np.int32) if return_argmax else None
+    return (np.ascontiguousarray(logits_np, dtype=np.float32) if return_logits else None), argmax_np
 
 
 def _np_sigmoid(x: np.ndarray) -> np.ndarray:
@@ -2495,14 +2641,21 @@ class InklingCpuDecodeRunner:
                 pass_mem[phys_idx] = hidden.copy()
                 depth_hist.append(hidden.copy())
 
-            normed = _np_rmsnorm(hidden, self.final_norm_w, eps=self.rms_eps)
-            if last_only and off + chunk == m_total:
-                normed = normed[-1:]
-            chunk_logits = (normed @ self.lm_head_w.T).astype(np.float32)
-            if self.final_logit_softcap > 0.0:
-                cap = np.float32(self.final_logit_softcap)
-                chunk_logits = (cap * np.tanh(chunk_logits / cap)).astype(np.float32)
             if not last_only or off + chunk == m_total:
+                h_head = hidden[-1:] if (last_only and off + chunk == m_total) else hidden
+                chunk_logits, _ = cpu_norm_head_argmax_f32(
+                    h_head,
+                    self.final_norm_w,
+                    self.lm_head_w,
+                    rms_eps=self.rms_eps,
+                    softcap=self.final_logit_softcap,
+                    num_threads=self.num_threads,
+                    return_logits=True,
+                    return_argmax=False,
+                    lib=self._lib,
+                    use_mojo=self._lib is not None,
+                )
+                assert chunk_logits is not None
                 logits_chunks.append(chunk_logits)
             off += chunk
 
@@ -2884,6 +3037,14 @@ class MoEHybridCpuDecodeRunner:
     def has_mojo_single_call(self) -> bool:
         return bool(self._lib is not None and hasattr(self._lib, "mate_cpu_forward_frontier_layers_m"))
 
+    @property
+    def has_mojo_norm_head_argmax(self) -> bool:
+        return bool(self._lib is not None and hasattr(self._lib, "mate_cpu_norm_head_argmax_f32"))
+
+    @property
+    def has_mojo_decode_step_fused(self) -> bool:
+        return bool(self._lib is not None and hasattr(self._lib, "mate_cpu_decode_step_fused"))
+
     @classmethod
     def build_synthetic_spec(
         cls,
@@ -3263,7 +3424,105 @@ class MoEHybridCpuDecodeRunner:
 
     def decode_step(self, token_id: int, pos: int | None = None) -> np.ndarray:
         p = self.seq_len if pos is None else int(pos)
+        if p < 0 or p + 1 > self.max_seq_len:
+            raise ValueError(f"token range [{p}, {p + 1}) exceeds max_seq_len={self.max_seq_len}")
+        if self.has_mojo_decode_step_fused:
+            out_toks = np.empty((1,), dtype=np.int64)
+            out_n = np.zeros((1,), dtype=np.int32)
+            logits = np.empty((1, self.vocab_size), dtype=np.float32)
+            rc = int(
+                self._lib.mate_cpu_decode_step_fused(
+                    np_ptr(self.embed_weight),
+                    int(self.embed_weight.shape[0]),
+                    int(token_id),
+                    int(p),
+                    1,
+                    0,
+                    0,
+                    np_ptr(self._layer_descs),
+                    np_ptr(self._layer_f32),
+                    np_ptr(self._global_cfg),
+                    np_ptr(self._global_f32),
+                    np_ptr(out_toks),
+                    np_ptr(out_n),
+                    np_ptr(logits),
+                )
+            )
+            if rc != 0:
+                raise RuntimeError(f"mate_cpu_decode_step_fused failed with status {rc}")
+            self.seq_len = p + int(out_n[0])
+            return logits
         return self.forward_tokens(np.array([int(token_id)], dtype=np.int64), pos=p, last_only=False)
+
+    def decode_greedy_steps(
+        self,
+        start_token_id: int,
+        n_steps: int,
+        pos: int | None = None,
+        eos_token_id: int | Sequence[int] | None = None,
+        return_last_logits: bool = False,
+    ) -> list[int] | tuple[list[int], np.ndarray]:
+        """Run n_steps autoregressive greedy decode steps inside one Mojo C-ABI call with fallback."""
+        p = self.seq_len if pos is None else int(pos)
+        steps = int(n_steps)
+        if steps <= 0 or p >= self.max_seq_len:
+            empty_l = np.empty((0, self.vocab_size), dtype=np.float32)
+            return ([], empty_l) if return_last_logits else []
+        eff_steps = min(steps, self.max_seq_len - p)
+
+        if self.has_mojo_decode_step_fused:
+            if eos_token_id is None:
+                eos_arr = np.empty((0,), dtype=np.int64)
+            elif isinstance(eos_token_id, (int, np.integer)):
+                eos_arr = np.array([int(eos_token_id)], dtype=np.int64)
+            else:
+                eos_arr = np.asarray([int(x) for x in eos_token_id], dtype=np.int64)
+            out_toks = np.empty((eff_steps,), dtype=np.int64)
+            out_n = np.zeros((1,), dtype=np.int32)
+            last_logits = np.empty((1, self.vocab_size), dtype=np.float32) if return_last_logits else None
+            rc = int(
+                self._lib.mate_cpu_decode_step_fused(
+                    np_ptr(self.embed_weight),
+                    int(self.embed_weight.shape[0]),
+                    int(start_token_id),
+                    int(p),
+                    int(eff_steps),
+                    np_ptr(eos_arr) if eos_arr.size > 0 else 0,
+                    int(eos_arr.size),
+                    np_ptr(self._layer_descs),
+                    np_ptr(self._layer_f32),
+                    np_ptr(self._global_cfg),
+                    np_ptr(self._global_f32),
+                    np_ptr(out_toks),
+                    np_ptr(out_n),
+                    np_ptr(last_logits) if last_logits is not None else 0,
+                )
+            )
+            if rc != 0:
+                raise RuntimeError(f"mate_cpu_decode_step_fused failed with status {rc}")
+            emitted = int(out_n[0])
+            self.seq_len = p + emitted
+            toks = [int(t) for t in out_toks[:emitted].tolist()]
+            if return_last_logits:
+                assert last_logits is not None
+                return toks, last_logits
+            return toks
+
+        # Automatic fallback when mate_cpu_decode_step_fused is unavailable.
+        cur_tok = int(start_token_id)
+        cur_pos = p
+        out_list: list[int] = []
+        last_l = np.empty((0, self.vocab_size), dtype=np.float32)
+        for _ in range(eff_steps):
+            step_logits = self.forward_tokens(np.array([cur_tok], dtype=np.int64), pos=cur_pos)
+            cur_tok = int(np.argmax(step_logits[0]))
+            cur_pos += 1
+            out_list.append(cur_tok)
+            last_l = step_logits
+            if _is_eos(cur_tok, eos_token_id):
+                break
+        self.seq_len = cur_pos
+        return (out_list, last_l) if return_last_logits else out_list
 
     def verify_tokens(self, token_ids: np.ndarray | Sequence[int] | torch.Tensor, pos: int | None = None) -> np.ndarray:
         p = self.seq_len if pos is None else int(pos)
@@ -3277,7 +3536,7 @@ class MoEHybridCpuDecodeRunner:
         max_draft: int = 3,
         eos_token_id: int | Sequence[int] | None = None,
     ) -> list[int]:
-        """Greedy generation supporting M=1 raw decode and M=1+max_draft zero-GIL suffix verify with GDN rollback."""
+        """Greedy generation supporting M=1 fused Mojo decode and M=1+max_draft zero-GIL suffix verify."""
         if max_new_tokens <= 0:
             return []
         prompt_arr = (
@@ -3296,13 +3555,22 @@ class MoEHybridCpuDecodeRunner:
         if _is_eos(cur_tok, eos_token_id) or len(generated) >= max_new_tokens:
             return generated
 
+        pos = p_len
+        eff_spec = bool(use_suffix_spec and max_draft >= 1 and self.m_max >= 2)
+        if not eff_spec and self.has_mojo_decode_step_fused:
+            rem = min(max_new_tokens - len(generated), self.max_seq_len - pos)
+            if rem > 0:
+                rest = self.decode_greedy_steps(
+                    cur_tok, rem, pos=pos, eos_token_id=eos_token_id, return_last_logits=False
+                )
+                assert isinstance(rest, list)
+                generated.extend(rest)
+            return generated
+
         history = np.empty((p_len + max_new_tokens + 8,), dtype=np.int32)
         history[:p_len] = prompt_arr.astype(np.int32)
         history[p_len] = np.int32(cur_tok)
         hist_len = p_len + 1
-        pos = p_len
-
-        eff_spec = bool(use_suffix_spec and max_draft >= 1 and self.m_max >= 2)
         draft_cap = min(int(max_draft), self.m_max - 1) if eff_spec else 0
 
         while len(generated) < max_new_tokens and pos < self.max_seq_len:
@@ -3315,8 +3583,15 @@ class MoEHybridCpuDecodeRunner:
                 draft = np.empty((0,), dtype=np.int32)
 
             if draft.size == 0:
-                step_logits = self.forward_tokens(np.array([cur_tok], dtype=np.int64), pos=pos)
-                cur_tok = int(np.argmax(step_logits[0]))
+                if self.has_mojo_decode_step_fused:
+                    step_toks = self.decode_greedy_steps(
+                        cur_tok, 1, pos=pos, eos_token_id=None, return_last_logits=False
+                    )
+                    assert isinstance(step_toks, list) and len(step_toks) == 1
+                    cur_tok = step_toks[0]
+                else:
+                    step_logits = self.forward_tokens(np.array([cur_tok], dtype=np.int64), pos=pos)
+                    cur_tok = int(np.argmax(step_logits[0]))
                 pos += 1
                 generated.append(cur_tok)
                 history[hist_len] = np.int32(cur_tok)

@@ -66,12 +66,9 @@ All three paths support deterministic Per-Expert Slot Reduction (PSR) so outputs
 
 ## Lossless Speculative Decoding
 
-MATE enforces strict lossless verification across all speculative backends (`mate/speculative.py`, `mate/inkling_mtp.py`):
+MATE enforces strict lossless verification across all speculative backends (`mate/speculative.py`, `mate/inkling_mtp.py`). At `T = 0.0`, greedy verification checks exact token identity against target logits on every verified step. At `T > 0.0`, stochastic verification uses rejection sampling and Joint Block Verification (Sun et al., ICLR 2025) over exact target and draft distributions, including automatic zero-padding between unpadded and padded vocabulary sizes (for example `200058` vs `201024`).
 
-- **`T = 0.0` (greedy):** exact token identity against target logits on every verified step.
-- **`T > 0.0` (stochastic):** rejection sampling and Joint Block Verification (Sun et al., ICLR 2025) over exact target and draft distributions, including automatic zero-padding between unpadded and padded vocabulary sizes (for example `200058` vs `201024`).
-- **Pretrained `mtp.safetensors` drafter (`mate/inkling_mtp.py`):** exact 54-tensor DFlare + recurrent Markov Head implementation with 1-based layer visit tap resolution (`(5, 23, 41, 48)` -> 0-indexed `(4, 22, 40, 47)`), full `block_size=8` bidirectional draft blocks, and float64-folded Markov `lm_head` projection.
-- **Adaptive routing:** combines lock-free Mojo suffix matching, neural drafters (MTP / DFlare / DFlash-2), and automatic M=1 fallback when acceptance drops below break-even; at `B >= 8` batched serving, switches to CUDA-graphed uniform batched decode to avoid per-slot ragged overhead.
+For `Inkling-2-Mini`, `mate/inkling_mtp.py` implements the exact 54-tensor pretrained DFlare + recurrent Markov Head drafter (`mtp.safetensors`) with 1-based layer visit tap resolution (`(5, 23, 41, 48)` -> 0-indexed `(4, 22, 40, 47)`), full `block_size=8` bidirectional draft blocks, and float64-folded Markov `lm_head` projection. Across models, adaptive routing combines lock-free suffix matching, neural drafters (MTP / DFlare / DFlash-2), and automatic M=1 fallback when acceptance drops below break-even; at `B >= 8` batched serving, it switches to CUDA-graphed uniform batched decode to avoid per-slot ragged overhead.
 
 ## 3-Tier Offload for 100B+ MoE Models
 

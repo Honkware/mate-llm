@@ -97,7 +97,37 @@ class _IncrementalDetokenizer:
         return delta
 
 
-def _sample_next_token(logits: torch.Tensor, temperature: float, top_p: float) -> int:
+_GPU_SAMPLE_STEP: dict[int, torch.Tensor] = {}
+
+
+def _sample_next_token(
+    logits: torch.Tensor,
+    temperature: float,
+    top_p: float,
+    min_p: float = 0.0,
+) -> int:
+    if logits.is_cuda and logits.ndim == 1:
+        try:
+            from mate.cuda_ext._ops_spec import gpu_sample_top_p_min_p, has_spec_gpu_ops
+
+            if has_spec_gpu_ops():
+                dev_idx = int(logits.device.index or 0)
+                step_c = _GPU_SAMPLE_STEP.get(dev_idx)
+                if step_c is None or step_c.device != logits.device:
+                    step_c = torch.zeros((1,), dtype=torch.int64, device=logits.device)
+                    _GPU_SAMPLE_STEP[dev_idx] = step_c
+                tok = gpu_sample_top_p_min_p(
+                    logits.detach().unsqueeze(0),
+                    temperature=float(temperature),
+                    top_p=float(top_p),
+                    min_p=float(min_p),
+                    seed=0x5EED1234,
+                    step_counter=step_c,
+                )
+                return int(tok[0].item())
+        except Exception:
+            pass
+
     vec = logits.detach().to(dtype=torch.float32)
     if not torch.isfinite(vec).all():
         vec = torch.nan_to_num(vec, nan=-1e9, posinf=1e4, neginf=-1e9)

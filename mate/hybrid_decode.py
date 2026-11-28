@@ -6282,7 +6282,14 @@ class HybridFastDecodeRunner:
                     hist_tail = hist_conv[:, :, 1:]
 
                     if ksz >= 2:
-                        ring_pos_t = torch.tensor([ksz - 1], dtype=torch.int32, device=self.device)
+                        ring_cache = getattr(self, "_conv_ring_pos_cache", None)
+                        if ring_cache is None:
+                            ring_cache = {}
+                            self._conv_ring_pos_cache = ring_cache
+                        ring_pos_t = ring_cache.get(ksz - 1)
+                        if ring_pos_t is None or ring_pos_t.device != self.device:
+                            ring_pos_t = torch.tensor([ksz - 1], dtype=torch.int32, device=self.device)
+                            ring_cache[ksz - 1] = ring_pos_t
                         qkv_conv = conv1d_ring_verify_rollback(
                             qkv_lin.contiguous(),
                             hist_tail.contiguous(),

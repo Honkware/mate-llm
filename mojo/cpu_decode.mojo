@@ -2,7 +2,7 @@
 from std.ffi import _Global, external_call
 from std.math import exp, log, round, sqrt
 from std.memory import Allocation, Layout, Pointer, alloc, bitcast, dealloc, stack_allocation
-from std.sys.info import size_of
+from std.sys.info import CompilationTarget, size_of
 from hadamard import fwht_block_inplace
 from runtime import (
     ALIGN_64,
@@ -5855,4 +5855,607 @@ def cpu_forward_frontier_layers_m_impl(
     dealloc(x_norm_alloc^)
     dealloc(engram_alloc^)
     return status
+
+
+comptime _F32_SIMD_W = 16 if CompilationTarget.has_avx512f() else 8
+
+
+@always_inline
+def _dot_f32_avx[o_a: Origin, o_b: Origin](
+    a: Pointer[Float32, o_a],
+    b: Pointer[Float32, o_b],
+    n: Int,
+) -> Float32:
+    """Four-accumulator AVX-512 (width 16) or AVX2 (width 8) FP32 dot product."""
+    comptime W = _F32_SIMD_W
+    var acc0 = SIMD[DType.float32, W](0.0)
+    var acc1 = SIMD[DType.float32, W](0.0)
+    var acc2 = SIMD[DType.float32, W](0.0)
+    var acc3 = SIMD[DType.float32, W](0.0)
+    var i = 0
+    while i + 4 * W <= n:
+        acc0 += a.unsafe_load[width=W](i) * b.unsafe_load[width=W](i)
+        acc1 += a.unsafe_load[width=W](i + W) * b.unsafe_load[width=W](i + W)
+        acc2 += a.unsafe_load[width=W](i + 2 * W) * b.unsafe_load[width=W](i + 2 * W)
+        acc3 += a.unsafe_load[width=W](i + 3 * W) * b.unsafe_load[width=W](i + 3 * W)
+        i += 4 * W
+    while i + W <= n:
+        acc0 += a.unsafe_load[width=W](i) * b.unsafe_load[width=W](i)
+        i += W
+    var total = ((acc0 + acc1) + (acc2 + acc3)).reduce_add()
+    while i < n:
+        total += a.unsafe_load(i) * b.unsafe_load(i)
+        i += 1
+    return total
+
+
+@always_inline
+def _rmsnorm_rows_avx[o_x: Origin, o_w: Origin, m_y: MutOrigin](
+    x: Pointer[Float32, o_x],
+    weight: Pointer[Float32, o_w],
+    out_y: Pointer[Float32, m_y],
+    rows: Int,
+    cols: Int,
+    eps: Float32,
+    weight_offset: Float32,
+):
+    """AVX-512/AVX2 4-accumulator RMSNorm supporting optional weight_offset."""
+    comptime W = _F32_SIMD_W
+    var inv_cols = Float32(1.0) / Float32(cols)
+    var v_woff = SIMD[DType.float32, W](weight_offset)
+    for r in range(rows):
+        var xr = x.unsafe_offset(r * cols)
+        var yr = out_y.unsafe_offset(r * cols)
+        var a0 = SIMD[DType.float32, W](0.0)
+        var a1 = SIMD[DType.float32, W](0.0)
+        var a2 = SIMD[DType.float32, W](0.0)
+        var a3 = SIMD[DType.float32, W](0.0)
+        var c = 0
+        while c + 4 * W <= cols:
+            var v0 = xr.unsafe_load[width=W](c)
+            var v1 = xr.unsafe_load[width=W](c + W)
+            var v2 = xr.unsafe_load[width=W](c + 2 * W)
+            var v3 = xr.unsafe_load[width=W](c + 3 * W)
+            a0 += v0 * v0
+            a1 += v1 * v1
+            a2 += v2 * v2
+            a3 += v3 * v3
+            c += 4 * W
+        while c + W <= cols:
+            var v = xr.unsafe_load[width=W](c)
+            a0 += v * v
+            c += W
+        var ss = ((a0 + a1) + (a2 + a3)).reduce_add()
+        while c < cols:
+            var v = xr.unsafe_load(c)
+            ss += v * v
+            c += 1
+        var rstd = Float32(1.0) / sqrt(ss * inv_cols + eps)
+        var vr = SIMD[DType.float32, W](rstd)
+        c = 0
+        while c + 4 * W <= cols:
+            yr.unsafe_store[width=W](
+                c, xr.unsafe_load[width=W](c) * vr * (weight.unsafe_load[width=W](c) + v_woff)
+            )
+            yr.unsafe_store[width=W](
+                c + W,
+                xr.unsafe_load[width=W](c + W) * vr * (weight.unsafe_load[width=W](c + W) + v_woff),
+            )
+            yr.unsafe_store[width=W](
+                c + 2 * W,
+                xr.unsafe_load[width=W](c + 2 * W) * vr * (weight.unsafe_load[width=W](c + 2 * W) + v_woff),
+            )
+            yr.unsafe_store[width=W](
+                c + 3 * W,
+                xr.unsafe_load[width=W](c + 3 * W) * vr * (weight.unsafe_load[width=W](c + 3 * W) + v_woff),
+            )
+            c += 4 * W
+        while c + W <= cols:
+            yr.unsafe_store[width=W](
+                c, xr.unsafe_load[width=W](c) * vr * (weight.unsafe_load[width=W](c) + v_woff)
+            )
+            c += W
+        while c < cols:
+            yr.unsafe_store(c, xr.unsafe_load(c) * rstd * (weight.unsafe_load(c) + weight_offset))
+            c += 1
+
+
+@fieldwise_init
+struct _NormHeadArgmaxChunkTask(ParallelRangeTask):
+    """Fused vocab-chunked FP32 lm_head GEMV/GEMM + optional bias/softcap + streaming argmax."""
+
+    var x_addr: Int
+    var w_addr: Int
+    var bias_addr: Int
+    var logits_addr: Int
+    var pvals_addr: Int
+    var pidxs_addr: Int
+    var m_tokens: Int
+    var vocab_size: Int
+    var hidden_dim: Int
+    var chunk_rows: Int
+    var softcap: Float32
+    var want_argmax: Bool
+
+    def run(self, c_start: Int, c_end: Int):
+        comptime W = _F32_SIMD_W
+        var x = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=self.x_addr)
+        var w = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=self.w_addr)
+        var has_bias = self.bias_addr != 0
+        var bias = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=self.bias_addr)
+        var write_logits = self.logits_addr != 0
+        var logits = Pointer[Float32, MutAnyOrigin](unsafe_from_address=self.logits_addr)
+        var pvals = Pointer[Float32, MutAnyOrigin](unsafe_from_address=self.pvals_addr)
+        var pidxs = Pointer[Int32, MutAnyOrigin](unsafe_from_address=self.pidxs_addr)
+        var m = self.m_tokens
+        var v = self.vocab_size
+        var k = self.hidden_dim
+        var use_cap = self.softcap > Float32(0.0)
+        var inv_cap = (Float32(1.0) / self.softcap) if use_cap else Float32(0.0)
+
+        for cid in range(c_start, c_end):
+            var r0 = cid * self.chunk_rows
+            if r0 >= v:
+                continue
+            var r1 = r0 + self.chunk_rows
+            if r1 > v:
+                r1 = v
+
+            if m == 1:
+                var best_v = Float32(-3.4028235e38)
+                var best_i = Int32(-1)
+                var r = r0
+                # 4-row unrolled AVX-512/AVX2 GEMV reusing x across 4 vocab rows.
+                while r + 4 <= r1:
+                    var w0 = w.unsafe_offset((r + 0) * k)
+                    var w1 = w.unsafe_offset((r + 1) * k)
+                    var w2 = w.unsafe_offset((r + 2) * k)
+                    var w3 = w.unsafe_offset((r + 3) * k)
+                    var a0 = SIMD[DType.float32, W](0.0)
+                    var a1 = SIMD[DType.float32, W](0.0)
+                    var a2 = SIMD[DType.float32, W](0.0)
+                    var a3 = SIMD[DType.float32, W](0.0)
+                    var i = 0
+                    while i + W <= k:
+                        var xv = x.unsafe_load[width=W](i)
+                        a0 += xv * w0.unsafe_load[width=W](i)
+                        a1 += xv * w1.unsafe_load[width=W](i)
+                        a2 += xv * w2.unsafe_load[width=W](i)
+                        a3 += xv * w3.unsafe_load[width=W](i)
+                        i += W
+                    var s0 = a0.reduce_add()
+                    var s1 = a1.reduce_add()
+                    var s2 = a2.reduce_add()
+                    var s3 = a3.reduce_add()
+                    while i < k:
+                        var xv = x.unsafe_load(i)
+                        s0 += xv * w0.unsafe_load(i)
+                        s1 += xv * w1.unsafe_load(i)
+                        s2 += xv * w2.unsafe_load(i)
+                        s3 += xv * w3.unsafe_load(i)
+                        i += 1
+                    if has_bias:
+                        s0 += bias.unsafe_load(r + 0)
+                        s1 += bias.unsafe_load(r + 1)
+                        s2 += bias.unsafe_load(r + 2)
+                        s3 += bias.unsafe_load(r + 3)
+                    if use_cap:
+                        s0 = self.softcap * _tanh_scalar(s0 * inv_cap)
+                        s1 = self.softcap * _tanh_scalar(s1 * inv_cap)
+                        s2 = self.softcap * _tanh_scalar(s2 * inv_cap)
+                        s3 = self.softcap * _tanh_scalar(s3 * inv_cap)
+                    if write_logits:
+                        logits.unsafe_store(r + 0, s0)
+                        logits.unsafe_store(r + 1, s1)
+                        logits.unsafe_store(r + 2, s2)
+                        logits.unsafe_store(r + 3, s3)
+                    if self.want_argmax:
+                        if best_i < Int32(0) or s0 > best_v:
+                            best_v = s0
+                            best_i = Int32(r + 0)
+                        if s1 > best_v:
+                            best_v = s1
+                            best_i = Int32(r + 1)
+                        if s2 > best_v:
+                            best_v = s2
+                            best_i = Int32(r + 2)
+                        if s3 > best_v:
+                            best_v = s3
+                            best_i = Int32(r + 3)
+                    r += 4
+
+                while r < r1:
+                    var s = _dot_f32_avx(x, w.unsafe_offset(r * k), k)
+                    if has_bias:
+                        s += bias.unsafe_load(r)
+                    if use_cap:
+                        s = self.softcap * _tanh_scalar(s * inv_cap)
+                    if write_logits:
+                        logits.unsafe_store(r, s)
+                    if self.want_argmax and (best_i < Int32(0) or s > best_v):
+                        best_v = s
+                        best_i = Int32(r)
+                    r += 1
+
+                if self.want_argmax:
+                    pvals.unsafe_store(cid, best_v)
+                    pidxs.unsafe_store(cid, best_i)
+                continue
+
+            # Batched path (2 <= m <= 8): stream each weight row across all m tokens.
+            var bv = stack_allocation[8, Float32]()
+            var bi = stack_allocation[8, Int32]()
+            for mt in range(m):
+                bv.unsafe_store(mt, Float32(-3.4028235e38))
+                bi.unsafe_store(mt, Int32(-1))
+
+            for r in range(r0, r1):
+                var wr = w.unsafe_offset(r * k)
+                var bval = bias.unsafe_load(r) if has_bias else Float32(0.0)
+                var mt = 0
+                while mt + 4 <= m:
+                    var x0 = x.unsafe_offset((mt + 0) * k)
+                    var x1 = x.unsafe_offset((mt + 1) * k)
+                    var x2 = x.unsafe_offset((mt + 2) * k)
+                    var x3 = x.unsafe_offset((mt + 3) * k)
+                    var a0 = SIMD[DType.float32, W](0.0)
+                    var a1 = SIMD[DType.float32, W](0.0)
+                    var a2 = SIMD[DType.float32, W](0.0)
+                    var a3 = SIMD[DType.float32, W](0.0)
+                    var i = 0
+                    while i + W <= k:
+                        var wv = wr.unsafe_load[width=W](i)
+                        a0 += x0.unsafe_load[width=W](i) * wv
+                        a1 += x1.unsafe_load[width=W](i) * wv
+                        a2 += x2.unsafe_load[width=W](i) * wv
+                        a3 += x3.unsafe_load[width=W](i) * wv
+                        i += W
+                    var s0 = a0.reduce_add()
+                    var s1 = a1.reduce_add()
+                    var s2 = a2.reduce_add()
+                    var s3 = a3.reduce_add()
+                    while i < k:
+                        var wv = wr.unsafe_load(i)
+                        s0 += x0.unsafe_load(i) * wv
+                        s1 += x1.unsafe_load(i) * wv
+                        s2 += x2.unsafe_load(i) * wv
+                        s3 += x3.unsafe_load(i) * wv
+                        i += 1
+                    s0 += bval
+                    s1 += bval
+                    s2 += bval
+                    s3 += bval
+                    if use_cap:
+                        s0 = self.softcap * _tanh_scalar(s0 * inv_cap)
+                        s1 = self.softcap * _tanh_scalar(s1 * inv_cap)
+                        s2 = self.softcap * _tanh_scalar(s2 * inv_cap)
+                        s3 = self.softcap * _tanh_scalar(s3 * inv_cap)
+                    if write_logits:
+                        logits.unsafe_store((mt + 0) * v + r, s0)
+                        logits.unsafe_store((mt + 1) * v + r, s1)
+                        logits.unsafe_store((mt + 2) * v + r, s2)
+                        logits.unsafe_store((mt + 3) * v + r, s3)
+                    if self.want_argmax:
+                        if bi.unsafe_load(mt + 0) < Int32(0) or s0 > bv.unsafe_load(mt + 0):
+                            bv.unsafe_store(mt + 0, s0)
+                            bi.unsafe_store(mt + 0, Int32(r))
+                        if bi.unsafe_load(mt + 1) < Int32(0) or s1 > bv.unsafe_load(mt + 1):
+                            bv.unsafe_store(mt + 1, s1)
+                            bi.unsafe_store(mt + 1, Int32(r))
+                        if bi.unsafe_load(mt + 2) < Int32(0) or s2 > bv.unsafe_load(mt + 2):
+                            bv.unsafe_store(mt + 2, s2)
+                            bi.unsafe_store(mt + 2, Int32(r))
+                        if bi.unsafe_load(mt + 3) < Int32(0) or s3 > bv.unsafe_load(mt + 3):
+                            bv.unsafe_store(mt + 3, s3)
+                            bi.unsafe_store(mt + 3, Int32(r))
+                    mt += 4
+
+                while mt < m:
+                    var s = _dot_f32_avx(x.unsafe_offset(mt * k), wr, k) + bval
+                    if use_cap:
+                        s = self.softcap * _tanh_scalar(s * inv_cap)
+                    if write_logits:
+                        logits.unsafe_store(mt * v + r, s)
+                    if self.want_argmax:
+                        if bi.unsafe_load(mt) < Int32(0) or s > bv.unsafe_load(mt):
+                            bv.unsafe_store(mt, s)
+                            bi.unsafe_store(mt, Int32(r))
+                    mt += 1
+
+            if self.want_argmax:
+                var base = cid * m
+                for mt in range(m):
+                    pvals.unsafe_store(base + mt, bv.unsafe_load(mt))
+                    pidxs.unsafe_store(base + mt, bi.unsafe_load(mt))
+
+
+def cpu_norm_head_argmax_f32_impl(
+    hidden: Pointer[Float32, ImmutAnyOrigin],
+    norm_w_addr: Int,
+    lm_head_w: Pointer[Float32, ImmutAnyOrigin],
+    lm_head_bias_addr: Int,
+    logits_out_addr: Int,
+    argmax_out_addr: Int,
+    m_tokens_i32: Int32,
+    hidden_dim_i32: Int32,
+    vocab_size_i32: Int32,
+    rms_eps: Float32,
+    weight_offset: Float32,
+    softcap: Float32,
+    n_threads_i32: Int32,
+) -> Int32:
+    """Fused AVX-512/AVX2 RMSNorm + FP32 lm_head + optional softcap + streaming greedy argmax."""
+    var m_tokens = Int(m_tokens_i32)
+    var h = Int(hidden_dim_i32)
+    var vocab_size = Int(vocab_size_i32)
+    if m_tokens <= 0 or h <= 0 or vocab_size <= 0:
+        return Int32(-1)
+    if Int(hidden) == 0 or Int(lm_head_w) == 0:
+        return Int32(-2)
+    var want_logits = logits_out_addr != 0
+    var want_argmax = argmax_out_addr != 0
+    if not want_logits and not want_argmax:
+        return Int32(0)
+
+    var n_req = Int(n_threads_i32)
+    var eff_t = n_req if n_req > 0 else default_num_threads()
+    var pool_ptr = hrq_get_pool_ptr(eff_t) if (eff_t > 1 and vocab_size >= 128) else 0
+
+    var chunk_rows = vocab_size
+    var n_chunks = 1
+    if pool_ptr != 0 and eff_t > 1 and vocab_size >= 128:
+        var target_chunks = eff_t * 4
+        chunk_rows = (vocab_size + target_chunks - 1) // target_chunks
+        if chunk_rows < 64:
+            chunk_rows = 64
+        elif chunk_rows > 1024:
+            chunk_rows = 1024
+        n_chunks = (vocab_size + chunk_rows - 1) // chunk_rows
+
+    var max_mb = 8 if m_tokens >= 8 else m_tokens
+    var x_norm_alloc = alloc(
+        Layout[Float32, alignment=ALIGN_64](count=(max_mb * h) if norm_w_addr != 0 else 1)
+    )
+    var x_norm = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(x_norm_alloc.unsafe_ptr()))
+
+    var p_count = (n_chunks * max_mb) if want_argmax else 1
+    var pvals_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=p_count))
+    var pidxs_alloc = alloc(Layout[Int32, alignment=ALIGN_64](count=p_count))
+    var pvals = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(pvals_alloc.unsafe_ptr()))
+    var pidxs = Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(pidxs_alloc.unsafe_ptr()))
+    var argmax_out = Pointer[Int32, MutAnyOrigin](unsafe_from_address=argmax_out_addr)
+
+    var m0 = 0
+    while m0 < m_tokens:
+        var mb = m_tokens - m0
+        if mb > 8:
+            mb = 8
+        var x_src = hidden.unsafe_offset(m0 * h)
+        var x_eff_addr = Int(x_src)
+        if norm_w_addr != 0:
+            _rmsnorm_rows_avx(
+                x_src,
+                Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=norm_w_addr),
+                x_norm,
+                mb,
+                h,
+                rms_eps,
+                weight_offset,
+            )
+            x_eff_addr = Int(x_norm)
+
+        var log_off_addr = (
+            Int(Pointer[Float32, MutAnyOrigin](unsafe_from_address=logits_out_addr).unsafe_offset(m0 * vocab_size))
+            if want_logits
+            else 0
+        )
+
+        var task = _NormHeadArgmaxChunkTask(
+            x_eff_addr,
+            Int(lm_head_w),
+            lm_head_bias_addr,
+            log_off_addr,
+            Int(pvals),
+            Int(pidxs),
+            mb,
+            vocab_size,
+            h,
+            chunk_rows,
+            softcap,
+            want_argmax,
+        )
+        if pool_ptr != 0 and n_chunks > 1:
+            var pool = Pointer[CpuThreadPool, MutAnyOrigin](unsafe_from_address=pool_ptr)
+            pool[].parallel_for_steal(n_chunks, 1, task, max_threads=eff_t, min_items=2)
+        else:
+            task.run(0, n_chunks)
+
+        if want_argmax:
+            for mt in range(mb):
+                var bv = pvals.unsafe_load(mt)
+                var bi = pidxs.unsafe_load(mt)
+                for cid in range(1, n_chunks):
+                    var cv = pvals.unsafe_load(cid * mb + mt)
+                    var ci = pidxs.unsafe_load(cid * mb + mt)
+                    if cv > bv or (cv == bv and ci < bi):
+                        bv = cv
+                        bi = ci
+                argmax_out.unsafe_store(m0 + mt, bi)
+
+        m0 += mb
+
+    dealloc(pidxs_alloc^)
+    dealloc(pvals_alloc^)
+    dealloc(x_norm_alloc^)
+    return Int32(0)
+
+
+def cpu_decode_step_fused_impl(
+    embed_weight: Pointer[Float32, ImmutAnyOrigin],
+    embed_vocab_i32: Int32,
+    start_token_id: Int64,
+    pos_start_i32: Int32,
+    n_steps_i32: Int32,
+    eos_token_ids_addr: Int,
+    n_eos_i32: Int32,
+    layer_descs: Pointer[Int64, ImmutAnyOrigin],
+    layer_f32_params: Pointer[Float32, ImmutAnyOrigin],
+    global_cfg: Pointer[Int64, ImmutAnyOrigin],
+    global_f32: Pointer[Float32, ImmutAnyOrigin],
+    out_token_ids: Pointer[Int64, MutAnyOrigin],
+    out_n_emitted: Pointer[Int32, MutAnyOrigin],
+    out_last_logits_addr: Int,
+) -> Int32:
+    """Zero-Python-overhead autoregressive frontier decode loop (embed -> layers -> norm -> head -> argmax)."""
+    if (
+        Int(embed_weight) == 0
+        or Int(layer_descs) == 0
+        or Int(layer_f32_params) == 0
+        or Int(global_cfg) == 0
+        or Int(global_f32) == 0
+        or Int(out_token_ids) == 0
+        or Int(out_n_emitted) == 0
+    ):
+        return Int32(-2)
+
+    var h = Int(global_cfg.unsafe_load(2))
+    var max_seq = Int(global_cfg.unsafe_load(4))
+    var n_threads = Int(global_cfg.unsafe_load(5))
+    var final_norm_w_addr = Int(global_cfg.unsafe_load(6))
+    var lm_fmt = Int32(global_cfg.unsafe_load(7))
+    var lm_vocab = Int(global_cfg.unsafe_load(8))
+    var lm_packed_addr = Int(global_cfg.unsafe_load(9))
+    var rms_eps = global_f32.unsafe_load(0)
+    var softcap = global_f32.unsafe_load(1)
+
+    var n_steps = Int(n_steps_i32)
+    var pos_start = Int(pos_start_i32)
+    var n_eos = Int(n_eos_i32)
+    var embed_vocab = Int(embed_vocab_i32) if Int(embed_vocab_i32) > 0 else lm_vocab
+
+    if h <= 0 or lm_vocab <= 0 or max_seq <= 0 or n_steps < 0 or pos_start < 0 or lm_packed_addr == 0:
+        return Int32(-1)
+    if n_steps == 0 or pos_start >= max_seq:
+        out_n_emitted.unsafe_store(0, Int32(0))
+        return Int32(0)
+
+    var local_cfg = stack_allocation[24, Int64]()
+    for i in range(24):
+        local_cfg.unsafe_store(i, global_cfg.unsafe_load(i))
+    local_cfg.unsafe_store(0, Int64(1))
+    local_cfg.unsafe_store(12, Int64(0))
+
+    var use_fused_f32_head = lm_fmt == Int32(0)
+    if use_fused_f32_head:
+        local_cfg.unsafe_store(6, Int64(0))
+        local_cfg.unsafe_store(7, Int64(-1))
+
+    var hidden_alloc = alloc(Layout[Float32, alignment=ALIGN_64](count=h))
+    var hidden_buf = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(hidden_alloc.unsafe_ptr()))
+    var hrq_logits_alloc = alloc(
+        Layout[Float32, alignment=ALIGN_64](
+            count=lm_vocab if (not use_fused_f32_head and out_last_logits_addr == 0) else 1
+        )
+    )
+    var hrq_logits_buf = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(hrq_logits_alloc.unsafe_ptr()))
+
+    var cur_tok_slot = stack_allocation[1, Int64]()
+    var argmax_slot = stack_allocation[1, Int32]()
+    comptime W = _F32_SIMD_W
+
+    var cur_tok = start_token_id
+    var emitted = 0
+    var status = Int32(0)
+
+    for step in range(n_steps):
+        var cur_pos = pos_start + step
+        if cur_pos >= max_seq:
+            break
+        if cur_tok < Int64(0) or (embed_vocab > 0 and Int(cur_tok) >= embed_vocab):
+            status = Int32(-5)
+            break
+
+        # SIMD embedding row gather into aligned scratch buffer.
+        var emb_row = embed_weight.unsafe_offset(Int(cur_tok) * h)
+        var d = 0
+        while d + W <= h:
+            hidden_buf.unsafe_store[width=W](d, emb_row.unsafe_load[width=W](d))
+            d += W
+        while d < h:
+            hidden_buf.unsafe_store(d, emb_row.unsafe_load(d))
+            d += 1
+
+        cur_tok_slot.unsafe_store(0, cur_tok)
+        local_cfg.unsafe_store(3, Int64(cur_pos))
+
+        var next_tok = Int64(0)
+        if use_fused_f32_head:
+            status = cpu_forward_frontier_layers_m_impl(
+                hidden_buf,
+                Int(cur_tok_slot),
+                layer_descs,
+                layer_f32_params,
+                Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=Int(local_cfg)),
+                global_f32,
+                0,
+            )
+            if status != Int32(0):
+                break
+            status = cpu_norm_head_argmax_f32_impl(
+                Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(hidden_buf)),
+                final_norm_w_addr,
+                Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=lm_packed_addr),
+                0,
+                out_last_logits_addr,
+                Int(argmax_slot),
+                Int32(1),
+                Int32(h),
+                Int32(lm_vocab),
+                rms_eps,
+                Float32(0.0),
+                softcap,
+                Int32(n_threads),
+            )
+            if status != Int32(0):
+                break
+            next_tok = Int64(argmax_slot.unsafe_load(0))
+        else:
+            var l_addr = out_last_logits_addr if out_last_logits_addr != 0 else Int(hrq_logits_buf)
+            status = cpu_forward_frontier_layers_m_impl(
+                hidden_buf,
+                Int(cur_tok_slot),
+                layer_descs,
+                layer_f32_params,
+                Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=Int(local_cfg)),
+                global_f32,
+                l_addr,
+            )
+            if status != Int32(0):
+                break
+            next_tok = Int64(
+                cpu_argmax_f32_simd(
+                    Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=l_addr),
+                    lm_vocab,
+                )
+            )
+
+        out_token_ids.unsafe_store(emitted, next_tok)
+        emitted += 1
+        cur_tok = next_tok
+
+        if eos_token_ids_addr != 0 and n_eos > 0:
+            var eos_p = Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=eos_token_ids_addr)
+            var hit_eos = False
+            for ei in range(n_eos):
+                if eos_p.unsafe_load(ei) == next_tok:
+                    hit_eos = True
+                    break
+            if hit_eos:
+                break
+
+    out_n_emitted.unsafe_store(0, Int32(emitted))
+    dealloc(hrq_logits_alloc^)
+    dealloc(hidden_alloc^)
+    return status
+
 
