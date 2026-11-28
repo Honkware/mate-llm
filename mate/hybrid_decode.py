@@ -375,10 +375,33 @@ def _fwht_quantize_i8_cpu(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Signed FWHT + per-subspace symmetric INT8 quantization on CPU/GPU."""
     orig_prefix = x.shape[:-1]
-    x_2d = x.to(torch.float32).reshape(-1, x.shape[-1])
-    m, d = int(x_2d.shape[0]), int(x_2d.shape[1])
     pad = int(padded_in)
     sub = int(subspace_dim)
+    if (
+        x.is_cuda
+        and cuda_ext.is_available()
+        and sub in (64, 128)
+        and x.dtype in (torch.float32, torch.float16, torch.bfloat16)
+    ):
+        x_2d_c = x.reshape(-1, x.shape[-1])
+        if not x_2d_c.is_contiguous():
+            x_2d_c = x_2d_c.contiguous()
+        m_c, d_c = int(x_2d_c.shape[0]), int(x_2d_c.shape[1])
+        if pad > 0 and pad >= d_c and (pad % sub == 0):
+            signs_c = signs_in.reshape(-1)[:pad]
+            if signs_c.numel() == pad:
+                if signs_c.device != x.device or signs_c.dtype not in (torch.int8, torch.float32):
+                    sign_dt = signs_c.dtype if signs_c.dtype in (torch.int8, torch.float32) else torch.float32
+                    signs_c = signs_c.to(device=x.device, dtype=sign_dt)
+                if not signs_c.is_contiguous():
+                    signs_c = signs_c.contiguous()
+                q_3d, sc_3d = cuda_ext.bhsd_to_fwht_i8(
+                    x_2d_c.view(1, 1, m_c, d_c), signs_c, pad, sub
+                )
+                n_groups = pad // sub
+                return q_3d.reshape(*orig_prefix, pad), sc_3d.reshape(*orig_prefix, n_groups)
+    x_2d = x.to(torch.float32).reshape(-1, x.shape[-1])
+    m, d = int(x_2d.shape[0]), int(x_2d.shape[1])
     if pad > d:
         x_2d = F.pad(x_2d, (0, pad - d))
     signs = signs_in.reshape(-1)[:pad].to(device=x.device, dtype=torch.float32)
@@ -2658,10 +2681,15 @@ class HybridFastDecodeRunner:
             taps = static_taps
         else:
             return x_kv
-        if update_cache and hist is not None and start_pos is not None:
+        if update_cache and hist is not None and start_pos is not None and m > 0:
             cap = self._dyn_conv4_hist_cap
-            for t_i in range(m):
-                hist[:, :, (int(start_pos) + t_i) % cap, :].copy_(x_kv[:, :, t_i, :])
+            take = min(m, cap)
+            s_off = (int(start_pos) + (m - take)) % cap
+            src = x_kv[:, :, m - take :, :]
+            first = min(take, cap - s_off)
+            hist[:, :, s_off : s_off + first, :].copy_(src[:, :, :first, :])
+            if first < take:
+                hist[:, :, : take - first, :].copy_(src[:, :, first:, :])
         res = x_kv if spec.dyn_conv4_residual else None
         return inkling_dyn_conv4(
             x_kv,
@@ -2673,6 +2701,240 @@ class HybridFastDecodeRunner:
             update_ring=update_cache,
             advance_ring_pos=update_cache,
         )
+
+    def _run_inkling_prefill_vectorized(
+        self,
+        spec: _AttnLayerSpec,
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        k_scales: torch.Tensor | None,
+        v_scales: torch.Tensor | None,
+        k_bits: int,
+        v_bits: int,
+        q_rel: torch.Tensor | None,
+        attn_gate_bhsd: torch.Tensor | None,
+        start_pos: int | None,
+        pos_vec: torch.Tensor,
+        *,
+        het_kv_win: tuple[torch.Tensor, torch.Tensor, int] | None = None,
+        block_k: int = 2048,
+    ) -> torch.Tensor:
+        """Vectorized causal prefill for Inkling attention with exact online softmax tiling."""
+        b_sz, n_q_heads, m, dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2]), int(q.shape[3])
+        n_kv_heads = int(spec.num_kv_heads)
+        gqa = n_q_heads // n_kv_heads
+        v_eps = float(spec.v_norm_eps or 0.0)
+        sw = int(spec.sliding_window or 0)
+        qk_clip = float(spec.qk_l2_clip)
+        rel_clip = float(spec.rel_l2_clip)
+        q_pos_vec = pos_vec.to(device=q.device, dtype=torch.long)
+        s0 = int(start_pos) if start_pos is not None else int(q_pos_vec[0].item())
+        s1 = s0 + m
+        if start_pos is not None:
+            q_pos_min = s0
+            q_pos_max = s1 - 1
+        elif m > 0:
+            q_pos_min = int(q_pos_vec.min().item())
+            q_pos_max = int(q_pos_vec.max().item())
+        else:
+            q_pos_min = s0
+            q_pos_max = s0
+
+        win_start = max(0, q_pos_min - sw + 1) if sw > 0 else 0
+        max_cache_len = self.max_seq_len if het_kv_win is not None else int(k_cache.shape[2])
+        eff_end = min(s1, max_cache_len)
+
+        base_scale = float(spec.scaling)
+        rel_scale_arg = float(getattr(spec, "rel_scale", -1.0))
+        if spec.log_scale_alpha != 0.0 and spec.log_scale_n_floor > 0:
+            eff_seq_q = (q_pos_vec + 1).clamp(min=1, max=max_cache_len).to(torch.float32)
+            floor_f = float(spec.log_scale_n_floor)
+            alpha_f = float(spec.log_scale_alpha)
+            scale_mul = torch.where(
+                eff_seq_q > floor_f,
+                1.0 + alpha_f * torch.log(eff_seq_q / floor_f),
+                torch.ones_like(eff_seq_q),
+            )
+            eff_scale_q: torch.Tensor | None = (base_scale * scale_mul).view(1, 1, m, 1)
+            eff_rel_scale_q: torch.Tensor | None = (
+                torch.full_like(eff_scale_q, rel_scale_arg)
+                if rel_scale_arg >= 0.0
+                else eff_scale_q
+            )
+        else:
+            eff_scale_q = None
+            eff_rel_scale_q = None
+
+        qf = q.to(torch.float32)
+        if qk_clip > 0.0:
+            qf = qf * torch.clamp(
+                qk_clip / torch.sqrt((qf * qf).sum(dim=-1, keepdim=True) + 1e-12),
+                max=1.0,
+            )
+        qf = qf * eff_scale_q if eff_scale_q is not None else qf * base_scale
+        mm_dtype = (
+            q.dtype
+            if (q.is_cuda and q.dtype in (torch.float16, torch.bfloat16))
+            else torch.float32
+        )
+        q_mm = qf.to(mm_dtype)
+
+        rel_lut: torch.Tensor | None = None
+        eff_ext = 0
+        if q_rel is not None and spec.rel_table is not None:
+            qr = q_rel.to(torch.float32)
+            if rel_clip > 0.0:
+                qr = qr * torch.clamp(
+                    rel_clip / torch.sqrt((qr * qr).sum(dim=-1, keepdim=True) + 1e-12),
+                    max=1.0,
+                )
+            if eff_rel_scale_q is not None:
+                qr = qr * eff_rel_scale_q
+            else:
+                qr = qr * (rel_scale_arg if rel_scale_arg >= 0.0 else base_scale)
+            rt = spec.rel_table.to(device=q.device, dtype=torch.float32)
+            eff_ext = (
+                int(spec.rel_extent)
+                if (spec.rel_extent > 0 and spec.rel_extent <= int(rt.shape[-2]))
+                else int(rt.shape[-2])
+            )
+            r_src = rt[0] if (rt.ndim == 3 and int(rt.shape[0]) == 1) else rt
+            if r_src.ndim == 2:
+                r_tbl = r_src[:eff_ext]
+                if rel_clip > 0.0:
+                    r_tbl = r_tbl * torch.clamp(
+                        rel_clip / torch.sqrt((r_tbl * r_tbl).sum(dim=-1, keepdim=True) + 1e-12),
+                        max=1.0,
+                    )
+                rel_lut = torch.matmul(qr, r_tbl.transpose(-2, -1))
+            else:
+                r_tbl = r_src[:, :eff_ext, :]
+                if int(r_tbl.shape[0]) != n_q_heads:
+                    r_tbl = r_tbl.repeat_interleave(gqa, dim=0)
+                if rel_clip > 0.0:
+                    r_tbl = r_tbl * torch.clamp(
+                        rel_clip / torch.sqrt((r_tbl * r_tbl).sum(dim=-1, keepdim=True) + 1e-12),
+                        max=1.0,
+                    )
+                rel_lut = torch.matmul(qr, r_tbl.unsqueeze(0).transpose(-2, -1))
+
+        s_vec: torch.Tensor | None = None
+        if spec.sink_logit is not None:
+            s_vec = (
+                spec.sink_logit.to(device=q.device, dtype=torch.float32)
+                .reshape(-1)[:n_q_heads]
+                .view(1, n_q_heads, 1, 1)
+            )
+
+        is_r4 = isinstance(self._uniform_kv, StaticR4KVCache) and k_bits > 0 and v_bits > 0
+        blk_step = max(1, int(block_k))
+        total_k = eff_end - win_start
+
+        def _load_kv_block(k_start: int, k_end: int) -> tuple[torch.Tensor, torch.Tensor]:
+            if het_kv_win is not None:
+                kw, vw, w0 = het_kv_win
+                kb = kw[:, :, k_start - w0 : k_end - w0, :].to(torch.float32)
+                vb = vw[:, :, k_start - w0 : k_end - w0, :].to(torch.float32)
+            elif is_r4:
+                assert isinstance(self._uniform_kv, StaticR4KVCache)
+                assert k_scales is not None and v_scales is not None
+                kb = self._uniform_kv._unpack_packed(
+                    k_cache[:, :, k_start:k_end, :],
+                    k_scales[:, :, k_start:k_end, :],
+                    k_bits,
+                ).to(torch.float32)
+                vb = self._uniform_kv._unpack_packed(
+                    v_cache[:, :, k_start:k_end, :],
+                    v_scales[:, :, k_start:k_end, :],
+                    v_bits,
+                ).to(torch.float32)
+            else:
+                kb = k_cache[:, :, k_start:k_end, :].to(torch.float32)
+                vb = v_cache[:, :, k_start:k_end, :].to(torch.float32)
+            if qk_clip > 0.0:
+                kb = kb * torch.clamp(
+                    qk_clip / torch.sqrt((kb * kb).sum(dim=-1, keepdim=True) + 1e-12),
+                    max=1.0,
+                )
+            if v_eps > 0.0:
+                vb = vb * torch.rsqrt((vb * vb).mean(dim=-1, keepdim=True) + v_eps)
+            if gqa > 1:
+                kb = kb.repeat_interleave(gqa, dim=1)
+                vb = vb.repeat_interleave(gqa, dim=1)
+            return kb.to(mm_dtype), vb.to(mm_dtype)
+
+        def _compute_scores(k_mm: torch.Tensor, k_start: int, k_end: int) -> torch.Tensor:
+            blk_len = k_end - k_start
+            scores = torch.matmul(q_mm, k_mm.transpose(-2, -1)).to(torch.float32)
+            k_pos_blk: torch.Tensor | None = None
+            if rel_lut is not None:
+                if (k_end - 1) <= q_pos_min - (eff_ext - 1):
+                    scores = scores + rel_lut[:, :, :, eff_ext - 1 : eff_ext]
+                else:
+                    k_pos_blk = torch.arange(k_start, k_end, device=q.device, dtype=torch.long)
+                    dist = (q_pos_vec.unsqueeze(-1) - k_pos_blk.unsqueeze(-2)).clamp(0, eff_ext - 1)
+                    rel_b = rel_lut.gather(
+                        -1, dist.view(1, 1, m, blk_len).expand(b_sz, n_q_heads, m, blk_len)
+                    )
+                    scores = scores + rel_b
+            need_causal = k_end > q_pos_min + 1
+            need_sw = sw > 0 and k_start <= q_pos_max - sw
+            if need_causal or need_sw:
+                if k_pos_blk is None:
+                    k_pos_blk = torch.arange(k_start, k_end, device=q.device, dtype=torch.long)
+                if need_causal and need_sw:
+                    valid_m = (k_pos_blk.unsqueeze(0) <= q_pos_vec.unsqueeze(1)) & (
+                        k_pos_blk.unsqueeze(0) > q_pos_vec.unsqueeze(1) - sw
+                    )
+                elif need_causal:
+                    valid_m = k_pos_blk.unsqueeze(0) <= q_pos_vec.unsqueeze(1)
+                else:
+                    valid_m = k_pos_blk.unsqueeze(0) > q_pos_vec.unsqueeze(1) - sw
+                scores = scores.masked_fill(~valid_m.view(1, 1, m, blk_len), float("-inf"))
+            return scores
+
+        if total_k <= 0:
+            out = torch.zeros((b_sz, n_q_heads, m, dim), dtype=torch.float32, device=q.device)
+        elif total_k <= blk_step:
+            k_mm, v_mm = _load_kv_block(win_start, eff_end)
+            scores = _compute_scores(k_mm, win_start, eff_end)
+            if s_vec is not None:
+                m_all = torch.maximum(scores.amax(dim=-1, keepdim=True), s_vec)
+                exp_r = torch.exp(scores - m_all)
+                exp_s = torch.exp(s_vec - m_all)
+                w = exp_r / (exp_r.sum(dim=-1, keepdim=True) + exp_s).clamp(min=1e-12)
+            else:
+                w = F.softmax(scores, dim=-1, dtype=torch.float32)
+            out = torch.matmul(w.to(mm_dtype), v_mm).to(torch.float32)
+        else:
+            if s_vec is not None:
+                m_i = s_vec.expand(b_sz, n_q_heads, m, 1).clone()
+                l_i = torch.ones((b_sz, n_q_heads, m, 1), dtype=torch.float32, device=q.device)
+            else:
+                m_i = torch.full(
+                    (b_sz, n_q_heads, m, 1), float("-inf"), dtype=torch.float32, device=q.device
+                )
+                l_i = torch.zeros((b_sz, n_q_heads, m, 1), dtype=torch.float32, device=q.device)
+            acc = torch.zeros((b_sz, n_q_heads, m, dim), dtype=torch.float32, device=q.device)
+            for k_start in range(win_start, eff_end, blk_step):
+                k_end = min(k_start + blk_step, eff_end)
+                k_mm, v_mm = _load_kv_block(k_start, k_end)
+                scores = _compute_scores(k_mm, k_start, k_end)
+                m_blk = scores.amax(dim=-1, keepdim=True)
+                m_new = torch.maximum(m_i, m_blk)
+                valid_row = m_new > float("-inf")
+                m_safe = torch.where(valid_row, m_new, torch.zeros_like(m_new))
+                alpha = torch.where(valid_row, torch.exp(m_i - m_safe), torch.zeros_like(m_new))
+                p = torch.where(valid_row, torch.exp(scores - m_safe), torch.zeros_like(scores))
+                l_i = l_i * alpha + p.sum(dim=-1, keepdim=True)
+                acc = acc * alpha + torch.matmul(p.to(mm_dtype), v_mm).to(torch.float32)
+                m_i = m_new
+            out = acc / l_i.clamp(min=1e-12)
+
+        if attn_gate_bhsd is not None:
+            out = out * torch.sigmoid(attn_gate_bhsd.to(torch.float32))
+        return out.to(q.dtype)
 
     def _run_inkling_attend(
         self,
@@ -2689,7 +2951,7 @@ class HybridFastDecodeRunner:
         tree_mask: torch.Tensor | None,
         update_cache: bool,
     ) -> torch.Tensor:
-        """Execute Inkling-2-Mini no-RoPE rel-bias attention (M=1 CUDA Graph or M=1..16 verify)."""
+        """Execute Inkling-2-Mini no-RoPE rel-bias attention (M=1 CUDA Graph, M<=16 verify, M>16 prefill)."""
         m = int(q.shape[2])
         v_eps = float(spec.v_norm_eps or 0.0)
         sw = int(spec.sliding_window or 0)
@@ -2701,6 +2963,7 @@ class HybridFastDecodeRunner:
         v_scales: torch.Tensor | None = None
         k_bits = 0
         v_bits = 0
+        het_kv_win: tuple[torch.Tensor, torch.Tensor, int] | None = None
 
         if isinstance(self._uniform_kv, StaticR4KVCache):
             if update_cache:
@@ -2739,17 +3002,43 @@ class HybridFastDecodeRunner:
                     s0 = int(start_pos)
                     s1 = s0 + m
                     if spec.sliding_window is not None:
-                        w_pos = torch.arange(s0, s1, device=self.device) % cap
-                        idx_exp = w_pos.view(1, 1, m, 1).expand(1, spec.num_kv_heads, m, spec.head_dim)
-                        k_buf.scatter_(2, idx_exp, k)
-                        v_buf.scatter_(2, idx_exp, v)
+                        if m > 16 and tree_mask is None:
+                            win_start = max(0, s0 - sw + 1)
+                            pre_len = s0 - win_start
+                            if pre_len > 0:
+                                p0 = win_start % cap
+                                if p0 + pre_len <= cap:
+                                    k_win = torch.cat([k_buf[:, :, p0 : p0 + pre_len, :], k], dim=2)
+                                    v_win = torch.cat([v_buf[:, :, p0 : p0 + pre_len, :], v], dim=2)
+                                else:
+                                    rem = pre_len - (cap - p0)
+                                    k_win = torch.cat(
+                                        [k_buf[:, :, p0:cap, :], k_buf[:, :, :rem, :], k], dim=2
+                                    )
+                                    v_win = torch.cat(
+                                        [v_buf[:, :, p0:cap, :], v_buf[:, :, :rem, :], v], dim=2
+                                    )
+                            else:
+                                k_win = k
+                                v_win = v
+                            het_kv_win = (k_win, v_win, win_start)
+                        take = min(m, cap)
+                        w_off = (s0 + (m - take)) % cap
+                        k_src = k[:, :, m - take :, :]
+                        v_src = v[:, :, m - take :, :]
+                        first = min(take, cap - w_off)
+                        k_buf[:, :, w_off : w_off + first, :].copy_(k_src[:, :, :first, :])
+                        v_buf[:, :, w_off : w_off + first, :].copy_(v_src[:, :, :first, :])
+                        if first < take:
+                            k_buf[:, :, : take - first, :].copy_(k_src[:, :, first:, :])
+                            v_buf[:, :, : take - first, :].copy_(v_src[:, :, first:, :])
                     else:
                         k_buf[:, :, s0:s1, :].copy_(k)
                         v_buf[:, :, s0:s1, :].copy_(v)
             k_cache = k_buf
             v_cache = v_buf
 
-        # Causal chain M=1 (graph-safe) or M=2..16 (bit-exact match with sequential M=1).
+        # Causal chain M=1 (graph-safe), M=2..16 (exact verify), or M>16 (vectorized prefill).
         if tree_mask is None and update_cache:
             if m == 1:
                 eff_seq = seq_len_t if seq_len_t is not None else (pos_vec + 1)
@@ -2777,6 +3066,22 @@ class HybridFastDecodeRunner:
                     sliding_window=sw,
                     q_pos=pos_vec,
                 ).to(q.dtype)
+            if m > 16:
+                return self._run_inkling_prefill_vectorized(
+                    spec,
+                    q,
+                    k_cache,
+                    v_cache,
+                    k_scales,
+                    v_scales,
+                    k_bits,
+                    v_bits,
+                    q_rel,
+                    attn_gate_bhsd,
+                    start_pos,
+                    pos_vec,
+                    het_kv_win=het_kv_win,
+                )
             outs_m: list[torch.Tensor] = []
             for t_i in range(m):
                 q_t = q[:, :, t_i : t_i + 1, :]
@@ -5841,11 +6146,25 @@ class HybridFastDecodeRunner:
         return logits
 
     def decode_one_greedy(self, token_ids: torch.Tensor | int, pos: int) -> int:
-        """Execute a single M=1 greedy step using Screened LM-Head argmax when available."""
+        """Execute a single M=1 greedy step using CUDA Graph or Screened LM-Head argmax when available."""
         pos_i = int(pos)
         tok_id = int(token_ids.item()) if isinstance(token_ids, torch.Tensor) else int(token_ids)
         if self._gdn_tape_len > 0:
             self._fold_gdn_tape()
+
+        can_graph_host = bool(self._engram_engine is None and self._pinned_embed_weight is None)
+        has_large_hd = any(
+            isinstance(sp, _AttnLayerSpec) and sp.head_dim >= 256 for sp in self._specs
+        )
+        want_short = (pos_i + 1 < 512) and (not has_large_hd)
+        if can_graph_host and self.use_cuda_graph:
+            if self._can_use_fused_greedy_argmax():
+                if (not self._greedy_graph_captured) or (
+                    self._greedy_graph_r4_short and not want_short
+                ):
+                    self._capture_greedy_graph(r4_short=want_short)
+            elif self._graph_captured and self._graph_r4_short and not want_short:
+                self._capture_graph(r4_short=False)
 
         engram_handle = self._launch_engram_prefetch([tok_id], start_pos=pos_i)
         self._static_token_id.fill_(tok_id)
@@ -5854,16 +6173,34 @@ class HybridFastDecodeRunner:
         if self._pinned_embed_weight is not None:
             self._stage_pinned_embed_m1(tok_id)
 
-        with torch.no_grad():
-            _, nxt = self._decode_step_m1_body(
-                self._static_token_id,
-                self._static_pos,
-                self._static_seq_len,
-                hidden_override=self._static_embed_buf if self._pinned_embed_weight is not None else None,
-                greedy_argmax_only=True,
-                engram_handle=engram_handle,
-                start_pos_int=pos_i,
-            )
+        if (
+            can_graph_host
+            and self._greedy_graph_captured
+            and self._greedy_graph is not None
+            and self._greedy_next_token is not None
+        ):
+            self._greedy_graph.replay()
+            nxt = self._greedy_next_token
+        elif (
+            can_graph_host
+            and self.use_cuda_graph
+            and self._graph_captured
+            and self._graph is not None
+            and self._static_next_token is not None
+        ):
+            self._graph.replay()
+            nxt = self._static_next_token
+        else:
+            with torch.no_grad():
+                _, nxt = self._decode_step_m1_body(
+                    self._static_token_id,
+                    self._static_pos,
+                    self._static_seq_len,
+                    hidden_override=self._static_embed_buf if self._pinned_embed_weight is not None else None,
+                    greedy_argmax_only=True,
+                    engram_handle=engram_handle,
+                    start_pos_int=pos_i,
+                )
 
         self._record_engram_tokens([tok_id], start_pos=pos_i)
         self._seq_len = pos_i + 1
@@ -5882,6 +6219,100 @@ class HybridFastDecodeRunner:
         for c in self._het_r4_caches:
             c.seq_len = min(self._seq_len, c.max_seq_len)
         return int(nxt.item())
+
+    def decode_greedy_steps(
+        self,
+        first_token_id: torch.Tensor | int,
+        n_steps: int,
+        pos: int | None = None,
+    ) -> list[int]:
+        """Run multi-step greedy decode with zero per-token H2D/D2H sync when CUDA Graphs are active."""
+        steps_req = int(n_steps)
+        if steps_req <= 0:
+            return []
+        start_pos = self._seq_len if pos is None else int(pos)
+        steps = min(steps_req, max(0, self.max_seq_len - start_pos))
+        if steps <= 0:
+            return []
+        tok_id = (
+            int(first_token_id.item())
+            if isinstance(first_token_id, torch.Tensor)
+            else int(first_token_id)
+        )
+        if self._gdn_tape_len > 0:
+            self._fold_gdn_tape()
+
+        can_graph_host = bool(self._engram_engine is None and self._pinned_embed_weight is None)
+        has_large_hd = any(
+            isinstance(sp, _AttnLayerSpec) and sp.head_dim >= 256 for sp in self._specs
+        )
+        want_short = (start_pos + steps < 512) and (not has_large_hd)
+        if can_graph_host and self.use_cuda_graph:
+            if self._can_use_fused_greedy_argmax():
+                if (not self._greedy_graph_captured) or (
+                    self._greedy_graph_r4_short and not want_short
+                ):
+                    self._capture_greedy_graph(r4_short=want_short)
+            elif (not self._graph_captured) or (self._graph_r4_short and not want_short):
+                self._capture_graph(r4_short=want_short)
+
+        active_graph: Any = None
+        active_next_tok: torch.Tensor | None = None
+        active_has_advance = False
+        if (
+            can_graph_host
+            and self._greedy_graph_captured
+            and self._greedy_graph is not None
+            and self._greedy_next_token is not None
+        ):
+            active_graph = self._greedy_graph
+            active_next_tok = self._greedy_next_token
+            active_has_advance = self._greedy_has_step_advance
+        elif (
+            can_graph_host
+            and self._graph_captured
+            and self._graph is not None
+            and self._static_next_token is not None
+        ):
+            active_graph = self._graph
+            active_next_tok = self._static_next_token
+            active_has_advance = self._graph_has_step_advance
+
+        if active_graph is not None and active_next_tok is not None:
+            out_dev = torch.empty((steps,), dtype=torch.long, device=self.device)
+            self._static_token_id.fill_(tok_id)
+            self._static_pos.fill_(start_pos)
+            self._static_seq_len.fill_(start_pos + 1)
+            for step in range(steps):
+                if step > 0 and not active_has_advance:
+                    self._static_token_id.copy_(active_next_tok.view(1, 1), non_blocking=True)
+                    self._static_pos.fill_(start_pos + step)
+                    self._static_seq_len.fill_(start_pos + step + 1)
+                active_graph.replay()
+                out_dev[step].copy_(active_next_tok.reshape(()))
+            self._seq_len = start_pos + steps
+            self._gdn_ckpt_seq_len = self._seq_len
+            for spec in self._specs:
+                if isinstance(spec, _GDNLayerSpec):
+                    idx = spec.layer_idx
+                    conv_lin = self._gdn_conv_states[idx]
+                    if self._spec_uses_fused_conv_gdn(spec):
+                        shift = self._seq_len % spec.conv_kernel_size
+                        if shift != 0:
+                            conv_lin = torch.roll(conv_lin, shifts=-shift, dims=-1)
+                    self._gdn_ckpt_conv_states[idx].copy_(conv_lin)
+            if self._uniform_kv is not None:
+                self._uniform_kv.seq_len = self._seq_len
+            for c in self._het_r4_caches:
+                c.seq_len = min(self._seq_len, c.max_seq_len)
+            return [int(t) for t in out_dev.detach().cpu().tolist()]
+
+        out_tokens: list[int] = []
+        cur_tok = tok_id
+        for step in range(steps):
+            cur_tok = self.decode_one_greedy(cur_tok, start_pos + step)
+            out_tokens.append(cur_tok)
+        return out_tokens
 
     def _decode_step_multi_body(
         self,

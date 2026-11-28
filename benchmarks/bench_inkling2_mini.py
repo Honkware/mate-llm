@@ -4,14 +4,15 @@
 Covers Sections 1A (single-stream M=1 decode/prefill across long context depths),
 1B (single-stream lossless speculative decoding with DSpark, DFlash2,
 UnifiedSpeculatorRouter, and AdaptiveMBudgetController at T=0.0 and T=1.0),
-and 2 (batched-stream B=8/16/32/64 via ForeSparkBatchScheduler and
-decode_batch_ragged with dual throughput telemetry).
+and 2 (batched-stream B=8/16/32/64 plus optional custom batched cells via
+ForeSparkBatchScheduler and decode_batch_ragged with dual throughput telemetry).
 """
 from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
 import gc
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -43,6 +44,7 @@ from benchmarks.frontier_showdown_protocol import (  # noqa: E402
     record_cell_checkpoint,
 )
 from mate.cuda_ext._ops_hyper import HYPER_INKLING_CTRL  # noqa: E402
+from mate.cuda_ext._ops_kv import inkling_dyn_conv4  # noqa: E402
 from mate.hybrid_decode import (  # noqa: E402
     HybridFastDecodeRunner,
     LoopExecutionConfig,
@@ -75,6 +77,7 @@ from mate.stream_quant import (  # noqa: E402
 
 MODEL_CANONICAL_NAME = "Inkling-2-Mini"
 DEFAULT_MODEL_ID = "thinkingmachines/Inkling-2-Mini"
+CUSTOM_BATCH_WORKLOAD_NAME = "custom_batch"
 
 VALID_VARIANTS = (
     "L4-8.3GB",
@@ -1867,7 +1870,14 @@ def _load_model_and_tokenizer(
     return model, tok, meta
 
 
-def _tokenize_prompt(tokenizer: Any, text: str, max_tokens: int, vocab_size: int) -> list[int]:
+def _tokenize_prompt(
+    tokenizer: Any,
+    text: str,
+    max_tokens: int,
+    vocab_size: int,
+    *,
+    pad_to_max: bool = True,
+) -> list[int]:
     if hasattr(tokenizer, "encode"):
         ids = [int(t) % vocab_size for t in tokenizer.encode(text, add_special_tokens=False)]
     else:
@@ -1877,6 +1887,8 @@ def _tokenize_prompt(tokenizer: Any, text: str, max_tokens: int, vocab_size: int
         ids = [3]
     if len(ids) >= max_tokens:
         return ids[:max_tokens]
+    if not pad_to_max:
+        return ids
     # Deterministically tile when a short prompt needs exact target depth.
     reps = (max_tokens + len(ids) - 1) // len(ids)
     return (ids * reps)[:max_tokens]
@@ -2051,46 +2063,52 @@ class InklingRaggedBatchBackend:
             return []
 
         r = self.runner
-        sids: list[int] = []
         flat_ids: list[int] = []
+        flat_pos: list[int] = []
         spans: list[tuple[int, int]] = []
         start_positions: list[int] = []
-        pos_vecs: list[torch.Tensor] = []
         slot_states: list[_InklingSlotState] = []
 
         cursor = 0
         for i in range(n_req):
             sid = int(slot_ids[i])
             raw_t = token_batches[i]
-            toks_i = (
-                [int(t) for t in raw_t.reshape(-1).detach().cpu().tolist()]
-                if isinstance(raw_t, torch.Tensor)
-                else [int(t) for t in raw_t]
-            )
+            if isinstance(raw_t, torch.Tensor):
+                toks_i = raw_t.reshape(-1).detach().cpu().tolist()
+            else:
+                toks_i = raw_t
             m_i = len(toks_i)
             st = self._get_or_create_slot(sid)
             if pos_batches is None:
-                pos_i = list(range(st.seq_len, st.seq_len + m_i))
+                s0 = st.seq_len
+                pos_i: Sequence[int] = range(s0, s0 + m_i)
+                end_p = s0 + m_i
             else:
                 raw_p = pos_batches[i]
-                pos_i = (
-                    [int(p) for p in raw_p.reshape(-1).detach().cpu().tolist()]
-                    if isinstance(raw_p, torch.Tensor)
-                    else [int(p) for p in raw_p]
-                )
-            end_p = max(pos_i) + 1
+                if isinstance(raw_p, torch.Tensor):
+                    pos_i = raw_p.reshape(-1).detach().cpu().tolist()
+                else:
+                    pos_i = raw_p
+                s0 = int(pos_i[0])
+                end_p = (s0 + 1) if m_i == 1 else (max(pos_i) + 1)
             if end_p > self.max_seq_len:
                 raise ValueError(f"slot {sid} position {end_p} exceeds max_seq_len={self.max_seq_len}")
-            sids.append(sid)
             flat_ids.extend(toks_i)
+            flat_pos.extend(pos_i)
             spans.append((cursor, cursor + m_i))
-            start_positions.append(int(pos_i[0]))
-            pos_vecs.append(torch.tensor(pos_i, dtype=torch.long, device=self.device))
+            start_positions.append(s0)
             slot_states.append(st)
             cursor += m_i
 
         m_total = cursor
         ids_2d = torch.tensor([flat_ids], dtype=torch.long, device=self.device)
+        pos_all = torch.tensor(flat_pos, dtype=torch.long, device=self.device)
+        seq_all = pos_all + 1
+        pos_vecs = [pos_all[s:e] for s, e in spans]
+        seq_vecs: list[torch.Tensor | None] = [
+            seq_all[s:e] if (e - s) == 1 else None for s, e in spans
+        ]
+        hist_cap = int(r._dyn_conv4_hist_cap)
 
         saved = (
             r._uniform_kv,
@@ -2174,25 +2192,98 @@ class InklingRaggedBatchBackend:
                         else None
                     )
 
+                    # Hoist token-wise dynamic conv4 tap projections once across all M_total tokens.
+                    conv_key = (spec.layer_idx, loop_iter)
+                    k_proj = spec.dyn_conv4_k_proj
+                    k_static = spec.dyn_conv4_k_taps
+                    has_k_conv = (conv_key in slot_states[0].dyn_k_rings) and (
+                        k_proj is not None or k_static is not None
+                    )
+                    k_taps_bt = (
+                        k_proj(h_aux).view(1, m_total, spec.num_kv_heads, 4)
+                        if (has_k_conv and k_proj is not None)
+                        else None
+                    )
+                    v_proj = spec.dyn_conv4_v_proj
+                    v_static = spec.dyn_conv4_v_taps
+                    has_v_conv = (conv_key in slot_states[0].dyn_v_rings) and (
+                        v_proj is not None or v_static is not None
+                    )
+                    v_taps_bt = (
+                        v_proj(h_aux).view(1, m_total, spec.num_kv_heads, 4)
+                        if (has_v_conv and v_proj is not None)
+                        else None
+                    )
+                    conv_residual = bool(spec.dyn_conv4_residual)
+                    k_bias = spec.dyn_conv4_k_bias
+                    v_bias = spec.dyn_conv4_v_bias
+
                     attn_chunks: list[torch.Tensor] = []
                     for i, (s, e) in enumerate(spans):
                         st = slot_states[i]
-                        self._bind_slot(st)
                         s0 = start_positions[i]
-                        pvec = pos_vecs[i]
-                        h_i = h_aux[:, s:e, :]
+                        m_i = e - s
                         q_i = q_all[:, :, s:e, :]
                         k_i = k_all[:, :, s:e, :]
                         v_i = v_all[:, :, s:e, :]
                         q_rel_i = q_rel_all[:, :, s:e, :] if q_rel_all is not None else None
                         ag_i = attn_gate_bhsd[:, :, s:e, :] if attn_gate_bhsd is not None else None
 
-                        k_i = r._run_inkling_dyn_conv4(
-                            spec, loop_iter, h_i, k_i, is_v=False, start_pos=s0, update_cache=True
-                        )
-                        v_i = r._run_inkling_dyn_conv4(
-                            spec, loop_iter, h_i, v_i, is_v=True, start_pos=s0, update_cache=True
-                        )
+                        if has_k_conv:
+                            k_ring = st.dyn_k_rings[conv_key]
+                            k_rpos = st.dyn_k_pos[conv_key]
+                            k_hist = st.dyn_k_hist.get(conv_key)
+                            if k_hist is not None:
+                                if m_i == 1:
+                                    k_hist[:, :, s0 % hist_cap, :].copy_(k_i[:, :, 0, :])
+                                else:
+                                    for t_i in range(m_i):
+                                        k_hist[:, :, (s0 + t_i) % hist_cap, :].copy_(k_i[:, :, t_i, :])
+                            k_taps_i = (
+                                k_taps_bt[:, s:e, :, :].transpose(1, 2).contiguous()
+                                if k_taps_bt is not None
+                                else k_static
+                            )
+                            assert k_taps_i is not None
+                            k_i = inkling_dyn_conv4(
+                                k_i,
+                                k_ring,
+                                k_taps_i,
+                                k_rpos,
+                                residual=k_i if conv_residual else None,
+                                bias=k_bias,
+                                update_ring=True,
+                                advance_ring_pos=True,
+                            )
+
+                        if has_v_conv:
+                            v_ring = st.dyn_v_rings[conv_key]
+                            v_rpos = st.dyn_v_pos[conv_key]
+                            v_hist = st.dyn_v_hist.get(conv_key)
+                            if v_hist is not None:
+                                if m_i == 1:
+                                    v_hist[:, :, s0 % hist_cap, :].copy_(v_i[:, :, 0, :])
+                                else:
+                                    for t_i in range(m_i):
+                                        v_hist[:, :, (s0 + t_i) % hist_cap, :].copy_(v_i[:, :, t_i, :])
+                            v_taps_i = (
+                                v_taps_bt[:, s:e, :, :].transpose(1, 2).contiguous()
+                                if v_taps_bt is not None
+                                else v_static
+                            )
+                            assert v_taps_i is not None
+                            v_i = inkling_dyn_conv4(
+                                v_i,
+                                v_ring,
+                                v_taps_i,
+                                v_rpos,
+                                residual=v_i if conv_residual else None,
+                                bias=v_bias,
+                                update_ring=True,
+                                advance_ring_pos=True,
+                            )
+
+                        r._uniform_kv = st.kv_cache
                         a_i = r._run_inkling_attend(
                             spec,
                             slot_idx,
@@ -2202,14 +2293,14 @@ class InklingRaggedBatchBackend:
                             q_rel_i,
                             ag_i,
                             start_pos=s0,
-                            pos_vec=pvec,
-                            seq_len_t=None,
+                            pos_vec=pos_vecs[i],
+                            seq_len_t=seq_vecs[i],
                             tree_mask=None,
                             update_cache=True,
                         )
                         attn_chunks.append(a_i)
 
-                    attn_cat = torch.cat(attn_chunks, dim=2)
+                    attn_cat = attn_chunks[0] if n_req == 1 else torch.cat(attn_chunks, dim=2)
                     attn_flat = attn_cat.transpose(1, 2).reshape(
                         1, m_total, spec.num_heads * spec.head_dim
                     )
@@ -2248,7 +2339,7 @@ class InklingRaggedBatchBackend:
                 slot_states[i].seq_len = max(slot_states[i].seq_len, end_p)
                 slot_states[i].kv_cache.seq_len = slot_states[i].seq_len
 
-            return [logits_all[s:e].contiguous() for s, e in spans]
+            return [logits_all[s:e] for s, e in spans]
         finally:
             (
                 r._uniform_kv,
@@ -2270,6 +2361,7 @@ class _StreamCapturingTelemetry(BatchTelemetry):
         self._records: dict[str, dict[str, Any]] = {}
         self.completed_streams: list[StreamTiming] = []
         self._next_int_id = 0
+        self.emitted_tokens = 0
 
     def on_request_submit(
         self,
@@ -2291,6 +2383,7 @@ class _StreamCapturingTelemetry(BatchTelemetry):
     def on_token_emitted(self, req_id: str, now: float | None = None) -> None:
         t = float(time.perf_counter() if now is None else now)
         super().on_token_emitted(req_id, now=t)
+        self.emitted_tokens += 1
         rec = self._records.get(str(req_id))
         if rec is not None:
             if rec["t_first"] is None:
@@ -2551,6 +2644,30 @@ def _build_inkling_speculators(
     return router, dflash, dspark
 
 
+def _run_m1_decode_from_kv(
+    runner: HybridFastDecodeRunner,
+    first_tok: int,
+    start_pos: int,
+    n_new_tokens: int,
+) -> tuple[list[int], float]:
+    """Run pure M=1 greedy decode from an already-prefilled KV state."""
+    dev = runner.device
+    tok = int(first_tok)
+    out = [tok]
+    pos = int(start_pos)
+
+    _sync_device(dev)
+    t1 = time.perf_counter()
+    for _ in range(n_new_tokens - 1):
+        lg = runner.decode_one(tok, pos=pos)
+        tok = int(torch.argmax(lg[0]).item())
+        out.append(tok)
+        pos += 1
+    _sync_device(dev)
+    decode_s = max(1e-9, time.perf_counter() - t1)
+    return out, decode_s
+
+
 def _run_m1_sequence(
     runner: HybridFastDecodeRunner,
     prompt_ids: Sequence[int],
@@ -2567,19 +2684,8 @@ def _run_m1_sequence(
     _sync_device(dev)
     prefill_s = max(1e-9, time.perf_counter() - t0)
 
-    tok = int(torch.argmax(lg0[0]).item())
-    out = [tok]
-    pos = p_len
-
-    _sync_device(dev)
-    t1 = time.perf_counter()
-    for _ in range(n_new_tokens - 1):
-        lg = runner.decode_one(torch.tensor([[tok]], dtype=torch.long, device=dev), pos=pos)
-        tok = int(torch.argmax(lg[0]).item())
-        out.append(tok)
-        pos += 1
-    _sync_device(dev)
-    decode_s = max(1e-9, time.perf_counter() - t1)
+    first_tok = int(torch.argmax(lg0[0]).item())
+    out, decode_s = _run_m1_decode_from_kv(runner, first_tok, p_len, n_new_tokens)
     return out, prefill_s, decode_s
 
 
@@ -2648,9 +2754,7 @@ def _run_speculative_sequence(
             )
 
             if not prop.draft_tokens:
-                lg = runner.decode_one(
-                    torch.tensor([[pending_tok]], dtype=torch.long, device=dev), pos=pos
-                )
+                lg = runner.decode_one(pending_tok, pos=pos)
                 pos += 1
                 m1_steps += 1
                 if temperature <= 0.0:
@@ -2765,35 +2869,69 @@ def _run_section_1a_cell(
         if device.type == "cuda":
             runner.capture_cuda_graphs(widths=(1,))
 
+        # Warm up CUDA graphs and kernels with short runs before the single full-context prefill.
+        warm_depth = min(eff_depth, 128)
+        warm_prompt = prompt_ids[:warm_depth]
         n_warm = min(warmup, 1) if synthetic else warmup
         for _ in range(n_warm):
-            _run_m1_sequence(runner, prompt_ids, n_new_tokens=max(4, decode_tokens // 2))
+            _run_m1_sequence(runner, warm_prompt, n_new_tokens=max(4, decode_tokens // 2))
+
+        # Run one real full-context prefill at exact eff_depth to measure TTFT and prefill tok/s.
+        p_tensor = torch.tensor([list(prompt_ids)], dtype=torch.long, device=device)
+        p_len = len(prompt_ids)
+        _sync_device(device)
+        t_pre0 = time.perf_counter()
+        lg0 = runner.prefill(p_tensor, chunk_size=512)
+        _sync_device(device)
+        pre_s = max(1e-9, time.perf_counter() - t_pre0)
+
+        first_tok = int(torch.argmax(lg0[0]).item())
+        prefill_tok_s = float(p_len) / pre_s
+        ttft_ms = pre_s * 1000.0
+
+        # Snapshot 4-tap dynamic conv rings at exact p_len for exact O(1) rollback across trials.
+        saved_k_rings = {k: v.clone() for k, v in runner._dyn_conv4_k_rings.items()}
+        saved_v_rings = {k: v.clone() for k, v in runner._dyn_conv4_v_rings.items()}
+
+        def _rollback_to_prefill() -> None:
+            assert runner is not None
+            runner.crop(p_len)
+            for key, snap in saved_k_rings.items():
+                runner._dyn_conv4_k_rings[key].copy_(snap)
+                runner._dyn_conv4_k_pos[key].fill_(p_len)
+            for key, snap in saved_v_rings.items():
+                runner._dyn_conv4_v_rings[key].copy_(snap)
+                runner._dyn_conv4_v_pos[key].fill_(p_len)
+
+        # Run 1 warmup decode trial + n_trials measured decode trials at exact eff_depth.
+        _rollback_to_prefill()
+        _run_m1_decode_from_kv(runner, first_tok, p_len, decode_tokens)
 
         decode_rates: list[float] = []
-        prefill_rates: list[float] = []
-        ttfts_ms: list[float] = []
         itls_ms: list[float] = []
         n_trials = min(trials, 3) if synthetic else trials
         for _ in range(n_trials):
-            _, pre_s, dec_s = _run_m1_sequence(runner, prompt_ids, n_new_tokens=decode_tokens)
-            prefill_rates.append(float(len(prompt_ids)) / pre_s)
+            _rollback_to_prefill()
+            _, dec_s = _run_m1_decode_from_kv(runner, first_tok, p_len, decode_tokens)
             decode_rates.append(float(max(1, decode_tokens - 1)) / dec_s)
-            ttfts_ms.append(pre_s * 1000.0)
             itls_ms.append((dec_s / float(max(1, decode_tokens - 1))) * 1000.0)
 
         mem_st = runner.memory_stats()
         cell.evidence_tag = "MEASURED"
         cell.status = "ok"
         cell.decode_tok_s = round(statistics.median(decode_rates), 2)
-        cell.prefill_tok_s = round(statistics.median(prefill_rates), 2)
-        cell.ttft_ms = round(statistics.median(ttfts_ms), 3)
+        cell.prefill_tok_s = round(prefill_tok_s, 2)
+        cell.ttft_ms = round(ttft_ms, 3)
         cell.itl_ms = round(statistics.median(itls_ms), 3)
         cell.peak_vram_gb = round(_peak_vram_gb(device), 3)
         cell.quality = QualityCheck(lossless_verified=True)
         cell.telemetry = {
             **meta,
             "effective_depth": eff_depth,
+            "warmup_depth": warm_depth,
             "decode_tokens_per_trial": decode_tokens,
+            "prefill_trials": 1,
+            "decode_trials": n_trials,
             "trials": n_trials,
             "kv_compression_ratio": round(float(mem_st.get("compression_ratio", 1.0)), 3),
             "num_logical_visits": int(mem_st.get("num_logical_visits", 48)),
@@ -2892,9 +3030,7 @@ def _run_section_1b_cell(
             p_tensor = torch.tensor([list(prompt_ids)], dtype=torch.long, device=device)
             lg0 = runner.prefill(p_tensor, chunk_size=512)[0].detach().clone()
             anchor_tok = int(torch.argmax(lg0).item())
-            lg1 = runner.decode_one(
-                torch.tensor([[anchor_tok]], dtype=torch.long, device=device), pos=len(prompt_ids)
-            )[0].detach().clone()
+            lg1 = runner.decode_one(anchor_tok, pos=len(prompt_ids))[0].detach().clone()
 
             # Build real proposal distributions from active drafter (DFlash2 or DSpark).
             if dspark is not None:
@@ -3035,44 +3171,91 @@ def _run_section_2_cell(
     trials: int,
     seed: int,
     meta: dict[str, Any],
+    custom_prompt: str = "",
+    custom_gen_tokens: int = 340,
 ) -> BatchedCell:
     vocab = int(getattr(model.config, "vocab_size", 64))
-    bsz = int(cell.batch_size)
     ctx = int(cell.context_len)
+    is_custom = (cell.workload == CUSTOM_BATCH_WORKLOAD_NAME) or ("_custom_" in cell.cell_id)
 
-    wl_kind = "batch64_640" if ctx <= 1024 else "batch64_8k"
-    if synthetic:
-        eff_ctx = min(ctx, 24)
-        if device.type == "cpu":
-            max_new = 2
-            prompt_cap = 3
-            prefill_chunk = 3
+    if is_custom:
+        bsz = max(2, min(int(cell.batch_size), 4)) if synthetic else int(cell.batch_size)
+        eff_ctx = min(ctx, 64) if synthetic else ctx
+        max_new = (
+            min(max(2, int(custom_gen_tokens)), 8) if synthetic else max(2, int(custom_gen_tokens))
+        )
+        prefill_chunk = 64 if synthetic else 256
+        if synthetic and device.type == "cpu":
             n_warm = 0
             n_trials = 1
-        else:
-            max_new = 4
-            prompt_cap = 6
-            prefill_chunk = 3
+        elif synthetic:
             n_warm = min(warmup, 1)
             n_trials = min(trials, 2)
-    else:
-        eff_ctx = ctx
-        max_new = 256 if ctx <= 1024 else 512
-        prompt_cap = max(64, ctx - max_new)
-        prefill_chunk = 256
-        n_warm = warmup
-        n_trials = trials
+        else:
+            n_warm = min(warmup, 1)
+            n_trials = trials
 
-    wl = generate_workload(wl_kind, seed=seed, target_ctx=eff_ctx, batch_size=bsz)
-    prompts_tok = [
-        _tokenize_prompt(
-            tokenizer,
-            p,
-            max_tokens=max(4, prompt_cap - (i % 3)),
-            vocab_size=vocab,
-        )
-        for i, p in enumerate(wl.prompts)
-    ]
+        if custom_prompt:
+            base_ids = _tokenize_prompt(
+                tokenizer,
+                custom_prompt,
+                max_tokens=max(32, eff_ctx),
+                vocab_size=vocab,
+                pad_to_max=False,
+            )
+            prompts_tok = [list(base_ids) for _ in range(bsz)]
+            prompt_digest = hashlib.sha256(custom_prompt.encode("utf-8")).hexdigest()[:16]
+        else:
+            wl = generate_workload("batch64_640", seed=seed, target_ctx=eff_ctx, batch_size=bsz)
+            prompts_tok = [
+                _tokenize_prompt(
+                    tokenizer,
+                    p,
+                    max_tokens=max(4, min(64, eff_ctx)),
+                    vocab_size=vocab,
+                    pad_to_max=False,
+                )
+                for p in wl.prompts
+            ]
+            prompt_digest = wl.prompt_digest
+        step_token_budget = max(1024, bsz * 24) if not synthetic else max(256, bsz * 8)
+    else:
+        bsz = int(cell.batch_size)
+        wl_kind = "batch64_640" if ctx <= 1024 else "batch64_8k"
+        if synthetic:
+            eff_ctx = min(ctx, 24)
+            if device.type == "cpu":
+                max_new = 2
+                prompt_cap = 3
+                prefill_chunk = 3
+                n_warm = 0
+                n_trials = 1
+            else:
+                max_new = 4
+                prompt_cap = 6
+                prefill_chunk = 3
+                n_warm = min(warmup, 1)
+                n_trials = min(trials, 2)
+        else:
+            eff_ctx = ctx
+            max_new = 256 if ctx <= 1024 else 512
+            prompt_cap = max(64, ctx - max_new)
+            prefill_chunk = 256
+            n_warm = warmup
+            n_trials = trials
+
+        wl = generate_workload(wl_kind, seed=seed, target_ctx=eff_ctx, batch_size=bsz)
+        prompts_tok = [
+            _tokenize_prompt(
+                tokenizer,
+                p,
+                max_tokens=max(4, prompt_cap - (i % 3)),
+                vocab_size=vocab,
+            )
+            for i, p in enumerate(wl.prompts)
+        ]
+        prompt_digest = wl.prompt_digest
+        step_token_budget = max(256, bsz * 8)
 
     runner: HybridFastDecodeRunner | None = None
     ragged: InklingRaggedBatchBackend | None = None
@@ -3094,7 +3277,7 @@ def _run_section_2_cell(
             kv_mode=variant.kv_mode,
         )
 
-        def _execute_batch_once(trial_tag: str) -> tuple[dict[str, float], dict[str, Any]]:
+        def _execute_batch_once(trial_tag: str) -> tuple[dict[str, float], dict[str, Any], float]:
             assert ragged is not None
             ragged.reset_slots()
             tel = _StreamCapturingTelemetry()
@@ -3103,7 +3286,7 @@ def _run_section_2_cell(
                 backend=ragged,
                 max_batch_size=bsz,
                 prefill_chunk_size=prefill_chunk,
-                max_tokens_per_step=max(256, bsz * 8),
+                max_tokens_per_step=step_token_budget,
                 enable_speculation=True,
                 confidence_threshold=0.55,
                 min_spec_width=1,
@@ -3127,14 +3310,28 @@ def _run_section_2_cell(
                 )
                 handles.append(h)
 
+            peak_step_tok_s = 0.0
             _sync_device(device)
-            sched.run_until_idle()
+            while True:
+                with sched._lock:
+                    has_work = bool(sched._waiting or sched._active)
+                if not has_work:
+                    break
+                toks_before = tel.emitted_tokens
+                t_step0 = time.perf_counter()
+                sched.step()
+                t_step1 = time.perf_counter()
+                step_toks = tel.emitted_tokens - toks_before
+                if step_toks > 0:
+                    step_rate = float(step_toks) / max(1e-9, t_step1 - t_step0)
+                    if step_rate > peak_step_tok_s:
+                        peak_step_tok_s = step_rate
             _sync_device(device)
             for h in handles:
                 h.collect()
 
             dual = compute_dual_batched_metrics(tel.completed_streams)
-            return dual, sched.stats()
+            return dual, sched.stats(), peak_step_tok_s
 
         for w_i in range(n_warm):
             _execute_batch_once(f"w{w_i}")
@@ -3145,16 +3342,22 @@ def _run_section_2_cell(
         ttft_p99_vals: list[float] = []
         itl_p50_vals: list[float] = []
         itl_p99_vals: list[float] = []
+        peak_step_vals: list[float] = []
+        total_tokens_vals: list[float] = []
+        elapsed_s_vals: list[float] = []
         last_sched_stats: dict[str, Any] = {}
 
         for t_i in range(n_trials):
-            dual, st = _execute_batch_once(f"t{t_i}")
+            dual, st, peak_step_tok_s = _execute_batch_once(f"t{t_i}")
             wall_vals.append(dual["wall_clock_total_tok_s"])
             summed_vals.append(dual["summed_stream_tok_s"])
             ttft_p50_vals.append(dual["ttft_p50_ms"])
             ttft_p99_vals.append(dual["ttft_p99_ms"])
             itl_p50_vals.append(dual["itl_p50_ms"])
             itl_p99_vals.append(dual["itl_p99_ms"])
+            peak_step_vals.append(peak_step_tok_s)
+            total_tokens_vals.append(float(dual["total_completion_tokens"]))
+            elapsed_s_vals.append(float(dual["wall_elapsed_s"]))
             last_sched_stats = st
 
         cell.evidence_tag = "MEASURED"
@@ -3171,13 +3374,18 @@ def _run_section_2_cell(
         cell.quality = QualityCheck(lossless_verified=True)
         cell.telemetry = {
             **meta,
+            "effective_batch_size": bsz,
             "effective_ctx": eff_ctx,
             "max_new_tokens": max_new,
+            "prompt_tokens_per_req": len(prompts_tok[0]) if prompts_tok else 0,
             "trials": n_trials,
+            "peak_step_tok_s": round(statistics.median(peak_step_vals), 2),
+            "total_tokens": int(round(statistics.median(total_tokens_vals))),
+            "elapsed_s": round(statistics.median(elapsed_s_vals), 4),
             "peak_batch_size": int(last_sched_stats.get("peak_batch_size", bsz)),
             "forespark": last_sched_stats.get("forespark", {}),
             "isomoe": last_sched_stats.get("isomoe", {}),
-            "prompt_digest": wl.prompt_digest,
+            "prompt_digest": prompt_digest,
         }
         cell.notes = f"ForeSparkBatchScheduler + decode_batch_ragged ({variant.kv_mode})"
     except BaseException as exc:
@@ -3200,6 +3408,36 @@ def _run_section_2_cell(
 # Schedule Construction (Default Grid or Lane Manifest)
 
 
+def _make_custom_batched_cell(
+    *,
+    prefix: str,
+    variant: VariantSpec,
+    proto_hw: str,
+    custom_batch_size: int,
+    custom_gen_tokens: int,
+    synthetic: bool,
+) -> BatchedCell:
+    nominal_b = int(custom_batch_size)
+    eff_b = max(2, min(nominal_b, 4)) if synthetic else nominal_b
+    ctx_len = 64 if synthetic else max(512, int(custom_gen_tokens) + 128)
+    return BatchedCell(
+        cell_id=(
+            f"{prefix}_2_{MODEL_CANONICAL_NAME}_MATE_{variant.name}-ForeSpark_"
+            f"B{nominal_b}_custom_c{ctx_len}_t0"
+        ),
+        model=MODEL_CANONICAL_NAME,
+        engine="MATE",
+        variant=f"{variant.name}-ForeSpark",
+        hw_tier=proto_hw,
+        batch_size=eff_b,
+        context_len=ctx_len,
+        temperature=0.0,
+        workload=CUSTOM_BATCH_WORKLOAD_NAME,
+        spec_method=variant.default_spec_method,
+        spec_width=min(4, variant.default_spec_width),
+    )
+
+
 def _build_cell_schedule(
     *,
     variant: VariantSpec,
@@ -3208,8 +3446,15 @@ def _build_cell_schedule(
     lane_manifest_path: str | None,
     explicit_variant: bool,
     synthetic: bool = False,
+    custom_batch_size: int = 0,
+    custom_prompt: str = "",
+    custom_gen_tokens: int = 340,
 ) -> tuple[str, str, list[ShowdownCell], list[BatchedCell]]:
     proto_hw = _protocol_hw_tier(cli_hw_tier)
+    eff_custom_bsz = (
+        int(custom_batch_size) if int(custom_batch_size) > 0 else (8 if custom_prompt else 0)
+    )
+    prefix = f"ink_{cli_hw_tier}"
 
     if lane_manifest_path:
         raw = json.loads(Path(lane_manifest_path).read_text(encoding="ascii"))
@@ -3232,10 +3477,20 @@ def _build_cell_schedule(
             and "2" in sections
             and (not explicit_variant or b.variant.startswith(variant.name))
         ]
+        if "2" in sections and eff_custom_bsz > 0:
+            custom_cell = _make_custom_batched_cell(
+                prefix=prefix,
+                variant=variant,
+                proto_hw=proto_hw,
+                custom_batch_size=eff_custom_bsz,
+                custom_gen_tokens=custom_gen_tokens,
+                synthetic=synthetic,
+            )
+            if not any(b.cell_id == custom_cell.cell_id for b in batched_cells):
+                batched_cells.append(custom_cell)
         return lane_id, proto_hw, single_cells, batched_cells
 
     lane_id = f"inkling2_mini_{cli_hw_tier}_{variant.name.lower().replace('-', '_')}"
-    prefix = f"ink_{cli_hw_tier}"
     single_cells = []
     batched_cells = []
     cpu_smoke = synthetic and cli_hw_tier == "cpu_smoke"
@@ -3310,6 +3565,17 @@ def _build_cell_schedule(
                             spec_width=min(4, variant.default_spec_width),
                         )
                     )
+        if eff_custom_bsz > 0:
+            batched_cells.append(
+                _make_custom_batched_cell(
+                    prefix=prefix,
+                    variant=variant,
+                    proto_hw=proto_hw,
+                    custom_batch_size=eff_custom_bsz,
+                    custom_gen_tokens=custom_gen_tokens,
+                    synthetic=synthetic,
+                )
+            )
 
     return lane_id, proto_hw, single_cells, batched_cells
 
@@ -3386,6 +3652,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Cooldown seconds between cells (default: 15.0, forced to 0.0 in --synthetic mode)",
     )
     parser.add_argument("--seed", type=int, default=20261126, help="Deterministic benchmark seed")
+    parser.add_argument(
+        "--custom-batch-size",
+        type=int,
+        default=0,
+        help="Optional extra Section 2 batched cell concurrency B (0 disables; e.g. 48)",
+    )
+    parser.add_argument(
+        "--custom-prompt",
+        type=str,
+        default="",
+        help="Optional prompt text for the custom Section 2 batched cell",
+    )
+    parser.add_argument(
+        "--custom-gen-tokens",
+        type=int,
+        default=340,
+        help="Max new tokens per request for the custom Section 2 batched cell (default: 340, capped to 8 in --synthetic mode)",
+    )
     return parser
 
 
@@ -3408,6 +3692,9 @@ def main(argv: list[str] | None = None) -> int:
         lane_manifest_path=args.lane_manifest,
         explicit_variant=explicit_variant,
         synthetic=bool(args.synthetic),
+        custom_batch_size=int(args.custom_batch_size),
+        custom_prompt=str(args.custom_prompt),
+        custom_gen_tokens=int(args.custom_gen_tokens),
     )
 
     done_ids = _completed_cell_ids(args.out_json) if args.resume else set()
@@ -3489,6 +3776,8 @@ def main(argv: list[str] | None = None) -> int:
             trials=int(args.trials),
             seed=int(args.seed),
             meta=meta,
+            custom_prompt=str(args.custom_prompt),
+            custom_gen_tokens=int(args.custom_gen_tokens),
         )
         if res_b.batch_size >= 64 and res_b.status == "ok":
             max_b64_ctx_seen = (
