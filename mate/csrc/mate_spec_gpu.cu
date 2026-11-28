@@ -3,6 +3,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/util/Optional.h>
 #include <pybind11/stl.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -12,14 +13,17 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 
 namespace mate_spec_gpu {
 namespace {
 
 constexpr int kBlockThreads = 256;
+constexpr int kVerifyThreads = 512;
 constexpr int kWarpSize = 32;
 constexpr int kMaxWarps = kBlockThreads / kWarpSize;
+constexpr int kVerifyMaxWarps = kVerifyThreads / kWarpSize;
 
 template <typename T>
 __device__ __forceinline__ float load_as_f32(const T* ptr, int64_t idx);
@@ -40,16 +44,56 @@ __device__ __forceinline__ float load_as_f32<at::BFloat16>(const at::BFloat16* p
 }
 
 template <typename T>
-__device__ __forceinline__ float load_sanitized_f32(const T* ptr, int64_t idx) {
-    float v = load_as_f32<T>(ptr, idx);
+__device__ __forceinline__ float store_and_round_f32(T* ptr, int64_t idx, float val);
+
+template <>
+__device__ __forceinline__ float store_and_round_f32<float>(float* ptr, int64_t idx, float val) {
+    ptr[idx] = val;
+    return val;
+}
+
+template <>
+__device__ __forceinline__ float store_and_round_f32<at::Half>(at::Half* ptr, int64_t idx, float val) {
+    __half h = __float2half(val);
+    *reinterpret_cast<__half*>(ptr + idx) = h;
+    return __half2float(h);
+}
+
+template <>
+__device__ __forceinline__ float store_and_round_f32<at::BFloat16>(at::BFloat16* ptr, int64_t idx, float val) {
+    __nv_bfloat16 b = __float2bfloat16(val);
+    *reinterpret_cast<__nv_bfloat16*>(ptr + idx) = b;
+    return __bfloat162float(b);
+}
+
+__device__ __forceinline__ float2 bf16x2_to_f2(uint32_t u) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u));
+#else
+    return make_float2(__uint_as_float(u << 16), __uint_as_float(u & 0xFFFF0000U));
+#endif
+}
+
+__device__ __forceinline__ uint32_t f2_to_bf16x2_u32(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
+    return *reinterpret_cast<const uint32_t*>(&v);
+#else
+    const __nv_bfloat16 b0 = __float2bfloat16(lo);
+    const __nv_bfloat16 b1 = __float2bfloat16(hi);
+    const uint16_t u0 = *reinterpret_cast<const uint16_t*>(&b0);
+    const uint16_t u1 = *reinterpret_cast<const uint16_t*>(&b1);
+    return static_cast<uint32_t>(u0) | (static_cast<uint32_t>(u1) << 16);
+#endif
+}
+
+__device__ __forceinline__ float sanitize_f32(float v) {
     if (isnan(v) || v < -1e30f) return -1e30f;
     if (v > 1e30f) return 1e30f;
     return v;
 }
 
-template <typename T>
-__device__ __forceinline__ float load_scaled_f32(const T* ptr, int64_t idx, float inv_temp) {
-    float v = load_as_f32<T>(ptr, idx);
+__device__ __forceinline__ float scale_f32(float v, float inv_temp) {
     if (isnan(v)) return -1e30f;
     float s = v * inv_temp;
     if (isnan(s) || s < -1e30f) return -1e30f;
@@ -57,8 +101,58 @@ __device__ __forceinline__ float load_scaled_f32(const T* ptr, int64_t idx, floa
     return s;
 }
 
-// Counter-based Philox-4x32-10 PRNG for deterministic, graph-safe GPU uniform draws in (0, 1).
-__device__ __forceinline__ uint32_t philox_u32(
+template <typename T>
+__device__ __forceinline__ float load_sanitized_f32(const T* ptr, int64_t idx) {
+    return sanitize_f32(load_as_f32<T>(ptr, idx));
+}
+
+template <typename T>
+__device__ __forceinline__ float load_scaled_f32(const T* ptr, int64_t idx, float inv_temp) {
+    return scale_f32(load_as_f32<T>(ptr, idx), inv_temp);
+}
+
+template <typename T>
+__device__ __forceinline__ bool is_vec4_aligned(const T* ptr) {
+    constexpr uintptr_t kMask = static_cast<uintptr_t>(4 * sizeof(T) - 1);
+    return (reinterpret_cast<uintptr_t>(ptr) & kMask) == 0U;
+}
+
+template <typename T>
+__device__ __forceinline__ void load_vec4_f32(const T* ptr, int64_t base_idx, float out[4]);
+
+template <>
+__device__ __forceinline__ void load_vec4_f32<float>(const float* ptr, int64_t base_idx, float out[4]) {
+    const float4 v = *reinterpret_cast<const float4*>(ptr + base_idx);
+    out[0] = v.x;
+    out[1] = v.y;
+    out[2] = v.z;
+    out[3] = v.w;
+}
+
+template <>
+__device__ __forceinline__ void load_vec4_f32<at::BFloat16>(const at::BFloat16* ptr, int64_t base_idx, float out[4]) {
+    const uint2 v = *reinterpret_cast<const uint2*>(ptr + base_idx);
+    const float2 a = bf16x2_to_f2(v.x);
+    const float2 b = bf16x2_to_f2(v.y);
+    out[0] = a.x;
+    out[1] = a.y;
+    out[2] = b.x;
+    out[3] = b.y;
+}
+
+template <>
+__device__ __forceinline__ void load_vec4_f32<at::Half>(const at::Half* ptr, int64_t base_idx, float out[4]) {
+    const uint2 v = *reinterpret_cast<const uint2*>(ptr + base_idx);
+    const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
+    const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
+    out[0] = a.x;
+    out[1] = a.y;
+    out[2] = b.x;
+    out[3] = b.y;
+}
+
+// Counter-based Philox-4x32-10 PRNG returning 4 independent uint32 words per call.
+__device__ __forceinline__ uint4 philox_u32x4(
     uint64_t seed,
     uint64_t step,
     uint32_t b,
@@ -89,7 +183,21 @@ __device__ __forceinline__ uint32_t philox_u32(
         k0 += kWeyl0;
         k1 += kWeyl1;
     }
-    return c0;
+    return make_uint4(c0, c1, c2, c3);
+}
+
+__device__ __forceinline__ float philox_bits_to_uniform(uint32_t bits) {
+    // Map to (0, 1) strictly avoiding exact 0.0 and 1.0.
+    return (static_cast<float>(bits >> 8) + 0.5f) * (1.0f / 16777216.0f);
+}
+
+__device__ __forceinline__ uint32_t philox_u32(
+    uint64_t seed,
+    uint64_t step,
+    uint32_t b,
+    uint32_t pos,
+    uint32_t sub) {
+    return philox_u32x4(seed, step, b, pos, sub).x;
 }
 
 __device__ __forceinline__ float philox_uniform(
@@ -98,9 +206,7 @@ __device__ __forceinline__ float philox_uniform(
     uint32_t b,
     uint32_t pos,
     uint32_t sub) {
-    uint32_t bits = philox_u32(seed, step, b, pos, sub);
-    // Map to (0, 1) strictly avoiding exact 0.0 and 1.0.
-    return (static_cast<float>(bits >> 8) + 0.5f) * (1.0f / 16777216.0f);
+    return philox_bits_to_uniform(philox_u32(seed, step, b, pos, sub));
 }
 
 __device__ __forceinline__ void warp_argmax(float& val, int64_t& idx) {
@@ -115,20 +221,84 @@ __device__ __forceinline__ void warp_argmax(float& val, int64_t& idx) {
     }
 }
 
-__device__ __forceinline__ float warp_max(float val) {
-    #pragma unroll
-    for (int off = kWarpSize / 2; off > 0; off >>= 1) {
-        val = fmaxf(val, __shfl_down_sync(0xFFFFFFFFU, val, off));
-    }
-    return val;
-}
-
 __device__ __forceinline__ float warp_sum(float val) {
     #pragma unroll
     for (int off = kWarpSize / 2; off > 0; off >>= 1) {
         val += __shfl_down_sync(0xFFFFFFFFU, val, off);
     }
     return val;
+}
+
+__device__ __forceinline__ void online_softmax_add(float& m, float& s, float v) {
+    if (s == 0.0f) {
+        m = v;
+        s = 1.0f;
+    } else if (v > m) {
+        s = s * expf(m - v) + 1.0f;
+        m = v;
+    } else {
+        s += expf(v - m);
+    }
+}
+
+__device__ __forceinline__ void online_softmax_add_argmax(
+    float& m, int64_t& arg, float& s, float v, int64_t idx) {
+    if (s == 0.0f) {
+        m = v;
+        arg = idx;
+        s = 1.0f;
+    } else if (v > m) {
+        s = s * expf(m - v) + 1.0f;
+        m = v;
+        arg = idx;
+    } else {
+        if (v == m && idx < arg) {
+            arg = idx;
+        }
+        s += expf(v - m);
+    }
+}
+
+__device__ __forceinline__ void warp_online_softmax_argmax(
+    float& m, int64_t& arg, float& s) {
+    #pragma unroll
+    for (int off = kWarpSize / 2; off > 0; off >>= 1) {
+        float om = __shfl_down_sync(0xFFFFFFFFU, m, off);
+        int64_t oa = __shfl_down_sync(0xFFFFFFFFU, arg, off);
+        float os = __shfl_down_sync(0xFFFFFFFFU, s, off);
+        if (os > 0.0f) {
+            if (s == 0.0f) {
+                m = om;
+                arg = oa;
+                s = os;
+            } else {
+                float m_new = fmaxf(m, om);
+                if (om > m || (om == m && oa < arg)) {
+                    arg = oa;
+                }
+                s = s * expf(m - m_new) + os * expf(om - m_new);
+                m = m_new;
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void warp_online_softmax(float& m, float& s) {
+    #pragma unroll
+    for (int off = kWarpSize / 2; off > 0; off >>= 1) {
+        float om = __shfl_down_sync(0xFFFFFFFFU, m, off);
+        float os = __shfl_down_sync(0xFFFFFFFFU, s, off);
+        if (os > 0.0f) {
+            if (s == 0.0f) {
+                m = om;
+                s = os;
+            } else {
+                float m_new = fmaxf(m, om);
+                s = s * expf(m - m_new) + os * expf(om - m_new);
+                m = m_new;
+            }
+        }
+    }
 }
 
 __device__ __forceinline__ float compute_filtered_prob(
@@ -156,7 +326,7 @@ __global__ void __launch_bounds__(1) increment_step_counter_kernel(
 
 // Kernel 1a: Parallel argmax for every (b, pos) row in target_logits [B, K+1, V].
 template <typename T>
-__global__ void __launch_bounds__(kBlockThreads) spec_row_argmax_kernel(
+__global__ void __launch_bounds__(kVerifyThreads) spec_row_argmax_kernel(
     const T* __restrict__ target_logits,
     int64_t* __restrict__ row_argmax,
     int64_t B,
@@ -168,7 +338,22 @@ __global__ void __launch_bounds__(kBlockThreads) spec_row_argmax_kernel(
 
     float best_v = -FLT_MAX;
     int64_t best_i = 0;
-    for (int64_t i = static_cast<int64_t>(threadIdx.x); i < V; i += kBlockThreads) {
+    const bool vec_ok = is_vec4_aligned<T>(row_ptr);
+    const int64_t v_vec = vec_ok ? (V & ~3LL) : 0LL;
+    for (int64_t i = static_cast<int64_t>(threadIdx.x) * 4; i < v_vec; i += kVerifyThreads * 4) {
+        float vals[4];
+        load_vec4_f32<T>(row_ptr, i, vals);
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            float v = sanitize_f32(vals[e]);
+            int64_t idx = i + e;
+            if (v > best_v || (v == best_v && idx < best_i)) {
+                best_v = v;
+                best_i = idx;
+            }
+        }
+    }
+    for (int64_t i = v_vec + static_cast<int64_t>(threadIdx.x); i < V; i += kVerifyThreads) {
         float v = load_sanitized_f32<T>(row_ptr, i);
         if (v > best_v || (v == best_v && i < best_i)) {
             best_v = v;
@@ -178,8 +363,8 @@ __global__ void __launch_bounds__(kBlockThreads) spec_row_argmax_kernel(
 
     warp_argmax(best_v, best_i);
 
-    __shared__ float s_val[kMaxWarps];
-    __shared__ int64_t s_idx[kMaxWarps];
+    __shared__ float s_val[kVerifyMaxWarps];
+    __shared__ int64_t s_idx[kVerifyMaxWarps];
     int lane = threadIdx.x & (kWarpSize - 1);
     int wid = threadIdx.x >> 5;
     if (lane == 0) {
@@ -189,8 +374,8 @@ __global__ void __launch_bounds__(kBlockThreads) spec_row_argmax_kernel(
     __syncthreads();
 
     if (wid == 0) {
-        float v = (lane < kMaxWarps) ? s_val[lane] : -FLT_MAX;
-        int64_t i = (lane < kMaxWarps) ? s_idx[lane] : INT64_MAX;
+        float v = (lane < kVerifyMaxWarps) ? s_val[lane] : -FLT_MAX;
+        int64_t i = (lane < kVerifyMaxWarps) ? s_idx[lane] : INT64_MAX;
         warp_argmax(v, i);
         if (lane == 0) {
             row_argmax[row] = i;
@@ -240,14 +425,14 @@ __global__ void __launch_bounds__(128) spec_greedy_accept_kernel(
 }
 
 // Kernel 2: Exact lossless stochastic rejection sampling (one CTA per batch slot b).
-// Computes exact p_j and q_j softmax normalization over V in FP32, performs rejection
-// checks for j=0..K-1, and samples exact residual (p - q)_+ or bonus p_K via Gumbel-max
-// (exact categorical sampling in a single pass with zero extra workspace).
+// Computes exact p_j and q_j softmax normalization over V in a single vectorized online-softmax
+// pass in FP32, performs rejection checks for j=0..K-1, and samples exact residual (p - q)_+ or
+// bonus p_K via 4-way Philox Gumbel-max (exact categorical sampling with zero extra workspace).
 // Reads step_counter[0] without mutating it; increment_step_counter_kernel runs afterwards.
-template <typename T, typename IdT>
-__global__ void __launch_bounds__(kBlockThreads) spec_stochastic_verify_kernel(
-    const T* __restrict__ target_logits,
-    const T* __restrict__ draft_logits,
+template <typename TargetT, typename DraftT, typename IdT>
+__global__ void __launch_bounds__(kVerifyThreads) spec_stochastic_verify_kernel(
+    const TargetT* __restrict__ target_logits,
+    const DraftT* __restrict__ draft_logits,
     const IdT* __restrict__ draft_ids,
     int32_t* __restrict__ seq_lens,
     float inv_temp,
@@ -264,9 +449,11 @@ __global__ void __launch_bounds__(kBlockThreads) spec_stochastic_verify_kernel(
 
     int lane = threadIdx.x & (kWarpSize - 1);
     int wid = threadIdx.x >> 5;
-    __shared__ float s_buf[kMaxWarps];
-    __shared__ float s_val[kMaxWarps];
-    __shared__ int64_t s_idx[kMaxWarps];
+    __shared__ float s_pm[kVerifyMaxWarps];
+    __shared__ float s_ps[kVerifyMaxWarps];
+    __shared__ int64_t s_idx[kVerifyMaxWarps];
+    __shared__ float s_qm[kVerifyMaxWarps];
+    __shared__ float s_qs[kVerifyMaxWarps];
     __shared__ float s_p_max;
     __shared__ int64_t s_p_argmax;
     __shared__ float s_p_sum;
@@ -282,86 +469,80 @@ __global__ void __launch_bounds__(kBlockThreads) spec_stochastic_verify_kernel(
     uint64_t step = s_step;
 
     int64_t Kp1 = K + 1;
-    const T* t_base = target_logits + b * Kp1 * V;
-    const T* d_base = draft_logits + b * K * V;
+    const TargetT* t_base = target_logits + b * Kp1 * V;
+    const DraftT* d_base = draft_logits + b * K * V;
     const IdT* id_row = draft_ids + b * K;
     int64_t* o_row = out_tokens + b * Kp1;
 
     int32_t n_acc = 0;
     for (int64_t j = 0; j < K; ++j) {
-        const T* t_row = t_base + j * V;
-        const T* q_row = d_base + j * V;
+        const TargetT* t_row = t_base + j * V;
+        const DraftT* q_row = d_base + j * V;
 
-        // Pass 1: find max (and argmax for p) of target_logits and draft_logits.
+        // Single-pass vectorized online softmax over V for both target and draft logits.
         float p_m = -FLT_MAX;
         int64_t p_arg = 0;
+        float p_s = 0.0f;
         float q_m = -FLT_MAX;
-        for (int64_t i = static_cast<int64_t>(threadIdx.x); i < V; i += kBlockThreads) {
-            float pv = load_scaled_f32<T>(t_row, i, inv_temp);
-            if (pv > p_m || (pv == p_m && i < p_arg)) {
-                p_m = pv;
-                p_arg = i;
+        float q_s = 0.0f;
+
+        const bool vec_ok = is_vec4_aligned<TargetT>(t_row) && is_vec4_aligned<DraftT>(q_row);
+        const int64_t v_vec = vec_ok ? (V & ~3LL) : 0LL;
+
+        for (int64_t i = static_cast<int64_t>(threadIdx.x) * 4; i < v_vec; i += kVerifyThreads * 4) {
+            float pv4[4];
+            float qv4[4];
+            load_vec4_f32<TargetT>(t_row, i, pv4);
+            load_vec4_f32<DraftT>(q_row, i, qv4);
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                online_softmax_add_argmax(p_m, p_arg, p_s, scale_f32(pv4[e], inv_temp), i + e);
+                online_softmax_add(q_m, q_s, scale_f32(qv4[e], inv_temp));
             }
-            float qv = load_scaled_f32<T>(q_row, i, inv_temp);
-            q_m = fmaxf(q_m, qv);
         }
-        warp_argmax(p_m, p_arg);
-        q_m = warp_max(q_m);
+        for (int64_t i = v_vec + static_cast<int64_t>(threadIdx.x); i < V; i += kVerifyThreads) {
+            online_softmax_add_argmax(p_m, p_arg, p_s, load_scaled_f32<TargetT>(t_row, i, inv_temp), i);
+            online_softmax_add(q_m, q_s, load_scaled_f32<DraftT>(q_row, i, inv_temp));
+        }
+
+        warp_online_softmax_argmax(p_m, p_arg, p_s);
+        warp_online_softmax(q_m, q_s);
         if (lane == 0) {
-            s_buf[wid] = p_m;
+            s_pm[wid] = p_m;
+            s_ps[wid] = p_s;
             s_idx[wid] = p_arg;
-            s_val[wid] = q_m;
+            s_qm[wid] = q_m;
+            s_qs[wid] = q_s;
         }
         __syncthreads();
+
         if (wid == 0) {
-            float pm = (lane < kMaxWarps) ? s_buf[lane] : -FLT_MAX;
-            int64_t pa = (lane < kMaxWarps) ? s_idx[lane] : INT64_MAX;
-            float qm = (lane < kMaxWarps) ? s_val[lane] : -FLT_MAX;
-            warp_argmax(pm, pa);
-            qm = warp_max(qm);
+            float pm = (lane < kVerifyMaxWarps) ? s_pm[lane] : -FLT_MAX;
+            float ps = (lane < kVerifyMaxWarps) ? s_ps[lane] : 0.0f;
+            int64_t pa = (lane < kVerifyMaxWarps) ? s_idx[lane] : INT64_MAX;
+            float qm = (lane < kVerifyMaxWarps) ? s_qm[lane] : -FLT_MAX;
+            float qs = (lane < kVerifyMaxWarps) ? s_qs[lane] : 0.0f;
+            warp_online_softmax_argmax(pm, pa, ps);
+            warp_online_softmax(qm, qs);
             if (lane == 0) {
                 s_p_max = pm;
                 s_p_argmax = pa;
+                s_p_sum = fmaxf(ps, 1e-30f);
                 s_q_max = qm;
+                s_q_sum = fmaxf(qs, 1e-30f);
             }
         }
         __syncthreads();
         float pm_g = s_p_max;
         float qm_g = s_q_max;
 
-        // Pass 2: exact exp sums for target and draft distributions.
-        float p_s = 0.0f;
-        float q_s = 0.0f;
-        for (int64_t i = static_cast<int64_t>(threadIdx.x); i < V; i += kBlockThreads) {
-            p_s += expf(load_scaled_f32<T>(t_row, i, inv_temp) - pm_g);
-            q_s += expf(load_scaled_f32<T>(q_row, i, inv_temp) - qm_g);
-        }
-        p_s = warp_sum(p_s);
-        q_s = warp_sum(q_s);
-        if (lane == 0) {
-            s_buf[wid] = p_s;
-            s_val[wid] = q_s;
-        }
-        __syncthreads();
-        if (wid == 0) {
-            float ps = (lane < kMaxWarps) ? s_buf[lane] : 0.0f;
-            float qs = (lane < kMaxWarps) ? s_val[lane] : 0.0f;
-            ps = warp_sum(ps);
-            qs = warp_sum(qs);
-            if (lane == 0) {
-                s_p_sum = fmaxf(ps, 1e-30f);
-                s_q_sum = fmaxf(qs, 1e-30f);
-            }
-        }
-        __syncthreads();
-
         // Thread 0 performs exact acceptance test u < min(1, p(d) / q(d)).
         if (threadIdx.x == 0) {
             int64_t d_tok = static_cast<int64_t>(id_row[j]);
             int accept = 0;
             if (d_tok >= 0 && d_tok < V) {
-                float p_d = expf(load_scaled_f32<T>(t_row, d_tok, inv_temp) - pm_g) / s_p_sum;
-                float q_d = expf(load_scaled_f32<T>(q_row, d_tok, inv_temp) - qm_g) / s_q_sum;
+                float p_d = expf(load_scaled_f32<TargetT>(t_row, d_tok, inv_temp) - pm_g) / s_p_sum;
+                float q_d = expf(load_scaled_f32<DraftT>(q_row, d_tok, inv_temp) - qm_g) / s_q_sum;
                 float ratio = (q_d > 0.0f) ? fminf(1.0f, p_d / q_d) : 1.0f;
                 float u = philox_uniform(
                     seed, step, static_cast<uint32_t>(b), static_cast<uint32_t>(j), 0U);
@@ -385,16 +566,49 @@ __global__ void __launch_bounds__(kBlockThreads) spec_stochastic_verify_kernel(
         float inv_qs = 1.0f / s_q_sum;
         float best_score = -FLT_MAX;
         int64_t best_tok = 0;
-        for (int64_t i = static_cast<int64_t>(threadIdx.x); i < V; i += kBlockThreads) {
-            float pi = expf(load_scaled_f32<T>(t_row, i, inv_temp) - pm_g) * inv_ps;
-            float qi = expf(load_scaled_f32<T>(q_row, i, inv_temp) - qm_g) * inv_qs;
+
+        for (int64_t i = static_cast<int64_t>(threadIdx.x) * 4; i < v_vec; i += kVerifyThreads * 4) {
+            float pv4[4];
+            float qv4[4];
+            load_vec4_f32<TargetT>(t_row, i, pv4);
+            load_vec4_f32<DraftT>(q_row, i, qv4);
+            float d0 = expf(scale_f32(pv4[0], inv_temp) - pm_g) * inv_ps -
+                       expf(scale_f32(qv4[0], inv_temp) - qm_g) * inv_qs;
+            float d1 = expf(scale_f32(pv4[1], inv_temp) - pm_g) * inv_ps -
+                       expf(scale_f32(qv4[1], inv_temp) - qm_g) * inv_qs;
+            float d2 = expf(scale_f32(pv4[2], inv_temp) - pm_g) * inv_ps -
+                       expf(scale_f32(qv4[2], inv_temp) - qm_g) * inv_qs;
+            float d3 = expf(scale_f32(pv4[3], inv_temp) - pm_g) * inv_ps -
+                       expf(scale_f32(qv4[3], inv_temp) - qm_g) * inv_qs;
+            if (d0 > 0.0f || d1 > 0.0f || d2 > 0.0f || d3 > 0.0f) {
+                uint4 r4 = philox_u32x4(
+                    seed, step, static_cast<uint32_t>(b), static_cast<uint32_t>(j),
+                    static_cast<uint32_t>((i >> 2) + 1));
+                const float diffs[4] = {d0, d1, d2, d3};
+                const uint32_t rbits[4] = {r4.x, r4.y, r4.z, r4.w};
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    if (diffs[e] > 0.0f) {
+                        float u = philox_bits_to_uniform(rbits[e]);
+                        float score = logf(diffs[e]) - logf(-logf(u));
+                        int64_t idx = i + e;
+                        if (score > best_score || (score == best_score && idx < best_tok)) {
+                            best_score = score;
+                            best_tok = idx;
+                        }
+                    }
+                }
+            }
+        }
+        for (int64_t i = v_vec + static_cast<int64_t>(threadIdx.x); i < V; i += kVerifyThreads) {
+            float pi = expf(load_scaled_f32<TargetT>(t_row, i, inv_temp) - pm_g) * inv_ps;
+            float qi = expf(load_scaled_f32<DraftT>(q_row, i, inv_temp) - qm_g) * inv_qs;
             float diff = pi - qi;
             if (diff > 0.0f) {
                 float u = philox_uniform(
                     seed, step, static_cast<uint32_t>(b), static_cast<uint32_t>(j),
                     static_cast<uint32_t>(i + 1));
-                float gumbel = -logf(-logf(u));
-                float score = logf(diff) + gumbel;
+                float score = logf(diff) - logf(-logf(u));
                 if (score > best_score || (score == best_score && i < best_tok)) {
                     best_score = score;
                     best_tok = i;
@@ -403,13 +617,13 @@ __global__ void __launch_bounds__(kBlockThreads) spec_stochastic_verify_kernel(
         }
         warp_argmax(best_score, best_tok);
         if (lane == 0) {
-            s_val[wid] = best_score;
+            s_pm[wid] = best_score;
             s_idx[wid] = best_tok;
         }
         __syncthreads();
         if (wid == 0) {
-            float bv = (lane < kMaxWarps) ? s_val[lane] : -FLT_MAX;
-            int64_t bi = (lane < kMaxWarps) ? s_idx[lane] : INT64_MAX;
+            float bv = (lane < kVerifyMaxWarps) ? s_pm[lane] : -FLT_MAX;
+            int64_t bi = (lane < kVerifyMaxWarps) ? s_idx[lane] : INT64_MAX;
             warp_argmax(bv, bi);
             if (lane == 0) {
                 // Fallback to argmax of p_j if p == q everywhere numerically.
@@ -423,17 +637,38 @@ __global__ void __launch_bounds__(kBlockThreads) spec_stochastic_verify_kernel(
         return;
     }
 
-    // All K drafts accepted: sample bonus token from target_logits[b, K] via Gumbel-max.
-    const T* bonus_row = t_base + K * V;
+    // All K drafts accepted: sample bonus token from target_logits[b, K] via 4-way Philox Gumbel-max.
+    const TargetT* bonus_row = t_base + K * V;
     float best_score = -FLT_MAX;
     int64_t best_tok = 0;
-    for (int64_t i = static_cast<int64_t>(threadIdx.x); i < V; i += kBlockThreads) {
-        float lg = load_scaled_f32<T>(bonus_row, i, inv_temp);
+    const bool b_vec_ok = is_vec4_aligned<TargetT>(bonus_row);
+    const int64_t bv_vec = b_vec_ok ? (V & ~3LL) : 0LL;
+
+    for (int64_t i = static_cast<int64_t>(threadIdx.x) * 4; i < bv_vec; i += kVerifyThreads * 4) {
+        float lv4[4];
+        load_vec4_f32<TargetT>(bonus_row, i, lv4);
+        uint4 r4 = philox_u32x4(
+            seed, step, static_cast<uint32_t>(b), static_cast<uint32_t>(K),
+            static_cast<uint32_t>((i >> 2) + 1));
+        const uint32_t rbits[4] = {r4.x, r4.y, r4.z, r4.w};
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            float lg = scale_f32(lv4[e], inv_temp);
+            float u = philox_bits_to_uniform(rbits[e]);
+            float score = lg - logf(-logf(u));
+            int64_t idx = i + e;
+            if (score > best_score || (score == best_score && idx < best_tok)) {
+                best_score = score;
+                best_tok = idx;
+            }
+        }
+    }
+    for (int64_t i = bv_vec + static_cast<int64_t>(threadIdx.x); i < V; i += kVerifyThreads) {
+        float lg = load_scaled_f32<TargetT>(bonus_row, i, inv_temp);
         float u = philox_uniform(
             seed, step, static_cast<uint32_t>(b), static_cast<uint32_t>(K),
             static_cast<uint32_t>(i + 1));
-        float gumbel = -logf(-logf(u));
-        float score = lg + gumbel;
+        float score = lg - logf(-logf(u));
         if (score > best_score || (score == best_score && i < best_tok)) {
             best_score = score;
             best_tok = i;
@@ -441,13 +676,13 @@ __global__ void __launch_bounds__(kBlockThreads) spec_stochastic_verify_kernel(
     }
     warp_argmax(best_score, best_tok);
     if (lane == 0) {
-        s_val[wid] = best_score;
+        s_pm[wid] = best_score;
         s_idx[wid] = best_tok;
     }
     __syncthreads();
     if (wid == 0) {
-        float bv = (lane < kMaxWarps) ? s_val[lane] : -FLT_MAX;
-        int64_t bi = (lane < kMaxWarps) ? s_idx[lane] : INT64_MAX;
+        float bv = (lane < kVerifyMaxWarps) ? s_pm[lane] : -FLT_MAX;
+        int64_t bi = (lane < kVerifyMaxWarps) ? s_idx[lane] : INT64_MAX;
         warp_argmax(bv, bi);
         if (lane == 0) {
             o_row[K] = bi;
@@ -807,6 +1042,177 @@ __global__ void __launch_bounds__(kBlockThreads) gpu_sample_top_p_min_p_kernel(
     }
 }
 
+// Kernel 4: Fused 1-pass softcap + Philox Gumbel-max argmax sampler (one CTA per batch row).
+// Zero temporary memory allocations, supports strided [B, V] rows and optional GPU inv_temp tensor
+// so stochastic drafting runs 100% inside a single CUDA Graph for any temperature > 0.
+template <typename InT, typename OutT>
+__global__ void __launch_bounds__(kVerifyThreads) softcap_gumbel_sample_kernel(
+    const InT* __restrict__ logits_in,
+    int64_t in_row_stride,
+    float softcap,
+    float inv_cap,
+    float inv_temp_scalar,
+    const float* __restrict__ inv_temp_gpu,
+    uint64_t seed,
+    const int64_t* __restrict__ step_counter,
+    int64_t* __restrict__ out_tokens,
+    int64_t out_tok_stride,
+    OutT* __restrict__ out_softcapped_logits,
+    int64_t out_row_stride,
+    int64_t B,
+    int64_t V) {
+    int64_t b = static_cast<int64_t>(blockIdx.x);
+    if (b >= B) return;
+
+    __shared__ uint64_t s_step;
+    __shared__ float s_inv_temp;
+    __shared__ float s_val[kVerifyMaxWarps];
+    __shared__ int64_t s_idx[kVerifyMaxWarps];
+
+    if (threadIdx.x == 0) {
+        s_step = static_cast<uint64_t>(step_counter[0]);
+        s_inv_temp = (inv_temp_gpu != nullptr) ? inv_temp_gpu[0] : inv_temp_scalar;
+    }
+    __syncthreads();
+
+    const uint64_t step = s_step;
+    const float inv_temp = s_inv_temp;
+    const bool do_softcap = (softcap > 0.0f);
+
+    const InT* in_row = logits_in + b * in_row_stride;
+    OutT* out_row = out_softcapped_logits + b * out_row_stride;
+
+    auto apply_softcap = [&](float x) -> float {
+        if (isnan(x)) return 0.0f;
+        if (do_softcap) {
+            return softcap * tanhf(x * inv_cap);
+        }
+        return x;
+    };
+
+    float best_score = -FLT_MAX;
+    int64_t best_tok = 0;
+    int64_t v_done = 0;
+
+    if constexpr (std::is_same<InT, at::BFloat16>::value && std::is_same<OutT, at::BFloat16>::value) {
+        const bool vec8_ok =
+            ((reinterpret_cast<uintptr_t>(in_row) & 15U) == 0U) &&
+            ((reinterpret_cast<uintptr_t>(out_row) & 15U) == 0U);
+        if (vec8_ok) {
+            const int64_t v8 = V >> 3;
+            const uint4* in_u4 = reinterpret_cast<const uint4*>(in_row);
+            uint4* out_u4 = reinterpret_cast<uint4*>(out_row);
+            for (int64_t iv = static_cast<int64_t>(threadIdx.x); iv < v8; iv += kVerifyThreads) {
+                const uint4 raw = in_u4[iv];
+                const float2 f0 = bf16x2_to_f2(raw.x);
+                const float2 f1 = bf16x2_to_f2(raw.y);
+                const float2 f2 = bf16x2_to_f2(raw.z);
+                const float2 f3 = bf16x2_to_f2(raw.w);
+
+                uint4 packed;
+                packed.x = f2_to_bf16x2_u32(apply_softcap(f0.x), apply_softcap(f0.y));
+                packed.y = f2_to_bf16x2_u32(apply_softcap(f1.x), apply_softcap(f1.y));
+                packed.z = f2_to_bf16x2_u32(apply_softcap(f2.x), apply_softcap(f2.y));
+                packed.w = f2_to_bf16x2_u32(apply_softcap(f3.x), apply_softcap(f3.y));
+                out_u4[iv] = packed;
+
+                // Use exact stored BF16 values so draft q matches verification bit-for-bit.
+                const float2 r0 = bf16x2_to_f2(packed.x);
+                const float2 r1 = bf16x2_to_f2(packed.y);
+                const float2 r2 = bf16x2_to_f2(packed.z);
+                const float2 r3 = bf16x2_to_f2(packed.w);
+                const float stored[8] = {r0.x, r0.y, r1.x, r1.y, r2.x, r2.y, r3.x, r3.y};
+
+                const int64_t base_i = iv << 3;
+                const uint4 p_lo = philox_u32x4(
+                    seed, step, static_cast<uint32_t>(b), 0U,
+                    static_cast<uint32_t>((base_i >> 2) + 1));
+                const uint4 p_hi = philox_u32x4(
+                    seed, step, static_cast<uint32_t>(b), 0U,
+                    static_cast<uint32_t>((base_i >> 2) + 2));
+                const uint32_t rbits[8] = {
+                    p_lo.x, p_lo.y, p_lo.z, p_lo.w,
+                    p_hi.x, p_hi.y, p_hi.z, p_hi.w};
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    float u = philox_bits_to_uniform(rbits[e]);
+                    float score = scale_f32(stored[e], inv_temp) - logf(-logf(u));
+                    int64_t idx = base_i + e;
+                    if (score > best_score || (score == best_score && idx < best_tok)) {
+                        best_score = score;
+                        best_tok = idx;
+                    }
+                }
+            }
+            v_done = v8 << 3;
+        }
+    } else if constexpr (std::is_same<InT, float>::value && std::is_same<OutT, float>::value) {
+        const bool vec4_ok =
+            ((reinterpret_cast<uintptr_t>(in_row) & 15U) == 0U) &&
+            ((reinterpret_cast<uintptr_t>(out_row) & 15U) == 0U);
+        if (vec4_ok) {
+            const int64_t v4 = V >> 2;
+            const float4* in_f4 = reinterpret_cast<const float4*>(in_row);
+            float4* out_f4 = reinterpret_cast<float4*>(out_row);
+            for (int64_t iv = static_cast<int64_t>(threadIdx.x); iv < v4; iv += kVerifyThreads) {
+                const float4 raw = in_f4[iv];
+                const float s0 = apply_softcap(raw.x);
+                const float s1 = apply_softcap(raw.y);
+                const float s2 = apply_softcap(raw.z);
+                const float s3 = apply_softcap(raw.w);
+                out_f4[iv] = make_float4(s0, s1, s2, s3);
+
+                const int64_t base_i = iv << 2;
+                const uint4 r4 = philox_u32x4(
+                    seed, step, static_cast<uint32_t>(b), 0U,
+                    static_cast<uint32_t>(iv + 1));
+                const float stored[4] = {s0, s1, s2, s3};
+                const uint32_t rbits[4] = {r4.x, r4.y, r4.z, r4.w};
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    float u = philox_bits_to_uniform(rbits[e]);
+                    float score = scale_f32(stored[e], inv_temp) - logf(-logf(u));
+                    int64_t idx = base_i + e;
+                    if (score > best_score || (score == best_score && idx < best_tok)) {
+                        best_score = score;
+                        best_tok = idx;
+                    }
+                }
+            }
+            v_done = v4 << 2;
+        }
+    }
+
+    for (int64_t i = v_done + static_cast<int64_t>(threadIdx.x); i < V; i += kVerifyThreads) {
+        float sc = apply_softcap(load_as_f32<InT>(in_row, i));
+        float stored = store_and_round_f32<OutT>(out_row, i, sc);
+        float u = philox_uniform(
+            seed, step, static_cast<uint32_t>(b), 0U, static_cast<uint32_t>(i + 1));
+        float score = scale_f32(stored, inv_temp) - logf(-logf(u));
+        if (score > best_score || (score == best_score && i < best_tok)) {
+            best_score = score;
+            best_tok = i;
+        }
+    }
+
+    warp_argmax(best_score, best_tok);
+    int lane = threadIdx.x & (kWarpSize - 1);
+    int wid = threadIdx.x >> 5;
+    if (lane == 0) {
+        s_val[wid] = best_score;
+        s_idx[wid] = best_tok;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float bv = (lane < kVerifyMaxWarps) ? s_val[lane] : -FLT_MAX;
+        int64_t bi = (lane < kVerifyMaxWarps) ? s_idx[lane] : INT64_MAX;
+        warp_argmax(bv, bi);
+        if (lane == 0) {
+            out_tokens[b * out_tok_stride] = bi;
+        }
+    }
+}
+
 }  // namespace
 
 void mate_cuda_spec_verify_greedy(
@@ -850,7 +1256,7 @@ void mate_cuda_spec_verify_greedy(
         torch::TensorOptions().dtype(torch::kInt64).device(target_logits.device()));
 
     dim3 grid_arg(static_cast<unsigned int>(B * Kp1));
-    dim3 block_arg(kBlockThreads);
+    dim3 block_arg(kVerifyThreads);
 
     if (lg_c.scalar_type() == torch::kFloat32) {
         spec_row_argmax_kernel<float><<<grid_arg, block_arg, 0, stream>>>(
@@ -926,25 +1332,26 @@ void mate_cuda_spec_verify_stochastic(
 
     if (B > 0) {
         auto t_c = target_logits.contiguous();
-        auto q_c = draft_logits.to(t_c.scalar_type()).contiguous();
+        auto q_c = draft_logits.contiguous();
         auto d_c = draft_ids.contiguous();
         float inv_temp = static_cast<float>(1.0 / temperature);
         uint64_t seed_u64 = static_cast<uint64_t>(seed);
 
         dim3 grid(static_cast<unsigned int>(B));
-        dim3 block(kBlockThreads);
+        dim3 block(kVerifyThreads);
 
-        auto launch_with_id = [&](auto type_tag) {
-            using T = decltype(type_tag);
+        auto launch_with_id = [&](auto t_tag, auto q_tag) {
+            using TargetT = decltype(t_tag);
+            using DraftT = decltype(q_tag);
             if (d_c.scalar_type() == torch::kInt64) {
-                spec_stochastic_verify_kernel<T, int64_t><<<grid, block, 0, stream>>>(
-                    t_c.data_ptr<T>(), q_c.data_ptr<T>(), d_c.data_ptr<int64_t>(),
+                spec_stochastic_verify_kernel<TargetT, DraftT, int64_t><<<grid, block, 0, stream>>>(
+                    t_c.data_ptr<TargetT>(), q_c.data_ptr<DraftT>(), d_c.data_ptr<int64_t>(),
                     seq_lens.data_ptr<int32_t>(), inv_temp, seed_u64,
                     step_counter.data_ptr<int64_t>(), out_tokens.data_ptr<int64_t>(),
                     out_n_accepted.data_ptr<int32_t>(), out_next_token.data_ptr<int64_t>(), B, K, V);
             } else if (d_c.scalar_type() == torch::kInt32) {
-                spec_stochastic_verify_kernel<T, int32_t><<<grid, block, 0, stream>>>(
-                    t_c.data_ptr<T>(), q_c.data_ptr<T>(), d_c.data_ptr<int32_t>(),
+                spec_stochastic_verify_kernel<TargetT, DraftT, int32_t><<<grid, block, 0, stream>>>(
+                    t_c.data_ptr<TargetT>(), q_c.data_ptr<DraftT>(), d_c.data_ptr<int32_t>(),
                     seq_lens.data_ptr<int32_t>(), inv_temp, seed_u64,
                     step_counter.data_ptr<int64_t>(), out_tokens.data_ptr<int64_t>(),
                     out_n_accepted.data_ptr<int32_t>(), out_next_token.data_ptr<int64_t>(), B, K, V);
@@ -953,14 +1360,26 @@ void mate_cuda_spec_verify_stochastic(
             }
         };
 
+        auto dispatch_draft = [&](auto t_tag) {
+            if (q_c.scalar_type() == torch::kFloat32) {
+                launch_with_id(t_tag, float{});
+            } else if (q_c.scalar_type() == torch::kBFloat16) {
+                launch_with_id(t_tag, at::BFloat16{});
+            } else if (q_c.scalar_type() == torch::kFloat16) {
+                launch_with_id(t_tag, at::Half{});
+            } else {
+                TORCH_CHECK(false, "unsupported draft_logits dtype");
+            }
+        };
+
         if (t_c.scalar_type() == torch::kFloat32) {
-            launch_with_id(float{});
+            dispatch_draft(float{});
         } else if (t_c.scalar_type() == torch::kBFloat16) {
-            launch_with_id(at::BFloat16{});
+            dispatch_draft(at::BFloat16{});
         } else if (t_c.scalar_type() == torch::kFloat16) {
-            launch_with_id(at::Half{});
+            dispatch_draft(at::Half{});
         } else {
-            TORCH_CHECK(false, "unsupported logits dtype");
+            TORCH_CHECK(false, "unsupported target_logits dtype");
         }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
@@ -1021,6 +1440,99 @@ void mate_cuda_gpu_sample_top_p_min_p(
                 step_counter.data_ptr<int64_t>(), out_tokens.data_ptr<int64_t>(), B, V);
         } else {
             TORCH_CHECK(false, "unsupported logits dtype");
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+
+    // Increment step_counter[0] in a dedicated 1-thread epilogue after all B blocks complete.
+    increment_step_counter_kernel<<<1, 1, 0, stream>>>(step_counter.data_ptr<int64_t>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void mate_cuda_softcap_gumbel_sample(
+    torch::Tensor logits_in,
+    double softcap,
+    double temperature,
+    int64_t seed,
+    torch::Tensor step_counter,
+    torch::Tensor out_tokens,
+    torch::Tensor out_softcapped_logits,
+    c10::optional<torch::Tensor> inv_temp_gpu_opt) {
+    TORCH_CHECK(logits_in.is_cuda() && out_softcapped_logits.is_cuda(), "logits must be CUDA");
+    TORCH_CHECK(logits_in.dim() == 2 && out_softcapped_logits.dim() == 2, "logits must be [B, V]");
+    TORCH_CHECK(logits_in.stride(1) == 1 && out_softcapped_logits.stride(1) == 1,
+                "logits inner dimension V must be contiguous (stride(1) == 1)");
+    TORCH_CHECK(step_counter.is_cuda() && step_counter.scalar_type() == torch::kInt64 &&
+                    step_counter.numel() >= 1 && step_counter.is_contiguous(),
+                "step_counter must be contiguous int64 CUDA tensor of size >= 1");
+    TORCH_CHECK(out_tokens.is_cuda() && out_tokens.scalar_type() == torch::kInt64 && out_tokens.dim() == 1,
+                "out_tokens must be 1D int64 CUDA tensor");
+    const int64_t B = logits_in.size(0);
+    const int64_t V = logits_in.size(1);
+    TORCH_CHECK(V > 0, "vocab size V must be > 0");
+    TORCH_CHECK(out_softcapped_logits.size(0) == B && out_softcapped_logits.size(1) == V,
+                "out_softcapped_logits shape mismatch");
+    TORCH_CHECK(out_tokens.size(0) >= B, "out_tokens too small for batch B");
+
+    const float* inv_temp_gpu_ptr = nullptr;
+    if (inv_temp_gpu_opt.has_value() && inv_temp_gpu_opt->defined()) {
+        const auto& itg = *inv_temp_gpu_opt;
+        TORCH_CHECK(itg.is_cuda() && itg.scalar_type() == torch::kFloat32 &&
+                        itg.numel() >= 1 && itg.is_contiguous(),
+                    "inv_temp_gpu must be contiguous float32 CUDA tensor of size >= 1");
+        inv_temp_gpu_ptr = itg.data_ptr<float>();
+    } else {
+        TORCH_CHECK(temperature > 0.0, "temperature must be > 0");
+    }
+
+    c10::cuda::CUDAGuard guard(logits_in.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    if (B > 0) {
+        const float cap_f = static_cast<float>(softcap);
+        const float inv_cap_f = (softcap > 0.0) ? static_cast<float>(1.0 / softcap) : 0.0f;
+        const float inv_temp_f = (temperature > 0.0) ? static_cast<float>(1.0 / temperature) : 1.0f;
+        const uint64_t seed_u64 = static_cast<uint64_t>(seed);
+        const int64_t in_stride = logits_in.stride(0);
+        const int64_t out_stride = out_softcapped_logits.stride(0);
+        const int64_t tok_stride = out_tokens.stride(0);
+
+        dim3 grid(static_cast<unsigned int>(B));
+        dim3 block(kVerifyThreads);
+
+        auto dispatch_out = [&](auto in_tag) {
+            using InT = decltype(in_tag);
+            if (out_softcapped_logits.scalar_type() == torch::kBFloat16) {
+                softcap_gumbel_sample_kernel<InT, at::BFloat16><<<grid, block, 0, stream>>>(
+                    logits_in.data_ptr<InT>(), in_stride, cap_f, inv_cap_f, inv_temp_f,
+                    inv_temp_gpu_ptr, seed_u64, step_counter.data_ptr<int64_t>(),
+                    out_tokens.data_ptr<int64_t>(), tok_stride,
+                    out_softcapped_logits.data_ptr<at::BFloat16>(), out_stride, B, V);
+            } else if (out_softcapped_logits.scalar_type() == torch::kFloat32) {
+                softcap_gumbel_sample_kernel<InT, float><<<grid, block, 0, stream>>>(
+                    logits_in.data_ptr<InT>(), in_stride, cap_f, inv_cap_f, inv_temp_f,
+                    inv_temp_gpu_ptr, seed_u64, step_counter.data_ptr<int64_t>(),
+                    out_tokens.data_ptr<int64_t>(), tok_stride,
+                    out_softcapped_logits.data_ptr<float>(), out_stride, B, V);
+            } else if (out_softcapped_logits.scalar_type() == torch::kFloat16) {
+                softcap_gumbel_sample_kernel<InT, at::Half><<<grid, block, 0, stream>>>(
+                    logits_in.data_ptr<InT>(), in_stride, cap_f, inv_cap_f, inv_temp_f,
+                    inv_temp_gpu_ptr, seed_u64, step_counter.data_ptr<int64_t>(),
+                    out_tokens.data_ptr<int64_t>(), tok_stride,
+                    out_softcapped_logits.data_ptr<at::Half>(), out_stride, B, V);
+            } else {
+                TORCH_CHECK(false, "unsupported out_softcapped_logits dtype");
+            }
+        };
+
+        if (logits_in.scalar_type() == torch::kBFloat16) {
+            dispatch_out(at::BFloat16{});
+        } else if (logits_in.scalar_type() == torch::kFloat32) {
+            dispatch_out(float{});
+        } else if (logits_in.scalar_type() == torch::kFloat16) {
+            dispatch_out(at::Half{});
+        } else {
+            TORCH_CHECK(false, "unsupported logits_in dtype");
         }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
@@ -1230,6 +1742,18 @@ void register_spec_gpu_ops(pybind11::module_& m) {
         pybind11::arg("seed"),
         pybind11::arg("step_counter"),
         pybind11::arg("out_tokens"));
+    m.def(
+        "mate_cuda_softcap_gumbel_sample",
+        &mate_cuda_softcap_gumbel_sample,
+        "Fused 1-pass softcap + Philox Gumbel-max argmax sampler (zero temp allocations, CUDA-Graph safe)",
+        pybind11::arg("logits_in"),
+        pybind11::arg("softcap"),
+        pybind11::arg("temperature"),
+        pybind11::arg("seed"),
+        pybind11::arg("step_counter"),
+        pybind11::arg("out_tokens"),
+        pybind11::arg("out_softcapped_logits"),
+        pybind11::arg("inv_temp_gpu") = c10::nullopt);
     pybind11::class_<MateCppSuffixTrie>(m, "MateCppSuffixTrie")
         .def(pybind11::init<>())
         .def("reset", &MateCppSuffixTrie::reset)

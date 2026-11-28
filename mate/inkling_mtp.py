@@ -85,10 +85,12 @@ class InklingMtpConfig:
     padded_vocab_size: int = 201024
     vocab_size: int = 200058
     final_logit_softcapping: float = 30.0
+    markov_shortlist_k: int = 0
 
     def __post_init__(self) -> None:
         self.local_layer_ids = tuple(int(i) for i in self.local_layer_ids)
         self.target_layer_ids = tuple(int(i) for i in self.target_layer_ids)
+        self.markov_shortlist_k = int(self.markov_shortlist_k)
         if self.hidden_size <= 0:
             raise ValueError(f"hidden_size must be positive, got {self.hidden_size}")
         if self.num_hidden_layers <= 0:
@@ -130,6 +132,7 @@ def infer_config_from_state_dict(
     vocab_size: int | None = None,
     final_logit_softcapping: float = 30.0,
     max_position_embeddings: int = 1048576,
+    markov_shortlist_k: int = 0,
 ) -> InklingMtpConfig:
     """Validate an mtp.safetensors state dict and infer exact structural dimensions."""
     if "fuse_weight" not in state_dict:
@@ -240,6 +243,7 @@ def infer_config_from_state_dict(
         padded_vocab_size=padded_vocab_size,
         vocab_size=resolved_vocab,
         final_logit_softcapping=float(final_logit_softcapping),
+        markov_shortlist_k=int(markov_shortlist_k),
     )
 
 
@@ -269,6 +273,17 @@ def _mix_rmsnorm(
     return out.to(dtype=targets.dtype)
 
 
+def _apply_softcap(
+    summed: torch.Tensor,
+    softcap: float,
+) -> torch.Tensor:
+    """Compute softcap * tanh(summed / softcap) in float32, returning summed.dtype."""
+    if softcap <= 0.0:
+        return summed
+    cap = float(softcap)
+    return (cap * torch.tanh(summed.float() / cap)).to(dtype=summed.dtype)
+
+
 def _add_softcap(
     base_logits: torch.Tensor,
     bias: torch.Tensor,
@@ -276,10 +291,7 @@ def _add_softcap(
 ) -> torch.Tensor:
     """Compute softcap * tanh((base_logits + bias) / softcap) matching Inkling2 DSpark."""
     summed = (base_logits + bias).to(dtype=base_logits.dtype)
-    if softcap <= 0.0:
-        return summed
-    cap = float(softcap)
-    return (cap * torch.tanh(summed.float() / cap)).to(dtype=base_logits.dtype)
+    return _apply_softcap(summed, softcap)
 
 
 def _markov_gate(
@@ -754,6 +766,38 @@ class InklingMtpMarkovHead(nn.Module):
         self._fold_bias = fold_b
         self.refresh_rnn_bias()
 
+    @torch.no_grad()
+    def fold_lm_head_fp8(
+        self,
+        w_fp8: torch.Tensor,
+        w_scale: torch.Tensor,
+        *,
+        out_dtype: torch.dtype | None = None,
+    ) -> None:
+        """Fold hidden_out into a per-row FP8 lm_head in fp64 (chunked by 4096 rows)."""
+        dev = self.hidden_out_weight.device
+        dt = self.hidden_out_weight.dtype if out_dtype is None else out_dtype
+        proj64 = self.hidden_out_weight.to(device=dev, dtype=torch.float64)
+        bias64 = self.hidden_out_bias.to(device=dev, dtype=torch.float64)
+        num_rows = int(w_fp8.shape[0])
+        scale_1d = w_scale.reshape(-1)
+
+        fold_w = torch.empty((num_rows, self.markov_rank), dtype=dt, device=dev)
+        fold_b = torch.empty((num_rows,), dtype=dt, device=dev)
+        for start in range(0, num_rows, 4096):
+            end = min(num_rows, start + 4096)
+            chunk = w_fp8[start:end]
+            if chunk.dtype == torch.uint8:
+                chunk = chunk.view(torch.float8_e4m3fn)
+            sc64 = scale_1d[start:end].to(device=dev, dtype=torch.float64).unsqueeze(-1)
+            head64 = chunk.to(device=dev, dtype=torch.float32).to(dtype=torch.float64) * sc64
+            fold_w[start:end].copy_((head64 @ proj64).to(dtype=dt))
+            fold_b[start:end].copy_((head64 @ bias64).to(dtype=dt))
+
+        self._fold_weight = fold_w
+        self._fold_bias = fold_b
+        self.refresh_rnn_bias()
+
     def refresh_rnn_bias(self) -> None:
         self._rnn_bias_fp32 = self.rnn_proj_bias.detach().to(dtype=torch.float32)
         r2 = 2 * self.markov_rank
@@ -815,6 +859,7 @@ class InklingMtpMarkovHead(nn.Module):
         *,
         valid_vocab_size: int | None = None,
         lm_head_fallback: Any = None,
+        base_logits_out: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """CUDA-Graph-safe recurrent Markov step with optional valid_vocab_size slice."""
         if self._w_dyn_fp32_t is None or self._w_dyn_fp32_t.device != state.device:
@@ -833,7 +878,20 @@ class InklingMtpMarkovHead(nn.Module):
             else:
                 fw = self._fold_weight
                 fb = self._fold_bias
-            bias = torch.addmm(fb, lat, fw.T)
+            if (
+                lat.is_cuda
+                and fw.is_cuda
+                and lat.dtype == torch.bfloat16
+                and fw.dtype == torch.bfloat16
+                and 1 <= int(lat.shape[0]) <= 8
+                and int(fw.shape[0]) >= 16384
+            ):
+                bias = _bf16_linear_fast(lat, fw, fb)
+            else:
+                bias = torch.addmm(fb, lat, fw.T)
+            if base_logits_out is not None:
+                base_logits_out.add_(bias)
+                return new_state, base_logits_out
             return new_state, bias
 
         if lm_head_fallback is None:
@@ -849,7 +907,54 @@ class InklingMtpMarkovHead(nn.Module):
             valid_vocab_size=valid_vocab_size,
             out_dtype=state.dtype,
         )
+        if base_logits_out is not None:
+            base_logits_out.add_(bias)
+            return new_state, base_logits_out
         return new_state, bias
+
+    def step_static_shortlist(
+        self,
+        state: torch.Tensor,
+        prev_tokens: torch.Tensor,
+        static_ctx: torch.Tensor,
+        top_vals: torch.Tensor,
+        top_idx: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """CUDA-Graph-safe recurrent Markov step evaluated only over top-S base logit candidates.
+
+        Avoids scanning the full [V, r] folded weight table during greedy drafting by gathering
+        only the S candidate rows indicated by ``top_idx`` [B, S] and returning (new_state, tok_ids).
+        """
+        if self._w_dyn_fp32_t is None or self._w_dyn_fp32_t.device != state.device:
+            self.refresh_rnn_bias()
+        assert self._w_dyn_fp32_t is not None
+        assert self._fold_weight is not None and self._fold_bias is not None
+        prev_emb = self.markov_w1(prev_tokens.long())
+        dyn_in = torch.cat((state, prev_emb), dim=-1)
+        raw = torch.addmm(static_ctx, dyn_in.float(), self._w_dyn_fp32_t)
+        new_state, latent = _markov_gate(raw, state)
+
+        fw = self._fold_weight
+        fb = self._fold_bias
+        lat = latent.to(dtype=fw.dtype)
+        bsz = int(lat.shape[0])
+        if bsz == 1:
+            idx_1d = top_idx[0]
+            fw_sub = F.embedding(idx_1d, fw)
+            fb_sub = fb.index_select(0, idx_1d)
+            base_plus_fb = top_vals[0].to(dtype=fw.dtype) + fb_sub
+            scores = torch.addmm(base_plus_fb.unsqueeze(0), lat, fw_sub.T)
+        else:
+            fw_sub = F.embedding(top_idx, fw)
+            fb_sub = fb.index_select(0, top_idx.reshape(-1)).view_as(top_idx)
+            base_plus_fb = top_vals.to(dtype=fw.dtype) + fb_sub
+            scores = torch.baddbmm(
+                base_plus_fb.unsqueeze(-1), fw_sub, lat.unsqueeze(-1)
+            ).squeeze(-1)
+
+        best_pos = torch.argmax(scores, dim=-1, keepdim=True)
+        tok_ids = top_idx.gather(-1, best_pos).squeeze(-1)
+        return new_state, tok_ids
 
 
 def _extract_weight_tensor(mod_or_tensor: Any) -> torch.Tensor | None:
@@ -861,7 +966,49 @@ def _extract_weight_tensor(mod_or_tensor: Any) -> torch.Tensor | None:
     return None
 
 
+def _extract_fp8_lm_head(
+    lm_head: Any,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None:
+    """Return (w_fp8, w_scale, bias) if lm_head carries per-row FP8 weights, else None."""
+    if (
+        isinstance(lm_head, tuple)
+        and len(lm_head) == 2
+        and isinstance(lm_head[0], torch.Tensor)
+        and isinstance(lm_head[1], torch.Tensor)
+        and lm_head[0].ndim == 2
+        and lm_head[1].ndim in (1, 2)
+        and lm_head[0].dtype in (torch.float8_e4m3fn, torch.uint8)
+    ):
+        return lm_head[0], lm_head[1], None
+
+    w_fp8 = getattr(lm_head, "fp8_weight", None)
+    w_scale = getattr(lm_head, "fp8_scale", None)
+    if (
+        isinstance(w_fp8, torch.Tensor)
+        and isinstance(w_scale, torch.Tensor)
+        and w_fp8.ndim == 2
+        and w_scale.ndim in (1, 2)
+    ):
+        bias = getattr(lm_head, "bias", None)
+        return w_fp8, w_scale, bias if isinstance(bias, torch.Tensor) else None
+
+    w_fp8 = getattr(lm_head, "w_fp8", None)
+    w_scale = getattr(lm_head, "w_scale", None)
+    if (
+        isinstance(w_fp8, torch.Tensor)
+        and isinstance(w_scale, torch.Tensor)
+        and w_fp8.ndim == 2
+        and w_scale.ndim in (1, 2)
+    ):
+        bias = getattr(lm_head, "bias", None)
+        return w_fp8, w_scale, bias if isinstance(bias, torch.Tensor) else None
+
+    return None
+
+
 def _apply_lm_head(lm_head: Any, hidden: torch.Tensor) -> torch.Tensor:
+    if _extract_fp8_lm_head(lm_head) is not None:
+        return _apply_lm_head_valid(lm_head, hidden)
     if isinstance(lm_head, torch.Tensor):
         h = hidden.to(device=lm_head.device, dtype=lm_head.dtype)
         return F.linear(h, lm_head)
@@ -873,6 +1020,106 @@ def _apply_lm_head(lm_head: Any, hidden: torch.Tensor) -> torch.Tensor:
     return lm_head(hidden)
 
 
+def _bf16_linear_fast(
+    h: torch.Tensor,
+    w: torch.Tensor,
+    b: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Use fused CUDA BF16 GEMV for small M (1..8); fall back to F.linear otherwise."""
+    if (
+        h.is_cuda
+        and w.is_cuda
+        and h.dtype == torch.bfloat16
+        and w.dtype == torch.bfloat16
+        and h.ndim in (2, 3)
+    ):
+        m_rows = int(h.shape[0]) if h.ndim == 2 else int(h.shape[0] * h.shape[1])
+        if 1 <= m_rows <= 8:
+            try:
+                from .cuda_ext._ops_inkling import (
+                    has_inkling_engine_ops,
+                    inkling_bf16_gemv_fused,
+                )
+            except Exception:
+                has_inkling_engine_ops = None
+                inkling_bf16_gemv_fused = None
+            if (
+                has_inkling_engine_ops is not None
+                and inkling_bf16_gemv_fused is not None
+                and has_inkling_engine_ops()
+            ):
+                h_2d = h.reshape(m_rows, int(h.shape[-1]))
+                out_2d = inkling_bf16_gemv_fused(h_2d, w, bias=b)
+                return out_2d.view(*h.shape[:-1], int(w.shape[0]))
+    return F.linear(h, w, b)
+
+
+def _fp8_linear_fast(
+    h: torch.Tensor,
+    w_fp8: torch.Tensor,
+    w_scale: torch.Tensor,
+    b: torch.Tensor | None = None,
+    *,
+    dense_fallback_w: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Apply per-row FP8 linear via inkling_fp8_gemv_fused with graceful fallback."""
+    h_dev = h if h.device == w_fp8.device else h.to(device=w_fp8.device)
+    scale_1d = w_scale.reshape(-1)
+    if scale_1d.device != h_dev.device:
+        scale_1d = scale_1d.to(device=h_dev.device)
+
+    try:
+        from .cuda_ext import _ops_inkling as _ops_mod
+
+        fp8_gemv_fn = getattr(_ops_mod, "inkling_fp8_gemv_fused", None)
+        has_ops_fn = getattr(_ops_mod, "has_inkling_engine_ops", None)
+    except Exception:
+        fp8_gemv_fn = None
+        has_ops_fn = None
+
+    if callable(fp8_gemv_fn):
+        allow_call = (
+            (not h_dev.is_cuda)
+            or (dense_fallback_w is None)
+            or (not callable(has_ops_fn))
+            or bool(has_ops_fn())
+        )
+        if allow_call:
+            h_2d = h_dev.reshape(-1, int(h_dev.shape[-1]))
+            try:
+                if b is not None:
+                    out_2d = fp8_gemv_fn(h_2d, w_fp8, scale_1d, bias=b)
+                else:
+                    out_2d = fp8_gemv_fn(h_2d, w_fp8, scale_1d)
+                return out_2d.view(*h_dev.shape[:-1], int(w_fp8.shape[0]))
+            except TypeError:
+                try:
+                    out_2d = fp8_gemv_fn(h_2d, w_fp8, scale_1d)
+                    out = out_2d.view(*h_dev.shape[:-1], int(w_fp8.shape[0]))
+                    if b is not None:
+                        out = out + b.to(device=out.device, dtype=out.dtype)
+                    return out
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+    if dense_fallback_w is not None and h_dev.is_cuda and dense_fallback_w.is_cuda:
+        h_dense = (
+            h_dev
+            if h_dev.dtype == dense_fallback_w.dtype
+            else h_dev.to(dtype=dense_fallback_w.dtype)
+        )
+        return _bf16_linear_fast(h_dense, dense_fallback_w, b)
+
+    w_raw = w_fp8.view(torch.float8_e4m3fn) if w_fp8.dtype == torch.uint8 else w_fp8
+    w_f = w_raw.to(dtype=h_dev.dtype)
+    out = F.linear(h_dev, w_f).float() * scale_1d.float()
+    if b is not None:
+        out = out + b.to(device=h_dev.device, dtype=torch.float32)
+    return out.to(dtype=h_dev.dtype)
+
+
 def _apply_lm_head_valid(
     lm_head: Any,
     hidden: torch.Tensor,
@@ -881,14 +1128,41 @@ def _apply_lm_head_valid(
     out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Apply shared LM head with zero-copy leading vocab slice when valid_vocab_size < padded."""
-    if isinstance(lm_head, torch.Tensor):
+    fp8_info = _extract_fp8_lm_head(lm_head)
+    if fp8_info is not None:
+        w_fp8_full, w_scale_full, b_full = fp8_info
+        dense_w_full = _extract_weight_tensor(lm_head)
+        n_full = int(w_fp8_full.shape[0])
+        slice_after = False
+        if valid_vocab_size is not None and valid_vocab_size < n_full:
+            pad_v = ((int(valid_vocab_size) + 15) // 16) * 16
+            if pad_v <= n_full and (b_full is None or int(b_full.shape[0]) >= pad_v):
+                w_fp8 = w_fp8_full[:pad_v]
+                w_scale = w_scale_full[:pad_v]
+                b = None if b_full is None else b_full[:pad_v]
+                dense_w = None if dense_w_full is None else dense_w_full[:pad_v]
+                slice_after = pad_v != int(valid_vocab_size)
+            else:
+                w_fp8 = w_fp8_full[:valid_vocab_size]
+                w_scale = w_scale_full[:valid_vocab_size]
+                b = None if b_full is None else b_full[:valid_vocab_size]
+                dense_w = None if dense_w_full is None else dense_w_full[:valid_vocab_size]
+        else:
+            w_fp8 = w_fp8_full
+            w_scale = w_scale_full
+            b = b_full
+            dense_w = dense_w_full
+        out = _fp8_linear_fast(hidden, w_fp8, w_scale, b, dense_fallback_w=dense_w)
+        if slice_after and valid_vocab_size is not None:
+            out = out[..., :valid_vocab_size]
+    elif isinstance(lm_head, torch.Tensor):
         w = (
             lm_head[:valid_vocab_size]
             if (valid_vocab_size is not None and valid_vocab_size < int(lm_head.shape[0]))
             else lm_head
         )
         h = hidden if (hidden.device == w.device and hidden.dtype == w.dtype) else hidden.to(device=w.device, dtype=w.dtype)
-        out = F.linear(h, w)
+        out = _bf16_linear_fast(h, w)
     elif isinstance(lm_head, nn.Linear):
         w_full = lm_head.weight
         b_full = lm_head.bias
@@ -899,7 +1173,7 @@ def _apply_lm_head_valid(
             w = w_full
             b = b_full
         h = hidden if (hidden.device == w.device and hidden.dtype == w.dtype) else hidden.to(device=w.device, dtype=w.dtype)
-        out = F.linear(h, w, b)
+        out = _bf16_linear_fast(h, w, b)
     else:
         out = lm_head(hidden)
         if valid_vocab_size is not None and valid_vocab_size < int(out.shape[-1]):
@@ -939,14 +1213,24 @@ def _sample_from_logits(
         filtered = filtered / filtered.sum(dim=-1, keepdim=True).clamp_min(1e-12)
         probs = torch.zeros_like(scaled)
         probs.scatter_(-1, sorted_idx, filtered)
-    else:
-        probs = torch.softmax(scaled, dim=-1)
+        if rng is not None and probs.device.type != rng.device.type:
+            sampled_cpu = torch.multinomial(probs.detach().cpu(), num_samples=1, generator=rng)
+            tokens = sampled_cpu.squeeze(-1).to(device=probs.device)
+        else:
+            tokens = torch.multinomial(probs, num_samples=1, generator=rng).squeeze(-1)
+        return tokens, probs
 
-    if rng is not None and probs.device.type != rng.device.type:
-        sampled_cpu = torch.multinomial(probs.detach().cpu(), num_samples=1, generator=rng)
-        tokens = sampled_cpu.squeeze(-1).to(device=probs.device)
+    probs = torch.softmax(scaled, dim=-1)
+    if rng is not None and scaled.device.type != rng.device.type:
+        exp_noise = (
+            torch.empty(scaled.shape, dtype=torch.float32, device=rng.device)
+            .exponential_(1.0, generator=rng)
+            .to(device=scaled.device)
+        )
     else:
-        tokens = torch.multinomial(probs, num_samples=1, generator=rng).squeeze(-1)
+        exp_noise = torch.empty_like(scaled).exponential_(1.0, generator=rng)
+    exp_noise.clamp_min_(1e-12).log_()
+    tokens = torch.argmax(scaled - exp_noise, dim=-1)
     return tokens, probs
 
 
@@ -956,17 +1240,19 @@ def _sample_from_logits_gpu(
     temperature: float = 0.0,
     top_p: float = 1.0,
     rng: torch.Generator | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Zero-host-sync device-resident sampling from [B, V] logits."""
-    logits_f = torch.nan_to_num(
-        logits.float(),
-        nan=float("-inf"),
-        posinf=float("inf"),
-        neginf=float("-inf"),
-    )
+    return_probs: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Zero-host-sync device-resident sampling from [B, V] logits.
+
+    Uses exact Gumbel-max sampling when ``top_p >= 1.0`` (mathematically identical to
+    multinomial(softmax(logits / T)) without slow multinomial over V=200k or fallback
+    allocations) and skips softmax entirely when ``return_probs=False``.
+    """
+    logits_f = logits.to(dtype=torch.float32, copy=True)
+    logits_f.nan_to_num_(nan=0.0, posinf=30.0, neginf=-30.0)
     if temperature <= 0.0:
-        probs = torch.softmax(logits_f, dim=-1)
         tokens = torch.argmax(logits_f, dim=-1)
+        probs = torch.softmax(logits_f, dim=-1) if return_probs else None
         return tokens, probs
 
     if rng is not None and logits_f.device.type != rng.device.type:
@@ -975,22 +1261,128 @@ def _sample_from_logits_gpu(
             "for zero-host-sync draft_block_gpu"
         )
 
-    scaled = logits_f / float(temperature)
+    temp = float(temperature)
+    if temp != 1.0:
+        logits_f.div_(temp)
+
     if 0.0 < float(top_p) < 1.0:
-        sorted_logits, sorted_idx = torch.sort(scaled, dim=-1, descending=True)
+        sorted_logits, sorted_idx = torch.sort(logits_f, dim=-1, descending=True)
         sorted_probs = torch.softmax(sorted_logits, dim=-1)
         cumprobs = torch.cumsum(sorted_probs, dim=-1)
         keep = (cumprobs - sorted_probs) < float(top_p)
         keep[:, 0] = True
         filtered = torch.where(keep, sorted_probs, torch.zeros_like(sorted_probs))
         filtered = filtered / filtered.sum(dim=-1, keepdim=True).clamp_min(1e-12)
-        probs = torch.zeros_like(scaled)
+        probs = torch.zeros_like(logits_f)
         probs.scatter_(-1, sorted_idx, filtered)
-    else:
-        probs = torch.softmax(scaled, dim=-1)
+        probs.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
+        probs.clamp_min_(0.0)
+        row_sum = probs.sum(dim=-1, keepdim=True)
+        valid_row = row_sum.squeeze(-1) > 0.0
+        probs.div_(row_sum.clamp_min(1e-12))
+        probs[:, 0] = torch.where(valid_row, probs[:, 0], torch.ones_like(probs[:, 0]))
+        tokens = torch.multinomial(probs, num_samples=1, generator=rng).squeeze(-1)
+        return tokens, (probs if return_probs else None)
 
-    tokens = torch.multinomial(probs, num_samples=1, generator=rng).squeeze(-1)
-    return tokens, probs
+    probs_out: torch.Tensor | None = None
+    if return_probs:
+        probs_out = torch.softmax(logits_f, dim=-1)
+        probs_out.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
+        probs_out.clamp_min_(0.0)
+        row_sum = probs_out.sum(dim=-1, keepdim=True)
+        valid_row = row_sum.squeeze(-1) > 0.0
+        probs_out.div_(row_sum.clamp_min(1e-12))
+        probs_out[:, 0] = torch.where(
+            valid_row, probs_out[:, 0], torch.ones_like(probs_out[:, 0])
+        )
+
+    exp_noise = torch.empty_like(logits_f).exponential_(1.0, generator=rng)
+    exp_noise.clamp_min_(1e-12).log_()
+    logits_f.sub_(exp_noise)
+    tokens = torch.argmax(logits_f, dim=-1)
+    return tokens, probs_out
+
+
+def _get_softcap_gumbel_sample_op() -> Any | None:
+    """Return the compiled CUDA mate_cuda_softcap_gumbel_sample op if available."""
+    try:
+        from .cuda_ext._build import _use_direct_ext, get_cuda_ext, is_available
+
+        if not (_use_direct_ext() and is_available()):
+            return None
+        ext = get_cuda_ext()
+        fn = getattr(ext, "mate_cuda_softcap_gumbel_sample", None)
+        return fn if callable(fn) else None
+    except Exception:
+        return None
+
+
+def _softcap_gumbel_sample(
+    logits_in: torch.Tensor,
+    *,
+    softcap: float,
+    temperature: float,
+    seed: int,
+    step_counter: torch.Tensor,
+    out_tokens: torch.Tensor,
+    out_softcapped_logits: torch.Tensor,
+    inv_temp_gpu: torch.Tensor | None = None,
+) -> bool:
+    """Fused 1-pass softcap + Gumbel-max sampler with clean PyTorch fallback.
+
+    Writes softcapped logits into ``out_softcapped_logits`` and sampled token IDs into
+    ``out_tokens`` in place, advancing ``step_counter`` by 1. Returns True when the
+    zero-allocation CUDA kernel was invoked and False on the PyTorch fallback path.
+    """
+    if logits_in.is_cuda and out_softcapped_logits.is_cuda and out_tokens.is_cuda:
+        fn = _get_softcap_gumbel_sample_op()
+        if fn is not None:
+            fn(
+                logits_in,
+                float(softcap),
+                float(temperature),
+                int(seed),
+                step_counter,
+                out_tokens,
+                out_softcapped_logits,
+                inv_temp_gpu,
+            )
+            return True
+
+    if softcap > 0.0:
+        cap = float(softcap)
+        step_f = logits_in.to(dtype=torch.float32, copy=True)
+        step_f.nan_to_num_(nan=0.0)
+        step_f.div_(cap).tanh_().mul_(cap)
+        out_softcapped_logits.copy_(step_f)
+    else:
+        out_softcapped_logits.copy_(logits_in)
+
+    scaled = out_softcapped_logits.to(dtype=torch.float32, copy=True)
+    scaled.nan_to_num_(nan=-1e30, posinf=1e30, neginf=-1e30)
+    if inv_temp_gpu is not None:
+        scaled.mul_(inv_temp_gpu.to(device=scaled.device, dtype=torch.float32).reshape(1, 1))
+    else:
+        temp = float(temperature)
+        if temp <= 0.0:
+            raise ValueError(f"temperature must be > 0, got {temperature}")
+        if temp != 1.0:
+            scaled.div_(temp)
+
+    gen: torch.Generator | None = None
+    if not scaled.is_cuda:
+        step_val = int(step_counter.reshape(-1)[0].item())
+        gen = torch.Generator(device=scaled.device)
+        mixed = (
+            int(seed) * 0x9E3779B97F4A7C15 + step_val * 0xBF58476D1CE4E5B9
+        ) & 0x7FFFFFFFFFFFFFFF
+        gen.manual_seed(mixed)
+    exp_noise = torch.empty_like(scaled).exponential_(1.0, generator=gen)
+    exp_noise.clamp_min_(1e-12).log_()
+    scaled.sub_(exp_noise)
+    out_tokens.copy_(torch.argmax(scaled, dim=-1))
+    step_counter.add_(1)
+    return False
 
 
 DEFAULT_DRAFT_GRAPH_BATCH_SIZES: tuple[int, ...] = (1, 8, 32, 48, 64)
@@ -1008,6 +1400,8 @@ class _StaticDraftBuffers:
     in_taps: torch.Tensor
     in_anchor_ids: torch.Tensor
     in_pos_t: torch.Tensor
+    in_inv_temp: torch.Tensor
+    in_step_counter: torch.Tensor
     work_pos_t: torch.Tensor
     draft_offsets: torch.Tensor
     ctx_slot_idx: torch.Tensor
@@ -1026,8 +1420,12 @@ class _StaticDraftBuffers:
     graph_greedy_with_tap: Any = None
     graph_backbone: Any = None
     graph_backbone_with_tap: Any = None
+    graph_stochastic: Any = None
+    graph_stochastic_with_tap: Any = None
     captured_on_cuda: bool = False
     include_tap_ingest: bool = False
+    greedy_materialize_logits: bool = True
+    markov_shortlist_k: int = 0
 
 
 class InklingMtpDrafter(nn.Module):
@@ -1038,13 +1436,17 @@ class InklingMtpDrafter(nn.Module):
         config: InklingMtpConfig,
         *,
         embed_weight: torch.Tensor | nn.Embedding,
-        lm_head: torch.Tensor | nn.Module,
+        lm_head: torch.Tensor | nn.Module | tuple[torch.Tensor, torch.Tensor],
         embed_norm: nn.Module | torch.Tensor | bool | None = None,
         device: torch.device | str | None = None,
         dtype: torch.dtype | None = None,
+        markov_shortlist_k: int | None = None,
     ) -> None:
         super().__init__()
         self.config = config
+        self.markov_shortlist_k: int = int(
+            config.markov_shortlist_k if markov_shortlist_k is None else markov_shortlist_k
+        )
         resolved_device = (
             torch.device(device)
             if device is not None
@@ -1163,14 +1565,57 @@ class InklingMtpDrafter(nn.Module):
     def dtype(self) -> torch.dtype:
         return self.mask_embed.dtype
 
+    def _resolve_markov_shortlist_k(
+        self,
+        batch_size: int,
+        *,
+        write_logits: bool,
+        explicit_k: int | None = None,
+    ) -> int:
+        """Resolve effective top-S Markov shortlist size (0 disables shortlist)."""
+        if write_logits:
+            return 0
+        valid_v = self.config.vocab_size
+        cfg_k = int(self.markov_shortlist_k if explicit_k is None else explicit_k)
+        if cfg_k < 0:
+            return 0
+        if cfg_k > 0:
+            return cfg_k if cfg_k < valid_v else 0
+        if self.device.type == "cuda" and valid_v > 16384:
+            auto_k = 4096 if batch_size <= 8 else 2048
+            return auto_k if auto_k < valid_v else 0
+        return 0
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "_shared_lm_head":
+            old = self.__dict__.get("_shared_lm_head", None)
+            object.__setattr__(self, "_shared_lm_head", value)
+            if old is not value and "_draft_graphs" in self.__dict__:
+                self._draft_graphs.clear()
+            return
+        super().__setattr__(name, value)
+
     @torch.no_grad()
-    def refresh_derived_weights(self) -> None:
-        """Recompute softmax fuse_alpha and fold markov_head.hidden_out into lm_head."""
-        self.fuse_alpha.copy_(torch.softmax(self.fuse_weight.float(), dim=-1))
-        self.markov_head.refresh_rnn_bias()
+    def _fold_shared_lm_head(self) -> None:
+        if "_draft_graphs" in self.__dict__ and self._draft_graphs:
+            self._draft_graphs.clear()
         lm_w = _extract_weight_tensor(self._shared_lm_head)
         if lm_w is not None:
             self.markov_head.fold_lm_head(lm_w)
+            return
+        fp8_info = _extract_fp8_lm_head(self._shared_lm_head)
+        if fp8_info is not None:
+            w_fp8, w_scale, _ = fp8_info
+            self.markov_head.fold_lm_head_fp8(w_fp8, w_scale, out_dtype=self.dtype)
+
+    @torch.no_grad()
+    def refresh_derived_weights(self) -> None:
+        """Recompute softmax fuse_alpha and fold markov_head.hidden_out into lm_head."""
+        if "_draft_graphs" in self.__dict__:
+            self._draft_graphs.clear()
+        self.fuse_alpha.copy_(torch.softmax(self.fuse_weight.float(), dim=-1))
+        self.markov_head.refresh_rnn_bias()
+        self._fold_shared_lm_head()
 
     @torch.no_grad()
     def load_mtp_state_dict(self, state_dict: Mapping[str, torch.Tensor]) -> None:
@@ -1244,7 +1689,7 @@ class InklingMtpDrafter(nn.Module):
         path: str | Path,
         *,
         embed_weight: torch.Tensor | nn.Embedding,
-        lm_head: torch.Tensor | nn.Module,
+        lm_head: torch.Tensor | nn.Module | tuple[torch.Tensor, torch.Tensor],
         device: torch.device | str | None = None,
         dtype: torch.dtype | None = None,
         rms_norm_eps: float = 1e-6,
@@ -1257,6 +1702,7 @@ class InklingMtpDrafter(nn.Module):
         block_size: int = 8,
         target_layer_ids: Sequence[int] | None = None,
         quantize_4bit: bool = False,
+        markov_shortlist_k: int = 0,
     ) -> InklingMtpDrafter:
         """Load pretrained Inkling-2-Mini mtp.safetensors (file path or checkpoint directory)."""
         p = Path(path)
@@ -1313,6 +1759,7 @@ class InklingMtpDrafter(nn.Module):
                 text_meta.get("final_logit_softcapping", final_logit_softcapping)
             ),
             max_position_embeddings=int(mtp_meta.get("max_position_embeddings", 1048576)),
+            markov_shortlist_k=int(markov_shortlist_k),
         )
 
         if dtype is None:
@@ -1324,6 +1771,7 @@ class InklingMtpDrafter(nn.Module):
             embed_norm=embed_norm,
             device=device,
             dtype=dtype,
+            markov_shortlist_k=int(markov_shortlist_k),
         )
         drafter.load_mtp_state_dict(state_dict)
         if quantize_4bit:
@@ -1354,6 +1802,8 @@ class InklingMtpDrafter(nn.Module):
             self._static_seq_lens_pool.zero_()
         if self._gpu_seq_lens is not None:
             self._gpu_seq_lens.zero_()
+        for st in self._draft_graphs.values():
+            st.in_step_counter.zero_()
         self._ctx_len = 0
         self._ctx_len_dirty = False
 
@@ -1764,23 +2214,30 @@ class InklingMtpDrafter(nn.Module):
         n_kv = self.config.num_key_value_heads
         hd = self.config.head_dim
         hidden = self.config.hidden_size
-        idx_kv = pos_clamped.unsqueeze(1).unsqueeze(-1).expand(bsz, n_kv, t_new, hd)
+        chunk_t = max(1, 8192 // max(1, bsz)) if (bsz * t_new > 8192) else t_new
 
-        for i, layer in enumerate(self.layers):
-            assert isinstance(layer, InklingMtpLayer)
-            ctx_i = _mix_rmsnorm(targets, self.fuse_alpha[i], layer.dflare_norm_weight, layer.eps)
-            k_new, v_new = layer.self_attn.project_context_kv_static(ctx_i, pos_clamped, self.rope)
-            self._static_k_pool[i][:bsz].scatter_(2, idx_kv, k_new)
-            self._static_v_pool[i][:bsz].scatter_(2, idx_kv, v_new)
+        for t0 in range(0, t_new, chunk_t):
+            t1 = min(t_new, t0 + chunk_t)
+            tg_c = targets[:, t0:t1]
+            pc_c = pos_clamped[:, t0:t1]
+            tc = t1 - t0
+            idx_kv = pc_c.unsqueeze(1).unsqueeze(-1).expand(bsz, n_kv, tc, hd)
 
-        f_rnn_new = _mix_rmsnorm(
-            targets,
-            self.fuse_alpha[-1],
-            self.markov_head.dflare_norm_weight,
-            self.markov_head.eps,
-        )
-        idx_h = pos_clamped.unsqueeze(-1).expand(bsz, t_new, hidden)
-        self._static_f_rnn_pool[:bsz].scatter_(1, idx_h, f_rnn_new)
+            for i, layer in enumerate(self.layers):
+                assert isinstance(layer, InklingMtpLayer)
+                ctx_i = _mix_rmsnorm(tg_c, self.fuse_alpha[i], layer.dflare_norm_weight, layer.eps)
+                k_new, v_new = layer.self_attn.project_context_kv_static(ctx_i, pc_c, self.rope)
+                self._static_k_pool[i][:bsz].scatter_(2, idx_kv, k_new)
+                self._static_v_pool[i][:bsz].scatter_(2, idx_kv, v_new)
+
+            f_rnn_new = _mix_rmsnorm(
+                tg_c,
+                self.fuse_alpha[-1],
+                self.markov_head.dflare_norm_weight,
+                self.markov_head.eps,
+            )
+            idx_h = pc_c.unsqueeze(-1).expand(bsz, tc, hidden)
+            self._static_f_rnn_pool[:bsz].scatter_(1, idx_h, f_rnn_new)
 
         if positions_gpu is None:
             self._gpu_seq_lens.add_(t_new)
@@ -1864,6 +2321,8 @@ class InklingMtpDrafter(nn.Module):
         block_len: int,
         num_draft_tokens: int,
         include_tap_ingest: bool,
+        greedy_materialize_logits: bool = True,
+        markov_shortlist_k: int = 0,
     ) -> _StaticDraftBuffers:
         dev = self.device
         dt = self.dtype
@@ -1888,6 +2347,8 @@ class InklingMtpDrafter(nn.Module):
             in_taps=torch.zeros((batch_size, 1, self.config.num_taps, hidden), dtype=dt, device=dev),
             in_anchor_ids=torch.zeros((batch_size,), dtype=torch.long, device=dev),
             in_pos_t=torch.zeros((batch_size,), dtype=torch.long, device=dev),
+            in_inv_temp=torch.ones((1,), dtype=torch.float32, device=dev),
+            in_step_counter=torch.zeros((1,), dtype=torch.int64, device=dev),
             work_pos_t=torch.zeros((batch_size,), dtype=torch.long, device=dev),
             draft_offsets=torch.arange(block_len, dtype=torch.long, device=dev).unsqueeze(0),
             ctx_slot_idx=torch.arange(max_ctx, dtype=torch.long, device=dev).unsqueeze(0),
@@ -1898,11 +2359,13 @@ class InklingMtpDrafter(nn.Module):
             draft_pos_2d=torch.zeros((batch_size, block_len), dtype=torch.long, device=dev),
             markov_state=torch.zeros((batch_size, r), dtype=dt, device=dev),
             prev_tokens=torch.zeros((batch_size,), dtype=torch.long, device=dev),
-            buf_base_logits=torch.zeros((batch_size, num_draft_tokens, valid_v), dtype=dt, device=dev),
+            buf_base_logits=torch.zeros((num_draft_tokens, batch_size, valid_v), dtype=dt, device=dev),
             buf_static_ctx=torch.zeros((batch_size, num_draft_tokens, 3 * r), dtype=torch.float32, device=dev),
             out_draft_ids=torch.zeros((batch_size, num_draft_tokens), dtype=torch.long, device=dev),
             out_draft_logits=torch.zeros((batch_size, num_draft_tokens, valid_v), dtype=dt, device=dev),
             include_tap_ingest=bool(include_tap_ingest),
+            greedy_materialize_logits=bool(greedy_materialize_logits),
+            markov_shortlist_k=int(markov_shortlist_k),
         )
 
     def _execute_static_tap_ingest(self, state: _StaticDraftBuffers) -> None:
@@ -1990,9 +2453,11 @@ class InklingMtpDrafter(nn.Module):
 
         x = _rms_norm(x, self.norm_weight, self.config.rms_norm_eps)
         draft_hidden = x[:, 1 : 1 + k_steps, :]
+        # Store base logits as [K, B, V] so each step k has a contiguous [B, V] slice for in-place add.
+        draft_hidden_kb = draft_hidden.transpose(0, 1).contiguous()
         base_logits = _apply_lm_head_valid(
             self._shared_lm_head,
-            draft_hidden,
+            draft_hidden_kb,
             valid_vocab_size=valid_v,
             out_dtype=self.dtype,
         )
@@ -2006,8 +2471,13 @@ class InklingMtpDrafter(nn.Module):
         static_ctx = self.markov_head.compute_static_context(draft_hidden, f_rnn)
         state.buf_static_ctx.copy_(static_ctx)
 
-    def _execute_static_markov_greedy(self, state: _StaticDraftBuffers) -> None:
-        """Run K-step recurrent folded Markov head + softcap + greedy argmax into static outputs."""
+    def _execute_static_markov_greedy(
+        self,
+        state: _StaticDraftBuffers,
+        *,
+        materialize_logits: bool | None = None,
+    ) -> None:
+        """Run K-step recurrent folded Markov head + greedy argmax into static outputs."""
         state.markov_state.zero_()
         state.prev_tokens.copy_(state.in_anchor_ids)
 
@@ -2015,24 +2485,66 @@ class InklingMtpDrafter(nn.Module):
         prev_toks = state.prev_tokens
         valid_v = self.config.vocab_size
         softcap = self.config.final_logit_softcapping
+        write_logits = (
+            state.greedy_materialize_logits
+            if materialize_logits is None
+            else bool(materialize_logits)
+        )
+        shortlist_k = (
+            0
+            if write_logits
+            else (
+                state.markov_shortlist_k
+                if state.markov_shortlist_k > 0
+                else self._resolve_markov_shortlist_k(state.batch_size, write_logits=False)
+            )
+        )
+        if (
+            shortlist_k > 0
+            and shortlist_k < valid_v
+            and self.markov_head._fold_weight is not None
+            and self.markov_head._fold_bias is not None
+        ):
+            top_vals_all, top_idx_all = torch.topk(
+                state.buf_base_logits,
+                k=shortlist_k,
+                dim=-1,
+                sorted=False,
+            )
+            for k in range(state.num_draft_tokens):
+                cur_state, tok_k = self.markov_head.step_static_shortlist(
+                    cur_state,
+                    prev_toks,
+                    state.buf_static_ctx[:, k, :],
+                    top_vals_all[k],
+                    top_idx_all[k],
+                )
+                state.out_draft_ids[:, k].copy_(tok_k)
+                prev_toks = tok_k
+            return
 
         for k in range(state.num_draft_tokens):
-            cur_state, bias = self.markov_head.step_static(
+            cur_state, summed = self.markov_head.step_static(
                 cur_state,
                 prev_toks,
                 state.buf_static_ctx[:, k, :],
                 valid_vocab_size=valid_v,
                 lm_head_fallback=self._shared_lm_head,
+                base_logits_out=state.buf_base_logits[k],
             )
-            step_logits = _add_softcap(state.buf_base_logits[:, k, :], bias, softcap)
-            state.out_draft_logits[:, k, :].copy_(step_logits)
-            step_f = torch.nan_to_num(
-                step_logits.float(),
-                nan=float("-inf"),
-                posinf=float("inf"),
-                neginf=float("-inf"),
-            )
-            tok_k = torch.argmax(step_f, dim=-1)
+            if write_logits:
+                step_logits = _apply_softcap(summed, softcap)
+                state.out_draft_logits[:, k, :].copy_(step_logits)
+                step_f = torch.nan_to_num(
+                    step_logits.float(),
+                    nan=float("-inf"),
+                    posinf=float("inf"),
+                    neginf=float("-inf"),
+                )
+                tok_k = torch.argmax(step_f, dim=-1)
+            else:
+                # tanh(x / cap) * cap is strictly monotonic, so argmax over raw summed logits matches.
+                tok_k = torch.argmax(summed, dim=-1)
             state.out_draft_ids[:, k].copy_(tok_k)
             prev_toks = tok_k
 
@@ -2045,6 +2557,52 @@ class InklingMtpDrafter(nn.Module):
         """Full 3-layer parallel block forward + recurrent folded Markov head + greedy argmax."""
         self._execute_static_backbone(state, with_tap_ingest=with_tap_ingest)
         self._execute_static_markov_greedy(state)
+
+    def _execute_static_markov_stochastic_graphed(
+        self,
+        state: _StaticDraftBuffers,
+        *,
+        seed: int = 0,
+    ) -> None:
+        """Graph-safe K-step Markov head + fused 1-pass softcap/Gumbel-max sampling."""
+        state.markov_state.zero_()
+        state.prev_tokens.copy_(state.in_anchor_ids)
+
+        cur_state = state.markov_state
+        valid_v = self.config.vocab_size
+        softcap = float(self.config.final_logit_softcapping)
+
+        for k in range(state.num_draft_tokens):
+            cur_state, summed = self.markov_head.step_static(
+                cur_state,
+                state.prev_tokens,
+                state.buf_static_ctx[:, k, :],
+                valid_vocab_size=valid_v,
+                lm_head_fallback=self._shared_lm_head,
+                base_logits_out=state.buf_base_logits[k],
+            )
+            _softcap_gumbel_sample(
+                summed,
+                softcap=softcap,
+                temperature=1.0,
+                seed=seed,
+                step_counter=state.in_step_counter,
+                out_tokens=state.prev_tokens,
+                out_softcapped_logits=state.out_draft_logits[:, k, :],
+                inv_temp_gpu=state.in_inv_temp,
+            )
+            state.out_draft_ids[:, k].copy_(state.prev_tokens)
+
+    def _execute_static_stochastic(
+        self,
+        state: _StaticDraftBuffers,
+        *,
+        with_tap_ingest: bool = False,
+        seed: int = 0,
+    ) -> None:
+        """Full 3-layer parallel block forward + recurrent Markov head + fused stochastic sample."""
+        self._execute_static_backbone(state, with_tap_ingest=with_tap_ingest)
+        self._execute_static_markov_stochastic_graphed(state, seed=seed)
 
     def _execute_static_markov_stochastic(
         self,
@@ -2065,25 +2623,55 @@ class InklingMtpDrafter(nn.Module):
         valid_v = self.config.vocab_size
         softcap = self.config.final_logit_softcapping
         probs_list: list[torch.Tensor] | None = [] if return_probs else None
+        use_fused_gumbel = (
+            float(top_p) >= 1.0
+            and (not return_probs)
+            and (rng is None)
+            and state.out_draft_logits.is_cuda
+            and (_get_softcap_gumbel_sample_op() is not None)
+        )
 
         for k in range(num_steps):
-            cur_state, bias = self.markov_head.step_static(
+            cur_state, summed = self.markov_head.step_static(
                 cur_state,
                 prev_toks,
                 state.buf_static_ctx[:, k, :],
                 valid_vocab_size=valid_v,
                 lm_head_fallback=self._shared_lm_head,
+                base_logits_out=state.buf_base_logits[k],
             )
-            step_logits = _add_softcap(state.buf_base_logits[:, k, :], bias, softcap)
-            state.out_draft_logits[:, k, :].copy_(step_logits)
+            out_slot = state.out_draft_logits[:, k, :]
+            if use_fused_gumbel:
+                _softcap_gumbel_sample(
+                    summed,
+                    softcap=float(softcap),
+                    temperature=float(temperature),
+                    seed=0,
+                    step_counter=state.in_step_counter,
+                    out_tokens=state.prev_tokens,
+                    out_softcapped_logits=out_slot,
+                )
+                state.out_draft_ids[:, k].copy_(state.prev_tokens)
+                prev_toks = state.prev_tokens
+                continue
+
+            if softcap > 0.0:
+                cap = float(softcap)
+                step_f = summed.to(dtype=torch.float32, copy=True)
+                step_f.div_(cap).tanh_().mul_(cap)
+                out_slot.copy_(step_f)
+            else:
+                out_slot.copy_(summed)
             tok_k, prob_k = _sample_from_logits_gpu(
-                step_logits,
+                out_slot,
                 temperature=temperature,
                 top_p=top_p,
                 rng=rng,
+                return_probs=return_probs,
             )
             state.out_draft_ids[:, k].copy_(tok_k)
             if probs_list is not None:
+                assert prob_k is not None
                 probs_list.append(prob_k)
             prev_toks = tok_k
 
@@ -2094,17 +2682,26 @@ class InklingMtpDrafter(nn.Module):
     def _recapture_registered_graphs(self) -> None:
         """Re-bind all previously registered graphs after static KV pool growth."""
         specs = [
-            (st.batch_size, st.block_len, st.num_draft_tokens, st.include_tap_ingest)
+            (
+                st.batch_size,
+                st.block_len,
+                st.num_draft_tokens,
+                st.include_tap_ingest,
+                st.greedy_materialize_logits,
+                st.markov_shortlist_k,
+            )
             for st in self._draft_graphs.values()
         ]
         self._draft_graphs.clear()
-        for bsz, blk_len, k_draft, inc_tap in specs:
+        for bsz, blk_len, k_draft, inc_tap, mat_lg, sl_k in specs:
             self.capture_draft_graph(
                 batch_size=bsz,
                 block_len=blk_len,
                 max_ctx_len=self._static_pool_max_ctx,
                 num_draft_tokens=k_draft,
                 include_tap_ingest=inc_tap,
+                greedy_materialize_logits=mat_lg,
+                markov_shortlist_k=sl_k if sl_k > 0 else None,
             )
 
     @torch.no_grad()
@@ -2117,15 +2714,19 @@ class InklingMtpDrafter(nn.Module):
         num_draft_tokens: int | None = None,
         include_tap_ingest: bool = True,
         max_batch_size: int | None = None,
+        greedy_materialize_logits: bool | None = None,
+        markov_shortlist_k: int | None = None,
     ) -> _StaticDraftBuffers:
         """Pre-allocate static buffers and capture CUDA Graph(s) for parallel block drafting.
 
         On CUDA devices, captures:
         - ``graph_greedy``: 3-layer parallel block forward + folded Markov head + greedy argmax.
         - ``graph_backbone``: 3-layer parallel block forward + LM head + Markov static_ctx
-          (used by stochastic T=1.0 drafting).
-        - ``graph_greedy_with_tap`` / ``graph_backbone_with_tap`` (when ``include_tap_ingest``
-          is True): fuses 1-token hidden tap scatter into the same single CUDA Graph.
+          (used by top_p < 1.0 or explicit-rng stochastic drafting).
+        - ``graph_stochastic``: full 3-layer backbone + recurrent Markov head + fused 1-pass
+          softcap/Gumbel-max sampler (0 temp allocations for any T > 0, top_p = 1.0).
+        - ``*_with_tap`` variants (when ``include_tap_ingest`` is True): fuses 1-token hidden
+          tap scatter into the same single CUDA Graph.
 
         On CPU, allocates the exact same static buffers and validates the static execution path
         so CPU parity tests exercise the identical tensor math.
@@ -2153,20 +2754,31 @@ class InklingMtpDrafter(nn.Module):
         ):
             self.markov_head.refresh_rnn_bias()
         if self.markov_head._fold_weight is None:
-            lm_w = _extract_weight_tensor(self._shared_lm_head)
-            if lm_w is not None:
-                self.markov_head.fold_lm_head(lm_w)
+            self._fold_shared_lm_head()
 
         reallocated = self._ensure_static_pool(pool_b, resolved_max_ctx, blk_len)
         if reallocated and self._draft_graphs:
             # Capture existing graphs against the new pool before adding this key.
             self._recapture_registered_graphs()
 
+        is_cuda = self.device.type == "cuda" and torch.cuda.is_available()
+        resolved_greedy_logits = (
+            (not is_cuda)
+            if greedy_materialize_logits is None
+            else bool(greedy_materialize_logits)
+        )
+        resolved_shortlist_k = self._resolve_markov_shortlist_k(
+            bsz,
+            write_logits=resolved_greedy_logits,
+            explicit_k=markov_shortlist_k,
+        )
         state = self._allocate_static_draft_buffers(
             batch_size=bsz,
             block_len=blk_len,
             num_draft_tokens=k_draft,
             include_tap_ingest=include_tap_ingest,
+            greedy_materialize_logits=resolved_greedy_logits,
+            markov_shortlist_k=resolved_shortlist_k,
         )
 
         # Preserve any existing context slots and seq_lens during warmup/capture.
@@ -2182,20 +2794,27 @@ class InklingMtpDrafter(nn.Module):
             state.in_anchor_ids.zero_()
             state.in_taps.zero_()
             state.in_pos_t.fill_(1)
+            state.in_inv_temp.fill_(1.0)
+            state.in_step_counter.zero_()
 
-            if self.device.type == "cuda" and torch.cuda.is_available():
+            if is_cuda:
+                has_fused_stoch = _get_softcap_gumbel_sample_op() is not None
                 capture_stream = torch.cuda.Stream(device=self.device)
                 capture_stream.wait_stream(torch.cuda.current_stream(self.device))
                 with torch.cuda.stream(capture_stream):
-                    # Warmup greedy + backbone paths on capture stream.
+                    # Warmup greedy, backbone, and stochastic paths on capture stream.
                     for _ in range(2):
                         self._execute_static_greedy(state, with_tap_ingest=False)
                         self._execute_static_backbone(state, with_tap_ingest=False)
+                        if has_fused_stoch:
+                            self._execute_static_stochastic(state, with_tap_ingest=False)
                     if include_tap_ingest:
                         state.in_pos_t.fill_(last_slot)
                         for _ in range(2):
                             self._execute_static_greedy(state, with_tap_ingest=True)
                             self._execute_static_backbone(state, with_tap_ingest=True)
+                            if has_fused_stoch:
+                                self._execute_static_stochastic(state, with_tap_ingest=True)
                         state.in_pos_t.fill_(1)
 
                     g_greedy = torch.cuda.CUDAGraph()
@@ -2206,8 +2825,15 @@ class InklingMtpDrafter(nn.Module):
                     with torch.cuda.graph(g_backbone, stream=capture_stream):
                         self._execute_static_backbone(state, with_tap_ingest=False)
 
+                    g_stochastic = None
+                    if has_fused_stoch:
+                        g_stochastic = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(g_stochastic, stream=capture_stream):
+                            self._execute_static_stochastic(state, with_tap_ingest=False)
+
                     g_greedy_tap = None
                     g_backbone_tap = None
+                    g_stochastic_tap = None
                     if include_tap_ingest:
                         state.in_pos_t.fill_(last_slot)
                         g_greedy_tap = torch.cuda.CUDAGraph()
@@ -2218,11 +2844,19 @@ class InklingMtpDrafter(nn.Module):
                         with torch.cuda.graph(g_backbone_tap, stream=capture_stream):
                             self._execute_static_backbone(state, with_tap_ingest=True)
 
+                        if has_fused_stoch:
+                            g_stochastic_tap = torch.cuda.CUDAGraph()
+                            with torch.cuda.graph(g_stochastic_tap, stream=capture_stream):
+                                self._execute_static_stochastic(state, with_tap_ingest=True)
+
                 torch.cuda.current_stream(self.device).wait_stream(capture_stream)
+                state.in_step_counter.zero_()
                 state.graph_greedy = g_greedy
                 state.graph_backbone = g_backbone
                 state.graph_greedy_with_tap = g_greedy_tap
                 state.graph_backbone_with_tap = g_backbone_tap
+                state.graph_stochastic = g_stochastic
+                state.graph_stochastic_with_tap = g_stochastic_tap
                 state.captured_on_cuda = True
             else:
                 # Dry-run static execution on CPU to validate all static buffer shapes.
@@ -2247,6 +2881,8 @@ class InklingMtpDrafter(nn.Module):
         max_ctx_len: int | None = None,
         num_draft_tokens: int | None = None,
         include_tap_ingest: bool = True,
+        greedy_materialize_logits: bool | None = None,
+        markov_shortlist_k: int | None = None,
     ) -> dict[int, _StaticDraftBuffers]:
         """Pre-allocate one shared static KV pool and capture one CUDA Graph per batch size."""
         bsz_list = [max(1, int(b)) for b in batch_sizes]
@@ -2262,6 +2898,8 @@ class InklingMtpDrafter(nn.Module):
                 num_draft_tokens=num_draft_tokens,
                 include_tap_ingest=include_tap_ingest,
                 max_batch_size=max_b,
+                greedy_materialize_logits=greedy_materialize_logits,
+                markov_shortlist_k=markov_shortlist_k,
             )
         return out
 
@@ -2295,6 +2933,7 @@ class InklingMtpDrafter(nn.Module):
         top_p: float = 1.0,
         rng: torch.Generator | None = None,
         return_probs: bool = False,
+        return_logits: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Zero-host-sync static-buffer / CUDA-Graph parallel block drafting.
 
@@ -2350,14 +2989,20 @@ class InklingMtpDrafter(nn.Module):
             ):
                 self.markov_head.refresh_rnn_bias()
             if self.markov_head._fold_weight is None:
-                lm_w = _extract_weight_tensor(self._shared_lm_head)
-                if lm_w is not None:
-                    self.markov_head.fold_lm_head(lm_w)
+                self._fold_shared_lm_head()
+            is_cuda = self.device.type == "cuda" and torch.cuda.is_available()
+            resolved_greedy_logits = not is_cuda
+            resolved_shortlist_k = self._resolve_markov_shortlist_k(
+                bsz,
+                write_logits=resolved_greedy_logits,
+            )
             state = self._allocate_static_draft_buffers(
                 batch_size=bsz,
                 block_len=blk_len,
                 num_draft_tokens=max(k_draft, blk_len - 1),
                 include_tap_ingest=True,
+                greedy_materialize_logits=resolved_greedy_logits,
+                markov_shortlist_k=resolved_shortlist_k,
             )
             self._draft_graphs[(bsz, blk_len, state.num_draft_tokens)] = state
 
@@ -2429,30 +3074,62 @@ class InklingMtpDrafter(nn.Module):
 
         temp = float(temperature)
         if temp <= 0.0:
-            if use_tap_ingest:
-                if state.graph_greedy_with_tap is not None:
-                    state.graph_greedy_with_tap.replay()
+            need_logits = bool(return_probs) or (
+                state.greedy_materialize_logits
+                if return_logits is None
+                else bool(return_logits)
+            )
+            if need_logits == state.greedy_materialize_logits:
+                if use_tap_ingest:
+                    if state.graph_greedy_with_tap is not None:
+                        state.graph_greedy_with_tap.replay()
+                    else:
+                        self._execute_static_greedy(state, with_tap_ingest=True)
                 else:
-                    self._execute_static_greedy(state, with_tap_ingest=True)
+                    if state.graph_greedy is not None:
+                        state.graph_greedy.replay()
+                    else:
+                        self._execute_static_greedy(state, with_tap_ingest=False)
             else:
-                if state.graph_greedy is not None:
-                    state.graph_greedy.replay()
+                if use_tap_ingest:
+                    if state.graph_backbone_with_tap is not None:
+                        state.graph_backbone_with_tap.replay()
+                    else:
+                        self._execute_static_backbone(state, with_tap_ingest=True)
                 else:
-                    self._execute_static_greedy(state, with_tap_ingest=False)
+                    if state.graph_backbone is not None:
+                        state.graph_backbone.replay()
+                    else:
+                        self._execute_static_backbone(state, with_tap_ingest=False)
+                self._execute_static_markov_greedy(state, materialize_logits=need_logits)
 
             out_ids = state.out_draft_ids[:, :k_draft]
             out_logits = state.out_draft_logits[:, :k_draft, :]
             if return_probs:
                 logits_f = torch.nan_to_num(
                     out_logits.float(),
-                    nan=float("-inf"),
-                    posinf=float("inf"),
-                    neginf=float("-inf"),
+                    nan=0.0,
+                    posinf=30.0,
+                    neginf=-30.0,
                 )
                 return out_ids, torch.softmax(logits_f, dim=-1)
             return out_ids, out_logits
 
-        # Stochastic T > 0.0: replay captured 3-layer backbone graph + zero-sync Markov sampling.
+        # Stochastic T > 0.0: replay single captured stochastic graph when top_p=1.0,
+        # not return_probs, rng is None, and full captured width matches.
+        if (
+            float(top_p) >= 1.0
+            and (not return_probs)
+            and (rng is None)
+            and (k_draft == state.num_draft_tokens)
+        ):
+            stoch_graph = state.graph_stochastic_with_tap if use_tap_ingest else state.graph_stochastic
+            if stoch_graph is not None:
+                state.in_inv_temp.fill_(1.0 / temp)
+                stoch_graph.replay()
+                return state.out_draft_ids[:, :k_draft], state.out_draft_logits[:, :k_draft, :]
+
+        # Fallback: replay captured 3-layer backbone graph + zero-sync Markov sampling.
         if use_tap_ingest:
             if state.graph_backbone_with_tap is not None:
                 state.graph_backbone_with_tap.replay()

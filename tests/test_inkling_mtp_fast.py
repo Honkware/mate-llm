@@ -19,6 +19,8 @@ from mate.inkling_mtp import (
     InklingMtpMarkovHead,
     InklingMtpSpeculatorAdapter,
     _NeoXRoPECache,
+    _apply_lm_head_valid,
+    _fp8_linear_fast,
     _sample_from_logits_gpu,
 )
 
@@ -157,6 +159,9 @@ def test_zero_host_sync_ast_and_runtime_hot_path(
         InklingMtpAttention.forward_static,
         InklingMtpLayer.forward_static,
         InklingMtpMarkovHead.step_static,
+        InklingMtpMarkovHead.step_static_shortlist,
+        _fp8_linear_fast,
+        _apply_lm_head_valid,
         _sample_from_logits_gpu,
         InklingMtpDrafter.crop_gpu,
         InklingMtpDrafter.reset_gpu,
@@ -545,4 +550,358 @@ def test_cuda_graph_replay_dispatch_and_bf16_parity(tmp_path: Path) -> None:
     assert torch.isfinite(fq_lg).all()
     assert torch.equal(fq_ids, eq_ids)
     assert float((fq_lg.float() - eq_lg.float()).abs().max().item()) < 5e-2
+
+
+def test_sample_from_logits_gpu_nan_and_inf_safe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_sample_from_logits_gpu handles all-NaN, +inf, and -inf rows cleanly at T=1.0 without host sync."""
+    vocab = 32
+    logits = torch.zeros((6, vocab), dtype=torch.bfloat16)
+    logits[0].fill_(float("nan"))
+    logits[1].fill_(float("-inf"))
+    logits[2].fill_(float("inf"))
+    logits[3, 5] = float("inf")
+    logits[3, 7] = float("nan")
+    logits[4, :] = torch.linspace(-4.0, 4.0, vocab, dtype=torch.bfloat16)
+    logits[5, 0] = float("nan")
+    logits[5, 1] = float("-inf")
+    logits[5, 2] = float("inf")
+
+    for top_p in (1.0, 0.9):
+        rng = torch.Generator().manual_seed(91)
+        with monkeypatch.context() as mp:
+            with _forbid_host_sync(mp):
+                toks, probs = _sample_from_logits_gpu(logits, temperature=1.0, top_p=top_p, rng=rng)
+        assert tuple(toks.shape) == (6,)
+        assert tuple(probs.shape) == (6, vocab)
+        assert torch.isfinite(probs).all()
+        assert bool((probs >= 0.0).all().item())
+        assert torch.allclose(probs.sum(dim=-1), torch.ones(6, dtype=probs.dtype), atol=1e-5)
+        assert bool(((toks >= 0) & (toks < vocab)).all().item())
+
+
+def test_greedy_skip_logits_matches_eager_tokens(tmp_path: Path) -> None:
+    """Greedy drafting with return_logits=False matches eager greedy tokens without softcap work."""
+    d_eager, d_fast = _make_drafter_pair(
+        tmp_path, sliding_window_size=6, dtype=torch.bfloat16, seed=919
+    )
+    d_fast.capture_draft_graph(
+        batch_size=4,
+        block_len=8,
+        max_ctx_len=32,
+        greedy_materialize_logits=False,
+    )
+    g = torch.Generator().manual_seed(920)
+    h = d_eager.config.hidden_size
+    v = d_eager.config.vocab_size
+    prefix = torch.randn((4, 8, 4, h), generator=g).to(torch.bfloat16)
+    anchors = torch.randint(0, v, (4,), generator=g, dtype=torch.long)
+
+    d_eager.append_context(prefix)
+    eager_ids, _ = d_eager.draft_block(anchors, None, num_draft_tokens=7, temperature=0.0)
+
+    d_fast.append_context_gpu(prefix)
+    fast_ids, _ = d_fast.draft_block_gpu(
+        anchors, None, num_draft_tokens=7, temperature=0.0, return_logits=False
+    )
+    assert torch.equal(fast_ids, eager_ids)
+
+
+def test_markov_shortlist_agreement_and_zero_host_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Markov top-S shortlist agrees >= 99% with full-vocab greedy drafting and has zero host sync."""
+    vocab_size = 512
+    padded_vocab_size = 544
+    hidden_size = 64
+    sd = _build_synthetic_mtp_state_dict(
+        hidden_size=hidden_size,
+        num_layers=3,
+        num_heads=4,
+        num_kv_heads=2,
+        head_dim=16,
+        intermediate_size=128,
+        padded_vocab_size=padded_vocab_size,
+        markov_rank=16,
+        dtype=torch.float32,
+        seed=1337,
+    )
+    # Match real DSpark scale where base lm_head dominates and Markov head provides a residual delta.
+    sd["markov_head.hidden_out.weight"] = sd["markov_head.hidden_out.weight"] * 0.2
+    sd["markov_head.hidden_out.bias"] = sd["markov_head.hidden_out.bias"] * 0.2
+    mtp_path = tmp_path / "mtp_shortlist.safetensors"
+    safetensors_save_file(sd, str(mtp_path))
+
+    g = torch.Generator().manual_seed(1440)
+    embed_w = torch.randn((padded_vocab_size, hidden_size), generator=g) * 0.3
+    lm_head_w = torch.randn((padded_vocab_size, hidden_size), generator=g) * 0.6
+
+    d_full = InklingMtpDrafter.from_safetensors(
+        mtp_path,
+        embed_weight=embed_w,
+        lm_head=lm_head_w,
+        device="cpu",
+        dtype=torch.float32,
+        vocab_size=vocab_size,
+        sliding_window_size=6,
+        markov_shortlist_k=-1,
+    )
+    d_short = InklingMtpDrafter.from_safetensors(
+        mtp_path,
+        embed_weight=embed_w,
+        lm_head=lm_head_w,
+        device="cpu",
+        dtype=torch.float32,
+        vocab_size=vocab_size,
+        sliding_window_size=6,
+        markov_shortlist_k=64,
+    )
+
+    assert d_full._resolve_markov_shortlist_k(1, write_logits=False) == 0
+    assert d_short._resolve_markov_shortlist_k(1, write_logits=False) == 64
+    assert d_short._resolve_markov_shortlist_k(1, write_logits=True) == 0
+
+    for bsz in (1, 4):
+        d_full.capture_draft_graph(
+            batch_size=bsz,
+            block_len=8,
+            max_ctx_len=32,
+            greedy_materialize_logits=False,
+        )
+        st_short = d_short.capture_draft_graph(
+            batch_size=bsz,
+            block_len=8,
+            max_ctx_len=32,
+            greedy_materialize_logits=False,
+        )
+        assert st_short.markov_shortlist_k == 64
+
+    shortlist_calls = 0
+    orig_step = d_short.markov_head.step_static_shortlist
+
+    def _spy_step(*args, **kwargs):
+        nonlocal shortlist_calls
+        shortlist_calls += 1
+        return orig_step(*args, **kwargs)
+
+    monkeypatch.setattr(d_short.markov_head, "step_static_shortlist", _spy_step)
+
+    total_tokens = 0
+    matched_tokens = 0
+    for trial in range(25):
+        bsz = 1 if (trial % 2 == 0) else 4
+        prefix = torch.randn((bsz, 6, 4, hidden_size), generator=g)
+        anchors = torch.randint(0, vocab_size, (bsz,), generator=g, dtype=torch.long)
+
+        d_full.reset()
+        d_short.reset()
+        d_full.append_context_gpu(prefix)
+        d_short.append_context_gpu(prefix)
+
+        full_ids, _ = d_full.draft_block_gpu(
+            anchors, None, num_draft_tokens=7, temperature=0.0, return_logits=False
+        )
+        full_ids = full_ids.clone()
+
+        with monkeypatch.context() as mp:
+            with _forbid_host_sync(mp):
+                short_ids, _ = d_short.draft_block_gpu(
+                    anchors, None, num_draft_tokens=7, temperature=0.0, return_logits=False
+                )
+        short_ids = short_ids.clone()
+        total_tokens += int(full_ids.numel())
+        matched_tokens += int((short_ids == full_ids).sum().item())
+
+    agreement = matched_tokens / float(total_tokens)
+    assert shortlist_calls == 25 * 7
+    assert agreement >= 0.99, f"Expected shortlist agreement >= 0.99, got {agreement:.4f}"
+
+    # Requesting exact logits (return_logits=True) must bypass shortlist and match full logits.
+    before_calls = shortlist_calls
+    exact_ids, exact_logits = d_short.draft_block_gpu(
+        anchors, None, num_draft_tokens=7, temperature=0.0, return_logits=True
+    )
+    ref_ids, ref_logits = d_full.draft_block_gpu(
+        anchors, None, num_draft_tokens=7, temperature=0.0, return_logits=True
+    )
+    assert shortlist_calls == before_calls
+    assert torch.equal(exact_ids, ref_ids)
+    assert float((exact_logits - ref_logits).abs().max().item()) < 1e-4
+
+
+def test_gumbel_max_exact_distribution_and_zero_nan_stability(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gumbel-max sampling at top_p=1.0 matches exact softmax distribution and handles NaN/Inf cleanly."""
+    base_logits = torch.tensor(
+        [2.4, 1.8, 1.2, 0.7, 0.2, -0.1, -0.5, -0.9, -1.4, -2.0, -2.6, -3.2],
+        dtype=torch.float32,
+    )
+    vocab = int(base_logits.shape[0])
+    n_samples = 40000
+
+    for temp in (0.7, 1.0, 1.5):
+        rng = torch.Generator().manual_seed(int(temp * 1000))
+        batch_logits = base_logits.unsqueeze(0).expand(n_samples, vocab).contiguous()
+        saved_copy = batch_logits.clone()
+        with monkeypatch.context() as mp:
+            with _forbid_host_sync(mp):
+                toks, probs = _sample_from_logits_gpu(
+                    batch_logits,
+                    temperature=temp,
+                    top_p=1.0,
+                    rng=rng,
+                    return_probs=False,
+                )
+        assert probs is None
+        assert torch.equal(batch_logits, saved_copy), "Caller fp32 logits must not be mutated"
+        assert tuple(toks.shape) == (n_samples,)
+        counts = torch.bincount(toks, minlength=vocab).float()
+        emp = counts / float(n_samples)
+        expected = torch.softmax(base_logits / temp, dim=-1)
+        max_err = float((emp - expected).abs().max().item())
+        tv_dist = float(0.5 * (emp - expected).abs().sum().item())
+        assert max_err < 0.01, f"T={temp}: max_err={max_err:.5f}"
+        assert tv_dist < 0.015, f"T={temp}: tv_dist={tv_dist:.5f}"
+
+    # Verify NaN/+Inf/-Inf/extreme values across both float32 and bfloat16 with return_probs=False/True.
+    for dt in (torch.float32, torch.bfloat16):
+        bad = torch.zeros((6, 24), dtype=dt)
+        bad[0].fill_(float("nan"))
+        bad[1].fill_(float("-inf"))
+        bad[2].fill_(float("inf"))
+        bad[3, 4] = float("inf")
+        bad[3, 9] = float("nan")
+        bad[4].fill_(-1e4)
+        bad[4, 11] = 1e4
+        bad[5] = torch.linspace(-20.0, 20.0, 24, dtype=dt)
+
+        for ret_p in (False, True):
+            rng = torch.Generator().manual_seed(314)
+            with monkeypatch.context() as mp:
+                with _forbid_host_sync(mp):
+                    toks, probs = _sample_from_logits_gpu(
+                        bad, temperature=1.0, top_p=1.0, rng=rng, return_probs=ret_p
+                    )
+            assert tuple(toks.shape) == (6,)
+            assert bool(((toks >= 0) & (toks < 24)).all().item())
+            if ret_p:
+                assert probs is not None
+                assert torch.isfinite(probs).all()
+                assert bool((probs >= 0.0).all().item())
+                assert torch.allclose(probs.sum(dim=-1), torch.ones(6), atol=1e-5)
+            else:
+                assert probs is None
+
+
+def test_fp8_lm_head_dispatch_and_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_apply_lm_head_valid and InklingMtpDrafter support per-row FP8 lm_head with kernel dispatch and fallback."""
+    from mate.cuda_ext import _ops_inkling
+
+    padded_v = 96
+    valid_v = 88
+    hidden_size = 64
+    g = torch.Generator().manual_seed(2026)
+
+    w_dense = torch.randn((padded_v, hidden_size), generator=g, dtype=torch.float32) * 0.4
+    row_max = w_dense.abs().amax(dim=-1).clamp_min(1e-6)
+    w_scale = (row_max / 448.0).to(torch.float32)
+    w_fp8 = (w_dense / w_scale.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    w_fp8_u8 = w_fp8.view(torch.uint8)
+    bias_full = torch.randn((padded_v,), generator=g, dtype=torch.float32) * 0.05
+    h_in = torch.randn((3, 2, hidden_size), generator=g, dtype=torch.float32)
+
+    ref_no_bias = (
+        torch.nn.functional.linear(h_in, w_fp8[:valid_v].float()) * w_scale[:valid_v]
+    )
+    ref_with_bias = ref_no_bias + bias_full[:valid_v]
+
+    # 1) Graceful PyTorch fallback when inkling_fp8_gemv_fused is absent.
+    monkeypatch.setattr(_ops_inkling, "inkling_fp8_gemv_fused", None, raising=False)
+
+    out_tuple_fp8 = _apply_lm_head_valid((w_fp8, w_scale), h_in, valid_vocab_size=valid_v)
+    out_tuple_u8 = _apply_lm_head_valid((w_fp8_u8, w_scale), h_in, valid_vocab_size=valid_v)
+    assert torch.allclose(out_tuple_fp8, ref_no_bias, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(out_tuple_u8, ref_no_bias, atol=1e-5, rtol=1e-5)
+
+    lin_fp8 = torch.nn.Linear(hidden_size, padded_v, bias=True)
+    with torch.no_grad():
+        lin_fp8.weight.copy_(w_dense)
+        lin_fp8.bias.copy_(bias_full)
+    lin_fp8.fp8_weight = w_fp8
+    lin_fp8.fp8_scale = w_scale
+
+    out_mod_fb = _apply_lm_head_valid(lin_fp8, h_in, valid_vocab_size=valid_v)
+    assert torch.allclose(out_mod_fb, ref_with_bias, atol=1e-5, rtol=1e-5)
+
+    # 2) Dispatch to inkling_fp8_gemv_fused when available.
+    calls: list[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], bool]] = []
+
+    def _fake_fp8_gemv(x_2d, wf, sc, bias=None):
+        calls.append((tuple(x_2d.shape), tuple(wf.shape), tuple(sc.shape), bias is not None))
+        w_f = (wf.view(torch.float8_e4m3fn) if wf.dtype == torch.uint8 else wf).to(x_2d.dtype)
+        y = torch.nn.functional.linear(x_2d, w_f).float() * sc.float()
+        if bias is not None:
+            y = y + bias.float()
+        return y.to(x_2d.dtype)
+
+    monkeypatch.setattr(_ops_inkling, "inkling_fp8_gemv_fused", _fake_fp8_gemv, raising=False)
+
+    out_disp_tuple = _apply_lm_head_valid((w_fp8, w_scale), h_in, valid_vocab_size=valid_v)
+    out_disp_mod = _apply_lm_head_valid(lin_fp8, h_in, valid_vocab_size=valid_v)
+    assert torch.allclose(out_disp_tuple, ref_no_bias, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(out_disp_mod, ref_with_bias, atol=1e-5, rtol=1e-5)
+    assert calls == [
+        ((6, hidden_size), (valid_v, hidden_size), (valid_v,), False),
+        ((6, hidden_size), (valid_v, hidden_size), (valid_v,), True),
+    ]
+
+    # 3) End-to-end InklingMtpDrafter with pure (w_fp8, w_scale) tuple folds Markov head and matches eager.
+    sd = _build_synthetic_mtp_state_dict(
+        hidden_size=hidden_size,
+        num_layers=3,
+        num_heads=4,
+        num_kv_heads=2,
+        head_dim=16,
+        intermediate_size=128,
+        padded_vocab_size=padded_v,
+        markov_rank=16,
+        dtype=torch.float32,
+        seed=2027,
+    )
+    mtp_path = tmp_path / "mtp_fp8.safetensors"
+    safetensors_save_file(sd, str(mtp_path))
+    embed_w = torch.randn((padded_v, hidden_size), generator=g, dtype=torch.float32) * 0.2
+
+    drafter = InklingMtpDrafter.from_safetensors(
+        mtp_path,
+        embed_weight=embed_w,
+        lm_head=(w_fp8, w_scale),
+        device="cpu",
+        dtype=torch.float32,
+        vocab_size=valid_v,
+        sliding_window_size=6,
+    )
+    assert drafter.markov_head._fold_weight is not None
+    assert tuple(drafter.markov_head._fold_weight.shape) == (padded_v, 16)
+
+    prefix = torch.randn((2, 6, 4, hidden_size), generator=g)
+    anchors = torch.tensor([3, 17], dtype=torch.long)
+
+    calls.clear()
+    drafter.append_context(prefix)
+    eager_ids, eager_logits = drafter.draft_block(anchors, None, num_draft_tokens=5, temperature=0.0)
+    assert len(calls) == 1
+
+    drafter.reset()
+    drafter.capture_draft_graph(batch_size=2, block_len=8, max_ctx_len=32)
+    calls.clear()
+    drafter.append_context_gpu(prefix)
+    fast_ids, fast_logits = drafter.draft_block_gpu(
+        anchors, None, num_draft_tokens=5, temperature=0.0
+    )
+    assert len(calls) == 1
+    assert torch.equal(fast_ids, eager_ids)
+    assert float((fast_logits - eager_logits).abs().max().item()) < 1e-4
 

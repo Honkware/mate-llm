@@ -16,22 +16,39 @@ KV_MODE_R4KV_4BIT: int = 2
 _INKLING_OP_NAMES: tuple[str, ...] = (
     "mate_cuda_inkling_pre_attn_fused",
     "mate_cuda_inkling_bf16_gemv_fused",
+    "mate_cuda_inkling_bf16_gemv_qkv3",
+    "mate_cuda_inkling_fp8_gemv_fused",
+    "mate_cuda_inkling_fp8_gemv_qkv3",
     "mate_cuda_inkling_qkv_sconv_clip_write",
     "mate_cuda_inkling_splitk_attn_gate",
     "mate_cuda_inkling_post_attn_mlp_pre",
     "mate_cuda_inkling_post_mlp_res",
+    "mate_cuda_inkling_router_topk",
 )
 
 
+_UNSET = object()
+_CACHED_EXT_OBJ: Any = _UNSET
+_CACHED_HAS_INKLING_OPS: bool = False
+
+
 def has_inkling_engine_ops() -> bool:
-    """Return True if the compiled CUDA extension exports all 6 Inkling engine kernels."""
+    """Return True if the compiled CUDA extension exports all Inkling engine kernels."""
+    global _CACHED_EXT_OBJ, _CACHED_HAS_INKLING_OPS
     if not is_available():
         return False
     try:
         ext = get_cuda_ext()
     except Exception:
+        _CACHED_EXT_OBJ = _UNSET
+        _CACHED_HAS_INKLING_OPS = False
         return False
-    return all(hasattr(ext, name) for name in _INKLING_OP_NAMES)
+    if ext is _CACHED_EXT_OBJ:
+        return _CACHED_HAS_INKLING_OPS
+    res = all(hasattr(ext, name) for name in _INKLING_OP_NAMES)
+    _CACHED_EXT_OBJ = ext
+    _CACHED_HAS_INKLING_OPS = res
+    return res
 
 
 def _unweighted_rms_norm_f32(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -416,6 +433,155 @@ def inkling_bf16_gemv_fused(
     return inkling_bf16_gemv_fused_ref(x, weight, bias=bias, out=out)
 
 
+def inkling_bf16_gemv_qkv3_ref(
+    q_in: torch.Tensor,
+    w_q: torch.Tensor,
+    k_in: torch.Tensor,
+    w_k: torch.Tensor,
+    v_in: torch.Tensor,
+    w_v: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact PyTorch reference for mate_cuda_inkling_bf16_gemv_qkv3."""
+    yq = F.linear(q_in.float(), w_q.float()).to(q_in.dtype)
+    yk = F.linear(k_in.float(), w_k.float()).to(k_in.dtype)
+    yv = F.linear(v_in.float(), w_v.float()).to(v_in.dtype)
+    return yq, yk, yv
+
+
+def inkling_bf16_gemv_qkv3(
+    q_in: torch.Tensor,
+    w_q: torch.Tensor,
+    k_in: torch.Tensor,
+    w_k: torch.Tensor,
+    v_in: torch.Tensor,
+    w_v: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Dispatch to fused 3-branch BF16 GEMV CUDA kernel (M<=8) / cuBLAS TC (M>=9) or fallback."""
+    if (
+        q_in.is_cuda
+        and w_q.is_cuda
+        and k_in.is_cuda
+        and w_k.is_cuda
+        and v_in.is_cuda
+        and w_v.is_cuda
+        and q_in.dtype == torch.bfloat16
+        and w_q.dtype == torch.bfloat16
+        and k_in.dtype == torch.bfloat16
+        and w_k.dtype == torch.bfloat16
+        and v_in.dtype == torch.bfloat16
+        and w_v.dtype == torch.bfloat16
+        and _use_direct_ext()
+        and has_inkling_engine_ops()
+    ):
+        ext = get_cuda_ext()
+        res = ext.mate_cuda_inkling_bf16_gemv_qkv3(q_in, w_q, k_in, w_k, v_in, w_v)
+        return res[0], res[1], res[2]
+    return inkling_bf16_gemv_qkv3_ref(q_in, w_q, k_in, w_k, v_in, w_v)
+
+
+def _is_fp8_weight(t: torch.Tensor) -> bool:
+    return t.dtype in (torch.float8_e4m3fn, torch.uint8)
+
+
+def inkling_fp8_gemv_fused_ref(
+    x: torch.Tensor,
+    w_fp8: torch.Tensor,
+    w_scale: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Exact PyTorch reference for mate_cuda_inkling_fp8_gemv_fused."""
+    w_f32 = _fp8_decode_f32(w_fp8) * w_scale.float().reshape(-1, 1)
+    y = F.linear(x.float(), w_f32, bias.float() if bias is not None else None).to(x.dtype)
+    if out is not None:
+        out.copy_(y)
+        return out
+    return y
+
+
+def inkling_fp8_gemv_fused(
+    x: torch.Tensor,
+    w_fp8: torch.Tensor,
+    w_scale: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Dispatch to fused CUDA per-row FP8 GEMV (M<=8) / FP8 TC _scaled_mm (M>=9) or fallback."""
+    if (
+        x.is_cuda
+        and w_fp8.is_cuda
+        and w_scale.is_cuda
+        and x.dtype == torch.bfloat16
+        and _is_fp8_weight(w_fp8)
+        and _use_direct_ext()
+        and has_inkling_engine_ops()
+    ):
+        ext = get_cuda_ext()
+        return ext.mate_cuda_inkling_fp8_gemv_fused(x, w_fp8, w_scale, bias, out)
+    return inkling_fp8_gemv_fused_ref(x, w_fp8, w_scale, bias=bias, out=out)
+
+
+def inkling_fp8_gemv_qkv3_ref(
+    q_in: torch.Tensor,
+    w_q_fp8: torch.Tensor,
+    s_q: torch.Tensor,
+    k_in: torch.Tensor,
+    w_k_fp8: torch.Tensor,
+    s_k: torch.Tensor,
+    v_in: torch.Tensor,
+    w_v_fp8: torch.Tensor,
+    s_v: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact PyTorch reference for mate_cuda_inkling_fp8_gemv_qkv3."""
+    yq = inkling_fp8_gemv_fused_ref(q_in, w_q_fp8, s_q)
+    yk = inkling_fp8_gemv_fused_ref(k_in, w_k_fp8, s_k)
+    yv = inkling_fp8_gemv_fused_ref(v_in, w_v_fp8, s_v)
+    return yq, yk, yv
+
+
+def inkling_fp8_gemv_qkv3(
+    q_in: torch.Tensor,
+    w_q_fp8: torch.Tensor,
+    s_q: torch.Tensor,
+    k_in: torch.Tensor,
+    w_k_fp8: torch.Tensor,
+    s_k: torch.Tensor,
+    v_in: torch.Tensor,
+    w_v_fp8: torch.Tensor,
+    s_v: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Dispatch to fused 3-branch per-row FP8 GEMV CUDA kernel (M<=8) / FP8 TC (M>=9) or fallback."""
+    if (
+        q_in.is_cuda
+        and w_q_fp8.is_cuda
+        and s_q.is_cuda
+        and k_in.is_cuda
+        and w_k_fp8.is_cuda
+        and s_k.is_cuda
+        and v_in.is_cuda
+        and w_v_fp8.is_cuda
+        and s_v.is_cuda
+        and q_in.dtype == torch.bfloat16
+        and k_in.dtype == torch.bfloat16
+        and v_in.dtype == torch.bfloat16
+        and _is_fp8_weight(w_q_fp8)
+        and _is_fp8_weight(w_k_fp8)
+        and _is_fp8_weight(w_v_fp8)
+        and _use_direct_ext()
+        and has_inkling_engine_ops()
+    ):
+        ext = get_cuda_ext()
+        res = ext.mate_cuda_inkling_fp8_gemv_qkv3(
+            q_in, w_q_fp8, s_q, k_in, w_k_fp8, s_k, v_in, w_v_fp8, s_v
+        )
+        return res[0], res[1], res[2]
+    return inkling_fp8_gemv_qkv3_ref(
+        q_in, w_q_fp8, s_q, k_in, w_k_fp8, s_k, v_in, w_v_fp8, s_v
+    )
+
+
 # 3. Fused Q/Rel clip + K/V sconv/clip/norm + KV cache write
 
 
@@ -451,8 +617,11 @@ def inkling_qkv_sconv_clip_write_ref(
     rms_norm_eps: float = 1e-6,
     q_out: torch.Tensor | None = None,
     rel_out: torch.Tensor | None = None,
+    slots_grouped: bool = False,
+    max_tokens_per_slot: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact PyTorch reference for mate_cuda_inkling_qkv_sconv_clip_write."""
+    _ = (slots_grouped, max_tokens_per_slot)
     bsz_m = int(q_raw.shape[0])
     h_q = int(q_clip_scale.shape[0])
     d_head = int(q_clip_scale.shape[1])
@@ -607,6 +776,8 @@ def inkling_qkv_sconv_clip_write(
     rms_norm_eps: float = 1e-6,
     q_out: torch.Tensor | None = None,
     rel_out: torch.Tensor | None = None,
+    slots_grouped: bool = False,
+    max_tokens_per_slot: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Dispatch to fused CUDA QKV sconv/clip/write kernel or exact PyTorch fallback."""
     if q_raw.is_cuda and _use_direct_ext() and has_inkling_engine_ops():
@@ -642,6 +813,8 @@ def inkling_qkv_sconv_clip_write(
             float(rms_norm_eps),
             q_out,
             rel_out,
+            bool(slots_grouped),
+            int(max_tokens_per_slot),
         )
         return res[0], res[1]
 
@@ -676,6 +849,8 @@ def inkling_qkv_sconv_clip_write(
         rms_norm_eps=rms_norm_eps,
         q_out=q_out,
         rel_out=rel_out,
+        slots_grouped=slots_grouped,
+        max_tokens_per_slot=max_tokens_per_slot,
     )
 
 
@@ -737,9 +912,20 @@ def inkling_splitk_attn_gate_ref(
     partial_m: torch.Tensor | None = None,
     partial_l: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
+    slots_grouped: bool = False,
+    max_tokens_per_slot: int = 0,
 ) -> torch.Tensor:
     """Exact PyTorch reference for mate_cuda_inkling_splitk_attn_gate."""
-    _ = (num_splits, kv_len_hint, max_splits, partial_out, partial_m, partial_l)
+    _ = (
+        num_splits,
+        kv_len_hint,
+        max_splits,
+        partial_out,
+        partial_m,
+        partial_l,
+        slots_grouped,
+        max_tokens_per_slot,
+    )
     bsz_m, h_q, d_head = q.shape
     h_kv = int(k_cache.shape[1])
     cache_len = int(k_cache.shape[2])
@@ -835,6 +1021,8 @@ def inkling_splitk_attn_gate(
     partial_m: torch.Tensor | None = None,
     partial_l: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
+    slots_grouped: bool = False,
+    max_tokens_per_slot: int = 0,
 ) -> torch.Tensor:
     """Dispatch to Split-K FlashDecoding CUDA kernel or exact PyTorch fallback."""
     if q.is_cuda and _use_direct_ext() and has_inkling_engine_ops():
@@ -866,6 +1054,8 @@ def inkling_splitk_attn_gate(
             partial_m,
             partial_l,
             out,
+            bool(slots_grouped),
+            int(max_tokens_per_slot),
         )
 
     return inkling_splitk_attn_gate_ref(
@@ -894,6 +1084,8 @@ def inkling_splitk_attn_gate(
         partial_m=partial_m,
         partial_l=partial_l,
         out=out,
+        slots_grouped=slots_grouped,
+        max_tokens_per_slot=max_tokens_per_slot,
     )
 
 
@@ -922,8 +1114,11 @@ def inkling_post_attn_mlp_pre_ref(
     out_dtype: torch.dtype | None = None,
     out_mlp_in: torch.Tensor | None = None,
     out_residual: torch.Tensor | None = None,
+    slots_grouped: bool = False,
+    max_tokens_per_slot: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact PyTorch reference for mate_cuda_inkling_post_attn_mlp_pre."""
+    _ = (slots_grouped, max_tokens_per_slot)
     eff_dtype = out_dtype if out_dtype is not None else attn_out.dtype
     eff_n_blk = int(block_states.shape[1]) if n_blocks < 0 else int(n_blocks)
 
@@ -984,6 +1179,8 @@ def inkling_post_attn_mlp_pre(
     out_dtype: torch.dtype | None = None,
     out_mlp_in: torch.Tensor | None = None,
     out_residual: torch.Tensor | None = None,
+    slots_grouped: bool = False,
+    max_tokens_per_slot: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Dispatch to fused CUDA post-attn/mlp-pre kernel or exact PyTorch fallback."""
     if attn_out.is_cuda and _use_direct_ext() and has_inkling_engine_ops():
@@ -1010,6 +1207,8 @@ def inkling_post_attn_mlp_pre(
             int(out_dt_code),
             out_mlp_in,
             out_residual,
+            bool(slots_grouped),
+            int(max_tokens_per_slot),
         )
         return res[0], res[1]
 
@@ -1034,6 +1233,8 @@ def inkling_post_attn_mlp_pre(
         out_dtype=out_dtype,
         out_mlp_in=out_mlp_in,
         out_residual=out_residual,
+        slots_grouped=slots_grouped,
+        max_tokens_per_slot=max_tokens_per_slot,
     )
 
 
@@ -1051,8 +1252,11 @@ def inkling_post_mlp_res_ref(
     update_cache: bool = True,
     out_dtype: torch.dtype | None = None,
     out: torch.Tensor | None = None,
+    slots_grouped: bool = False,
+    max_tokens_per_slot: int = 0,
 ) -> torch.Tensor:
     """Exact PyTorch reference for mate_cuda_inkling_post_mlp_res."""
+    _ = (slots_grouped, max_tokens_per_slot)
     eff_dtype = out_dtype if out_dtype is not None else mlp_out.dtype
     mlp_conv = _sconv_batch_ref(
         mlp_out,
@@ -1080,6 +1284,8 @@ def inkling_post_mlp_res(
     update_cache: bool = True,
     out_dtype: torch.dtype | None = None,
     out: torch.Tensor | None = None,
+    slots_grouped: bool = False,
+    max_tokens_per_slot: int = 0,
 ) -> torch.Tensor:
     """Dispatch to fused CUDA post-MLP residual kernel or exact PyTorch fallback."""
     if mlp_out.is_cuda and _use_direct_ext() and has_inkling_engine_ops():
@@ -1095,6 +1301,8 @@ def inkling_post_mlp_res(
             bool(update_cache),
             int(out_dt_code),
             out,
+            bool(slots_grouped),
+            int(max_tokens_per_slot),
         )
 
     return inkling_post_mlp_res_ref(
@@ -1107,6 +1315,77 @@ def inkling_post_mlp_res(
         update_cache=update_cache,
         out_dtype=out_dtype,
         out=out,
+        slots_grouped=slots_grouped,
+        max_tokens_per_slot=max_tokens_per_slot,
+    )
+
+
+# 7. Fused deterministic Inkling router projection + sigmoid top-K
+
+
+def inkling_router_topk_ref(
+    x: torch.Tensor,
+    gate_w: torch.Tensor,
+    router_bias: torch.Tensor | None = None,
+    *,
+    top_k: int = 8,
+    route_scale: float = 8.0,
+    renorm: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact PyTorch reference for mate_cuda_inkling_router_topk."""
+    orig_shape = x.shape[:-1]
+    h_dim = int(x.shape[-1])
+    x_2d = x.reshape(-1, h_dim)
+    logits = F.linear(x_2d.float(), gate_w.float())
+    scores = torch.sigmoid(logits)
+    sel = scores + router_bias.float().unsqueeze(0) if router_bias is not None else scores
+    _, order = torch.sort(sel, dim=-1, descending=True, stable=True)
+    idx = order[:, : int(top_k)]
+    raw_w = scores.gather(-1, idx)
+    if renorm:
+        denom = raw_w.sum(dim=-1, keepdim=True)
+        w = torch.where(denom > 1e-20, raw_w * (float(route_scale) / denom.clamp(min=1e-20)), torch.zeros_like(raw_w))
+    else:
+        w = raw_w * float(route_scale)
+    ids = idx.to(torch.int32)
+    if len(orig_shape) != 1:
+        return ids.reshape(*orig_shape, int(top_k)), w.reshape(*orig_shape, int(top_k))
+    return ids, w
+
+
+def inkling_router_topk(
+    x: torch.Tensor,
+    gate_w: torch.Tensor,
+    router_bias: torch.Tensor | None = None,
+    *,
+    top_k: int = 8,
+    route_scale: float = 8.0,
+    renorm: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Dispatch to fused deterministic CUDA router top-K kernel or exact PyTorch fallback."""
+    if x.is_cuda and gate_w.is_cuda and _use_direct_ext() and has_inkling_engine_ops():
+        ext = get_cuda_ext()
+        orig_shape = x.shape[:-1]
+        x_2d = x.reshape(-1, int(x.shape[-1]))
+        ids, weights = ext.mate_cuda_inkling_router_topk(
+            x_2d,
+            gate_w,
+            router_bias,
+            int(top_k),
+            float(route_scale),
+            bool(renorm),
+        )
+        if len(orig_shape) != 1:
+            return ids.reshape(*orig_shape, int(top_k)), weights.reshape(*orig_shape, int(top_k))
+        return ids, weights
+
+    return inkling_router_topk_ref(
+        x,
+        gate_w,
+        router_bias,
+        top_k=top_k,
+        route_scale=route_scale,
+        renorm=renorm,
     )
 
 
@@ -1119,6 +1398,12 @@ __all__ = [
     "inkling_pre_attn_fused_ref",
     "inkling_bf16_gemv_fused",
     "inkling_bf16_gemv_fused_ref",
+    "inkling_bf16_gemv_qkv3",
+    "inkling_bf16_gemv_qkv3_ref",
+    "inkling_fp8_gemv_fused",
+    "inkling_fp8_gemv_fused_ref",
+    "inkling_fp8_gemv_qkv3",
+    "inkling_fp8_gemv_qkv3_ref",
     "inkling_qkv_sconv_clip_write",
     "inkling_qkv_sconv_clip_write_ref",
     "inkling_splitk_attn_gate",
@@ -1127,4 +1412,6 @@ __all__ = [
     "inkling_post_attn_mlp_pre_ref",
     "inkling_post_mlp_res",
     "inkling_post_mlp_res_ref",
+    "inkling_router_topk",
+    "inkling_router_topk_ref",
 ]

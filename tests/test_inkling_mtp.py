@@ -860,3 +860,122 @@ def test_live_inkling_loader_sconv_and_interleaved_w13_route_scale(tmp_path: Pat
 
     assert torch.allclose(y_got.reshape_as(y_ref), y_ref, atol=1e-5)
 
+
+def test_drafter_clears_draft_graphs_on_lm_head_swap_and_refresh(tmp_path: Path) -> None:
+    """Verify switching _shared_lm_head or refreshing derived weights invalidates cached _draft_graphs."""
+    drafter, _emb, _lm, _mtp_path = _make_drafter_fixture(tmp_path, seed=709)
+    drafter.capture_draft_graph(batch_size=1, block_len=5, max_ctx_len=32, num_draft_tokens=4)
+    assert len(drafter._draft_graphs) == 1
+
+    # refresh_derived_weights() must drop captured graphs (prevents dangling folded/lm_head pointers).
+    drafter.refresh_derived_weights()
+    assert len(drafter._draft_graphs) == 0
+
+    # Re-capture and replace _shared_lm_head directly (e.g. swapping FP8 runner lm_head).
+    drafter.capture_draft_graph(batch_size=1, block_len=5, max_ctx_len=32, num_draft_tokens=4)
+    assert len(drafter._draft_graphs) == 1
+    new_w = torch.randn((drafter.config.vocab_size, drafter.config.hidden_size), dtype=torch.bfloat16) * 0.05
+    new_lm = nn.Linear(drafter.config.hidden_size, drafter.config.vocab_size, bias=False, dtype=torch.bfloat16)
+    with torch.no_grad():
+        new_lm.weight.copy_(new_w)
+    drafter._shared_lm_head = new_lm
+    assert len(drafter._draft_graphs) == 0
+    # Confirm _shared_lm_head is not registered as a child module.
+    assert "_shared_lm_head" not in drafter._modules
+
+
+def test_softcap_gumbel_sample_fallback_and_stochastic_static_draft(tmp_path: Path) -> None:
+    """Verify _softcap_gumbel_sample fallback with strided views, inv_temp_gpu, step counter, and static T=1.0 draft."""
+    from mate.inkling_mtp import _softcap_gumbel_sample
+
+    torch.manual_seed(808)
+    bsz, k_steps, vocab = 3, 4, 64
+    raw_logits = torch.randn((bsz, vocab), dtype=torch.bfloat16) * 12.0
+    out_logits_3d = torch.empty((bsz, k_steps, vocab), dtype=torch.bfloat16)
+    out_tokens_2d = torch.empty((bsz, k_steps), dtype=torch.int64)
+    step_ctr = torch.zeros((1,), dtype=torch.int64)
+
+    used_cuda = _softcap_gumbel_sample(
+        raw_logits,
+        softcap=30.0,
+        temperature=1.0,
+        seed=42,
+        step_counter=step_ctr,
+        out_tokens=out_tokens_2d[:, 1],
+        out_softcapped_logits=out_logits_3d[:, 1, :],
+    )
+    assert used_cuda is False
+    assert int(step_ctr[0].item()) == 1
+    expected_capped = (torch.tanh(raw_logits.float() / 30.0) * 30.0).to(torch.bfloat16)
+    assert torch.equal(out_logits_3d[:, 1, :], expected_capped)
+    assert int(out_tokens_2d[:, 1].min().item()) >= 0
+    assert int(out_tokens_2d[:, 1].max().item()) < vocab
+
+    # Identical (seed, step_counter) must reproduce identical samples on CPU fallback.
+    step_ctr_dup = torch.zeros((1,), dtype=torch.int64)
+    out_tok_dup = torch.empty((bsz,), dtype=torch.int64)
+    out_lg_dup = torch.empty((bsz, vocab), dtype=torch.bfloat16)
+    _softcap_gumbel_sample(
+        raw_logits,
+        softcap=30.0,
+        temperature=1.0,
+        seed=42,
+        step_counter=step_ctr_dup,
+        out_tokens=out_tok_dup,
+        out_softcapped_logits=out_lg_dup,
+    )
+    assert torch.equal(out_tok_dup, out_tokens_2d[:, 1])
+
+    # Sharp inv_temp_gpu (very low temperature) must match exact argmax of softcapped logits.
+    inv_temp_sharp = torch.tensor([1e4], dtype=torch.float32)
+    out_tok_sharp = torch.empty((bsz,), dtype=torch.int64)
+    out_lg_sharp = torch.empty((bsz, vocab), dtype=torch.float32)
+    _softcap_gumbel_sample(
+        raw_logits,
+        softcap=30.0,
+        temperature=1.0,
+        seed=42,
+        step_counter=step_ctr,
+        out_tokens=out_tok_sharp,
+        out_softcapped_logits=out_lg_sharp,
+        inv_temp_gpu=inv_temp_sharp,
+    )
+    assert int(step_ctr[0].item()) == 2
+    picked_vals = out_lg_sharp[torch.arange(bsz), out_tok_sharp]
+    assert torch.equal(picked_vals, out_lg_sharp.amax(dim=-1))
+
+    # Exercise InklingMtpDrafter static stochastic path + reset_gpu zeroing in_step_counter.
+    drafter, _emb, _lm, _mtp_path = _make_drafter_fixture(tmp_path, dtype=torch.float32, seed=809)
+    state = drafter.capture_draft_graph(batch_size=2, block_len=5, max_ctx_len=32, num_draft_tokens=4)
+    assert state.in_inv_temp.shape == (1,)
+    assert state.in_step_counter.shape == (1,)
+    assert int(state.in_step_counter[0].item()) == 0
+
+    g = torch.Generator().manual_seed(810)
+    taps = torch.randn((2, 6, 4, drafter.config.hidden_size), generator=g)
+    drafter.append_context_gpu(taps, expected_batch=2)
+
+    anchor = torch.tensor([3, 7], dtype=torch.int64)
+    pos_t = torch.tensor([6, 6], dtype=torch.int32)
+    draft_ids, draft_logits = drafter.draft_block_gpu(
+        anchor, pos_t=pos_t, num_draft_tokens=4, block_len=5, temperature=1.0
+    )
+    assert draft_ids.shape == (2, 4)
+    assert draft_logits.shape == (2, 4, drafter.config.vocab_size)
+    assert torch.isfinite(draft_logits).all()
+    assert int(draft_ids.min().item()) >= 0
+    assert int(draft_ids.max().item()) < drafter.config.vocab_size
+
+    # Also invoke _execute_static_stochastic directly (graph capture body) and verify step counter advances & resets.
+    state.in_anchor_ids.copy_(anchor)
+    state.in_pos_t.copy_(pos_t.to(state.in_pos_t.dtype))
+    state.in_inv_temp.fill_(1.0)
+    drafter._execute_static_stochastic(state, with_tap_ingest=False)
+    assert int(state.in_step_counter[0].item()) == 4
+    assert torch.isfinite(state.out_draft_logits).all()
+
+    drafter.reset_gpu()
+    assert int(state.in_step_counter[0].item()) == 0
+
+
+

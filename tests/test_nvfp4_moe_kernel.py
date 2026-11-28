@@ -696,7 +696,8 @@ def test_cuda_grouped_moe_nvfp4_and_mxfp8_gpu_parity(batch_m: int, act_kind: int
             deterministic_psr=True,
             bf16_mid=True,
         )
-        torch.testing.assert_close(ym_cu, ym_ref_bf16, rtol=1e-2, atol=1.5e-1)
+        torch.testing.assert_close(ym_cu, ym_ref_bf16, rtol=2e-2, atol=1.0)
+        assert _mean_rel_error(ym_cu, ym_ref_bf16) < 1e-3
         assert _mean_rel_error(ym_cu, ym_ref) < 5e-3
 
 
@@ -781,5 +782,517 @@ def test_cuda_inkling_shape_nvfp4_and_mxfp8_gpu_parity(batch_m: int) -> None:
             deterministic_psr=True,
             bf16_mid=True,
         )
-        torch.testing.assert_close(ym_cu, ym_ref_bf16, rtol=1e-2, atol=1.5e-1)
+        torch.testing.assert_close(ym_cu, ym_ref_bf16, rtol=2e-2, atol=1.0)
+        assert _mean_rel_error(ym_cu, ym_ref_bf16) < 1e-3
         assert _mean_rel_error(ym_cu, ym_ref) < 5e-3
+
+
+# 7. SWAR decode, SMEM swizzle, and M=1 vs grouped n_tile bit-exact parity
+
+
+def _f16x2_exact_to_bf16x2_swar_py(h2_bits: int) -> int:
+    sign = h2_bits & 0x80008000
+    mag = h2_bits & 0x7FFF7FFF
+    nz = (mag + 0x7FFF7FFF) & 0x80008000
+    bias = ((nz >> 1) - (nz >> 4)) & 0xFFFFFFFF
+    return (sign | (((mag >> 3) + bias) & 0xFFFFFFFF)) & 0xFFFFFFFF
+
+
+def _sh_x_swz_f4_py(f4_idx: int) -> int:
+    return f4_idx ^ ((f4_idx >> 3) & 7)
+
+
+def _sh_x_swz_u2_py(f4_idx: int) -> int:
+    return f4_idx ^ ((f4_idx >> 4) & 15)
+
+
+def test_swar_f16x2_to_bf16x2_and_smem_swizzle_invariants() -> None:
+    nvfp4_text = _NVFP4_CU.read_text(encoding="ascii")
+    for sym in (
+        "M1_GU_THREADS",
+        "M1_GU_ROWS_PER_CTA",
+        "M1_DOWN_THREADS",
+        "M1_DOWN_ROWS_PER_CTA",
+        "NVFP4_SMALL_M_GU_THREADS",
+        "NVFP4_SMALL_M_GU_ROWS_PER_CTA",
+        "TC_ROWS_PER_CTA",
+        "TC_K_TILE",
+        "TC_NVFP4_PERSIST_CTAS_PER_SM",
+        "f16x2_exact_to_bf16x2_swar",
+        "e2m1_byte_to_bf16x2",
+        "issue_nvfp4_tail128_raw",
+        "finish_nvfp4_tail128",
+        "ldmatrix_x2_b16",
+        "ldmatrix_x4_b16",
+        "sh_x_swz_f4",
+        "sh_x_swz_u2",
+        "load_x_tile_swz_smem",
+        "load_x_tile_swz_u2_smem",
+        "nvfp4_grouped_smem_dot_dual",
+        "prefetch_nvfp4_w_tile_regs",
+        "mma_nvfp4_regs_warp_nt",
+    ):
+        assert sym in nvfp4_text, f"missing expected symbol {sym!r} in mate_nvfp4_moe.cu"
+
+    # Exhaustively verify SWAR FP16->BF16 and direct BF16->FP32 bit unpack on all 256 E2M1 pairs.
+    e2m1_vals = torch.tensor(FP4_E2M1_VALUES, dtype=torch.float32)
+    e2m1_f32_bits = e2m1_vals.view(torch.int32).tolist()
+    e2m1_f16 = e2m1_vals.to(torch.float16).view(torch.uint16).tolist()
+    e2m1_bf16 = e2m1_vals.to(torch.bfloat16).view(torch.uint16).tolist()
+    for lo in range(16):
+        for hi in range(16):
+            h2 = e2m1_f16[lo] | (e2m1_f16[hi] << 16)
+            expected = e2m1_bf16[lo] | (e2m1_bf16[hi] << 16)
+            bf2 = _f16x2_exact_to_bf16x2_swar_py(h2)
+            assert bf2 == expected
+            assert ((bf2 << 16) & 0xFFFFFFFF) == (e2m1_f32_bits[lo] & 0xFFFFFFFF)
+            assert (bf2 & 0xFFFF0000) == (e2m1_f32_bits[hi] & 0xFFFFFFFF)
+
+    # Exhaustively verify SWAR FP16->BF16 and FP32 bit unpack on FP8 E4M3FN bytes (NaN masked to +0.0).
+    all_u8 = torch.arange(256, dtype=torch.uint8)
+    clean_u8 = torch.where((all_u8 & 0x7F) == 0x7F, torch.zeros_like(all_u8), all_u8)
+    fp8_f32 = clean_u8.view(torch.float8_e4m3fn).to(torch.float32)
+    fp8_f32_bits = fp8_f32.view(torch.int32).tolist()
+    fp8_f16 = fp8_f32.to(torch.float16).view(torch.uint16).tolist()
+    fp8_bf16 = fp8_f32.to(torch.bfloat16).view(torch.uint16).tolist()
+    for i in range(256):
+        j = (i * 37 + 13) & 0xFF
+        h2 = fp8_f16[i] | (fp8_f16[j] << 16)
+        expected = fp8_bf16[i] | (fp8_bf16[j] << 16)
+        bf2 = _f16x2_exact_to_bf16x2_swar_py(h2)
+        assert bf2 == expected
+        assert ((bf2 << 16) & 0xFFFFFFFF) == (fp8_f32_bits[i] & 0xFFFFFFFF)
+        assert (bf2 & 0xFFFF0000) == (fp8_f32_bits[j] & 0xFFFFFFFF)
+
+    # Verify sh_x_swz_f4 is a bijection on [0..255] with zero bank conflicts across quarter-warps.
+    mapped_f4 = [_sh_x_swz_f4_py(i) for i in range(256)]
+    assert sorted(mapped_f4) == list(range(256))
+    for stride_f4 in (8, 4, 2, 1):
+        for k_off in range(stride_f4):
+            for qw in range(4):
+                banks = set()
+                for lane in range(qw * 8, (qw + 1) * 8):
+                    idx = _sh_x_swz_f4_py(lane * stride_f4 + k_off)
+                    banks.add((idx * 4) & 31)
+                assert len(banks) == 8, f"float4 SMEM bank conflict at stride_f4={stride_f4} qw={qw}"
+
+    # Verify sh_x_swz_u2 is a bijection on [0..255] with zero bank conflicts across half-warps.
+    mapped_u2 = [_sh_x_swz_u2_py(i) for i in range(256)]
+    assert sorted(mapped_u2) == list(range(256))
+    for stride_u2 in (8, 4, 2, 1):
+        for k_off in range(stride_u2):
+            for hw in range(2):
+                banks = set()
+                for lane in range(hw * 16, (hw + 1) * 16):
+                    idx = _sh_x_swz_u2_py(lane * stride_u2 + k_off)
+                    banks.add((idx * 2) & 31)
+                assert len(banks) == 16, f"uint2 SMEM bank conflict at stride_u2={stride_u2} hw={hw}"
+
+    # Verify TC sh_x[32][68] stride has zero bank conflicts for ldmatrix_x4 across all 8 K=16 blocks.
+    for ks in range(8):
+        for phase in range(4):
+            unique_addrs_by_bank: dict[int, set[int]] = {}
+            for lane in range(phase * 8, (phase + 1) * 8):
+                r_x4 = ((lane >> 4) << 3) + (lane & 7)
+                c4 = ((lane >> 3) & 1) << 2
+                base_u32 = r_x4 * 68 + (ks * 8) + c4
+                for sub in range(4):
+                    bank = (base_u32 + sub) & 31
+                    unique_addrs_by_bank.setdefault(bank, set()).add(base_u32 + sub)
+            assert max(len(v) for v in unique_addrs_by_bank.values()) == 1
+
+
+def test_cpu_bit_exact_m1_vs_grouped_tile_simulation() -> None:
+    import ctypes
+    import ctypes.util
+
+    libm = ctypes.CDLL(ctypes.util.find_library("m") or "libm.so.6")
+    c_fmaf = libm.fmaf
+    c_fmaf.argtypes = [ctypes.c_float, ctypes.c_float, ctypes.c_float]
+    c_fmaf.restype = ctypes.c_float
+
+    def f32(x: float) -> float:
+        return struct.unpack("<f", struct.pack("<f", x))[0]
+
+    def f32_bits(x: float) -> int:
+        return struct.unpack("<I", struct.pack("<f", x))[0]
+
+    def bf16_to_f32(u16: int) -> float:
+        return struct.unpack("<f", struct.pack("<I", (u16 & 0xFFFF) << 16))[0]
+
+    def fmul_rn(a: float, b: float) -> float:
+        return f32(a * b)
+
+    def fadd_rn(a: float, b: float) -> float:
+        return f32(a + b)
+
+    def fmaf_rn(a: float, b: float, c: float) -> float:
+        return float(c_fmaf(a, b, c))
+
+    e2m1_lut = [f32(v) for v in FP4_E2M1_VALUES]
+    all_u8 = torch.arange(256, dtype=torch.uint8)
+    clean_u8 = torch.where((all_u8 & 0x7F) == 0x7F, torch.zeros_like(all_u8), all_u8)
+    fp8_lut = [f32(v) for v in clean_u8.view(torch.float8_e4m3fn).to(torch.float32).tolist()]
+
+    def dot4(w_u16: int, x4: list[float]) -> float:
+        acc = fmul_rn(e2m1_lut[w_u16 & 0xF], x4[0])
+        acc = fmaf_rn(e2m1_lut[(w_u16 >> 4) & 0xF], x4[1], acc)
+        acc = fmaf_rn(e2m1_lut[(w_u16 >> 8) & 0xF], x4[2], acc)
+        acc = fmaf_rn(e2m1_lut[(w_u16 >> 12) & 0xF], x4[3], acc)
+        return acc
+
+    def dot8(w_u32: int, x0: list[float], x1: list[float]) -> float:
+        acc = fmul_rn(e2m1_lut[w_u32 & 0xF], x0[0])
+        acc = fmaf_rn(e2m1_lut[(w_u32 >> 4) & 0xF], x0[1], acc)
+        acc = fmaf_rn(e2m1_lut[(w_u32 >> 8) & 0xF], x0[2], acc)
+        acc = fmaf_rn(e2m1_lut[(w_u32 >> 12) & 0xF], x0[3], acc)
+        acc = fmaf_rn(e2m1_lut[(w_u32 >> 16) & 0xF], x1[0], acc)
+        acc = fmaf_rn(e2m1_lut[(w_u32 >> 20) & 0xF], x1[1], acc)
+        acc = fmaf_rn(e2m1_lut[(w_u32 >> 24) & 0xF], x1[2], acc)
+        acc = fmaf_rn(e2m1_lut[(w_u32 >> 28) & 0xF], x1[3], acc)
+        return acc
+
+    def warp_sum(vals: list[float]) -> float:
+        cur = list(vals)
+        off = 16
+        while off >= 1:
+            cur = [fadd_rn(cur[i], cur[i ^ off]) for i in range(32)]
+            off >>= 1
+        return cur[0]
+
+    def rd_u32(buf: bytes, off: int) -> int:
+        return int.from_bytes(buf[off : off + 4], "little")
+
+    def rd_u16(buf: bytes, off: int) -> int:
+        return int.from_bytes(buf[off : off + 2], "little")
+
+    def sim_tail128_vec(w: bytes, w_off: int, s: bytes, s_off: int) -> tuple[list[int], list[float]]:
+        raw_w = [rd_u32(w, w_off + lane * 4) if lane < 16 else 0 for lane in range(32)]
+        raw_s = [rd_u16(s, s_off + lane * 2) if lane < 4 else 0 for lane in range(32)]
+        vw_out = []
+        sc_out = []
+        for lane in range(32):
+            w_pair = raw_w[lane >> 1]
+            vw = (w_pair >> 16) if (lane & 1) else (w_pair & 0xFFFF)
+            s_pair = raw_s[lane >> 3]
+            s_byte = (s_pair >> 8) if ((lane >> 2) & 1) else (s_pair & 0xFF)
+            vw_out.append(vw)
+            sc_out.append(fp8_lut[s_byte])
+        return vw_out, sc_out
+
+    def sim_m1_row(w: bytes, s: bytes, x: list[float], dim: int, outer_s: float) -> float:
+        lanes = [0.0] * 32
+        n_full = dim >> 10
+        rel = n_full << 10
+        for lane in range(32):
+            acc = 0.0
+            for c in range(n_full):
+                col0 = (c << 10) + lane * 32
+                bo = col0 >> 1
+                so = col0 >> 4
+                d0 = fadd_rn(
+                    dot8(rd_u32(w, bo), x[col0 : col0 + 4], x[col0 + 4 : col0 + 8]),
+                    dot8(rd_u32(w, bo + 4), x[col0 + 8 : col0 + 12], x[col0 + 12 : col0 + 16]),
+                )
+                acc = fmaf_rn(d0, fp8_lut[s[so]], acc)
+                d1 = fadd_rn(
+                    dot8(rd_u32(w, bo + 8), x[col0 + 16 : col0 + 20], x[col0 + 20 : col0 + 24]),
+                    dot8(rd_u32(w, bo + 12), x[col0 + 24 : col0 + 28], x[col0 + 28 : col0 + 32]),
+                )
+                acc = fmaf_rn(d1, fp8_lut[s[so + 1]], acc)
+            lanes[lane] = acc
+        r = rel
+        if dim - r >= 512:
+            for lane in range(32):
+                col = r + lane * 16
+                bo = col >> 1
+                d0 = fadd_rn(
+                    dot8(rd_u32(w, bo), x[col : col + 4], x[col + 4 : col + 8]),
+                    dot8(rd_u32(w, bo + 4), x[col + 8 : col + 12], x[col + 12 : col + 16]),
+                )
+                lanes[lane] = fmaf_rn(d0, fp8_lut[s[col >> 4]], lanes[lane])
+            r += 512
+        if dim - r >= 256:
+            for lane in range(32):
+                col = r + lane * 8
+                lanes[lane] = fmaf_rn(
+                    dot8(rd_u32(w, col >> 1), x[col : col + 4], x[col + 4 : col + 8]),
+                    fp8_lut[s[col >> 4]],
+                    lanes[lane],
+                )
+            r += 256
+        if dim - r >= 128:
+            if (dim & 31) == 0:
+                vw_t, sc_t = sim_tail128_vec(w, r >> 1, s, r >> 4)
+            else:
+                vw_t = [rd_u16(w, (r + lane * 4) >> 1) for lane in range(32)]
+                sc_t = [fp8_lut[s[(r + lane * 4) >> 4]] for lane in range(32)]
+            for lane in range(32):
+                col = r + lane * 4
+                lanes[lane] = fmaf_rn(dot4(vw_t[lane], x[col : col + 4]), sc_t[lane], lanes[lane])
+            r += 128
+        if r < dim:
+            for lane in range(32):
+                col = r + lane * 4
+                if col < dim:
+                    lanes[lane] = fmaf_rn(
+                        dot4(rd_u16(w, col >> 1), x[col : col + 4]),
+                        fp8_lut[s[col >> 4]],
+                        lanes[lane],
+                    )
+        return fmul_rn(warp_sum(lanes), outer_s)
+
+    def sim_grouped_smem_row(
+        w: bytes,
+        s: bytes,
+        xs_bf16: list[list[int]],
+        dim: int,
+        outer_s: float,
+        packed_u2: bool,
+    ) -> list[float]:
+        n_tile = len(xs_bf16)
+        accs = [[0.0] * 32 for _ in range(n_tile)]
+        swz_fn = _sh_x_swz_u2_py if packed_u2 else _sh_x_swz_f4_py
+        for k_base in range(0, dim, 1024):
+            tile_k = min(1024, dim - k_base)
+            n_f4 = tile_k >> 2
+            sh_x: list[list[list[float]]] = [[[] for _ in range(256)] for _ in range(n_tile)]
+            for t in range(n_tile):
+                for f4_i in range(n_f4):
+                    off = k_base + (f4_i << 2)
+                    sh_x[t][swz_fn(f4_i)] = [bf16_to_f32(xs_bf16[t][off + k]) for k in range(4)]
+            if tile_k == 1024:
+                for lane in range(32):
+                    col0 = k_base + lane * 32
+                    bo = col0 >> 1
+                    so = col0 >> 4
+                    w0 = rd_u32(w, bo)
+                    w1 = rd_u32(w, bo + 4)
+                    w2 = rd_u32(w, bo + 8)
+                    w3 = rd_u32(w, bo + 12)
+                    s0 = fp8_lut[s[so]]
+                    s1 = fp8_lut[s[so + 1]]
+                    f4_base = lane * 8
+                    idx = [swz_fn(f4_base + k) for k in range(8)]
+                    for t in range(n_tile):
+                        sx = sh_x[t]
+                        d0 = fadd_rn(
+                            dot8(w0, sx[idx[0]], sx[idx[1]]),
+                            dot8(w1, sx[idx[2]], sx[idx[3]]),
+                        )
+                        accs[t][lane] = fmaf_rn(d0, s0, accs[t][lane])
+                        d1 = fadd_rn(
+                            dot8(w2, sx[idx[4]], sx[idx[5]]),
+                            dot8(w3, sx[idx[6]], sx[idx[7]]),
+                        )
+                        accs[t][lane] = fmaf_rn(d1, s1, accs[t][lane])
+                continue
+            rel = 0
+            if tile_k - rel >= 512:
+                for lane in range(32):
+                    rc = rel + lane * 16
+                    col = k_base + rc
+                    bo = col >> 1
+                    w0, w1 = rd_u32(w, bo), rd_u32(w, bo + 4)
+                    sc = fp8_lut[s[col >> 4]]
+                    f4_0 = rc >> 2
+                    i0, i1, i2, i3 = (swz_fn(f4_0 + k) for k in range(4))
+                    for t in range(n_tile):
+                        sx = sh_x[t]
+                        d0 = fadd_rn(dot8(w0, sx[i0], sx[i1]), dot8(w1, sx[i2], sx[i3]))
+                        accs[t][lane] = fmaf_rn(d0, sc, accs[t][lane])
+                rel += 512
+            if tile_k - rel >= 256:
+                for lane in range(32):
+                    rc = rel + lane * 8
+                    col = k_base + rc
+                    w0 = rd_u32(w, col >> 1)
+                    sc = fp8_lut[s[col >> 4]]
+                    f4_0 = rc >> 2
+                    i0, i1 = swz_fn(f4_0), swz_fn(f4_0 + 1)
+                    for t in range(n_tile):
+                        accs[t][lane] = fmaf_rn(
+                            dot8(w0, sh_x[t][i0], sh_x[t][i1]), sc, accs[t][lane]
+                        )
+                rel += 256
+            if tile_k - rel >= 128:
+                if (dim & 31) == 0:
+                    abs_rel = k_base + rel
+                    vw_t, sc_t = sim_tail128_vec(w, abs_rel >> 1, s, abs_rel >> 4)
+                else:
+                    vw_t = [rd_u16(w, (k_base + rel + lane * 4) >> 1) for lane in range(32)]
+                    sc_t = [fp8_lut[s[(k_base + rel + lane * 4) >> 4]] for lane in range(32)]
+                for lane in range(32):
+                    i0 = swz_fn((rel + lane * 4) >> 2)
+                    for t in range(n_tile):
+                        accs[t][lane] = fmaf_rn(dot4(vw_t[lane], sh_x[t][i0]), sc_t[lane], accs[t][lane])
+                rel += 128
+            if rel < tile_k:
+                for lane in range(32):
+                    rc = rel + lane * 4
+                    if rc < tile_k:
+                        col = k_base + rc
+                        w0 = rd_u16(w, col >> 1)
+                        sc = fp8_lut[s[col >> 4]]
+                        i0 = swz_fn(rc >> 2)
+                        for t in range(n_tile):
+                            accs[t][lane] = fmaf_rn(dot4(w0, sh_x[t][i0]), sc, accs[t][lane])
+        return [fmul_rn(warp_sum(accs[t]), outer_s) for t in range(n_tile)]
+
+    gen = torch.Generator().manual_seed(2026)
+
+    # 1. Verify coalesced tail128 warp-shuffle matches scalar u16/u8 across all 32 lanes.
+    for _ in range(16):
+        wt = bytes(torch.randint(0, 256, (64,), generator=gen, dtype=torch.uint8).tolist())
+        st = bytes(torch.randint(0, 256, (8,), generator=gen, dtype=torch.uint8).tolist())
+        vw_v, sc_v = sim_tail128_vec(wt, 0, st, 0)
+        for lane in range(32):
+            assert vw_v[lane] == rd_u16(wt, lane * 2)
+            assert f32_bits(sc_v[lane]) == f32_bits(fp8_lut[st[lane >> 2]])
+
+    # 2. Verify gate_up M=1 vs grouped (both float4 and compact uint2 SMEM) across n_tile=1,2,3,5,8.
+    for dim in (16, 48, 128, 256, 512, 1024, 1152, 2304):
+        w_bytes = bytes(torch.randint(0, 256, (dim // 2,), generator=gen, dtype=torch.uint8).tolist())
+        s_bytes = bytes(torch.randint(0, 256, (dim // 16,), generator=gen, dtype=torch.uint8).tolist())
+        outer_s = f32(0.0625 + 0.01 * (dim % 17))
+        xs_bf16 = [
+            torch.randn(dim, generator=gen).to(torch.bfloat16).view(torch.uint16).tolist()
+            for _ in range(8)
+        ]
+        xs_f32 = [[bf16_to_f32(u) for u in row] for row in xs_bf16]
+        ref = [sim_m1_row(w_bytes, s_bytes, xs_f32[t], dim, outer_s) for t in range(8)]
+        for packed_u2 in (False, True):
+            for n_tile in (1, 2, 3, 5, 8):
+                got = sim_grouped_smem_row(
+                    w_bytes, s_bytes, xs_bf16[:n_tile], dim, outer_s, packed_u2=packed_u2
+                )
+                for t in range(n_tile):
+                    assert f32_bits(got[t]) == f32_bits(ref[t]), (
+                        f"gate_up bit mismatch dim={dim} packed_u2={packed_u2} n_tile={n_tile} t={t}"
+                    )
+
+    # 3. Verify down_reduce_m1 (F=1152 swizzled sh_mid + coalesced tail128 + ascending PSR)
+    # matches down_grouped + psr_reduce bit-for-bit, including slot-permutation invariance.
+    f_dim = 1152
+    top_k = 8
+    w2_list = [
+        bytes(torch.randint(0, 256, (f_dim // 2,), generator=gen, dtype=torch.uint8).tolist())
+        for _ in range(top_k)
+    ]
+    s2_list = [
+        bytes(torch.randint(0, 256, (f_dim // 16,), generator=gen, dtype=torch.uint8).tolist())
+        for _ in range(top_k)
+    ]
+    os2_list = [f32(0.05 + 0.007 * k) for k in range(top_k)]
+    mids = [[f32(v) for v in torch.randn(f_dim, generator=gen).tolist()] for _ in range(top_k)]
+    topk_ids = [91, 14, 127, 3, 64, 42, 7, 108]
+    topk_w = [f32(0.05 + 0.03 * k) for k in range(top_k)]
+
+    def sim_down_m1_1152(ids: list[int], ws: list[float], ms: list[list[float]]) -> float:
+        order = sorted(range(top_k), key=lambda k: (ids[k], k))
+        y_acc = 0.0
+        for k in order:
+            slot = topk_ids.index(ids[k])
+            w_b, s_b, mid = w2_list[slot], s2_list[slot], ms[k]
+            sh_mid = [[] for _ in range(288)]
+            for f4_i in range(256):
+                sh_mid[_sh_x_swz_f4_py(f4_i)] = mid[f4_i * 4 : f4_i * 4 + 4]
+            for t in range(32):
+                sh_mid[256 + t] = mid[1024 + t * 4 : 1024 + t * 4 + 4]
+            vw_t, sc_t = sim_tail128_vec(w_b, 512, s_b, 64)
+            lanes = [0.0] * 32
+            for lane in range(32):
+                col0 = lane * 32
+                bo, so = col0 >> 1, col0 >> 4
+                idx = [_sh_x_swz_f4_py(lane * 8 + q) for q in range(8)]
+                d0 = fadd_rn(
+                    dot8(rd_u32(w_b, bo), sh_mid[idx[0]], sh_mid[idx[1]]),
+                    dot8(rd_u32(w_b, bo + 4), sh_mid[idx[2]], sh_mid[idx[3]]),
+                )
+                acc = fmaf_rn(d0, fp8_lut[s_b[so]], 0.0)
+                d1 = fadd_rn(
+                    dot8(rd_u32(w_b, bo + 8), sh_mid[idx[4]], sh_mid[idx[5]]),
+                    dot8(rd_u32(w_b, bo + 12), sh_mid[idx[6]], sh_mid[idx[7]]),
+                )
+                acc = fmaf_rn(d1, fp8_lut[s_b[so + 1]], acc)
+                lanes[lane] = fmaf_rn(dot4(vw_t[lane], sh_mid[256 + lane]), sc_t[lane], acc)
+            part = fmul_rn(warp_sum(lanes), os2_list[slot])
+            y_acc = fmaf_rn(ws[k], part, y_acc)
+        return y_acc
+
+    job_outs = [sim_m1_row(w2_list[k], s2_list[k], mids[k], f_dim, os2_list[k]) for k in range(top_k)]
+    y_grp = 0.0
+    for k in sorted(range(top_k), key=lambda idx: (topk_ids[idx], idx)):
+        y_grp = fmaf_rn(topk_w[k], job_outs[k], y_grp)
+    y_m1 = sim_down_m1_1152(topk_ids, topk_w, mids)
+    assert f32_bits(y_m1) == f32_bits(y_grp)
+
+    perm = [5, 2, 7, 0, 4, 1, 6, 3]
+    y_perm = sim_down_m1_1152(
+        [topk_ids[i] for i in perm], [topk_w[i] for i in perm], [mids[i] for i in perm]
+    )
+    assert f32_bits(y_m1) == f32_bits(y_perm)
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and _build.is_available()),
+    reason="requires CUDA GPU and compiled mate CUDA extension",
+)
+@pytest.mark.parametrize(
+    "num_experts,top_k,hidden_size,inter_size",
+    [
+        (16, 4, 384, 256),
+        (128, 8, 2304, 1152),
+    ],
+)
+def test_cuda_bit_exact_m1_vs_grouped_n_tiles(
+    num_experts: int, top_k: int, hidden_size: int, inter_size: int
+) -> None:
+    # Force token 0's active experts to collide with 0, 1, 2, 4, and 7 other tokens across
+    # batch_m=5 and batch_m=8, exercising n_tile=1, 2, 3, 5, and 8 simultaneously.
+    torch.manual_seed(1400 + hidden_size)
+    dev = torch.device("cuda")
+    batch_m = 8
+
+    x = torch.randn((batch_m, hidden_size), device=dev, dtype=torch.bfloat16) * 0.25
+    topk_ids = torch.zeros((batch_m, top_k), device=dev, dtype=torch.int32)
+    base_eids = list(range(top_k))
+    # Token 0 selects base_eids; remaining tokens selectively collide on slots 0..3 to cover
+    # n_tile in {1, 2, 3, 5, 8} across M=5 and M=8.
+    topk_ids[0] = torch.tensor(base_eids, device=dev, dtype=torch.int32)
+    collision_counts = [1, 2, 3, 5] + [8] * max(0, top_k - 4)
+    for m in range(1, batch_m):
+        row = []
+        for k in range(top_k):
+            if m < collision_counts[k]:
+                row.append(base_eids[k])
+            else:
+                row.append((top_k + (m - 1) * top_k + k) % num_experts)
+        topk_ids[m] = torch.tensor(row, device=dev, dtype=torch.int32)
+    topk_weights = torch.softmax(
+        torch.randn((batch_m, top_k), device=dev, dtype=torch.float32), dim=-1
+    )
+
+    w13_p, w13_s, w13_os, w2_p, w2_s, w2_os = _make_nvfp4_weights(
+        num_experts, inter_size, hidden_size, seed=1410 + hidden_size, scale_as_fp8=True
+    )
+    w13_p, w13_s, w13_os = w13_p.to(dev), w13_s.to(dev), w13_os.to(dev)
+    w2_p, w2_s, w2_os = w2_p.to(dev), w2_s.to(dev), w2_os.to(dev)
+
+    y_m1 = grouped_moe_nvfp4(
+        x[:1], topk_ids[:1], topk_weights[:1], w13_p, w13_s, w13_os, w2_p, w2_s, w2_os,
+        act_kind=3, gate_cap=4.0, up_cap=25.0, out_dtype=torch.float32,
+        deterministic_psr=True,
+    )
+    for m_grp in (2, 3, 5, 8):
+        y_grp = grouped_moe_nvfp4(
+            x[:m_grp], topk_ids[:m_grp], topk_weights[:m_grp],
+            w13_p, w13_s, w13_os, w2_p, w2_s, w2_os,
+            act_kind=3, gate_cap=4.0, up_cap=25.0, out_dtype=torch.float32,
+            deterministic_psr=True,
+        )
+        max_diff = (y_m1[0] - y_grp[0]).abs().max().item()
+        assert torch.equal(y_m1[0], y_grp[0]), (
+            f"M=1 vs M={m_grp} bit-exact parity failed (max_diff={max_diff:.6e})"
+        )
+

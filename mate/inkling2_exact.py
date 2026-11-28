@@ -1011,6 +1011,9 @@ def merge_inkling_message_queries(
     return torch.cat([q_pair[:, :1], kv_pair, q_pair[:, 1:]], dim=1).contiguous()
 
 
+KV_MODE_R4K_R2V: int = 3
+
+
 def _parse_kv_mode(mode: str) -> int:
     from .cuda_ext._ops_inkling import (
         KV_MODE_FP8_E4M3,
@@ -1025,7 +1028,239 @@ def _parse_kv_mode(mode: str) -> int:
         return KV_MODE_FP8_E4M3
     if key in ("r4kv", "r4", "4bit", "int4"):
         return KV_MODE_R4KV_4BIT
-    raise ValueError(f"unsupported kv_mode {mode!r}; expected 'bf16', 'fp8', or 'r4kv'")
+    if key in ("r4k_r2v", "r4r2", "r4k2v", "r4_r2"):
+        return KV_MODE_R4K_R2V
+    raise ValueError(f"unsupported kv_mode {mode!r}; expected 'bf16', 'fp8', 'r4kv', or 'r4k_r2v'")
+
+
+def _r2_pack_vec(x_f32: torch.Tensor, scale_dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack float32 [..., D] into 2-bit symmetric mid-riser codes (4 per byte) + block-32 scales."""
+    d = int(x_f32.shape[-1])
+    n_groups = d // 32
+    xg = x_f32.reshape(*x_f32.shape[:-1], n_groups, 32)
+    amax = xg.abs().amax(dim=-1)
+    valid = amax > 1e-8
+    scale = torch.where(valid, amax / 1.5, torch.zeros_like(amax))
+    inv_scale = torch.where(valid, 1.5 / amax.clamp(min=1e-8), torch.zeros_like(amax))
+    code = torch.floor(xg * inv_scale.unsqueeze(-1) + 2.0).clamp(0.0, 3.0).to(torch.int32)
+    code = code.reshape(*x_f32.shape[:-1], d)
+    c0 = code[..., 0::4] & 0x03
+    c1 = code[..., 1::4] & 0x03
+    c2 = code[..., 2::4] & 0x03
+    c3 = code[..., 3::4] & 0x03
+    packed = (c0 | (c1 << 2) | (c2 << 4) | (c3 << 6)).to(torch.uint8)
+    return packed, scale.to(scale_dtype)
+
+
+def _r2_unpack_vec(packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """Unpack 2-bit mid-riser uint8 [..., D//4] + block-32 scales [..., D//32] to float32 [..., D]."""
+    c0 = (packed & 0x03).to(torch.float32) - 1.5
+    c1 = ((packed >> 2) & 0x03).to(torch.float32) - 1.5
+    c2 = ((packed >> 4) & 0x03).to(torch.float32) - 1.5
+    c3 = ((packed >> 6) & 0x03).to(torch.float32) - 1.5
+    q = torch.stack([c0, c1, c2, c3], dim=-1).reshape(*packed.shape[:-1], -1)
+    n_groups = int(scales.shape[-1])
+    return (q.reshape(*packed.shape[:-1], n_groups, 32) * scales.float().unsqueeze(-1)).reshape(
+        *packed.shape[:-1], -1
+    )
+
+
+def _r4k_r2v_qkv_sconv_clip_write_ref(
+    q_raw: torch.Tensor,
+    k_raw: torch.Tensor,
+    v_raw: torch.Tensor,
+    rel_raw: torch.Tensor,
+    q_clip_scale: torch.Tensor,
+    rel_clip_scale: torch.Tensor,
+    k_sconv_w_lag: torch.Tensor,
+    v_sconv_w_lag: torch.Tensor,
+    k_conv_buf: torch.Tensor,
+    v_conv_buf: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    slot_ids: torch.Tensor,
+    pos_ids: torch.Tensor,
+    *,
+    k_dyn_w: torch.Tensor | None = None,
+    v_dyn_w: torch.Tensor | None = None,
+    k_scales: torch.Tensor | None = None,
+    v_scales: torch.Tensor | None = None,
+    is_sliding: bool = False,
+    is_ring_cache: bool = False,
+    update_cache: bool = True,
+    use_r4_fwht: bool = True,
+    qk_clip_threshold: float = 22.627416997969522,
+    rel_clip_threshold: float = 8.0,
+    log_n_floor: int = 8192,
+    log_alpha: float = 0.1,
+    rms_norm_eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact PyTorch reference for KV_MODE_R4K_R2V (4-bit R4 K + 2-bit R2 V) QKV sconv/clip/write."""
+    from .cuda_ext._ops_inkling import (
+        _fwht_last_dim,
+        _r4_pack_vec,
+        _sconv_batch_ref,
+        _unweighted_rms_norm_f32,
+    )
+
+    bsz_m = int(q_raw.shape[0])
+    h_q = int(q_clip_scale.shape[0])
+    d_head = int(q_clip_scale.shape[1])
+    d_rel = int(rel_clip_scale.shape[1])
+    h_kv = int(k_cache.shape[1])
+    cache_len = int(k_cache.shape[2])
+
+    q_3d = q_raw.reshape(bsz_m, h_q, d_head)
+    rel_3d = rel_raw.reshape(bsz_m, h_q, d_rel)
+    k_2d = k_raw.reshape(bsz_m, h_kv * d_head)
+    v_2d = v_raw.reshape(bsz_m, h_kv * d_head)
+
+    qf = q_3d.float() * q_clip_scale.float().unsqueeze(0)
+    q_norm = torch.linalg.vector_norm(qf, dim=-1, keepdim=True)
+    q_clipped = (qf * (float(qk_clip_threshold) / (q_norm + 1e-6)).clamp(max=1.0)).to(q_raw.dtype)
+
+    rf = rel_3d.float() * rel_clip_scale.float().unsqueeze(0)
+    r_norm = torch.linalg.vector_norm(rf, dim=-1, keepdim=True)
+    r_clipped = (rf * (float(rel_clip_threshold) / (r_norm + 1e-6)).clamp(max=1.0)).to(rel_raw.dtype)
+
+    if not is_sliding:
+        tau = 1.0 + float(log_alpha) * torch.log(
+            ((pos_ids.float() + 1.0) / float(log_n_floor)).clamp(min=1.0)
+        )
+        q_res = (q_clipped.float() * tau[:, None, None]).to(q_raw.dtype)
+        rel_res = (r_clipped.float() * tau[:, None, None]).to(rel_raw.dtype)
+    else:
+        q_res = q_clipped
+        rel_res = r_clipped
+
+    k_conv = _sconv_batch_ref(
+        k_2d,
+        k_sconv_w_lag,
+        k_conv_buf,
+        slot_ids,
+        pos_ids,
+        dyn_w=k_dyn_w,
+        num_kv_heads=h_kv,
+        update_cache=update_cache,
+    ).reshape(bsz_m, h_kv, d_head)
+    kf = k_conv.float()
+    k_norm = torch.linalg.vector_norm(kf, dim=-1, keepdim=True)
+    k_ready = (kf * (float(qk_clip_threshold) / (k_norm + 1e-6)).clamp(max=1.0)).to(k_raw.dtype)
+
+    v_conv = _sconv_batch_ref(
+        v_2d,
+        v_sconv_w_lag,
+        v_conv_buf,
+        slot_ids,
+        pos_ids,
+        dyn_w=v_dyn_w,
+        num_kv_heads=h_kv,
+        update_cache=update_cache,
+    ).reshape(bsz_m, h_kv, d_head)
+    v_ready = _unweighted_rms_norm_f32(v_conv, rms_norm_eps).to(v_raw.dtype)
+
+    if update_cache:
+        assert k_scales is not None and v_scales is not None
+        slots = [int(s) for s in slot_ids.detach().cpu().tolist()]
+        poss = [int(p) for p in pos_ids.detach().cpu().tolist()]
+        for m in range(bsz_m):
+            pm = poss[m]
+            if pm < 0:
+                continue
+            sm = slots[m]
+            wpos = (pm % cache_len) if is_ring_cache else pm
+            km = k_ready[m].float()
+            vm = v_ready[m].float()
+            if use_r4_fwht:
+                km = _fwht_last_dim(km)
+                vm = _fwht_last_dim(vm)
+            kp, ksc = _r4_pack_vec(km, k_scales.dtype)
+            vp, vsc = _r2_pack_vec(vm, v_scales.dtype)
+            k_cache[sm, :, wpos, :].copy_(kp)
+            v_cache[sm, :, wpos, :].copy_(vp)
+            k_scales[sm, :, wpos, :].copy_(ksc)
+            v_scales[sm, :, wpos, :].copy_(vsc)
+
+    return q_res, rel_res
+
+
+def _r4k_r2v_splitk_attn_gate_ref(
+    q: torch.Tensor,
+    rel_states: torch.Tensor,
+    rel_table: torch.Tensor,
+    sinks: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    slot_ids: torch.Tensor,
+    pos_ids: torch.Tensor,
+    *,
+    gate_attn: torch.Tensor | None = None,
+    k_scales: torch.Tensor | None = None,
+    v_scales: torch.Tensor | None = None,
+    sliding_window: int = 0,
+    is_ring_cache: bool = False,
+    rel_table_transposed: bool = True,
+    use_r4_fwht: bool = True,
+    attn_scale: float = -1.0,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Exact PyTorch reference for KV_MODE_R4K_R2V split-K attention with rel bias, sink, and sigmoid gate."""
+    from .cuda_ext._ops_inkling import _fwht_last_dim, _r4_unpack_vec
+
+    assert k_scales is not None and v_scales is not None
+    bsz_m, h_q, d_head = q.shape
+    h_kv = int(k_cache.shape[1])
+    cache_len = int(k_cache.shape[2])
+    num_kv_groups = h_q // h_kv
+    eff_scale = float(attn_scale) if attn_scale > 0.0 else (d_head ** -0.5)
+    eff_dtype = out_dtype if out_dtype is not None else q.dtype
+
+    rtab = rel_table.float().transpose(0, 1).contiguous() if rel_table_transposed else rel_table.float()
+    rel_extent = int(rtab.shape[1])
+
+    slots = [int(s) for s in slot_ids.detach().cpu().tolist()]
+    poss = [int(p) for p in pos_ids.detach().cpu().tolist()]
+    qf = _fwht_last_dim(q.float()) if use_r4_fwht else q.float()
+    rel_f = rel_states.float()
+    sinks_f = sinks.float()
+
+    res = torch.zeros((bsz_m, h_q, d_head), device=q.device, dtype=torch.float32)
+    for m in range(bsz_m):
+        sm = slots[m]
+        q_pos = poss[m]
+        p_start = max(0, q_pos - int(sliding_window) + 1) if sliding_window > 0 else 0
+        p_end = q_pos + 1 if q_pos >= 0 else 0
+        if p_end <= p_start:
+            continue
+        p_positions = list(range(p_start, p_end))
+        cache_indices = [(p % cache_len) if is_ring_cache else p for p in p_positions]
+        idx_t = torch.tensor(cache_indices, device=k_cache.device, dtype=torch.long)
+        dists = [q_pos - p for p in p_positions]
+        dist_t = torch.tensor(dists, device=q.device, dtype=torch.long)
+        valid_rel = (dist_t >= 0) & (dist_t < rel_extent)
+        clamped_dist = dist_t.clamp(0, rel_extent - 1)
+
+        k_by_kv: list[torch.Tensor] = []
+        v_by_kv: list[torch.Tensor] = []
+        for hkv in range(h_kv):
+            k_by_kv.append(_r4_unpack_vec(k_cache[sm, hkv, idx_t, :], k_scales[sm, hkv, idx_t, :]))
+            v_by_kv.append(_r2_unpack_vec(v_cache[sm, hkv, idx_t, :], v_scales[sm, hkv, idx_t, :]))
+
+        for h in range(h_q):
+            hkv = h // num_kv_groups
+            scores = torch.matmul(k_by_kv[hkv], qf[m, h]) * eff_scale
+            rel_bias = torch.matmul(rel_f[m, h], rtab[:, clamped_dist])
+            rel_bias = rel_bias.masked_fill(~valid_rel, 0.0)
+            scores = scores + rel_bias
+            combined = torch.cat([scores, sinks_f[m, h].reshape(1)], dim=0)
+            probs = F.softmax(combined, dim=-1)[:-1]
+            res[m, h] = torch.matmul(probs, v_by_kv[hkv])
+
+    if use_r4_fwht:
+        res = _fwht_last_dim(res)
+    if gate_attn is not None:
+        res = res * torch.sigmoid(gate_attn.float().reshape(bsz_m, h_q, d_head))
+    return res.reshape(bsz_m, h_q * d_head).to(eff_dtype)
 
 
 def _is_fused_bf16_linear(mod: nn.Module) -> bool:
@@ -1034,6 +1269,38 @@ def _is_fused_bf16_linear(mod: nn.Module) -> bool:
         and mod.bias is None
         and mod.weight.dtype == torch.bfloat16
     )
+
+
+def _quantize_rowwise_fp8(
+    weight: torch.Tensor,
+    *,
+    pad_rows_to_16: bool = False,
+    chunk_rows: int = 8192,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a 2D [N, K] weight matrix to per-row float8_e4m3fn + float32 scale."""
+    w_src = weight.detach()
+    n_rows = int(w_src.shape[0])
+    k_cols = int(w_src.shape[1])
+    pad = ((16 - (n_rows % 16)) % 16) if pad_rows_to_16 else 0
+    out_rows = n_rows + pad
+    w_fp8 = torch.empty((out_rows, k_cols), device=w_src.device, dtype=torch.float8_e4m3fn)
+    scale = torch.empty((out_rows,), device=w_src.device, dtype=torch.float32)
+
+    step = max(1, int(chunk_rows))
+    for r0 in range(0, n_rows, step):
+        r1 = min(r0 + step, n_rows)
+        wf = w_src[r0:r1].float()
+        amax = wf.abs().amax(dim=-1)
+        valid = amax > 1e-8
+        sc = torch.where(valid, amax / 448.0, torch.ones_like(amax)).to(torch.float32)
+        inv_sc = torch.where(valid, 448.0 / amax.clamp(min=1e-8), torch.zeros_like(amax))
+        w_fp8[r0:r1].copy_((wf * inv_sc.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn))
+        scale[r0:r1].copy_(sc)
+
+    if pad > 0:
+        w_fp8[n_rows:].zero_()
+        scale[n_rows:].fill_(1.0)
+    return w_fp8, scale
 
 
 class Inkling2FusedRunner:
@@ -1053,10 +1320,13 @@ class Inkling2FusedRunner:
         sliding_kv_mode: str | None = None,
         use_r4_fwht: bool = True,
         sliding_ring_pad: int = 64,
-        conv_history_cap: int = 64,
+        conv_history_cap: int = 16,
         device: torch.device | None = None,
         dtype: torch.dtype = torch.bfloat16,
         use_cuda_graph: bool = True,
+        dense_fp8: bool = False,
+        release_bf16_dense: bool = False,
+        embed_offload_cpu: bool = False,
     ) -> None:
         from .cuda_ext._ops_inkling import (
             KV_MODE_FP8_E4M3,
@@ -1072,6 +1342,9 @@ class Inkling2FusedRunner:
         self.max_batch_size = max(1, int(max_batch_size))
         self.use_r4_fwht = bool(use_r4_fwht)
         self.use_cuda_graph = bool(use_cuda_graph and self.device.type == "cuda")
+        self.dense_fp8 = bool(dense_fp8)
+        self.release_bf16_dense = bool(release_bf16_dense)
+        self.embed_offload_cpu = bool(embed_offload_cpu)
         self.conv_cap = max(int(conv_history_cap), self.cfg.conv_kernel_size + 8)
         self.sliding_ring_cap = int(self.cfg.sliding_window_size) + max(8, int(sliding_ring_pad))
 
@@ -1092,6 +1365,15 @@ class Inkling2FusedRunner:
         self._last_stacked_taps: torch.Tensor | None = None
         self._norm = nn.Identity()
 
+        def _release_linear_weight(mod: nn.Module) -> None:
+            if isinstance(mod, nn.Linear) and isinstance(mod.weight, torch.Tensor):
+                mod.weight.data = torch.empty((0,), device=mod.weight.device, dtype=mod.weight.dtype)
+
+        def _release_buffer(mod: nn.Module, attr: str) -> None:
+            t = getattr(mod, attr, None)
+            if isinstance(t, torch.Tensor) and t.numel() > 0:
+                setattr(mod, attr, torch.empty((0,), device=t.device, dtype=t.dtype))
+
         # Pre-pack static per-layer fused weights and transposed rel_tables once.
         self._layer_cache: list[dict[str, Any]] = []
         for lid in range(self.cfg.num_hidden_layers):
@@ -1110,7 +1392,7 @@ class Inkling2FusedRunner:
             k_proj_w = None
             v_proj_w = None
             if can_fuse_all:
-                if lyr.is_sliding:
+                if lyr.is_sliding and not (self.dense_fp8 and self.cfg.is_loop_layer(lid)):
                     fused_all_w = torch.cat(
                         [
                             attn.q_proj.weight.detach(),
@@ -1160,19 +1442,82 @@ class Inkling2FusedRunner:
                 k_dyn_proj_w = None
                 v_dyn_proj_w = None
 
+            k_proj_w_fused = (
+                torch.cat([k_proj_w, k_dyn_proj_w], dim=0).contiguous()
+                if (not self.dense_fp8 and k_proj_w is not None and k_dyn_proj_w is not None)
+                else None
+            )
+            v_proj_w_fused = (
+                torch.cat([v_proj_w, v_dyn_proj_w], dim=0).contiguous()
+                if (not self.dense_fp8 and v_proj_w is not None and v_dyn_proj_w is not None)
+                else None
+            )
+
+            fused_all_fp8: tuple[torch.Tensor, torch.Tensor] | None = None
+            fused_q_fp8: tuple[torch.Tensor, torch.Tensor] | None = None
+            k_proj_fp8: tuple[torch.Tensor, torch.Tensor] | None = None
+            v_proj_fp8: tuple[torch.Tensor, torch.Tensor] | None = None
+            o_proj_fp8: tuple[torch.Tensor, torch.Tensor] | None = None
+            if self.dense_fp8:
+                if fused_all_w is not None:
+                    fused_all_fp8 = _quantize_rowwise_fp8(fused_all_w, pad_rows_to_16=True)
+                    fused_all_w = None
+                if fused_q_w is not None:
+                    fused_q_fp8 = _quantize_rowwise_fp8(fused_q_w, pad_rows_to_16=True)
+                    fused_q_w = None
+                if k_proj_w is not None:
+                    k_proj_fp8 = _quantize_rowwise_fp8(k_proj_w, pad_rows_to_16=True)
+                    k_proj_w = None
+                if v_proj_w is not None:
+                    v_proj_fp8 = _quantize_rowwise_fp8(v_proj_w, pad_rows_to_16=True)
+                    v_proj_w = None
+                if o_proj_w is not None:
+                    o_proj_fp8 = _quantize_rowwise_fp8(o_proj_w, pad_rows_to_16=True)
+                    o_proj_w = None
+                if self.release_bf16_dense:
+                    if can_fuse_all and (
+                        fused_all_fp8 is not None
+                        or (fused_q_fp8 is not None and k_proj_fp8 is not None and v_proj_fp8 is not None)
+                    ):
+                        _release_linear_weight(attn.q_proj)
+                        _release_linear_weight(attn.k_proj)
+                        _release_linear_weight(attn.v_proj)
+                        _release_linear_weight(attn.rel_proj_linear)
+                        _release_linear_weight(attn.gate_proj)
+                        _release_linear_weight(attn.sink_proj)
+                    if o_proj_fp8 is not None:
+                        _release_linear_weight(attn.o_proj)
+
             msg_down_3 = None
             msg_forget_3 = None
             msg_gain_3 = None
             if lyr.q_msg_gate is not None and lyr.k_msg_gate is not None and lyr.v_msg_gate is not None:
                 msg_down_3 = torch.stack(
                     [lyr.q_msg_gate.down_w, lyr.k_msg_gate.down_w, lyr.v_msg_gate.down_w], dim=0
-                ).contiguous()
+                ).to(dtype=self.dtype).contiguous()
                 msg_forget_3 = torch.stack(
                     [lyr.q_msg_gate.forget_w, lyr.k_msg_gate.forget_w, lyr.v_msg_gate.forget_w], dim=0
-                ).contiguous()
+                ).to(dtype=self.dtype).contiguous()
                 msg_gain_3 = torch.stack(
                     [lyr.q_msg_gate.gain_w, lyr.k_msg_gate.gain_w, lyr.v_msg_gate.gain_w], dim=0
-                ).contiguous()
+                ).to(dtype=self.dtype).contiguous()
+                if self.release_bf16_dense:
+                    for mg in (lyr.q_msg_gate, lyr.k_msg_gate, lyr.v_msg_gate):
+                        _release_buffer(mg, "down_w")
+                        _release_buffer(mg, "forget_w")
+                        _release_buffer(mg, "gain_w")
+
+            mlp_msg_down_w = None
+            mlp_msg_forget_w = None
+            mlp_msg_gain_w = None
+            if lyr.mlp_msg_gate is not None:
+                mlp_msg_down_w = lyr.mlp_msg_gate.down_w.detach().to(dtype=self.dtype).contiguous()
+                mlp_msg_forget_w = lyr.mlp_msg_gate.forget_w.detach().to(dtype=self.dtype).contiguous()
+                mlp_msg_gain_w = lyr.mlp_msg_gate.gain_w.detach().to(dtype=self.dtype).contiguous()
+                if self.release_bf16_dense:
+                    _release_buffer(lyr.mlp_msg_gate, "down_w")
+                    _release_buffer(lyr.mlp_msg_gate, "forget_w")
+                    _release_buffer(lyr.mlp_msg_gate, "gain_w")
 
             self._layer_cache.append(
                 {
@@ -1180,7 +1525,14 @@ class Inkling2FusedRunner:
                     "fused_q_w": fused_q_w,
                     "k_proj_w": k_proj_w,
                     "v_proj_w": v_proj_w,
+                    "k_proj_w_fused": k_proj_w_fused,
+                    "v_proj_w_fused": v_proj_w_fused,
                     "o_proj_w": o_proj_w,
+                    "fused_all_fp8": fused_all_fp8,
+                    "fused_q_fp8": fused_q_fp8,
+                    "k_proj_fp8": k_proj_fp8,
+                    "v_proj_fp8": v_proj_fp8,
+                    "o_proj_fp8": o_proj_fp8,
                     "rel_table_t": rel_table_t,
                     "k_w_lag": k_w_lag,
                     "v_w_lag": v_w_lag,
@@ -1189,14 +1541,52 @@ class Inkling2FusedRunner:
                     "msg_down_3": msg_down_3,
                     "msg_forget_3": msg_forget_3,
                     "msg_gain_3": msg_gain_3,
+                    "mlp_msg_down_w": mlp_msg_down_w,
+                    "mlp_msg_forget_w": mlp_msg_forget_w,
+                    "mlp_msg_gain_w": mlp_msg_gain_w,
                 }
             )
 
         self._lm_head_bf16_w: torch.Tensor | None = (
             model.lm_head.weight.detach().contiguous()
-            if _is_fused_bf16_linear(model.lm_head)
+            if (not self.dense_fp8 and _is_fused_bf16_linear(model.lm_head))
             else None
         )
+        self._lm_head_fp8_w_pad: torch.Tensor | None = None
+        self._lm_head_fp8_scale_pad: torch.Tensor | None = None
+        self._lm_head_vocab_n: int = 0
+        self.lm_head_fp8_w: torch.Tensor | None = None
+        self.lm_head_fp8_scale: torch.Tensor | None = None
+        if self.dense_fp8 and _is_fused_bf16_linear(model.lm_head):
+            self._lm_head_vocab_n = int(model.lm_head.weight.shape[0])
+            self._lm_head_fp8_w_pad, self._lm_head_fp8_scale_pad = _quantize_rowwise_fp8(
+                model.lm_head.weight.detach(), pad_rows_to_16=True
+            )
+            self.lm_head_fp8_w = self._lm_head_fp8_w_pad[: self._lm_head_vocab_n]
+            self.lm_head_fp8_scale = self._lm_head_fp8_scale_pad[: self._lm_head_vocab_n]
+            if self.release_bf16_dense:
+                _release_linear_weight(model.lm_head)
+
+        self._embed_weight_cpu: torch.Tensor | None = None
+        self._embed_pin_buf: torch.Tensor | None = None
+        if (
+            self.embed_offload_cpu
+            and isinstance(model.embed_tokens, nn.Embedding)
+            and isinstance(model.embed_tokens.weight, torch.Tensor)
+            and model.embed_tokens.weight.numel() > 0
+        ):
+            w_emb = model.embed_tokens.weight
+            emb_cpu = w_emb.detach().to(device="cpu", dtype=w_emb.dtype).contiguous()
+            if self.device.type == "cuda":
+                emb_cpu = emb_cpu.pin_memory()
+                self._embed_pin_buf = torch.empty(
+                    (64, self.cfg.hidden_size), device="cpu", dtype=w_emb.dtype
+                ).pin_memory()
+            self._embed_weight_cpu = emb_cpu
+            w_emb.data = torch.empty((0,), device=w_emb.device, dtype=w_emb.dtype)
+
+        if (self.release_bf16_dense or self.embed_offload_cpu) and self.device.type == "cuda":
+            torch.cuda.empty_cache()
 
         # Build visit schedule: (visit_idx, layer_idx, loop_pass, loop_layer_idx)
         self._visit_schedule: list[tuple[int, int, int, int]] = []
@@ -1212,7 +1602,7 @@ class Inkling2FusedRunner:
             self._visit_schedule.append((v_i, lid, 0, -1))
             v_i += 1
 
-        # Allocate per-visit KV caches (40 sliding ring + 8 global R4KV/FP8/BF16) and conv rings.
+        # Allocate per-visit KV caches (40 sliding ring + 8 global R4K_R2V/R4KV/FP8/BF16) and conv rings.
         h_kv = self.cfg.num_key_value_heads
         d_head = self.cfg.head_dim
         h_dim = self.cfg.hidden_size
@@ -1268,26 +1658,65 @@ class Inkling2FusedRunner:
                 self._v_scales.append(
                     torch.ones((max_b, h_kv, cap, n_groups), device=self.device, dtype=torch.float16)
                 )
+            elif kv_mode == KV_MODE_R4K_R2V:
+                self._k_caches.append(
+                    torch.zeros((max_b, h_kv, cap, d_head // 2), device=self.device, dtype=torch.uint8)
+                )
+                self._v_caches.append(
+                    torch.zeros((max_b, h_kv, cap, d_head // 4), device=self.device, dtype=torch.uint8)
+                )
+                self._k_scales.append(
+                    torch.ones((max_b, h_kv, cap, n_groups), device=self.device, dtype=torch.float16)
+                )
+                self._v_scales.append(
+                    torch.ones((max_b, h_kv, cap, n_groups), device=self.device, dtype=torch.float16)
+                )
 
             self._k_convs.append(
-                torch.zeros((max_b, self.conv_cap, h_kv * d_head), device=self.device, dtype=torch.float32)
+                torch.zeros((max_b, self.conv_cap, h_kv * d_head), device=self.device, dtype=self.dtype)
             )
             self._v_convs.append(
-                torch.zeros((max_b, self.conv_cap, h_kv * d_head), device=self.device, dtype=torch.float32)
+                torch.zeros((max_b, self.conv_cap, h_kv * d_head), device=self.device, dtype=self.dtype)
             )
             self._attn_convs.append(
-                torch.zeros((max_b, self.conv_cap, h_dim), device=self.device, dtype=torch.float32)
+                torch.zeros((max_b, self.conv_cap, h_dim), device=self.device, dtype=self.dtype)
             )
             self._mlp_convs.append(
-                torch.zeros((max_b, self.conv_cap, h_dim), device=self.device, dtype=torch.float32)
+                torch.zeros((max_b, self.conv_cap, h_dim), device=self.device, dtype=self.dtype)
             )
 
-        # Graph cache keyed by (m, capture_hidden, raw_logits, num_global_splits)
-        self._graphs: dict[tuple[int, bool, bool, int], dict[str, Any]] = {}
+        # Graph cache keyed by (m, capture_hidden, raw_logits, global_splits, sliding_splits, slots_grouped, inline_conv)
+        self._graphs: dict[tuple[int, bool, bool, int, int, bool, bool], dict[str, Any]] = {}
+        self._capture_stream: torch.cuda.Stream | None = None
         self._splitk_scratch: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         self._slot0_t = torch.zeros((1,), device=self.device, dtype=torch.int32)
         self._pos1_t = torch.zeros((1,), device=self.device, dtype=torch.int32)
         self._tok1_t = torch.zeros((1,), device=self.device, dtype=torch.long)
+        self._tok1_cpu = torch.zeros((1,), device="cpu", dtype=torch.long)
+
+    def _lookup_embed_raw_cpu(self, token_ids: torch.Tensor) -> torch.Tensor:
+        assert self._embed_weight_cpu is not None
+        ids_cpu = (
+            token_ids.detach().to(device="cpu", dtype=torch.long).reshape(-1)
+            if token_ids.device.type != "cpu" or token_ids.dtype != torch.long
+            else token_ids.reshape(-1)
+        )
+        m_i = int(ids_cpu.shape[0])
+        if self._embed_pin_buf is not None and m_i <= int(self._embed_pin_buf.shape[0]):
+            out_cpu = self._embed_pin_buf[:m_i]
+            torch.index_select(self._embed_weight_cpu, 0, ids_cpu, out=out_cpu)
+            return out_cpu
+        return torch.index_select(self._embed_weight_cpu, 0, ids_cpu)
+
+    def _lookup_embed_raw_gpu(self, token_ids: torch.Tensor) -> torch.Tensor:
+        raw_cpu = self._lookup_embed_raw_cpu(token_ids)
+        if self.device.type == "cuda":
+            return raw_cpu.to(device=self.device, non_blocking=raw_cpu.is_pinned())
+        return raw_cpu
+
+    def _copy_embed_raw_into(self, token_ids: torch.Tensor, dst_gpu: torch.Tensor) -> None:
+        raw_cpu = self._lookup_embed_raw_cpu(token_ids)
+        dst_gpu.copy_(raw_cpu, non_blocking=(self.device.type == "cuda" and raw_cpu.is_pinned()))
 
     @property
     def seq_len(self) -> int:
@@ -1327,19 +1756,55 @@ class Inkling2FusedRunner:
     def crop(self, seq_len: int) -> None:
         self._seq_len = max(0, int(seq_len))
 
+    def _choose_sliding_splits(self, m: int, kv_len_hint: int = -1) -> int:
+        eff_len = (
+            min(self.max_seq_len, self.cfg.sliding_window_size)
+            if kv_len_hint <= 0
+            else min(int(kv_len_hint), self.cfg.sliding_window_size)
+        )
+        if m <= 8:
+            if eff_len <= 64:
+                return 1
+            if eff_len <= 256:
+                return 4
+            return 8
+        if m >= 16:
+            if eff_len <= 64:
+                return 1
+            if eff_len < 256:
+                return 2
+            return 4
+        return 1
+
     def _choose_global_splits(self, m: int, kv_len_hint: int = -1) -> int:
         eff_len = self.max_seq_len if kv_len_hint <= 0 else int(kv_len_hint)
-        if eff_len <= 1024:
-            return 1
-        if m >= 32:
-            return 2 if eff_len <= 4096 else 4
-        if m >= 8:
-            return 4 if eff_len <= 16384 else 8
-        if eff_len <= 4096:
+        if m <= 8:
+            if eff_len <= 64:
+                return 1
+            if eff_len > 262144:
+                return 256
+            if eff_len > 65536:
+                return 128
+            if eff_len > 16384:
+                return 64
+            if eff_len > 4096:
+                return 32
+            if eff_len > 1024:
+                return 16
+            if eff_len > 256:
+                return 8
             return 4
-        if eff_len <= 32768:
-            return 16
-        return 32
+        if m >= 16:
+            if eff_len <= 64:
+                return 1
+            if eff_len < 256:
+                return 2
+            return 4
+        if eff_len <= 512:
+            return 1
+        if eff_len > 4096:
+            return 4
+        return 2
 
     def _get_splitk_scratch(
         self, m: int, num_splits: int
@@ -1372,14 +1837,22 @@ class Inkling2FusedRunner:
         prev_hidden: torch.Tensor | None = None,
         msg_query: torch.Tensor | None = None,
         global_num_splits: int = 1,
+        sliding_num_splits: int = 1,
         p_out: torch.Tensor | None = None,
         p_m: torch.Tensor | None = None,
         p_l: torch.Tensor | None = None,
         update_cache: bool = True,
+        slots_grouped: bool = True,
+        max_tokens_per_slot: int = 0,
     ) -> tuple[torch.Tensor, int]:
+        from .cuda_ext._build import _use_direct_ext
         from .cuda_ext._ops_inkling import (
             KV_MODE_R4KV_4BIT,
+            has_inkling_engine_ops,
             inkling_bf16_gemv_fused,
+            inkling_bf16_gemv_qkv3,
+            inkling_fp8_gemv_fused,
+            inkling_fp8_gemv_qkv3,
             inkling_post_attn_mlp_pre,
             inkling_post_mlp_res,
             inkling_pre_attn_fused,
@@ -1393,7 +1866,7 @@ class Inkling2FusedRunner:
         lc = self._layer_cache[lid]
         is_sl = lyr.is_sliding
         kv_mode = self._visit_kv_modes[visit_idx]
-        use_fwht = (kv_mode == KV_MODE_R4KV_4BIT) and self.use_r4_fwht
+        use_fwht = (kv_mode in (KV_MODE_R4KV_4BIT, KV_MODE_R4K_R2V)) and self.use_r4_fwht
 
         # 1. Fused BlockAttnRes + MessageAttnRes + MessageGate + Weighted RMSNorm
         q_in, k_in, v_in, mlp_msg = inkling_pre_attn_fused(
@@ -1420,11 +1893,39 @@ class Inkling2FusedRunner:
         n_kv = cfg.num_key_value_heads * cfg.head_dim
         n_rel = cfg.num_attention_heads * cfg.d_rel
         n_h = cfg.num_attention_heads
+        has_dyn = isinstance(attn.k_sconv, Inkling2ExactDynamicShortConv)
+        k_dyn_w: torch.Tensor | None = None
+        v_dyn_w: torch.Tensor | None = None
 
         if k_in is None:
             k_in = q_in
             v_in = q_in
-            if lc["fused_all_w"] is not None:
+            if lc["fused_all_fp8"] is not None:
+                fw, fs = lc["fused_all_fp8"]
+                fused_out = inkling_fp8_gemv_fused(q_in, fw, fs)
+                o0 = n_q
+                o1 = o0 + n_kv
+                o2 = o1 + n_kv
+                o3 = o2 + n_rel
+                o4 = o3 + n_q
+                q_raw = fused_out[:, :o0]
+                k_raw = fused_out[:, o0:o1]
+                v_raw = fused_out[:, o1:o2]
+                rel_raw = fused_out[:, o2:o3]
+                gate_raw = fused_out[:, o3:o4]
+                sinks = fused_out[:, o4 : o4 + n_h]
+            elif lc["fused_q_fp8"] is not None and lc["k_proj_fp8"] is not None and lc["v_proj_fp8"] is not None:
+                wq_f, sq_f = lc["fused_q_fp8"]
+                wk_f, sk_f = lc["k_proj_fp8"]
+                wv_f, sv_f = lc["v_proj_fp8"]
+                fq, fk, fv = inkling_fp8_gemv_qkv3(q_in, wq_f, sq_f, k_in, wk_f, sk_f, v_in, wv_f, sv_f)
+                q_raw = fq[:, :n_q]
+                rel_raw = fq[:, n_q : n_q + n_rel]
+                gate_raw = fq[:, n_q + n_rel : n_q + n_rel + n_q]
+                sinks = fq[:, n_q + n_rel + n_q : n_q + n_rel + n_q + n_h]
+                k_raw = fk[:, :n_kv] if int(fk.shape[-1]) > n_kv else fk
+                v_raw = fv[:, :n_kv] if int(fv.shape[-1]) > n_kv else fv
+            elif lc["fused_all_w"] is not None:
                 fused_out = inkling_bf16_gemv_fused(q_in, lc["fused_all_w"])
                 o0 = n_q
                 o1 = o0 + n_kv
@@ -1446,14 +1947,35 @@ class Inkling2FusedRunner:
                 sinks = attn.sink_proj(q_in)
         else:
             assert v_in is not None
-            if lc["fused_q_w"] is not None:
-                fq = inkling_bf16_gemv_fused(q_in, lc["fused_q_w"])
+            if lc["fused_q_fp8"] is not None and lc["k_proj_fp8"] is not None and lc["v_proj_fp8"] is not None:
+                wq_f, sq_f = lc["fused_q_fp8"]
+                wk_f, sk_f = lc["k_proj_fp8"]
+                wv_f, sv_f = lc["v_proj_fp8"]
+                fq, fk, fv = inkling_fp8_gemv_qkv3(q_in, wq_f, sq_f, k_in, wk_f, sk_f, v_in, wv_f, sv_f)
                 q_raw = fq[:, :n_q]
                 rel_raw = fq[:, n_q : n_q + n_rel]
                 gate_raw = fq[:, n_q + n_rel : n_q + n_rel + n_q]
                 sinks = fq[:, n_q + n_rel + n_q : n_q + n_rel + n_q + n_h]
-                k_raw = inkling_bf16_gemv_fused(k_in, lc["k_proj_w"])
-                v_raw = inkling_bf16_gemv_fused(v_in, lc["v_proj_w"])
+                k_raw = fk[:, :n_kv] if int(fk.shape[-1]) > n_kv else fk
+                v_raw = fv[:, :n_kv] if int(fv.shape[-1]) > n_kv else fv
+            elif lc["fused_q_w"] is not None:
+                wk = lc["k_proj_w_fused"] if lc["k_proj_w_fused"] is not None else lc["k_proj_w"]
+                wv = lc["v_proj_w_fused"] if lc["v_proj_w_fused"] is not None else lc["v_proj_w"]
+                fq, fk, fv = inkling_bf16_gemv_qkv3(q_in, lc["fused_q_w"], k_in, wk, v_in, wv)
+                q_raw = fq[:, :n_q]
+                rel_raw = fq[:, n_q : n_q + n_rel]
+                gate_raw = fq[:, n_q + n_rel : n_q + n_rel + n_q]
+                sinks = fq[:, n_q + n_rel + n_q : n_q + n_rel + n_q + n_h]
+                if lc["k_proj_w_fused"] is not None:
+                    k_raw = fk[:, :n_kv]
+                    k_dyn_w = fk[:, n_kv:]
+                else:
+                    k_raw = fk
+                if lc["v_proj_w_fused"] is not None:
+                    v_raw = fv[:, :n_kv]
+                    v_dyn_w = fv[:, n_kv:]
+                else:
+                    v_raw = fv
             else:
                 q_raw = attn.q_proj(q_in)
                 rel_raw = attn.rel_proj_linear(q_in)
@@ -1462,7 +1984,7 @@ class Inkling2FusedRunner:
                 k_raw = attn.k_proj(k_in)
                 v_raw = attn.v_proj(v_in)
 
-        if isinstance(attn.k_sconv, Inkling2ExactDynamicShortConv):
+        if has_dyn and k_dyn_w is None:
             k_dyn_w = (
                 inkling_bf16_gemv_fused(k_in, lc["k_dyn_proj_w"])
                 if lc["k_dyn_proj_w"] is not None
@@ -1473,68 +1995,129 @@ class Inkling2FusedRunner:
                 if lc["v_dyn_proj_w"] is not None
                 else attn.v_sconv.weight_proj(v_in)
             )
+
+        # Fused Q/Rel ScaledL2Clip + LogScale + K/V ShortConv + Clip/Norm + KV Pack/Write
+        use_r4k_r2v_cpu_ref = kv_mode == KV_MODE_R4K_R2V and not (
+            q_raw.is_cuda and _use_direct_ext() and has_inkling_engine_ops()
+        )
+        if use_r4k_r2v_cpu_ref:
+            q_ready, rel_ready = _r4k_r2v_qkv_sconv_clip_write_ref(
+                q_raw,
+                k_raw,
+                v_raw,
+                rel_raw,
+                attn.q_clip_scale,
+                attn.rel_clip_scale,
+                lc["k_w_lag"],
+                lc["v_w_lag"],
+                self._k_convs[visit_idx],
+                self._v_convs[visit_idx],
+                self._k_caches[visit_idx],
+                self._v_caches[visit_idx],
+                slot_ids,
+                pos_ids,
+                k_dyn_w=k_dyn_w,
+                v_dyn_w=v_dyn_w,
+                k_scales=self._k_scales[visit_idx],
+                v_scales=self._v_scales[visit_idx],
+                is_sliding=is_sl,
+                is_ring_cache=is_sl,
+                update_cache=update_cache,
+                use_r4_fwht=use_fwht,
+                qk_clip_threshold=cfg.qk_l2_clip_threshold,
+                rel_clip_threshold=cfg.rel_l2_clip_threshold,
+                log_n_floor=cfg.log_scaling_n_floor,
+                log_alpha=cfg.log_scaling_alpha,
+                rms_norm_eps=cfg.rms_norm_eps,
+            )
         else:
-            k_dyn_w = None
-            v_dyn_w = None
+            q_ready, rel_ready = inkling_qkv_sconv_clip_write(
+                q_raw,
+                k_raw,
+                v_raw,
+                rel_raw,
+                attn.q_clip_scale,
+                attn.rel_clip_scale,
+                lc["k_w_lag"],
+                lc["v_w_lag"],
+                self._k_convs[visit_idx],
+                self._v_convs[visit_idx],
+                self._k_caches[visit_idx],
+                self._v_caches[visit_idx],
+                slot_ids,
+                pos_ids,
+                k_dyn_w=k_dyn_w,
+                v_dyn_w=v_dyn_w,
+                k_scales=self._k_scales[visit_idx],
+                v_scales=self._v_scales[visit_idx],
+                kv_mode=kv_mode,
+                is_sliding=is_sl,
+                is_ring_cache=is_sl,
+                update_cache=update_cache,
+                use_r4_fwht=use_fwht,
+                qk_clip_threshold=cfg.qk_l2_clip_threshold,
+                rel_clip_threshold=cfg.rel_l2_clip_threshold,
+                log_n_floor=cfg.log_scaling_n_floor,
+                log_alpha=cfg.log_scaling_alpha,
+                rms_norm_eps=cfg.rms_norm_eps,
+                slots_grouped=slots_grouped,
+                max_tokens_per_slot=max_tokens_per_slot,
+            )
 
-        # 3. Fused Q/Rel ScaledL2Clip + LogScale + K/V ShortConv + Clip/Norm + KV Pack/Write
-        q_ready, rel_ready = inkling_qkv_sconv_clip_write(
-            q_raw,
-            k_raw,
-            v_raw,
-            rel_raw,
-            attn.q_clip_scale,
-            attn.rel_clip_scale,
-            lc["k_w_lag"],
-            lc["v_w_lag"],
-            self._k_convs[visit_idx],
-            self._v_convs[visit_idx],
-            self._k_caches[visit_idx],
-            self._v_caches[visit_idx],
-            slot_ids,
-            pos_ids,
-            k_dyn_w=k_dyn_w,
-            v_dyn_w=v_dyn_w,
-            k_scales=self._k_scales[visit_idx],
-            v_scales=self._v_scales[visit_idx],
-            kv_mode=kv_mode,
-            is_sliding=is_sl,
-            is_ring_cache=is_sl,
-            update_cache=update_cache,
-            use_r4_fwht=use_fwht,
-            qk_clip_threshold=cfg.qk_l2_clip_threshold,
-            rel_clip_threshold=cfg.rel_l2_clip_threshold,
-            log_n_floor=cfg.log_scaling_n_floor,
-            log_alpha=cfg.log_scaling_alpha,
-            rms_norm_eps=cfg.rms_norm_eps,
-        )
-
-        # 4. Fused Split-K Attention + On-the-fly Rel Bias + Sink + Sigmoid Gate
-        n_sp = 1 if is_sl else global_num_splits
-        gated_attn = inkling_splitk_attn_gate(
-            q_ready,
-            rel_ready,
-            lc["rel_table_t"],
-            sinks,
-            self._k_caches[visit_idx],
-            self._v_caches[visit_idx],
-            slot_ids,
-            pos_ids,
-            gate_attn=gate_raw,
-            k_scales=self._k_scales[visit_idx],
-            v_scales=self._v_scales[visit_idx],
-            kv_mode=kv_mode,
-            sliding_window=cfg.sliding_window_size if is_sl else 0,
-            is_ring_cache=is_sl,
-            rel_table_transposed=True,
-            use_r4_fwht=use_fwht,
-            num_splits=n_sp,
-            out_dtype=self.dtype,
-            partial_out=None if n_sp <= 1 else p_out,
-            partial_m=None if n_sp <= 1 else p_m,
-            partial_l=None if n_sp <= 1 else p_l,
-        )
-        if lc["o_proj_w"] is not None:
+        # Fused Split-K Attention + On-the-fly Rel Bias + Sink + Sigmoid Gate
+        n_sp = sliding_num_splits if is_sl else global_num_splits
+        if use_r4k_r2v_cpu_ref:
+            gated_attn = _r4k_r2v_splitk_attn_gate_ref(
+                q_ready,
+                rel_ready,
+                lc["rel_table_t"],
+                sinks,
+                self._k_caches[visit_idx],
+                self._v_caches[visit_idx],
+                slot_ids,
+                pos_ids,
+                gate_attn=gate_raw,
+                k_scales=self._k_scales[visit_idx],
+                v_scales=self._v_scales[visit_idx],
+                sliding_window=cfg.sliding_window_size if is_sl else 0,
+                is_ring_cache=is_sl,
+                rel_table_transposed=True,
+                use_r4_fwht=use_fwht,
+                out_dtype=self.dtype,
+            )
+        else:
+            gated_attn = inkling_splitk_attn_gate(
+                q_ready,
+                rel_ready,
+                lc["rel_table_t"],
+                sinks,
+                self._k_caches[visit_idx],
+                self._v_caches[visit_idx],
+                slot_ids,
+                pos_ids,
+                gate_attn=gate_raw,
+                k_scales=self._k_scales[visit_idx],
+                v_scales=self._v_scales[visit_idx],
+                kv_mode=kv_mode,
+                sliding_window=cfg.sliding_window_size if is_sl else 0,
+                is_ring_cache=is_sl,
+                rel_table_transposed=True,
+                use_r4_fwht=use_fwht,
+                num_splits=n_sp,
+                max_splits=max(256, n_sp),
+                out_dtype=self.dtype,
+                partial_out=None if n_sp <= 1 else p_out,
+                partial_m=None if n_sp <= 1 else p_m,
+                partial_l=None if n_sp <= 1 else p_l,
+                slots_grouped=slots_grouped,
+                max_tokens_per_slot=max_tokens_per_slot,
+            )
+        if lc["o_proj_fp8"] is not None:
+            ow_f, os_f = lc["o_proj_fp8"]
+            attn_out = inkling_fp8_gemv_fused(gated_attn, ow_f, os_f)
+            if int(attn_out.shape[-1]) > cfg.hidden_size:
+                attn_out = attn_out[:, : cfg.hidden_size].contiguous()
+        elif lc["o_proj_w"] is not None:
             attn_out = inkling_bf16_gemv_fused(gated_attn, lc["o_proj_w"])
         else:
             attn_out = attn.o_proj(gated_attn)
@@ -1554,11 +2137,13 @@ class Inkling2FusedRunner:
             is_block_boundary=lyr.is_block_boundary,
             update_cache=update_cache,
             mlp_msg=mlp_msg,
-            mlp_msg_down_w=lyr.mlp_msg_gate.down_w if mlp_msg is not None else None,
-            mlp_msg_forget_w=lyr.mlp_msg_gate.forget_w if mlp_msg is not None else None,
-            mlp_msg_gain_w=lyr.mlp_msg_gate.gain_w if mlp_msg is not None else None,
+            mlp_msg_down_w=lc["mlp_msg_down_w"] if mlp_msg is not None else None,
+            mlp_msg_forget_w=lc["mlp_msg_forget_w"] if mlp_msg is not None else None,
+            mlp_msg_gain_w=lc["mlp_msg_gain_w"] if mlp_msg is not None else None,
             rms_norm_eps=cfg.rms_norm_eps,
             out_dtype=self.dtype,
+            slots_grouped=slots_grouped,
+            max_tokens_per_slot=max_tokens_per_slot,
         )
         new_n_blocks = n_blocks + (1 if lyr.is_block_boundary else 0)
 
@@ -1575,6 +2160,8 @@ class Inkling2FusedRunner:
             pos_ids,
             update_cache=update_cache,
             out_dtype=self.dtype,
+            slots_grouped=slots_grouped,
+            max_tokens_per_slot=max_tokens_per_slot,
         )
         return new_h, new_n_blocks
 
@@ -1587,21 +2174,35 @@ class Inkling2FusedRunner:
         capture_hidden: bool = False,
         raw_logits: bool = False,
         global_num_splits: int = 1,
+        sliding_num_splits: int = 1,
         update_cache: bool = True,
         taps_out_buf: torch.Tensor | None = None,
+        slots_grouped: bool = True,
+        max_tokens_per_slot: int = 0,
+        embed_raw_in: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Graph-safe zero-host-sync 48-visit forward for M tokens across arbitrary slots."""
-        from .cuda_ext._ops_inkling import inkling_bf16_gemv_fused, inkling_pre_attn_fused
+        from .cuda_ext._ops_inkling import (
+            inkling_bf16_gemv_fused,
+            inkling_fp8_gemv_fused,
+            inkling_pre_attn_fused,
+        )
 
         cfg = self.cfg
         m_mod = self.model
         bsz_m = int(token_ids.shape[0])
-        hidden = m_mod.embed(token_ids).to(self.dtype)
+        if embed_raw_in is not None:
+            hidden = _weighted_rms_norm(embed_raw_in, m_mod.embed_norm_w, cfg.rms_norm_eps).to(self.dtype)
+        elif self._embed_weight_cpu is not None:
+            raw_emb = self._lookup_embed_raw_gpu(token_ids)
+            hidden = _weighted_rms_norm(raw_emb, m_mod.embed_norm_w, cfg.rms_norm_eps).to(self.dtype)
+        else:
+            hidden = m_mod.embed(token_ids).to(self.dtype)
         max_blocks = max(8, (cfg.num_hidden_layers // max(1, cfg.n_layers_per_attn_res_block)) + 4)
         block_states = hidden.new_zeros((bsz_m, max_blocks, cfg.hidden_size))
         n_blocks = 0
 
-        p_out, p_m, p_l = self._get_splitk_scratch(bsz_m, global_num_splits)
+        p_out, p_m, p_l = self._get_splitk_scratch(bsz_m, max(global_num_splits, sliding_num_splits))
 
         tap_pos_map: dict[int, int] = (
             {tid: idx for idx, tid in enumerate(self._tap_indices)} if capture_hidden else {}
@@ -1625,16 +2226,19 @@ class Inkling2FusedRunner:
                 slot_ids,
                 pos_ids,
                 global_num_splits=global_num_splits,
+                sliding_num_splits=sliding_num_splits,
                 p_out=p_out,
                 p_m=p_m,
                 p_l=p_l,
                 update_cache=update_cache,
+                slots_grouped=slots_grouped,
+                max_tokens_per_slot=max_tokens_per_slot,
             )
             if visit_idx in tap_pos_map and taps_out_buf is not None:
                 taps_out_buf[:, tap_pos_map[visit_idx], :].copy_(hidden)
             visit_idx += 1
 
-        pre_loop_hidden = hidden.clone()
+        pre_loop_hidden = hidden
         pre_loop_n_blocks = n_blocks
         pre_loop_blocks = block_states[:, :pre_loop_n_blocks, :].clone()
 
@@ -1648,19 +2252,22 @@ class Inkling2FusedRunner:
                 slot_ids,
                 pos_ids,
                 global_num_splits=global_num_splits,
+                sliding_num_splits=sliding_num_splits,
                 p_out=p_out,
                 p_m=p_m,
                 p_l=p_l,
                 update_cache=update_cache,
+                slots_grouped=slots_grouped,
+                max_tokens_per_slot=max_tokens_per_slot,
             )
             if visit_idx in tap_pos_map and taps_out_buf is not None:
                 taps_out_buf[:, tap_pos_map[visit_idx], :].copy_(hidden)
             visit_idx += 1
 
-        for _loop_iter in range(1, cfg.loop_num_passes):
+        for loop_iter in range(1, cfg.loop_num_passes):
             prev_blocks = block_states[:, pre_loop_n_blocks + 1 : n_blocks, :].clone()
-            prev_hidden = hidden.clone()
-            hidden = pre_loop_hidden.clone()
+            prev_hidden = hidden
+            hidden = pre_loop_hidden if loop_iter == cfg.loop_num_passes - 1 else pre_loop_hidden.clone()
             block_states[:, :pre_loop_n_blocks, :].copy_(pre_loop_blocks)
             n_blocks = pre_loop_n_blocks
             for loop_layer_idx, lid in enumerate(range(cfg.loop_start, cfg.loop_end)):
@@ -1676,10 +2283,13 @@ class Inkling2FusedRunner:
                     prev_hidden=prev_hidden,
                     msg_query=m_mod.message_queries[loop_layer_idx],
                     global_num_splits=global_num_splits,
+                    sliding_num_splits=sliding_num_splits,
                     p_out=p_out,
                     p_m=p_m,
                     p_l=p_l,
                     update_cache=update_cache,
+                    slots_grouped=slots_grouped,
+                    max_tokens_per_slot=max_tokens_per_slot,
                 )
                 if visit_idx in tap_pos_map and taps_out_buf is not None:
                     taps_out_buf[:, tap_pos_map[visit_idx], :].copy_(hidden)
@@ -1695,12 +2305,15 @@ class Inkling2FusedRunner:
                 slot_ids,
                 pos_ids,
                 global_num_splits=global_num_splits,
+                sliding_num_splits=sliding_num_splits,
                 p_out=p_out,
                 p_m=p_m,
                 p_l=p_l,
                 update_cache=update_cache,
+                slots_grouped=slots_grouped,
+                max_tokens_per_slot=max_tokens_per_slot,
             )
-            if visit_idx in tap_pos_map and taps_out_buf is not None:
+            if visit_idx in tap_pos_map and visit_idx != (cfg.total_visits - 1) and taps_out_buf is not None:
                 taps_out_buf[:, tap_pos_map[visit_idx], :].copy_(hidden)
             visit_idx += 1
 
@@ -1715,13 +2328,25 @@ class Inkling2FusedRunner:
             out_dtype=self.dtype,
         )
         h_norm = self._norm(h_norm)
+        last_visit_idx = cfg.total_visits - 1
+        if last_visit_idx in tap_pos_map and taps_out_buf is not None:
+            taps_out_buf[:, tap_pos_map[last_visit_idx], :].copy_(h_norm)
 
-        if self._lm_head_bf16_w is not None:
+        if self._lm_head_fp8_w_pad is not None and self._lm_head_fp8_scale_pad is not None:
+            logits_raw = inkling_fp8_gemv_fused(h_norm, self._lm_head_fp8_w_pad, self._lm_head_fp8_scale_pad)
+            eff_vocab = min(self._lm_head_vocab_n, int(cfg.unpadded_vocab_size))
+            if int(logits_raw.shape[-1]) > eff_vocab:
+                logits_raw = logits_raw[..., :eff_vocab]
+            if raw_logits:
+                logits = logits_raw.contiguous()
+            else:
+                logits = _softcap(logits_raw.float(), cfg.final_logit_softcapping)
+        elif self._lm_head_bf16_w is not None:
             logits_raw = inkling_bf16_gemv_fused(h_norm, self._lm_head_bf16_w)
             if int(logits_raw.shape[-1]) > cfg.unpadded_vocab_size:
-                logits_raw = logits_raw[:, : cfg.unpadded_vocab_size]
+                logits_raw = logits_raw[..., : cfg.unpadded_vocab_size]
             if raw_logits:
-                logits = logits_raw
+                logits = logits_raw.contiguous()
             else:
                 logits = _softcap(logits_raw.float(), cfg.final_logit_softcapping)
         else:
@@ -1736,33 +2361,49 @@ class Inkling2FusedRunner:
         capture_hidden: bool = False,
         raw_logits: bool = False,
         kv_len_hint: int = -1,
+        slots_grouped: bool = True,
+        max_tokens_per_slot: int = 0,
     ) -> dict[str, Any] | None:
         """Capture a static CUDA Graph for M tokens (single-stream M=1, verify M=2..8, or batch M=8..320)."""
         if not self.use_cuda_graph:
             return None
         m_i = int(m)
         n_splits = self._choose_global_splits(m_i, kv_len_hint=kv_len_hint)
-        key = (m_i, bool(capture_hidden), bool(raw_logits), n_splits)
+        s_splits = self._choose_sliding_splits(m_i, kv_len_hint=kv_len_hint)
+        eff_per_slot = int(max_tokens_per_slot) if int(max_tokens_per_slot) > 0 else m_i
+        inline_conv = eff_per_slot <= (self.conv_cap - self.cfg.conv_kernel_size)
+        key = (m_i, bool(capture_hidden), bool(raw_logits), n_splits, s_splits, bool(slots_grouped), inline_conv)
         if key in self._graphs:
             return self._graphs[key]
 
-        # Snapshot mutable conv/kv state around capture so capture leaves state clean.
-        saved_k_convs = [b.clone() for b in self._k_convs]
-        saved_v_convs = [b.clone() for b in self._v_convs]
-        saved_a_convs = [b.clone() for b in self._attn_convs]
-        saved_m_convs = [b.clone() for b in self._mlp_convs]
+        # Snapshot slot-0 pos-0 conv and KV entries around capture so capture never clobbers BOS/pos-0 state.
+        saved_k_convs = [b[0, 0, :].clone() for b in self._k_convs]
+        saved_v_convs = [b[0, 0, :].clone() for b in self._v_convs]
+        saved_a_convs = [b[0, 0, :].clone() for b in self._attn_convs]
+        saved_m_convs = [b[0, 0, :].clone() for b in self._mlp_convs]
+        saved_k_pos0 = [b[0, :, 0, :].clone() for b in self._k_caches]
+        saved_v_pos0 = [b[0, :, 0, :].clone() for b in self._v_caches]
+        saved_k_sc0 = [sc[0, :, 0].clone() if sc is not None else None for sc in self._k_scales]
+        saved_v_sc0 = [sc[0, :, 0].clone() if sc is not None else None for sc in self._v_scales]
 
         tok_in = torch.zeros((m_i,), device=self.device, dtype=torch.long)
         slot_in = torch.zeros((m_i,), device=self.device, dtype=torch.int32)
         pos_in = torch.zeros((m_i,), device=self.device, dtype=torch.int32)
+        embed_in = (
+            torch.zeros((m_i, self.cfg.hidden_size), device=self.device, dtype=self._embed_weight_cpu.dtype)
+            if self._embed_weight_cpu is not None
+            else None
+        )
         taps_buf = (
             torch.empty((m_i, len(self._tap_indices), self.cfg.hidden_size), device=self.device, dtype=self.dtype)
             if (capture_hidden and self._tap_indices)
             else None
         )
 
-        # Warmup on side stream before CUDA Graph capture.
-        s = torch.cuda.Stream(device=self.device)
+        # Warmup and capture on a single persistent side stream to avoid stream-keyed workspace leaks.
+        if self._capture_stream is None:
+            self._capture_stream = torch.cuda.Stream(device=self.device)
+        s = self._capture_stream
         s.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(s):
             with torch.inference_mode():
@@ -1774,13 +2415,17 @@ class Inkling2FusedRunner:
                         capture_hidden=capture_hidden,
                         raw_logits=raw_logits,
                         global_num_splits=n_splits,
+                        sliding_num_splits=s_splits,
                         update_cache=True,
                         taps_out_buf=taps_buf,
+                        slots_grouped=slots_grouped,
+                        max_tokens_per_slot=max_tokens_per_slot,
+                        embed_raw_in=embed_in,
                     )
         torch.cuda.current_stream(self.device).wait_stream(s)
 
         g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
+        with torch.cuda.graph(g, stream=s):
             with torch.inference_mode():
                 logits_out, h_out, _ = self._forward_tokens_body(
                     tok_in,
@@ -1789,29 +2434,45 @@ class Inkling2FusedRunner:
                     capture_hidden=capture_hidden,
                     raw_logits=raw_logits,
                     global_num_splits=n_splits,
+                    sliding_num_splits=s_splits,
                     update_cache=True,
                     taps_out_buf=taps_buf,
+                    slots_grouped=slots_grouped,
+                    max_tokens_per_slot=max_tokens_per_slot,
+                    embed_raw_in=embed_in,
                 )
         torch.cuda.synchronize(self.device)
 
         for dst, src in zip(self._k_convs, saved_k_convs):
-            dst.copy_(src)
+            dst[0, 0, :].copy_(src)
         for dst, src in zip(self._v_convs, saved_v_convs):
-            dst.copy_(src)
+            dst[0, 0, :].copy_(src)
         for dst, src in zip(self._attn_convs, saved_a_convs):
-            dst.copy_(src)
+            dst[0, 0, :].copy_(src)
         for dst, src in zip(self._mlp_convs, saved_m_convs):
-            dst.copy_(src)
+            dst[0, 0, :].copy_(src)
+        for dst, src in zip(self._k_caches, saved_k_pos0):
+            dst[0, :, 0, :].copy_(src)
+        for dst, src in zip(self._v_caches, saved_v_pos0):
+            dst[0, :, 0, :].copy_(src)
+        for dst, src in zip(self._k_scales, saved_k_sc0):
+            if dst is not None and src is not None:
+                dst[0, :, 0].copy_(src)
+        for dst, src in zip(self._v_scales, saved_v_sc0):
+            if dst is not None and src is not None:
+                dst[0, :, 0].copy_(src)
 
         entry = {
             "graph": g,
             "tok_in": tok_in,
+            "embed_in": embed_in,
             "slot_in": slot_in,
             "pos_in": pos_in,
             "logits_out": logits_out,
             "h_out": h_out,
             "taps_out": taps_buf,
             "num_splits": n_splits,
+            "sliding_num_splits": s_splits,
         }
         self._graphs[key] = entry
         return entry
@@ -1823,6 +2484,8 @@ class Inkling2FusedRunner:
         capture_hidden: bool = False,
         raw_logits: bool = False,
         kv_len_hint: int = -1,
+        slots_grouped: bool = True,
+        max_tokens_per_slot: int = 0,
     ) -> list[int]:
         if not self.use_cuda_graph:
             return []
@@ -1833,6 +2496,8 @@ class Inkling2FusedRunner:
                 capture_hidden=capture_hidden,
                 raw_logits=raw_logits,
                 kv_len_hint=kv_len_hint,
+                slots_grouped=slots_grouped,
+                max_tokens_per_slot=max_tokens_per_slot,
             ) is not None:
                 out.append(int(w))
         return out
@@ -1848,14 +2513,22 @@ class Inkling2FusedRunner:
         raw_logits: bool = False,
         kv_len_hint: int = -1,
         update_cache: bool = True,
+        slots_grouped: bool = True,
+        max_tokens_per_slot: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Zero-host-sync GPU forward for M tokens across arbitrary slots; uses CUDA Graph when captured."""
         m_i = int(token_ids.shape[0])
         n_splits = self._choose_global_splits(m_i, kv_len_hint=kv_len_hint)
-        key = (m_i, bool(capture_hidden), bool(raw_logits), n_splits)
+        s_splits = self._choose_sliding_splits(m_i, kv_len_hint=kv_len_hint)
+        eff_per_slot = int(max_tokens_per_slot) if int(max_tokens_per_slot) > 0 else m_i
+        inline_conv = eff_per_slot <= (self.conv_cap - self.cfg.conv_kernel_size)
+        key = (m_i, bool(capture_hidden), bool(raw_logits), n_splits, s_splits, bool(slots_grouped), inline_conv)
         entry = self._graphs.get(key)
         if entry is not None and update_cache:
-            entry["tok_in"].copy_(token_ids)
+            if entry.get("embed_in") is not None:
+                self._copy_embed_raw_into(token_ids, entry["embed_in"])
+            else:
+                entry["tok_in"].copy_(token_ids)
             entry["slot_in"].copy_(slot_ids)
             entry["pos_in"].copy_(pos_ids)
             entry["graph"].replay()
@@ -1871,7 +2544,10 @@ class Inkling2FusedRunner:
             capture_hidden=capture_hidden,
             raw_logits=raw_logits,
             global_num_splits=n_splits,
+            sliding_num_splits=s_splits,
             update_cache=update_cache,
+            slots_grouped=slots_grouped,
+            max_tokens_per_slot=max_tokens_per_slot,
         )
         if capture_hidden:
             self._last_hidden_tap = h_out
@@ -1899,7 +2575,8 @@ class Inkling2FusedRunner:
         return_all_logits: bool = False,
     ) -> torch.Tensor:
         self.reset()
-        ids = input_ids.to(device=self.device, dtype=torch.long)
+        tok_dev = torch.device("cpu") if self._embed_weight_cpu is not None else self.device
+        ids = input_ids.to(device=tok_dev, dtype=torch.long)
         if ids.ndim == 1:
             ids = ids.unsqueeze(0)
         seq_len = int(ids.shape[1])
@@ -1924,6 +2601,8 @@ class Inkling2FusedRunner:
                 raw_logits=False,
                 kv_len_hint=s1,
                 update_cache=True,
+                slots_grouped=True,
+                max_tokens_per_slot=m_c,
             )
             lg3 = lg.unsqueeze(0)
             if return_all_logits:
@@ -1953,19 +2632,26 @@ class Inkling2FusedRunner:
 
     @torch.inference_mode()
     def decode_one(self, token_id: int | torch.Tensor, pos: int, *, raw_logits: bool = False) -> torch.Tensor:
-        if isinstance(token_id, torch.Tensor):
-            self._tok1_t.copy_(token_id.to(device=self.device, dtype=torch.long).reshape(1))
+        if self._embed_weight_cpu is not None and not isinstance(token_id, torch.Tensor):
+            self._tok1_cpu[0] = int(token_id)
+            tok_arg = self._tok1_cpu
         else:
-            self._tok1_t.fill_(int(token_id))
+            if isinstance(token_id, torch.Tensor):
+                self._tok1_t.copy_(token_id.to(device=self.device, dtype=torch.long).reshape(1))
+            else:
+                self._tok1_t.fill_(int(token_id))
+            tok_arg = self._tok1_t
         self._pos1_t.fill_(int(pos))
         lg, _ = self.forward_tokens_gpu(
-            self._tok1_t,
+            tok_arg,
             self._slot0_t,
             self._pos1_t,
             capture_hidden=False,
             raw_logits=raw_logits,
             kv_len_hint=int(pos) + 1,
             update_cache=True,
+            slots_grouped=True,
+            max_tokens_per_slot=1,
         )
         self._seq_len = int(pos) + 1
         return lg
@@ -1979,7 +2665,8 @@ class Inkling2FusedRunner:
         capture_hidden: bool = False,
         raw_logits: bool = False,
     ) -> torch.Tensor:
-        ids = token_ids.to(device=self.device, dtype=torch.long).reshape(-1)
+        tok_dev = torch.device("cpu") if self._embed_weight_cpu is not None else self.device
+        ids = token_ids.to(device=tok_dev, dtype=torch.long).reshape(-1)
         m_i = int(ids.shape[0])
         slot_1d = torch.zeros((m_i,), device=self.device, dtype=torch.int32)
         pos_1d = torch.arange(int(start_pos), int(start_pos) + m_i, device=self.device, dtype=torch.int32)
@@ -1991,6 +2678,8 @@ class Inkling2FusedRunner:
             raw_logits=raw_logits,
             kv_len_hint=int(start_pos) + m_i,
             update_cache=True,
+            slots_grouped=True,
+            max_tokens_per_slot=m_i,
         )
         self._seq_len = int(start_pos) + m_i
         if capture_hidden:
@@ -2010,7 +2699,14 @@ def run_inkling_fused_m1_gpu(
 
     dev = runner.device
     n_steps = max(0, int(n_new_tokens) - 1)
-    runner.capture_cuda_graphs((1,), capture_hidden=False, raw_logits=True, kv_len_hint=start_pos + n_steps + 2)
+    runner.capture_cuda_graphs(
+        (1,),
+        capture_hidden=False,
+        raw_logits=True,
+        kv_len_hint=start_pos + n_steps + 2,
+        slots_grouped=True,
+        max_tokens_per_slot=1,
+    )
 
     tok_buf = torch.empty((int(n_new_tokens),), device=dev, dtype=torch.long)
     tok_buf[0] = int(first_tok)
@@ -2030,6 +2726,8 @@ def run_inkling_fused_m1_gpu(
             raw_logits=True,
             kv_len_hint=start_pos + n_steps + 2,
             update_cache=True,
+            slots_grouped=True,
+            max_tokens_per_slot=1,
         )
         nxt = torch.argmax(lg[0], dim=-1)
         tok_buf[step_i + 1] = nxt
@@ -2092,6 +2790,8 @@ def run_inkling_fused_dspark_gpu(
         capture_hidden=True,
         raw_logits=raw_lg,
         kv_len_hint=total_cap,
+        slots_grouped=True,
+        max_tokens_per_slot=w_len,
     )
 
     p_tensor = torch.tensor([list(prompt_ids)], device=dev, dtype=torch.long)
@@ -2127,7 +2827,6 @@ def run_inkling_fused_dspark_gpu(
     out_tokens = torch.empty((1, w_len), device=dev, dtype=torch.int64)
     out_n_acc = torch.empty((1,), device=dev, dtype=torch.int32)
     out_next = torch.empty((1,), device=dev, dtype=torch.int64)
-    vocab_unpad = int(runner.cfg.unpadded_vocab_size)
     n_taps = len(runner._tap_indices)
     h_dim = int(runner.cfg.hidden_size)
 
@@ -2145,8 +2844,9 @@ def run_inkling_fused_dspark_gpu(
 
     # Check completion infrequently to keep GPU pipeline saturated with minimal host syncs.
     target_seq_end = p_len + int(max_new_tokens) - 1
+    max_pos_cap = max(0, min(total_cap, runner.max_seq_len) - w_len - 1)
     while verify_steps < max_steps:
-        old_pos = seq_lens.clone()
+        old_pos = seq_lens.clamp(max=max_pos_cap)
         draft_ids, draft_logits = drafter.draft_block_gpu(
             anchor_t,
             pos_t=old_pos,
@@ -2165,6 +2865,8 @@ def run_inkling_fused_dspark_gpu(
             raw_logits=raw_lg,
             kv_len_hint=total_cap,
             update_cache=True,
+            slots_grouped=True,
+            max_tokens_per_slot=w_len,
         )
         v_lg_3d = v_lg.view(1, w_len, -1)
         v_eff = int(v_lg_3d.shape[-1])
@@ -2187,7 +2889,7 @@ def run_inkling_fused_dspark_gpu(
 
         if v_taps is not None and n_taps > 0:
             drafter.append_context_gpu(v_taps.view(1, w_len, n_taps, h_dim), positions_gpu=v_pos, expected_batch=1)
-            drafter.crop_gpu(seq_lens)
+            drafter.crop_gpu(seq_lens.clamp(max=max_pos_cap))
 
         emitted_steps_toks[verify_steps].copy_(out_tokens[0])
         emitted_steps_n[verify_steps].copy_(out_n_acc[0])
@@ -2246,6 +2948,7 @@ def run_inkling_fused_batch_gpu(
     spec_k: int = 4,
     seed: int = 0,
     prefill_chunk: int = 64,
+    track_step_peak: bool = False,
 ) -> dict[str, Any]:
     """Zero-host-sync batched B=8..64 decode or batched DSpark using Engine 1 + 2 + 3 + 4."""
     import time
@@ -2278,15 +2981,19 @@ def run_inkling_fused_batch_gpu(
         else:
             drafter.reset()
 
-    # Batched prefill across all B slots (handles slightly varying prompt lengths cleanly).
+    # Batched prefill across all B slots with streaming chunk tap ingest (avoids [B, max_p_len, 4, H] peak VRAM).
     n_taps = len(runner._tap_indices) if use_dspark else 0
     h_dim = int(runner.cfg.hidden_size)
     first_logits_b = torch.empty((bsz, int(runner.cfg.unpadded_vocab_size)), device=dev, dtype=torch.float32)
-    prefill_taps_b = (
-        torch.zeros((bsz, max_p_len, n_taps, h_dim), device=dev, dtype=runner.dtype)
-        if use_dspark and n_taps > 0
-        else None
-    )
+
+    if use_dspark and n_taps > 0 and hasattr(drafter, "capture_draft_graph"):
+        drafter.capture_draft_graph(
+            batch_size=bsz,
+            block_len=w_len,
+            max_ctx_len=max(256, total_cap),
+            num_draft_tokens=k_draft,
+            include_tap_ingest=False,
+        )
 
     if dev.type == "cuda":
         torch.cuda.synchronize(dev)
@@ -2297,23 +3004,20 @@ def run_inkling_fused_batch_gpu(
     p_lens_list = [len(p) for p in prompts_tok]
     for s0 in range(0, max_p_len, safe_chunk):
         s1 = min(s0 + safe_chunk, max_p_len)
+        chunk_len = s1 - s0
         toks_flat: list[int] = []
         slots_flat: list[int] = []
         pos_flat: list[int] = []
         last_pos_map: list[tuple[int, int]] = []
-        tap_pos_map: list[tuple[int, int, int]] = []
         for b_i, p in enumerate(prompts_tok):
             pl = p_lens_list[b_i]
             if s0 >= pl:
                 continue
             e_i = min(s1, pl)
-            base_idx = len(toks_flat)
             for pos_j in range(s0, e_i):
                 toks_flat.append(int(p[pos_j]))
                 slots_flat.append(b_i)
                 pos_flat.append(pos_j)
-                if use_dspark and prefill_taps_b is not None:
-                    tap_pos_map.append((b_i, pos_j, base_idx + (pos_j - s0)))
             if e_i == pl:
                 last_pos_map.append((b_i, len(toks_flat) - 1))
         if not toks_flat:
@@ -2326,26 +3030,24 @@ def run_inkling_fused_batch_gpu(
             raw_logits=False,
             kv_len_hint=s1,
             update_cache=True,
+            slots_grouped=True,
+            max_tokens_per_slot=chunk_len,
         )
         for b_i, row_idx in last_pos_map:
             first_logits_b[b_i].copy_(lg_c[row_idx].float())
-        if use_dspark and taps_c is not None and prefill_taps_b is not None:
-            for b_i, pos_j, row_idx in tap_pos_map:
-                prefill_taps_b[b_i, pos_j].copy_(taps_c[row_idx])
+        if use_dspark and taps_c is not None and n_taps > 0:
+            chunk_pos_2d = torch.arange(s0, s1, device=dev, dtype=torch.long).unsqueeze(0).expand(bsz, chunk_len)
+            if len(toks_flat) == bsz * chunk_len:
+                taps_chunk = taps_c.view(bsz, chunk_len, n_taps, h_dim)
+            else:
+                taps_chunk = torch.zeros((bsz, chunk_len, n_taps, h_dim), device=dev, dtype=runner.dtype)
+                slot_idx_t = torch.tensor(slots_flat, device=dev, dtype=torch.long)
+                off_idx_t = torch.tensor([p - s0 for p in pos_flat], device=dev, dtype=torch.long)
+                taps_chunk[slot_idx_t, off_idx_t] = taps_c
+            drafter.append_context_gpu(taps_chunk, positions_gpu=chunk_pos_2d, expected_batch=bsz)
 
-    if use_dspark and prefill_taps_b is not None:
-        if hasattr(drafter, "capture_draft_graph"):
-            drafter.capture_draft_graph(
-                batch_size=bsz,
-                block_len=w_len,
-                max_ctx_len=max(256, total_cap),
-                num_draft_tokens=k_draft,
-                include_tap_ingest=False,
-            )
-        p_pos_2d = torch.arange(max_p_len, device=dev, dtype=torch.long).unsqueeze(0).expand(bsz, max_p_len)
-        drafter.append_context_gpu(prefill_taps_b, positions_gpu=p_pos_2d, expected_batch=bsz)
+    if use_dspark and n_taps > 0:
         drafter.crop_gpu(torch.tensor(p_lens_list, device=dev, dtype=torch.int32))
-        del prefill_taps_b
 
     if dev.type == "cuda":
         torch.cuda.synchronize(dev)
@@ -2357,6 +3059,8 @@ def run_inkling_fused_batch_gpu(
         capture_hidden=use_dspark,
         raw_logits=raw_lg,
         kv_len_hint=total_cap,
+        slots_grouped=True,
+        max_tokens_per_slot=w_len,
     )
 
     step_counter = torch.zeros((1,), device=dev, dtype=torch.int64)
@@ -2376,14 +3080,34 @@ def run_inkling_fused_batch_gpu(
     seq_lens = init_lens.clone()
     slots_b = torch.arange(bsz, device=dev, dtype=torch.int32)
 
+    max_steps = (int(max_new_tokens) + 2) if use_dspark else max(1, int(max_new_tokens) - 1)
+    track_peak = bool(track_step_peak)
+    ev_starts: list[Any] | None = None
+    ev_ends: list[Any] | None = None
+    step_emitted_gpu: torch.Tensor | None = None
+    cpu_step_tok_s: list[float] | None = None
+    if track_peak:
+        if dev.type == "cuda":
+            ev_starts = [torch.cuda.Event(enable_timing=True) for _ in range(max_steps)]
+            ev_ends = [torch.cuda.Event(enable_timing=True) for _ in range(max_steps)]
+            if use_dspark:
+                step_emitted_gpu = torch.empty((max_steps,), device=dev, dtype=torch.int64)
+        else:
+            cpu_step_tok_s = []
+
     if dev.type == "cuda":
         torch.cuda.synchronize(dev)
     t_dec0 = time.perf_counter()
 
     steps = 0
     if not use_dspark:
-        n_dec_steps = max(1, int(max_new_tokens) - 1)
+        n_dec_steps = max_steps
         for _ in range(n_dec_steps):
+            if track_peak:
+                if ev_starts is not None:
+                    ev_starts[steps].record()
+                else:
+                    t_step0 = time.perf_counter()
             lg, _ = runner.forward_tokens_gpu(
                 anchor_b,
                 slots_b,
@@ -2392,6 +3116,8 @@ def run_inkling_fused_batch_gpu(
                 raw_logits=raw_lg,
                 kv_len_hint=total_cap,
                 update_cache=True,
+                slots_grouped=True,
+                max_tokens_per_slot=1,
             )
             if raw_lg:
                 anchor_b = torch.argmax(lg, dim=-1).to(dtype=torch.int64)
@@ -2405,6 +3131,11 @@ def run_inkling_fused_batch_gpu(
                     step_counter=step_counter,
                 ).to(dtype=torch.int64)
             seq_lens.add_(1)
+            if track_peak:
+                if ev_ends is not None:
+                    ev_ends[steps].record()
+                elif cpu_step_tok_s is not None:
+                    cpu_step_tok_s.append(float(bsz) / max(1e-9, time.perf_counter() - t_step0))
             steps += 1
     else:
         v_slots = slots_b.unsqueeze(1).expand(bsz, w_len).reshape(-1).contiguous()
@@ -2412,10 +3143,15 @@ def run_inkling_fused_batch_gpu(
         out_tokens = torch.empty((bsz, w_len), device=dev, dtype=torch.int64)
         out_n_acc = torch.empty((bsz,), device=dev, dtype=torch.int32)
         out_next = torch.empty((bsz,), device=dev, dtype=torch.int64)
-        max_steps = int(max_new_tokens) + 2
         target_gen = int(max_new_tokens) - 1
+        max_pos_cap = max(0, min(total_cap, runner.max_seq_len) - w_len - 1)
         while steps < max_steps:
-            old_pos = seq_lens.clone()
+            if track_peak:
+                if ev_starts is not None:
+                    ev_starts[steps].record()
+                else:
+                    t_step0 = time.perf_counter()
+            old_pos = seq_lens.clamp(max=max_pos_cap)
             draft_ids, draft_logits = drafter.draft_block_gpu(
                 anchor_b,
                 pos_t=old_pos,
@@ -2433,6 +3169,8 @@ def run_inkling_fused_batch_gpu(
                 raw_logits=raw_lg,
                 kv_len_hint=total_cap,
                 update_cache=True,
+                slots_grouped=True,
+                max_tokens_per_slot=w_len,
             )
             v_lg_3d = v_lg.view(bsz, w_len, -1)
             v_eff = int(v_lg_3d.shape[-1])
@@ -2456,8 +3194,18 @@ def run_inkling_fused_batch_gpu(
                 drafter.append_context_gpu(
                     v_taps.view(bsz, w_len, n_taps, h_dim), positions_gpu=v_pos, expected_batch=bsz
                 )
-                drafter.crop_gpu(seq_lens)
+                drafter.crop_gpu(seq_lens.clamp(max=max_pos_cap))
             anchor_b.copy_(out_next)
+            if track_peak:
+                if step_emitted_gpu is not None:
+                    slot_slice = step_emitted_gpu[steps : steps + 1]
+                    torch.sum(out_n_acc, dim=0, keepdim=True, dtype=torch.int64, out=slot_slice)
+                    slot_slice.add_(bsz)
+                if ev_ends is not None:
+                    ev_ends[steps].record()
+                elif cpu_step_tok_s is not None:
+                    step_emitted_i = int(out_n_acc.sum().item()) + bsz
+                    cpu_step_tok_s.append(float(step_emitted_i) / max(1e-9, time.perf_counter() - t_step0))
             steps += 1
             if steps >= max(1, target_gen // w_len) and (steps % 4 == 0 or steps >= max_steps - 1):
                 min_emitted = int((seq_lens - init_lens).min().item())
@@ -2471,18 +3219,60 @@ def run_inkling_fused_batch_gpu(
     emitted_per_slot = (seq_lens - init_lens).clamp(min=1).cpu().tolist()
     total_emitted = int(sum(emitted_per_slot))
     wall_tok_s = float(total_emitted) / dec_s
+    e2e_wall_tok_s = float(total_emitted) / max(1e-9, prefill_s + dec_s)
     mean_acc_len = float(total_emitted) / float(max(1, steps * bsz))
-    return {
+    res: dict[str, Any] = {
         "batch_size": bsz,
         "total_emitted_tokens": total_emitted,
         "decode_s": dec_s,
         "prefill_s": prefill_s,
         "wall_clock_tok_s": wall_tok_s,
+        "e2e_wall_tok_s": e2e_wall_tok_s,
         "summed_stream_tok_s": wall_tok_s,
         "per_stream_tok_s": wall_tok_s / float(bsz),
         "steps": steps,
         "mean_acceptance_len": mean_acc_len,
         "used_dspark": use_dspark,
     }
+    if track_peak:
+        if ev_starts is not None and ev_ends is not None:
+            emitted_steps = (
+                [int(v) for v in step_emitted_gpu[:steps].cpu().tolist()]
+                if step_emitted_gpu is not None
+                else [bsz] * steps
+            )
+            step_tok_s = [
+                float(emitted_steps[i]) / max(1e-9, float(ev_starts[i].elapsed_time(ev_ends[i])) / 1000.0)
+                for i in range(steps)
+            ]
+        else:
+            step_tok_s = cpu_step_tok_s or []
+        if step_tok_s:
+            s_sorted = sorted(step_tok_s)
+            n_st = len(s_sorted)
+            peak_step = float(s_sorted[-1])
+            if n_st == 1:
+                p95_step = peak_step
+                med_step = peak_step
+            else:
+                p95_pos = 0.95 * float(n_st - 1)
+                lo95 = int(math.floor(p95_pos))
+                hi95 = min(n_st - 1, lo95 + 1)
+                frac95 = p95_pos - float(lo95)
+                p95_step = float(s_sorted[lo95] * (1.0 - frac95) + s_sorted[hi95] * frac95)
+                mid = n_st // 2
+                med_step = (
+                    float(s_sorted[mid])
+                    if (n_st % 2 == 1)
+                    else float(0.5 * (s_sorted[mid - 1] + s_sorted[mid]))
+                )
+        else:
+            peak_step = 0.0
+            p95_step = 0.0
+            med_step = 0.0
+        res["peak_step_tok_s"] = peak_step
+        res["p95_step_tok_s"] = p95_step
+        res["median_step_tok_s"] = med_step
+    return res
 
 

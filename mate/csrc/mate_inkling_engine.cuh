@@ -4,6 +4,7 @@
 #include <c10/util/Optional.h>
 
 #include <cstdint>
+#include <tuple>
 #include <vector>
 
 namespace mate_inkling {
@@ -56,6 +57,40 @@ torch::Tensor mate_cuda_inkling_bf16_gemv_fused(
     c10::optional<torch::Tensor> bias_opt = c10::nullopt,
     c10::optional<torch::Tensor> out_opt = c10::nullopt);
 
+// 2b. Single-launch 3-branch BF16 GEMV for Q/K/V projections when M in [1..8];
+//     dispatches to cuBLAS at::mm_out for M >= 9.
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> mate_cuda_inkling_bf16_gemv_qkv3(
+    torch::Tensor q_in,
+    torch::Tensor w_q,
+    torch::Tensor k_in,
+    torch::Tensor w_k,
+    torch::Tensor v_in,
+    torch::Tensor w_v);
+
+// 2c. Per-row FP8 E4M3FN GEMV for M in [1..8] (1 warp/row, 4 rows/CTA, 2x unrolled uint4
+//     pipelined loads, cooperative sh_x cache for K<=4096, PTX cvt.rn.f16x2.e4m3x2 decode on
+//     sm_89+); dispatches to FP8 TC _scaled_mm for M >= 9.
+torch::Tensor mate_cuda_inkling_fp8_gemv_fused(
+    torch::Tensor x,
+    torch::Tensor w_fp8,
+    torch::Tensor w_scale,
+    c10::optional<torch::Tensor> bias_opt = c10::nullopt,
+    c10::optional<torch::Tensor> out_opt = c10::nullopt);
+
+// 2d. Single-launch 3-branch per-row FP8 E4M3FN GEMV for Q/K/V projections when M in [1..8]
+//     (1 warp/row, 2x unrolled uint4 pipelined loads, cooperative sh_x cache);
+//     dispatches to FP8 TC _scaled_mm for M >= 9.
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> mate_cuda_inkling_fp8_gemv_qkv3(
+    torch::Tensor q_in,
+    torch::Tensor w_q_fp8,
+    torch::Tensor s_q,
+    torch::Tensor k_in,
+    torch::Tensor w_k_fp8,
+    torch::Tensor s_k,
+    torch::Tensor v_in,
+    torch::Tensor w_v_fp8,
+    torch::Tensor s_v);
+
 // 3. Fused Q/Rel ScaledL2Clip (+ LogScale on full layers), K/V static or dynamic 4-tap
 //    short convolution + rollbackable conv ring update, K L2Clip, V UnweightedRMSNorm,
 //    and KV cache write (BF16/FP16/FP32, FP8 E4M3FN, or R4KV 4-bit packed+scale).
@@ -90,11 +125,13 @@ std::vector<torch::Tensor> mate_cuda_inkling_qkv_sconv_clip_write(
     double log_alpha = 0.1,
     double rms_norm_eps = 1e-6,
     c10::optional<torch::Tensor> q_out_opt = c10::nullopt,
-    c10::optional<torch::Tensor> rel_out_opt = c10::nullopt);
+    c10::optional<torch::Tensor> rel_out_opt = c10::nullopt,
+    bool slots_grouped = false,
+    int64_t max_tokens_per_slot = 0);
 
 // 4. Split-K FlashDecoding attention with on-the-fly relative position bias
 //    (rel_states . rel_table[:, dist]), exact per-token sink logit, sliding sw=1024 ring
-//    or long-context global KV (BF16/FP8/R4KV), and fused sigmoid output gate epilogue.
+//    or long-context global KV (BF16/FP8/R4KV), grouped-slot query sharing, and fused sigmoid gate.
 torch::Tensor mate_cuda_inkling_splitk_attn_gate(
     torch::Tensor q,
     torch::Tensor rel_states,
@@ -120,7 +157,9 @@ torch::Tensor mate_cuda_inkling_splitk_attn_gate(
     c10::optional<torch::Tensor> partial_out_opt = c10::nullopt,
     c10::optional<torch::Tensor> partial_m_opt = c10::nullopt,
     c10::optional<torch::Tensor> partial_l_opt = c10::nullopt,
-    c10::optional<torch::Tensor> out_opt = c10::nullopt);
+    c10::optional<torch::Tensor> out_opt = c10::nullopt,
+    bool slots_grouped = false,
+    int64_t max_tokens_per_slot = 0);
 
 // 5. Fused post-attention short convolution + ring update + exact is_block_boundary
 //    residual and block_states write + mlp_input BlockAttentionResidual + optional
@@ -146,7 +185,9 @@ std::vector<torch::Tensor> mate_cuda_inkling_post_attn_mlp_pre(
     double rms_norm_eps = 1e-6,
     int64_t out_dtype_code = -1,
     c10::optional<torch::Tensor> out_mlp_in_opt = c10::nullopt,
-    c10::optional<torch::Tensor> out_residual_opt = c10::nullopt);
+    c10::optional<torch::Tensor> out_residual_opt = c10::nullopt,
+    bool slots_grouped = false,
+    int64_t max_tokens_per_slot = 0);
 
 // 6. Fused post-MLP short convolution + ring update + residual addition.
 torch::Tensor mate_cuda_inkling_post_mlp_res(
@@ -158,7 +199,18 @@ torch::Tensor mate_cuda_inkling_post_mlp_res(
     torch::Tensor pos_ids,
     bool update_cache = true,
     int64_t out_dtype_code = -1,
-    c10::optional<torch::Tensor> out_opt = c10::nullopt);
+    c10::optional<torch::Tensor> out_opt = c10::nullopt,
+    bool slots_grouped = false,
+    int64_t max_tokens_per_slot = 0);
+
+// 7. Fused deterministic router projection + sigmoid top-K with bit-exact M=1..8 parity.
+std::tuple<torch::Tensor, torch::Tensor> mate_cuda_inkling_router_topk(
+    torch::Tensor x,
+    torch::Tensor gate_w,
+    c10::optional<torch::Tensor> router_bias_opt = c10::nullopt,
+    int64_t top_k = 8,
+    double route_scale = 8.0,
+    bool renorm = true);
 
 void register_inkling_engine_ops(pybind11::module_& m);
 
