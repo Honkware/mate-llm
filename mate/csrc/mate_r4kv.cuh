@@ -251,7 +251,8 @@ torch::Tensor mate_cuda_inkling_dyn_conv4(
     c10::optional<torch::Tensor> residual_opt = c10::nullopt,
     c10::optional<torch::Tensor> bias_opt = c10::nullopt,
     bool update_ring = true,
-    bool advance_ring_pos = true);
+    bool advance_ring_pos = true,
+    c10::optional<torch::Tensor> hist_opt = c10::nullopt);
 
 void register_r4kv_ops(pybind11::module_& m);
 

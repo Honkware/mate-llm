@@ -2915,9 +2915,28 @@ class HybridFastDecodeRunner:
         if y_q is not None:
             assert y_k is not None and y_v is not None
             assert spec.q_proj is not None and spec.k_proj is not None
-            h_q = spec.input_layernorm(y_q)
-            h_k = spec.input_layernorm(y_k)
-            h_v = spec.input_layernorm(y_v)
+            m_len = int(y_q.shape[1])
+            d_dim = int(y_q.shape[-1])
+            if (
+                int(y_q.shape[0]) == 1
+                and m_len == 1
+                and y_q.dtype == y_k.dtype
+                and y_q.dtype == y_v.dtype
+                and y_q.is_contiguous()
+                and y_k.is_contiguous()
+                and y_v.is_contiguous()
+                and y_q.untyped_storage().data_ptr() == y_k.untyped_storage().data_ptr()
+                and y_q.untyped_storage().data_ptr() == y_v.untyped_storage().data_ptr()
+                and (y_k.storage_offset() - y_q.storage_offset()) == d_dim
+                and (y_v.storage_offset() - y_k.storage_offset()) == d_dim
+            ):
+                y_qkv = y_q.as_strided((1, 3, d_dim), (3 * d_dim, d_dim, 1), y_q.storage_offset())
+            else:
+                y_qkv = torch.cat((y_q, y_k, y_v), dim=1)
+            h_qkv = spec.input_layernorm(y_qkv)
+            h_q = h_qkv[:, :m_len, :]
+            h_k = h_qkv[:, m_len : 2 * m_len, :]
+            h_v = h_qkv[:, 2 * m_len :, :]
             attn_gate_lin: torch.Tensor | None = None
             q_rel_lin: torch.Tensor | None = None
             if fused is not None:
@@ -3007,27 +3026,19 @@ class HybridFastDecodeRunner:
             taps = static_taps
         else:
             return x_kv
+        hist_arg: torch.Tensor | None = None
         if update_cache and hist is not None and m > 0:
-            cap = self._dyn_conv4_hist_cap
-            take = min(m, cap)
-            src = x_kv[:, :, m - take :, :]
             if start_pos is not None:
+                cap = self._dyn_conv4_hist_cap
+                take = min(m, cap)
+                src = x_kv[:, :, m - take :, :]
                 s_off = (int(start_pos) + (m - take)) % cap
                 first = min(take, cap - s_off)
                 hist[:, :, s_off : s_off + first, :].copy_(src[:, :, :first, :])
                 if first < take:
                     hist[:, :, : take - first, :].copy_(src[:, :, first:, :])
-            elif m == 1:
-                slot = (rpos % cap).to(torch.long)
-                src_h = x_kv if x_kv.dtype == hist.dtype else x_kv.to(dtype=hist.dtype)
-                hist.index_copy_(2, slot, src_h)
             else:
-                slots = (
-                    rpos.to(torch.long)
-                    + torch.arange(m - take, m, device=x_kv.device, dtype=torch.long)
-                ) % cap
-                src_h = src if src.dtype == hist.dtype else src.to(dtype=hist.dtype)
-                hist.index_copy_(2, slots, src_h)
+                hist_arg = hist
         res = x_kv if spec.dyn_conv4_residual else None
         return inkling_dyn_conv4(
             x_kv,
@@ -3038,6 +3049,7 @@ class HybridFastDecodeRunner:
             bias=bias,
             update_ring=update_cache,
             advance_ring_pos=update_cache,
+            hist=hist_arg,
         )
 
     def _run_inkling_prefill_vectorized(
@@ -6498,6 +6510,14 @@ class HybridFastDecodeRunner:
         if self._gdn_tape_len > 0:
             self._fold_gdn_tape()
 
+        can_replay_m1 = bool(self.use_cuda_graph and self._engram_engine is None)
+        has_large_hd = any(
+            isinstance(sp, _AttnLayerSpec) and sp.head_dim >= 256 for sp in self._specs
+        )
+        want_short = (pos_i + 1 < 512) and (not has_large_hd)
+        if can_replay_m1 and ((not self._graph_captured) or (self._graph_r4_short and not want_short)):
+            self._capture_graph(r4_short=want_short)
+
         engram_handle = self._launch_engram_prefetch([tok_id], start_pos=pos_i)
 
         self._static_token_id.fill_(tok_id)
@@ -6506,9 +6526,6 @@ class HybridFastDecodeRunner:
         if self._pinned_embed_weight is not None:
             self._stage_pinned_embed_m1(tok_id)
 
-        can_replay_m1 = bool(self.use_cuda_graph and self._engram_engine is None)
-        if can_replay_m1 and not self._graph_captured:
-            self._capture_graph()
         if can_replay_m1 and self._graph_captured and self._graph is not None and self._static_logits is not None:
             self._graph.replay()
             logits = self._static_logits

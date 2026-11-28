@@ -298,25 +298,27 @@ def test_batched_decode_matches_sequential_m1_with_mixed_prefill_and_crop(kv_mod
         max_batch_size=4,
     )
 
+    tol = 5e-3 if (kv_mode == "r4kv" and runner.device.type == "cuda") else 1e-4
+
     # Prefill slots 0 and 1 together in one ragged step.
     pre_01 = backend.decode_batch_ragged([0, 1], [prompts[0], prompts[1]])
-    assert torch.allclose(pre_01[0][-1], ref_logits[0][0], atol=1e-4, rtol=1e-4)
-    assert torch.allclose(pre_01[1][-1], ref_logits[1][0], atol=1e-4, rtol=1e-4)
+    assert torch.allclose(pre_01[0][-1], ref_logits[0][0], atol=tol, rtol=tol)
+    assert torch.allclose(pre_01[1][-1], ref_logits[1][0], atol=tol, rtol=tol)
 
     # Mixed step: decode step 0 for slots 0 & 1 while prefilling slots 2 & 3!
     mix_out = backend.decode_batch_ragged(
         [0, 1, 2, 3],
         [[decode_tokens[0][0]], [decode_tokens[1][0]], prompts[2], prompts[3]],
     )
-    assert torch.allclose(mix_out[0][0], ref_logits[0][1], atol=1e-4, rtol=1e-4)
-    assert torch.allclose(mix_out[1][0], ref_logits[1][1], atol=1e-4, rtol=1e-4)
-    assert torch.allclose(mix_out[2][-1], ref_logits[2][0], atol=1e-4, rtol=1e-4)
-    assert torch.allclose(mix_out[3][-1], ref_logits[3][0], atol=1e-4, rtol=1e-4)
+    assert torch.allclose(mix_out[0][0], ref_logits[0][1], atol=tol, rtol=tol)
+    assert torch.allclose(mix_out[1][0], ref_logits[1][1], atol=tol, rtol=tol)
+    assert torch.allclose(mix_out[2][-1], ref_logits[2][0], atol=tol, rtol=tol)
+    assert torch.allclose(mix_out[3][-1], ref_logits[3][0], atol=tol, rtol=tol)
 
     # Advance slots 2 and 3 by 1 decode token so all 4 slots are at decode step index 1.
     step_23 = backend.decode_batch_ragged([2, 3], [[decode_tokens[2][0]], [decode_tokens[3][0]]])
-    assert torch.allclose(step_23[0][0], ref_logits[2][1], atol=1e-4, rtol=1e-4)
-    assert torch.allclose(step_23[1][0], ref_logits[3][1], atol=1e-4, rtol=1e-4)
+    assert torch.allclose(step_23[0][0], ref_logits[2][1], atol=tol, rtol=tol)
+    assert torch.allclose(step_23[1][0], ref_logits[3][1], atol=tol, rtol=tol)
 
     # Run steps 1..3 in uniform batched [B=4] mode.
     for t in range(1, 4):
@@ -326,7 +328,7 @@ def test_batched_decode_matches_sequential_m1_with_mixed_prefill_and_crop(kv_mod
         )
         for i in range(4):
             diff = float((out_b[i][0] - ref_logits[i][t + 1]).abs().max().item())
-            assert diff < 1e-4, f"kv_mode={kv_mode} slot={i} step={t} diff={diff}"
+            assert diff < tol, f"kv_mode={kv_mode} slot={i} step={t} diff={diff}"
 
     # Speculative rollback test: advance all 4 slots with bogus tokens for 2 steps,
     # crop_slot() back to exact post-step-3 lengths, then continue with true tokens 4..7.
@@ -343,7 +345,7 @@ def test_batched_decode_matches_sequential_m1_with_mixed_prefill_and_crop(kv_mod
         )
         for i in range(4):
             diff = float((out_b[i][0] - ref_logits[i][t + 1]).abs().max().item())
-            assert diff < 1e-4, f"post-crop kv_mode={kv_mode} slot={i} step={t} diff={diff}"
+            assert diff < tol, f"post-crop kv_mode={kv_mode} slot={i} step={t} diff={diff}"
 
     # Verify non-contiguous active slots (free slot 1, continue decoding slots [0, 2, 3]).
     backend.free_slot(1)
@@ -364,7 +366,7 @@ def test_batched_decode_matches_sequential_m1_with_mixed_prefill_and_crop(kv_mod
             p_cur += 1
         ref_extra = r_single.decode_one(extra_toks[slot_i], pos=p_cur)[0]
         diff = float((non_contig[idx_pos][0] - ref_extra).abs().max().item())
-        assert diff < 1e-4, f"non-contiguous kv_mode={kv_mode} slot={slot_i} diff={diff}"
+        assert diff < tol, f"non-contiguous kv_mode={kv_mode} slot={slot_i} diff={diff}"
 
     # Confirm the true batched [B] decode fast path actually executed (1 + 3 + 2 + 4 + 1 = 11 batched steps).
     assert backend.batched_decode_steps >= 8

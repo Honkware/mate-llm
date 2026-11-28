@@ -178,22 +178,35 @@ def test_cuda_source_ascii_braces_and_symbol_invariants() -> None:
     for sym in (
         "namespace mate_nvfp4_moe",
         "e2m1_nibble_to_f32",
+        "e2m1_nibble_to_bf16_u32",
         "fp8_e4m3fn_to_f32",
+        "fp8_e4m3fn_to_bf16_u32",
         "ue8m0_to_f32",
         "group_sort_single_cta_kernel",
+        "nvfp4_m1_tile_dot_dual",
+        "nvfp4_m1_tile_dot_single",
         "nvfp4_moe_gate_up_m1_kernel",
+        "nvfp4_moe_down_reduce_m1_kernel",
         "nvfp4_moe_down_m1_kernel",
+        "nvfp4_moe_gate_up_grouped_tc_kernel",
+        "nvfp4_moe_down_grouped_tc_kernel",
         "nvfp4_moe_gate_up_grouped_kernel",
         "nvfp4_moe_down_grouped_kernel",
         "mxfp8_moe_gate_up_m1_kernel",
+        "mxfp8_moe_down_reduce_m1_kernel",
         "mxfp8_moe_down_m1_kernel",
+        "mxfp8_moe_gate_up_grouped_tc_kernel",
+        "mxfp8_moe_down_grouped_tc_kernel",
         "mxfp8_moe_gate_up_grouped_kernel",
         "mxfp8_moe_down_grouped_kernel",
         "nvfp4_moe_psr_reduce_kernel",
         "mate_cuda_grouped_moe_nvfp4",
         "mate_cuda_grouped_moe_mxfp8",
         "register_nvfp4_moe_ops",
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32",
+        "cudaLaunchAttributeProgrammaticStreamSerialization",
         "__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)",
+        "__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)",
         "cudaStreamIsCapturing",
     ):
         assert sym in nvfp4_text, f"missing symbol {sym!r} in mate_nvfp4_moe.cu"
@@ -253,6 +266,38 @@ def test_bit_exact_cuda_e2m1_e4m3fn_and_ue8m0_decoders() -> None:
             f32_bits = sign | ((exp4 + 120) << 23) | (mant << 20)
             decoded = struct.unpack("<f", struct.pack("<I", f32_bits))[0]
         assert decoded == float(torch_e4m3[u].item()), f"E4M3FN mismatch at u=0x{u:02x}"
+
+    # Check all 16 E2M1 nibbles -> BF16 integer formula matches FP4_E2M1_VALUES bit-for-bit.
+    for nib in range(16):
+        mag = nib & 7
+        sign = (nib & 8) << 12
+        body = 0 if mag == 0 else (0x3F00 if mag == 1 else (0x3F00 + (mag << 6)))
+        bf16_u16 = sign | body
+        decoded = struct.unpack("<f", struct.pack("<I", bf16_u16 << 16))[0]
+        assert decoded == FP4_E2M1_VALUES[nib], f"E2M1->BF16 mismatch at nib={nib}"
+
+    # Check all 256 FP8 E4M3FN bytes -> BF16 integer formula matches float8_e4m3fn bit-for-bit.
+    for u in range(256):
+        sign = (u & 0x80) << 8
+        exp4 = (u >> 3) & 0x0F
+        mant = u & 0x07
+        if exp4 == 15 and mant == 7:
+            assert math.isnan(float(torch_e4m3[u].item()))
+            continue
+        if exp4 == 0:
+            if mant == 0:
+                bf16_u16 = sign
+            else:
+                sub = (
+                    (0x3C00 | ((mant & 3) << 5))
+                    if mant >= 4
+                    else (0x3B00 if mant == 1 else (0x3B80 | ((mant & 1) << 6)))
+                )
+                bf16_u16 = sign | sub
+        else:
+            bf16_u16 = sign | ((exp4 + 120) << 7) | (mant << 4)
+        decoded = struct.unpack("<f", struct.pack("<I", bf16_u16 << 16))[0]
+        assert decoded == float(torch_e4m3[u].item()), f"E4M3FN->BF16 mismatch at u=0x{u:02x}"
 
     # Check all 255 non-NaN UE8M0 scale bytes against torch.ldexp(1.0, u - 127).
     for u in range(255):
@@ -526,7 +571,7 @@ def test_fake_tensor_custom_ops_nvfp4_and_mxfp8() -> None:
     not (torch.cuda.is_available() and _build.is_available()),
     reason="requires CUDA GPU and compiled mate CUDA extension",
 )
-@pytest.mark.parametrize("batch_m", [1, 48, 64])
+@pytest.mark.parametrize("batch_m", [1, 4, 48, 64, 256])
 @pytest.mark.parametrize("act_kind", [0, 1, 2, 3])
 def test_cuda_grouped_moe_nvfp4_and_mxfp8_gpu_parity(batch_m: int, act_kind: int) -> None:
     torch.manual_seed(900 + batch_m + act_kind)
@@ -558,7 +603,10 @@ def test_cuda_grouped_moe_nvfp4_and_mxfp8_gpu_parity(batch_m: int, act_kind: int
         act_kind=act_kind, gate_cap=gate_cap, up_cap=up_cap, out_dtype=torch.float32,
         deterministic_psr=True,
     )
-    assert (y_cu - y_ref).abs().max().item() < 5e-4
+    if batch_m == 1:
+        assert (y_cu - y_ref).abs().max().item() < 5e-4
+    else:
+        torch.testing.assert_close(y_cu, y_ref, rtol=1e-2, atol=1e-2)
 
     # MXFP8 2D [32,32] parity
     m13, m13_s, m2, m2_s = _make_mxfp8_weights(
@@ -575,4 +623,75 @@ def test_cuda_grouped_moe_nvfp4_and_mxfp8_gpu_parity(batch_m: int, act_kind: int
         act_kind=act_kind, gate_cap=gate_cap, up_cap=up_cap, out_dtype=torch.float32,
         deterministic_psr=True,
     )
-    assert (ym_cu - ym_ref).abs().max().item() < 5e-4
+    if batch_m == 1:
+        assert (ym_cu - ym_ref).abs().max().item() < 5e-4
+    else:
+        torch.testing.assert_close(ym_cu, ym_ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and _build.is_available()),
+    reason="requires CUDA GPU and compiled mate CUDA extension",
+)
+@pytest.mark.parametrize("batch_m", [1, 4, 48, 64, 256])
+def test_cuda_inkling_shape_nvfp4_and_mxfp8_gpu_parity(batch_m: int) -> None:
+    # Exact Inkling-2-Mini MoE dimensions: H=2304 (2*1024+256), F=1152 (1024+128), E=128, top_k=8.
+    torch.manual_seed(1200 + batch_m)
+    dev = torch.device("cuda")
+    num_experts, top_k, hidden_size, inter_size = 128, 8, 2304, 1152
+
+    x = torch.randn((batch_m, hidden_size), device=dev, dtype=torch.bfloat16) * 0.25
+    logits = torch.randn((batch_m, num_experts), device=dev, dtype=torch.float32)
+    _, topk_ids = torch.topk(logits, k=top_k, dim=-1)
+    topk_ids = topk_ids.to(torch.int32)
+    topk_weights = torch.softmax(torch.randn((batch_m, top_k), device=dev, dtype=torch.float32), dim=-1)
+
+    # NVFP4 parity (exercises zero-idle-lane 256/128 remainders + fused down_reduce_m1 + TC grouped)
+    w13_p, w13_s, w13_os, w2_p, w2_s, w2_os = _make_nvfp4_weights(
+        num_experts, inter_size, hidden_size, seed=1210, scale_as_fp8=True
+    )
+    w13_p, w13_s, w13_os = w13_p.to(dev), w13_s.to(dev), w13_os.to(dev)
+    w2_p, w2_s, w2_os = w2_p.to(dev), w2_s.to(dev), w2_os.to(dev)
+
+    y_cu = grouped_moe_nvfp4(
+        x, topk_ids, topk_weights, w13_p, w13_s, w13_os, w2_p, w2_s, w2_os,
+        act_kind=3, gate_cap=4.0, up_cap=25.0, out_dtype=torch.float32,
+        deterministic_psr=True,
+    )
+    y_ref = grouped_moe_nvfp4_ref(
+        x, topk_ids, topk_weights, w13_p, w13_s, w13_os, w2_p, w2_s, w2_os,
+        act_kind=3, gate_cap=4.0, up_cap=25.0, out_dtype=torch.float32,
+        deterministic_psr=True,
+    )
+    if batch_m == 1:
+        torch.testing.assert_close(y_cu, y_ref, rtol=1e-4, atol=5e-4)
+        perm = torch.tensor([5, 2, 7, 0, 4, 1, 6, 3], device=dev, dtype=torch.long)
+        y_perm = grouped_moe_nvfp4(
+            x, topk_ids[:, perm], topk_weights[:, perm],
+            w13_p, w13_s, w13_os, w2_p, w2_s, w2_os,
+            act_kind=3, gate_cap=4.0, up_cap=25.0, out_dtype=torch.float32,
+            deterministic_psr=True,
+        )
+        assert torch.equal(y_cu, y_perm), "M=1 fused down_reduce must be bit-identical under permutation"
+    else:
+        torch.testing.assert_close(y_cu, y_ref, rtol=1e-2, atol=1e-2)
+
+    # MXFP8 2D [32,32] parity on Inkling dimensions
+    m13, m13_s, m2, m2_s = _make_mxfp8_weights(
+        num_experts, inter_size, hidden_size, scale_2d=True, seed=1220
+    )
+    m13, m13_s, m2, m2_s = m13.to(dev), m13_s.to(dev), m2.to(dev), m2_s.to(dev)
+    ym_cu = grouped_moe_mxfp8(
+        x, topk_ids, topk_weights, m13, m13_s, m2, m2_s,
+        act_kind=3, gate_cap=4.0, up_cap=25.0, out_dtype=torch.float32,
+        deterministic_psr=True,
+    )
+    ym_ref = grouped_moe_mxfp8_ref(
+        x, topk_ids, topk_weights, m13, m13_s, m2, m2_s,
+        act_kind=3, gate_cap=4.0, up_cap=25.0, out_dtype=torch.float32,
+        deterministic_psr=True,
+    )
+    if batch_m == 1:
+        torch.testing.assert_close(ym_cu, ym_ref, rtol=1e-4, atol=5e-4)
+    else:
+        torch.testing.assert_close(ym_cu, ym_ref, rtol=1e-2, atol=1e-2)

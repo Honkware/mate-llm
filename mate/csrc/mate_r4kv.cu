@@ -7280,7 +7280,10 @@ inkling_dyn_conv4_kernel(
     int bias_dtype,
     int pos_is_i64,
     int pos_per_batch,
-    int update_ring) {
+    int update_ring,
+    void* __restrict__ hist_ptr,
+    int hist_cap,
+    int hist_dtype) {
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int64_t total = static_cast<int64_t>(b_sz) * n_heads * dim;
     if (idx >= total) {
@@ -7327,6 +7330,14 @@ inkling_dyn_conv4_kernel(
     for (int m = 0; m < m_tok; ++m) {
         const int64_t x_off = (bh * m_tok + m) * dim + d;
         const float xm = r4_load_typed(x_in, x_off, x_dtype);
+        if (update_ring != 0 && hist_ptr != nullptr && hist_cap > 0) {
+            int64_t hslot = (pos0 + static_cast<int64_t>(m)) % static_cast<int64_t>(hist_cap);
+            if (hslot < 0) {
+                hslot += static_cast<int64_t>(hist_cap);
+            }
+            const int64_t hist_off = (bh * static_cast<int64_t>(hist_cap) + hslot) * dim + d;
+            r4_store_typed(hist_ptr, hist_off, xm, hist_dtype);
+        }
 
         float w0 = sw0, w1 = sw1, w2 = sw2, w3 = sw3;
         if (tap_mode == 0) {
@@ -9680,7 +9691,8 @@ torch::Tensor mate_cuda_inkling_dyn_conv4(
     c10::optional<torch::Tensor> residual_opt,
     c10::optional<torch::Tensor> bias_opt,
     bool update_ring,
-    bool advance_ring_pos) {
+    bool advance_ring_pos,
+    c10::optional<torch::Tensor> hist_opt) {
     TORCH_CHECK(x_in.is_cuda() && ring_buf.is_cuda() && taps.is_cuda() && ring_pos.is_cuda(),
                 "inputs must be CUDA");
     TORCH_CHECK(x_in.dim() == 3 || x_in.dim() == 4, "x_in must be [B, H, M, D] or [B, H, D]");
@@ -9743,6 +9755,22 @@ torch::Tensor mate_cuda_inkling_dyn_conv4(
         bias_ptr = bias_c.data_ptr();
     }
 
+    void* hist_ptr = nullptr;
+    int hist_cap = 0;
+    int hist_dtype = 0;
+    if (hist_opt.has_value() && hist_opt.value().defined() && hist_opt.value().numel() > 0) {
+        const auto& hist_t = hist_opt.value();
+        TORCH_CHECK(hist_t.is_cuda(), "hist must be CUDA");
+        TORCH_CHECK(hist_t.is_contiguous(), "hist must be contiguous");
+        TORCH_CHECK(
+            hist_t.dim() == 4 && hist_t.size(0) == b_sz &&
+            hist_t.size(1) == n_heads && hist_t.size(3) == dim,
+            "hist must be contiguous [B, H, cap, D]");
+        hist_cap = static_cast<int>(hist_t.size(2));
+        hist_dtype = r4_dtype_to_code(hist_t.scalar_type());
+        hist_ptr = hist_t.data_ptr();
+    }
+
     auto y_4d = torch::empty_like(x_4d);
     const int64_t total = b_sz * n_heads * dim;
     const int blocks = static_cast<int>((total + 255) / 256);
@@ -9761,7 +9789,8 @@ torch::Tensor mate_cuda_inkling_dyn_conv4(
             r4_dtype_to_code(ring_buf.scalar_type()),
             r4_dtype_to_code(taps_c.scalar_type()),
             res_dtype, bias_dtype,
-            pos_is_i64, pos_per_batch, update_ring ? 1 : 0);
+            pos_is_i64, pos_per_batch, update_ring ? 1 : 0,
+            hist_ptr, hist_cap, hist_dtype);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         if (update_ring && advance_ring_pos) {
             const int n_pos = static_cast<int>(ring_pos.numel());
@@ -9917,7 +9946,8 @@ void register_r4kv_ops(pybind11::module_& m) {
           "Inkling-2-Mini 4-tap dynamic causal convolution with graph-safe ring buffer update",
           py::arg("x_in"), py::arg("ring_buf"), py::arg("taps"), py::arg("ring_pos"),
           py::arg("residual") = py::none(), py::arg("bias") = py::none(),
-          py::arg("update_ring") = true, py::arg("advance_ring_pos") = true);
+          py::arg("update_ring") = true, py::arg("advance_ring_pos") = true,
+          py::arg("hist") = py::none());
 }
 
 }  // namespace mate_r4kv

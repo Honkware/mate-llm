@@ -709,7 +709,7 @@ def _fake_r4kv_inkling_decode_attn(
 
 @torch.library.custom_op(
     "mate::inkling_dyn_conv4",
-    mutates_args=("ring_buf", "ring_pos"),
+    mutates_args=("ring_buf", "ring_pos", "hist"),
 )
 def _op_inkling_dyn_conv4(
     x_in: torch.Tensor,
@@ -720,11 +720,17 @@ def _op_inkling_dyn_conv4(
     bias: Optional[torch.Tensor],
     update_ring: bool,
     advance_ring_pos: bool,
+    hist: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     ext = get_cuda_ext()
+    if hist is None:
+        return ext.mate_cuda_inkling_dyn_conv4(
+            x_in, ring_buf, taps, ring_pos, residual, bias,
+            bool(update_ring), bool(advance_ring_pos),
+        )
     return ext.mate_cuda_inkling_dyn_conv4(
         x_in, ring_buf, taps, ring_pos, residual, bias,
-        bool(update_ring), bool(advance_ring_pos),
+        bool(update_ring), bool(advance_ring_pos), hist,
     )
 
 
@@ -738,6 +744,7 @@ def _fake_inkling_dyn_conv4(
     bias: Optional[torch.Tensor],
     update_ring: bool,
     advance_ring_pos: bool,
+    hist: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     return torch.empty(x_in.shape, dtype=x_in.dtype, device=x_in.device)
 
@@ -1946,6 +1953,7 @@ def _inkling_dyn_conv4_ref(
     bias: torch.Tensor | None = None,
     update_ring: bool = True,
     advance_ring_pos: bool = True,
+    hist: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Exact PyTorch FP32-accumulated reference for 4-tap dynamic causal conv with ring buffer."""
     squeeze_m = x_in.dim() == 3
@@ -2012,6 +2020,9 @@ def _inkling_dyn_conv4_ref(
 
             if update_ring:
                 ring_buf[b, :, (wslot0 + m) & 3, :] = x_4d[b, :, m, :].to(dtype=ring_buf.dtype)
+                if hist is not None and hist.shape[2] > 0:
+                    hist_cap = int(hist.shape[2])
+                    hist[b, :, (pos0 + m) % hist_cap, :] = x_4d[b, :, m, :].to(dtype=hist.dtype)
             v0, v1, v2 = v1, v2, xm
 
     if update_ring and advance_ring_pos:
@@ -2155,6 +2166,7 @@ def inkling_dyn_conv4(
     bias: torch.Tensor | None = None,
     update_ring: bool = True,
     advance_ring_pos: bool = True,
+    hist: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Inkling-2-Mini 4-tap dynamic causal convolution with graph-safe ring buffer update."""
     if isinstance(ring_pos, torch.Tensor):
@@ -2166,16 +2178,22 @@ def inkling_dyn_conv4(
             x_in, ring_buf, taps, pos_t,
             residual=residual, bias=bias,
             update_ring=bool(update_ring), advance_ring_pos=bool(advance_ring_pos),
+            hist=hist,
         )
     if _use_direct_ext():
         ext = get_cuda_ext()
+        if hist is None:
+            return ext.mate_cuda_inkling_dyn_conv4(
+                x_in, ring_buf, taps, pos_t, residual, bias,
+                bool(update_ring), bool(advance_ring_pos),
+            )
         return ext.mate_cuda_inkling_dyn_conv4(
             x_in, ring_buf, taps, pos_t, residual, bias,
-            bool(update_ring), bool(advance_ring_pos),
+            bool(update_ring), bool(advance_ring_pos), hist,
         )
     return torch.ops.mate.inkling_dyn_conv4(
         x_in, ring_buf, taps, pos_t, residual, bias,
-        bool(update_ring), bool(advance_ring_pos),
+        bool(update_ring), bool(advance_ring_pos), hist,
     )
 
 

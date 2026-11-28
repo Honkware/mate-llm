@@ -645,3 +645,160 @@ def test_bilinear_markov_path_selector_fp16_overflow_and_nan_guard() -> None:
     assert torch.isfinite(step_q).all()
     assert all(0.0 <= q <= 1.0 for q in chosen_q)
     assert all(0.0 <= c <= 1.0 for c in confs)
+
+
+def test_decode_one_recaptures_r4_short_at_512() -> None:
+    """decode_one must capture r4_short=True below 512 and recapture r4_short=False at pos+1 >= 512."""
+    model = _make_tiny_inkling(seed=61, num_layers=1, head_dim=64, with_dyn_conv4=False)
+    runner = HybridFastDecodeRunner(
+        model, max_seq_len=1024, kv_mode="fp16", use_cuda_graph=False
+    )
+    runner.use_cuda_graph = True
+
+    captures: list[bool | None] = []
+    replays: list[tuple[int, int, int, bool]] = []
+
+    class _FakeGraph:
+        def replay(self) -> None:
+            replays.append(
+                (
+                    int(runner._static_token_id.item()),
+                    int(runner._static_pos.item()),
+                    int(runner._static_seq_len.item()),
+                    bool(runner._graph_r4_short),
+                )
+            )
+
+    def _fake_capture(r4_short: bool | None = None) -> None:
+        captures.append(r4_short)
+        # Simulate real _capture_graph writing dummy values into static buffers before restore.
+        runner._static_token_id.fill_(1)
+        runner._static_pos.fill_(0)
+        runner._static_seq_len.fill_(1)
+        runner._graph = _FakeGraph()
+        runner._graph_captured = True
+        runner._graph_r4_short = bool(r4_short)
+        runner._static_logits = torch.zeros((1, 64), dtype=torch.float32)
+
+    runner._capture_graph = _fake_capture  # type: ignore[method-assign]
+
+    # Short context (pos=127 -> seq_len=128 < 512): initial capture uses r4_short=True.
+    runner.decode_one(torch.tensor([[9]], dtype=torch.long), pos=127)
+    assert captures == [True]
+    assert replays[-1] == (9, 127, 128, True)
+
+    # Still short context (pos=510 -> seq_len=511 < 512): reuses captured graph without recapture.
+    runner.decode_one(torch.tensor([[10]], dtype=torch.long), pos=510)
+    assert captures == [True]
+    assert replays[-1] == (10, 510, 511, True)
+
+    # Long context boundary (pos=511 -> seq_len=512 >= 512): recaptures with r4_short=False
+    # and still replays with the real token/pos (not clobbered by _capture_graph).
+    runner.decode_one(torch.tensor([[11]], dtype=torch.long), pos=511)
+    assert captures == [True, False]
+    assert replays[-1] == (11, 511, 512, False)
+
+    # Further long context (pos=600): stays on r4_short=False with no extra recapture.
+    runner.decode_one(torch.tensor([[12]], dtype=torch.long), pos=600)
+    assert captures == [True, False]
+    assert replays[-1] == (12, 600, 601, False)
+
+
+@pytest.mark.parametrize(
+    "start_pos,m,cap,hist_dtype",
+    [
+        (0, 1, 8, torch.float32),
+        (7, 1, 8, torch.bfloat16),
+        (6, 4, 8, torch.float16),
+        (5, 10, 8, torch.float32),
+    ],
+)
+def test_inkling_dyn_conv4_fused_hist_matches_reference_update(
+    start_pos: int, m: int, cap: int, hist_dtype: torch.dtype
+) -> None:
+    """inkling_dyn_conv4(..., hist=hist) must populate hist identically to manual ring writes."""
+    from mate.cuda_ext._ops_kv import inkling_dyn_conv4
+
+    torch.manual_seed(73)
+    b_sz, h_kv, dim = 2, 2, 16
+    x = torch.randn(b_sz, h_kv, m, dim, dtype=torch.float32)
+    taps = torch.randn(b_sz, h_kv, m, 4, dtype=torch.float32)
+    ring_a = torch.randn(b_sz, h_kv, 4, dim, dtype=torch.float32)
+    ring_b = ring_a.clone()
+    pos_a = torch.tensor([start_pos, start_pos + 3], dtype=torch.int64)
+    pos_b = pos_a.clone()
+
+    hist_init = torch.randn(b_sz, h_kv, cap, dim, dtype=hist_dtype)
+    hist_got = hist_init.clone()
+    hist_ref = hist_init.clone()
+    for b_i in range(b_sz):
+        p0 = int(pos_a[b_i].item())
+        for t_i in range(m):
+            hist_ref[b_i, :, (p0 + t_i) % cap, :] = x[b_i, :, t_i, :].to(dtype=hist_dtype)
+
+    out_got = inkling_dyn_conv4(
+        x, ring_a, taps, pos_a, update_ring=True, advance_ring_pos=True, hist=hist_got
+    )
+    out_ref = inkling_dyn_conv4(
+        x, ring_b, taps, pos_b, update_ring=True, advance_ring_pos=True
+    )
+
+    assert torch.equal(out_got, out_ref)
+    assert torch.equal(ring_a, ring_b)
+    assert torch.equal(pos_a, pos_b)
+    assert torch.equal(hist_got, hist_ref)
+
+    # When update_ring=False, hist must remain untouched.
+    hist_frozen = hist_init.clone()
+    _ = inkling_dyn_conv4(
+        x, ring_a.clone(), taps, pos_a.clone(), update_ring=False, advance_ring_pos=False, hist=hist_frozen
+    )
+    assert torch.equal(hist_frozen, hist_init)
+
+
+def test_inkling_in_proj_batches_controller_layernorm_into_single_call() -> None:
+    """Controller passes (y_q is not None) must invoke input_layernorm once for [y_q, y_k, y_v]."""
+    model = _make_tiny_inkling(seed=83, num_layers=1, head_dim=64, with_dyn_conv4=False)
+    runner = HybridFastDecodeRunner(
+        model, max_seq_len=64, kv_mode="fp16", use_cuda_graph=False, fuse_projections=True
+    )
+    spec = runner._specs[0]
+
+    call_shapes: list[tuple[int, ...]] = []
+    orig_norm = spec.input_layernorm
+
+    class _CountingNorm(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            call_shapes.append(tuple(x.shape))
+            return orig_norm(x)
+
+    spec.input_layernorm = _CountingNorm()
+
+    # Contiguous slice from y_ctrl [1, 1, 4, D] -> zero-copy [1, 3, D] fast path.
+    torch.manual_seed(91)
+    y_ctrl = torch.randn(1, 1, 4, 32)
+    yq = y_ctrl[:, :, 0, :]
+    yk = y_ctrl[:, :, 1, :]
+    yv = y_ctrl[:, :, 2, :]
+
+    q1, k1, v1, g1, r1, hq1 = runner._run_inkling_in_proj(spec, None, yq, yk, yv)
+    assert call_shapes == [(1, 3, 32)]
+    assert torch.allclose(hq1, orig_norm(yq), atol=1e-6, rtol=1e-6)
+    assert torch.allclose(q1, spec.q_proj(orig_norm(yq)), atol=1e-5, rtol=1e-5)
+    assert torch.allclose(k1, spec.k_proj(orig_norm(yk)), atol=1e-5, rtol=1e-5)
+    assert v1 is not None and torch.allclose(v1, spec.v_proj(orig_norm(yv)), atol=1e-5, rtol=1e-5)
+    assert g1 is not None and torch.allclose(g1, spec.attn_gate_proj(orig_norm(yq)), atol=1e-5, rtol=1e-5)
+    assert r1 is not None and torch.allclose(r1, spec.q_rel_proj(orig_norm(yq)), atol=1e-5, rtol=1e-5)
+
+    # Separate non-adjacent M=4 tensors -> torch.cat fallback, still a single layernorm call.
+    call_shapes.clear()
+    yq4 = torch.randn(1, 4, 32)
+    yk4 = torch.randn(1, 4, 32)
+    yv4 = torch.randn(1, 4, 32)
+    q4, k4, v4, _, _, hq4 = runner._run_inkling_in_proj(spec, None, yq4, yk4, yv4)
+    assert call_shapes == [(1, 12, 32)]
+    assert torch.allclose(hq4, orig_norm(yq4), atol=1e-6, rtol=1e-6)
+    assert torch.allclose(q4, spec.q_proj(orig_norm(yq4)), atol=1e-5, rtol=1e-5)
+    assert torch.allclose(k4, spec.k_proj(orig_norm(yk4)), atol=1e-5, rtol=1e-5)
+    assert v4 is not None and torch.allclose(v4, spec.v_proj(orig_norm(yv4)), atol=1e-5, rtol=1e-5)
+
