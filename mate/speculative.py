@@ -605,7 +605,15 @@ class _DraftDistribution:
 
     def to_full_probs(self, full_vocab_size: int, device: torch.device) -> torch.Tensor:
         if self.full_probs is not None:
-            return self.full_probs.to(device=device, dtype=torch.float32)
+            p = self.full_probs.to(device=device, dtype=torch.float32).reshape(-1)
+            cur_v = int(p.shape[0])
+            if cur_v == full_vocab_size:
+                return p
+            if cur_v < full_vocab_size:
+                out = torch.zeros(full_vocab_size, dtype=torch.float32, device=device)
+                out[:cur_v] = p
+                return out
+            return p[:full_vocab_size]
         out = torch.zeros(full_vocab_size, dtype=torch.float32, device=device)
         if self.is_point_mass:
             if 0 <= self.token_id < full_vocab_size:

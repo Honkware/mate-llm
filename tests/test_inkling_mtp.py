@@ -594,3 +594,269 @@ def test_speculator_adapter_runner_integration(tmp_path: Path) -> None:
     assert st["context_len"] == 9
     adapter.reset()
     assert drafter.context_len == 0
+
+
+def test_draft_block_uses_full_trained_block_size(tmp_path: Path) -> None:
+    """Drafting k < block_size - 1 must run full block_size bidirectional attention and slice 1..k."""
+    drafter, _, _, _ = _make_drafter_fixture(tmp_path, dtype=torch.float32, seed=1717)
+    g = torch.Generator().manual_seed(1818)
+    tapped = torch.randn((1, 6, 4, drafter.config.hidden_size), generator=g)
+    drafter.append_context(tapped)
+
+    ids_k7, probs_k7 = drafter.draft_step(9, None, num_draft_tokens=7, temperature=0.0)
+    ids_k2, probs_k2 = drafter.draft_step(9, None, num_draft_tokens=2, temperature=0.0)
+
+    assert ids_k2 == ids_k7[:2]
+    assert torch.allclose(probs_k2, probs_k7[:2], atol=1e-5)
+
+
+def test_section_1b_cell_mtp_t0_and_t1_with_padded_vocab_and_embed_norm(tmp_path: Path) -> None:
+    """Exercise _run_section_1b_cell at T=0.0 and T=1.0 with real InklingMtpDrafter, padded vocab, and _NormedEmbedding."""
+    from benchmarks.bench_inkling2_mini import (
+        VARIANT_SPECS,
+        _NormedEmbedding,
+        _SyntheticInkling2Mini,
+        _SyntheticTokenizer,
+        _run_section_1b_cell,
+        _try_load_inkling_mtp_drafter,
+    )
+    from benchmarks.frontier_showdown_protocol import ShowdownCell
+
+    model = _SyntheticInkling2Mini(seed=17).to(device="cpu", dtype=torch.float32)
+    hidden = int(model.config.hidden_size)
+    padded_vocab = int(model.config.vocab_size)
+    unpadded_vocab = padded_vocab - 6
+
+    norm_w = torch.linspace(0.75, 1.25, hidden, dtype=torch.float32)
+    model.model.embed_tokens = _NormedEmbedding(
+        model.model.embed_tokens.weight.detach().clone(),
+        norm_weight=norm_w,
+        eps=1e-6,
+    )
+    model.eval()
+
+    sd = _build_synthetic_mtp_state_dict(
+        hidden_size=hidden,
+        num_layers=3,
+        num_heads=4,
+        num_kv_heads=2,
+        head_dim=hidden // 4,
+        intermediate_size=hidden * 2,
+        padded_vocab_size=padded_vocab,
+        markov_rank=16,
+        dtype=torch.float32,
+        seed=2121,
+    )
+    mtp_path = tmp_path / "mtp.safetensors"
+    safetensors_save_file(sd, str(mtp_path))
+    cfg_payload = {
+        "text_config": {
+            "unpadded_vocab_size": unpadded_vocab,
+            "final_logit_softcapping": 30.0,
+        },
+        "mtp_config": {
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1000000.0,
+            "local_layer_ids": [0, 2],
+            "sliding_window_size": 128,
+            "block_size": 8,
+            "target_layer_ids": [5, 23, 41, 48],
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(cfg_payload), encoding="utf-8")
+
+    meta = {"snap_dir": str(tmp_path), "mtp_safetensors": str(mtp_path)}
+    loaded = _try_load_inkling_mtp_drafter(
+        model,
+        meta=meta,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+    )
+    assert isinstance(loaded, InklingMtpDrafter)
+    assert loaded._shared_embed_norm is not None
+    assert torch.allclose(loaded._shared_embed_norm.cpu(), norm_w, atol=1e-6)
+    assert loaded.config.vocab_size == unpadded_vocab
+
+    tok = _SyntheticTokenizer(vocab_size=padded_vocab, eos_token_id=None)
+    variant = VARIANT_SPECS["Native-NVFP4-MX8"]
+
+    cell_t0 = ShowdownCell(
+        cell_id="test_mtp_t0",
+        section="1B",
+        model="Inkling-2-Mini",
+        engine="MATE",
+        variant=variant.name,
+        hw_tier="cpu_smoke",
+        spec_method="DSpark+Suffix",
+        spec_width=4,
+        context_depth=32,
+        workload="chat",
+        temperature=0.0,
+    )
+    out_t0 = _run_section_1b_cell(
+        cell_t0,
+        model=model,
+        tokenizer=tok,
+        variant=variant,
+        device=torch.device("cpu"),
+        synthetic=True,
+        warmup=1,
+        trials=1,
+        seed=23,
+        meta=meta,
+    )
+    assert out_t0.status == "ok"
+    assert out_t0.telemetry["mtp_drafter_loaded"] is True
+    assert out_t0.telemetry["tier_counts"].get("inkling_mtp", 0) > 0
+    assert out_t0.quality.lossless_verified is True
+    assert out_t0.quality.greedy_token_match_rate == 1.0
+
+    cell_t1 = ShowdownCell(
+        cell_id="test_mtp_t1",
+        section="1B",
+        model="Inkling-2-Mini",
+        engine="MATE",
+        variant=variant.name,
+        hw_tier="cpu_smoke",
+        spec_method="DSpark+Suffix",
+        spec_width=4,
+        context_depth=32,
+        workload="chat",
+        temperature=1.0,
+    )
+    out_t1 = _run_section_1b_cell(
+        cell_t1,
+        model=model,
+        tokenizer=tok,
+        variant=variant,
+        device=torch.device("cpu"),
+        synthetic=True,
+        warmup=1,
+        trials=1,
+        seed=23,
+        meta=meta,
+    )
+    assert out_t1.status == "ok"
+    assert out_t1.telemetry["mtp_drafter_loaded"] is True
+    assert out_t1.telemetry["t1_samples"] > 0
+    assert out_t1.telemetry["t1_tv_distance"] < 0.1
+    assert out_t1.quality.t1_ks_pvalue is not None
+
+
+def test_live_inkling_loader_sconv_and_interleaved_w13_route_scale(tmp_path: Path) -> None:
+    """Verify [4, H_kv*D] static_w sconv loading and interleaved w13 + route_scale + softcap MoE loading."""
+    from benchmarks.bench_inkling2_mini import (
+        _SafetensorsShardReader,
+        _build_inkling_moe_layer,
+        _build_inkling_sconv_wiring,
+    )
+    from mate.cuda_ext._ops_moe import moe_activation_mul, moe_route_topk
+    from mate.mlx_import import dequantize_nvfp4
+
+    g = torch.Generator().manual_seed(3131)
+    hidden = 32
+    inter = 16
+    n_exp = 4
+    top_k = 2
+    n_kv = 2
+    head_dim = 8
+
+    static_w = torch.randn((4, n_kv * head_dim), generator=g, dtype=torch.float32)
+    gate_w = torch.randn((n_exp, hidden), generator=g, dtype=torch.float32) * 0.2
+    gate_b = torch.randn((n_exp,), generator=g, dtype=torch.float32) * 0.1
+
+    w13_packed = torch.randint(0, 256, (n_exp, 2 * inter, hidden // 2), generator=g, dtype=torch.uint8)
+    w13_scale = torch.full((n_exp, 2 * inter, hidden // 16), 0x38, dtype=torch.uint8)
+    w2_packed = torch.randint(0, 256, (n_exp, hidden, inter // 2), generator=g, dtype=torch.uint8)
+    w2_scale = torch.full((n_exp, hidden, inter // 16), 0x38, dtype=torch.uint8)
+
+    shard_path = tmp_path / "model.safetensors"
+    safetensors_save_file(
+        {
+            "model.llm.layers.0.attn.k_sconv.static_w": static_w,
+            "model.llm.layers.0.mlp.gate.weight": gate_w,
+            "model.llm.layers.0.mlp.gate.e_score_correction_bias": gate_b,
+            "model.llm.layers.0.mlp.experts.w13_weight": w13_packed,
+            "model.llm.layers.0.mlp.experts.w13_weight_scale": w13_scale,
+            "model.llm.layers.0.mlp.experts.w2_weight": w2_packed,
+            "model.llm.layers.0.mlp.experts.w2_weight_scale": w2_scale,
+        },
+        str(shard_path),
+    )
+
+    reader = _SafetensorsShardReader(tmp_path)
+    try:
+        proj, taps = _build_inkling_sconv_wiring(
+            reader,
+            "model.llm.layers.0.attn.k_sconv",
+            hidden_size=hidden,
+            num_kv_heads=n_kv,
+            head_dim=head_dim,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+        )
+        assert proj is None
+        assert taps is not None
+        assert tuple(taps.shape) == (n_kv, head_dim, 4)
+        assert torch.allclose(taps, static_w.transpose(0, 1).view(n_kv, head_dim, 4), atol=1e-6)
+
+        moe = _build_inkling_moe_layer(
+            reader,
+            0,
+            hidden_size=hidden,
+            inter_size=inter,
+            num_experts=n_exp,
+            top_k=top_k,
+            expert_bits=4,
+            trellis_depth=1,
+            seed=7,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+            scoring_func="sigmoid",
+            use_native_nvfp4=True,
+            route_scale=8.0,
+            act_kind=3,
+            gate_cap=4.0,
+            up_cap=25.0,
+            interleaved_w13=True,
+        )
+    finally:
+        reader.close()
+
+    assert moe.route_scale == 8.0
+    assert moe.act_kind == 3
+    assert moe.gate_cap == 4.0
+    assert moe.up_cap == 25.0
+    assert moe.router_bias is not None
+
+    x = torch.randn((1, 2, hidden), generator=g, dtype=torch.float32)
+    y_got = moe(x)
+
+    # Compute exact reference with interleaved rows (0::2 = gate, 1::2 = up) and route_scale=8.0.
+    x2d = x.reshape(-1, hidden)
+    topk_ids, topk_weights = moe_route_topk(
+        torch.nn.functional.linear(x2d, gate_w),
+        top_k,
+        routing_mode=1,
+        router_bias=gate_b,
+        route_scale=8.0,
+        renorm=True,
+    )
+    y_ref = torch.zeros_like(x2d)
+    for m in range(x2d.shape[0]):
+        for k_i in range(top_k):
+            eid = int(topk_ids[m, k_i].item())
+            w13_f = dequantize_nvfp4(w13_packed[eid], w13_scale[eid], torch.tensor(1.0))
+            w2_f = dequantize_nvfp4(w2_packed[eid], w2_scale[eid], torch.tensor(1.0))
+            gu = torch.nn.functional.linear(x2d[m : m + 1], w13_f)
+            act = moe_activation_mul(
+                gu[:, 0::2],
+                gu[:, 1::2],
+                act_kind=3,
+                gate_cap=4.0,
+                up_cap=25.0,
+            )
+            y_ref[m] += torch.nn.functional.linear(act, w2_f)[0] * float(topk_weights[m, k_i].item())
+
+    assert torch.allclose(y_got.reshape_as(y_ref), y_ref, atol=1e-5)
+

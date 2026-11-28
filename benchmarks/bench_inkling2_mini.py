@@ -646,6 +646,7 @@ class _LivePackedTrellisMoE(TrellisMoEBlock):
         device: torch.device,
         router_bias: torch.Tensor | None = None,
         routing_mode: int = 0,
+        route_scale: float = 1.0,
         act_kind: int = 2,
         gate_cap: float = 7.0,
         up_cap: float = 7.0,
@@ -659,7 +660,7 @@ class _LivePackedTrellisMoE(TrellisMoEBlock):
         self.gate_cap = float(gate_cap)
         self.up_cap = float(up_cap)
         self.routing_mode = int(routing_mode)
-        self.route_scale = 1.0
+        self.route_scale = float(route_scale)
         self.renorm = True
         self.deterministic_psr = True
         self.mixed_slot_table = False
@@ -1589,6 +1590,11 @@ def _build_inkling_sconv_wiring(
         if taps.shape[1] < 4:
             taps = torch.cat([taps, torch.zeros((num_kv_heads, 4 - taps.shape[1]), device=device)], dim=1)
         return None, taps.contiguous()
+    if taps.ndim == 2 and 1 <= taps.shape[0] <= 4 and taps.shape[1] == num_kv_heads * head_dim:
+        t3 = taps.transpose(0, 1).contiguous().view(num_kv_heads, head_dim, taps.shape[0])
+        if t3.shape[2] < 4:
+            t3 = torch.cat([t3, torch.zeros((num_kv_heads, head_dim, 4 - t3.shape[2]), device=device)], dim=2)
+        return None, t3.contiguous()
     if taps.ndim == 3 and taps.shape[0] == num_kv_heads and taps.shape[1] == head_dim and 1 <= taps.shape[2] <= 4:
         if taps.shape[2] < 4:
             taps = torch.cat(
@@ -1623,6 +1629,11 @@ def _build_inkling_moe_layer(
     dtype: torch.dtype,
     scoring_func: str = "",
     use_native_nvfp4: bool = False,
+    route_scale: float = 1.0,
+    act_kind: int = 2,
+    gate_cap: float = 4.0,
+    up_cap: float = 25.0,
+    interleaved_w13: bool = False,
 ) -> _LivePackedTrellisMoE | _LiveNativeNVFP4MoE | _LiveNativeMXFP8MoE:
     """Build native zero-copy NVFP4/MXFP8 MoE slabs or stream-quantize into GPU trellis slabs."""
     from mate.quantize import quantize_matrix
@@ -1632,6 +1643,8 @@ def _build_inkling_moe_layer(
     if gate_w is None:
         raise KeyError(f"missing Inkling MoE router weight {prefix}.gate.weight")
     gate_b = _load_inkling_weight_f32(reader, f"{prefix}.gate.bias", device)
+    if gate_b is None:
+        gate_b = _load_inkling_weight_f32(reader, f"{prefix}.gate.e_score_correction_bias", device)
 
     eff_num_experts = int(gate_w.shape[0])
     router_has_bias = gate_b is not None and scoring_func == "softmax"
@@ -1670,6 +1683,9 @@ def _build_inkling_moe_layer(
             w13_u8 = w13_raw.to(device=device, non_blocking=True).contiguous()
             w13_sc_t = w13_sc.to(device=device, non_blocking=True).contiguous()
             w13_sc_u8 = w13_sc_t.view(torch.uint8) if w13_sc_t.element_size() == 1 else w13_sc_t.to(torch.uint8)
+            if interleaved_w13:
+                w13_u8 = torch.cat([w13_u8[:, 0::2, :], w13_u8[:, 1::2, :]], dim=1).contiguous()
+                w13_sc_u8 = torch.cat([w13_sc_u8[:, 0::2, :], w13_sc_u8[:, 1::2, :]], dim=1).contiguous()
             w2_u8 = w2_raw.to(device=device, non_blocking=True).contiguous()
             w2_sc_t = w2_sc.to(device=device, non_blocking=True).contiguous()
             w2_sc_u8 = w2_sc_t.view(torch.uint8) if w2_sc_t.element_size() == 1 else w2_sc_t.to(torch.uint8)
@@ -1711,10 +1727,11 @@ def _build_inkling_moe_layer(
                 device=device,
                 router_bias=router_bias,
                 routing_mode=routing_mode,
+                route_scale=route_scale,
                 scoring_func=scoring_func,
-                act_kind=2,
-                gate_cap=4.0,
-                up_cap=25.0,
+                act_kind=act_kind,
+                gate_cap=gate_cap,
+                up_cap=up_cap,
                 deterministic_psr=True,
             )
 
@@ -1727,6 +1744,10 @@ def _build_inkling_moe_layer(
             w13_fp8 = w13_raw.to(device=device, non_blocking=True).contiguous()
             w13_sc_t = w13_sc.to(device=device, non_blocking=True).contiguous()
             w13_sc_u8 = w13_sc_t.view(torch.uint8) if w13_sc_t.element_size() == 1 else w13_sc_t.to(torch.uint8)
+            if interleaved_w13:
+                w13_fp8 = torch.cat([w13_fp8[:, 0::2, :], w13_fp8[:, 1::2, :]], dim=1).contiguous()
+                if w13_sc_u8.ndim == 3 and w13_sc_u8.shape[1] == w13_fp8.shape[1]:
+                    w13_sc_u8 = torch.cat([w13_sc_u8[:, 0::2, :], w13_sc_u8[:, 1::2, :]], dim=1).contiguous()
             w2_fp8 = w2_raw.to(device=device, non_blocking=True).contiguous()
             w2_sc_t = w2_sc.to(device=device, non_blocking=True).contiguous()
             w2_sc_u8 = w2_sc_t.view(torch.uint8) if w2_sc_t.element_size() == 1 else w2_sc_t.to(torch.uint8)
@@ -1748,10 +1769,11 @@ def _build_inkling_moe_layer(
                 device=device,
                 router_bias=router_bias,
                 routing_mode=routing_mode,
+                route_scale=route_scale,
                 scoring_func=scoring_func,
-                act_kind=2,
-                gate_cap=4.0,
-                up_cap=25.0,
+                act_kind=act_kind,
+                gate_cap=gate_cap,
+                up_cap=up_cap,
                 deterministic_psr=True,
             )
 
@@ -1792,8 +1814,12 @@ def _build_inkling_moe_layer(
                 device=device,
             )
             eff_inter = int(w13_e.shape[0]) // 2
-            w_gate = w13_e[:eff_inter].contiguous()
-            w_up = w13_e[eff_inter:].contiguous()
+            if interleaved_w13:
+                w_gate = w13_e[0::2].contiguous()
+                w_up = w13_e[1::2].contiguous()
+            else:
+                w_gate = w13_e[:eff_inter].contiguous()
+                w_up = w13_e[eff_inter:].contiguous()
             del w13_e
             w_down = _dequantize_inkling_tensor(
                 w2_raw[eid],
@@ -1907,9 +1933,10 @@ def _build_inkling_moe_layer(
         device=device,
         router_bias=router_bias,
         routing_mode=routing_mode,
-        act_kind=2,
-        gate_cap=7.0,
-        up_cap=7.0,
+        route_scale=route_scale,
+        act_kind=act_kind,
+        gate_cap=gate_cap,
+        up_cap=up_cap,
     )
 
 
@@ -1955,8 +1982,17 @@ def _load_live_inkling_from_safetensors(
     num_experts = int(tcfg.get("n_routed_experts", tcfg.get("num_experts", 128)))
     top_k = int(tcfg.get("num_experts_per_tok", 8))
     vocab_size = int(tcfg.get("vocab_size", 201024))
+    unpadded_vocab_raw = tcfg.get("unpadded_vocab_size")
+    unpadded_vocab_size = int(unpadded_vocab_raw) if unpadded_vocab_raw is not None else None
     rms_norm_eps = float(tcfg.get("rms_norm_eps", 1e-6))
     scoring_func = str(tcfg.get("scoring_func", "")).strip().lower()
+    route_scale = float(tcfg.get("route_scale", 1.0))
+    mlp_gate_softcap = float(tcfg.get("mlp_gate_softcap", 4.0))
+    mlp_up_softcap = float(tcfg.get("mlp_up_softcap", 25.0))
+    final_logit_softcapping_raw = tcfg.get("final_logit_softcapping")
+    final_logit_softcapping = (
+        float(final_logit_softcapping_raw) if final_logit_softcapping_raw is not None else None
+    )
 
     raw_lc = tcfg.get("loop_config") or cfg_raw.get("loop_config") or {}
     if not isinstance(raw_lc, dict):
@@ -2019,6 +2055,9 @@ def _load_live_inkling_from_safetensors(
         del unembed_w
 
         attn_queries_all = _load_inkling_weight_f32(reader, "model.llm.attn_res.attn_queries", device)
+        attn_queries_has_layer0 = (
+            reader.get(f"model.llm.attn_res.attn_queries.{num_layers - 1}") is not None
+        )
         output_res_q = _load_inkling_weight_f32(reader, "model.llm.attn_res.output_query", device)
 
         detected_d_rel = 0
@@ -2179,13 +2218,21 @@ def _load_live_inkling_from_safetensors(
             )
 
             block_res_mod: nn.Module | None = None
-            aq = _load_inkling_weight_f32(reader, f"model.llm.attn_res.attn_queries.{lid}", device)
-            if aq is None and attn_queries_all is not None and attn_queries_all.ndim == 2 and lid < int(attn_queries_all.shape[0]):
-                aq = attn_queries_all[lid]
-            if aq is None and (lid % max(1, block_size) == 0):
+            aq: torch.Tensor | None = None
+            if attn_queries_has_layer0:
+                aq = _load_inkling_weight_f32(reader, f"model.llm.attn_res.attn_queries.{lid}", device)
+            elif lid >= 1:
+                aq = _load_inkling_weight_f32(reader, f"model.llm.attn_res.attn_queries.{lid - 1}", device)
+            if aq is None and attn_queries_all is not None and attn_queries_all.ndim == 2:
+                q_idx = lid if int(attn_queries_all.shape[0]) >= num_layers else (lid - 1)
+                if 0 <= q_idx < int(attn_queries_all.shape[0]):
+                    aq = attn_queries_all[q_idx]
+            if aq is None and attn_queries_has_layer0 and (lid % max(1, block_size) == 0):
                 aq = _load_inkling_weight_f32(
                     reader, f"model.llm.attn_res.attn_queries.{lid // max(1, block_size)}", device
                 )
+            if aq is not None and aq.ndim == 2 and int(aq.shape[1]) == hidden_size:
+                aq = aq[0].contiguous()
             if aq is not None and aq.numel() == hidden_size:
                 block_res_mod = _LiveInklingBlockAttnRes(aq, block_size=block_size, eps=rms_norm_eps)
             del aq
@@ -2239,6 +2286,11 @@ def _load_live_inkling_from_safetensors(
                 dtype=load_dtype,
                 scoring_func=scoring_func,
                 use_native_nvfp4=bool(variant.use_native_source),
+                route_scale=route_scale,
+                act_kind=3,
+                gate_cap=mlp_gate_softcap,
+                up_cap=mlp_up_softcap,
+                interleaved_w13=True,
             )
 
             layers.append(
@@ -2257,6 +2309,8 @@ def _load_live_inkling_from_safetensors(
         cfg_ns = SimpleNamespace(
             model_type="inkling2_loop",
             vocab_size=vocab_size,
+            unpadded_vocab_size=unpadded_vocab_size,
+            final_logit_softcapping=final_logit_softcapping,
             hidden_size=hidden_size,
             num_hidden_layers=num_layers,
             num_attention_heads=num_heads,
@@ -3888,6 +3942,8 @@ def _try_load_inkling_mtp_drafter(
         embed_mod = getattr(inner, "embed", None)
     embed_weight = getattr(embed_mod, "weight", embed_mod)
     embed_norm = getattr(inner, "embed_norm", None) if inner is not None else None
+    if embed_norm is None and embed_mod is not None:
+        embed_norm = getattr(embed_mod, "norm_weight", None)
     lm_head = getattr(model, "lm_head", None)
     if embed_weight is None or lm_head is None:
         return None
@@ -4462,24 +4518,65 @@ def _run_section_1b_cell(
             def _audit_norm_hook(_mod: nn.Module, _inp: Any, output: torch.Tensor) -> None:
                 captured_h[0] = output.detach()
 
+            if mtp_loaded:
+                tap_ids = getattr(router, "target_tap_indices", None)
+                if tap_ids is None:
+                    tap_ids = getattr(router, "target_layer_ids", None)
+                if tap_ids is not None and hasattr(runner, "set_tap_layers"):
+                    runner.set_tap_layers(tap_ids)
+
             audit_hook = runner._norm.register_forward_hook(_audit_norm_hook)
+            h0_audit: torch.Tensor | None = None
+            taps0_audit: Any = None
             try:
                 p_tensor = torch.tensor([list(prompt_ids)], dtype=torch.long, device=device)
-                lg0 = runner.prefill(p_tensor, chunk_size=512)[0].detach().clone()
-                h0_audit = captured_h[0]
+                lg0 = runner.prefill(
+                    p_tensor, chunk_size=512, capture_hidden=bool(mtp_loaded)
+                )[0].detach().clone()
+                h0_audit = (
+                    getattr(runner, "_last_hidden_tap", None)
+                    if mtp_loaded
+                    else captured_h[0]
+                )
+                if h0_audit is None:
+                    h0_audit = captured_h[0]
+                taps0_audit = getattr(runner, "_last_layer_taps", None) if mtp_loaded else None
                 anchor_tok = int(torch.argmax(lg0).item())
                 lg1 = runner.decode_one(anchor_tok, pos=len(prompt_ids))[0].detach().clone()
             finally:
                 audit_hook.remove()
 
             # Build real proposal distributions from active drafter (DFlash2, DSpark, or InklingMtp).
-            if dspark is not None:
+            if mtp_loaded:
+                router.reset()
+                if h0_audit is not None or taps0_audit is not None:
+                    router.observe_tokens(
+                        [],
+                        hidden=h0_audit,
+                        target_features=taps0_audit if taps0_audit is not None else h0_audit,
+                        target_visits=taps0_audit if taps0_audit is not None else h0_audit,
+                    )
+                prop = router.propose_route(
+                    last_token=anchor_tok,
+                    max_k=2,
+                    temperature=1.0,
+                    top_p=1.0,
+                    rng=torch.Generator().manual_seed(seed + 7),
+                )
+                d_dists = prop.draft_dists
+                if d_dists:
+                    q0 = d_dists[0].to_full_probs(vocab, torch.device("cpu"))
+                    q1 = (
+                        d_dists[1].to_full_probs(vocab, torch.device("cpu"))
+                        if len(d_dists) > 1
+                        else q0
+                    )
+                else:
+                    q0 = torch.full((vocab,), 1.0 / float(vocab), dtype=torch.float32)
+                    q1 = q0
+            elif dspark is not None:
                 if callable(getattr(dspark, "reset", None)):
                     dspark.reset()
-                if h0_audit is not None and mtp_loaded:
-                    obs_fn = getattr(dspark, "observe_tokens", None)
-                    if callable(obs_fn):
-                        obs_fn([], hidden=h0_audit[:, -1:, :])
                 d_ids, d_dists, _ = dspark.propose_with_dists(
                     last_token_id=anchor_tok,
                     k=2,
@@ -4512,6 +4609,24 @@ def _run_section_1b_cell(
             else:
                 q0 = torch.full((vocab,), 1.0 / float(vocab), dtype=torch.float32)
                 q1 = q0
+
+            lg_vocab = int(lg0.shape[-1])
+            if int(q0.shape[-1]) != lg_vocab:
+                if int(q0.shape[-1]) < lg_vocab:
+                    q0 = torch.cat(
+                        [q0.reshape(-1), torch.zeros((lg_vocab - int(q0.shape[-1]),), dtype=q0.dtype)],
+                        dim=0,
+                    )
+                else:
+                    q0 = q0.reshape(-1)[:lg_vocab]
+            if int(q1.shape[-1]) != lg_vocab:
+                if int(q1.shape[-1]) < lg_vocab:
+                    q1 = torch.cat(
+                        [q1.reshape(-1), torch.zeros((lg_vocab - int(q1.shape[-1]),), dtype=q1.dtype)],
+                        dim=0,
+                    )
+                else:
+                    q1 = q1.reshape(-1)[:lg_vocab]
 
             n_audit = 2000 if synthetic else 5000
             chi2_stat, chi2_pval, tv_dist = _run_t1_rejection_audit(

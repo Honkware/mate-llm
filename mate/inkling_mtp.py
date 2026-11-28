@@ -1288,7 +1288,7 @@ class InklingMtpDrafter(nn.Module):
                 f"Batch size mismatch: anchor_token_ids has B={bsz}, context cache has B={self._ctx_batch_size}"
             )
 
-        block_len = 1 + int(num_draft_tokens)
+        block_len = max(self.config.block_size, 1 + int(num_draft_tokens))
         x = self.mask_embed.view(1, 1, -1).expand(bsz, block_len, -1).clone()
         x[:, 0, :] = self._embed_anchor(anchor_ids)
 
@@ -1306,7 +1306,7 @@ class InklingMtpDrafter(nn.Module):
 
         x = _rms_norm(x, self.norm_weight, self.config.rms_norm_eps)
         # Fill-in layout (sample_from_anchor=False): positions 1..K predict the K draft tokens.
-        draft_hidden = x[:, 1:, :]
+        draft_hidden = x[:, 1 : 1 + int(num_draft_tokens), :]
         base_logits = _apply_lm_head(self._shared_lm_head, draft_hidden).to(
             device=self.device, dtype=self.dtype
         )
