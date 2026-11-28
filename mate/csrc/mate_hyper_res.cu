@@ -21,7 +21,9 @@
 
 #include <cmath>
 #include <cstdint>
+#include <mutex>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 namespace mate_hyper {
@@ -1503,6 +1505,310 @@ __global__ __launch_bounds__(HYPER_THREADS, 2) void inkling_ctrl_kernel(
         use_sh_x, tid, warp_id, lane);
 }
 
+// Multi-CTA split-grid Inkling controller kernels for low-batch regimes (M*C < 32).
+// Splits rank-R down-projection across (R, M*C) CTAs and hidden-D up-projection across
+// (ceil(D/32), M*C) CTAs so all SMs stream FP32 controller weights in parallel while
+// preserving strict IEEE-754 non-FMA FP32 (__fmul_rn / __fadd_rn / __fsub_rn) parity.
+
+__global__ __launch_bounds__(HYPER_THREADS, 2) void inkling_ctrl_hist_x_kernel(
+    const void* __restrict__ depth_hist,
+    const void* __restrict__ q_proj,
+    const void* __restrict__ key_norm_weight,
+    float* __restrict__ x_eff_out,
+    int hidden_size,
+    int num_hist,
+    int hist_dtype,
+    int q_dtype,
+    int key_w_dtype,
+    float attn_scale,
+    float eps,
+    float weight_offset) {
+    __shared__ float sh_warp[HYPER_WARPS];
+    __shared__ float sh_attn_w[HYPER_MAX_HIST];
+
+    const int64_t m = static_cast<int64_t>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int64_t hist_row_off = m * static_cast<int64_t>(num_hist) * hidden_size;
+    const int64_t d_row_off = m * static_cast<int64_t>(hidden_size);
+
+    for (int k = 0; k < num_hist; ++k) {
+        const int64_t k_off = hist_row_off + static_cast<int64_t>(k) * hidden_size;
+        float loc_sq = 0.0f;
+        float loc_dot = 0.0f;
+        for (int d = tid; d < hidden_size; d += HYPER_THREADS) {
+            const float bv = hyper_load_f32(depth_hist, k_off + d, hist_dtype);
+            const float qv = hyper_load_f32(q_proj, d, q_dtype);
+            const float kw = (key_norm_weight != nullptr)
+                ? (hyper_load_f32(key_norm_weight, d, key_w_dtype) + weight_offset)
+                : 1.0f;
+            loc_sq = nofma_add(loc_sq, nofma_mul(bv, bv));
+            loc_dot = nofma_add(loc_dot, nofma_mul(qv, nofma_mul(bv, kw)));
+        }
+        const float tot_sq = block_sum_nofma_f32(loc_sq, sh_warp, warp_id, lane);
+        const float tot_dot = block_sum_nofma_f32(loc_dot, sh_warp, warp_id, lane);
+        if (tid == 0) {
+            const float inv_rms_k = rsqrtf(tot_sq / static_cast<float>(hidden_size) + eps);
+            sh_attn_w[k] = nofma_mul(attn_scale, nofma_mul(tot_dot, inv_rms_k));
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        hyper_vec_softmax_inplace(sh_attn_w, num_hist);
+    }
+    __syncthreads();
+
+    for (int d = tid; d < hidden_size; d += HYPER_THREADS) {
+        float acc = 0.0f;
+        for (int k = 0; k < num_hist; ++k) {
+            const float bv = hyper_load_f32(
+                depth_hist, hist_row_off + static_cast<int64_t>(k) * hidden_size + d, hist_dtype);
+            acc = nofma_add(acc, nofma_mul(sh_attn_w[k], bv));
+        }
+        x_eff_out[d_row_off + d] = acc;
+    }
+}
+
+__global__ __launch_bounds__(HYPER_THREADS, 4) void inkling_ctrl_down_split_kernel(
+    const void* __restrict__ x_src,
+    const void* __restrict__ m_in,
+    const void* __restrict__ w_f_down,
+    const void* __restrict__ w_g_down,
+    const void* __restrict__ b_f_down,
+    const void* __restrict__ b_g_down,
+    float* __restrict__ uf_out,
+    float* __restrict__ ug_out,
+    int num_ctrls,
+    int rank_r,
+    int hidden_size,
+    int d_in,
+    bool m_has_ctrl_dim,
+    int x_src_dtype,
+    int m_dtype,
+    int wf_d_dtype,
+    int wg_d_dtype,
+    int bf_d_dtype,
+    int bg_d_dtype) {
+    __shared__ float sh_warp[HYPER_WARPS];
+
+    const int r = static_cast<int>(blockIdx.x);
+    const int64_t mc_idx = static_cast<int64_t>(blockIdx.y);
+    const int64_t m = mc_idx / num_ctrls;
+    const int64_t c = mc_idx - m * num_ctrls;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    const int64_t d_row_off = m * static_cast<int64_t>(hidden_size);
+    const int64_t mc_d_off = mc_idx * static_cast<int64_t>(hidden_size);
+    const int64_t m_in_off = m_has_ctrl_dim ? mc_d_off : d_row_off;
+    const int64_t r_off =
+        (c * static_cast<int64_t>(rank_r) + static_cast<int64_t>(r)) * static_cast<int64_t>(d_in);
+    const bool concat_xm = (d_in == 2 * hidden_size);
+
+    float acc_f = 0.0f;
+    float acc_g = 0.0f;
+
+    for (int d = tid; d < hidden_size; d += HYPER_THREADS) {
+        const float xv = hyper_load_f32(x_src, d_row_off + d, x_src_dtype);
+        const float wfd = hyper_load_f32(w_f_down, r_off + d, wf_d_dtype);
+        const float wgd = hyper_load_f32(w_g_down, r_off + d, wg_d_dtype);
+        acc_f = nofma_add(acc_f, nofma_mul(wfd, xv));
+        acc_g = nofma_add(acc_g, nofma_mul(wgd, xv));
+    }
+
+    if (concat_xm) {
+        for (int d = tid; d < hidden_size; d += HYPER_THREADS) {
+            const float mv = hyper_load_f32(m_in, m_in_off + d, m_dtype);
+            const float wfd = hyper_load_f32(w_f_down, r_off + hidden_size + d, wf_d_dtype);
+            const float wgd = hyper_load_f32(w_g_down, r_off + hidden_size + d, wg_d_dtype);
+            acc_f = nofma_add(acc_f, nofma_mul(wfd, mv));
+            acc_g = nofma_add(acc_g, nofma_mul(wgd, mv));
+        }
+    }
+
+    const float tot_f = block_sum_nofma_f32(acc_f, sh_warp, warp_id, lane);
+    const float tot_g = block_sum_nofma_f32(acc_g, sh_warp, warp_id, lane);
+    if (tid == 0) {
+        float vf = tot_f;
+        float vg = tot_g;
+        if (b_f_down != nullptr) {
+            vf = nofma_add(vf, hyper_load_f32(b_f_down, c * rank_r + r, bf_d_dtype));
+        }
+        if (b_g_down != nullptr) {
+            vg = nofma_add(vg, hyper_load_f32(b_g_down, c * rank_r + r, bg_d_dtype));
+        }
+        const int64_t out_idx = mc_idx * static_cast<int64_t>(rank_r) + r;
+        uf_out[out_idx] = vf;
+        ug_out[out_idx] = vg;
+    }
+}
+
+__global__ __launch_bounds__(128, 4) void inkling_ctrl_up_split_kernel(
+    const void* __restrict__ x_src,
+    const void* __restrict__ m_in,
+    const float* __restrict__ uf_in,
+    const float* __restrict__ ug_in,
+    const void* __restrict__ w_f_up,
+    const void* __restrict__ w_g_up,
+    const void* __restrict__ b_f_up,
+    const void* __restrict__ b_g_up,
+    void* __restrict__ y_ctrl_out,
+    void* __restrict__ x_norm_out,
+    int num_ctrls,
+    int rank_r,
+    int hidden_size,
+    bool m_has_ctrl_dim,
+    bool write_x_norm_directly,
+    int x_src_dtype,
+    int m_dtype,
+    int wf_u_dtype,
+    int wg_u_dtype,
+    int bf_u_dtype,
+    int bg_u_dtype,
+    int out_dtype) {
+    extern __shared__ float sh_dyn[];
+    __shared__ float sh_pf[4][32];
+    __shared__ float sh_pg[4][32];
+
+    const int r_aligned = ((rank_r + 3) / 4) * 4;
+    float* sh_uf = sh_dyn;
+    float* sh_ug = sh_dyn + r_aligned;
+
+    const int64_t mc_idx = static_cast<int64_t>(blockIdx.y);
+    const int64_t m = mc_idx / num_ctrls;
+    const int64_t c = mc_idx - m * num_ctrls;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int d = static_cast<int>(blockIdx.x) * 32 + lane;
+
+    const int64_t u_base = mc_idx * static_cast<int64_t>(rank_r);
+    for (int r = tid; r < rank_r; r += 128) {
+        sh_uf[r] = uf_in[u_base + r];
+        sh_ug[r] = ug_in[u_base + r];
+    }
+    __syncthreads();
+
+    float pf = 0.0f;
+    float pg = 0.0f;
+    if (d < hidden_size) {
+        const int64_t c_up_base = c * static_cast<int64_t>(rank_r) * hidden_size;
+        for (int r = warp_id; r < rank_r; r += 4) {
+            const int64_t ur_off = c_up_base + static_cast<int64_t>(r) * hidden_size + d;
+            const float wfu = hyper_load_f32(w_f_up, ur_off, wf_u_dtype);
+            const float wgu = hyper_load_f32(w_g_up, ur_off, wg_u_dtype);
+            pf = nofma_add(pf, nofma_mul(wfu, sh_uf[r]));
+            pg = nofma_add(pg, nofma_mul(wgu, sh_ug[r]));
+        }
+    }
+    sh_pf[warp_id][lane] = pf;
+    sh_pg[warp_id][lane] = pg;
+    __syncthreads();
+
+    if (warp_id == 0 && d < hidden_size) {
+        const int64_t c_bias_base = c * static_cast<int64_t>(hidden_size);
+        float fv = (b_f_up != nullptr)
+            ? hyper_load_f32(b_f_up, c_bias_base + d, bf_u_dtype)
+            : 0.0f;
+        float gv = (b_g_up != nullptr)
+            ? hyper_load_f32(b_g_up, c_bias_base + d, bg_u_dtype)
+            : 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            fv = nofma_add(fv, sh_pf[w][lane]);
+            gv = nofma_add(gv, sh_pg[w][lane]);
+        }
+
+        const int64_t d_row_off = m * static_cast<int64_t>(hidden_size);
+        const int64_t mc_d_off = mc_idx * static_cast<int64_t>(hidden_size);
+        const int64_t m_in_off = m_has_ctrl_dim ? mc_d_off : d_row_off;
+        const float xv = hyper_load_f32(x_src, d_row_off + d, x_src_dtype);
+        const float mv = hyper_load_f32(m_in, m_in_off + d, m_dtype);
+
+        const float tf = tanhf(fv);
+        const float tg = tanhf(gv);
+        const float one_minus_tf = nofma_sub(1.0f, tf);
+        const float term_x = nofma_mul(one_minus_tf, xv);
+        const float term_m = nofma_mul(tg, mv);
+        const float yv = nofma_add(term_x, term_m);
+
+        hyper_store_f32(y_ctrl_out, mc_d_off + d, yv, out_dtype);
+        if (write_x_norm_directly) {
+            hyper_store_f32(x_norm_out, mc_d_off + d, yv, out_dtype);
+        }
+    }
+}
+
+template <int SUBSPACE_DIM>
+__global__ __launch_bounds__(HYPER_THREADS, 2) void inkling_ctrl_epilogue_kernel(
+    const void* __restrict__ y_ctrl_in,
+    const void* __restrict__ out_norm_weight,
+    const void* __restrict__ signs_in,
+    void* __restrict__ x_norm_out,
+    int8_t* __restrict__ x_i8_out,
+    float* __restrict__ x_scales_out,
+    int num_ctrls,
+    int hidden_size,
+    int padded_in,
+    int n_groups,
+    bool norm_has_ctrl_dim,
+    bool signs_has_ctrl_dim,
+    int out_dtype,
+    int out_w_dtype,
+    int sign_is_i8,
+    float eps,
+    float weight_offset,
+    bool use_sh_x) {
+    extern __shared__ float sh_x[];
+    __shared__ float sh_warp[HYPER_WARPS];
+
+    const int64_t m = static_cast<int64_t>(blockIdx.x);
+    const int64_t c = static_cast<int64_t>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    const int64_t mc_idx = m * static_cast<int64_t>(num_ctrls) + c;
+    const int64_t mc_d_off = mc_idx * static_cast<int64_t>(hidden_size);
+    const int64_t mc_pad_off = mc_idx * static_cast<int64_t>(padded_in);
+    const int64_t mc_grp_off = mc_idx * static_cast<int64_t>(n_groups);
+    const bool apply_out_norm = (out_norm_weight != nullptr);
+
+    float loc_out_sq = 0.0f;
+    for (int d = tid; d < hidden_size; d += HYPER_THREADS) {
+        const float yv = hyper_load_f32(y_ctrl_in, mc_d_off + d, out_dtype);
+        if (use_sh_x) {
+            sh_x[d] = yv;
+        }
+        if (!apply_out_norm || !use_sh_x) {
+            hyper_store_f32(x_norm_out, mc_d_off + d, yv, out_dtype);
+        }
+        if (apply_out_norm) {
+            loc_out_sq = nofma_add(loc_out_sq, nofma_mul(yv, yv));
+        }
+    }
+    __syncthreads();
+
+    float inv_rms_out = 1.0f;
+    if (apply_out_norm) {
+        const float tot_out_sq = block_sum_nofma_f32(loc_out_sq, sh_warp, warp_id, lane);
+        inv_rms_out = rsqrtf(tot_out_sq / static_cast<float>(hidden_size) + eps);
+    }
+
+    const int64_t norm_w_off = norm_has_ctrl_dim ? (c * static_cast<int64_t>(hidden_size)) : 0;
+    const int64_t signs_off = signs_has_ctrl_dim ? (c * static_cast<int64_t>(padded_in)) : 0;
+
+    hyper_epilogue_rmsnorm_fwht_i8<SUBSPACE_DIM>(
+        sh_x, x_norm_out, mc_d_off, out_dtype,
+        out_norm_weight, norm_w_off, out_w_dtype, apply_out_norm, inv_rms_out, weight_offset,
+        signs_in, signs_off, sign_is_i8, x_i8_out, x_scales_out,
+        mc_pad_off, mc_grp_off, hidden_size, n_groups,
+        use_sh_x, tid, warp_id, lane);
+}
+
 // ---------------------------------------------------------------------------
 // Output tensor allocation / validation helpers (zero allocation when pre-alloc)
 // ---------------------------------------------------------------------------
@@ -2257,6 +2563,77 @@ std::vector<torch::Tensor> mate_cuda_inkling_block_attn_res(
     return {h_res, x_norm, x_i8, x_sc};
 }
 
+namespace {
+
+struct InklingStreamKey {
+    int dev_idx;
+    uintptr_t stream_ptr;
+
+    bool operator==(const InklingStreamKey& other) const {
+        return dev_idx == other.dev_idx && stream_ptr == other.stream_ptr;
+    }
+};
+
+struct InklingStreamKeyHash {
+    size_t operator()(const InklingStreamKey& k) const {
+        return static_cast<size_t>(k.dev_idx) * 1315423911ULL ^
+               (static_cast<size_t>(k.stream_ptr) >> 4);
+    }
+};
+
+struct InklingCtrlWorkspace {
+    torch::Tensor u_f;
+    torch::Tensor u_g;
+    torch::Tensor x_eff;
+};
+
+static inline torch::Tensor inkling_ensure_f32_buf(
+    torch::Tensor& cached,
+    int64_t need_elems,
+    const torch::Device& device,
+    bool is_capturing) {
+    const int64_t req = (need_elems > 0) ? need_elems : 1;
+    if (cached.defined() && cached.numel() >= req) {
+        return cached;
+    }
+    auto fresh = torch::empty({req}, torch::TensorOptions().device(device).dtype(torch::kFloat32));
+    if (!is_capturing) {
+        cached = fresh;
+    }
+    return fresh;
+}
+
+static inline InklingCtrlWorkspace inkling_acquire_ctrl_ws(
+    const torch::Device& device,
+    cudaStream_t stream,
+    int64_t need_u,
+    int64_t need_x_eff,
+    bool need_hist_buf) {
+    static std::mutex mu;
+    static std::unordered_map<InklingStreamKey, InklingCtrlWorkspace, InklingStreamKeyHash> cache;
+
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    const bool is_capturing =
+        (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
+         cap != cudaStreamCaptureStatusNone);
+
+    const InklingStreamKey key{
+        static_cast<int>(device.index()),
+        reinterpret_cast<uintptr_t>(stream)};
+
+    std::lock_guard<std::mutex> lock(mu);
+    InklingCtrlWorkspace& ws = cache[key];
+    InklingCtrlWorkspace out;
+    out.u_f = inkling_ensure_f32_buf(ws.u_f, need_u, device, is_capturing);
+    out.u_g = inkling_ensure_f32_buf(ws.u_g, need_u, device, is_capturing);
+    if (need_hist_buf) {
+        out.x_eff = inkling_ensure_f32_buf(ws.x_eff, need_x_eff, device, is_capturing);
+    }
+    return out;
+}
+
+}  // namespace
+
 std::vector<torch::Tensor> mate_cuda_inkling_ctrl(
     c10::optional<torch::Tensor> x_in,
     torch::Tensor m_in,
@@ -2462,6 +2839,91 @@ std::vector<torch::Tensor> mate_cuda_inkling_ctrl(
     float* x_sc_ptr = has_signs ? x_sc.data_ptr<float>() : nullptr;
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int64_t total_mc = batch_m * num_ctrls;
+    const bool use_split_grid = (total_mc < 32 && (2 * r_aligned) <= HYPER_MAX_SH_FLOATS);
+
+    if (use_split_grid) {
+        auto ws = inkling_acquire_ctrl_ws(
+            m_c.device(), stream, total_mc * rank_r, batch_m * hidden_size, has_hist);
+        const void* x_src_ptr = x_ptr;
+        int x_src_dtype = x_dtype;
+        if (has_hist) {
+            inkling_ctrl_hist_x_kernel<<<
+                dim3(static_cast<unsigned int>(batch_m)), dim3(HYPER_THREADS), 0, stream>>>(
+                hist_ptr, q_ptr, kw_ptr, ws.x_eff.data_ptr<float>(),
+                static_cast<int>(hidden_size), static_cast<int>(num_hist),
+                hist_dtype, q_dtype, kw_dtype,
+                static_cast<float>(attn_scale), static_cast<float>(eps),
+                static_cast<float>(weight_offset));
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            x_src_ptr = ws.x_eff.data_ptr();
+            x_src_dtype = 0;
+        }
+
+        const dim3 down_grid(
+            static_cast<unsigned int>(rank_r),
+            static_cast<unsigned int>(total_mc));
+        inkling_ctrl_down_split_kernel<<<down_grid, dim3(HYPER_THREADS), 0, stream>>>(
+            x_src_ptr, m_c.data_ptr(),
+            wfd_c.data_ptr(), wgd_c.data_ptr(),
+            bfd_ptr, bgd_ptr,
+            ws.u_f.data_ptr<float>(), ws.u_g.data_ptr<float>(),
+            static_cast<int>(num_ctrls), static_cast<int>(rank_r),
+            static_cast<int>(hidden_size), static_cast<int>(d_in),
+            m_has_ctrl_dim, x_src_dtype, m_dtype,
+            wfd_dtype, wgd_dtype, bfd_dtype, bgd_dtype);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        const int out_dtype = has_hist ? hist_dtype : x_dtype;
+        const bool need_epilogue = (ow_ptr != nullptr || has_signs);
+        const dim3 up_grid(
+            static_cast<unsigned int>((hidden_size + 31) / 32),
+            static_cast<unsigned int>(total_mc));
+        const size_t up_smem_bytes = static_cast<size_t>(2 * r_aligned) * sizeof(float);
+        inkling_ctrl_up_split_kernel<<<up_grid, dim3(128), up_smem_bytes, stream>>>(
+            x_src_ptr, m_c.data_ptr(),
+            ws.u_f.data_ptr<float>(), ws.u_g.data_ptr<float>(),
+            wfu_c.data_ptr(), wgu_c.data_ptr(),
+            bfu_ptr, bgu_ptr,
+            y_ctrl.data_ptr(), x_norm.data_ptr(),
+            static_cast<int>(num_ctrls), static_cast<int>(rank_r),
+            static_cast<int>(hidden_size), m_has_ctrl_dim, !need_epilogue,
+            x_src_dtype, m_dtype, wfu_dtype, wgu_dtype, bfu_dtype, bgu_dtype, out_dtype);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        if (need_epilogue) {
+            const dim3 epi_grid(
+                static_cast<unsigned int>(batch_m),
+                static_cast<unsigned int>(num_ctrls));
+            const bool epi_use_sh = (hidden_size <= HYPER_MAX_SH_FLOATS);
+            const size_t epi_smem_bytes =
+                epi_use_sh ? (static_cast<size_t>(hidden_size) * sizeof(float)) : 0;
+            if (has_signs && subspace_dim == 64) {
+                inkling_ctrl_epilogue_kernel<64><<<
+                    epi_grid, dim3(HYPER_THREADS), epi_smem_bytes, stream>>>(
+                    y_ctrl.data_ptr(), ow_ptr, signs_ptr,
+                    x_norm.data_ptr(), x_i8_ptr, x_sc_ptr,
+                    static_cast<int>(num_ctrls), static_cast<int>(hidden_size),
+                    static_cast<int>(padded_in), static_cast<int>(n_groups),
+                    norm_has_ctrl_dim, signs_has_ctrl_dim,
+                    out_dtype, ow_dtype, sign_is_i8,
+                    static_cast<float>(eps), static_cast<float>(weight_offset), epi_use_sh);
+            } else {
+                inkling_ctrl_epilogue_kernel<128><<<
+                    epi_grid, dim3(HYPER_THREADS), epi_smem_bytes, stream>>>(
+                    y_ctrl.data_ptr(), ow_ptr, signs_ptr,
+                    x_norm.data_ptr(), x_i8_ptr, x_sc_ptr,
+                    static_cast<int>(num_ctrls), static_cast<int>(hidden_size),
+                    static_cast<int>(padded_in), static_cast<int>(n_groups),
+                    norm_has_ctrl_dim, signs_has_ctrl_dim,
+                    out_dtype, ow_dtype, sign_is_i8,
+                    static_cast<float>(eps), static_cast<float>(weight_offset), epi_use_sh);
+            }
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        }
+        return {y_ctrl, x_norm, x_i8, x_sc};
+    }
+
     const dim3 grid(static_cast<unsigned int>(batch_m), static_cast<unsigned int>(num_ctrls));
     const dim3 block(HYPER_THREADS);
 

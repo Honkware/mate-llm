@@ -2225,7 +2225,10 @@ class BilinearPathSelector(nn.Module):
 
         seq_len, v_out = int(lg.shape[0]), int(lg.shape[1])
         k = min(self.top_k, v_out)
-        unary = F.log_softmax(lg.to(dtype=torch.float32), dim=-1)
+        lg_f32 = lg.to(dtype=torch.float32)
+        if not torch.isfinite(lg_f32).all():
+            lg_f32 = torch.nan_to_num(lg_f32, nan=-1e9, posinf=1e4, neginf=-1e9)
+        unary = F.log_softmax(lg_f32, dim=-1)
         top_unary, top_local = torch.topk(unary, k=k, dim=-1, largest=True, sorted=True)
 
         if candidate_vocab_ids is not None:
@@ -2242,11 +2245,19 @@ class BilinearPathSelector(nn.Module):
         b_ids = top_ids[1:].to(device=dev)
         a_emb = self.proj_a(a_ids).to(dtype=torch.float32)  # [L-1, K, r]
         b_emb = self.proj_b(b_ids).to(dtype=torch.float32)  # [L-1, K, r]
-        h_in = hs[1:].to(device=self.proj_h.weight.device, dtype=self.proj_h.weight.dtype)
-        h_emb = self.proj_h(h_in).to(device=dev, dtype=torch.float32).unsqueeze(1)  # [L-1, 1, r]
+        h_in = hs[1:].to(device=dev, dtype=torch.float32)
+        if not torch.isfinite(h_in).all():
+            h_in = torch.nan_to_num(h_in, nan=0.0, posinf=1e4, neginf=-1e4)
+        h_w = self.proj_h.weight.to(device=dev, dtype=torch.float32)
+        h_b = self.proj_h.bias.to(device=dev, dtype=torch.float32) if self.proj_h.bias is not None else None
+        h_emb = F.linear(h_in, h_w, h_b).unsqueeze(1)  # [L-1, 1, r]
 
-        bilinear = torch.matmul(a_emb * h_emb, b_emb.transpose(-1, -2)).to(device=lg.device)  # [L-1, K, K]
+        bilinear = torch.matmul(a_emb * h_emb, b_emb.transpose(-1, -2)).to(device=lg.device, dtype=torch.float32)  # [L-1, K, K]
+        if not torch.isfinite(bilinear).all():
+            bilinear = torch.nan_to_num(bilinear, nan=0.0, posinf=1e4, neginf=-1e4)
         pair_scores = top_unary[1:].unsqueeze(1) + bilinear
+        if not torch.isfinite(pair_scores).all():
+            pair_scores = torch.nan_to_num(pair_scores, nan=-1e9, posinf=1e4, neginf=-1e9)
         return top_ids, top_unary, pair_scores
 
     def _compute_init_scores(
@@ -2257,16 +2268,25 @@ class BilinearPathSelector(nn.Module):
         anchor_id: int | None,
     ) -> torch.Tensor:
         hs = hidden_states[0] if hidden_states.ndim == 3 else hidden_states
-        init_scores = top_unary[0]
+        init_scores = top_unary[0].to(dtype=torch.float32)
         if anchor_id is not None and 0 <= int(anchor_id) < self.vocab_size:
             dev = self.proj_a.weight.device
             a0 = self.proj_a(torch.tensor([int(anchor_id)], dtype=torch.long, device=dev)).to(torch.float32)
-            h0 = self.proj_h(hs[:1].to(device=self.proj_h.weight.device, dtype=self.proj_h.weight.dtype)).to(
-                device=dev, dtype=torch.float32
-            )
+            h0_in = hs[:1].to(device=dev, dtype=torch.float32)
+            if not torch.isfinite(h0_in).all():
+                h0_in = torch.nan_to_num(h0_in, nan=0.0, posinf=1e4, neginf=-1e4)
+            h_w = self.proj_h.weight.to(device=dev, dtype=torch.float32)
+            h_b = self.proj_h.bias.to(device=dev, dtype=torch.float32) if self.proj_h.bias is not None else None
+            h0 = F.linear(h0_in, h_w, h_b)
             b0 = self.proj_b(top_ids[0].to(device=dev)).to(torch.float32)
-            anc_bonus = torch.matmul(a0 * h0, b0.transpose(-1, -2)).squeeze(0).to(device=init_scores.device)
+            anc_bonus = torch.matmul(a0 * h0, b0.transpose(-1, -2)).squeeze(0).to(
+                device=init_scores.device, dtype=torch.float32
+            )
+            if not torch.isfinite(anc_bonus).all():
+                anc_bonus = torch.nan_to_num(anc_bonus, nan=0.0, posinf=1e4, neginf=-1e4)
             init_scores = init_scores + anc_bonus
+        if not torch.isfinite(init_scores).all():
+            init_scores = torch.nan_to_num(init_scores, nan=-1e9, posinf=1e4, neginf=-1e9)
         return init_scores
 
     def select(

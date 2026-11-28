@@ -2954,6 +2954,7 @@ void register_gemv_v3_ops(pybind11::module_& m);
 #include "mate_hyper_res.cuh"
 #include "mate_sparse_r4kv.cuh"
 #include "mate_doorbell_moe.cuh"
+#include "mate_nvfp4_moe.cuh"
 
 namespace mate_cuda {
 
@@ -3524,4 +3525,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     mate_hyper::register_hyper_res_ops(m);
     mate_sparse_kv::register_sparse_kv_ops(m);
     mate_doorbell::register_doorbell_ops(m);
+    mate_nvfp4_moe::register_nvfp4_moe_ops(m);
 }

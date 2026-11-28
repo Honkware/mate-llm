@@ -99,10 +99,14 @@ class _IncrementalDetokenizer:
 
 def _sample_next_token(logits: torch.Tensor, temperature: float, top_p: float) -> int:
     vec = logits.detach().to(dtype=torch.float32)
+    if not torch.isfinite(vec).all():
+        vec = torch.nan_to_num(vec, nan=-1e9, posinf=1e4, neginf=-1e9)
     if temperature <= 0.0:
         return int(torch.argmax(vec).item())
 
     scaled = vec / float(temperature)
+    if torch.isnan(scaled).any() or torch.isposinf(scaled).any():
+        scaled = torch.nan_to_num(scaled, nan=-1e9, posinf=1e4, neginf=-1e9)
     if 0.0 < top_p < 1.0:
         sorted_logits, sorted_idx = torch.sort(scaled, descending=True)
         probs = torch.softmax(sorted_logits, dim=-1)
@@ -111,11 +115,11 @@ def _sample_next_token(logits: torch.Tensor, temperature: float, top_p: float) -
         keep[0] = True
         filtered = torch.where(keep, probs, torch.zeros_like(probs))
         filtered = filtered / filtered.sum().clamp_min(1e-12)
-        pick = int(torch.multinomial(filtered, 1).item())
+        pick = _sample_from_probs(filtered)
         return int(sorted_idx[pick].item())
 
     probs = torch.softmax(scaled, dim=-1)
-    return int(torch.multinomial(probs, 1).item())
+    return _sample_from_probs(probs)
 
 
 def _is_eos(token_id: int, eos_token_id: Any) -> bool:
@@ -140,13 +144,18 @@ def _logits_to_probs(
     top_p: float = 1.0,
     valid_vocab_size: int | None = None,
 ) -> torch.Tensor:
-    vec = _mask_padding_logits(logits.detach().to(dtype=torch.float32), valid_vocab_size)
+    raw = logits.detach().to(dtype=torch.float32)
+    if not torch.isfinite(raw).all():
+        raw = torch.nan_to_num(raw, nan=-1e9, posinf=1e4, neginf=-1e9)
+    vec = _mask_padding_logits(raw, valid_vocab_size)
     if temperature <= 0.0:
         probs = torch.zeros_like(vec)
         probs[int(torch.argmax(vec).item())] = 1.0
         return probs
 
     scaled = vec / float(temperature)
+    if torch.isnan(scaled).any() or torch.isposinf(scaled).any():
+        scaled = torch.nan_to_num(scaled, nan=-1e9, posinf=1e4, neginf=-1e9)
     if 0.0 < top_p < 1.0:
         sorted_logits, sorted_idx = torch.sort(scaled, descending=True)
         sorted_probs = torch.softmax(sorted_logits, dim=-1)
@@ -163,10 +172,19 @@ def _logits_to_probs(
 
 
 def _sample_from_probs(probs: torch.Tensor, rng: torch.Generator | None = None) -> int:
-    if rng is not None and probs.device.type != "cpu":
+    p = probs
+    if not torch.isfinite(p).all() or bool((p < 0).any().item()) or float(p.sum().item()) <= 0.0:
+        p = torch.nan_to_num(p.to(dtype=torch.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        p = torch.clamp(p, min=0.0)
+        total = float(p.sum().item())
+        if not (total > 0.0) or not (total == total) or total == float("inf"):
+            p = torch.full_like(p, 1.0 / max(1, int(p.numel())))
+        else:
+            p = p / total
+    if rng is not None and p.device.type != "cpu":
         # Draw on CPU when caller supplies a CPU Generator so tests stay deterministic.
-        return int(torch.multinomial(probs.cpu(), 1, generator=rng).item())
-    return int(torch.multinomial(probs, 1, generator=rng).item())
+        return int(torch.multinomial(p.cpu(), 1, generator=rng).item())
+    return int(torch.multinomial(p, 1, generator=rng).item())
 
 
 def _sample_with_generator(
@@ -176,10 +194,13 @@ def _sample_with_generator(
     valid_vocab_size: int | None = None,
     rng: torch.Generator | None = None,
 ) -> int:
-    masked = _mask_padding_logits(logits, valid_vocab_size)
     if temperature <= 0.0:
-        return int(torch.argmax(masked.detach().to(torch.float32)).item())
-    if rng is None:
-        return _sample_next_token(masked, temperature, top_p)
-    probs = _logits_to_probs(masked, temperature, top_p)
+        raw = logits.detach().to(dtype=torch.float32)
+        if not torch.isfinite(raw).all():
+            raw = torch.nan_to_num(raw, nan=-1e9, posinf=1e4, neginf=-1e9)
+        masked = _mask_padding_logits(raw, valid_vocab_size)
+        return int(torch.argmax(masked).item())
+    if rng is None and valid_vocab_size is None:
+        return _sample_next_token(logits, temperature, top_p)
+    probs = _logits_to_probs(logits, temperature, top_p, valid_vocab_size=valid_vocab_size)
     return _sample_from_probs(probs, rng=rng)

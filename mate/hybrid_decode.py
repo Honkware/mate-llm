@@ -16,6 +16,7 @@ Supports:
 """
 from __future__ import annotations
 
+import contextlib
 import inspect
 import math
 import os
@@ -438,12 +439,85 @@ class _MoEBlockSpec:
     offload_engine: DoorbellOffloadEngine | None = None
     offload_layer_id: int = 0
     trellis_slabs: dict[str, Any] | None = None
+    nvfp4_slabs: dict[str, Any] | None = None
+    mxfp8_slabs: dict[str, Any] | None = None
     slot_table: torch.Tensor | None = None
     slot_bits: torch.Tensor | None = None
     mixed_slot_table: bool = False
     deterministic_psr: bool = True
     routed_experts: Sequence[nn.Module] | None = None
     input_signs_in: torch.Tensor | None = None
+
+
+def _pick_slab_key(slabs: dict[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if key in slabs:
+            return slabs[key]
+    return None
+
+
+def _call_grouped_native_moe(
+    fn: Any,
+    kind: str,
+    x_lat: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    slabs: dict[str, Any],
+    moe_spec: _MoEBlockSpec,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    sig = inspect.signature(fn)
+    params = sig.parameters
+    pos_names = [
+        name
+        for name, p in params.items()
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+
+    opt_kwargs: dict[str, Any] = {}
+    cand_kwargs: dict[str, Any] = {
+        "act_kind": moe_spec.act_kind,
+        "gate_cap": moe_spec.gate_cap,
+        "up_cap": moe_spec.up_cap,
+        "out_dtype": out_dtype,
+        "deterministic_psr": moe_spec.deterministic_psr,
+    }
+    if moe_spec.slot_table is not None:
+        cand_kwargs["slot_table"] = moe_spec.slot_table
+    for k, v in cand_kwargs.items():
+        if k in params:
+            opt_kwargs[k] = v
+
+    if len(pos_names) == 4 and pos_names[3] == "slabs":
+        return fn(x_lat, topk_ids, topk_weights, slabs, **opt_kwargs)
+
+    gu_w = _pick_slab_key(slabs, "gate_up_packed", "gate_up_weight", "gate_up_u8", "gate_up_fp8")
+    gu_s = _pick_slab_key(slabs, "gate_up_scales", "gate_up_scale")
+    gu_s2 = _pick_slab_key(
+        slabs, "gate_up_scale2", "gate_up_scale_2", "gate_up_scales2", "gate_up_global_scale"
+    )
+    dn_w = _pick_slab_key(slabs, "down_packed", "down_weight", "down_u8", "down_fp8")
+    dn_s = _pick_slab_key(slabs, "down_scales", "down_scale")
+    dn_s2 = _pick_slab_key(
+        slabs, "down_scale2", "down_scale_2", "down_scales2", "down_global_scale"
+    )
+
+    if kind == "nvfp4":
+        if len(pos_names) >= 9:
+            return fn(x_lat, topk_ids, topk_weights, gu_w, gu_s, gu_s2, dn_w, dn_s, dn_s2, **opt_kwargs)
+        if "gate_up_scale2" in params:
+            opt_kwargs["gate_up_scale2"] = gu_s2
+        if "down_scale2" in params:
+            opt_kwargs["down_scale2"] = dn_s2
+        return fn(x_lat, topk_ids, topk_weights, gu_w, gu_s, dn_w, dn_s, **opt_kwargs)
+
+    if len(pos_names) >= 9 and gu_s2 is not None and dn_s2 is not None:
+        return fn(x_lat, topk_ids, topk_weights, gu_w, gu_s, gu_s2, dn_w, dn_s, dn_s2, **opt_kwargs)
+    if "gate_up_scale2" in params and gu_s2 is not None:
+        opt_kwargs["gate_up_scale2"] = gu_s2
+    if "down_scale2" in params and dn_s2 is not None:
+        opt_kwargs["down_scale2"] = dn_s2
+    return fn(x_lat, topk_ids, topk_weights, gu_w, gu_s, dn_w, dn_s, **opt_kwargs)
 
 
 @dataclass
@@ -658,7 +732,14 @@ def _extract_moe_spec(
     is_trellis_moe = isinstance(mlp, TrellisMoEBlock)
     router = getattr(mlp, "router", None) or getattr(mlp, "gate", None)
     experts = getattr(mlp, "routed_experts", None) or getattr(mlp, "experts", None)
-    has_slabs = getattr(mlp, "trellis_slabs", None) is not None
+    trellis_slabs_attr = getattr(mlp, "trellis_slabs", None)
+    nvfp4_slabs = getattr(mlp, "nvfp4_slabs", None)
+    mxfp8_slabs = getattr(mlp, "mxfp8_slabs", None)
+    has_slabs = (
+        trellis_slabs_attr is not None
+        or nvfp4_slabs is not None
+        or mxfp8_slabs is not None
+    )
     if not is_trellis_moe and (router is None or (experts is None and not has_slabs)):
         return None
     assert router is not None
@@ -698,8 +779,8 @@ def _extract_moe_spec(
             slabs = cache.slabs
             slot_table = cache.slot_table.to(device=device)
             input_signs_in = slabs.get("input_signs_in")
-    elif has_slabs:
-        slabs = getattr(mlp, "trellis_slabs")
+    elif trellis_slabs_attr is not None:
+        slabs = trellis_slabs_attr
         st = getattr(mlp, "slot_table", None)
         if isinstance(st, torch.Tensor):
             slot_table = st.to(device=device)
@@ -711,6 +792,10 @@ def _extract_moe_spec(
             input_signs_in = inp_s.to(device=device)
         elif slabs is not None and "input_signs_in" in slabs:
             input_signs_in = slabs["input_signs_in"].to(device=device)
+    else:
+        st = getattr(mlp, "slot_table", None)
+        if isinstance(st, torch.Tensor):
+            slot_table = st.to(device=device)
 
     eff_offload = getattr(mlp, "_offload_engine", getattr(mlp, "offload_engine", None))
     eff_offload_lid = int(getattr(mlp, "_offload_layer_id", getattr(mlp, "offload_layer_id", layer_idx)))
@@ -739,6 +824,8 @@ def _extract_moe_spec(
         offload_engine=eff_offload,
         offload_layer_id=eff_offload_lid,
         trellis_slabs=slabs,
+        nvfp4_slabs=nvfp4_slabs,
+        mxfp8_slabs=mxfp8_slabs,
         slot_table=slot_table,
         slot_bits=slot_bits,
         mixed_slot_table=bool(getattr(mlp, "mixed_slot_table", False)),
@@ -900,6 +987,7 @@ class _AttnLayerSpec:
     dyn_conv4_residual: bool = False
     block_attn_res: _HyperResSpec | None = None
     cross_pass_ctrl: _HyperResSpec | None = None
+    inkling_fused_in_proj: tuple[torch.Tensor, tuple[int, int, int, int, int]] | None = None
     # Sparse QSA (Qwen3.8-Flash-Next)
     is_sparse_qsa: bool = False
     sparse_slot_idx: int = -1
@@ -927,6 +1015,87 @@ class _AttnLayerSpec:
     moe: _MoEBlockSpec | None = None
     pre_attn_hyper: _HyperResSpec | None = None
     post_attn_hyper: _HyperResSpec | None = None
+
+
+def _is_dense_biasfree_linear(mod: Any) -> bool:
+    return (
+        type(mod) is nn.Linear
+        and mod.bias is None
+        and isinstance(mod.weight, torch.Tensor)
+        and mod.weight.ndim == 2
+        and mod.weight.dtype in (torch.float16, torch.bfloat16, torch.float32)
+    )
+
+
+def _try_fuse_inkling_in_proj(
+    q_proj: Any,
+    k_proj: Any,
+    v_proj: Any,
+    attn_gate_proj: Any,
+    q_rel_proj: Any,
+) -> tuple[torch.Tensor, tuple[int, int, int, int, int]] | None:
+    """Pack Inkling Q/gate/q_rel/K/V weights into one contiguous matrix with zero extra VRAM.
+
+    Individual nn.Linear.weight parameters are rebound as contiguous row-slice views into
+    the single fused weight tensor so both fused pass-0 projection and separate per-branch
+    controller projections on passes 1..2 share the exact same storage.
+    """
+    if not (
+        _is_dense_biasfree_linear(q_proj)
+        and _is_dense_biasfree_linear(k_proj)
+        and _is_dense_biasfree_linear(v_proj)
+    ):
+        return None
+    base_in = int(q_proj.in_features)
+    base_dtype = q_proj.weight.dtype
+    base_dev = q_proj.weight.device
+    for mod in (k_proj, v_proj):
+        if (
+            int(mod.in_features) != base_in
+            or mod.weight.dtype != base_dtype
+            or mod.weight.device != base_dev
+        ):
+            return None
+
+    use_gate = (
+        attn_gate_proj is not None
+        and _is_dense_biasfree_linear(attn_gate_proj)
+        and int(attn_gate_proj.in_features) == base_in
+        and attn_gate_proj.weight.dtype == base_dtype
+        and attn_gate_proj.weight.device == base_dev
+    )
+    use_q_rel = (
+        q_rel_proj is not None
+        and _is_dense_biasfree_linear(q_rel_proj)
+        and int(q_rel_proj.in_features) == base_in
+        and q_rel_proj.weight.dtype == base_dtype
+        and q_rel_proj.weight.device == base_dev
+    )
+
+    ordered: list[nn.Linear] = [q_proj]
+    if use_gate:
+        ordered.append(attn_gate_proj)
+    if use_q_rel:
+        ordered.append(q_rel_proj)
+    ordered.append(k_proj)
+    ordered.append(v_proj)
+    if len({id(m) for m in ordered}) != len(ordered):
+        return None
+
+    d_q = int(q_proj.out_features)
+    d_g = int(attn_gate_proj.out_features) if use_gate else 0
+    d_r = int(q_rel_proj.out_features) if use_q_rel else 0
+    d_k = int(k_proj.out_features)
+    d_v = int(v_proj.out_features)
+
+    with torch.no_grad():
+        fused_w = torch.cat([m.weight.detach() for m in ordered], dim=0).contiguous()
+        off = 0
+        for mod in ordered:
+            rows = int(mod.out_features)
+            mod.weight = nn.Parameter(fused_w[off : off + rows], requires_grad=False)
+            off += rows
+    return fused_w, (d_q, d_g, d_r, d_k, d_v)
 
 
 class HybridFastDecodeRunner:
@@ -1565,6 +1734,22 @@ class HybridFastDecodeRunner:
                         if FusedTrellisProjection.can_fuse(sibs, require_shared_signs=True):
                             qkv_fused = FusedTrellisProjection.from_trellis_linears(sibs)
 
+                inkling_fused_in_proj: tuple[torch.Tensor, tuple[int, int, int, int, int]] | None = None
+                if (
+                    fuse_projections
+                    and is_inkling_attn
+                    and qkv_fused is None
+                    and not k_eq_v
+                    and not has_attn_gate
+                ):
+                    inkling_fused_in_proj = _try_fuse_inkling_in_proj(
+                        attn.q_proj,
+                        getattr(attn, "k_proj", None),
+                        getattr(attn, "v_proj", None),
+                        attn_gate_proj,
+                        q_rel_proj,
+                    )
+
                 kv_slot = -1
                 sparse_slot = -1
                 if is_sparse_qsa:
@@ -1670,6 +1855,7 @@ class HybridFastDecodeRunner:
                     dyn_conv4_residual=dyn_conv4_residual,
                     block_attn_res=block_attn_res,
                     cross_pass_ctrl=cross_pass_ctrl,
+                    inkling_fused_in_proj=inkling_fused_in_proj,
                     is_sparse_qsa=is_sparse_qsa,
                     sparse_slot_idx=sparse_slot,
                     q_idx_proj=getattr(attn, "q_idx_proj", None),
@@ -1805,6 +1991,9 @@ class HybridFastDecodeRunner:
 
         unique_geoms = set(attn_geoms)
         has_inkling_any = any(isinstance(sp, _AttnLayerSpec) and sp.is_inkling_attn for sp in self._specs)
+        self._is_inkling_model: bool = has_inkling_any
+        self._prefill_global_kv_tmp: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._prefill_global_kv_min_len: int = 1024
         if len(unique_geoms) == 1 and attn_geoms[0][2] is None:
             n_kvh, hd, _ = attn_geoms[0]
             if kv_mode == "r4kv" and hd in (64, 128, 256, 512):
@@ -2523,6 +2712,53 @@ class HybridFastDecodeRunner:
             )
             return y_2d.to(dtype=h_mlp.dtype).reshape(orig_shape)
 
+        # Path 2.5: Native NVFP4 / MXFP8 grouped MoE slabs.
+        if moe_spec.nvfp4_slabs is not None:
+            from .cuda_ext import _ops_moe
+
+            fn_nvfp4 = getattr(_ops_moe, "grouped_moe_nvfp4", None)
+            if fn_nvfp4 is not None:
+                y_2d = _call_grouped_native_moe(
+                    fn_nvfp4,
+                    "nvfp4",
+                    x_lat,
+                    topk_ids,
+                    topk_weights,
+                    moe_spec.nvfp4_slabs,
+                    moe_spec,
+                    h_mlp.dtype,
+                )
+                y_2d = _apply_optional_proj(y_2d, moe_spec.latent_post_proj)
+                if moe_spec.shared_expert is not None:
+                    sh_out = moe_spec.shared_expert(x_2d).to(torch.float32)
+                    if moe_spec.shared_expert_gate is not None:
+                        sh_out = sh_out * torch.sigmoid(moe_spec.shared_expert_gate(x_2d).to(torch.float32))
+                    y_2d = (y_2d.to(torch.float32) + sh_out).to(dtype=h_mlp.dtype)
+                return y_2d.to(dtype=h_mlp.dtype).reshape(orig_shape)
+
+        if moe_spec.mxfp8_slabs is not None:
+            from .cuda_ext import _ops_moe
+
+            fn_mxfp8 = getattr(_ops_moe, "grouped_moe_mxfp8", None)
+            if fn_mxfp8 is not None:
+                y_2d = _call_grouped_native_moe(
+                    fn_mxfp8,
+                    "mxfp8",
+                    x_lat,
+                    topk_ids,
+                    topk_weights,
+                    moe_spec.mxfp8_slabs,
+                    moe_spec,
+                    h_mlp.dtype,
+                )
+                y_2d = _apply_optional_proj(y_2d, moe_spec.latent_post_proj)
+                if moe_spec.shared_expert is not None:
+                    sh_out = moe_spec.shared_expert(x_2d).to(torch.float32)
+                    if moe_spec.shared_expert_gate is not None:
+                        sh_out = sh_out * torch.sigmoid(moe_spec.shared_expert_gate(x_2d).to(torch.float32))
+                    y_2d = (y_2d.to(torch.float32) + sh_out).to(dtype=h_mlp.dtype)
+                return y_2d.to(dtype=h_mlp.dtype).reshape(orig_shape)
+
         # Path 3: Grouped / Latent CPTC-TQIR Trellis MoE slabs (CUDA fast path + CPU reference).
         if moe_spec.trellis_slabs is not None and moe_spec.slot_table is not None:
             slabs = moe_spec.trellis_slabs
@@ -2645,6 +2881,82 @@ class HybridFastDecodeRunner:
             y_2d = (y_2d.to(torch.float32) + sh_out).to(dtype=h_mlp.dtype)
         return y_2d.to(dtype=h_mlp.dtype).reshape(orig_shape)
 
+    def _run_inkling_in_proj(
+        self,
+        spec: _AttnLayerSpec,
+        h_norm: torch.Tensor | None,
+        y_q: torch.Tensor | None,
+        y_k: torch.Tensor | None,
+        y_v: torch.Tensor | None,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor,
+    ]:
+        """Compute attention input projections using zero-extra-VRAM fused Inkling weight views when available."""
+        fused = spec.inkling_fused_in_proj
+        if y_q is not None:
+            assert y_k is not None and y_v is not None
+            assert spec.q_proj is not None and spec.k_proj is not None
+            h_q = spec.input_layernorm(y_q)
+            h_k = spec.input_layernorm(y_k)
+            h_v = spec.input_layernorm(y_v)
+            attn_gate_lin: torch.Tensor | None = None
+            q_rel_lin: torch.Tensor | None = None
+            if fused is not None:
+                fused_w, (d_q, d_g, d_r, _, _) = fused
+                if d_g > 0 or d_r > 0:
+                    qgr_out = F.linear(h_q, fused_w[: d_q + d_g + d_r])
+                    off = d_q
+                    q_lin = qgr_out[..., :off]
+                    if d_g > 0:
+                        attn_gate_lin = qgr_out[..., off : off + d_g]
+                        off += d_g
+                    if d_r > 0:
+                        q_rel_lin = qgr_out[..., off : off + d_r]
+                else:
+                    q_lin = spec.q_proj(h_q)
+            else:
+                q_lin = spec.q_proj(h_q)
+            k_lin = spec.k_proj(h_k)
+            v_lin = spec.v_proj(h_v) if spec.v_proj is not None else None
+            return q_lin, k_lin, v_lin, attn_gate_lin, q_rel_lin, h_q
+
+        assert h_norm is not None
+        if fused is not None:
+            fused_w, (d_q, d_g, d_r, d_k, _) = fused
+            fused_out = F.linear(h_norm, fused_w)
+            off = d_q
+            q_lin = fused_out[..., :off]
+            attn_gate_lin = None
+            q_rel_lin = None
+            if d_g > 0:
+                attn_gate_lin = fused_out[..., off : off + d_g]
+                off += d_g
+            if d_r > 0:
+                q_rel_lin = fused_out[..., off : off + d_r]
+                off += d_r
+            k_lin = fused_out[..., off : off + d_k]
+            v_lin = fused_out[..., off + d_k :]
+            return q_lin, k_lin, v_lin, attn_gate_lin, q_rel_lin, h_norm
+
+        if spec.qkv_fused is not None and spec.qkv_fused.shared_signs:
+            outs = spec.qkv_fused(h_norm)
+            if spec.k_eq_v:
+                q_lin, k_lin = outs
+                v_lin = None
+            else:
+                q_lin, k_lin, v_lin = outs
+        else:
+            assert spec.q_proj is not None and spec.k_proj is not None
+            q_lin = spec.q_proj(h_norm)
+            k_lin = spec.k_proj(h_norm)
+            v_lin = spec.v_proj(h_norm) if spec.v_proj is not None else None
+        return q_lin, k_lin, v_lin, None, None, h_norm
+
     def _run_inkling_dyn_conv4(
         self,
         spec: _AttnLayerSpec,
@@ -2681,15 +2993,27 @@ class HybridFastDecodeRunner:
             taps = static_taps
         else:
             return x_kv
-        if update_cache and hist is not None and start_pos is not None and m > 0:
+        if update_cache and hist is not None and m > 0:
             cap = self._dyn_conv4_hist_cap
             take = min(m, cap)
-            s_off = (int(start_pos) + (m - take)) % cap
             src = x_kv[:, :, m - take :, :]
-            first = min(take, cap - s_off)
-            hist[:, :, s_off : s_off + first, :].copy_(src[:, :, :first, :])
-            if first < take:
-                hist[:, :, : take - first, :].copy_(src[:, :, first:, :])
+            if start_pos is not None:
+                s_off = (int(start_pos) + (m - take)) % cap
+                first = min(take, cap - s_off)
+                hist[:, :, s_off : s_off + first, :].copy_(src[:, :, :first, :])
+                if first < take:
+                    hist[:, :, : take - first, :].copy_(src[:, :, first:, :])
+            elif m == 1:
+                slot = (rpos % cap).to(torch.long)
+                src_h = x_kv if x_kv.dtype == hist.dtype else x_kv.to(dtype=hist.dtype)
+                hist.index_copy_(2, slot, src_h)
+            else:
+                slots = (
+                    rpos.to(torch.long)
+                    + torch.arange(m - take, m, device=x_kv.device, dtype=torch.long)
+                ) % cap
+                src_h = src if src.dtype == hist.dtype else src.to(dtype=hist.dtype)
+                hist.index_copy_(2, slots, src_h)
         res = x_kv if spec.dyn_conv4_residual else None
         return inkling_dyn_conv4(
             x_kv,
@@ -2950,6 +3274,7 @@ class HybridFastDecodeRunner:
         seq_len_t: torch.Tensor | None,
         tree_mask: torch.Tensor | None,
         update_cache: bool,
+        seq_len_hint: int | None = None,
     ) -> torch.Tensor:
         """Execute Inkling-2-Mini no-RoPE rel-bias attention (M=1 CUDA Graph, M<=16 verify, M>16 prefill)."""
         m = int(q.shape[2])
@@ -2978,6 +3303,22 @@ class HybridFastDecodeRunner:
             v_scales = self._uniform_kv.v_scales[slot_idx]
             k_bits = int(self._uniform_kv.k_bits)
             v_bits = int(self._uniform_kv.v_bits)
+            tmp_map = getattr(self, "_prefill_global_kv_tmp", None)
+            tmp_kv = tmp_map.get(slot_idx) if tmp_map else None
+            if tmp_kv is not None and update_cache and start_pos is not None:
+                tk, tv = tmp_kv
+                s0_t = int(start_pos)
+                s1_t = s0_t + m
+                if s1_t <= int(tk.shape[2]):
+                    tk[:, :, s0_t:s1_t, :].copy_(k)
+                    tv[:, :, s0_t:s1_t, :].copy_(v)
+                    if tree_mask is None:
+                        k_cache = tk
+                        v_cache = tv
+                        k_scales = None
+                        v_scales = None
+                        k_bits = 0
+                        v_bits = 0
         elif isinstance(self._uniform_kv, StaticFP16KVCache):
             if update_cache:
                 if m == 1 and seq_len_t is not None and start_pos is None:
@@ -3038,6 +3379,12 @@ class HybridFastDecodeRunner:
             k_cache = k_buf
             v_cache = v_buf
 
+        eff_hint = (
+            int(seq_len_hint)
+            if seq_len_hint is not None
+            else (int(start_pos) + m if start_pos is not None else -1)
+        )
+
         # Causal chain M=1 (graph-safe), M=2..16 (exact verify), or M>16 (vectorized prefill).
         if tree_mask is None and update_cache:
             if m == 1:
@@ -3065,6 +3412,7 @@ class HybridFastDecodeRunner:
                     log_scale_alpha=spec.log_scale_alpha,
                     sliding_window=sw,
                     q_pos=pos_vec,
+                    seq_len_hint=eff_hint,
                 ).to(q.dtype)
             if m > 16:
                 return self._run_inkling_prefill_vectorized(
@@ -3112,6 +3460,7 @@ class HybridFastDecodeRunner:
                     log_scale_alpha=spec.log_scale_alpha,
                     sliding_window=sw,
                     q_pos=qp_t,
+                    seq_len_hint=eff_hint,
                 )
                 outs_m.append(o_t)
             return torch.cat(outs_m, dim=2).to(q.dtype)
@@ -3723,8 +4072,10 @@ class HybridFastDecodeRunner:
             "sconv": {k: v.clone() for k, v in self._sconv_states.items()},
             "dyn_k_ring": {k: v.clone() for k, v in self._dyn_conv4_k_rings.items()},
             "dyn_k_pos": {k: v.clone() for k, v in self._dyn_conv4_k_pos.items()},
+            "dyn_k_hist": {k: v.clone() for k, v in self._dyn_conv4_k_hist.items()},
             "dyn_v_ring": {k: v.clone() for k, v in self._dyn_conv4_v_rings.items()},
             "dyn_v_pos": {k: v.clone() for k, v in self._dyn_conv4_v_pos.items()},
+            "dyn_v_hist": {k: v.clone() for k, v in self._dyn_conv4_v_hist.items()},
             "seq_len": self._seq_len,
         }
 
@@ -3744,10 +4095,14 @@ class HybridFastDecodeRunner:
             self._dyn_conv4_k_rings[k].copy_(v)
         for k, v in saved["dyn_k_pos"].items():
             self._dyn_conv4_k_pos[k].copy_(v)
+        for k, v in saved["dyn_k_hist"].items():
+            self._dyn_conv4_k_hist[k].copy_(v)
         for k, v in saved["dyn_v_ring"].items():
             self._dyn_conv4_v_rings[k].copy_(v)
         for k, v in saved["dyn_v_pos"].items():
             self._dyn_conv4_v_pos[k].copy_(v)
+        for k, v in saved["dyn_v_hist"].items():
+            self._dyn_conv4_v_hist[k].copy_(v)
         saved_seq = int(saved["seq_len"])
         self._seq_len = saved_seq
         if self._uniform_kv is not None:
@@ -4229,47 +4584,29 @@ class HybridFastDecodeRunner:
                             spec, h_norm_f, start_pos=cur_p, pos_vec=pos_t, update_cache=True
                         )
                     else:
-                        if y_q is not None:
-                            assert y_k is not None and y_v is not None
-                            assert spec.q_proj is not None and spec.k_proj is not None
-                            h_q = spec.input_layernorm(y_q)
-                            h_k = spec.input_layernorm(y_k)
-                            h_v = spec.input_layernorm(y_v)
-                            q_lin = spec.q_proj(h_q)
-                            k_lin = spec.k_proj(h_k)
-                            v_lin = spec.v_proj(h_v) if spec.v_proj is not None else None
-                            h_aux = h_q
-                        else:
-                            assert h_norm_f is not None
-                            if spec.qkv_fused is not None and spec.qkv_fused.shared_signs:
-                                outs = spec.qkv_fused(h_norm_f)
-                                if spec.k_eq_v:
-                                    q_lin, k_lin = outs
-                                    v_lin = None
-                                else:
-                                    q_lin, k_lin, v_lin = outs
-                            else:
-                                assert spec.q_proj is not None and spec.k_proj is not None
-                                q_lin = spec.q_proj(h_norm_f)
-                                k_lin = spec.k_proj(h_norm_f)
-                                v_lin = spec.v_proj(h_norm_f) if spec.v_proj is not None else None
-                            h_aux = h_norm_f
+                        q_lin, k_lin, v_lin, attn_gate_lin, q_rel_lin, h_aux = self._run_inkling_in_proj(
+                            spec, h_norm_f, y_q, y_k, y_v
+                        )
 
                         attn_gate_bhsd: torch.Tensor | None = None
                         if spec.has_attn_gate:
-                            q_lin_4d = q_lin.view(1, 1, spec.num_heads, spec.head_dim * 2)
+                            q_lin_4d = q_lin.reshape(1, 1, spec.num_heads, spec.head_dim * 2)
                             q_lin = q_lin_4d[..., : spec.head_dim]
                             attn_gate_bhsd = q_lin_4d[..., spec.head_dim :].transpose(1, 2)
                         else:
-                            q_lin = q_lin.view(1, 1, spec.num_heads, spec.head_dim)
-                            if spec.attn_gate_proj is not None:
+                            q_lin = q_lin.reshape(1, 1, spec.num_heads, spec.head_dim)
+                            if attn_gate_lin is not None:
+                                attn_gate_bhsd = attn_gate_lin.reshape(
+                                    1, 1, spec.num_heads, spec.head_dim
+                                ).transpose(1, 2)
+                            elif spec.attn_gate_proj is not None:
                                 attn_gate_bhsd = (
                                     spec.attn_gate_proj(h_aux)
-                                    .view(1, 1, spec.num_heads, spec.head_dim)
+                                    .reshape(1, 1, spec.num_heads, spec.head_dim)
                                     .transpose(1, 2)
                                 )
-                        k_raw = k_lin.view(1, 1, spec.num_kv_heads, spec.head_dim)
-                        v_raw = k_raw if v_lin is None else v_lin.view(1, 1, spec.num_kv_heads, spec.head_dim)
+                        k_raw = k_lin.reshape(1, 1, spec.num_kv_heads, spec.head_dim)
+                        v_raw = k_raw if v_lin is None else v_lin.reshape(1, 1, spec.num_kv_heads, spec.head_dim)
 
                         q = spec.q_norm(q_lin) if spec.q_norm is not None else q_lin
                         k = spec.k_norm(k_raw) if spec.k_norm is not None else k_raw
@@ -4294,10 +4631,16 @@ class HybridFastDecodeRunner:
                                 cos = spec.cos_cache.index_select(0, pos_t).view(1, 1, 1, -1)
                                 sin = spec.sin_cache.index_select(0, pos_t).view(1, 1, 1, -1)
                                 q, k = _apply_partial_rope(q, k, cos, sin)
-                            q_rel = (
-                                spec.q_rel_proj(h_aux).view(1, 1, spec.num_heads, -1).transpose(1, 2)
-                                if spec.q_rel_proj is not None
-                                else None
+                            if q_rel_lin is not None:
+                                q_rel = q_rel_lin.reshape(1, 1, spec.num_heads, -1).transpose(1, 2)
+                            elif spec.q_rel_proj is not None:
+                                q_rel = spec.q_rel_proj(h_aux).reshape(1, 1, spec.num_heads, -1).transpose(1, 2)
+                            else:
+                                q_rel = None
+                            ink_hint = (
+                                r4_seq_len_hint
+                                if r4_seq_len_hint is not None
+                                else (int(start_pos_int) + 1 if start_pos_int is not None else None)
                             )
                             attn_out = self._run_inkling_attend(
                                 spec,
@@ -4312,6 +4655,7 @@ class HybridFastDecodeRunner:
                                 seq_len_t=seq_len_t,
                                 tree_mask=None,
                                 update_cache=True,
+                                seq_len_hint=ink_hint,
                             )
                             attn_flat = attn_out.transpose(1, 2).reshape(1, 1, spec.num_heads * spec.head_dim)
                             o_out = spec.o_proj(attn_flat)
@@ -5042,49 +5386,31 @@ class HybridFastDecodeRunner:
                 spec, h_norm, start_pos=s0, pos_vec=pos_vec, update_cache=update_cache
             )
         else:
-            if y_q is not None:
-                assert y_k is not None and y_v is not None
-                assert spec.q_proj is not None and spec.k_proj is not None
-                h_q = spec.input_layernorm(y_q)
-                h_k = spec.input_layernorm(y_k)
-                h_v = spec.input_layernorm(y_v)
-                q_lin = spec.q_proj(h_q)
-                k_lin = spec.k_proj(h_k)
-                v_lin = spec.v_proj(h_v) if spec.v_proj is not None else None
-                h_aux = h_q
-            else:
-                assert h_norm is not None
-                if spec.qkv_fused is not None and spec.qkv_fused.shared_signs:
-                    outs = spec.qkv_fused(h_norm)
-                    if spec.k_eq_v:
-                        q_lin, k_lin = outs
-                        v_lin = None
-                    else:
-                        q_lin, k_lin, v_lin = outs
-                else:
-                    assert spec.q_proj is not None and spec.k_proj is not None
-                    q_lin = spec.q_proj(h_norm)
-                    k_lin = spec.k_proj(h_norm)
-                    v_lin = spec.v_proj(h_norm) if spec.v_proj is not None else None
-                h_aux = h_norm
+            q_lin, k_lin, v_lin, attn_gate_lin, q_rel_lin, h_aux = self._run_inkling_in_proj(
+                spec, h_norm, y_q, y_k, y_v
+            )
 
             attn_gate: torch.Tensor | None = None
             attn_gate_bhsd: torch.Tensor | None = None
             if spec.has_attn_gate:
                 q_lin, ag_4d = torch.chunk(
-                    q_lin.view(1, m, spec.num_heads, spec.head_dim * 2), 2, dim=-1
+                    q_lin.reshape(1, m, spec.num_heads, spec.head_dim * 2), 2, dim=-1
                 )
                 attn_gate = ag_4d.reshape(1, m, spec.num_heads * spec.head_dim)
                 attn_gate_bhsd = ag_4d.transpose(1, 2)
             else:
-                q_lin = q_lin.view(1, m, spec.num_heads, spec.head_dim)
-                if spec.attn_gate_proj is not None:
-                    ag_4d = spec.attn_gate_proj(h_aux).view(1, m, spec.num_heads, spec.head_dim)
+                q_lin = q_lin.reshape(1, m, spec.num_heads, spec.head_dim)
+                if attn_gate_lin is not None:
+                    ag_4d = attn_gate_lin.reshape(1, m, spec.num_heads, spec.head_dim)
+                    attn_gate = ag_4d.reshape(1, m, spec.num_heads * spec.head_dim)
+                    attn_gate_bhsd = ag_4d.transpose(1, 2)
+                elif spec.attn_gate_proj is not None:
+                    ag_4d = spec.attn_gate_proj(h_aux).reshape(1, m, spec.num_heads, spec.head_dim)
                     attn_gate = ag_4d.reshape(1, m, spec.num_heads * spec.head_dim)
                     attn_gate_bhsd = ag_4d.transpose(1, 2)
 
-            k_raw = k_lin.view(1, m, spec.num_kv_heads, spec.head_dim)
-            v_raw = k_raw if v_lin is None else v_lin.view(1, m, spec.num_kv_heads, spec.head_dim)
+            k_raw = k_lin.reshape(1, m, spec.num_kv_heads, spec.head_dim)
+            v_raw = k_raw if v_lin is None else v_lin.reshape(1, m, spec.num_kv_heads, spec.head_dim)
 
             q = spec.q_norm(q_lin) if spec.q_norm is not None else q_lin
             k = spec.k_norm(k_raw) if spec.k_norm is not None else k_raw
@@ -5109,11 +5435,12 @@ class HybridFastDecodeRunner:
                     cos = spec.cos_cache.index_select(0, pos_vec).view(1, 1, m, -1)
                     sin = spec.sin_cache.index_select(0, pos_vec).view(1, 1, m, -1)
                     q, k = _apply_partial_rope(q, k, cos, sin)
-                q_rel = (
-                    spec.q_rel_proj(h_aux).view(1, m, spec.num_heads, -1).transpose(1, 2)
-                    if spec.q_rel_proj is not None
-                    else None
-                )
+                if q_rel_lin is not None:
+                    q_rel = q_rel_lin.reshape(1, m, spec.num_heads, -1).transpose(1, 2)
+                elif spec.q_rel_proj is not None:
+                    q_rel = spec.q_rel_proj(h_aux).reshape(1, m, spec.num_heads, -1).transpose(1, 2)
+                else:
+                    q_rel = None
                 attn_out = self._run_inkling_attend(
                     spec,
                     slot_idx,
@@ -5127,6 +5454,7 @@ class HybridFastDecodeRunner:
                     seq_len_t=None,
                     tree_mask=tree_mask,
                     update_cache=update_cache,
+                    seq_len_hint=s0 + m,
                 )
                 attn_flat = attn_out.transpose(1, 2).reshape(1, m, spec.num_heads * spec.head_dim)
                 o_out = spec.o_proj(attn_flat)
@@ -5459,6 +5787,61 @@ class HybridFastDecodeRunner:
                 h_state = hidden.unsqueeze(2).expand_as(h_state).contiguous()
         return hidden, h_state, pending_hyper_sub
 
+    @contextlib.contextmanager
+    def _transient_prefill_global_kv(self, total_len: int):
+        """Allocate transient BF16/FP32 K/V buffers for global Inkling slots during R4KV prefill."""
+        self._prefill_global_kv_tmp.clear()
+        if (
+            self._is_inkling_model
+            and isinstance(self._uniform_kv, StaticR4KVCache)
+            and total_len > self._prefill_global_kv_min_len
+        ):
+            global_slots: list[tuple[int, int, int]] = []
+            seen_slots: set[int] = set()
+            for spec_idx, loop_iter in self._exec_schedule:
+                spec = self._specs[spec_idx]
+                if (
+                    isinstance(spec, _AttnLayerSpec)
+                    and spec.is_inkling_attn
+                    and not spec.is_sparse_qsa
+                    and not spec.is_mla
+                    and (spec.sliding_window is None or int(spec.sliding_window) <= 0)
+                ):
+                    slot_idx = self._loop_kv_slot_map.get((spec_idx, loop_iter), spec.kv_slot_idx)
+                    if slot_idx >= 0 and slot_idx not in seen_slots:
+                        seen_slots.add(slot_idx)
+                        global_slots.append((slot_idx, int(spec.num_kv_heads), int(spec.head_dim)))
+            if global_slots:
+                tmp_dtype = (
+                    self.dtype
+                    if self.dtype in (torch.bfloat16, torch.float16)
+                    else (torch.bfloat16 if self.device.type == "cuda" else torch.float32)
+                )
+                elem_bytes = 2 if tmp_dtype in (torch.bfloat16, torch.float16) else 4
+                needed_bytes = sum(
+                    2 * total_len * h_kv * hd * elem_bytes for _, h_kv, hd in global_slots
+                )
+                allow = True
+                if self.device.type == "cuda":
+                    free_bytes = int(torch.cuda.mem_get_info(self.device)[0])
+                    allow = free_bytes > needed_bytes + 3 * (1024**3)
+                if allow:
+                    for slot_idx, h_kv, hd in global_slots:
+                        k_buf = torch.empty(
+                            (1, h_kv, total_len, hd), dtype=tmp_dtype, device=self.device
+                        )
+                        v_buf = torch.empty(
+                            (1, h_kv, total_len, hd), dtype=tmp_dtype, device=self.device
+                        )
+                        self._prefill_global_kv_tmp[slot_idx] = (k_buf, v_buf)
+        try:
+            yield
+        finally:
+            if self._prefill_global_kv_tmp:
+                tmp_vals = list(self._prefill_global_kv_tmp.values())
+                self._prefill_global_kv_tmp.clear()
+                del tmp_vals
+
     def prefill(
         self,
         input_ids: torch.Tensor,
@@ -5480,7 +5863,7 @@ class HybridFastDecodeRunner:
         tap_set = self._resolve_tap_layers() if capture_hidden else None
         acc_hidden: list[torch.Tensor] = []
         acc_layer_taps: list[list[torch.Tensor]] | None = None
-        with torch.no_grad():
+        with self._transient_prefill_global_kv(seq_len), torch.no_grad():
             for s0 in range(0, seq_len, chunk_size):
                 s1 = min(seq_len, s0 + chunk_size)
                 chunk = ids[:, s0:s1]
@@ -6363,48 +6746,30 @@ class HybridFastDecodeRunner:
                 if y_q is None:
                     h_norm = spec.input_layernorm(hidden)
 
-            if y_q is not None:
-                assert y_k is not None and y_v is not None
-                assert spec.q_proj is not None and spec.k_proj is not None
-                h_q = spec.input_layernorm(y_q)
-                h_k = spec.input_layernorm(y_k)
-                h_v = spec.input_layernorm(y_v)
-                q_lin = spec.q_proj(h_q)
-                k_lin = spec.k_proj(h_k)
-                v_lin = spec.v_proj(h_v) if spec.v_proj is not None else None
-                h_aux = h_q
-            else:
-                assert h_norm is not None
-                if spec.qkv_fused is not None and spec.qkv_fused.shared_signs:
-                    outs = spec.qkv_fused(h_norm)
-                    if spec.k_eq_v:
-                        q_lin, k_lin = outs
-                        v_lin = None
-                    else:
-                        q_lin, k_lin, v_lin = outs
-                else:
-                    assert spec.q_proj is not None and spec.k_proj is not None
-                    q_lin = spec.q_proj(h_norm)
-                    k_lin = spec.k_proj(h_norm)
-                    v_lin = spec.v_proj(h_norm) if spec.v_proj is not None else None
-                h_aux = h_norm
+            q_lin, k_lin, v_lin, attn_gate_lin, q_rel_lin, h_aux = self._run_inkling_in_proj(
+                spec, h_norm, y_q, y_k, y_v
+            )
 
             attn_gate_bhsd: torch.Tensor | None = None
             if spec.has_attn_gate:
                 q_lin, ag_4d = torch.chunk(
-                    q_lin.view(1, m, spec.num_heads, spec.head_dim * 2), 2, dim=-1
+                    q_lin.reshape(1, m, spec.num_heads, spec.head_dim * 2), 2, dim=-1
                 )
                 attn_gate_bhsd = ag_4d.transpose(1, 2)
             else:
-                q_lin = q_lin.view(1, m, spec.num_heads, spec.head_dim)
-                if spec.attn_gate_proj is not None:
+                q_lin = q_lin.reshape(1, m, spec.num_heads, spec.head_dim)
+                if attn_gate_lin is not None:
+                    attn_gate_bhsd = attn_gate_lin.reshape(
+                        1, m, spec.num_heads, spec.head_dim
+                    ).transpose(1, 2)
+                elif spec.attn_gate_proj is not None:
                     attn_gate_bhsd = (
                         spec.attn_gate_proj(h_aux)
-                        .view(1, m, spec.num_heads, spec.head_dim)
+                        .reshape(1, m, spec.num_heads, spec.head_dim)
                         .transpose(1, 2)
                     )
-            k_raw = k_lin.view(1, m, spec.num_kv_heads, spec.head_dim)
-            v_raw = k_raw if v_lin is None else v_lin.view(1, m, spec.num_kv_heads, spec.head_dim)
+            k_raw = k_lin.reshape(1, m, spec.num_kv_heads, spec.head_dim)
+            v_raw = k_raw if v_lin is None else v_lin.reshape(1, m, spec.num_kv_heads, spec.head_dim)
 
             q = spec.q_norm(q_lin) if spec.q_norm is not None else q_lin
             k = spec.k_norm(k_raw) if spec.k_norm is not None else k_raw
@@ -6429,11 +6794,12 @@ class HybridFastDecodeRunner:
                     cos = spec.cos_cache.index_select(0, pos_vec).view(1, 1, m, -1)
                     sin = spec.sin_cache.index_select(0, pos_vec).view(1, 1, m, -1)
                     q, k = _apply_partial_rope(q, k, cos, sin)
-                q_rel = (
-                    spec.q_rel_proj(h_aux).view(1, m, spec.num_heads, -1).transpose(1, 2)
-                    if spec.q_rel_proj is not None
-                    else None
-                )
+                if q_rel_lin is not None:
+                    q_rel = q_rel_lin.reshape(1, m, spec.num_heads, -1).transpose(1, 2)
+                elif spec.q_rel_proj is not None:
+                    q_rel = spec.q_rel_proj(h_aux).reshape(1, m, spec.num_heads, -1).transpose(1, 2)
+                else:
+                    q_rel = None
                 outs_m: list[torch.Tensor] = []
                 for t_i in range(m):
                     pt = pos_vec[t_i : t_i + 1]

@@ -1137,6 +1137,627 @@ def latent_moe_trellis_i8(
     return y_2d.reshape(*orig_shape[:-1], out_dim)
 
 
+_NVFP4_E2M1_TABLE: tuple[float, ...] = (
+    0.0,
+    0.5,
+    1.0,
+    1.5,
+    2.0,
+    3.0,
+    4.0,
+    6.0,
+    -0.0,
+    -0.5,
+    -1.0,
+    -1.5,
+    -2.0,
+    -3.0,
+    -4.0,
+    -6.0,
+)
+
+
+def _apply_moe_act_mul_optcap(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    act_kind: int,
+    gate_cap: float,
+    up_cap: float,
+) -> torch.Tensor:
+    kind = int(act_kind)
+    g = gate.to(torch.float32)
+    u = up.to(torch.float32)
+    if kind == 0:
+        return F.silu(g) * u
+    if kind == 1:
+        return F.gelu(g, approximate="tanh") * u
+    if kind == 2:
+        gc = g.clamp(-float(gate_cap), float(gate_cap)) if float(gate_cap) > 0.0 else g
+        uc = u.clamp(-float(up_cap), float(up_cap)) if float(up_cap) > 0.0 else u
+        return F.silu(gc) * uc
+    if kind == 3:
+        g_cap = float(gate_cap)
+        u_cap = float(up_cap)
+        gc = (g_cap * torch.tanh(g / g_cap)) if g_cap > 0.0 else g
+        uc = (u_cap * torch.tanh(u / u_cap)) if u_cap > 0.0 else u
+        return F.silu(gc) * uc
+    raise ValueError(f"unsupported act_kind {act_kind}; expected 0, 1, 2, or 3")
+
+
+def _decode_e4m3fn_to_f32(t: torch.Tensor) -> torch.Tensor:
+    if t.dtype == torch.float8_e4m3fn:
+        return t.to(torch.float32)
+    if t.dtype in (torch.uint8, torch.int8):
+        return t.contiguous().view(torch.float8_e4m3fn).to(torch.float32)
+    if t.is_floating_point():
+        return t.to(torch.float32)
+    raise TypeError(f"unsupported FP8 E4M3FN tensor dtype {t.dtype}")
+
+
+def _decode_ue8m0_to_f32(t: torch.Tensor) -> torch.Tensor:
+    if hasattr(torch, "float8_e8m0fnu") and t.dtype == torch.float8_e8m0fnu:
+        raw = t.contiguous().view(torch.uint8)
+    elif t.dtype == torch.uint8:
+        raw = t.contiguous()
+    elif t.dtype == torch.int8:
+        raw = t.contiguous().view(torch.uint8)
+    elif t.is_floating_point():
+        return t.to(torch.float32)
+    else:
+        raise TypeError(f"unsupported UE8M0 scale dtype {t.dtype}")
+    exp = raw.to(torch.int32)
+    vals = torch.ldexp(torch.ones(exp.shape, dtype=torch.float32, device=t.device), exp - 127)
+    return torch.where(raw == 255, torch.zeros_like(vals), vals)
+
+
+def _dequantize_nvfp4_expert_f32(
+    packed_e: torch.Tensor,
+    scale_e: torch.Tensor,
+    outer_scale_val: float,
+    lut: torch.Tensor,
+) -> torch.Tensor:
+    lo = (packed_e & 0x0F).to(torch.int64)
+    hi = ((packed_e >> 4) & 0x0F).to(torch.int64)
+    nibbles = torch.stack((lo, hi), dim=-1).reshape(packed_e.shape[0], packed_e.shape[1] * 2)
+    vals = lut[nibbles]
+    sc = _decode_e4m3fn_to_f32(scale_e)
+    n_blocks = sc.shape[-1]
+    out = (vals.reshape(packed_e.shape[0], n_blocks, 16) * sc.unsqueeze(-1)).reshape(
+        packed_e.shape[0], n_blocks * 16
+    )
+    return out * float(outer_scale_val)
+
+
+def _dequantize_mxfp8_expert_f32(
+    w_fp8_e: torch.Tensor,
+    scale_e: torch.Tensor,
+) -> torch.Tensor:
+    w_f32 = _decode_e4m3fn_to_f32(w_fp8_e)
+    sc = _decode_ue8m0_to_f32(scale_e)
+    rows, cols = int(w_f32.shape[0]), int(w_f32.shape[1])
+    exp_cols = (cols + 31) // 32
+    rows_2d = (rows + 31) // 32
+    if int(sc.shape[1]) != exp_cols:
+        raise ValueError(
+            f"MXFP8 scale last dim {sc.shape[1]} does not match ceil({cols}/32)={exp_cols}"
+        )
+    if int(sc.shape[0]) == rows:
+        sc_full = sc.repeat_interleave(32, dim=1)[:, :cols]
+    elif int(sc.shape[0]) == rows_2d:
+        sc_full = sc.repeat_interleave(32, dim=0).repeat_interleave(32, dim=1)[:rows, :cols]
+    else:
+        raise ValueError(
+            f"MXFP8 scale dim 0 ({sc.shape[0]}) must be {rows} (1D [1,32]) or {rows_2d} (2D [32,32])"
+        )
+    return w_f32 * sc_full
+
+
+def _psr_reduce_job_out(
+    job_out: torch.Tensor,
+    ids_2d: torch.Tensor,
+    w_2d: torch.Tensor,
+    num_experts: int,
+    hidden_size: int,
+    deterministic_psr: bool,
+) -> torch.Tensor:
+    batch_m = int(ids_2d.shape[0])
+    top_k = int(ids_2d.shape[1])
+    device = job_out.device
+    ids_cpu = ids_2d.detach().cpu().tolist()
+    w_cpu = w_2d.detach().cpu().to(torch.float32)
+    y_out = torch.zeros((batch_m, int(hidden_size)), dtype=torch.float32, device=device)
+
+    for m in range(batch_m):
+        pairs: list[tuple[int, int]] = []
+        for k_idx in range(top_k):
+            eid = int(ids_cpu[m][k_idx])
+            if 0 <= eid < num_experts:
+                pairs.append((eid, k_idx))
+        if deterministic_psr:
+            pairs.sort(key=lambda item: (item[0], item[1]))
+        acc = torch.zeros((int(hidden_size),), dtype=torch.float32, device=device)
+        for _, k_idx in pairs:
+            acc = acc + job_out[m * top_k + k_idx] * float(w_cpu[m, k_idx].item())
+        y_out[m] = acc
+    return y_out
+
+
+def grouped_moe_nvfp4_ref(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w13_packed: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w13_outer_scale: torch.Tensor,
+    w2_packed: torch.Tensor,
+    w2_scale: torch.Tensor,
+    w2_outer_scale: torch.Tensor,
+    *,
+    act_kind: int = 0,
+    gate_cap: float = 0.0,
+    up_cap: float = 0.0,
+    out_dtype: torch.dtype | None = None,
+    deterministic_psr: bool = True,
+) -> torch.Tensor:
+    """Exact pure-PyTorch reference for grouped top-k NVFP4 MoE FFN (CPU/GPU)."""
+    orig_shape = x.shape
+    x_2d = x if x.ndim == 2 else x.reshape(-1, orig_shape[-1])
+    ids_2d = topk_ids if topk_ids.ndim == 2 else topk_ids.reshape(x_2d.shape[0], -1)
+    w_2d = topk_weights if topk_weights.ndim == 2 else topk_weights.reshape(x_2d.shape[0], -1)
+
+    batch_m, hidden_size = int(x_2d.shape[0]), int(x_2d.shape[1])
+    top_k = int(ids_2d.shape[1])
+    num_experts = int(w13_packed.shape[0])
+    two_inter = int(w13_packed.shape[1])
+    if two_inter <= 0 or (two_inter % 2) != 0:
+        raise ValueError(f"w13_packed dim 1 must be even 2*F, got {two_inter}")
+    inter_size = two_inter // 2
+
+    target_dtype = x.dtype if out_dtype is None else out_dtype
+    device = x_2d.device
+    if batch_m == 0 or top_k == 0 or num_experts == 0:
+        y_empty = torch.zeros((batch_m, hidden_size), dtype=target_dtype, device=device)
+        return y_empty if len(orig_shape) <= 2 else y_empty.reshape(*orig_shape[:-1], hidden_size)
+
+    x_f32 = x_2d.to(torch.float32)
+    lut = torch.tensor(_NVFP4_E2M1_TABLE, dtype=torch.float32, device=device)
+    w13_os = w13_outer_scale.to(device=device, dtype=torch.float32).reshape(-1)
+    w2_os = w2_outer_scale.to(device=device, dtype=torch.float32).reshape(-1)
+    if w13_os.numel() == 1 and num_experts > 1:
+        w13_os = w13_os.expand(num_experts)
+    if w2_os.numel() == 1 and num_experts > 1:
+        w2_os = w2_os.expand(num_experts)
+
+    ids_flat = ids_2d.reshape(-1).detach().cpu().tolist()
+    buckets: dict[int, list[int]] = {}
+    for job_idx, eid_raw in enumerate(ids_flat):
+        eid = int(eid_raw)
+        if 0 <= eid < num_experts:
+            buckets.setdefault(eid, []).append(job_idx)
+
+    total_jobs = batch_m * top_k
+    job_out = torch.zeros((total_jobs, hidden_size), dtype=torch.float32, device=device)
+
+    for eid, jobs in buckets.items():
+        w13_e = _dequantize_nvfp4_expert_f32(
+            w13_packed[eid], w13_scale[eid], float(w13_os[eid].item()), lut
+        )
+        w2_e = _dequantize_nvfp4_expert_f32(
+            w2_packed[eid], w2_scale[eid], float(w2_os[eid].item()), lut
+        )
+        tok_idx = torch.tensor([j // top_k for j in jobs], dtype=torch.long, device=device)
+        x_e = x_f32.index_select(0, tok_idx)
+        gu = F.linear(x_e, w13_e)
+        mid = _apply_moe_act_mul_optcap(
+            gu[:, :inter_size], gu[:, inter_size:], int(act_kind), float(gate_cap), float(up_cap)
+        )
+        dn = F.linear(mid, w2_e)
+        job_idx_t = torch.tensor(jobs, dtype=torch.long, device=device)
+        job_out.index_copy_(0, job_idx_t, dn)
+
+    y_f32 = _psr_reduce_job_out(
+        job_out, ids_2d, w_2d, num_experts, hidden_size, bool(deterministic_psr)
+    )
+    y_typed = y_f32.to(dtype=target_dtype)
+    if len(orig_shape) <= 2:
+        return y_typed
+    return y_typed.reshape(*orig_shape[:-1], hidden_size)
+
+
+def grouped_moe_mxfp8_ref(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w13_fp8: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2_fp8: torch.Tensor,
+    w2_scale: torch.Tensor,
+    *,
+    act_kind: int = 0,
+    gate_cap: float = 0.0,
+    up_cap: float = 0.0,
+    out_dtype: torch.dtype | None = None,
+    deterministic_psr: bool = True,
+) -> torch.Tensor:
+    """Exact pure-PyTorch reference for grouped top-k MXFP8 MoE FFN (2D [32,32] and 1D [1,32] scales)."""
+    orig_shape = x.shape
+    x_2d = x if x.ndim == 2 else x.reshape(-1, orig_shape[-1])
+    ids_2d = topk_ids if topk_ids.ndim == 2 else topk_ids.reshape(x_2d.shape[0], -1)
+    w_2d = topk_weights if topk_weights.ndim == 2 else topk_weights.reshape(x_2d.shape[0], -1)
+
+    batch_m, hidden_size = int(x_2d.shape[0]), int(x_2d.shape[1])
+    top_k = int(ids_2d.shape[1])
+    num_experts = int(w13_fp8.shape[0])
+    two_inter = int(w13_fp8.shape[1])
+    if two_inter <= 0 or (two_inter % 2) != 0:
+        raise ValueError(f"w13_fp8 dim 1 must be even 2*F, got {two_inter}")
+    inter_size = two_inter // 2
+
+    target_dtype = x.dtype if out_dtype is None else out_dtype
+    device = x_2d.device
+    if batch_m == 0 or top_k == 0 or num_experts == 0:
+        y_empty = torch.zeros((batch_m, hidden_size), dtype=target_dtype, device=device)
+        return y_empty if len(orig_shape) <= 2 else y_empty.reshape(*orig_shape[:-1], hidden_size)
+
+    x_f32 = x_2d.to(torch.float32)
+    ids_flat = ids_2d.reshape(-1).detach().cpu().tolist()
+    buckets: dict[int, list[int]] = {}
+    for job_idx, eid_raw in enumerate(ids_flat):
+        eid = int(eid_raw)
+        if 0 <= eid < num_experts:
+            buckets.setdefault(eid, []).append(job_idx)
+
+    total_jobs = batch_m * top_k
+    job_out = torch.zeros((total_jobs, hidden_size), dtype=torch.float32, device=device)
+
+    for eid, jobs in buckets.items():
+        w13_e = _dequantize_mxfp8_expert_f32(w13_fp8[eid], w13_scale[eid])
+        w2_e = _dequantize_mxfp8_expert_f32(w2_fp8[eid], w2_scale[eid])
+        tok_idx = torch.tensor([j // top_k for j in jobs], dtype=torch.long, device=device)
+        x_e = x_f32.index_select(0, tok_idx)
+        gu = F.linear(x_e, w13_e)
+        mid = _apply_moe_act_mul_optcap(
+            gu[:, :inter_size], gu[:, inter_size:], int(act_kind), float(gate_cap), float(up_cap)
+        )
+        dn = F.linear(mid, w2_e)
+        job_idx_t = torch.tensor(jobs, dtype=torch.long, device=device)
+        job_out.index_copy_(0, job_idx_t, dn)
+
+    y_f32 = _psr_reduce_job_out(
+        job_out, ids_2d, w_2d, num_experts, hidden_size, bool(deterministic_psr)
+    )
+    y_typed = y_f32.to(dtype=target_dtype)
+    if len(orig_shape) <= 2:
+        return y_typed
+    return y_typed.reshape(*orig_shape[:-1], hidden_size)
+
+
+@torch.library.custom_op("mate::grouped_moe_nvfp4", mutates_args=())
+def _op_grouped_moe_nvfp4(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w13_packed: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w13_outer_scale: torch.Tensor,
+    w2_packed: torch.Tensor,
+    w2_scale: torch.Tensor,
+    w2_outer_scale: torch.Tensor,
+    act_kind: int,
+    gate_cap: float,
+    up_cap: float,
+    out_dtype_code: int,
+    deterministic_psr: bool,
+) -> torch.Tensor:
+    ext = get_cuda_ext()
+    return ext.mate_cuda_grouped_moe_nvfp4(
+        x,
+        topk_ids,
+        topk_weights,
+        w13_packed,
+        w13_scale,
+        w13_outer_scale,
+        w2_packed,
+        w2_scale,
+        w2_outer_scale,
+        int(act_kind),
+        float(gate_cap),
+        float(up_cap),
+        int(out_dtype_code),
+        bool(deterministic_psr),
+    )
+
+
+@_op_grouped_moe_nvfp4.register_fake
+def _fake_grouped_moe_nvfp4(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w13_packed: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w13_outer_scale: torch.Tensor,
+    w2_packed: torch.Tensor,
+    w2_scale: torch.Tensor,
+    w2_outer_scale: torch.Tensor,
+    act_kind: int,
+    gate_cap: float,
+    up_cap: float,
+    out_dtype_code: int,
+    deterministic_psr: bool,
+) -> torch.Tensor:
+    return torch.empty(
+        (x.shape[0], x.shape[1]),
+        dtype=code_to_dtype(int(out_dtype_code)),
+        device=x.device,
+    )
+
+
+@torch.library.custom_op("mate::grouped_moe_mxfp8", mutates_args=())
+def _op_grouped_moe_mxfp8(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w13_fp8: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2_fp8: torch.Tensor,
+    w2_scale: torch.Tensor,
+    act_kind: int,
+    gate_cap: float,
+    up_cap: float,
+    out_dtype_code: int,
+    deterministic_psr: bool,
+) -> torch.Tensor:
+    ext = get_cuda_ext()
+    return ext.mate_cuda_grouped_moe_mxfp8(
+        x,
+        topk_ids,
+        topk_weights,
+        w13_fp8,
+        w13_scale,
+        w2_fp8,
+        w2_scale,
+        int(act_kind),
+        float(gate_cap),
+        float(up_cap),
+        int(out_dtype_code),
+        bool(deterministic_psr),
+    )
+
+
+@_op_grouped_moe_mxfp8.register_fake
+def _fake_grouped_moe_mxfp8(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w13_fp8: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2_fp8: torch.Tensor,
+    w2_scale: torch.Tensor,
+    act_kind: int,
+    gate_cap: float,
+    up_cap: float,
+    out_dtype_code: int,
+    deterministic_psr: bool,
+) -> torch.Tensor:
+    return torch.empty(
+        (x.shape[0], x.shape[1]),
+        dtype=code_to_dtype(int(out_dtype_code)),
+        device=x.device,
+    )
+
+
+def grouped_moe_nvfp4(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w13_packed: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w13_outer_scale: torch.Tensor,
+    w2_packed: torch.Tensor,
+    w2_scale: torch.Tensor,
+    w2_outer_scale: torch.Tensor,
+    *,
+    act_kind: int = 0,
+    gate_cap: float = 0.0,
+    up_cap: float = 0.0,
+    out_dtype: torch.dtype | None = None,
+    deterministic_psr: bool = True,
+) -> torch.Tensor:
+    """Native CUDA-Graph-safe grouped top-k NVFP4 MoE FFN with pure-PyTorch CPU fallback."""
+    orig_shape = x.shape
+    x_2d = x if x.ndim == 2 else x.reshape(-1, orig_shape[-1])
+    ids_2d = topk_ids if topk_ids.ndim == 2 else topk_ids.reshape(x_2d.shape[0], -1)
+    w_2d = topk_weights if topk_weights.ndim == 2 else topk_weights.reshape(x_2d.shape[0], -1)
+    target_dtype = x.dtype if out_dtype is None else out_dtype
+    code = dtype_to_code(target_dtype)
+
+    num_experts = int(w13_packed.shape[0])
+    w13_os = w13_outer_scale.to(device=x_2d.device, dtype=torch.float32).reshape(-1)
+    w2_os = w2_outer_scale.to(device=x_2d.device, dtype=torch.float32).reshape(-1)
+    if w13_os.numel() == 1 and num_experts > 1:
+        w13_os = w13_os.expand(num_experts).contiguous()
+    if w2_os.numel() == 1 and num_experts > 1:
+        w2_os = w2_os.expand(num_experts).contiguous()
+
+    if not x_2d.is_meta and (not x_2d.is_cuda or not is_available()):
+        y_2d = grouped_moe_nvfp4_ref(
+            x_2d,
+            ids_2d,
+            w_2d,
+            w13_packed,
+            w13_scale,
+            w13_os,
+            w2_packed,
+            w2_scale,
+            w2_os,
+            act_kind=int(act_kind),
+            gate_cap=float(gate_cap),
+            up_cap=float(up_cap),
+            out_dtype=target_dtype,
+            deterministic_psr=bool(deterministic_psr),
+        )
+    elif _use_direct_ext() and not x_2d.is_meta:
+        ext = get_cuda_ext()
+        if hasattr(ext, "mate_cuda_grouped_moe_nvfp4"):
+            w13_sc_u8 = w13_scale.contiguous().view(torch.uint8)
+            w2_sc_u8 = w2_scale.contiguous().view(torch.uint8)
+            y_2d = ext.mate_cuda_grouped_moe_nvfp4(
+                x_2d,
+                ids_2d,
+                w_2d,
+                w13_packed,
+                w13_sc_u8,
+                w13_os,
+                w2_packed,
+                w2_sc_u8,
+                w2_os,
+                int(act_kind),
+                float(gate_cap),
+                float(up_cap),
+                int(code),
+                bool(deterministic_psr),
+            )
+        else:
+            y_2d = grouped_moe_nvfp4_ref(
+                x_2d,
+                ids_2d,
+                w_2d,
+                w13_packed,
+                w13_scale,
+                w13_os,
+                w2_packed,
+                w2_scale,
+                w2_os,
+                act_kind=int(act_kind),
+                gate_cap=float(gate_cap),
+                up_cap=float(up_cap),
+                out_dtype=target_dtype,
+                deterministic_psr=bool(deterministic_psr),
+            )
+    else:
+        w13_sc_u8 = w13_scale.contiguous().view(torch.uint8)
+        w2_sc_u8 = w2_scale.contiguous().view(torch.uint8)
+        y_2d = torch.ops.mate.grouped_moe_nvfp4(
+            x_2d,
+            ids_2d,
+            w_2d,
+            w13_packed,
+            w13_sc_u8,
+            w13_os,
+            w2_packed,
+            w2_sc_u8,
+            w2_os,
+            int(act_kind),
+            float(gate_cap),
+            float(up_cap),
+            int(code),
+            bool(deterministic_psr),
+        )
+
+    if len(orig_shape) <= 2:
+        return y_2d
+    return y_2d.reshape(*orig_shape[:-1], int(y_2d.shape[-1]))
+
+
+def grouped_moe_mxfp8(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w13_fp8: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2_fp8: torch.Tensor,
+    w2_scale: torch.Tensor,
+    *,
+    act_kind: int = 0,
+    gate_cap: float = 0.0,
+    up_cap: float = 0.0,
+    out_dtype: torch.dtype | None = None,
+    deterministic_psr: bool = True,
+) -> torch.Tensor:
+    """Native CUDA-Graph-safe grouped top-k MXFP8 MoE FFN with pure-PyTorch CPU fallback."""
+    orig_shape = x.shape
+    x_2d = x if x.ndim == 2 else x.reshape(-1, orig_shape[-1])
+    ids_2d = topk_ids if topk_ids.ndim == 2 else topk_ids.reshape(x_2d.shape[0], -1)
+    w_2d = topk_weights if topk_weights.ndim == 2 else topk_weights.reshape(x_2d.shape[0], -1)
+    target_dtype = x.dtype if out_dtype is None else out_dtype
+    code = dtype_to_code(target_dtype)
+
+    if not x_2d.is_meta and (not x_2d.is_cuda or not is_available()):
+        y_2d = grouped_moe_mxfp8_ref(
+            x_2d,
+            ids_2d,
+            w_2d,
+            w13_fp8,
+            w13_scale,
+            w2_fp8,
+            w2_scale,
+            act_kind=int(act_kind),
+            gate_cap=float(gate_cap),
+            up_cap=float(up_cap),
+            out_dtype=target_dtype,
+            deterministic_psr=bool(deterministic_psr),
+        )
+    elif _use_direct_ext() and not x_2d.is_meta:
+        ext = get_cuda_ext()
+        if hasattr(ext, "mate_cuda_grouped_moe_mxfp8"):
+            w13_u8 = w13_fp8.contiguous().view(torch.uint8)
+            w13_sc_u8 = w13_scale.contiguous().view(torch.uint8)
+            w2_u8 = w2_fp8.contiguous().view(torch.uint8)
+            w2_sc_u8 = w2_scale.contiguous().view(torch.uint8)
+            y_2d = ext.mate_cuda_grouped_moe_mxfp8(
+                x_2d,
+                ids_2d,
+                w_2d,
+                w13_u8,
+                w13_sc_u8,
+                w2_u8,
+                w2_sc_u8,
+                int(act_kind),
+                float(gate_cap),
+                float(up_cap),
+                int(code),
+                bool(deterministic_psr),
+            )
+        else:
+            y_2d = grouped_moe_mxfp8_ref(
+                x_2d,
+                ids_2d,
+                w_2d,
+                w13_fp8,
+                w13_scale,
+                w2_fp8,
+                w2_scale,
+                act_kind=int(act_kind),
+                gate_cap=float(gate_cap),
+                up_cap=float(up_cap),
+                out_dtype=target_dtype,
+                deterministic_psr=bool(deterministic_psr),
+            )
+    else:
+        w13_u8 = w13_fp8.contiguous().view(torch.uint8)
+        w13_sc_u8 = w13_scale.contiguous().view(torch.uint8)
+        w2_u8 = w2_fp8.contiguous().view(torch.uint8)
+        w2_sc_u8 = w2_scale.contiguous().view(torch.uint8)
+        y_2d = torch.ops.mate.grouped_moe_mxfp8(
+            x_2d,
+            ids_2d,
+            w_2d,
+            w13_u8,
+            w13_sc_u8,
+            w2_u8,
+            w2_sc_u8,
+            int(act_kind),
+            float(gate_cap),
+            float(up_cap),
+            int(code),
+            bool(deterministic_psr),
+        )
+
+    if len(orig_shape) <= 2:
+        return y_2d
+    return y_2d.reshape(*orig_shape[:-1], int(y_2d.shape[-1]))
+
+
 mate_cuda_grouped_moe_trellis_ffn = grouped_moe_trellis_ffn
 mate_cuda_grouped_moe_trellis_i8 = grouped_moe_trellis_i8
 mate_cuda_moe_route_topk = moe_route_topk
@@ -1146,9 +1767,13 @@ mate_cuda_moe_prealloc_workspace = moe_prealloc_workspace
 __all__ = [
     "MOE_BITS_SHIFT",
     "MOE_SLOT_MASK",
+    "_fake_grouped_moe_mxfp8",
+    "_fake_grouped_moe_nvfp4",
     "_fake_grouped_moe_trellis_ffn",
     "_fake_grouped_moe_trellis_i8",
     "_fake_moe_route_topk",
+    "_op_grouped_moe_mxfp8",
+    "_op_grouped_moe_nvfp4",
     "_op_grouped_moe_trellis_ffn",
     "_op_grouped_moe_trellis_i8",
     "_op_moe_route_topk",
@@ -1156,6 +1781,10 @@ __all__ = [
     "decode_slot_table_entry",
     "dtype_to_code",
     "encode_slot_table_entry",
+    "grouped_moe_mxfp8",
+    "grouped_moe_mxfp8_ref",
+    "grouped_moe_nvfp4",
+    "grouped_moe_nvfp4_ref",
     "grouped_moe_trellis_ffn",
     "grouped_moe_trellis_i8",
     "grouped_moe_trellis_i8_ref",
