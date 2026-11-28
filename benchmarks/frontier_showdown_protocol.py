@@ -2150,10 +2150,40 @@ class MergedShowdownReport:
         }
 
 
+EXTERNAL_REF_EVIDENCE_TAGS = frozenset(
+    {
+        "PUBLISHED REF",
+        "PUBLISHED",
+        "CITED",
+        "UNVERIFIED_CITED",
+        "EXTERNAL",
+        "EXTERNAL REF",
+    }
+)
+
+MICROBENCHMARK_ONLY_MODELS = frozenset({"DeepSeek-V4.1-Flash"})
+
+
+def _is_external_reference(evidence_tag: str, status: str) -> bool:
+    tag_u = str(evidence_tag or "").strip().upper()
+    st_l = str(status or "").strip().lower()
+    if st_l in ("cited", "published", "external_ref"):
+        return True
+    if tag_u in EXTERNAL_REF_EVIDENCE_TAGS:
+        return True
+    if "PUBLISHED" in tag_u or "CITED" in tag_u:
+        return True
+    return False
+
+
+def _is_kernel_microbenchmark_cell(cell: ShowdownCell) -> bool:
+    return cell.model in MICROBENCHMARK_ONLY_MODELS
+
+
 def _evidence_priority(tag: str, status: str) -> int:
-    if tag == "MEASURED" and status != "pending":
+    if tag == "MEASURED" and status != "pending" and not _is_external_reference(tag, status):
         return 3
-    if tag == "PUBLISHED REF":
+    if _is_external_reference(tag, status):
         return 2
     if status != "pending":
         return 1
@@ -2332,17 +2362,34 @@ def _status_value(cell_status: str, formatted_num: str) -> str:
 
 
 def render_all_scoreboards(report: MergedShowdownReport) -> str:
-    """Compile plain-ASCII Markdown scoreboards for all 5 showdown sections plus quarantine audit."""
+    """Compile plain-ASCII Markdown scoreboards with strict separation of microbenchmarks and external refs."""
     parts: list[str] = [
         f"# Frontier Showdown #2 Scoreboards (Protocol v{report.protocol_version})",
         "",
-        "Evidence tags: `[MEASURED]` = run on our target GPU/CPU, `[PUBLISHED REF]` = Stage 1 scout published reference, `[PENDING]` = scheduled cell not yet executed.",
-        "Zero fabricated numbers: unmeasured entries print `pending`. Lossy or gate-failing entries are quarantined at the bottom.",
+        "Evidence tags: `[MEASURED]` = run on our target GPU/CPU, `[PENDING]` = scheduled cell not yet executed, `[PUBLISHED REF]` / `[CITED]` / `[PUBLISHED]` / `[UNVERIFIED_CITED]` = external separate-host reference (isolated below).",
+        "Zero fabricated numbers: unmeasured entries print `pending`. DeepSeek-V4.1-Flash kernel microbenchmarks are isolated in Section 4B, external references are isolated in Published External References (Separate Host), and lossy or gate-failing entries are quarantined at the bottom.",
         "",
     ]
 
-    # Section 1A
-    sec_1a = [c for c in report.single_cells if c.section == "1A"]
+    local_single = [
+        c for c in report.single_cells if not _is_external_reference(c.evidence_tag, c.status)
+    ]
+    external_single = [
+        c for c in report.single_cells if _is_external_reference(c.evidence_tag, c.status)
+    ]
+    local_batched = [
+        b for b in report.batched_cells if not _is_external_reference(b.evidence_tag, b.status)
+    ]
+    external_batched = [
+        b for b in report.batched_cells if _is_external_reference(b.evidence_tag, b.status)
+    ]
+
+    # Section 1A (same-machine full-model rows only)
+    sec_1a = [
+        c
+        for c in local_single
+        if c.section == "1A" and not _is_kernel_microbenchmark_cell(c)
+    ]
     rows_1a = [
         [
             c.model,
@@ -2370,8 +2417,12 @@ def render_all_scoreboards(report: MergedShowdownReport) -> str:
         ]
     )
 
-    # Section 1B
-    sec_1b = [c for c in report.single_cells if c.section == "1B"]
+    # Section 1B (same-machine full-model rows only)
+    sec_1b = [
+        c
+        for c in local_single
+        if c.section == "1B" and not _is_kernel_microbenchmark_cell(c)
+    ]
     rows_1b = [
         [
             c.model,
@@ -2414,7 +2465,8 @@ def render_all_scoreboards(report: MergedShowdownReport) -> str:
         ]
     )
 
-    # Section 2 (Batched)
+    # Section 2 (Batched, same-machine full-model rows only)
+    sec_2 = [b for b in local_batched if b.model not in MICROBENCHMARK_ONLY_MODELS]
     rows_2 = [
         [
             b.model,
@@ -2435,7 +2487,7 @@ def render_all_scoreboards(report: MergedShowdownReport) -> str:
             f"[{b.evidence_tag}]",
             b.status,
         ]
-        for b in report.batched_cells
+        for b in sec_2
     ]
     parts.extend(
         [
@@ -2467,8 +2519,12 @@ def render_all_scoreboards(report: MergedShowdownReport) -> str:
         ]
     )
 
-    # Section 3 (Strictly-Lossless Hybrid Offload)
-    sec_3 = [c for c in report.single_cells if c.section == "3"]
+    # Section 3 (Strictly-Lossless Hybrid Offload, same-machine full-model rows only)
+    sec_3 = [
+        c
+        for c in local_single
+        if c.section == "3" and not _is_kernel_microbenchmark_cell(c)
+    ]
     rows_3 = [
         [
             c.model,
@@ -2476,6 +2532,7 @@ def render_all_scoreboards(report: MergedShowdownReport) -> str:
             c.engine,
             c.variant,
             c.spec_method,
+            str(c.context_depth),
             _status_value(c.status, _fmt_num(c.decode_tok_s, 1)),
             _fmt_num(c.peak_vram_gb, 1, pending_if_none=False),
             _fmt_num(c.host_ram_gb, 1, pending_if_none=False),
@@ -2500,6 +2557,7 @@ def render_all_scoreboards(report: MergedShowdownReport) -> str:
                     "Engine",
                     "Variant",
                     "Spec",
+                    "Depth",
                     "Decode tok/s",
                     "VRAM GB",
                     "RAM GB",
@@ -2515,9 +2573,13 @@ def render_all_scoreboards(report: MergedShowdownReport) -> str:
         ]
     )
 
-    # Section 4 (Pure-CPU DDR5 & DeepSeek-V4.1 Primitives)
-    sec_4 = [c for c in report.single_cells if c.section == "4"]
-    rows_4 = [
+    # Section 4A (Pure-CPU DDR5 Full-Model Decode) and Section 4B (Kernel Microbenchmarks)
+    sec_4a = [
+        c
+        for c in local_single
+        if c.section == "4" and not _is_kernel_microbenchmark_cell(c)
+    ]
+    rows_4a = [
         [
             c.model,
             c.hw_tier,
@@ -2530,19 +2592,123 @@ def render_all_scoreboards(report: MergedShowdownReport) -> str:
             c.status,
             c.notes or "-",
         ]
-        for c in sec_4
+        for c in sec_4a
+    ]
+    sec_4b = [c for c in local_single if _is_kernel_microbenchmark_cell(c)]
+    rows_4b = [
+        [
+            c.model,
+            c.hw_tier,
+            c.engine,
+            c.variant,
+            str(c.context_depth),
+            _status_value(c.status, _fmt_num(c.decode_tok_s, 1)),
+            f"[{c.evidence_tag}]",
+            c.status,
+            c.notes or "-",
+        ]
+        for c in sec_4b
     ]
     parts.extend(
         [
-            "## Section 4: Pure-CPU DDR5 Decode and DeepSeek-V4.1 Primitives",
+            "## Section 4: Pure-CPU DDR5 Decode and Kernel Microbenchmarks",
+            "",
+            "### Section 4A: Pure-CPU DDR5 Full-Model Decode",
             "",
             _fmt_table(
                 ["Model", "HW Tier", "Engine", "Variant", "Spec", "Depth", "Decode tok/s", "Tag", "Status", "Notes"],
-                rows_4,
+                rows_4a,
+            ),
+            "",
+            "### Section 4B: Kernel Microbenchmarks (No Public Weights)",
+            "",
+            "Synthetic primitive kernel microbenchmarks only (no public full-model weights; never comparable to end-to-end tok/s).",
+            "",
+            _fmt_table(
+                ["Model", "HW Tier", "Engine", "Primitive Variant", "Depth", "Kernel Metric", "Tag", "Status", "Notes"],
+                rows_4b,
             ),
             "",
         ]
     )
+
+    # Published External References (Separate Host)
+    ext_rows: list[list[str]] = []
+    for c in external_single:
+        cfg_desc = f"d={c.context_depth}"
+        if c.spec_method and c.spec_method != "none":
+            cfg_desc = f"{cfg_desc}, {c.spec_method} (M={c.spec_width})"
+        if c.temperature != 0.0:
+            cfg_desc = f"{cfg_desc}, T={c.temperature:.1f}"
+        ext_rows.append(
+            [
+                c.section,
+                c.model,
+                c.hw_tier,
+                c.engine,
+                c.variant,
+                cfg_desc,
+                _status_value(c.status, _fmt_num(c.decode_tok_s, 1)),
+                f"[{c.evidence_tag}]",
+                c.status,
+                c.notes or "-",
+            ]
+        )
+    for b in external_batched:
+        cfg_desc = f"B={b.batch_size}, ctx={b.context_len}"
+        if b.spec_method and b.spec_method != "none":
+            cfg_desc = f"{cfg_desc}, {b.spec_method} (M={b.spec_width})"
+        if b.temperature != 0.0:
+            cfg_desc = f"{cfg_desc}, T={b.temperature:.1f}"
+        wall_s = _fmt_num(b.wall_clock_total_tok_s, 1)
+        if b.summed_stream_tok_s is not None:
+            metric_s = f"{wall_s} wall / {_fmt_num(b.summed_stream_tok_s, 1)} summed"
+        else:
+            metric_s = f"{wall_s} wall"
+        ext_rows.append(
+            [
+                "2",
+                b.model,
+                b.hw_tier,
+                b.engine,
+                b.variant,
+                cfg_desc,
+                _status_value(b.status, metric_s),
+                f"[{b.evidence_tag}]",
+                b.status,
+                b.notes or "-",
+            ]
+        )
+
+    parts.extend(
+        [
+            "## Published External References (Separate Host)",
+            "",
+            "External, cited, and published competitor figures measured on separate hosts. Never mixed into same-machine `[MEASURED]` tables above.",
+            "",
+        ]
+    )
+    if ext_rows:
+        parts.append(
+            _fmt_table(
+                [
+                    "Section",
+                    "Model",
+                    "HW Tier",
+                    "Engine",
+                    "Variant",
+                    "Config",
+                    "Reported tok/s",
+                    "Tag",
+                    "Status",
+                    "Notes",
+                ],
+                ext_rows,
+            )
+        )
+    else:
+        parts.append("No external or cited reference entries included in this report.")
+    parts.append("")
 
     # Quarantine Table
     q_rows: list[list[str]] = []

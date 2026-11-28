@@ -2041,9 +2041,9 @@ def _run_section_3_cell(
         nvme_bytes_delta = max(0, int(reader.bytes_read) - nvme_bytes_before)
         ssd_read_mb_per_tok = (float(nvme_bytes_delta) / 1e6) / float(max(1, measured_tokens_total))
 
+        vram_slots_used = int(sum(store.stats()["vram_resident_counts"]))
         vram_gb = _cuda_peak_vram_gb(device)
         if vram_gb is None:
-            vram_slots_used = sum(store.stats()["vram_resident_counts"])
             slot_b = store.estimate_expert_slot_bytes()
             vram_gb = float(vram_slots_used * slot_b) / 1e9
 
@@ -2067,6 +2067,8 @@ def _run_section_3_cell(
         )
         cell.telemetry = {
             "synthetic": synthetic,
+            "context_depth": depth,
+            "hot_expert_vram_slots": vram_slots_used,
             "vram_budget_gb": vram_budget_gb,
             "ram_budget_gb": ram_budget_gb,
             "hot_routes": hot_delta,
@@ -2094,11 +2096,95 @@ def _run_section_3_cell(
         engram_off.close()
 
 
+DEFAULT_OFFLOAD_DEPTHS = "128,4096"
+
+
+def _parse_offload_depths(raw: str) -> tuple[int, ...]:
+    depths: list[int] = []
+    for tok in str(raw).split(","):
+        part = tok.strip()
+        if not part:
+            continue
+        val = int(part)
+        if val <= 0:
+            raise ValueError(f"--offload-depths values must be positive integers, got {val}")
+        if val not in depths:
+            depths.append(val)
+    if not depths:
+        raise ValueError("--offload-depths must specify at least one positive integer depth")
+    return tuple(depths)
+
+
+def _expand_manifest_section3_cells(
+    single_cells: list[ShowdownCell],
+    offload_depths: Sequence[int],
+    *,
+    explicit_offload_depths: bool,
+    mode: str,
+    variant: str,
+    protocol_hw_tier: str,
+) -> list[ShowdownCell]:
+    """Preserve manifest Section 3 cells by default; expand/filter cleanly when --offload-depths is explicit."""
+    if not explicit_offload_depths:
+        return list(single_cells)
+
+    non_sec3 = [c for c in single_cells if c.section != "3"]
+    sec3 = [c for c in single_cells if c.section == "3"]
+    if not sec3:
+        synth_sec3, _ = _build_standalone_cells(
+            {"3"}, mode, variant, protocol_hw_tier, offload_depths=offload_depths
+        )
+        return non_sec3 + synth_sec3
+
+    req_depths = tuple(int(d) for d in offload_depths)
+    req_set = set(req_depths)
+    existing_ids: set[str] = {c.cell_id for c in non_sec3}
+    kept_sec3: list[ShowdownCell] = []
+    present_keys: set[tuple[str, str, int, str, int]] = set()
+    templates: list[ShowdownCell] = []
+    seen_templates: set[tuple[str, str, int, str]] = set()
+
+    for c in sec3:
+        tmpl_key = (c.variant, c.spec_method, int(c.spec_width), c.workload)
+        if tmpl_key not in seen_templates:
+            seen_templates.add(tmpl_key)
+            templates.append(c)
+        if int(c.context_depth) in req_set:
+            kept_sec3.append(c)
+            existing_ids.add(c.cell_id)
+            present_keys.add((*tmpl_key, int(c.context_depth)))
+
+    for d in req_depths:
+        for tmpl in templates:
+            tmpl_key = (tmpl.variant, tmpl.spec_method, int(tmpl.spec_width), tmpl.workload)
+            full_key = (*tmpl_key, d)
+            if full_key in present_keys:
+                continue
+            cloned = ShowdownCell.from_dict(tmpl.to_dict())
+            cloned.context_depth = d
+            base_id = tmpl.cell_id
+            cand_id = base_id if (d == int(tmpl.context_depth) and base_id not in existing_ids) else f"{base_id}_d{d}"
+            while cand_id in existing_ids:
+                cand_id = f"{cand_id}_x"
+            cloned.cell_id = cand_id
+            cloned.evidence_tag = "PENDING"
+            cloned.status = "pending"
+            if d >= 4096:
+                extra_note = f"R4KV hot-expert VRAM preservation check at d={d}"
+                cloned.notes = f"{cloned.notes}; {extra_note}" if cloned.notes else extra_note
+            kept_sec3.append(cloned)
+            existing_ids.add(cand_id)
+            present_keys.add(full_key)
+
+    return non_sec3 + kept_sec3
+
+
 def _build_standalone_cells(
     sections: set[str],
     mode: str,
     variant: str,
     protocol_hw_tier: str,
+    offload_depths: Sequence[int] = (128, 4096),
 ) -> tuple[list[ShowdownCell], list[BatchedCell]]:
     single: list[ShowdownCell] = []
     batched: list[BatchedCell] = []
@@ -2166,38 +2252,48 @@ def _build_standalone_cells(
                 )
 
     if "3" in sections:
-        single.append(
-            ShowdownCell(
-                cell_id=f"{prefix}_3_{variant}_m1",
-                section="3",
-                model=MODEL_CANONICAL_NAME,
-                engine="MATE",
-                variant=f"{variant}-3tier-Doorbell-NGQ2",
-                hw_tier=protocol_hw_tier,
-                context_depth=128,
-                batch_size=1,
-                temperature=0.0,
-                workload="chat",
-                spec_method="none",
-                spec_width=1,
+        for d_raw in offload_depths:
+            d = int(d_raw)
+            d_suffix = "" if d == 128 else f"_d{d}"
+            note = (
+                "R4KV leaves hot-expert VRAM intact at 4K context"
+                if d >= 4096
+                else ""
             )
-        )
-        single.append(
-            ShowdownCell(
-                cell_id=f"{prefix}_3_{variant}_mtp",
-                section="3",
-                model=MODEL_CANONICAL_NAME,
-                engine="MATE",
-                variant=f"{variant}-3tier-Doorbell-NGQ2",
-                hw_tier=protocol_hw_tier,
-                context_depth=128,
-                batch_size=1,
-                temperature=0.0,
-                workload="code",
-                spec_method="MTP+Suffix",
-                spec_width=4,
+            single.append(
+                ShowdownCell(
+                    cell_id=f"{prefix}_3_{variant}{d_suffix}_m1",
+                    section="3",
+                    model=MODEL_CANONICAL_NAME,
+                    engine="MATE",
+                    variant=f"{variant}-3tier-Doorbell-NGQ2",
+                    hw_tier=protocol_hw_tier,
+                    context_depth=d,
+                    batch_size=1,
+                    temperature=0.0,
+                    workload="chat",
+                    spec_method="none",
+                    spec_width=1,
+                    notes=note,
+                )
             )
-        )
+            single.append(
+                ShowdownCell(
+                    cell_id=f"{prefix}_3_{variant}{d_suffix}_mtp",
+                    section="3",
+                    model=MODEL_CANONICAL_NAME,
+                    engine="MATE",
+                    variant=f"{variant}-3tier-Doorbell-NGQ2",
+                    hw_tier=protocol_hw_tier,
+                    context_depth=d,
+                    batch_size=1,
+                    temperature=0.0,
+                    workload="code",
+                    spec_method="MTP+Suffix",
+                    spec_width=4,
+                    notes=note,
+                )
+            )
 
     return single, batched
 
@@ -3319,6 +3415,29 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default="1A,1B,2,3",
         help="Comma-separated showdown sections to run (subset of 1A,1B,2,3)",
     )
+
+    class _TrackExplicitAction(argparse.Action):
+        def __call__(
+            self,
+            _parser: argparse.ArgumentParser,
+            namespace: argparse.Namespace,
+            values: Any,
+            option_string: str | None = None,
+        ) -> None:
+            del option_string
+            setattr(namespace, self.dest, values)
+            setattr(namespace, f"_{self.dest}_explicit", True)
+
+    parser.add_argument(
+        "--offload-depths",
+        default=DEFAULT_OFFLOAD_DEPTHS,
+        action=_TrackExplicitAction,
+        help=(
+            "Comma-separated context depths for Section 3 3-tier offload cells "
+            "(default: 128,4096; when --lane-manifest is used, explicit --offload-depths "
+            "expands/filters Section 3 cells while omitting it preserves manifest cells as-is)"
+        ),
+    )
     parser.add_argument(
         "--synthetic",
         action="store_true",
@@ -3343,6 +3462,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     unknown = sections - valid_sections
     if unknown:
         raise ValueError(f"unsupported sections {sorted(unknown)}; expected subset of {sorted(valid_sections)}")
+    offload_depths = _parse_offload_depths(args.offload_depths)
+    explicit_offload_depths = bool(getattr(args, "_offload_depths_explicit", False))
 
     requested_hw = args.hw_tier
     if requested_hw is None:
@@ -3377,6 +3498,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             for c in manifest.cells
             if c.model == MODEL_CANONICAL_NAME and c.engine == "MATE" and c.section in sections
         ]
+        if "3" in sections:
+            single_cells = _expand_manifest_section3_cells(
+                single_cells,
+                offload_depths,
+                explicit_offload_depths=explicit_offload_depths,
+                mode=args.mode,
+                variant=args.variant,
+                protocol_hw_tier=protocol_hw,
+            )
         batched_cells = (
             [
                 b
@@ -3389,7 +3519,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         lane_id = f"qwen38_flash_next_{args.mode}_{args.variant}_{requested_hw}"
         single_cells, batched_cells = _build_standalone_cells(
-            sections, args.mode, args.variant, protocol_hw
+            sections,
+            args.mode,
+            args.variant,
+            protocol_hw,
+            offload_depths=offload_depths,
         )
 
     out_json = (
@@ -3555,6 +3689,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "protocol_hw_tier": protocol_hw,
             "device": str(device),
             "synthetic": bool(args.synthetic),
+            "offload_depths": list(offload_depths),
             "completed_cells": completed,
             "skipped_cells": skipped,
             "budget": budget_info,
