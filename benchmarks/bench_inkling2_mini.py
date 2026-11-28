@@ -2971,31 +2971,10 @@ class InklingRaggedBatchBackend:
             )
             residual = hidden
 
-            if y_q is not None:
-                assert y_k is not None and y_v is not None
-                assert spec.q_proj is not None and spec.k_proj is not None
-                h_q = spec.input_layernorm(y_q)
-                h_k = spec.input_layernorm(y_k)
-                h_v = spec.input_layernorm(y_v)
-                q_lin = spec.q_proj(h_q)
-                k_lin = spec.k_proj(h_k)
-                v_lin = spec.v_proj(h_v) if spec.v_proj is not None else None
-                h_aux = h_q
-            else:
-                h_norm = spec.input_layernorm(hidden)
-                if spec.qkv_fused is not None and spec.qkv_fused.shared_signs:
-                    outs = spec.qkv_fused(h_norm)
-                    if spec.k_eq_v:
-                        q_lin, k_lin = outs
-                        v_lin = None
-                    else:
-                        q_lin, k_lin, v_lin = outs
-                else:
-                    assert spec.q_proj is not None and spec.k_proj is not None
-                    q_lin = spec.q_proj(h_norm)
-                    k_lin = spec.k_proj(h_norm)
-                    v_lin = spec.v_proj(h_norm) if spec.v_proj is not None else None
-                h_aux = h_norm
+            h_norm = spec.input_layernorm(hidden) if y_q is None else None
+            q_lin, k_lin, v_lin, attn_gate_lin, q_rel_lin, h_aux = r._run_inkling_in_proj(
+                spec, h_norm, y_q, y_k, y_v
+            )
 
             ag_b: torch.Tensor | None = None
             if spec.has_attn_gate:
@@ -3005,7 +2984,9 @@ class InklingRaggedBatchBackend:
                 ag_b = ag_4d[0].unsqueeze(2).contiguous()
             else:
                 q_lin = q_lin.view(1, b_sz, spec.num_heads, spec.head_dim)
-                if spec.attn_gate_proj is not None:
+                if attn_gate_lin is not None:
+                    ag_b = attn_gate_lin.view(b_sz, spec.num_heads, 1, spec.head_dim)
+                elif spec.attn_gate_proj is not None:
                     ag_b = spec.attn_gate_proj(h_aux).view(b_sz, spec.num_heads, 1, spec.head_dim)
 
             k_raw = k_lin.view(1, b_sz, spec.num_kv_heads, spec.head_dim)
@@ -3016,11 +2997,12 @@ class InklingRaggedBatchBackend:
             q_b = q_normed[0].unsqueeze(2).contiguous()
             k_b = k_normed[0].unsqueeze(2).contiguous()
             v_b = v_raw[0].unsqueeze(2).contiguous()
-            q_rel_b = (
-                spec.q_rel_proj(h_aux).view(b_sz, spec.num_heads, 1, -1).contiguous()
-                if spec.q_rel_proj is not None
-                else None
-            )
+            if q_rel_lin is not None:
+                q_rel_b = q_rel_lin.view(b_sz, spec.num_heads, 1, -1).contiguous()
+            elif spec.q_rel_proj is not None:
+                q_rel_b = spec.q_rel_proj(h_aux).view(b_sz, spec.num_heads, 1, -1).contiguous()
+            else:
+                q_rel_b = None
 
             conv_key = (spec.layer_idx, loop_iter)
             conv_residual = bool(spec.dyn_conv4_residual)
@@ -3031,12 +3013,6 @@ class InklingRaggedBatchBackend:
             ):
                 k_rpos_slab = self._dyn_k_pos_slabs[conv_key]
                 k_hist_slab = self._dyn_k_hist_slabs.get(conv_key)
-                if k_hist_slab is not None:
-                    if is_contiguous_prefix:
-                        assert hist_idx_exp is not None
-                        k_hist_slab[:b_sz].scatter_(2, hist_idx_exp, k_b.to(k_hist_slab.dtype))
-                    else:
-                        k_hist_slab[slab_idx_t, :, hist_pos, :] = k_b[:, :, 0, :].to(k_hist_slab.dtype)
                 k_taps_b = (
                     spec.dyn_conv4_k_proj(h_aux).view(b_sz, spec.num_kv_heads, 1, 4)
                     if spec.dyn_conv4_k_proj is not None
@@ -3053,8 +3029,15 @@ class InklingRaggedBatchBackend:
                         bias=spec.dyn_conv4_k_bias,
                         update_ring=True,
                         advance_ring_pos=True,
+                        hist=k_hist_slab[:b_sz] if k_hist_slab is not None else None,
                     )
                 else:
+                    if k_hist_slab is not None:
+                        if is_contiguous_prefix:
+                            assert hist_idx_exp is not None
+                            k_hist_slab[:b_sz].scatter_(2, hist_idx_exp, k_b.to(k_hist_slab.dtype))
+                        else:
+                            k_hist_slab[slab_idx_t, :, hist_pos, :] = k_b[:, :, 0, :].to(k_hist_slab.dtype)
                     k_b = _batched_dyn_conv4_indexed(
                         k_b,
                         k_ring_slab,
@@ -3071,12 +3054,6 @@ class InklingRaggedBatchBackend:
             ):
                 v_rpos_slab = self._dyn_v_pos_slabs[conv_key]
                 v_hist_slab = self._dyn_v_hist_slabs.get(conv_key)
-                if v_hist_slab is not None:
-                    if is_contiguous_prefix:
-                        assert hist_idx_exp is not None
-                        v_hist_slab[:b_sz].scatter_(2, hist_idx_exp, v_b.to(v_hist_slab.dtype))
-                    else:
-                        v_hist_slab[slab_idx_t, :, hist_pos, :] = v_b[:, :, 0, :].to(v_hist_slab.dtype)
                 v_taps_b = (
                     spec.dyn_conv4_v_proj(h_aux).view(b_sz, spec.num_kv_heads, 1, 4)
                     if spec.dyn_conv4_v_proj is not None
@@ -3093,8 +3070,15 @@ class InklingRaggedBatchBackend:
                         bias=spec.dyn_conv4_v_bias,
                         update_ring=True,
                         advance_ring_pos=True,
+                        hist=v_hist_slab[:b_sz] if v_hist_slab is not None else None,
                     )
                 else:
+                    if v_hist_slab is not None:
+                        if is_contiguous_prefix:
+                            assert hist_idx_exp is not None
+                            v_hist_slab[:b_sz].scatter_(2, hist_idx_exp, v_b.to(v_hist_slab.dtype))
+                        else:
+                            v_hist_slab[slab_idx_t, :, hist_pos, :] = v_b[:, :, 0, :].to(v_hist_slab.dtype)
                     v_b = _batched_dyn_conv4_indexed(
                         v_b,
                         v_ring_slab,
@@ -4801,7 +4785,7 @@ def _run_section_2_cell(
             eff_ctx = ctx
             max_new = 256 if ctx <= 1024 else 512
             prompt_cap = max(64, ctx - max_new)
-            prefill_chunk = 256
+            prefill_chunk = 512
             n_warm = warmup
             n_trials = trials
 
@@ -4816,7 +4800,7 @@ def _run_section_2_cell(
             for i, p in enumerate(wl.prompts)
         ]
         prompt_digest = wl.prompt_digest
-        step_token_budget = max(256, bsz * 8)
+        step_token_budget = max(2048, bsz * 64) if not synthetic else max(256, bsz * 8)
 
     runner: HybridFastDecodeRunner | None = None
     ragged: InklingRaggedBatchBackend | None = None
@@ -4851,7 +4835,7 @@ def _run_section_2_cell(
         )
 
         sec2_draft_fn: Any = None
-        if mtp_drafter is not None:
+        if mtp_drafter is not None and bsz <= 4:
             from mate.server import propose_suffix_draft
 
             draft_rng = torch.Generator().manual_seed(seed + 701)
@@ -4886,6 +4870,9 @@ def _run_section_2_cell(
 
             sec2_draft_fn = _mtp_draft_fn
 
+        # At B>=8, uniform CUDA-graphed batched decode avoids per-slot ragged fallback.
+        use_sec2_spec = bool(bsz <= 4 and sec2_draft_fn is not None)
+
         def _execute_batch_once(trial_tag: str) -> tuple[dict[str, float], dict[str, Any], float]:
             assert ragged is not None
             ragged.reset_slots()
@@ -4897,7 +4884,7 @@ def _run_section_2_cell(
                 max_batch_size=bsz,
                 prefill_chunk_size=prefill_chunk,
                 max_tokens_per_step=step_token_budget,
-                enable_speculation=True,
+                enable_speculation=use_sec2_spec,
                 confidence_threshold=0.55,
                 min_spec_width=1,
                 telemetry=tel,
