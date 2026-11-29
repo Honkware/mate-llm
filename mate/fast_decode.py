@@ -329,6 +329,138 @@ def _propagate_fused_sibling_metadata(
     return True
 
 
+from .double_hadamard import DoubleHadamardTrellisLinear, signed_fwht as _dh_signed_fwht
+
+_TRELLIS_LIKE = (TrellisLinear, DoubleHadamardTrellisLinear)
+
+
+class _FusedDoubleHadamardProjection(nn.Module):
+    """Fused sibling DoubleHadamardTrellisLinear (e.g. QKV or Gate+Up): 1 GEMV + 1 inverse FWHT."""
+
+    def __init__(
+        self,
+        inner_fused: FusedTrellisProjection,
+        signs_out: torch.Tensor,
+        subspace_dim_out: int,
+        splits: tuple[int, ...],
+        biases: tuple[torch.Tensor | None, ...],
+    ) -> None:
+        super().__init__()
+        self.inner_fused = inner_fused
+        self.register_buffer("signs_out", signs_out.contiguous())
+        self.subspace_dim_out = int(subspace_dim_out)
+        self._splits = splits
+        self._biases = biases
+
+    @property
+    def fused_linear(self) -> TrellisLinear | None:
+        return self.inner_fused.fused_linear
+
+    @property
+    def shared_signs(self) -> bool:
+        return self.inner_fused.shared_signs
+
+    @property
+    def has_contiguous_packed(self) -> bool:
+        return self.inner_fused.has_contiguous_packed and all(b is None for b in self._biases)
+
+    @property
+    def signs_in(self) -> torch.Tensor:
+        return self.inner_fused.signs_in
+
+    @property
+    def padded_in(self) -> int:
+        return self.inner_fused.padded_in
+
+    @property
+    def subspace_dim(self) -> int:
+        return self.inner_fused.subspace_dim
+
+    def uses_dp4a_i8(self, out_dtype: torch.dtype) -> bool:
+        return self.inner_fused.uses_dp4a_i8(out_dtype)
+
+    def _finish_packed(self, z: torch.Tensor) -> torch.Tensor:
+        if z.is_cuda and cuda_ext.is_available() and self.subspace_dim_out in (64, 128):
+            y = cuda_ext.signed_fwht(z, self.signs_out, self.subspace_dim_out, inverse=True)
+            return y if y.dtype == z.dtype else y.to(z.dtype)
+        y = _dh_signed_fwht(z, self.signs_out, self.subspace_dim_out, inverse=True)
+        return y if y.dtype == z.dtype else y.to(z.dtype)
+
+    def _split_and_bias(self, y: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        parts = list(torch.split(y, self._splits, dim=-1))
+        for i, b in enumerate(self._biases):
+            if b is not None:
+                parts[i] = parts[i] + b.to(parts[i].dtype)
+        return tuple(parts)
+
+    def forward_packed_from_rotated_i8(
+        self,
+        x_i8: torch.Tensor,
+        x_scales: torch.Tensor,
+        out_dtype: torch.dtype,
+        x_bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        z = _forward_from_rotated_i8_with_bias(
+            self.inner_fused, x_i8, x_scales, out_dtype=out_dtype, x_bias=x_bias, packed=True
+        )
+        return self._finish_packed(z)
+
+    def forward_from_rotated_i8(
+        self,
+        x_i8: torch.Tensor,
+        x_scales: torch.Tensor,
+        out_dtype: torch.dtype,
+        x_bias: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, ...]:
+        y = self.forward_packed_from_rotated_i8(x_i8, x_scales, out_dtype=out_dtype, x_bias=x_bias)
+        return self._split_and_bias(y)
+
+    def forward_packed_from_rotated(
+        self,
+        x_rot: torch.Tensor,
+        out_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        z = self.inner_fused.forward_packed_from_rotated(x_rot, out_dtype=out_dtype)
+        return self._finish_packed(z)
+
+    def forward_from_rotated(
+        self,
+        x_rot: torch.Tensor,
+        out_dtype: torch.dtype | None = None,
+    ) -> tuple[torch.Tensor, ...]:
+        y = self.forward_packed_from_rotated(x_rot, out_dtype=out_dtype)
+        return self._split_and_bias(y)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        zs = self.inner_fused(x)
+        z_cat = torch.cat(zs, dim=-1)
+        return self._split_and_bias(self._finish_packed(z_cat))
+
+
+def _try_fuse_siblings(siblings: Sequence[nn.Module]) -> Any:
+    if FusedTrellisProjection.can_fuse(siblings, require_shared_signs=True):
+        cand = FusedTrellisProjection.from_trellis_linears(siblings)
+        if _propagate_fused_sibling_metadata(cand, siblings):
+            return cand
+    if all(isinstance(m, DoubleHadamardTrellisLinear) for m in siblings):
+        dhs = [m for m in siblings if isinstance(m, DoubleHadamardTrellisLinear)]
+        b_out = dhs[0].subspace_dim_out
+        if all(
+            m.subspace_dim_out == b_out and (m.out_features % b_out == 0)
+            for m in dhs
+        ):
+            inners = [m.inner for m in dhs]
+            if FusedTrellisProjection.can_fuse(inners, require_shared_signs=True):
+                cand = FusedTrellisProjection.from_trellis_linears(inners)
+                if _propagate_fused_sibling_metadata(cand, inners) and cand.has_contiguous_packed:
+                    dev = cand.fused_linear.packed.device if cand.fused_linear is not None else dhs[0].signs_out.device
+                    signs_out = torch.cat([m.signs_out.to(device=dev) for m in dhs], dim=0)
+                    splits = tuple(int(m.out_features) for m in dhs)
+                    biases = tuple(m.bias for m in dhs)
+                    return _FusedDoubleHadamardProjection(cand, signs_out, b_out, splits, biases)
+    return None
+
+
 @dataclass(slots=True)
 class _ExtractedLayer:
     input_layernorm: nn.Module
@@ -653,23 +785,15 @@ class FastDecodeRunner:
             post_ffn_norm = getattr(layer, "post_feedforward_layernorm", None)
             has_gemma_norms = callable(pre_ffn_norm) and callable(post_ffn_norm)
 
-            qkv_fused: FusedTrellisProjection | None = None
-            gate_up_fused: FusedTrellisProjection | None = None
+            qkv_fused: Any = None
+            gate_up_fused: Any = None
             if fuse_projections:
-                qkv_sibs = (attn.q_proj, attn.k_proj, attn.v_proj)
-                if FusedTrellisProjection.can_fuse(qkv_sibs, require_shared_signs=True):
-                    cand_qkv = FusedTrellisProjection.from_trellis_linears(qkv_sibs)
-                    if _propagate_fused_sibling_metadata(cand_qkv, qkv_sibs):
-                        qkv_fused = cand_qkv
-                gu_sibs = (mlp.gate_proj, mlp.up_proj)
-                if FusedTrellisProjection.can_fuse(gu_sibs, require_shared_signs=True):
-                    cand_gu = FusedTrellisProjection.from_trellis_linears(gu_sibs)
-                    if _propagate_fused_sibling_metadata(cand_gu, gu_sibs):
-                        gate_up_fused = cand_gu
+                qkv_fused = _try_fuse_siblings((attn.q_proj, attn.k_proj, attn.v_proj))
+                gate_up_fused = _try_fuse_siblings((mlp.gate_proj, mlp.up_proj))
 
             q_norm_mod = getattr(attn, "q_norm", None)
             k_norm_mod = getattr(attn, "k_norm", None)
-            o_is_trellis = isinstance(attn.o_proj, TrellisLinear)
+            o_is_trellis = isinstance(attn.o_proj, _TRELLIS_LIKE)
             o_already_rotated = bool(getattr(attn.o_proj, "input_already_rotated", False))
             skip_o_fwht = o_already_rotated
             if (
@@ -730,7 +854,7 @@ class FastDecodeRunner:
                     q_norm_params=_extract_rmsnorm_params(q_norm_mod),
                     k_norm_params=_extract_rmsnorm_params(k_norm_mod),
                     is_silu=_is_silu_activation(mlp.act_fn),
-                    down_is_trellis=isinstance(mlp.down_proj, TrellisLinear),
+                    down_is_trellis=isinstance(mlp.down_proj, _TRELLIS_LIKE),
                     o_is_trellis=o_is_trellis,
                     skip_o_fwht=skip_o_fwht,
                     qkv_input_already_rotated=qkv_input_already_rotated,
@@ -1252,7 +1376,7 @@ class FastDecodeRunner:
                 and layer.o_is_trellis
                 and layer.head_dim in (64, 128, 256, 512)
                 and self.kv_cache.padded_dim == layer.head_dim
-                and isinstance(layer.o_proj, TrellisLinear)
+                and isinstance(layer.o_proj, _TRELLIS_LIKE)
                 and layer.o_proj.padded_in == layer.num_heads * layer.head_dim
                 and layer.o_proj.signs_in.dtype == torch.int8
                 and (
@@ -1576,7 +1700,7 @@ class FastDecodeRunner:
                 pass
             elif has_bhsd_fwht and layer.o_is_trellis and not layer.skip_o_fwht:
                 o_lin = layer.o_proj
-                assert isinstance(o_lin, TrellisLinear)
+                assert isinstance(o_lin, _TRELLIS_LIKE)
                 if o_lin.uses_dp4a_i8(hidden.dtype):
                     o_i8, o_sc = cuda_ext.bhsd_to_fwht_i8(
                         attn_out,
@@ -1658,7 +1782,7 @@ class FastDecodeRunner:
                     and layer.gate_up_fused.has_contiguous_packed
                 ):
                     down_lin = layer.down_proj
-                    assert isinstance(down_lin, TrellisLinear)
+                    assert isinstance(down_lin, _TRELLIS_LIKE)
                     if use_gu_i8:
                         gate_up = _forward_from_rotated_i8_with_bias(
                             layer.gate_up_fused,
@@ -1710,7 +1834,7 @@ class FastDecodeRunner:
                             mlp_rot, out_dtype=hidden.dtype
                         )
                     down_lin = layer.down_proj
-                    assert isinstance(down_lin, TrellisLinear)
+                    assert isinstance(down_lin, _TRELLIS_LIKE)
                     down_rot = cuda_ext.swiglu_fwht(
                         gate_o,
                         up_o,
@@ -1751,7 +1875,7 @@ class FastDecodeRunner:
                     and not layer.down_input_already_rotated
                 ):
                     down_lin = layer.down_proj
-                    assert isinstance(down_lin, TrellisLinear)
+                    assert isinstance(down_lin, _TRELLIS_LIKE)
                     down_rot = cuda_ext.swiglu_fwht(
                         gate_o,
                         up_o,

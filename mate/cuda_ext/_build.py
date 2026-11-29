@@ -383,6 +383,10 @@ def get_cuda_ext() -> Any:
     if "MAX_JOBS" not in os.environ:
         env_jobs = os.environ.get("MATE_CUDA_MAX_JOBS", "").strip()
         os.environ["MAX_JOBS"] = env_jobs if env_jobs else str(_default_max_jobs())
+    if "-DMATE_ARCH_SM120A=1" in cuda_flags:
+        arch_env = os.environ.get("TORCH_CUDA_ARCH_LIST", "").strip()
+        if not arch_env or arch_env in ("12.0", "12.0+PTX"):
+            os.environ["TORCH_CUDA_ARCH_LIST"] = "12.0a"
     try:
         _EXT_MOD = load(
             name="mate_cuda_ext_native",

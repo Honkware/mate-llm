@@ -142,6 +142,7 @@ class DoubleHadamardTrellisLinear(nn.Module):
         subspace_dim_out: int | None = None,
         bias: torch.Tensor | None = None,
         compute_mode: str = "fp32",
+        input_already_rotated: bool = False,
     ):
         super().__init__()
         padded_out = qm.out_features
@@ -173,7 +174,12 @@ class DoubleHadamardTrellisLinear(nn.Module):
         self.role = qm.role
 
         # Inner TrellisLinear holds packed W_rot = U W_pad V^T and owns signs_in (V).
-        self.inner = TrellisLinear(qm, bias=None, compute_mode=compute_mode)
+        self.inner = TrellisLinear(
+            qm,
+            bias=None,
+            compute_mode=compute_mode,
+            input_already_rotated=input_already_rotated,
+        )
         self.register_buffer(
             "signs_out",
             signs_out.detach().to(device=qm.packed.device, dtype=torch.int8).contiguous(),
@@ -208,6 +214,12 @@ class DoubleHadamardTrellisLinear(nn.Module):
         subspace_dim_in: int | None = None,
         subspace_dim_out: int | None = None,
         compute_mode: str = "fp32",
+        dX_X: torch.Tensor | None = None,
+        gptaq_alpha: float = 0.25,
+        skip_input_rotation: bool = False,
+        jarq_iters: int = 1,
+        grad_w: torch.Tensor | None = None,
+        tr_alpha: float = 0.25,
     ) -> DoubleHadamardTrellisLinear:
         if weight.ndim != 2:
             raise ValueError(f"expected 2D weight tensor, got shape {tuple(weight.shape)}")
@@ -224,18 +236,35 @@ class DoubleHadamardTrellisLinear(nn.Module):
         signs_out_np = rng_out.choice(np.array([-1, 1], dtype=np.int8), size=padded_out)
         signs_out = torch.from_numpy(signs_out_np.copy())
 
-        # Pad rows to padded_out and apply left rotation U = H_{B_out} diag(s_out).
+        # Pad rows to padded_out and apply left rotation U = H_{B_out} diag(s_out) on weight device.
         # Column padding and right rotation V^T are applied once inside quantize_matrix.
-        w_f32 = weight.detach().to(device="cpu", dtype=torch.float32)
+        dev = weight.device
+        w_f32 = weight.detach().to(device=dev, dtype=torch.float32)
+        signs_out_dev = signs_out.to(device=dev)
         if padded_out > out_features:
             w_rowpad = torch.cat(
-                [w_f32, torch.zeros((padded_out - out_features, in_features), dtype=torch.float32)],
+                [w_f32, torch.zeros((padded_out - out_features, in_features), dtype=torch.float32, device=dev)],
                 dim=0,
             )
         else:
             w_rowpad = w_f32
 
-        w_left = _apply_left_hadamard(w_rowpad, signs_out, b_out, inverse=False)
+        w_left = _apply_left_hadamard(w_rowpad, signs_out_dev, b_out, inverse=False)
+        del w_rowpad, w_f32
+
+        g_left: torch.Tensor | None = None
+        if grad_w is not None:
+            g_f32 = grad_w.detach().to(device=dev, dtype=torch.float32)
+            if padded_out > out_features:
+                g_rowpad = torch.cat(
+                    [g_f32, torch.zeros((padded_out - out_features, in_features), dtype=torch.float32, device=dev)],
+                    dim=0,
+                )
+            else:
+                g_rowpad = g_f32
+            g_left = _apply_left_hadamard(g_rowpad, signs_out_dev, b_out, inverse=False)
+            del g_rowpad, g_f32
+
         qm = quantize_matrix(
             w_left,
             bits=bits,
@@ -247,6 +276,12 @@ class DoubleHadamardTrellisLinear(nn.Module):
             role=role,
             damp=damp,
             subspace_dim=b_in,
+            dX_X=dX_X,
+            gptaq_alpha=gptaq_alpha,
+            skip_input_rotation=skip_input_rotation,
+            jarq_iters=jarq_iters,
+            grad_w=g_left,
+            tr_alpha=tr_alpha,
         )
         return cls(
             qm=qm,
@@ -255,6 +290,7 @@ class DoubleHadamardTrellisLinear(nn.Module):
             subspace_dim_out=b_out,
             bias=bias,
             compute_mode=compute_mode,
+            input_already_rotated=skip_input_rotation,
         )
 
     @classmethod
@@ -272,6 +308,11 @@ class DoubleHadamardTrellisLinear(nn.Module):
         subspace_dim_in: int | None = None,
         subspace_dim_out: int | None = None,
         compute_mode: str = "fp32",
+        dX_X: torch.Tensor | None = None,
+        gptaq_alpha: float = 0.25,
+        jarq_iters: int = 1,
+        grad_w: torch.Tensor | None = None,
+        tr_alpha: float = 0.25,
     ) -> DoubleHadamardTrellisLinear:
         return cls.from_weight(
             linear.weight.data,
@@ -287,7 +328,61 @@ class DoubleHadamardTrellisLinear(nn.Module):
             subspace_dim_in=subspace_dim_in,
             subspace_dim_out=subspace_dim_out,
             compute_mode=compute_mode,
+            dX_X=dX_X,
+            gptaq_alpha=gptaq_alpha,
+            skip_input_rotation=bool(getattr(linear, "input_already_rotated", False)),
+            jarq_iters=jarq_iters,
+            grad_w=grad_w,
+            tr_alpha=tr_alpha,
         )
+
+    @property
+    def subspace_dim(self) -> int:
+        return self.inner.subspace_dim
+
+    @property
+    def input_already_rotated(self) -> bool:
+        return bool(getattr(self.inner, "input_already_rotated", False))
+
+    def uses_dp4a_i8(self, out_dtype: torch.dtype) -> bool:
+        return self.inner.uses_dp4a_i8(out_dtype)
+
+    def _apply_output_fwht(self, z: torch.Tensor) -> torch.Tensor:
+        if z.is_cuda and self.subspace_dim_out in (64, 128):
+            from . import cuda_ext
+            if cuda_ext.is_available():
+                y_pad = cuda_ext.signed_fwht(z, self.signs_out, self.subspace_dim_out, inverse=True)
+                if y_pad.dtype != z.dtype:
+                    y_pad = y_pad.to(z.dtype)
+                y = y_pad[..., : self.out_features]
+                if self.bias is not None:
+                    y = y + self.bias.to(y.dtype)
+                return y
+        y_pad = signed_fwht(z, self.signs_out, self.subspace_dim_out, inverse=True)
+        if y_pad.dtype != z.dtype:
+            y_pad = y_pad.to(z.dtype)
+        y = y_pad[..., : self.out_features]
+        if self.bias is not None:
+            y = y + self.bias.to(y.dtype)
+        return y
+
+    def forward_from_rotated_i8(
+        self,
+        x_i8: torch.Tensor,
+        x_scales: torch.Tensor,
+        out_dtype: torch.dtype,
+        x_bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        z = self.inner.forward_from_rotated_i8(x_i8, x_scales, out_dtype=out_dtype, x_bias=x_bias)
+        return self._apply_output_fwht(z)
+
+    def forward_from_rotated(
+        self,
+        x_rot: torch.Tensor,
+        out_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        z = self.inner.forward_from_rotated(x_rot, out_dtype=out_dtype)
+        return self._apply_output_fwht(z)
 
     def dequantize(self) -> torch.Tensor:
         """Reconstruct dense FP32 weight W_hat = (U^T W_rot_q V)[:out_features, :in_features]."""
@@ -307,7 +402,19 @@ class DoubleHadamardTrellisLinear(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         z = self.inner(x)
+        if z.is_cuda and not torch.is_grad_enabled():
+            from . import cuda_ext
+            if cuda_ext.is_available() and self.subspace_dim_out in (64, 128):
+                y_pad = cuda_ext.signed_fwht(z, self.signs_out, self.subspace_dim_out, inverse=True)
+                if y_pad.dtype != z.dtype:
+                    y_pad = y_pad.to(z.dtype)
+                y = y_pad[..., : self.out_features]
+                if self.bias is not None:
+                    y = y + self.bias.to(y.dtype)
+                return y
         y_pad = signed_fwht(z, self.signs_out, self.subspace_dim_out, inverse=True)
+        if y_pad.dtype != z.dtype:
+            y_pad = y_pad.to(z.dtype)
         y = y_pad[..., : self.out_features]
         if self.bias is not None:
             y = y + self.bias.to(y.dtype)
