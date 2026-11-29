@@ -677,6 +677,13 @@ class ScaleTunableTrellisLinear(nn.Module):
             )
         else:
             self.register_parameter("lut_f32", None)
+        if getattr(target, "svh", None) is not None:
+            self.svh: nn.Parameter | None = nn.Parameter(
+                target.svh.detach().to(dtype=torch.float32).clone(),
+                requires_grad=True,
+            )
+        else:
+            self.register_parameter("svh", None)
 
     @property
     def out_features(self) -> int:
@@ -706,6 +713,10 @@ class ScaleTunableTrellisLinear(nn.Module):
             t.subspace_dim,
             self.tune_lut,
         )
+        if self.svh is not None:
+            out = (out.to(torch.float32) * self.svh.to(device=out.device, dtype=torch.float32)).to(
+                out.dtype
+            )
         if self._is_double_hadamard:
             dh = self.base
             assert isinstance(dh, DoubleHadamardTrellisLinear)
@@ -720,13 +731,17 @@ class ScaleTunableTrellisLinear(nn.Module):
 
     @torch.no_grad()
     def sync_to_base(self) -> None:
-        """Write tuned tile_scales (and recomputed LUT buffers if tune_lut) back in-place."""
+        """Write tuned tile_scales (and svh / LUT buffers) back in-place."""
         t = self._target
         t.tile_scales.copy_(
             self.tile_scales.detach().to(
                 device=t.tile_scales.device, dtype=t.tile_scales.dtype
             )
         )
+        if self.svh is not None and getattr(t, "svh", None) is not None:
+            t.svh.copy_(
+                self.svh.detach().to(device=t.svh.device, dtype=t.svh.dtype)
+            )
         if self.tune_lut and self.lut_f32 is not None:
             lut_new = self.lut_f32.detach().to(
                 device=t.lut_f32.device, dtype=torch.float32

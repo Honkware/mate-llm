@@ -363,6 +363,7 @@ class TrellisLinear(nn.Module):
         compute_mode: str = "fp32",
         svh: torch.Tensor | None = None,
         input_already_rotated: bool = False,
+        subspace_dim: int | None = None,
     ) -> TrellisLinear:
         qm = quantize_matrix(
             linear.weight.data,
@@ -373,13 +374,15 @@ class TrellisLinear(nn.Module):
             beam_width=beam_width,
             seed=seed,
             role=role,
+            subspace_dim=subspace_dim,
+            svh=svh,
             skip_input_rotation=input_already_rotated,
         )
         return cls(
             qm,
             bias=linear.bias,
             compute_mode=compute_mode,
-            svh=svh,
+            svh=qm.svh if qm.svh is not None else svh,
             input_already_rotated=input_already_rotated,
         )
 
@@ -480,16 +483,20 @@ class TrellisLinear(nn.Module):
         x_i8: torch.Tensor,
         x_scales: torch.Tensor,
         out_dtype: torch.dtype,
+        x_bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run DP4A INT8 GEMV (M=1) or T2TC GEMM (M>1) directly from pre-quantized activations."""
         x2d = x_i8.reshape(-1, self.padded_in)
         m_rows = int(x2d.shape[0])
+        svh_fused = False
         if m_rows == 1:
             y = cuda_ext.trellis_gemv_v3_i8_preq(
                 x_i8, x_scales, self.packed, self.tile_scales, self.lut_f32,
                 self.out_features, self.padded_in, self.bits, self.trellis_depth,
                 self.a0, self.a1, self.subspace_dim, out_dtype=out_dtype,
+                x_bias=x_bias, svh=self.svh,
             )
+            svh_fused = self.svh is not None
         else:
             from ._trellis_dispatch import _DETERMINISTIC_GEMM, _USE_NVFP4_SM120A
 
@@ -507,7 +514,7 @@ class TrellisLinear(nn.Module):
                 deterministic=_DETERMINISTIC_GEMM,
             )
         out = y.reshape(*x_i8.shape[:-1], self.out_features)
-        if self.svh is not None:
+        if self.svh is not None and not svh_fused:
             out = (out.to(torch.float32) * self.svh.to(device=out.device, dtype=torch.float32)).to(
                 out.dtype
             )

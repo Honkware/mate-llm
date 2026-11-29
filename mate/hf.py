@@ -521,10 +521,17 @@ def _quantize_trellis_with_optional_gptaq(
     seed: int,
     role: str,
     compute_mode: str,
+    auto_svh: bool = False,
+    subspace_dim: int | None = None,
 ) -> TrellisLinear:
-    """Quantize an nn.Linear to TrellisLinear, forwarding dX_X when the backend accepts it."""
+    """Quantize an nn.Linear to TrellisLinear, forwarding dX_X, svh, and subspace_dim."""
     input_rotated = bool(getattr(lin, "input_already_rotated", False))
-    use_curv = bool(lin.weight.is_cuda)
+    svh_np = None
+    if auto_svh and lin.weight.shape[0] >= 256:
+        svh_fn = getattr(_quantize_mod, "compute_svh_scales", None)
+        if callable(svh_fn):
+            svh_np = svh_fn(lin.weight.data)
+
     if mode == "ldlq" and hessian is not None:
         ldlq_fn = getattr(_quantize_mod, "quantize_matrix_ldlq", None)
         if callable(ldlq_fn):
@@ -538,8 +545,10 @@ def _quantize_trellis_with_optional_gptaq(
                 "beam_width": beam_width,
                 "seed": seed,
                 "role": role,
-                "curvature_weight": use_curv,
+                "curvature_weight": False,
                 "skip_input_rotation": input_rotated,
+                "svh": svh_np,
+                "subspace_dim": subspace_dim,
             }
             if dX_X is not None and dx_key is not None:
                 call_kw[dx_key] = dX_X
@@ -550,6 +559,7 @@ def _quantize_trellis_with_optional_gptaq(
                 bias=lin.bias,
                 compute_mode=compute_mode,
                 input_already_rotated=input_rotated,
+                svh=qm.svh,
             )
 
         qm_sig = inspect.signature(_quantize_mod.quantize_matrix)
@@ -558,8 +568,10 @@ def _quantize_trellis_with_optional_gptaq(
         extra_kw: dict[str, Any] = {}
         if dX_X is not None and dx_key is not None:
             extra_kw[dx_key] = dX_X
-        if "curvature_weight" in qm_params:
-            extra_kw["curvature_weight"] = use_curv
+        if "svh" in qm_params:
+            extra_kw["svh"] = svh_np
+        if "subspace_dim" in qm_params:
+            extra_kw["subspace_dim"] = subspace_dim
         qm = _quantize_mod.quantize_matrix(
             lin.weight.data,
             bits=bits,
@@ -577,6 +589,7 @@ def _quantize_trellis_with_optional_gptaq(
             bias=lin.bias,
             compute_mode=compute_mode,
             input_already_rotated=input_rotated,
+            svh=qm.svh,
         )
 
     return TrellisLinear.from_linear(
@@ -590,6 +603,8 @@ def _quantize_trellis_with_optional_gptaq(
         role=role,
         compute_mode=compute_mode,
         input_already_rotated=input_rotated,
+        subspace_dim=subspace_dim,
+        svh=torch.from_numpy(svh_np) if svh_np is not None else None,
     )
 
 
@@ -616,6 +631,9 @@ def quantize_model(
     sequential: bool = False,
     gptaq: bool = False,
     banded_top_k: int | None = None,
+    auto_svh: bool = False,
+    subspace_dim: int | None = None,
+    awq_mlp_smooth: bool = False,
 ) -> QuantReport:
     """Replace eligible nn.Linear layers in-place using CPTC-TQIR, HRQ, or INT8.
 
@@ -844,6 +862,8 @@ def quantize_model(
                     seed=layer_seed,
                     role=role,
                     compute_mode=pol.compute_mode,
+                    auto_svh=auto_svh,
+                    subspace_dim=subspace_dim,
                 )
             quant_bytes += repl.weight_bytes()
 
@@ -933,6 +953,41 @@ def quantize_model(
                     return_outputs=False,
                     keep_acts_on_device=keep_on_gpu,
                 )
+
+            if awq_mlp_smooth:
+                mlp_mod = getattr(block, "mlp", None)
+                up_proj = getattr(mlp_mod, "up_proj", None) if mlp_mod is not None else None
+                down_proj = getattr(mlp_mod, "down_proj", None) if mlp_mod is not None else None
+                down_name = f"{blk_prefix}mlp.down_proj"
+                if (
+                    isinstance(up_proj, nn.Linear)
+                    and isinstance(down_proj, nn.Linear)
+                    and up_proj.bias is None
+                    and up_proj.out_features == down_proj.in_features
+                    and down_name in q_acts
+                    and bool(q_acts[down_name])
+                ):
+                    with torch.no_grad():
+                        d_ff = down_proj.in_features
+                        dev_m = down_proj.weight.device
+                        act_sq = torch.zeros((d_ff,), dtype=torch.float32, device=dev_m)
+                        n_tok = 0
+                        for ch in q_acts[down_name]:
+                            xf = ch.to(device=dev_m, dtype=torch.float32)
+                            act_sq.add_(xf.pow(2).sum(dim=0))
+                            n_tok += int(xf.shape[0])
+                        act_rms = (act_sq / float(max(1, n_tok))).sqrt().clamp_min(1e-6)
+                        w_rms = down_proj.weight.float().pow(2).mean(dim=0).sqrt().clamp_min(1e-6)
+                        s = (act_rms.pow(0.5) / w_rms.pow(0.5)).clamp(0.25, 4.0)
+                        s = s / torch.exp(s.log().mean()).clamp_min(1e-6)
+                        up_proj.weight.data.div_(s.to(up_proj.weight.dtype).unsqueeze(1))
+                        down_proj.weight.data.mul_(s.to(down_proj.weight.dtype).unsqueeze(0))
+                        inv_s_dev = (1.0 / s).to(dtype=q_acts[down_name][0].dtype, device=q_acts[down_name][0].device)
+                        q_acts[down_name] = [ch * inv_s_dev for ch in q_acts[down_name]]
+                        if down_name in fp_acts and fp_acts[down_name]:
+                            if fp_acts is not q_acts:
+                                inv_s_fp = (1.0 / s).to(dtype=fp_acts[down_name][0].dtype, device=fp_acts[down_name][0].device)
+                                fp_acts[down_name] = [ch * inv_s_fp for ch in fp_acts[down_name]]
 
             hess_cache: dict[tuple[int, int], tuple[torch.Tensor | None, torch.Tensor | None]] = {}
             for name, role in blk_targets:

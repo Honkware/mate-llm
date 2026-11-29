@@ -1418,8 +1418,10 @@ def _ldlq_group_quantize_gpu(
         c1 = c0 + subspace_dim
         block = w_work[:, c0:c1]
         tiles_g = block.contiguous().reshape(n_blocks, TILE_LEN)
+        l_gg = r_mat[c0:c1, c0:c1].T
+        s_gg = l_gg @ l_gg.T
         d_col_g = (
-            torch.diagonal(r_mat[c0:c1, c0:c1]).square().contiguous()
+            torch.diagonal(s_gg).clamp_min(1e-12).contiguous()
             if curvature_weight
             else None
         )
@@ -1431,12 +1433,31 @@ def _ldlq_group_quantize_gpu(
             n_groups=1,
             scale_iters=3,
         )
+        dec_g = codec.decode_tiles_gpu(p_g, s_g).reshape(n_blocks * tile_rows, subspace_dim)
+
+        # Closed-form optimal tile scale under the exact conditional Schur Hessian S_gg = L_gg L_gg^T.
+        if h_out is None:
+            safe_s = torch.where(s_g.abs() > 1e-12, s_g, torch.ones_like(s_g))
+            u_blk = (
+                dec_g.reshape(n_blocks, tile_rows, subspace_dim) / safe_s[:, None, None]
+            ).reshape(n_blocks * tile_rows, subspace_dim)
+            u_s = u_blk @ s_gg
+            num = (block * u_s).reshape(n_blocks, tile_rows, subspace_dim).sum(dim=(1, 2))
+            den = (u_blk * u_s).reshape(n_blocks, tile_rows, subspace_dim).sum(dim=(1, 2))
+            valid = (s_g.abs() > 1e-12) & (den > 1e-12) & torch.isfinite(num) & torch.isfinite(den)
+            s_opt = torch.where(valid, num / den.clamp_min(1e-12), s_g)
+            s_final = torch.where((s_opt > 0.0) & torch.isfinite(s_opt), s_opt, s_g)
+            dec_g = (
+                u_blk.reshape(n_blocks, tile_rows, subspace_dim) * s_final[:, None, None]
+            ).reshape(n_blocks * tile_rows, subspace_dim)
+        else:
+            s_final = s_g
+
         orig_g = perm_list[g]
         packed_grid[:, orig_g, :] = p_g
-        scales_grid[:, orig_g] = s_g
+        scales_grid[:, orig_g] = s_final
 
         if g > 0:
-            dec_g = codec.decode_tiles_gpu(p_g, s_g).reshape(n_blocks * tile_rows, subspace_dim)
             err_g = block - dec_g
             fb = -(r_inv[:c0, c0:c1] @ r_mat[c0:c1, c0:c1]).T
             w_work[:, :c0].addmm_(err_g, fb)

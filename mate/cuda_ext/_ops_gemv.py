@@ -1152,6 +1152,8 @@ def trellis_gemv_v3_i8_preq(
     subspace_dim: int = 128,
     out_dtype: torch.dtype | None = None,
     residual: torch.Tensor | None = None,
+    x_bias: torch.Tensor | None = None,
+    svh: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """DP4A INT8 pair-LUT trellis GEMV directly from pre-quantized (x_i8, x_scales)."""
     ext = get_cuda_ext()
@@ -1165,7 +1167,7 @@ def trellis_gemv_v3_i8_preq(
     y_2d = ext.mate_cuda_trellis_gemv_v3_i8_preq(
         xi_1d, xs_1d, packed, tile_scales, lut_f32,
         int(out_features), int(padded_in), int(bits), int(trellis_depth),
-        int(a0), int(a1), int(subspace_dim), int(code), res_2d,
+        int(a0), int(a1), int(subspace_dim), int(code), res_2d, x_bias, svh,
     )
     if len(orig_shape) <= 2:
         return y_2d
