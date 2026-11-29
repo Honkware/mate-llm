@@ -424,15 +424,17 @@ def _capture_decoder_layer_io(
     for idx, layer in enumerate(layers):
         handles.append(layer.register_forward_pre_hook(_make_pre_hook(idx), with_kwargs=True))
 
+    model_dev = next(model.parameters()).device if any(True for _ in model.parameters()) else torch.device("cpu")
     was_training = model.training
     model.eval()
     try:
         with torch.no_grad():
             for batch in calibration_batches:
-                if isinstance(batch, dict):
-                    model(**batch)
+                batch_dev = _move_nested(batch, model_dev)
+                if isinstance(batch_dev, dict):
+                    model(**batch_dev)
                 else:
-                    model(batch)
+                    model(batch_dev)
     finally:
         for h in handles:
             h.remove()
@@ -449,17 +451,32 @@ def _run_decoder_block(
     hook_targets: dict[str, nn.Linear] | None = None,
     *,
     return_outputs: bool = True,
+    keep_acts_on_device: bool = False,
 ) -> tuple[list[torch.Tensor], dict[str, list[torch.Tensor]]]:
     """Run a single decoder block across calibration batches, optionally capturing linear inputs."""
     block_dev = next(block.parameters()).device if any(True for _ in block.parameters()) else torch.device("cpu")
     acts: dict[str, list[torch.Tensor]] = {name: [] for name in (hook_targets or ())}
     handles = []
+    batch_seen: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
     if hook_targets:
         def _make_hook(lname: str):
             def _hook(_mod: nn.Module, inp: tuple[torch.Tensor, ...], _out: torch.Tensor) -> None:
-                t = inp[0].detach()
-                acts[lname].append(t.reshape(-1, t.shape[-1]).to(device="cpu").clone())
+                inp_t = inp[0]
+                key = id(inp_t)
+                entry = batch_seen.get(key)
+                if entry is None:
+                    flat = inp_t.detach().reshape(-1, inp_t.shape[-1])
+                    if keep_acts_on_device and block_dev.type == "cuda":
+                        cached = flat.clone()
+                    else:
+                        cached = flat.to(device="cpu", non_blocking=False)
+                    # Hold a reference to inp_t until batch_seen.clear() so neither
+                    # id(inp_t) nor its underlying storage can be recycled mid-block.
+                    batch_seen[key] = (inp_t, cached)
+                else:
+                    cached = entry[1]
+                acts[lname].append(cached)
 
             return _hook
 
@@ -472,6 +489,7 @@ def _run_decoder_block(
     try:
         with torch.no_grad():
             for h_cpu, as_kw, (extra_args, extra_kwargs) in zip(block_inputs, passed_as_kw, aux_list):
+                batch_seen.clear()
                 h_dev = h_cpu.to(device=block_dev)
                 args_dev = _move_nested(extra_args, block_dev)
                 kwargs_dev = _move_nested(extra_kwargs, block_dev)
@@ -481,8 +499,9 @@ def _run_decoder_block(
                     out = block(h_dev, *args_dev, **kwargs_dev)
                 if return_outputs:
                     out_h = out[0] if isinstance(out, tuple) else out
-                    outputs.append(out_h.detach().cpu().clone())
+                    outputs.append(out_h.detach().cpu())
     finally:
+        batch_seen.clear()
         for h in handles:
             h.remove()
         block.train(was_training)
@@ -505,52 +524,60 @@ def _quantize_trellis_with_optional_gptaq(
 ) -> TrellisLinear:
     """Quantize an nn.Linear to TrellisLinear, forwarding dX_X when the backend accepts it."""
     input_rotated = bool(getattr(lin, "input_already_rotated", False))
-    if mode == "ldlq" and hessian is not None and dX_X is not None:
+    use_curv = bool(lin.weight.is_cuda)
+    if mode == "ldlq" and hessian is not None:
         ldlq_fn = getattr(_quantize_mod, "quantize_matrix_ldlq", None)
         if callable(ldlq_fn):
             sig = inspect.signature(ldlq_fn)
             params = sig.parameters
             dx_key = next((k for k in ("dX_X", "dx_x", "delta_h") if k in params), None)
-            if dx_key is not None:
-                call_kw: dict[str, Any] = {
-                    "bits": bits,
-                    "trellis_depth": trellis_depth,
-                    "hessian": hessian,
-                    dx_key: dX_X,
-                    "beam_width": beam_width,
-                    "seed": seed,
-                    "role": role,
-                }
-                filtered_kw = {k: v for k, v in call_kw.items() if k in params}
-                qm = ldlq_fn(lin.weight.data, **filtered_kw)
-                return TrellisLinear(
-                    qm,
-                    bias=lin.bias,
-                    compute_mode=compute_mode,
-                    input_already_rotated=input_rotated,
-                )
-
-        qm_sig = inspect.signature(_quantize_mod.quantize_matrix)
-        qm_params = qm_sig.parameters
-        dx_key = next((k for k in ("dX_X", "dx_x", "delta_h") if k in qm_params), None)
-        if dx_key is not None:
-            qm = _quantize_mod.quantize_matrix(
-                lin.weight.data,
-                bits=bits,
-                trellis_depth=trellis_depth,
-                mode=mode,
-                hessian=hessian,
-                beam_width=beam_width,
-                seed=seed,
-                role=role,
-                **{dx_key: dX_X},
-            )
+            call_kw: dict[str, Any] = {
+                "bits": bits,
+                "trellis_depth": trellis_depth,
+                "hessian": hessian,
+                "beam_width": beam_width,
+                "seed": seed,
+                "role": role,
+                "curvature_weight": use_curv,
+                "skip_input_rotation": input_rotated,
+            }
+            if dX_X is not None and dx_key is not None:
+                call_kw[dx_key] = dX_X
+            filtered_kw = {k: v for k, v in call_kw.items() if k in params}
+            qm = ldlq_fn(lin.weight.data, **filtered_kw)
             return TrellisLinear(
                 qm,
                 bias=lin.bias,
                 compute_mode=compute_mode,
                 input_already_rotated=input_rotated,
             )
+
+        qm_sig = inspect.signature(_quantize_mod.quantize_matrix)
+        qm_params = qm_sig.parameters
+        dx_key = next((k for k in ("dX_X", "dx_x", "delta_h") if k in qm_params), None)
+        extra_kw: dict[str, Any] = {}
+        if dX_X is not None and dx_key is not None:
+            extra_kw[dx_key] = dX_X
+        if "curvature_weight" in qm_params:
+            extra_kw["curvature_weight"] = use_curv
+        qm = _quantize_mod.quantize_matrix(
+            lin.weight.data,
+            bits=bits,
+            trellis_depth=trellis_depth,
+            mode=mode,
+            hessian=hessian,
+            beam_width=beam_width,
+            seed=seed,
+            role=role,
+            skip_input_rotation=input_rotated,
+            **extra_kw,
+        )
+        return TrellisLinear(
+            qm,
+            bias=lin.bias,
+            compute_mode=compute_mode,
+            input_already_rotated=input_rotated,
+        )
 
     return TrellisLinear.from_linear(
         lin,
@@ -834,15 +861,26 @@ def quantize_model(
 
     if use_sequential and decoder_info is not None and cal_batches is not None:
         layers_prefix, decoder_layers = decoder_info
+        seq_dev = next(model.parameters()).device if any(True for _ in model.parameters()) else torch.device("cpu")
         block_in_fp, passed_as_kw, layer_aux = _capture_decoder_layer_io(
             model, decoder_layers, cal_batches
         )
+        # Stage unquantized decoder blocks on CPU so only one BF16 block + its Hessians
+        # occupy VRAM at a time during sequential GPTAQ quantization.
+        offload_seq_blocks = seq_dev.type == "cuda" and len(decoder_layers) > 1
+        if offload_seq_blocks:
+            for blk in decoder_layers:
+                blk.to("cpu")
+            torch.cuda.empty_cache()
+
         block_in_q = list(block_in_fp)
         target_index = {name: i for i, (name, _) in enumerate(targets)}
         handled_targets: set[str] = set()
         eff_seq_mode = "ldlq" if (mode == "ldlq" or gptaq) else mode
 
         for l_idx, block in enumerate(decoder_layers):
+            if offload_seq_blocks:
+                block.to(seq_dev)
             blk_prefix = f"{layers_prefix}.{l_idx}."
             blk_targets = [(n, r) for n, r in targets if n.startswith(blk_prefix)]
             if not blk_targets:
@@ -862,6 +900,14 @@ def quantize_model(
                 if isinstance(sub, nn.Linear):
                     hook_mods[name] = sub
 
+            keep_on_gpu = False
+            if seq_dev.type == "cuda":
+                try:
+                    free_bytes, _ = torch.cuda.mem_get_info(seq_dev)
+                    keep_on_gpu = free_bytes > 4 * (1024**3)
+                except Exception:
+                    keep_on_gpu = False
+
             fp_acts: dict[str, list[torch.Tensor]] = {}
             next_block_in_fp: list[torch.Tensor] = []
             if gptaq:
@@ -872,6 +918,7 @@ def quantize_model(
                     layer_aux[l_idx],
                     hook_mods,
                     return_outputs=(l_idx + 1 < len(decoder_layers)),
+                    keep_acts_on_device=keep_on_gpu,
                 )
 
             if l_idx == 0 and gptaq:
@@ -884,29 +931,37 @@ def quantize_model(
                     layer_aux[l_idx],
                     hook_mods,
                     return_outputs=False,
+                    keep_acts_on_device=keep_on_gpu,
                 )
 
+            hess_cache: dict[tuple[int, int], tuple[torch.Tensor | None, torch.Tensor | None]] = {}
             for name, role in blk_targets:
                 lin = model.get_submodule(name)
                 assert isinstance(lin, nn.Linear)
                 orig_dev = lin.weight.device
-                hess = (
-                    _materialize_hessian(q_acts[name], orig_dev)
-                    if (eff_seq_mode == "ldlq" and name in q_acts and q_acts[name])
-                    else None
+                has_q = eff_seq_mode == "ldlq" and name in q_acts and bool(q_acts[name])
+                has_fp = (
+                    gptaq
+                    and l_idx > 0
+                    and has_q
+                    and name in fp_acts
+                    and bool(fp_acts[name])
                 )
-                dx_x = (
-                    _materialize_gptaq_cross_hessian(fp_acts[name], q_acts[name], orig_dev)
-                    if (
-                        gptaq
-                        and eff_seq_mode == "ldlq"
-                        and name in fp_acts
-                        and fp_acts[name]
-                        and name in q_acts
-                        and q_acts[name]
+                cache_key = (
+                    id(q_acts[name][0]) if has_q else 0,
+                    id(fp_acts[name][0]) if has_fp else 0,
+                )
+                if has_q and cache_key in hess_cache:
+                    hess, dx_x = hess_cache[cache_key]
+                else:
+                    hess = _materialize_hessian(q_acts[name], orig_dev) if has_q else None
+                    dx_x = (
+                        _materialize_gptaq_cross_hessian(fp_acts[name], q_acts[name], orig_dev)
+                        if has_fp
+                        else None
                     )
-                    else None
-                )
+                    if has_q:
+                        hess_cache[cache_key] = (hess, dx_x)
                 saved_mode = mode
                 if eff_seq_mode != mode:
                     mode = eff_seq_mode
@@ -915,7 +970,10 @@ def quantize_model(
                 finally:
                     mode = saved_mode
                 handled_targets.add(name)
-                del hess, dx_x
+
+            hess_cache.clear()
+            fp_acts.clear()
+            q_acts.clear()
 
             if l_idx + 1 < len(decoder_layers):
                 block_in_q, _ = _run_decoder_block(

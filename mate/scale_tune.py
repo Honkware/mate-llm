@@ -19,6 +19,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from . import cuda_ext
 from ._bridge import as_f32_contiguous, get_lib, get_max_gpu_ops
 from ._hadamard import _fwht_torch_subspace
 from ._hf_utils import _infer_model_device
@@ -104,6 +105,42 @@ def _can_use_max_decode(
         and n_groups <= _GPU_CHUNK_TILES
         and hasattr(max_ops, "mate_cptc_decode_tiles")
     )
+
+
+def _can_use_cuda_ext_decode(bits: int, trellis_depth: int, subspace_dim: int) -> bool:
+    return (
+        cuda_ext.is_available()
+        and 1 <= bits <= 6
+        and bits <= trellis_depth <= 12
+        and subspace_dim in (64, 128)
+    )
+
+
+def _build_state_vals_cuda(
+    lut_f32: torch.Tensor,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    is_ih4: bool,
+) -> torch.Tensor:
+    """Build [2^trellis_depth] FP32 state-value table on CUDA for cuda_ext.cptc_decode_tiles."""
+    n_states = 1 << trellis_depth
+    q = torch.arange(n_states, device=lut_f32.device, dtype=torch.int64)
+    if is_ih4:
+        inv_scale = float(lut_f32.reshape(-1)[0].item())
+        mult = ((int(a1) & 0xFFFF) << 16) | (int(a0) & 0xFFFF)
+        h = (q * mult) & 0xFFFFFFFF
+        s = (h & 0xFF) + ((h >> 8) & 0xFF) + ((h >> 16) & 0xFF) + ((h >> 24) & 0xFF)
+        return ((s.to(torch.float32) - 510.0) * inv_scale).contiguous()
+    if trellis_depth <= 10:
+        return _build_state_vals_1024(lut_f32, trellis_depth, a0, a1)
+    y = ((q * int(a0)) & 0xFFFFFFFF)
+    y = ((y ^ (y >> 16)) * int(a1)) & 0xFFFFFFFF
+    idx = (y >> 25) & 0x7F
+    pos = idx >= HALF_TABLE_LEN
+    fold = torch.where(pos, 127 - idx, idx).to(torch.long)
+    vals = lut_f32[fold]
+    return torch.where(pos, -vals, vals).to(torch.float32).contiguous()
 
 
 def _is_ih4_lut_tensor(lut_f32: torch.Tensor) -> bool:
@@ -273,8 +310,31 @@ class _TunableTrellisLinearFn(torch.autograd.Function):
         y = torch.empty((batch_m, out_features), dtype=torch.float32, device=device)
 
         if device.type != "cpu":
-            max_ops = get_max_gpu_ops()
-            if _can_use_max_decode(max_ops, bits, trellis_depth, subspace_dim, n_groups):
+            if device.type == "cuda" and _can_use_cuda_ext_decode(bits, trellis_depth, subspace_dim):
+                chunk_blocks = max(1, _GPU_CHUNK_TILES // n_groups)
+                sv = _build_state_vals_cuda(lut_f32_c, trellis_depth, a0, a1, is_ih4)
+                for p0 in range(0, total_blocks, chunk_blocks):
+                    p1 = min(total_blocks, p0 + chunk_blocks)
+                    nb = p1 - p0
+                    t_lo = p0 * n_groups
+                    t_hi = p1 * n_groups
+                    n_tiles = t_hi - t_lo
+                    p_chunk = packed[t_lo * bpt : t_hi * bpt].view(n_tiles, bpt)
+                    w_tiles = cuda_ext.cptc_decode_tiles(
+                        p_chunk, scales_f32[t_lo:t_hi], sv, bits, trellis_depth
+                    )
+                    r0 = p0 * tile_rows
+                    r1 = min(out_features, p1 * tile_rows)
+                    w_chunk = (
+                        w_tiles
+                        .view(nb, n_groups, tile_rows, subspace_dim)
+                        .permute(0, 2, 1, 3)
+                        .reshape(nb * tile_rows, padded_in)[: r1 - r0]
+                    )
+                    y[:, r0:r1] = x_rot @ w_chunk.T
+            elif _can_use_max_decode(get_max_gpu_ops(), bits, trellis_depth, subspace_dim, n_groups):
+                max_ops = get_max_gpu_ops()
+                assert max_ops is not None
                 chunk_blocks = max(1, _GPU_CHUNK_TILES // n_groups)
                 sv = _build_state_vals_1024(lut_f32_c, trellis_depth, a0, a1)
                 p_buf, s_buf, o_buf = _get_decode_scratch(device)
@@ -443,8 +503,14 @@ class _TunableTrellisLinearFn(torch.autograd.Function):
             else None
         )
 
+        use_cuda_ext = (
+            device.type == "cuda"
+            and not need_dlut
+            and _can_use_cuda_ext_decode(bits, trellis_depth, subspace_dim)
+        )
         use_max = (
-            device.type != "cpu"
+            not use_cuda_ext
+            and device.type != "cpu"
             and not need_dlut
             and _can_use_max_decode(get_max_gpu_ops(), bits, trellis_depth, subspace_dim, n_groups)
         )
@@ -456,11 +522,16 @@ class _TunableTrellisLinearFn(torch.autograd.Function):
             chunk_blocks = max(1, _CPU_CHUNK_TILES // n_groups)
 
         max_ops = get_max_gpu_ops() if use_max else None
-        if use_max:
+        if use_cuda_ext:
+            sv = _build_state_vals_cuda(lut_f32_c, trellis_depth, a0, a1, is_ih4)
+            ones_gpu = torch.ones((chunk_blocks * n_groups,), dtype=torch.float32, device=device)
+            p_buf = s_buf = o_buf = None
+        elif use_max:
             sv = _build_state_vals_1024(lut_f32_c, trellis_depth, a0, a1)
             p_buf, s_buf, o_buf = _get_decode_scratch(device)
+            ones_gpu = None
         else:
-            sv = p_buf = s_buf = o_buf = None
+            sv = p_buf = s_buf = o_buf = ones_gpu = None
 
         if use_cpu_lib:
             ones_buf = torch.ones((chunk_blocks * n_groups,), dtype=torch.float32)
@@ -482,7 +553,13 @@ class _TunableTrellisLinearFn(torch.autograd.Function):
             scales_chunk = scales_f32[t_lo:t_hi]
             fold = pos = None
 
-            if use_max:
+            if use_cuda_ext:
+                assert sv is not None and ones_gpu is not None
+                p_chunk = packed[t_lo * bpt : t_hi * bpt].view(n_tiles, bpt)
+                w_unit_tiles = cuda_ext.cptc_decode_tiles(
+                    p_chunk, ones_gpu[:n_tiles], sv, bits, trellis_depth
+                )
+            elif use_max:
                 assert max_ops is not None and p_buf is not None and s_buf is not None and o_buf is not None
                 p_buf[: n_tiles * bpt].copy_(packed[t_lo * bpt : t_hi * bpt])
                 s_buf[:n_tiles].fill_(1.0)

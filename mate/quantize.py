@@ -87,16 +87,15 @@ class CPTCTQIRCodec:
         if not (
             torch.cuda.is_available()
             and self.beam_width == 0
-            and 1 <= cb.bits <= 4
+            and 1 <= cb.bits <= 6
             and cb.trellis_depth >= cb.bits
         ):
             return False
         n_surv = 1 << (cb.trellis_depth - cb.bits)
-        if n_surv > 256:
-            return False
         if cuda_ext.is_available():
-            return cb.trellis_depth <= 12
-        if cb.trellis_depth > 10:
+            max_surv = 256 if cb.bits <= 4 else 128
+            return cb.trellis_depth <= 12 and n_surv <= max_surv
+        if cb.bits > 4 or n_surv > 256 or cb.trellis_depth > 10:
             return False
         ops = get_max_gpu_ops()
         return ops is not None and hasattr(ops, "mate_cptc_encode_tiles")
@@ -122,14 +121,33 @@ class CPTCTQIRCodec:
         ).contiguous()
         return sv, cfg
 
-    def encode_tiles_gpu(self, tiles: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def encode_tiles_gpu(
+        self,
+        tiles: torch.Tensor,
+        *,
+        d_col: torch.Tensor | None = None,
+        h_out: torch.Tensor | None = None,
+        subspace_dim: int = 128,
+        n_groups: int = 1,
+        scale_iters: int = 3,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Encode [num_tiles, 256] FP32 CUDA tiles via native CUDA C++ or MAX Mojo Viterbi kernel."""
         t = tiles.to(dtype=torch.float32).contiguous()
         assert t.ndim == 2 and t.shape[1] == TILE_LEN and t.is_cuda
         cb = self.codebook
         if cuda_ext.is_available():
             sv = self._gpu_state_vals(t.device)
-            return cuda_ext.cptc_encode_tiles(t, sv, cb.bits, cb.trellis_depth)
+            return cuda_ext.cptc_encode_tiles(
+                t,
+                sv,
+                cb.bits,
+                cb.trellis_depth,
+                d_col=d_col,
+                h_out=h_out,
+                subspace_dim=subspace_dim,
+                n_groups=n_groups,
+                scale_iters=scale_iters,
+            )
 
         ops = get_max_gpu_ops()
         assert ops is not None
@@ -1295,6 +1313,8 @@ def _ldlq_group_quantize_gpu(
     energy_ordering: bool = True,
     dx_x_rot: torch.Tensor | None = None,
     gptaq_alpha: float = 0.25,
+    curvature_weight: bool = False,
+    h_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """GPU-resident Hessian-aware LDLQ error feedback + MAX Mojo/CUDA GPU Viterbi."""
     dev = w_rot.device
@@ -1331,21 +1351,31 @@ def _ldlq_group_quantize_gpu(
         perm_list = list(range(n_groups))
         h_work = h_rot
 
-    # Cholesky in FP64 for numerical stability, then FP32 triangular solve + feedback on GPU.
+    # Symmetrize and run Cholesky in FP32 on GPU (64x faster on consumer GPUs)
+    # with escalating diagonal damping on GPU before ever touching CPU fallback.
     try:
-        h_f64 = h_work.to(device=dev, dtype=torch.float64)
-        diag_mean = float(h_f64.diagonal().mean().item())
-        if diag_mean <= 0.0:
+        h_f32 = h_work.to(device=dev, dtype=torch.float32)
+        h_f32 = 0.5 * (h_f32 + h_f32.T)
+        diag_mean = float(h_f32.diagonal().mean().item())
+        if not np.isfinite(diag_mean) or diag_mean <= 0.0:
             diag_mean = 1.0
         idx = torch.arange(padded_in, device=dev)
-        h_f64[idx, idx] += damp * diag_mean
-        try:
-            l_mat = torch.linalg.cholesky(h_f64)
-        except RuntimeError:
-            h_f64[idx, idx] += 0.1 * diag_mean
-            l_mat = torch.linalg.cholesky(h_f64)
-        del h_f64
-        r_mat = l_mat.T.to(dtype=torch.float32).contiguous()
+        l_mat = None
+        added = 0.0
+        for mult in (1.0, 5.0, 25.0, 100.0):
+            target = float(damp) * mult * diag_mean
+            h_f32[idx, idx] += (target - added)
+            added = target
+            try:
+                l_mat = torch.linalg.cholesky(h_f32)
+                break
+            except RuntimeError:
+                continue
+        if l_mat is None:
+            h_f32 = torch.diag(torch.clamp(h_f32.diagonal(), min=1e-4 * diag_mean))
+            l_mat = torch.linalg.cholesky(h_f32)
+        del h_f32
+        r_mat = l_mat.T.contiguous()
         del l_mat
         eye = torch.eye(padded_in, device=dev, dtype=torch.float32)
         r_inv = torch.linalg.solve_triangular(r_mat, eye, upper=True)
@@ -1388,7 +1418,19 @@ def _ldlq_group_quantize_gpu(
         c1 = c0 + subspace_dim
         block = w_work[:, c0:c1]
         tiles_g = block.contiguous().reshape(n_blocks, TILE_LEN)
-        p_g, s_g = codec.encode_tiles_gpu(tiles_g)
+        d_col_g = (
+            torch.diagonal(r_mat[c0:c1, c0:c1]).square().contiguous()
+            if curvature_weight
+            else None
+        )
+        p_g, s_g = codec.encode_tiles_gpu(
+            tiles_g,
+            d_col=d_col_g,
+            h_out=h_out,
+            subspace_dim=subspace_dim,
+            n_groups=1,
+            scale_iters=3,
+        )
         orig_g = perm_list[g]
         packed_grid[:, orig_g, :] = p_g
         scales_grid[:, orig_g] = s_g
@@ -1468,6 +1510,7 @@ def quantize_matrix(
     svh: torch.Tensor | np.ndarray | None = None,
     h_out: torch.Tensor | np.ndarray | None = None,
     schur_block: int = 16,
+    skip_input_rotation: bool = False,
 ) -> QuantizedMatrix:
     """Quantize a 2D [out_features, in_features] matrix into CPTC-TQIR format."""
     if weight.ndim != 2:
@@ -1514,14 +1557,21 @@ def quantize_matrix(
         bits=bits, trellis_depth=trellis_depth, beam_width=beam_width, poly_alu=use_poly
     )
 
-    use_rotated_hess_metric = (hessian is not None) and (bool(schur_replay) or bool(curvature_weight))
-    if codec.can_use_gpu_op() and not use_rotated_hess_metric:
+    use_cpu_only_hess_metric = (hessian is not None) and (
+        bool(schur_replay) or (bool(curvature_weight) and not cuda_ext.is_available())
+    )
+    if codec.can_use_gpu_op() and not use_cpu_only_hess_metric:
         try:
             dev = weight.device if weight.is_cuda else torch.device("cuda")
             signs_t = torch.from_numpy(signs_np).to(device=dev, dtype=torch.float32)
             svh_t = (
                 torch.from_numpy(svh_np).to(device=dev, dtype=torch.float32).unsqueeze(1)
                 if svh_np is not None
+                else None
+            )
+            h_out_t = (
+                torch.from_numpy(h_out_np).to(device=dev, dtype=torch.float32)
+                if h_out_np is not None
                 else None
             )
 
@@ -1534,16 +1584,22 @@ def quantize_matrix(
                         [w_t, torch.zeros((out_features, padded_in - in_features), dtype=torch.float32, device=dev)],
                         dim=1,
                     )
-                w_rot_t = _signed_fwht_torch(w_t, signs_t, b, inverse=False)
-                del w_t
+                if skip_input_rotation:
+                    w_rot_t = w_t.contiguous()
+                else:
+                    w_rot_t = _signed_fwht_torch(w_t, signs_t, b, inverse=False)
+                    del w_t
                 h_t = hessian.detach().to(device=dev, dtype=torch.float32)
                 if padded_in > in_features:
                     h_pad = torch.eye(padded_in, dtype=torch.float32, device=dev)
                     h_pad[:in_features, :in_features] = h_t
                     h_t = h_pad
-                h_rot_t = _signed_fwht_torch(h_t, signs_t, b, inverse=False)
-                del h_t
-                h_rot_t = _signed_fwht_torch(h_rot_t.T.contiguous(), signs_t, b, inverse=False).T.contiguous()
+                if skip_input_rotation:
+                    h_rot_t = h_t.contiguous()
+                else:
+                    h_rot_t = _signed_fwht_torch(h_t, signs_t, b, inverse=False)
+                    del h_t
+                    h_rot_t = _signed_fwht_torch(h_rot_t.T.contiguous(), signs_t, b, inverse=False).T.contiguous()
 
                 dx_rot_t: torch.Tensor | None = None
                 if dX_X is not None and gptaq_alpha != 0.0:
@@ -1552,11 +1608,14 @@ def quantize_matrix(
                         dx_pad = torch.zeros((padded_in, padded_in), dtype=torch.float32, device=dev)
                         dx_pad[:in_features, :in_features] = dx_t
                         dx_t = dx_pad
-                    dx_rot_t = _signed_fwht_torch(dx_t, signs_t, b, inverse=False)
-                    del dx_t
-                    dx_rot_t = _signed_fwht_torch(
-                        dx_rot_t.T.contiguous(), signs_t, b, inverse=False
-                    ).T.contiguous()
+                    if skip_input_rotation:
+                        dx_rot_t = dx_t.contiguous()
+                    else:
+                        dx_rot_t = _signed_fwht_torch(dx_t, signs_t, b, inverse=False)
+                        del dx_t
+                        dx_rot_t = _signed_fwht_torch(
+                            dx_rot_t.T.contiguous(), signs_t, b, inverse=False
+                        ).T.contiguous()
 
                 packed_t, scales_t = _ldlq_group_quantize_gpu(
                     w_rot_t,
@@ -1567,6 +1626,8 @@ def quantize_matrix(
                     energy_ordering=energy_ordering,
                     dx_x_rot=dx_rot_t,
                     gptaq_alpha=gptaq_alpha,
+                    curvature_weight=bool(curvature_weight),
+                    h_out=h_out_t,
                 )
                 del h_rot_t, w_rot_t, dx_rot_t
                 packed_cpu = packed_t.reshape(-1).cpu()
@@ -1589,8 +1650,11 @@ def quantize_matrix(
                             [w_t, torch.zeros((out_features, padded_in - in_features), dtype=torch.float32, device=dev)],
                             dim=1,
                         )
-                    w_rot_t = _signed_fwht_torch(w_t, signs_t, b, inverse=False)
-                    del w_t
+                    if skip_input_rotation:
+                        w_rot_t = w_t.contiguous()
+                    else:
+                        w_rot_t = _signed_fwht_torch(w_t, signs_t, b, inverse=False)
+                        del w_t
                     pad_rows = n_blocks * tile_rows - out_features
                     if pad_rows > 0:
                         w_rot_t = torch.cat(
@@ -1625,8 +1689,11 @@ def quantize_matrix(
                                 [w_c, torch.zeros((c_rows, padded_in - in_features), dtype=torch.float32, device=dev)],
                                 dim=1,
                             )
-                        w_rot_c = _signed_fwht_torch(w_c, signs_t, b, inverse=False)
-                        del w_c
+                        if skip_input_rotation:
+                            w_rot_c = w_c.contiguous()
+                        else:
+                            w_rot_c = _signed_fwht_torch(w_c, signs_t, b, inverse=False)
+                            del w_c
                         c_pad = c_blocks * tile_rows - c_rows
                         if c_pad > 0:
                             w_rot_c = torch.cat(
@@ -1677,7 +1744,7 @@ def quantize_matrix(
         w_np = (w_np / svh_np[:, None]).astype(np.float32, copy=False)
     if padded_in > in_features:
         w_np = np.pad(w_np, ((0, 0), (0, padded_in - in_features)), mode="constant")
-    w_rot = _signed_fwht_np(w_np, signs_np, b, inverse=False)
+    w_rot = w_np if skip_input_rotation else _signed_fwht_np(w_np, signs_np, b, inverse=False)
 
     if mode == "ldlq" and hessian is not None:
         h_np = hessian.detach().cpu().to(torch.float32).numpy()
@@ -1685,8 +1752,11 @@ def quantize_matrix(
             h_pad = np.eye(padded_in, dtype=np.float32)
             h_pad[:in_features, :in_features] = h_np
             h_np = h_pad
-        h_rot = _signed_fwht_np(h_np, signs_np, b, inverse=False)
-        h_rot = _signed_fwht_np(h_rot.T, signs_np, b, inverse=False).T
+        if skip_input_rotation:
+            h_rot = h_np
+        else:
+            h_rot = _signed_fwht_np(h_np, signs_np, b, inverse=False)
+            h_rot = _signed_fwht_np(h_rot.T, signs_np, b, inverse=False).T
 
         dx_rot: np.ndarray | None = None
         if dX_X is not None and gptaq_alpha != 0.0:
@@ -1695,8 +1765,11 @@ def quantize_matrix(
                 dx_pad = np.zeros((padded_in, padded_in), dtype=np.float32)
                 dx_pad[:in_features, :in_features] = dx_np
                 dx_np = dx_pad
-            dx_rot = _signed_fwht_np(dx_np, signs_np, b, inverse=False)
-            dx_rot = _signed_fwht_np(dx_rot.T, signs_np, b, inverse=False).T
+            if skip_input_rotation:
+                dx_rot = dx_np
+            else:
+                dx_rot = _signed_fwht_np(dx_np, signs_np, b, inverse=False)
+                dx_rot = _signed_fwht_np(dx_rot.T, signs_np, b, inverse=False).T
 
         if schur_replay or curvature_weight:
             packed_2d, scales_1d = _schur_replay_ldlq_quantize(
@@ -1799,6 +1872,7 @@ def quantize_matrix_ldlq(
     svh: torch.Tensor | np.ndarray | None = None,
     h_out: torch.Tensor | np.ndarray | None = None,
     schur_block: int = 16,
+    skip_input_rotation: bool = False,
 ) -> QuantizedMatrix:
     """Hessian-aware LDLQ (and optional GPTAQ asymmetric) matrix quantizer."""
     return quantize_matrix(
@@ -1822,6 +1896,7 @@ def quantize_matrix_ldlq(
         svh=svh,
         h_out=h_out,
         schur_block=schur_block,
+        skip_input_rotation=skip_input_rotation,
     )
 
 

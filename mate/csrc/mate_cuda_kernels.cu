@@ -3244,7 +3244,7 @@ __global__ void __launch_bounds__(256, 2) cptc_encode_tiles_kernel_impl(
     }
     __syncthreads();
 
-    const int bp_row_off = tid * 128;
+    const int bp_row_off = (BITS <= 4) ? (tid * 128) : (tid * 256);
     for (int iter = 0; iter < n_iters; ++iter) {
         const float cur_s = sh_scale;
         sh_norm[tid] = w_val / cur_s;
@@ -3307,7 +3307,7 @@ __global__ void __launch_bounds__(256, 2) cptc_encode_tiles_kernel_impl(
 
         const int start_s = sh_best_s;
 
-        // Pass 2: constrain start and end to start_s, packing 2 backpointers per byte.
+        // Pass 2: constrain start and end to start_s.
         if (tid < n_surv) {
             sh_ca[tid] = (tid == start_s) ? 0.0f : 1e30f;
         }
@@ -3333,7 +3333,11 @@ __global__ void __launch_bounds__(256, 2) cptc_encode_tiles_kernel_impl(
                         }
                     }
                     sh_cb[tid] = best_c;
-                    saved_lo = best_d;
+                    if constexpr (BITS <= 4) {
+                        saved_lo = best_d;
+                    } else {
+                        sh_bp[bp_row_off + t] = static_cast<uint8_t>(best_d);
+                    }
                 } else {
                     #pragma unroll
                     for (int d = 0; d < N_SYM; ++d) {
@@ -3346,7 +3350,11 @@ __global__ void __launch_bounds__(256, 2) cptc_encode_tiles_kernel_impl(
                         }
                     }
                     sh_ca[tid] = best_c;
-                    sh_bp[bp_row_off + (t >> 1)] = static_cast<uint8_t>(saved_lo | (best_d << 4));
+                    if constexpr (BITS <= 4) {
+                        sh_bp[bp_row_off + (t >> 1)] = static_cast<uint8_t>(saved_lo | (best_d << 4));
+                    } else {
+                        sh_bp[bp_row_off + t] = static_cast<uint8_t>(best_d);
+                    }
                 }
             }
             __syncthreads();
@@ -3356,8 +3364,13 @@ __global__ void __launch_bounds__(256, 2) cptc_encode_tiles_kernel_impl(
             int cur_s = start_s;
             for (int rev = 0; rev < 256; ++rev) {
                 const int t = 255 - rev;
-                const int packed_bp = static_cast<int>(sh_bp[cur_s * 128 + (t >> 1)]);
-                const int d = ((t & 1) == 0) ? (packed_bp & 0xF) : (packed_bp >> 4);
+                int d;
+                if constexpr (BITS <= 4) {
+                    const int packed_bp = static_cast<int>(sh_bp[cur_s * 128 + (t >> 1)]);
+                    d = ((t & 1) == 0) ? (packed_bp & 0xF) : (packed_bp >> 4);
+                } else {
+                    d = static_cast<int>(sh_bp[cur_s * 256 + t]);
+                }
                 const int q = (cur_s << BITS) | d;
                 sh_syms[t] = static_cast<uint8_t>(q >> m_bits);
                 sh_norm[t] = __ldg(&state_vals[q]);
@@ -3475,11 +3488,13 @@ std::tuple<torch::Tensor, torch::Tensor> mate_cuda_cptc_encode_tiles(
                 "cptc_encode_tiles tensors must be CUDA tensors");
     TORCH_CHECK(tiles.dim() == 2 && tiles.size(1) == 256,
                 "tiles must have shape [num_tiles, 256]");
-    TORCH_CHECK(bits >= 1 && bits <= 4, "cptc_encode_tiles supports 1 <= bits <= 4");
+    TORCH_CHECK(bits >= 1 && bits <= 6, "cptc_encode_tiles supports 1 <= bits <= 6");
     TORCH_CHECK(trellis_depth >= bits && trellis_depth <= 12,
                 "cptc_encode_tiles supports bits <= trellis_depth <= 12");
     const int64_t n_surv = 1LL << (trellis_depth - bits);
-    TORCH_CHECK(n_surv <= 256, "cptc_encode_tiles requires 2^(trellis_depth - bits) <= 256");
+    const int64_t max_surv = (bits <= 4) ? 256 : 128;
+    TORCH_CHECK(n_surv <= max_surv,
+                "cptc_encode_tiles exceeds shared-memory survivor limit");
     TORCH_CHECK(state_vals.numel() >= (1LL << trellis_depth),
                 "state_vals must have at least 2^trellis_depth entries");
     TORCH_CHECK(subspace_dim == 64 || subspace_dim == 128,
@@ -3584,6 +3599,40 @@ std::tuple<torch::Tensor, torch::Tensor> mate_cuda_cptc_encode_tiles(
                 break;
             case 4:
                 cptc_encode_tiles_kernel_impl<4><<<grid, 256, 0, stream>>>(
+                    t_c.data_ptr<float>(),
+                    sv_c.data_ptr<float>(),
+                    packed.data_ptr<uint8_t>(),
+                    scales.data_ptr<float>(),
+                    num_tiles,
+                    depth_i,
+                    d_ptr,
+                    d_mode,
+                    h_ptr,
+                    h_mode,
+                    h_len,
+                    sub_i,
+                    ng_i,
+                    iters_i);
+                break;
+            case 5:
+                cptc_encode_tiles_kernel_impl<5><<<grid, 256, 0, stream>>>(
+                    t_c.data_ptr<float>(),
+                    sv_c.data_ptr<float>(),
+                    packed.data_ptr<uint8_t>(),
+                    scales.data_ptr<float>(),
+                    num_tiles,
+                    depth_i,
+                    d_ptr,
+                    d_mode,
+                    h_ptr,
+                    h_mode,
+                    h_len,
+                    sub_i,
+                    ng_i,
+                    iters_i);
+                break;
+            case 6:
+                cptc_encode_tiles_kernel_impl<6><<<grid, 256, 0, stream>>>(
                     t_c.data_ptr<float>(),
                     sv_c.data_ptr<float>(),
                     packed.data_ptr<uint8_t>(),

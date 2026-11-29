@@ -373,6 +373,7 @@ class TrellisLinear(nn.Module):
             beam_width=beam_width,
             seed=seed,
             role=role,
+            skip_input_rotation=input_already_rotated,
         )
         return cls(
             qm,

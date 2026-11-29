@@ -1529,11 +1529,24 @@ def cptc_encode_tiles(
     state_vals: torch.Tensor,
     bits: int,
     trellis_depth: int,
+    d_col: torch.Tensor | None = None,
+    h_out: torch.Tensor | None = None,
+    subspace_dim: int = 128,
+    n_groups: int = 1,
+    scale_iters: int = 3,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Native CUDA 2-pass exact tail-biting Viterbi CPTC tile encoder."""
     ext = get_cuda_ext()
     return ext.mate_cuda_cptc_encode_tiles(
-        tiles, state_vals, int(bits), int(trellis_depth),
+        tiles,
+        state_vals,
+        int(bits),
+        int(trellis_depth),
+        d_col,
+        h_out,
+        int(subspace_dim),
+        int(n_groups),
+        int(scale_iters),
     )
 
 

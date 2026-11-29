@@ -622,9 +622,12 @@ def _absorb_rmsnorm_into_linears(norm: nn.Module, linears: list[nn.Linear]) -> b
         for lin in linears:
             if lin.weight.shape[1] != scale.numel():
                 continue
-            w_f64 = lin.weight.detach().to(torch.float64)
-            s_dev = scale.to(device=w_f64.device)
-            lin.weight.copy_((w_f64 * s_dev.unsqueeze(0)).to(dtype=lin.weight.dtype))
+            s_dev = scale.to(device=lin.weight.device)
+            n_rows = lin.weight.shape[0]
+            for r0 in range(0, n_rows, 4096):
+                r1 = min(r0 + 4096, n_rows)
+                w_chunk = lin.weight[r0:r1].detach().to(torch.float64)
+                lin.weight[r0:r1].copy_((w_chunk * s_dev.unsqueeze(0)).to(dtype=lin.weight.dtype))
         if unit_offset:
             w.zero_()
         else:
@@ -633,21 +636,37 @@ def _absorb_rmsnorm_into_linears(norm: nn.Module, linears: list[nn.Linear]) -> b
 
 
 def _right_rotate_weight(w: torch.Tensor, signs: torch.Tensor, block_size: int) -> torch.Tensor:
-    """Compute W @ Q where Q = diag(signs) H_block using float64 intermediates."""
-    w_f64 = w.detach().to(torch.float64)
-    rot = _fwht_torch_subspace_typed(w_f64, signs.to(device=w_f64.device), block_size, inverse=False)
-    return rot.to(dtype=w.dtype)
+    """Compute W @ Q where Q = diag(signs) H_block using chunked float64 intermediates."""
+    n_rows = w.shape[0]
+    s_dev = signs.to(device=w.device)
+    if n_rows <= 4096:
+        w_f64 = w.detach().to(torch.float64)
+        return _fwht_torch_subspace_typed(w_f64, s_dev, block_size, inverse=False).to(dtype=w.dtype)
+    out = torch.empty_like(w)
+    for r0 in range(0, n_rows, 4096):
+        r1 = min(r0 + 4096, n_rows)
+        w_f64 = w[r0:r1].detach().to(torch.float64)
+        out[r0:r1].copy_(_fwht_torch_subspace_typed(w_f64, s_dev, block_size, inverse=False).to(dtype=w.dtype))
+    return out
 
 
 def _left_rotate_weight_transpose(
     w: torch.Tensor, signs: torch.Tensor, block_size: int
 ) -> torch.Tensor:
-    """Compute Q^T @ W where Q = diag(signs) H_block using float64 intermediates."""
-    wt_f64 = w.detach().transpose(0, 1).contiguous().to(torch.float64)
-    rot_t = _fwht_torch_subspace_typed(
-        wt_f64, signs.to(device=wt_f64.device), block_size, inverse=False
-    )
-    return rot_t.transpose(0, 1).contiguous().to(dtype=w.dtype)
+    """Compute Q^T @ W where Q = diag(signs) H_block using chunked float64 intermediates."""
+    n_cols = w.shape[1]
+    s_dev = signs.to(device=w.device)
+    if n_cols <= 4096:
+        wt_f64 = w.detach().transpose(0, 1).contiguous().to(torch.float64)
+        rot_t = _fwht_torch_subspace_typed(wt_f64, s_dev, block_size, inverse=False)
+        return rot_t.transpose(0, 1).contiguous().to(dtype=w.dtype)
+    out = torch.empty_like(w)
+    for c0 in range(0, n_cols, 4096):
+        c1 = min(c0 + 4096, n_cols)
+        wt_f64 = w[:, c0:c1].detach().transpose(0, 1).contiguous().to(torch.float64)
+        rot_t = _fwht_torch_subspace_typed(wt_f64, s_dev, block_size, inverse=False)
+        out[:, c0:c1].copy_(rot_t.transpose(0, 1).contiguous().to(dtype=w.dtype))
+    return out
 
 
 def _find_embed_and_head(
