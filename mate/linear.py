@@ -278,6 +278,8 @@ class TrellisLinear(nn.Module):
         qm: QuantizedMatrix,
         bias: torch.Tensor | None = None,
         compute_mode: str = "fp32",
+        svh: torch.Tensor | None = None,
+        input_already_rotated: bool = False,
     ):
         super().__init__()
         if compute_mode not in ("fp32", "int8"):
@@ -293,6 +295,7 @@ class TrellisLinear(nn.Module):
         self.role = qm.role
         self.subspace_dim = qm.subspace_dim
         self.compute_mode = compute_mode
+        self.input_already_rotated = bool(input_already_rotated)
 
         self.register_buffer("packed", qm.packed.contiguous())
         self.register_buffer("tile_scales", qm.tile_scales.contiguous())
@@ -300,6 +303,17 @@ class TrellisLinear(nn.Module):
         self.register_buffer("lut_i8", qm.lut_i8.contiguous())
         self.register_buffer("lut_e2m5", qm.lut_e2m5.contiguous())
         self.register_buffer("signs_in", qm.signs_in.contiguous())
+        if svh is not None:
+            if svh.ndim != 1 or int(svh.numel()) != qm.out_features:
+                raise ValueError(
+                    f"svh must have shape ({qm.out_features},), got {tuple(svh.shape)}"
+                )
+            self.register_buffer(
+                "svh",
+                svh.detach().to(device=qm.packed.device, dtype=torch.float32).contiguous(),
+            )
+        else:
+            self.register_buffer("svh", None)
         self._is_poly_alu: bool = is_poly_alu_lut(qm.lut_f32.detach().cpu().numpy())
         self.register_buffer(
             "op_cfg",
@@ -318,6 +332,7 @@ class TrellisLinear(nn.Module):
         orig_scales = self.tile_scales
         orig_scale_dtype = orig_scales.dtype
         orig_lut = self.lut_f32
+        orig_svh = self.svh
         super()._apply(fn, recurse=recurse)
         target_scale_dtype = torch.float16 if orig_scale_dtype == torch.float16 else torch.float32
         if self.tile_scales.dtype != target_scale_dtype:
@@ -327,6 +342,10 @@ class TrellisLinear(nn.Module):
         if self.lut_f32.dtype != torch.float32:
             self.lut_f32 = orig_lut.to(
                 device=self.lut_f32.device, dtype=torch.float32
+            ).contiguous()
+        if self.svh is not None and orig_svh is not None and self.svh.dtype != torch.float32:
+            self.svh = orig_svh.to(
+                device=self.svh.device, dtype=torch.float32
             ).contiguous()
         return self
 
@@ -342,6 +361,8 @@ class TrellisLinear(nn.Module):
         seed: int = 0,
         role: str = "dense",
         compute_mode: str = "fp32",
+        svh: torch.Tensor | None = None,
+        input_already_rotated: bool = False,
     ) -> TrellisLinear:
         qm = quantize_matrix(
             linear.weight.data,
@@ -353,7 +374,13 @@ class TrellisLinear(nn.Module):
             seed=seed,
             role=role,
         )
-        return cls(qm, bias=linear.bias, compute_mode=compute_mode)
+        return cls(
+            qm,
+            bias=linear.bias,
+            compute_mode=compute_mode,
+            svh=svh,
+            input_already_rotated=input_already_rotated,
+        )
 
     def to_quantized_matrix(self) -> QuantizedMatrix:
         return QuantizedMatrix(
@@ -376,15 +403,21 @@ class TrellisLinear(nn.Module):
         )
 
     def dequantize(self) -> torch.Tensor:
-        return dequantize_matrix(self.to_quantized_matrix())
+        w = dequantize_matrix(self.to_quantized_matrix())
+        if self.svh is not None:
+            w = w * self.svh.detach().to(device=w.device, dtype=w.dtype).unsqueeze(1)
+        return w
 
     def weight_bytes(self) -> int:
-        return (
+        total = (
             self.packed.numel()
             + self.tile_scales.numel() * self.tile_scales.element_size()
             + self.lut_i8.numel()
             + self.signs_in.numel()
         )
+        if self.svh is not None:
+            total += self.svh.numel() * self.svh.element_size()
+        return total
 
     def forward_from_rotated(
         self,
@@ -404,7 +437,7 @@ class TrellisLinear(nn.Module):
                 .reshape(*orig_shape[:-1], self.in_features)
                 .to(target_dtype)
             )
-        return trellis_linear_rotated_fwd(
+        out = trellis_linear_rotated_fwd(
             x_rot,
             self.packed,
             self.tile_scales,
@@ -416,11 +449,18 @@ class TrellisLinear(nn.Module):
             a0=self.a0,
             a1=self.a1,
             subspace_dim=self.subspace_dim,
-            bias=self.bias,
+            bias=None if self.svh is not None else self.bias,
             op_cfg=self.op_cfg,
             out_dtype=out_dtype,
             poly_alu=self._is_poly_alu,
         )
+        if self.svh is not None:
+            out = (out.to(torch.float32) * self.svh.to(device=out.device, dtype=torch.float32)).to(
+                out.dtype
+            )
+            if self.bias is not None:
+                out = out + self.bias.to(out.dtype)
+        return out
 
     def uses_dp4a_i8(self, out_dtype: torch.dtype) -> bool:
         """Return True if M=1 decode on this projection routes to DP4A INT8 GEMV."""
@@ -466,11 +506,27 @@ class TrellisLinear(nn.Module):
                 deterministic=_DETERMINISTIC_GEMM,
             )
         out = y.reshape(*x_i8.shape[:-1], self.out_features)
+        if self.svh is not None:
+            out = (out.to(torch.float32) * self.svh.to(device=out.device, dtype=torch.float32)).to(
+                out.dtype
+            )
         if self.bias is not None:
             out = out + self.bias.to(out.dtype)
         return out
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.input_already_rotated and (not torch.is_grad_enabled() or not x.requires_grad):
+            orig_shape = x.shape
+            x2d = x.reshape(-1, self.in_features)
+            if self.padded_in > self.in_features:
+                x_rot = F.pad(x2d, (0, self.padded_in - self.in_features)).contiguous()
+            else:
+                x_rot = x2d.contiguous()
+            return self.forward_from_rotated(
+                x_rot.reshape(*orig_shape[:-1], self.padded_in),
+                out_dtype=x.dtype,
+            )
+
         if (
             x.device.type == "cuda"
             and (not torch.is_grad_enabled() or not x.requires_grad)
@@ -512,6 +568,10 @@ class TrellisLinear(nn.Module):
             self.subspace_dim,
             self._is_poly_alu,
         )
+        if self.svh is not None:
+            out = (out.to(torch.float32) * self.svh.to(device=out.device, dtype=torch.float32)).to(
+                out.dtype
+            )
         if self.bias is not None:
             out = out + self.bias.to(out.dtype)
         return out

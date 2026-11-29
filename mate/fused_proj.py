@@ -138,7 +138,8 @@ def _linear_forward_from_rotated(
     out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Evaluate a TrellisLinear directly from pre-rotated activations x_rot (..., padded_in)."""
-    return trellis_linear_rotated_fwd(
+    svh = getattr(lin, "svh", None)
+    out = trellis_linear_rotated_fwd(
         x_rot,
         lin.packed,
         lin.tile_scales,
@@ -150,11 +151,16 @@ def _linear_forward_from_rotated(
         a0=lin.a0,
         a1=lin.a1,
         subspace_dim=lin.subspace_dim,
-        bias=lin.bias,
+        bias=None if svh is not None else lin.bias,
         op_cfg=lin.op_cfg,
         out_dtype=out_dtype,
         poly_alu=getattr(lin, "_is_poly_alu", None),
     )
+    if svh is not None:
+        out = (out.to(torch.float32) * svh.to(device=out.device, dtype=torch.float32)).to(out.dtype)
+        if lin.bias is not None:
+            out = out + lin.bias.to(out.dtype)
+    return out
 
 
 class FusedTrellisProjection(nn.Module):
@@ -505,6 +511,9 @@ class BandedLMHeadLinear(nn.Module):
         seed: int = 0,
         compute_mode: str = "fp32",
         hot_precision: str = "auto",
+        banded_top_k: int | None = None,
+        banded_hot_bits: int = 8,
+        banded_tail_bits: int = 5,
     ) -> BandedLMHeadLinear:
         """Build a multi-band quantized lm_head from an nn.Linear and token probability distribution."""
         if hot_precision not in ("auto", "trellis", "int8", "nf12", "bf16"):
@@ -522,13 +531,55 @@ class BandedLMHeadLinear(nn.Module):
                 ranks = torch.arange(1, vocab_size + 1, dtype=torch.float64, device=device)
                 row_norms = linear.weight.detach().to(torch.float64).norm(dim=1).clamp(min=1e-6)
                 token_probs = row_norms / ranks
-            plan = build_probability_banded_lm_head_plan(
-                token_probs=token_probs,
-                target_bpw=target_bpw,
-                n_bands=n_bands,
-                min_bits=min_bits,
-                max_bits=max_bits,
-            )
+            if banded_top_k is not None:
+                probs_1d = token_probs.detach().to(device=device, dtype=torch.float64).reshape(-1)
+                if int(probs_1d.numel()) != vocab_size:
+                    raise ValueError(
+                        f"token_probs length ({int(probs_1d.numel())}) does not match vocab_size ({vocab_size})"
+                    )
+                probs_norm = probs_1d.clamp(min=0.0)
+                total_p = float(probs_norm.sum().item())
+                if total_p > 0.0:
+                    probs_norm = probs_norm / total_p
+                sorted_idx = torch.argsort(probs_norm, descending=True)
+                top_k = max(1, min(int(banded_top_k), vocab_size))
+                row_bits_plan = torch.full(
+                    (vocab_size,), int(banded_tail_bits), dtype=torch.int64, device=device
+                )
+                row_bits_plan[sorted_idx[:top_k]] = int(banded_hot_bits)
+                if top_k < vocab_size:
+                    band_bits_plan = [int(banded_hot_bits), int(banded_tail_bits)]
+                    band_ranges = [(0, top_k), (top_k, vocab_size)]
+                    hot_mass = float(probs_norm[sorted_idx[:top_k]].sum().item())
+                    tail_mass = float(probs_norm[sorted_idx[top_k:]].sum().item())
+                    band_mass = [hot_mass, tail_mass]
+                    exp_bpw = (
+                        float(top_k * banded_hot_bits + (vocab_size - top_k) * banded_tail_bits)
+                        / float(max(1, vocab_size))
+                    )
+                else:
+                    band_bits_plan = [int(banded_hot_bits)]
+                    band_ranges = [(0, vocab_size)]
+                    band_mass = [1.0]
+                    exp_bpw = float(banded_hot_bits)
+                plan = LMHeadBandPlan(
+                    vocab_size=vocab_size,
+                    n_bands=len(band_bits_plan),
+                    band_bits=band_bits_plan,
+                    row_bits=row_bits_plan.cpu(),
+                    sorted_vocab_indices=sorted_idx.cpu(),
+                    band_ranges=band_ranges,
+                    band_prob_mass=band_mass,
+                    expected_bpw=exp_bpw,
+                )
+            else:
+                plan = build_probability_banded_lm_head_plan(
+                    token_probs=token_probs,
+                    target_bpw=target_bpw,
+                    n_bands=n_bands,
+                    min_bits=min_bits,
+                    max_bits=max_bits,
+                )
 
         if plan.vocab_size != vocab_size:
             raise ValueError(
@@ -772,6 +823,9 @@ def quantize_lm_head(
     row_chunk: int = 512,
     allow_missing: bool = False,
     return_stats: bool = False,
+    banded_top_k: int | None = None,
+    banded_hot_bits: int = 8,
+    banded_tail_bits: int = 5,
 ) -> nn.Module | None | tuple[int, int, nn.Module | None]:
     """Quantize or compress a model's lm_head in-place.
 
@@ -783,13 +837,15 @@ def quantize_lm_head(
     - "trellis4": 4-bit CPTC-TQIR TrellisLinear (~4x smaller).
     - "trellis5": 5-bit CPTC-TQIR TrellisLinear (~3.2x smaller).
     - "trellis6": 6-bit CPTC-TQIR TrellisLinear (~2.6x smaller, Q6_K-grade quality).
+    - "int8": per-output-channel symmetric INT8 linear layer (~2x smaller).
     - "banded": probability-ranked multi-band BandedLMHeadLinear keeping hot tokens
-      at higher precision (4-bit/INT8/NF12/BF16) and tail tokens at 2-3 bit.
+      at higher precision (e.g. 8-bit top-K / 5-bit tail when banded_top_k is set,
+      or probability-allocated multi-band otherwise).
     """
-    if mode not in ("skip", "nf12", "trellis4", "trellis5", "trellis6", "banded"):
+    if mode not in ("skip", "nf12", "trellis4", "trellis5", "trellis6", "int8", "banded"):
         raise ValueError(
             "lm_head mode must be 'skip', 'nf12', 'trellis4', 'trellis5', 'trellis6', "
-            f"or 'banded', got {mode!r}"
+            f"'int8', or 'banded', got {mode!r}"
         )
     if mode == "skip":
         return (0, 0, None) if return_stats else None
@@ -832,6 +888,11 @@ def quantize_lm_head(
         )
         if orig_dev.type != "cpu":
             repl = repl.to(device=orig_dev)
+    elif mode == "int8":
+        repl = Int8Linear.from_linear(lm_head)
+        repl.role = "head"
+        if orig_dev.type != "cpu":
+            repl = repl.to(device=orig_dev)
     else:
         eff_probs = token_probs
         if eff_probs is None and calibration_batches is not None:
@@ -850,6 +911,9 @@ def quantize_lm_head(
             seed=seed,
             compute_mode=compute_mode,
             hot_precision=hot_precision,
+            banded_top_k=banded_top_k,
+            banded_hot_bits=banded_hot_bits,
+            banded_tail_bits=banded_tail_bits,
         )
         if orig_dev.type != "cpu":
             repl = repl.to(device=orig_dev)

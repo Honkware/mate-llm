@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 from pathlib import Path
 import time
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Sequence
 
 import torch
 import torch.nn as nn
@@ -12,6 +13,7 @@ import torch.nn as nn
 from ._int8 import Int8Linear
 from ._policy import DEFAULT_SKIP_NAMES, RoleQuantPolicy, _set_submodule, classify_module_role
 from .linear import HRQLinear, TrellisLinear, TrellisQLoRALinear
+from . import quantize as _quantize_mod
 from .quantize import QuantizedMatrix, load_checkpoint, resolve_hrq_format, save_checkpoint
 
 
@@ -273,6 +275,297 @@ def _sibling_seed_key(name: str) -> tuple[str, str] | None:
     return None
 
 
+def harmonize_in_proj_qkvz_scales(
+    weight: torch.Tensor,
+    qkvz_splits: Sequence[int],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Equalize RMS magnitudes across fused GDN in_proj_qkvz sub-blocks before quantization.
+
+    Fused in_proj_qkvz projections exhibit large scale disparities between qkv and z
+    slices. This helper normalizes each sub-block to the geometric-mean RMS and returns
+    (harmonized_weight, svh) such that harmonized_weight * svh.unsqueeze(1) == weight.
+    """
+    if weight.ndim != 2:
+        raise ValueError(f"expected 2D weight tensor, got shape {tuple(weight.shape)}")
+    splits = [int(s) for s in qkvz_splits]
+    if not splits or any(s <= 0 for s in splits):
+        raise ValueError(f"qkvz_splits must contain positive integers, got {qkvz_splits!r}")
+    out_features = int(weight.shape[0])
+    if sum(splits) != out_features:
+        raise ValueError(
+            f"sum(qkvz_splits)={sum(splits)} does not match weight.shape[0]={out_features}"
+        )
+
+    w_f32 = weight.detach().to(torch.float32)
+    block_rms: list[torch.Tensor] = []
+    off = 0
+    for sz in splits:
+        sub = w_f32[off : off + sz]
+        rms = sub.pow(2).mean().sqrt().clamp(min=1e-8)
+        block_rms.append(rms)
+        off += sz
+
+    rms_vec = torch.stack(block_rms)
+    target_rms = torch.exp(rms_vec.log().mean()).clamp(min=1e-8)
+
+    w_norm = torch.empty_like(w_f32)
+    svh = torch.empty((out_features,), dtype=torch.float32, device=weight.device)
+    off = 0
+    for sz, rms in zip(splits, block_rms):
+        scale = rms / target_rms
+        w_norm[off : off + sz] = w_f32[off : off + sz] / scale
+        svh[off : off + sz] = scale
+        off += sz
+    return w_norm.to(dtype=weight.dtype), svh
+
+
+def _materialize_gptaq_cross_hessian(
+    fp_chunks: list[torch.Tensor],
+    q_chunks: list[torch.Tensor],
+    device: torch.device,
+) -> torch.Tensor:
+    """Compute asymmetric GPTAQ cross-Hessian dX_X = (1/N) (X_fp - X_q)^T X_q."""
+    d_in = q_chunks[0].shape[-1]
+    dev = device if device.type == "cuda" else torch.device("cpu")
+    try:
+        cross = torch.zeros((d_in, d_in), dtype=torch.float32, device=dev)
+        n_tok = 0
+        for ch_fp, ch_q in zip(fp_chunks, q_chunks):
+            xf = ch_fp.to(device=dev, dtype=torch.float32)
+            xq = ch_q.to(device=dev, dtype=torch.float32)
+            cross.addmm_((xf - xq).T, xq)
+            n_tok += int(xq.shape[0])
+            del xf, xq
+        cross.div_(float(max(1, n_tok)))
+        return cross
+    except RuntimeError:
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
+        cross = torch.zeros((d_in, d_in), dtype=torch.float32)
+        n_tok = 0
+        for ch_fp, ch_q in zip(fp_chunks, q_chunks):
+            xf = ch_fp.to(dtype=torch.float32)
+            xq = ch_q.to(dtype=torch.float32)
+            cross.addmm_((xf - xq).T, xq)
+            n_tok += int(xq.shape[0])
+        cross.div_(float(max(1, n_tok)))
+        return cross
+
+
+def _find_decoder_layers(model: nn.Module) -> tuple[str, nn.ModuleList] | None:
+    """Locate the ordered decoder block list and its dotted prefix on common HF models."""
+    inner = getattr(model, "model", None)
+    if inner is not None:
+        layers = getattr(inner, "layers", None)
+        if isinstance(layers, nn.ModuleList) and len(layers) > 0:
+            return "model.layers", layers
+        dec = getattr(inner, "decoder", None)
+        if dec is not None:
+            layers = getattr(dec, "layers", None)
+            if isinstance(layers, nn.ModuleList) and len(layers) > 0:
+                return "model.decoder.layers", layers
+    layers = getattr(model, "layers", None)
+    if isinstance(layers, nn.ModuleList) and len(layers) > 0:
+        return "layers", layers
+    transformer = getattr(model, "transformer", None)
+    if transformer is not None:
+        h = getattr(transformer, "h", None)
+        if isinstance(h, nn.ModuleList) and len(h) > 0:
+            return "transformer.h", h
+    return None
+
+
+def _move_nested(obj: Any, device: torch.device) -> Any:
+    if isinstance(obj, torch.Tensor):
+        return obj.to(device=device)
+    if isinstance(obj, tuple):
+        return tuple(_move_nested(v, device) for v in obj)
+    if isinstance(obj, list):
+        return [_move_nested(v, device) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _move_nested(v, device) for k, v in obj.items()}
+    return obj
+
+
+def _capture_decoder_layer_io(
+    model: nn.Module,
+    layers: nn.ModuleList,
+    calibration_batches: Sequence[dict[str, torch.Tensor] | torch.Tensor],
+) -> tuple[list[torch.Tensor], list[bool], list[list[tuple[tuple[Any, ...], dict[str, Any]]]]]:
+    """Run one teacher pass to capture layer-0 hidden states and per-layer auxiliary kwargs."""
+    n_layers = len(layers)
+    layer0_inputs: list[torch.Tensor] = []
+    layer0_passed_as_kw: list[bool] = []
+    layer_aux: list[list[tuple[tuple[Any, ...], dict[str, Any]]]] = [[] for _ in range(n_layers)]
+    handles = []
+
+    def _make_pre_hook(layer_idx: int):
+        def _pre_hook(_mod: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+            passed_kw = len(args) == 0 and "hidden_states" in kwargs
+            if layer_idx == 0:
+                h = kwargs["hidden_states"] if passed_kw else args[0]
+                layer0_inputs.append(h.detach().cpu().clone())
+                layer0_passed_as_kw.append(passed_kw)
+            extra_args = () if passed_kw else tuple(
+                a.detach().cpu().clone() if isinstance(a, torch.Tensor) else a for a in args[1:]
+            )
+            extra_kwargs: dict[str, Any] = {}
+            for k, v in kwargs.items():
+                if k in ("hidden_states", "past_key_values", "past_key_value"):
+                    continue
+                if k == "use_cache":
+                    extra_kwargs[k] = False
+                else:
+                    extra_kwargs[k] = _move_nested(v, torch.device("cpu"))
+            layer_aux[layer_idx].append((extra_args, extra_kwargs))
+
+        return _pre_hook
+
+    for idx, layer in enumerate(layers):
+        handles.append(layer.register_forward_pre_hook(_make_pre_hook(idx), with_kwargs=True))
+
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.no_grad():
+            for batch in calibration_batches:
+                if isinstance(batch, dict):
+                    model(**batch)
+                else:
+                    model(batch)
+    finally:
+        for h in handles:
+            h.remove()
+        model.train(was_training)
+
+    return layer0_inputs, layer0_passed_as_kw, layer_aux
+
+
+def _run_decoder_block(
+    block: nn.Module,
+    block_inputs: list[torch.Tensor],
+    passed_as_kw: list[bool],
+    aux_list: list[tuple[tuple[Any, ...], dict[str, Any]]],
+    hook_targets: dict[str, nn.Linear] | None = None,
+    *,
+    return_outputs: bool = True,
+) -> tuple[list[torch.Tensor], dict[str, list[torch.Tensor]]]:
+    """Run a single decoder block across calibration batches, optionally capturing linear inputs."""
+    block_dev = next(block.parameters()).device if any(True for _ in block.parameters()) else torch.device("cpu")
+    acts: dict[str, list[torch.Tensor]] = {name: [] for name in (hook_targets or ())}
+    handles = []
+
+    if hook_targets:
+        def _make_hook(lname: str):
+            def _hook(_mod: nn.Module, inp: tuple[torch.Tensor, ...], _out: torch.Tensor) -> None:
+                t = inp[0].detach()
+                acts[lname].append(t.reshape(-1, t.shape[-1]).to(device="cpu").clone())
+
+            return _hook
+
+        for lname, mod in hook_targets.items():
+            handles.append(mod.register_forward_hook(_make_hook(lname)))
+
+    outputs: list[torch.Tensor] = []
+    was_training = block.training
+    block.eval()
+    try:
+        with torch.no_grad():
+            for h_cpu, as_kw, (extra_args, extra_kwargs) in zip(block_inputs, passed_as_kw, aux_list):
+                h_dev = h_cpu.to(device=block_dev)
+                args_dev = _move_nested(extra_args, block_dev)
+                kwargs_dev = _move_nested(extra_kwargs, block_dev)
+                if as_kw:
+                    out = block(hidden_states=h_dev, **kwargs_dev)
+                else:
+                    out = block(h_dev, *args_dev, **kwargs_dev)
+                if return_outputs:
+                    out_h = out[0] if isinstance(out, tuple) else out
+                    outputs.append(out_h.detach().cpu().clone())
+    finally:
+        for h in handles:
+            h.remove()
+        block.train(was_training)
+
+    return outputs, acts
+
+
+def _quantize_trellis_with_optional_gptaq(
+    lin: nn.Linear,
+    *,
+    bits: int,
+    trellis_depth: int,
+    mode: str,
+    hessian: torch.Tensor | None,
+    dX_X: torch.Tensor | None,
+    beam_width: int,
+    seed: int,
+    role: str,
+    compute_mode: str,
+) -> TrellisLinear:
+    """Quantize an nn.Linear to TrellisLinear, forwarding dX_X when the backend accepts it."""
+    input_rotated = bool(getattr(lin, "input_already_rotated", False))
+    if mode == "ldlq" and hessian is not None and dX_X is not None:
+        ldlq_fn = getattr(_quantize_mod, "quantize_matrix_ldlq", None)
+        if callable(ldlq_fn):
+            sig = inspect.signature(ldlq_fn)
+            params = sig.parameters
+            dx_key = next((k for k in ("dX_X", "dx_x", "delta_h") if k in params), None)
+            if dx_key is not None:
+                call_kw: dict[str, Any] = {
+                    "bits": bits,
+                    "trellis_depth": trellis_depth,
+                    "hessian": hessian,
+                    dx_key: dX_X,
+                    "beam_width": beam_width,
+                    "seed": seed,
+                    "role": role,
+                }
+                filtered_kw = {k: v for k, v in call_kw.items() if k in params}
+                qm = ldlq_fn(lin.weight.data, **filtered_kw)
+                return TrellisLinear(
+                    qm,
+                    bias=lin.bias,
+                    compute_mode=compute_mode,
+                    input_already_rotated=input_rotated,
+                )
+
+        qm_sig = inspect.signature(_quantize_mod.quantize_matrix)
+        qm_params = qm_sig.parameters
+        dx_key = next((k for k in ("dX_X", "dx_x", "delta_h") if k in qm_params), None)
+        if dx_key is not None:
+            qm = _quantize_mod.quantize_matrix(
+                lin.weight.data,
+                bits=bits,
+                trellis_depth=trellis_depth,
+                mode=mode,
+                hessian=hessian,
+                beam_width=beam_width,
+                seed=seed,
+                role=role,
+                **{dx_key: dX_X},
+            )
+            return TrellisLinear(
+                qm,
+                bias=lin.bias,
+                compute_mode=compute_mode,
+                input_already_rotated=input_rotated,
+            )
+
+    return TrellisLinear.from_linear(
+        lin,
+        bits=bits,
+        trellis_depth=trellis_depth,
+        mode=mode,
+        hessian=hessian,
+        beam_width=beam_width,
+        seed=seed,
+        role=role,
+        compute_mode=compute_mode,
+        input_already_rotated=input_rotated,
+    )
+
+
 def quantize_model(
     model: nn.Module,
     policy: RoleQuantPolicy | None = None,
@@ -293,6 +586,9 @@ def quantize_model(
     bits: int | float | None = None,
     lm_head_bits: int | float | None = None,
     hrq_fmt: int | None = None,
+    sequential: bool = False,
+    gptaq: bool = False,
+    banded_top_k: int | None = None,
 ) -> QuantReport:
     """Replace eligible nn.Linear layers in-place using CPTC-TQIR, HRQ, or INT8.
 
@@ -303,12 +599,15 @@ def quantize_model(
     When double_hadamard=True, layers use DoubleHadamardTrellisLinear (U W V^T).
     Set codec="hrq" (or "hrq25", "hrq_bp2b", "hrq_pair2b") with bits=2|2.5|3|4
     and optional lm_head_bits=4 to quantize layers into HRQLinear.
-    Set lm_head_mode to "nf12", "trellis4", or "banded" to also compress lm_head
-    (default "skip" leaves lm_head untouched).
+    Set lm_head_mode to "nf12", "trellis4", "trellis5", "trellis6", "int8", or
+    "banded" to also compress lm_head (default "skip" leaves lm_head untouched).
+    Set sequential=True (and optionally gptaq=True) with calibration_batches to
+    propagate teacher X_fp and quantized X_q layer-by-layer through decoder blocks.
     """
-    if lm_head_mode not in ("skip", "nf12", "trellis4", "banded"):
+    if lm_head_mode not in ("skip", "nf12", "trellis4", "trellis5", "trellis6", "int8", "banded"):
         raise ValueError(
-            f"lm_head_mode must be 'skip', 'nf12', 'trellis4', or 'banded', got {lm_head_mode!r}"
+            "lm_head_mode must be 'skip', 'nf12', 'trellis4', 'trellis5', 'trellis6', "
+            f"'int8', or 'banded', got {lm_head_mode!r}"
         )
     codec_norm = codec.strip().lower()
     use_hrq = codec_norm.startswith("hrq") or hrq_fmt is not None
@@ -341,16 +640,20 @@ def quantize_model(
             tower_layers.add(name)
         targets.append((name, role))
 
-    cal_batches = (
-        list(calibration_batches)
-        if (lm_head_mode == "banded" and calibration_batches is not None)
-        else calibration_batches
+    need_batch_list = (
+        calibration_batches is not None
+        and (lm_head_mode == "banded" or sequential or gptaq)
     )
+    cal_batches = list(calibration_batches) if need_batch_list else calibration_batches
+    use_sequential = bool(sequential or gptaq) and cal_batches is not None and len(targets) > 0
+    decoder_info = _find_decoder_layers(model) if use_sequential else None
+    if decoder_info is None:
+        use_sequential = False
 
     name_to_group: dict[str, int] = {}
     group_chunks: dict[int, list[torch.Tensor]] = {}
     group_refs: dict[int, int] = {}
-    if (mode == "ldlq" or target_bpw is not None) and cal_batches is not None:
+    if ((mode == "ldlq" and not use_sequential) or target_bpw is not None) and cal_batches is not None:
         t_h0 = time.perf_counter()
         name_to_group, group_chunks, group_refs = _collect_calibration_inputs(
             model, cal_batches, {n for n, _ in targets}
@@ -436,14 +739,22 @@ def quantize_model(
     cached_hess: torch.Tensor | None = None
 
     first_dev = next(model.parameters()).device if any(True for _ in model.parameters()) else torch.device("cpu")
-    offload_cuda = first_dev.type == "cuda" and n_total >= 32
+    offload_cuda = first_dev.type == "cuda" and n_total >= 32 and not use_sequential
     if offload_cuda:
         model.to("cpu")
         torch.cuda.empty_cache()
 
     sibling_seeds: dict[tuple[str, str], int] = {}
+    quantized_so_far = 0
 
-    for idx, (name, role) in enumerate(targets):
+    def _quantize_one_target(
+        idx_pos: int,
+        name: str,
+        role: str,
+        hess: torch.Tensor | None,
+        dx_x: torch.Tensor | None = None,
+    ) -> None:
+        nonlocal orig_bytes, quant_bytes, quantized_so_far
         lin = model.get_submodule(name)
         assert isinstance(lin, nn.Linear)
         # Measure FP16 baseline bytes (2 bytes/param) matching standard LLM serving.
@@ -451,24 +762,11 @@ def quantize_model(
         orig_dev = first_dev if offload_cuda else lin.weight.device
         by_role[role] = by_role.get(role, 0) + 1
 
-        gid = name_to_group.pop(name, None)
-        hess: torch.Tensor | None = None
-        if mode == "ldlq" and gid is not None and gid in group_chunks:
-            if cached_gid == gid and cached_hess is not None:
-                hess = cached_hess
-            else:
-                cached_hess = None
-                cached_gid = None
-                hess = _materialize_hessian(group_chunks[gid], orig_dev)
-                if group_refs.get(gid, 1) > 1:
-                    cached_gid = gid
-                    cached_hess = hess
-
         sib_key = _sibling_seed_key(name)
         if sib_key is not None:
-            layer_seed = sibling_seeds.setdefault(sib_key, seed + idx)
+            layer_seed = sibling_seeds.setdefault(sib_key, seed + idx_pos)
         else:
-            layer_seed = seed + idx
+            layer_seed = seed + idx_pos
 
         if (role == "shared_expert" and pol.shared_expert_bits >= 8) or (
             name in tower_layers and tower_bits >= 8
@@ -508,12 +806,13 @@ def quantize_model(
                     compute_mode=pol.compute_mode,
                 )
             else:
-                repl = TrellisLinear.from_linear(
+                repl = _quantize_trellis_with_optional_gptaq(
                     lin,
                     bits=int(layer_bits),
                     trellis_depth=pol.trellis_depth,
                     mode=mode,
                     hessian=hess,
+                    dX_X=dx_x,
                     beam_width=pol.beam_width,
                     seed=layer_seed,
                     role=role,
@@ -524,22 +823,145 @@ def quantize_model(
         if orig_dev.type != "cpu":
             repl = repl.to(orig_dev)
         _set_submodule(model, name, repl)
-        del lin, hess
-        if gid is not None:
-            rem = group_refs.get(gid, 1) - 1
-            group_refs[gid] = rem
-            if rem <= 0:
-                group_chunks.pop(gid, None)
-                if cached_gid == gid:
-                    cached_hess = None
-                    cached_gid = None
-
-        if verbose and ((idx + 1) % log_every == 0 or (idx + 1) == n_total):
+        del lin
+        quantized_so_far += 1
+        if verbose and (quantized_so_far % log_every == 0 or quantized_so_far == n_total):
             elapsed = time.perf_counter() - t_q0
             print(
-                f"  [{idx + 1:4d}/{n_total}] {name} ({elapsed:.1f}s elapsed)",
+                f"  [{quantized_so_far:4d}/{n_total}] {name} ({elapsed:.1f}s elapsed)",
                 flush=True,
             )
+
+    if use_sequential and decoder_info is not None and cal_batches is not None:
+        layers_prefix, decoder_layers = decoder_info
+        block_in_fp, passed_as_kw, layer_aux = _capture_decoder_layer_io(
+            model, decoder_layers, cal_batches
+        )
+        block_in_q = list(block_in_fp)
+        target_index = {name: i for i, (name, _) in enumerate(targets)}
+        handled_targets: set[str] = set()
+        eff_seq_mode = "ldlq" if (mode == "ldlq" or gptaq) else mode
+
+        for l_idx, block in enumerate(decoder_layers):
+            blk_prefix = f"{layers_prefix}.{l_idx}."
+            blk_targets = [(n, r) for n, r in targets if n.startswith(blk_prefix)]
+            if not blk_targets:
+                if l_idx + 1 < len(decoder_layers):
+                    if gptaq:
+                        block_in_fp, _ = _run_decoder_block(
+                            block, block_in_fp, passed_as_kw, layer_aux[l_idx], None
+                        )
+                    block_in_q, _ = _run_decoder_block(
+                        block, block_in_q, passed_as_kw, layer_aux[l_idx], None
+                    )
+                continue
+
+            hook_mods: dict[str, nn.Linear] = {}
+            for name, _ in blk_targets:
+                sub = model.get_submodule(name)
+                if isinstance(sub, nn.Linear):
+                    hook_mods[name] = sub
+
+            fp_acts: dict[str, list[torch.Tensor]] = {}
+            next_block_in_fp: list[torch.Tensor] = []
+            if gptaq:
+                next_block_in_fp, fp_acts = _run_decoder_block(
+                    block,
+                    block_in_fp,
+                    passed_as_kw,
+                    layer_aux[l_idx],
+                    hook_mods,
+                    return_outputs=(l_idx + 1 < len(decoder_layers)),
+                )
+
+            if l_idx == 0 and gptaq:
+                q_acts = fp_acts
+            else:
+                _, q_acts = _run_decoder_block(
+                    block,
+                    block_in_q,
+                    passed_as_kw,
+                    layer_aux[l_idx],
+                    hook_mods,
+                    return_outputs=False,
+                )
+
+            for name, role in blk_targets:
+                lin = model.get_submodule(name)
+                assert isinstance(lin, nn.Linear)
+                orig_dev = lin.weight.device
+                hess = (
+                    _materialize_hessian(q_acts[name], orig_dev)
+                    if (eff_seq_mode == "ldlq" and name in q_acts and q_acts[name])
+                    else None
+                )
+                dx_x = (
+                    _materialize_gptaq_cross_hessian(fp_acts[name], q_acts[name], orig_dev)
+                    if (
+                        gptaq
+                        and eff_seq_mode == "ldlq"
+                        and name in fp_acts
+                        and fp_acts[name]
+                        and name in q_acts
+                        and q_acts[name]
+                    )
+                    else None
+                )
+                saved_mode = mode
+                if eff_seq_mode != mode:
+                    mode = eff_seq_mode
+                try:
+                    _quantize_one_target(target_index[name], name, role, hess, dx_x=dx_x)
+                finally:
+                    mode = saved_mode
+                handled_targets.add(name)
+                del hess, dx_x
+
+            if l_idx + 1 < len(decoder_layers):
+                block_in_q, _ = _run_decoder_block(
+                    block,
+                    block_in_q,
+                    passed_as_kw,
+                    layer_aux[l_idx],
+                    None,
+                    return_outputs=True,
+                )
+                if gptaq:
+                    block_in_fp = next_block_in_fp
+
+        for idx, (name, role) in enumerate(targets):
+            if name in handled_targets:
+                continue
+            _quantize_one_target(idx, name, role, hess=None, dx_x=None)
+    else:
+        for idx, (name, role) in enumerate(targets):
+            lin = model.get_submodule(name)
+            assert isinstance(lin, nn.Linear)
+            orig_dev = first_dev if offload_cuda else lin.weight.device
+
+            gid = name_to_group.pop(name, None)
+            hess: torch.Tensor | None = None
+            if mode == "ldlq" and gid is not None and gid in group_chunks:
+                if cached_gid == gid and cached_hess is not None:
+                    hess = cached_hess
+                else:
+                    cached_hess = None
+                    cached_gid = None
+                    hess = _materialize_hessian(group_chunks[gid], orig_dev)
+                    if group_refs.get(gid, 1) > 1:
+                        cached_gid = gid
+                        cached_hess = hess
+
+            _quantize_one_target(idx, name, role, hess=hess, dx_x=None)
+            del lin, hess
+            if gid is not None:
+                rem = group_refs.get(gid, 1) - 1
+                group_refs[gid] = rem
+                if rem <= 0:
+                    group_chunks.pop(gid, None)
+                    if cached_gid == gid:
+                        cached_hess = None
+                        cached_gid = None
 
     cached_hess = None
     if offload_cuda:
@@ -579,6 +1001,7 @@ def quantize_model(
             compute_mode=pol.compute_mode,
             allow_missing=True,
             return_stats=True,
+            banded_top_k=banded_top_k,
         )
         if lm_repl is not None:
             n_total += 1
@@ -644,6 +1067,12 @@ def attach_trellis_qlora(
     return trainable, q_bytes
 
 
+def _parse_torch_dtype(name: str, default: torch.dtype) -> torch.dtype:
+    key = name.replace("torch.", "").strip()
+    dt = getattr(torch, key, None)
+    return dt if isinstance(dt, torch.dtype) else default
+
+
 def export_quantized_model(
     model: nn.Module,
     path: str,
@@ -651,24 +1080,126 @@ def export_quantized_model(
     drop_mtp: bool = False,
 ) -> int:
     """Export quantized layers (and optionally preserved vision/audio/MTP/head weights) to Safetensors."""
+    from .fused_proj import BandedLMHeadLinear
+    from .nf12 import NF12Embedding, NF12Linear
+
     qms: dict[str, QuantizedMatrix] = {}
     extra: dict[str, torch.Tensor] = {}
     quantized_prefixes: set[str] = set()
+    special_layers: dict[str, dict[str, object]] = {}
+    rotated_input_layers: list[str] = []
 
     for name, mod in model.named_modules():
-        if isinstance(mod, TrellisLinear):
-            if any(name.startswith(p + ".") for p in quantized_prefixes):
-                continue
+        if any(name.startswith(p + ".") for p in quantized_prefixes):
+            continue
+        if isinstance(mod, BandedLMHeadLinear):
+            quantized_prefixes.add(name)
+            extra[f"{name}.perm"] = mod.perm.detach().cpu()
+            extra[f"{name}.inv_perm"] = mod.inv_perm.detach().cpu()
+            band_specs: list[dict[str, object]] = []
+            for b_idx, sub_mod in enumerate(mod.bands):
+                b_key = f"{name}.bands.{b_idx}"
+                if isinstance(sub_mod, TrellisLinear):
+                    qms[b_key] = sub_mod.to_quantized_matrix()
+                    if sub_mod.bias is not None:
+                        extra[f"{b_key}.bias"] = sub_mod.bias.data
+                    if sub_mod.svh is not None:
+                        extra[f"{b_key}.svh"] = sub_mod.svh.detach().cpu()
+                    band_specs.append({"type": "trellis", "key": b_key})
+                elif isinstance(sub_mod, Int8Linear):
+                    extra[f"{b_key}.qweight"] = sub_mod.qweight.detach().cpu()
+                    extra[f"{b_key}.scales"] = sub_mod.scales.detach().cpu()
+                    if sub_mod.bias is not None:
+                        extra[f"{b_key}.bias"] = sub_mod.bias.data
+                    band_specs.append({"type": "int8", "key": b_key})
+                elif isinstance(sub_mod, NF12Linear):
+                    extra[f"{b_key}.low_bytes"] = sub_mod.low_bytes.detach().cpu()
+                    extra[f"{b_key}.meta"] = sub_mod.meta.detach().cpu()
+                    extra[f"{b_key}.escapes"] = sub_mod.escapes.detach().cpu()
+                    if sub_mod.bias is not None:
+                        extra[f"{b_key}.bias"] = sub_mod.bias.data
+                    band_specs.append(
+                        {
+                            "type": "nf12_linear",
+                            "key": b_key,
+                            "out_features": sub_mod.out_features,
+                            "in_features": sub_mod.in_features,
+                            "exp_base": sub_mod.exp_base,
+                            "row_chunk": sub_mod.row_chunk,
+                        }
+                    )
+                elif isinstance(sub_mod, nn.Linear):
+                    extra[f"{b_key}.weight"] = sub_mod.weight.detach().cpu()
+                    if sub_mod.bias is not None:
+                        extra[f"{b_key}.bias"] = sub_mod.bias.data
+                    band_specs.append(
+                        {
+                            "type": "linear",
+                            "key": b_key,
+                            "out_features": sub_mod.out_features,
+                            "in_features": sub_mod.in_features,
+                            "dtype": str(sub_mod.weight.dtype),
+                        }
+                    )
+            special_layers[name] = {
+                "type": "banded_lm_head",
+                "out_features": mod.out_features,
+                "in_features": mod.in_features,
+                "band_bits": list(mod.band_bits),
+                "band_sizes": list(mod.band_sizes),
+                "bands": band_specs,
+            }
+        elif isinstance(mod, TrellisLinear):
             qms[name] = mod.to_quantized_matrix()
             quantized_prefixes.add(name)
             if mod.bias is not None:
                 extra[f"{name}.bias"] = mod.bias.data
+            if mod.svh is not None:
+                extra[f"{name}.svh"] = mod.svh.detach().cpu()
+            if getattr(mod, "input_already_rotated", False):
+                rotated_input_layers.append(name)
         elif type(mod).__name__ == "DoubleHadamardTrellisLinear" and hasattr(mod, "inner"):
             qms[name] = mod.inner.to_quantized_matrix()
             quantized_prefixes.add(name)
             extra[f"{name}.signs_out"] = mod.signs_out.detach().cpu()
             if mod.bias is not None:
                 extra[f"{name}.bias"] = mod.bias.data
+        elif isinstance(mod, Int8Linear):
+            quantized_prefixes.add(name)
+            extra[f"{name}.qweight"] = mod.qweight.detach().cpu()
+            extra[f"{name}.scales"] = mod.scales.detach().cpu()
+            if mod.bias is not None:
+                extra[f"{name}.bias"] = mod.bias.data
+            special_layers[name] = {
+                "type": "int8",
+                "role": str(getattr(mod, "role", "shared_expert")),
+            }
+        elif isinstance(mod, NF12Linear):
+            quantized_prefixes.add(name)
+            extra[f"{name}.low_bytes"] = mod.low_bytes.detach().cpu()
+            extra[f"{name}.meta"] = mod.meta.detach().cpu()
+            extra[f"{name}.escapes"] = mod.escapes.detach().cpu()
+            if mod.bias is not None:
+                extra[f"{name}.bias"] = mod.bias.data
+            special_layers[name] = {
+                "type": "nf12_linear",
+                "out_features": mod.out_features,
+                "in_features": mod.in_features,
+                "exp_base": mod.exp_base,
+                "row_chunk": mod.row_chunk,
+            }
+        elif isinstance(mod, NF12Embedding):
+            quantized_prefixes.add(name)
+            extra[f"{name}.low_bytes"] = mod.low_bytes.detach().cpu()
+            extra[f"{name}.meta"] = mod.meta.detach().cpu()
+            extra[f"{name}.escapes"] = mod.escapes.detach().cpu()
+            special_layers[name] = {
+                "type": "nf12_embedding",
+                "num_embeddings": mod.num_embeddings,
+                "embedding_dim": mod.embedding_dim,
+                "exp_base": mod.exp_base,
+                "padding_idx": mod.padding_idx,
+            }
         elif isinstance(mod, TrellisQLoRALinear):
             extra[f"{name}.lora_A"] = mod.lora_A.data
             extra[f"{name}.lora_B"] = mod.lora_B.data
@@ -700,7 +1231,16 @@ def export_quantized_model(
             if bname not in extra:
                 extra[bname] = buf.detach().cpu()
 
-    save_checkpoint(path, qms, extra_tensors=extra)
+    model_meta: dict[str, object] = {}
+    if special_layers:
+        model_meta["special_layers"] = special_layers
+    if rotated_input_layers:
+        model_meta["rotated_input_layers"] = rotated_input_layers
+    folded_meta = getattr(model, "_mate_folded_hadamard", None)
+    if isinstance(folded_meta, dict) and folded_meta:
+        model_meta["folded_hadamard"] = dict(folded_meta)
+
+    save_checkpoint(path, qms, extra_tensors=extra, model_meta=model_meta or None)
     return len(qms)
 
 
@@ -839,12 +1379,159 @@ def load_quantized_model(
     model = _instantiate_meta_causal_lm(cfg, trust_remote_code=trust_remote_code)
     model.eval()
 
-    qms, extra, _ = load_checkpoint(str(ckpt_path))
+    qms, extra, model_meta = load_checkpoint(str(ckpt_path))
+    special_layers = model_meta.get("special_layers", {}) if isinstance(model_meta, dict) else {}
+    rotated_input_layers = set(
+        model_meta.get("rotated_input_layers", ()) if isinstance(model_meta, dict) else ()
+    )
+
+    if isinstance(special_layers, dict) and special_layers:
+        from .fused_proj import BandedLMHeadLinear
+        from .nf12 import NF12Embedding, NF12Linear, NF12Tensor
+        from .sensitivity import LMHeadBandPlan
+
+        for name, spec in special_layers.items():
+            if not isinstance(spec, dict):
+                continue
+            ltype = str(spec.get("type", ""))
+            if ltype == "int8":
+                qw = extra.pop(f"{name}.qweight")
+                sc = extra.pop(f"{name}.scales")
+                bias = extra.pop(f"{name}.bias", None)
+                b_dev = bias.to(device=target_dev, dtype=dtype) if bias is not None else None
+                repl_s: nn.Module = Int8Linear(qw, sc, bias=b_dev).to(target_dev)
+                repl_s.role = str(spec.get("role", "shared_expert"))
+                _set_submodule(model, name, repl_s)
+            elif ltype == "nf12_linear":
+                nf12_t = NF12Tensor(
+                    low_bytes=extra.pop(f"{name}.low_bytes"),
+                    meta=extra.pop(f"{name}.meta"),
+                    escapes=extra.pop(f"{name}.escapes"),
+                    exp_base=int(spec["exp_base"]),
+                    orig_shape=(int(spec["out_features"]), int(spec["in_features"])),
+                )
+                bias = extra.pop(f"{name}.bias", None)
+                b_dev = bias.to(device=target_dev, dtype=dtype) if bias is not None else None
+                repl_s = NF12Linear(
+                    nf12_t,
+                    bias=b_dev,
+                    row_chunk=int(spec.get("row_chunk", 512)),
+                ).to(target_dev)
+                _set_submodule(model, name, repl_s)
+            elif ltype == "nf12_embedding":
+                nf12_t = NF12Tensor(
+                    low_bytes=extra.pop(f"{name}.low_bytes"),
+                    meta=extra.pop(f"{name}.meta"),
+                    escapes=extra.pop(f"{name}.escapes"),
+                    exp_base=int(spec["exp_base"]),
+                    orig_shape=(int(spec["num_embeddings"]), int(spec["embedding_dim"])),
+                )
+                repl_s = NF12Embedding(
+                    nf12_t,
+                    padding_idx=spec.get("padding_idx", None),
+                ).to(target_dev)
+                _set_submodule(model, name, repl_s)
+            elif ltype == "banded_lm_head":
+                perm = extra.pop(f"{name}.perm").to(device=target_dev, dtype=torch.long)
+                inv_perm = extra.pop(f"{name}.inv_perm").to(device=target_dev, dtype=torch.long)
+                band_bits = [int(b) for b in spec.get("band_bits", ())]
+                band_sizes = tuple(int(sz) for sz in spec.get("band_sizes", ()))
+                out_features = int(spec["out_features"])
+                in_features = int(spec["in_features"])
+                bands_list: list[nn.Module] = []
+                for b_spec in spec.get("bands", ()):
+                    b_type = str(b_spec["type"])
+                    b_key = str(b_spec["key"])
+                    b_bias = extra.pop(f"{b_key}.bias", None)
+                    b_bias_dev = (
+                        b_bias.to(device=target_dev, dtype=dtype) if b_bias is not None else None
+                    )
+                    if b_type == "trellis":
+                        b_qm = qms.pop(b_key)
+                        b_svh = extra.pop(f"{b_key}.svh", None)
+                        b_svh_dev = (
+                            b_svh.to(device=target_dev, dtype=torch.float32)
+                            if b_svh is not None
+                            else None
+                        )
+                        bands_list.append(
+                            TrellisLinear(b_qm, bias=b_bias_dev, svh=b_svh_dev).to(target_dev)
+                        )
+                    elif b_type == "int8":
+                        qw = extra.pop(f"{b_key}.qweight")
+                        sc = extra.pop(f"{b_key}.scales")
+                        bands_list.append(Int8Linear(qw, sc, bias=b_bias_dev).to(target_dev))
+                    elif b_type == "nf12_linear":
+                        nf12_t = NF12Tensor(
+                            low_bytes=extra.pop(f"{b_key}.low_bytes"),
+                            meta=extra.pop(f"{b_key}.meta"),
+                            escapes=extra.pop(f"{b_key}.escapes"),
+                            exp_base=int(b_spec["exp_base"]),
+                            orig_shape=(int(b_spec["out_features"]), int(b_spec["in_features"])),
+                        )
+                        bands_list.append(
+                            NF12Linear(
+                                nf12_t,
+                                bias=b_bias_dev,
+                                row_chunk=int(b_spec.get("row_chunk", 512)),
+                            ).to(target_dev)
+                        )
+                    elif b_type == "linear":
+                        w_lin = extra.pop(f"{b_key}.weight")
+                        lin_dt = _parse_torch_dtype(str(b_spec.get("dtype", "")), dtype)
+                        sub_lin = nn.Linear(
+                            int(b_spec["in_features"]),
+                            int(b_spec["out_features"]),
+                            bias=(b_bias_dev is not None),
+                            device=target_dev,
+                            dtype=lin_dt,
+                        )
+                        with torch.no_grad():
+                            sub_lin.weight.copy_(w_lin.to(device=target_dev, dtype=lin_dt))
+                            if b_bias_dev is not None and sub_lin.bias is not None:
+                                sub_lin.bias.copy_(b_bias_dev.to(dtype=lin_dt))
+                        bands_list.append(sub_lin)
+
+                row_bits = torch.empty((out_features,), dtype=torch.int64)
+                band_ranges: list[tuple[int, int]] = []
+                off = 0
+                perm_cpu = perm.detach().cpu()
+                for b_val, sz in zip(band_bits, band_sizes):
+                    row_bits[perm_cpu[off : off + sz]] = b_val
+                    band_ranges.append((off, off + sz))
+                    off += sz
+                exp_bpw = (
+                    float(sum(b_val * sz for b_val, sz in zip(band_bits, band_sizes)))
+                    / float(max(1, out_features))
+                )
+                plan = LMHeadBandPlan(
+                    vocab_size=out_features,
+                    n_bands=len(band_bits),
+                    band_bits=list(band_bits),
+                    row_bits=row_bits,
+                    sorted_vocab_indices=perm_cpu,
+                    band_ranges=band_ranges,
+                    band_prob_mass=[0.0] * len(band_bits),
+                    expected_bpw=exp_bpw,
+                )
+                repl_s = BandedLMHeadLinear(
+                    out_features=out_features,
+                    in_features=in_features,
+                    bands=nn.ModuleList(bands_list),
+                    band_bits=band_bits,
+                    band_sizes=band_sizes,
+                    perm=perm,
+                    inv_perm=inv_perm,
+                    plan=plan,
+                ).to(target_dev)
+                _set_submodule(model, name, repl_s)
+
     double_cls = None
     for name, qm in qms.items():
         bias = extra.pop(f"{name}.bias", None)
         b_dev = bias.to(device=target_dev, dtype=dtype) if bias is not None else None
         signs_out = extra.pop(f"{name}.signs_out", None)
+        svh = extra.pop(f"{name}.svh", None)
         if signs_out is not None:
             if double_cls is None:
                 from .double_hadamard import DoubleHadamardTrellisLinear
@@ -862,7 +1549,15 @@ def load_quantized_model(
                 bias=b_dev,
             ).to(target_dev)
         else:
-            repl = TrellisLinear(qm, bias=b_dev).to(target_dev)
+            svh_dev = (
+                svh.to(device=target_dev, dtype=torch.float32) if svh is not None else None
+            )
+            repl = TrellisLinear(
+                qm,
+                bias=b_dev,
+                svh=svh_dev,
+                input_already_rotated=(name in rotated_input_layers),
+            ).to(target_dev)
         _set_submodule(model, name, repl)
 
     # remove_duplicate=False ensures tied weights (such as lm_head.weight) are rebound too.
@@ -883,12 +1578,13 @@ def load_quantized_model(
             t = extra.get("model.embed_tokens.weight")
         if t is None:
             t = torch.ones(param.shape, dtype=dtype)
-        # Preserve float32 state-space decay parameters when saved in float32.
-        dt = (
-            torch.float32
-            if (t.dtype == torch.float32 and ("A_log" in pname or "dt_bias" in pname))
-            else dtype
-        )
+        # Preserve Gemma-4 layer_scalar dtype and float32 state-space decay parameters.
+        if "layer_scalar" in pname and t.is_floating_point():
+            dt = t.dtype
+        elif t.dtype == torch.float32 and ("A_log" in pname or "dt_bias" in pname):
+            dt = torch.float32
+        else:
+            dt = dtype
         new_p = nn.Parameter(t.to(device=target_dev, dtype=dt), requires_grad=False)
         parent._parameters[attr] = new_p
         loaded_params[pname] = new_p
@@ -909,6 +1605,9 @@ def load_quantized_model(
             )
         else:
             parent._buffers[attr] = torch.zeros(buf.shape, dtype=buf.dtype, device=target_dev)
+
+    if isinstance(model_meta, dict) and isinstance(model_meta.get("folded_hadamard"), dict):
+        model._mate_folded_hadamard = dict(model_meta["folded_hadamard"])
 
     tokenizer = AutoTokenizer.from_pretrained(str(local_dir), trust_remote_code=trust_remote_code)
     model.eval()
