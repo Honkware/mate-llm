@@ -1844,6 +1844,7 @@ def _quantize_2d_on_device(
     seed: int,
     role: str,
     qdev: torch.device,
+    hessian: torch.Tensor | None = None,
 ) -> QuantizedMatrix:
     if qdev.type == "cuda":
         numel = int(mat.numel())
@@ -1855,25 +1856,31 @@ def _quantize_2d_on_device(
             w_in = mat.to(device=qdev, dtype=torch.bfloat16)
         else:
             w_in = mat.detach().to(device="cpu")
+        h_in = hessian.to(device=w_in.device, dtype=torch.float32) if hessian is not None else None
         with torch.cuda.device(qdev):
             qm = quantize_matrix(
                 w_in,
                 bits=bits,
                 trellis_depth=trellis_depth,
                 mode=mode,
+                hessian=h_in,
                 seed=seed,
                 role=role,
             )
         if w_in is not mat:
             del w_in
+        if h_in is not None:
+            del h_in
         return _quantized_matrix_to_cpu(qm)
 
     w_in = mat.detach().to(device="cpu", dtype=torch.float32)
+    h_in = hessian.detach().to(device="cpu", dtype=torch.float32) if hessian is not None else None
     qm = quantize_matrix(
         w_in,
         bits=bits,
         trellis_depth=trellis_depth,
         mode=mode,
+        hessian=h_in,
         seed=seed,
         role=role,
     )
@@ -2713,3 +2720,994 @@ def _load_scale_tensor(
                 if scale_key in other_sf.keys():
                     return other_sf.get_tensor(scale_key)
     return None
+
+
+_MOE_ROUTER_KEYWORDS: tuple[str, ...] = (
+    ".mlp.gate.",
+    ".block_sparse_moe.gate.",
+    ".moe.gate.",
+    ".router.",
+    "shared_expert_gate",
+    "e_score_correction_bias",
+)
+
+
+def _is_moe_router_or_gate_tensor(name: str) -> bool:
+    """Return True for MoE router weights, shared expert gates, and routing correction biases."""
+    low = name.lower()
+    if low.endswith((".mlp.gate", ".block_sparse_moe.gate", ".moe.gate", ".router")):
+        return True
+    return any(tok in low for tok in _MOE_ROUTER_KEYWORDS)
+
+
+class _ActivationStreamBuffer:
+    """CPU-pinned or disk-memmapped (X_q, X_fp) activation buffer for layer-streaming LDLQ."""
+
+    def __init__(
+        self,
+        initial_activations: torch.Tensor,
+        *,
+        mmap_dir: str | Path | None = None,
+        pin_memory: bool = True,
+    ) -> None:
+        x2d = initial_activations.detach().to(device="cpu", dtype=torch.float32)
+        if x2d.ndim == 3:
+            x2d = x2d.reshape(-1, x2d.shape[-1])
+        elif x2d.ndim != 2:
+            raise ValueError(
+                f"calibration_activations must have shape [N, D] or [B, S, D], got {tuple(x2d.shape)}"
+            )
+        x2d = x2d.contiguous()
+        self.shape = (int(x2d.shape[0]), int(x2d.shape[1]))
+        self._mmap_paths: list[Path] = []
+        self._xq_mm: np.memmap | None = None
+        self._xfp_mm: np.memmap | None = None
+
+        if mmap_dir is not None:
+            mroot = Path(mmap_dir)
+            mroot.mkdir(parents=True, exist_ok=True)
+            xq_path = mroot / "stream_ldlq_xq.f32"
+            xfp_path = mroot / "stream_ldlq_xfp.f32"
+            arr = x2d.numpy()
+            self._xq_mm = np.memmap(xq_path, dtype=np.float32, mode="w+", shape=self.shape)
+            self._xfp_mm = np.memmap(xfp_path, dtype=np.float32, mode="w+", shape=self.shape)
+            self._xq_mm[:] = arr
+            self._xfp_mm[:] = arr
+            self._xq_mm.flush()
+            self._xfp_mm.flush()
+            self._mmap_paths = [xq_path, xfp_path]
+            self._xq_cpu: torch.Tensor | None = None
+            self._xfp_cpu: torch.Tensor | None = None
+        else:
+            use_pin = bool(pin_memory and torch.cuda.is_available())
+            xq = x2d.clone()
+            xfp = x2d.clone()
+            if use_pin:
+                try:
+                    xq = xq.pin_memory()
+                    xfp = xfp.pin_memory()
+                except Exception:
+                    pass
+            self._xq_cpu = xq
+            self._xfp_cpu = xfp
+
+    def get_xq(self) -> torch.Tensor:
+        if self._xq_mm is not None:
+            return torch.from_numpy(np.array(self._xq_mm, dtype=np.float32, copy=True))
+        assert self._xq_cpu is not None
+        return self._xq_cpu
+
+    def get_xfp(self) -> torch.Tensor:
+        if self._xfp_mm is not None:
+            return torch.from_numpy(np.array(self._xfp_mm, dtype=np.float32, copy=True))
+        assert self._xfp_cpu is not None
+        return self._xfp_cpu
+
+    def set_xq(self, tensor: torch.Tensor) -> None:
+        t = tensor.detach().to(device="cpu", dtype=torch.float32).reshape(self.shape).contiguous()
+        if self._xq_mm is not None:
+            self._xq_mm[:] = t.numpy()
+            self._xq_mm.flush()
+        else:
+            assert self._xq_cpu is not None
+            self._xq_cpu.copy_(t)
+
+    def set_xfp(self, tensor: torch.Tensor) -> None:
+        t = tensor.detach().to(device="cpu", dtype=torch.float32).reshape(self.shape).contiguous()
+        if self._xfp_mm is not None:
+            self._xfp_mm[:] = t.numpy()
+            self._xfp_mm.flush()
+        else:
+            assert self._xfp_cpu is not None
+            self._xfp_cpu.copy_(t)
+
+    def close(self) -> None:
+        if self._xq_mm is not None:
+            self._xq_mm.flush()
+            del self._xq_mm
+            self._xq_mm = None
+        if self._xfp_mm is not None:
+            self._xfp_mm.flush()
+            del self._xfp_mm
+            self._xfp_mm = None
+        for p in self._mmap_paths:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        self._mmap_paths.clear()
+
+
+@dataclass(slots=True)
+class ExpertHessianBundle:
+    """Routing-weighted per-expert Hessians blended with shared base Hessian H_all."""
+
+    hessians: dict[int, torch.Tensor]
+    h_all: torch.Tensor
+    routed_counts: list[int]
+    weight_sums: list[float]
+    moe_affinity_eps: float
+
+
+def compute_routing_weighted_expert_hessians(
+    x: torch.Tensor,
+    router_indices: torch.Tensor,
+    router_weights: torch.Tensor,
+    num_experts: int,
+    *,
+    moe_affinity_eps: float = 0.01,
+    damp: float = 1e-4,
+) -> ExpertHessianBundle:
+    """Compute well-conditioned routing-weighted MoE expert Hessians with an affinity prior.
+
+    Implements ExLlamaV3's --moe_affinity_eps blend:
+        H_e = eps * H_all + (1 - eps) * sum_{t in routed(e)} (w_{t,e} / Z_e) * x_t x_t^T
+    where H_all = (1 / N) * X^T X. Cold or unrouted experts fall back to H_all plus
+    diagonal damping so Cholesky/LDLQ never encounters a rank-deficient Hessian.
+    """
+    if num_experts <= 0:
+        raise ValueError(f"num_experts must be positive, got {num_experts}")
+    eps = float(moe_affinity_eps)
+    if not (0.0 <= eps <= 1.0):
+        raise ValueError(f"moe_affinity_eps must be in [0.0, 1.0], got {moe_affinity_eps}")
+    if damp < 0.0:
+        raise ValueError(f"damp must be non-negative, got {damp}")
+
+    xf = x.detach().to(dtype=torch.float32)
+    if xf.ndim == 3:
+        xf = xf.reshape(-1, xf.shape[-1])
+    if xf.ndim != 2 or xf.shape[0] <= 0:
+        raise ValueError(f"x must have shape [N, D] with N > 0, got {tuple(xf.shape)}")
+
+    n_tokens, d_in = int(xf.shape[0]), int(xf.shape[1])
+    idx = router_indices.detach().to(device=xf.device, dtype=torch.long).reshape(n_tokens, -1)
+    wts = router_weights.detach().to(device=xf.device, dtype=torch.float32).reshape(n_tokens, -1)
+    if idx.shape != wts.shape:
+        raise ValueError(
+            f"router_indices shape {tuple(idx.shape)} does not match router_weights shape {tuple(wts.shape)}"
+        )
+
+    h_all = (xf.T @ xf) / float(n_tokens)
+    diag_eye = torch.eye(d_in, dtype=torch.float32, device=xf.device)
+
+    hessians: dict[int, torch.Tensor] = {}
+    routed_counts: list[int] = [0] * num_experts
+    weight_sums: list[float] = [0.0] * num_experts
+
+    for e in range(num_experts):
+        mask = idx == e
+        if bool(mask.any().item()):
+            tok_weights = (wts * mask.to(torch.float32)).sum(dim=1)
+            active = tok_weights > 0.0
+            count = int(active.sum().item())
+            z_e = float(tok_weights[active].sum().item())
+            routed_counts[e] = count
+            weight_sums[e] = z_e
+            if count > 0 and z_e > 0.0:
+                x_e = xf[active]
+                w_e = tok_weights[active] / z_e
+                h_routed = (x_e * w_e.unsqueeze(1)).T @ x_e
+                h_e = eps * h_all + (1.0 - eps) * h_routed
+            else:
+                h_e = h_all.clone()
+        else:
+            h_e = h_all.clone()
+
+        h_e = 0.5 * (h_e + h_e.T)
+        if damp > 0.0:
+            mean_diag = float(h_e.diagonal().mean().item())
+            scale_d = damp * mean_diag if mean_diag > 1e-12 else damp
+            h_e = h_e + scale_d * diag_eye
+        hessians[e] = h_e
+
+    return ExpertHessianBundle(
+        hessians=hessians,
+        h_all=h_all,
+        routed_counts=routed_counts,
+        weight_sums=weight_sums,
+        moe_affinity_eps=eps,
+    )
+
+
+def align_moe_router_logits(
+    router_weight: torch.Tensor,
+    x_q: torch.Tensor,
+    x_fp: torch.Tensor,
+    *,
+    router_bias: torch.Tensor | None = None,
+    e_score_correction_bias: torch.Tensor | None = None,
+    moe_q_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+    moe_fp_out: torch.Tensor | None = None,
+    steps: int = 40,
+    lr: float = 1e-2,
+    output_loss_weight: float = 0.0,
+    temperature: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor | None, dict[str, float]]:
+    """Align quantized-input MoE router logits to FP teacher routing via EAQuant/GEMQ KL steps.
+
+    Runs 30-50 lightweight Adam steps on a float32 copy of the small FP32 router matrix
+    (and optional e_score_correction_bias) so upstream quantization drift does not cause
+    tokens to switch experts. Zero extra bytes and zero decode runtime overhead.
+    """
+    if steps < 0:
+        raise ValueError(f"steps must be non-negative, got {steps}")
+    if lr <= 0.0:
+        raise ValueError(f"lr must be positive, got {lr}")
+    if temperature <= 0.0:
+        raise ValueError(f"temperature must be positive, got {temperature}")
+
+    orig_dtype = router_weight.dtype
+    orig_device = router_weight.device
+
+    xq = x_q.detach().to(device=orig_device, dtype=torch.float32)
+    xfp = x_fp.detach().to(device=orig_device, dtype=torch.float32)
+    if xq.ndim == 3:
+        xq = xq.reshape(-1, xq.shape[-1])
+    if xfp.ndim == 3:
+        xfp = xfp.reshape(-1, xfp.shape[-1])
+
+    w_fp = router_weight.detach().to(device=orig_device, dtype=torch.float32)
+    bias_f32 = (
+        router_bias.detach().to(device=orig_device, dtype=torch.float32)
+        if router_bias is not None
+        else None
+    )
+    corr_fp = (
+        e_score_correction_bias.detach().to(device=orig_device, dtype=torch.float32)
+        if e_score_correction_bias is not None
+        else None
+    )
+
+    inv_t = 1.0 / float(temperature)
+    with torch.no_grad():
+        teacher_logits = xfp @ w_fp.T
+        if bias_f32 is not None:
+            teacher_logits = teacher_logits + bias_f32
+        if corr_fp is not None:
+            teacher_logits = teacher_logits + corr_fp
+        teacher_log_p = torch.nn.functional.log_softmax(teacher_logits * inv_t, dim=-1)
+        teacher_p = torch.exp(teacher_log_p)
+
+    w_param = torch.nn.Parameter(w_fp.clone())
+    trainable: list[torch.nn.Parameter] = [w_param]
+    corr_param: torch.nn.Parameter | None = None
+    if corr_fp is not None:
+        corr_param = torch.nn.Parameter(corr_fp.clone())
+        trainable.append(corr_param)
+
+    def _compute_loss() -> tuple[torch.Tensor, float]:
+        logits_q = xq @ w_param.T
+        if bias_f32 is not None:
+            logits_q = logits_q + bias_f32
+        if corr_param is not None:
+            logits_q = logits_q + corr_param
+        log_q = torch.nn.functional.log_softmax(logits_q * inv_t, dim=-1)
+        kl = (teacher_p * (teacher_log_p - log_q)).sum(dim=-1).mean()
+        loss = kl
+        if moe_q_fn is not None and moe_fp_out is not None and output_loss_weight > 0.0:
+            probs_q = torch.softmax(logits_q * inv_t, dim=-1)
+            out_q = moe_q_fn(xq, probs_q)
+            out_ref = moe_fp_out.detach().to(device=orig_device, dtype=torch.float32).reshape_as(out_q)
+            loss = loss + float(output_loss_weight) * torch.nn.functional.mse_loss(out_q, out_ref)
+        return loss, float(kl.detach().item())
+
+    with torch.no_grad():
+        _, kl_start = _compute_loss()
+
+    if steps > 0:
+        opt = torch.optim.Adam(trainable, lr=float(lr))
+        for _ in range(steps):
+            opt.zero_grad(set_to_none=True)
+            loss, _ = _compute_loss()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(trainable, max_norm=1.0)
+            opt.step()
+
+    with torch.no_grad():
+        _, kl_end = _compute_loss()
+
+    kl_reduction_pct = ((kl_start - kl_end) / kl_start) * 100.0 if kl_start > 1e-12 else 0.0
+    aligned_w = w_param.detach().to(device=orig_device, dtype=orig_dtype)
+    aligned_corr = (
+        corr_param.detach().to(device=orig_device, dtype=e_score_correction_bias.dtype)
+        if corr_param is not None and e_score_correction_bias is not None
+        else None
+    )
+    metrics = {
+        "kl_start": float(kl_start),
+        "kl_end": float(kl_end),
+        "kl_reduction_pct": float(kl_reduction_pct),
+        "steps": float(steps),
+    }
+    return aligned_w, aligned_corr, metrics
+
+
+def allocate_super_expert_bits(
+    expert_importance: Mapping[tuple[int, int] | str, float],
+    *,
+    target_avg_bits: float = 2.5,
+    super_expert_frac: float = 0.03,
+    super_bits: int = 4,
+    mid_bits: int = 3,
+    base_bits: int = 2,
+    boundary_layers: Sequence[int] = (),
+    boundary_min_bits: int = 3,
+) -> dict[tuple[int, int] | str, int]:
+    """Assign mixed bitwidths to MoE experts, promoting super-experts and boundary layers.
+
+    Ranks experts by descending importance (e.g. layer_kl * sum_t w_{t,e} * ||expert_e(x_t)||_2),
+    promotes top super-experts to `super_bits`, protects `boundary_layers` at `boundary_min_bits`,
+    and spends remaining budget upgrading the next highest-importance experts to `mid_bits`.
+    """
+    if not expert_importance:
+        return {}
+    if base_bits < 2 or mid_bits < base_bits or super_bits < mid_bits:
+        raise ValueError(
+            f"expected 2 <= base_bits <= mid_bits <= super_bits, got ({base_bits}, {mid_bits}, {super_bits})"
+        )
+
+    boundary_set = {int(l) for l in boundary_layers}
+    keys = list(expert_importance.keys())
+    n_exp = len(keys)
+    bits_map: dict[tuple[int, int] | str, int] = {k: int(base_bits) for k in keys}
+
+    def _layer_of(k: tuple[int, int] | str) -> int | None:
+        if isinstance(k, tuple) and len(k) >= 1:
+            return int(k[0])
+        return _extract_layer_index(str(k))
+
+    ranked = sorted(keys, key=lambda k: (-float(expert_importance[k]), str(k)))
+    max_total_bits = int(math.floor(float(target_avg_bits) * n_exp + 1e-9))
+
+    # 1. Promote top super-experts within budget.
+    n_super = max(1, int(math.ceil(n_exp * max(0.0, float(super_expert_frac)))))
+    used_bits = n_exp * int(base_bits)
+    for k in ranked[:n_super]:
+        delta = int(super_bits) - bits_map[k]
+        if delta > 0 and used_bits + delta <= max_total_bits:
+            bits_map[k] = int(super_bits)
+            used_bits += delta
+
+    # 2. Protect boundary-layer experts up to boundary_min_bits within budget.
+    if boundary_set and boundary_min_bits > base_bits:
+        for k in ranked:
+            l_idx = _layer_of(k)
+            if l_idx is not None and l_idx in boundary_set and bits_map[k] < int(boundary_min_bits):
+                delta = int(boundary_min_bits) - bits_map[k]
+                if used_bits + delta <= max_total_bits:
+                    bits_map[k] = int(boundary_min_bits)
+                    used_bits += delta
+
+    # 3. Spend remaining budget promoting highest-importance remaining experts to mid_bits.
+    for k in ranked:
+        if bits_map[k] < int(mid_bits):
+            delta = int(mid_bits) - bits_map[k]
+            if used_bits + delta <= max_total_bits:
+                bits_map[k] = int(mid_bits)
+                used_bits += delta
+
+    return bits_map
+
+
+def _load_layer_tensors_from_shards(
+    layer_keys: Sequence[str],
+    all_key_set: set[str],
+    weight_map: Mapping[str, str],
+    fetch_shard: Callable[[str], Path],
+    fp8_block_size: tuple[int, int],
+    qdev: torch.device,
+) -> dict[str, torch.Tensor]:
+    """Load and dequantize only the tensors belonging to a single layer from source shards."""
+    by_shard: dict[str, list[str]] = {}
+    for k in layer_keys:
+        if _is_companion_scale_key(k):
+            continue
+        sname = weight_map.get(k)
+        if sname is not None:
+            by_shard.setdefault(sname, []).append(k)
+
+    loaded: dict[str, torch.Tensor] = {}
+    for sname, keys_in_shard in by_shard.items():
+        spath = fetch_shard(sname)
+        with safe_open(str(spath), framework="pt", device="cpu") as sf:
+            avail = set(sf.keys())
+            for key in keys_in_shard:
+                if key not in avail:
+                    continue
+                raw_t = sf.get_tensor(key)
+                ws_k, ws2_k, wsinv_k = _find_companion_scales(key, all_key_set, avail, {})
+                od_k, amax_k = _find_modelopt_outer_scales(key, all_key_set, avail, {})
+                ws_t = _load_scale_tensor(ws_k, sf, avail, {}, weight_map, fetch_shard)
+                ws2_t = _load_scale_tensor(ws2_k, sf, avail, {}, weight_map, fetch_shard)
+                wsinv_t = _load_scale_tensor(wsinv_k, sf, avail, {}, weight_map, fetch_shard)
+                od_t = _load_scale_tensor(od_k, sf, avail, {}, weight_map, fetch_shard)
+                amax_t = _load_scale_tensor(amax_k, sf, avail, {}, weight_map, fetch_shard)
+                is_native = ws_t is not None or wsinv_t is not None
+                deq_dev = qdev if (is_native or raw_t.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)) else None
+                t, _ = dequantize_stream_tensor(
+                    raw_t,
+                    weight_scale=ws_t,
+                    weight_scale_2=ws2_t,
+                    weight_scale_inv=wsinv_t,
+                    outer_scale_denom=od_t,
+                    weight_amax=amax_t,
+                    fp8_block_size=fp8_block_size,
+                    device=deq_dev,
+                )
+                loaded[key] = t.detach().cpu()
+                del raw_t, ws_t, ws2_t, wsinv_t, od_t, amax_t
+    return loaded
+
+
+def stream_quantize_hf_repo_ldlq(
+    repo_or_dir: str | Path,
+    output_dir: str | Path,
+    calibration_activations: torch.Tensor | Sequence[torch.Tensor],
+    *,
+    profile: str | QuantProfile = "mixed_234_moe",
+    layer_forward_fn: Callable[
+        [int, dict[str, torch.Tensor], torch.Tensor],
+        tuple[torch.Tensor, dict[str, Any] | None],
+    ]
+    | None = None,
+    moe_affinity_eps: float = 0.01,
+    moe_top_k: int = 2,
+    expert_chunk_size: int = 8,
+    align_router: bool = True,
+    router_align_steps: int = 40,
+    router_align_lr: float = 1e-2,
+    super_expert_frac: float = 0.03,
+    super_expert_bits: int = 4,
+    mmap_dir: str | Path | None = None,
+    pin_activations: bool = True,
+    emit_experts_mate: bool = False,
+    emit_engram_ngq2: bool = True,
+    sensitivity_ranks: Mapping[str, float] | None = None,
+    seed: int = 0,
+    trellis_depth: int | None = None,
+    drop_mtp: bool = False,
+    quant_device: str | torch.device | None = None,
+    skip_vision: bool = False,
+    revision: str | None = None,
+    token: str | None = None,
+    cache_dir: str | Path | None = None,
+    shard_fetcher: Callable[[str], Path] | None = None,
+) -> StreamQuantReport:
+    """OOM-free layer-grouped streaming LDLQ quantizer for large MoE/dense HF repositories.
+
+    Loads one decoder layer at a time across sharded safetensors, maintains (X_q, X_fp)
+    calibration activations in CPU-pinned RAM or disk memmap, computes routing-weighted
+    expert Hessians with an `moe_affinity_eps` prior so cold experts stay well-conditioned,
+    quantizes routed experts in bounded chunks of `expert_chunk_size`, optionally runs
+    EAQuant/GEMQ router logit alignment, and flushes each layer immediately to disk.
+    """
+    if expert_chunk_size <= 0:
+        raise ValueError(f"expert_chunk_size must be positive, got {expert_chunk_size}")
+    if moe_top_k <= 0:
+        raise ValueError(f"moe_top_k must be positive, got {moe_top_k}")
+
+    prof = get_quant_profile(profile)
+    eff_depth = int(trellis_depth) if trellis_depth is not None else int(prof.trellis_depth)
+    qdev = _resolve_quant_device(quant_device)
+
+    if isinstance(calibration_activations, torch.Tensor):
+        init_act = calibration_activations
+    else:
+        act_list = [t.detach().to(device="cpu", dtype=torch.float32) for t in calibration_activations]
+        if not act_list:
+            raise ValueError("calibration_activations must be non-empty")
+        init_act = torch.cat(
+            [t.reshape(-1, t.shape[-1]) for t in act_list], dim=0
+        )
+
+    out_root = Path(output_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    ordered_shards, weight_map, config, fetch_shard, _is_remote = _discover_source_shards(
+        repo_or_dir,
+        revision=revision,
+        token=token,
+        cache_dir=cache_dir,
+        shard_fetcher=shard_fetcher,
+    )
+
+    if config:
+        (out_root / "config.json").write_text(
+            json.dumps(config, indent=2, sort_keys=True), encoding="utf-8"
+        )
+    elif Path(repo_or_dir).is_dir() and (Path(repo_or_dir) / "config.json").is_file():
+        shutil.copy2(Path(repo_or_dir) / "config.json", out_root / "config.json")
+
+    all_keys = list(weight_map.keys())
+    all_key_set = set(all_keys)
+
+    fp8_block_size = (128, 128)
+    qcfg = config.get("quantization_config")
+    if isinstance(qcfg, dict):
+        wbs = qcfg.get("weight_block_size")
+        if isinstance(wbs, (list, tuple)) and len(wbs) == 2:
+            fp8_block_size = (int(wbs[0]), int(wbs[1]))
+
+    layer_keys_map: dict[int, list[str]] = {}
+    global_keys: list[str] = []
+    for k in all_keys:
+        if _is_companion_scale_key(k):
+            continue
+        if skip_vision and is_vision_tensor(k):
+            continue
+        if drop_mtp and _is_mtp_tensor(k):
+            continue
+        l_idx = _extract_layer_index(k)
+        if l_idx is not None:
+            layer_keys_map.setdefault(l_idx, []).append(k)
+        else:
+            global_keys.append(k)
+
+    sorted_layers = sorted(layer_keys_map.keys())
+    total_layers = (sorted_layers[-1] + 1) if sorted_layers else None
+
+    act_buf = _ActivationStreamBuffer(
+        init_act, mmap_dir=mmap_dir, pin_memory=pin_activations
+    )
+
+    experts_writer: ExpertsMateWriter | None = (
+        ExpertsMateWriter(out_root / "experts.mate") if emit_experts_mate else None
+    )
+    ngq2_writer: NGQ2SlabWriter | None = None
+
+    out_weight_map: dict[str, str] = {}
+    quantized_layers_meta: dict[str, dict[str, object]] = {}
+    output_shards: list[str] = []
+    by_role: dict[str, int] = {}
+    bit_histogram: dict[int, int] = {}
+    router_align_metrics: dict[str, dict[str, float]] = {}
+
+    layers_quantized = 0
+    experts_written = 0
+    engram_tables_written = 0
+    original_bytes = 0
+    quantized_bytes = 0
+    global_tensor_idx = 0
+
+    try:
+        for layer_idx in sorted_layers:
+            lkeys = layer_keys_map[layer_idx]
+            layer_tensors = _load_layer_tensors_from_shards(
+                lkeys, all_key_set, weight_map, fetch_shard, fp8_block_size, qdev
+            )
+            xq = act_buf.get_xq()
+            xfp = act_buf.get_xfp()
+
+            n_tokens, d_act = int(xq.shape[0]), int(xq.shape[1])
+            h_dense = (xq.T @ xq) / float(max(n_tokens, 1))
+            h_dense = 0.5 * (h_dense + h_dense.T)
+            mean_d = float(h_dense.diagonal().mean().item())
+            h_dense = h_dense + (1e-4 * mean_d if mean_d > 1e-12 else 1e-4) * torch.eye(
+                d_act, dtype=torch.float32
+            )
+
+            router_key: str | None = None
+            corr_bias_key: str | None = None
+            for k, t in layer_tensors.items():
+                if _is_moe_router_or_gate_tensor(k):
+                    low_k = k.lower()
+                    if "e_score_correction_bias" in low_k:
+                        corr_bias_key = k
+                    elif t.ndim == 2 and t.shape[1] == d_act and "shared_expert_gate" not in low_k:
+                        router_key = k
+
+            # Optional caller-provided layer forward hook for exact sequential (X_q, X_fp) propagation.
+            next_xq: torch.Tensor | None = None
+            next_xfp: torch.Tensor | None = None
+            routing_info: dict[str, Any] | None = None
+            if layer_forward_fn is not None:
+                next_xq, routing_info = layer_forward_fn(layer_idx, layer_tensors, xq)
+                next_xfp, _ = layer_forward_fn(layer_idx, layer_tensors, xfp)
+
+            expert_hessians: dict[int, torch.Tensor] = {}
+            expert_importance: dict[tuple[int, int] | str, float] = {}
+            routed_layer_keys = [
+                k for k in lkeys if k in layer_tensors and classify_module_role(k) == "routed_expert"
+            ]
+            expert_ids_in_layer = sorted(
+                {
+                    e
+                    for k in routed_layer_keys
+                    if (e := _extract_expert_index(k)) is not None
+                }
+            )
+            num_exp_in_layer = (
+                int(layer_tensors[router_key].shape[0])
+                if router_key is not None
+                else (max(expert_ids_in_layer) + 1 if expert_ids_in_layer else 0)
+            )
+
+            if num_exp_in_layer > 0 and (router_key is not None or routing_info is not None):
+                if (
+                    routing_info is not None
+                    and "router_indices" in routing_info
+                    and "router_weights" in routing_info
+                ):
+                    r_idx = routing_info["router_indices"]
+                    r_wts = routing_info["router_weights"]
+                else:
+                    assert router_key is not None
+                    w_router = layer_tensors[router_key].to(dtype=torch.float32)
+                    logits = xq @ w_router.T
+                    if corr_bias_key is not None and corr_bias_key in layer_tensors:
+                        logits = logits + layer_tensors[corr_bias_key].to(dtype=torch.float32)
+                    k_eff = min(int(moe_top_k), int(w_router.shape[0]))
+                    top_vals, r_idx = torch.topk(logits, k=k_eff, dim=-1)
+                    r_wts = torch.softmax(top_vals, dim=-1)
+
+                bundle = compute_routing_weighted_expert_hessians(
+                    xq,
+                    r_idx,
+                    r_wts,
+                    num_experts=num_exp_in_layer,
+                    moe_affinity_eps=moe_affinity_eps,
+                )
+                expert_hessians = bundle.hessians
+                for e_id in expert_ids_in_layer:
+                    w_sum = bundle.weight_sums[e_id] if e_id < len(bundle.weight_sums) else 0.0
+                    expert_importance[(layer_idx, e_id)] = float(w_sum) + 1e-6
+
+            # Determine per-expert bitwidth (super-expert allocation or profile default).
+            layer_expert_bits: dict[int, int] = {}
+            if expert_importance and sensitivity_ranks is None:
+                boundary = (0, total_layers - 1) if total_layers is not None and total_layers > 1 else (0,)
+                target_e_bits = float(prof.bits_for_layer_expert(layer_idx)) + 0.25
+                alloc = allocate_super_expert_bits(
+                    expert_importance,
+                    target_avg_bits=target_e_bits,
+                    super_expert_frac=super_expert_frac,
+                    super_bits=max(int(super_expert_bits), int(prof.routed_expert_bits)),
+                    mid_bits=min(int(super_expert_bits), max(3, int(prof.routed_expert_bits))),
+                    base_bits=max(2, int(prof.routed_expert_bits)),
+                    boundary_layers=boundary,
+                )
+                for k_id, b_val in alloc.items():
+                    if isinstance(k_id, tuple):
+                        layer_expert_bits[int(k_id[1])] = int(b_val)
+            elif routed_layer_keys:
+                routed_bits_map = assign_routed_expert_bits(
+                    routed_layer_keys,
+                    prof,
+                    sensitivity_ranks=sensitivity_ranks,
+                    total_layers=total_layers,
+                )
+                for rk, b_val in routed_bits_map.items():
+                    e_id = _extract_expert_index(rk)
+                    if e_id is not None:
+                        layer_expert_bits[e_id] = int(b_val)
+
+            shard_qms: dict[str, QuantizedMatrix] = {}
+            shard_extra: dict[str, torch.Tensor] = {}
+            out_shard_name = f"mate-layer-{layer_idx:05d}.safetensors"
+
+            # 1. Quantize dense / attention / shared-expert tensors and preserve routers/norms.
+            routed_by_expert: dict[int, list[str]] = {}
+            for key in lkeys:
+                if key not in layer_tensors:
+                    continue
+                tensor = layer_tensors[key]
+                role = classify_module_role(key)
+
+                if role == "routed_expert":
+                    e_id = _extract_expert_index(key)
+                    if e_id is not None:
+                        routed_by_expert.setdefault(e_id, []).append(key)
+                        continue
+
+                if (
+                    tensor.ndim != 2
+                    or not tensor.is_floating_point()
+                    or min(tensor.shape) < 64
+                    or is_controller_or_norm_tensor(key)
+                    or _is_moe_router_or_gate_tensor(key)
+                ):
+                    target_dt = (
+                        torch.float32
+                        if (prof.controller_dtype == "float32" or _is_moe_router_or_gate_tensor(key))
+                        else torch.bfloat16
+                    )
+                    saved_t = (
+                        tensor.detach().to(device="cpu", dtype=target_dt)
+                        if tensor.is_floating_point()
+                        else tensor.detach().cpu()
+                    )
+                    shard_extra[key] = saved_t
+                    out_weight_map[key] = out_shard_name
+                    quantized_bytes += saved_t.numel() * saved_t.element_size()
+                    original_bytes += tensor.numel() * 2
+                    continue
+
+                global_tensor_idx += 1
+                layer_name = key[:-7] if key.endswith(".weight") else key
+                original_bytes += tensor.numel() * 2
+                bits = prof.shared_expert_bits if role == "shared_expert" else prof.dense_bits
+                h_use = h_dense if int(tensor.shape[1]) == d_act else None
+                q_mode = "ldlq" if h_use is not None else "mse"
+                qm = _quantize_2d_on_device(
+                    tensor,
+                    bits=bits,
+                    trellis_depth=eff_depth,
+                    mode=q_mode,
+                    seed=seed + global_tensor_idx,
+                    role=role,
+                    qdev=qdev,
+                    hessian=h_use,
+                )
+                shard_qms[layer_name] = qm
+                out_weight_map[layer_name] = out_shard_name
+                quantized_bytes += qm.compressed_bytes
+                layers_quantized += 1
+                by_role[role] = by_role.get(role, 0) + 1
+                bit_histogram[bits] = bit_histogram.get(bits, 0) + 1
+                quantized_layers_meta[layer_name] = {
+                    "shard": out_shard_name,
+                    "bits": bits,
+                    "role": role,
+                    "out_features": qm.out_features,
+                    "in_features": qm.in_features,
+                    "compressed_bytes": qm.compressed_bytes,
+                }
+
+            # 2. Quantize routed experts in bounded chunks of `expert_chunk_size`.
+            sorted_exp_ids = sorted(routed_by_expert.keys())
+            for c0 in range(0, len(sorted_exp_ids), expert_chunk_size):
+                chunk_ids = sorted_exp_ids[c0 : c0 + expert_chunk_size]
+                for e_id in chunk_ids:
+                    e_keys = routed_by_expert[e_id]
+                    e_bits = layer_expert_bits.get(e_id, prof.bits_for_layer_expert(layer_idx))
+                    h_exp = expert_hessians.get(e_id)
+                    exp_bucket: dict[str, QuantizedMatrix] = {}
+                    for key in e_keys:
+                        tensor = layer_tensors[key]
+                        if tensor.ndim != 2 or not tensor.is_floating_point() or min(tensor.shape) < 64:
+                            saved_t = tensor.detach().to(device="cpu", dtype=torch.bfloat16)
+                            shard_extra[key] = saved_t
+                            out_weight_map[key] = out_shard_name
+                            quantized_bytes += saved_t.numel() * saved_t.element_size()
+                            original_bytes += tensor.numel() * 2
+                            continue
+                        global_tensor_idx += 1
+                        layer_name = key[:-7] if key.endswith(".weight") else key
+                        original_bytes += tensor.numel() * 2
+                        h_use = h_exp if (h_exp is not None and int(tensor.shape[1]) == int(h_exp.shape[0])) else None
+                        q_mode = "ldlq" if h_use is not None else "mse"
+                        qm = _quantize_2d_on_device(
+                            tensor,
+                            bits=e_bits,
+                            trellis_depth=eff_depth,
+                            mode=q_mode,
+                            seed=seed + global_tensor_idx,
+                            role="routed_expert",
+                            qdev=qdev,
+                            hessian=h_use,
+                        )
+                        layers_quantized += 1
+                        by_role["routed_expert"] = by_role.get("routed_expert", 0) + 1
+                        bit_histogram[e_bits] = bit_histogram.get(e_bits, 0) + 1
+                        proj_kind = _extract_expert_proj_kind(key)
+                        if emit_experts_mate and experts_writer is not None and proj_kind is not None:
+                            exp_bucket[proj_kind] = qm
+                        else:
+                            shard_qms[layer_name] = qm
+                            out_weight_map[layer_name] = out_shard_name
+                            quantized_bytes += qm.compressed_bytes
+                            quantized_layers_meta[layer_name] = {
+                                "shard": out_shard_name,
+                                "bits": e_bits,
+                                "role": "routed_expert",
+                                "out_features": qm.out_features,
+                                "in_features": qm.in_features,
+                                "compressed_bytes": qm.compressed_bytes,
+                            }
+                    if emit_experts_mate and experts_writer is not None and exp_bucket:
+                        fused = "gate_up_proj" in exp_bucket and "gate_proj" not in exp_bucket
+                        experts_writer.write_expert(
+                            layer_idx,
+                            e_id,
+                            gate_qm=exp_bucket.get("gate_up_proj") if fused else exp_bucket.get("gate_proj"),
+                            up_qm=None if fused else exp_bucket.get("up_proj"),
+                            down_qm=exp_bucket.get("down_proj"),
+                            fused_gate_up=fused,
+                        )
+                        experts_written += 1
+
+            # 3. Optional EAQuant/GEMQ router logit alignment on the preserved FP32 router.
+            if align_router and router_key is not None and router_key in shard_extra:
+                corr_t = shard_extra.get(corr_bias_key) if corr_bias_key is not None else None
+                aligned_w, aligned_corr, r_metrics = align_moe_router_logits(
+                    shard_extra[router_key],
+                    xq,
+                    xfp,
+                    e_score_correction_bias=corr_t,
+                    steps=router_align_steps,
+                    lr=router_align_lr,
+                )
+                shard_extra[router_key] = aligned_w.detach().cpu()
+                if aligned_corr is not None and corr_bias_key is not None:
+                    shard_extra[corr_bias_key] = aligned_corr.detach().cpu()
+                router_align_metrics[f"layer_{layer_idx}"] = r_metrics
+
+            if shard_qms or shard_extra:
+                save_checkpoint(
+                    out_root / out_shard_name,
+                    shard_qms,
+                    extra_tensors=shard_extra,
+                    model_meta={
+                        "layer_idx": layer_idx,
+                        "profile": prof.name,
+                        "mode": "ldlq",
+                        "moe_affinity_eps": float(moe_affinity_eps),
+                    },
+                )
+                output_shards.append(out_shard_name)
+
+            if next_xq is not None:
+                act_buf.set_xq(next_xq)
+            if next_xfp is not None:
+                act_buf.set_xfp(next_xfp)
+
+            layer_tensors.clear()
+            shard_qms.clear()
+            shard_extra.clear()
+            expert_hessians.clear()
+            gc.collect()
+
+        # Process non-layer global tensors (embeddings, final norm, lm_head, engram tables).
+        if global_keys:
+            global_tensors = _load_layer_tensors_from_shards(
+                global_keys, all_key_set, weight_map, fetch_shard, fp8_block_size, qdev
+            )
+            g_qms: dict[str, QuantizedMatrix] = {}
+            g_extra: dict[str, torch.Tensor] = {}
+            g_shard = "mate-global.safetensors"
+            for key in global_keys:
+                if key not in global_tensors:
+                    continue
+                tensor = global_tensors[key]
+                if (
+                    emit_engram_ngq2
+                    and tensor.is_floating_point()
+                    and is_ple_or_engram_tensor(key, tuple(tensor.shape))
+                ):
+                    if ngq2_writer is None:
+                        ngq2_writer = NGQ2SlabWriter(
+                            out_root / "engram.ngq2",
+                            trellis_depth=min(8, eff_depth),
+                            encode_device=qdev,
+                        )
+                    original_bytes += tensor.numel() * 2
+                    ngq2_writer.add_table(key, tensor)
+                    engram_tables_written += 1
+                    by_role["engram"] = by_role.get("engram", 0) + 1
+                    continue
+
+                saved_t = (
+                    tensor.detach().to(device="cpu", dtype=torch.bfloat16)
+                    if tensor.is_floating_point()
+                    else tensor.detach().cpu()
+                )
+                g_extra[key] = saved_t
+                out_weight_map[key] = g_shard
+                quantized_bytes += saved_t.numel() * saved_t.element_size()
+                original_bytes += tensor.numel() * 2
+
+            if g_qms or g_extra:
+                save_checkpoint(
+                    out_root / g_shard,
+                    g_qms,
+                    extra_tensors=g_extra,
+                    model_meta={"profile": prof.name, "mode": "ldlq"},
+                )
+                output_shards.append(g_shard)
+            global_tensors.clear()
+    finally:
+        act_buf.close()
+
+    experts_meta: dict[str, object] | None = None
+    experts_mate_path: Path | None = None
+    experts_mate_bytes = 0
+    if experts_writer is not None:
+        experts_idx = experts_writer.finalize()
+        experts_mate_path = experts_writer.path
+        experts_mate_bytes = int(experts_mate_path.stat().st_size) if experts_mate_path.is_file() else 0
+        experts_meta = {
+            "file": experts_mate_path.name,
+            "alignment": experts_writer.alignment,
+            "num_records": len(experts_writer.entries),
+            "total_bytes": experts_mate_bytes,
+            "records": experts_idx["records"],
+        }
+
+    engram_meta: dict[str, object] | None = None
+    engram_ngq2_path: Path | None = None
+    engram_ngq2_bytes = 0
+    if ngq2_writer is not None:
+        ngq2_idx = ngq2_writer.finalize()
+        engram_ngq2_path = ngq2_writer.path
+        engram_ngq2_bytes = int(engram_ngq2_path.stat().st_size) if engram_ngq2_path.is_file() else 0
+        engram_meta = {
+            "file": engram_ngq2_path.name,
+            "alignment": ngq2_writer.alignment,
+            "num_tables": len(ngq2_writer.entries),
+            "total_bytes": engram_ngq2_bytes,
+            "tables": ngq2_idx["tables"],
+        }
+
+    gc.collect()
+    peak_rss = _current_peak_rss_bytes()
+    arch_name = str(config.get("model_type") or prof.architecture)
+    index_payload: dict[str, object] = {
+        "format": "mate-stream-ldlq-v1",
+        "profile": prof.name,
+        "architecture": arch_name,
+        "output_shards": output_shards,
+        "weight_map": out_weight_map,
+        "quantized_layers": quantized_layers_meta,
+        "experts_mate": experts_meta,
+        "engram_ngq2": engram_meta,
+        "router_alignment": router_align_metrics,
+        "stats": {
+            "shards_processed": len(ordered_shards),
+            "shards_deleted": 0,
+            "layers_quantized": layers_quantized,
+            "experts_written": experts_written,
+            "engram_tables_written": engram_tables_written,
+            "original_bytes": original_bytes,
+            "quantized_bytes": quantized_bytes,
+            "experts_mate_bytes": experts_mate_bytes,
+            "engram_ngq2_bytes": engram_ngq2_bytes,
+            "moe_affinity_eps": float(moe_affinity_eps),
+            "by_role": by_role,
+            "bit_histogram": {str(k): v for k, v in sorted(bit_histogram.items())},
+            "peak_rss_bytes": peak_rss,
+        },
+    }
+    index_path = out_root / "mate_index.json"
+    index_path.write_text(json.dumps(index_payload, indent=2), encoding="utf-8")
+
+    return StreamQuantReport(
+        output_dir=out_root,
+        index_path=index_path,
+        profile_name=prof.name,
+        architecture=arch_name,
+        shards_processed=len(ordered_shards),
+        shards_deleted=0,
+        layers_quantized=layers_quantized,
+        experts_written=experts_written,
+        engram_tables_written=engram_tables_written,
+        original_bytes=original_bytes,
+        quantized_bytes=quantized_bytes,
+        experts_mate_bytes=experts_mate_bytes,
+        engram_ngq2_bytes=engram_ngq2_bytes,
+        by_role=by_role,
+        bit_histogram=dict(sorted(bit_histogram.items())),
+        peak_rss_bytes=peak_rss,
+        output_shards=output_shards,
+        experts_mate_path=experts_mate_path,
+        engram_ngq2_path=engram_ngq2_path,
+    )

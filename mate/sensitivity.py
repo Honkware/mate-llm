@@ -5,14 +5,22 @@ from dataclasses import dataclass
 import heapq
 import math
 import re
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ._policy import DEFAULT_SKIP_NAMES, RoleQuantPolicy, classify_module_role
+from ._policy import (
+    DEFAULT_SKIP_NAMES,
+    RoleQuantPolicy,
+    classify_module_role,
+    is_gdn_out_proj,
+    is_gdn_qkvz_proj,
+    is_gemma4_global_attn_layer,
+    is_gemma4_global_attn_proj,
+)
 from .quantize import (
     TILE_LEN,
     choose_subspace_dim,
@@ -26,6 +34,8 @@ CPTC_RD_RATIO_PER_BIT = 3.9
 _BUDGET_TOLERANCE_BPW = 0.03
 _MAX_KNAPSACK_CAP = 4096
 _LAYER_IDX_RE = re.compile(r"(?:^|\.)(?:layers|h|blocks|layer)\.(\d+)(?:\.|$)")
+_GEMMA4_GLOBAL_ATTN_BOOST = 2.5
+_GDN_OUT_PROJ_MULTIPLIER = 3.5
 
 _ROLE_MULTIPLIERS: dict[str, float] = {
     "head": 3.0,
@@ -40,6 +50,7 @@ _GDN_GATE_PROJECTIONS: tuple[str, ...] = (
     "dt_proj",
     "in_proj_a",
     "in_proj_b",
+    "in_proj_ba",
 )
 
 
@@ -115,8 +126,10 @@ def _projection_multiplier(name: str) -> float:
         leaf.endswith(f"_{g}") for g in _GDN_GATE_PROJECTIONS
     ):
         return 0.45
-    if "linear_attn" in low and (leaf == "out_proj" or "out_proj" in low):
-        return 1.75
+    if is_gdn_out_proj(name):
+        return _GDN_OUT_PROJ_MULTIPLIER
+    if is_gdn_qkvz_proj(name):
+        return 1.80
     if leaf in ("down_proj", "w2", "fc2") or leaf.endswith("_down_proj") or ("mlp" in low and leaf == "c_proj"):
         return 1.65
     if leaf == "v_proj" or leaf.endswith("_v_proj"):
@@ -166,14 +179,18 @@ def score_layer_sensitivity(
     role: str,
     hessian_diag: torch.Tensor | None = None,
     total_layers: int | None = None,
+    *,
+    model_config: Any | None = None,
+    is_global_attn: bool = False,
+    module_names: Iterable[str] | None = None,
 ) -> float:
     """Score per-layer quantization sensitivity using normalized Hessian alignment, outliers, and role.
 
     Uses parameter-count baseline (scale-invariant across RMSNorm blocks so layers with large
     raw activation magnitudes do not starve attention projections) modulated by normalized
-    Hessian-weight channel alignment, weight outlier crest factor, role, projection, and block
-    position. Because the score scales linearly with parameter count, marginal distortion per
-    byte (delta_score / delta_bytes) is size-invariant.
+    Hessian-weight channel alignment, weight outlier crest factor, role, projection, block
+    position, and Gemma-4 global-attention (k_eq_v) boost. Because the score scales linearly
+    with parameter count, marginal distortion per byte (delta_score / delta_bytes) is size-invariant.
     """
     if weight.ndim != 2:
         raise ValueError(f"expected 2D weight tensor, got shape {tuple(weight.shape)}")
@@ -220,7 +237,21 @@ def score_layer_sensitivity(
     layer_idx = _extract_layer_index(name)
     pos_mult = _block_position_multiplier(layer_idx, total_layers, role)
 
-    return float(base_energy * hess_factor * outlier_factor * role_mult * proj_mult * pos_mult)
+    global_attn_mult = 1.0
+    if is_global_attn or is_gemma4_global_attn_proj(
+        name, config=model_config, module_names=module_names
+    ):
+        global_attn_mult = _GEMMA4_GLOBAL_ATTN_BOOST
+
+    return float(
+        base_energy
+        * hess_factor
+        * outlier_factor
+        * role_mult
+        * proj_mult
+        * pos_mult
+        * global_attn_mult
+    )
 
 
 def collect_layer_specs(
@@ -230,11 +261,15 @@ def collect_layer_specs(
 ) -> list[LayerSpec]:
     """Inspect quantizable nn.Linear layers in a model and score their sensitivity."""
     candidates: list[tuple[str, nn.Linear, str]] = []
+    all_linear_names: list[str] = []
+    parent_modules: dict[str, nn.Module] = {}
     max_layer_idx = -1
 
     for name, mod in model.named_modules():
+        parent_modules[name] = mod
         if not isinstance(mod, nn.Linear):
             continue
+        all_linear_names.append(name)
         if any(s in name for s in skip_names):
             continue
         role = classify_module_role(name)
@@ -245,16 +280,28 @@ def collect_layer_specs(
             max_layer_idx = idx
         candidates.append((name, mod, role))
 
+    model_config = getattr(model, "config", None)
     total_layers = (max_layer_idx + 1) if max_layer_idx >= 0 else None
     specs: list[LayerSpec] = []
     for name, mod, role in candidates:
         h_diag = hessian_diags.get(name) if hessian_diags is not None else None
+        parent_prefix = name.rsplit(".", 1)[0] if "." in name else ""
+        parent_mod = parent_modules.get(parent_prefix)
+        is_global = is_gemma4_global_attn_proj(
+            name,
+            config=model_config,
+            layer_module=parent_mod,
+            module_names=all_linear_names,
+        )
         sens = score_layer_sensitivity(
             name=name,
             weight=mod.weight,
             role=role,
             hessian_diag=h_diag,
             total_layers=total_layers,
+            model_config=model_config,
+            is_global_attn=is_global,
+            module_names=all_linear_names,
         )
         specs.append(
             LayerSpec(
@@ -427,6 +474,56 @@ def _knapsack_allocate_levels(
     return level_idx
 
 
+def infer_fusion_groups(
+    specs_or_names: Sequence[LayerSpec] | Sequence[str],
+) -> list[tuple[str, ...]]:
+    """Group fused sibling projections per transformer block: (q,k,v) and (gate,up).
+
+    Sibling projections that share the same input activation can be fused into a single
+    FusedTrellisProjection GEMV launch only when they receive identical bitwidths.
+    """
+    qkv_buckets: dict[str, dict[str, str]] = {}
+    mlp_buckets: dict[str, dict[str, str]] = {}
+
+    for item in specs_or_names:
+        name = item.name if isinstance(item, LayerSpec) else str(item)
+        if "." in name:
+            prefix, leaf_raw = name.rsplit(".", 1)
+        else:
+            prefix, leaf_raw = "", name
+        leaf = leaf_raw.lower()
+        if leaf in ("q_proj", "k_proj", "v_proj"):
+            qkv_buckets.setdefault(prefix, {})[leaf] = name
+        elif leaf in ("gate_proj", "up_proj"):
+            mlp_buckets.setdefault(prefix, {})[leaf] = name
+        elif leaf in ("w1", "w3"):
+            mlp_buckets.setdefault(prefix, {})[leaf] = name
+
+    groups: list[tuple[str, ...]] = []
+    for bucket in qkv_buckets.values():
+        members = [bucket[k] for k in ("q_proj", "k_proj", "v_proj") if k in bucket]
+        if len(members) >= 2:
+            groups.append(tuple(members))
+    for bucket in mlp_buckets.values():
+        if "gate_proj" in bucket and "up_proj" in bucket:
+            groups.append((bucket["gate_proj"], bucket["up_proj"]))
+        elif "w1" in bucket and "w3" in bucket:
+            groups.append((bucket["w1"], bucket["w3"]))
+    return groups
+
+
+def _spec_min_bit_floor(spec: LayerSpec, target_bpw: float, levels: list[int]) -> int:
+    floor_bits = levels[0]
+    if target_bpw >= 3.0 and is_gdn_out_proj(spec.name):
+        for b in levels:
+            if b >= 4:
+                floor_bits = b
+                break
+        else:
+            floor_bits = levels[-1]
+    return floor_bits
+
+
 def allocate_mixed_precision(
     specs: list[LayerSpec],
     target_bpw: float,
@@ -434,12 +531,16 @@ def allocate_mixed_precision(
     min_bits: int = 2,
     max_bits: int = 4,
     method: str = "knapsack",
+    fusion_groups: Sequence[Sequence[str]] | bool | None = None,
 ) -> SensitivityPlan:
     """Allocate per-layer bitwidths via exact Multiple-Choice Knapsack DP (or greedy).
 
     Enforces min_bits >= 2 for linear layers (NariQ showed 1-bit linear layers break
     quadratic error assumptions) and maximizes total distortion reduction under the
     exact CPTC-TQIR byte budget (including tile scales, 64B LUT, and input signs).
+    When fusion_groups is provided (or True to auto-infer (q,k,v) and (gate,up) per
+    block), sibling projections in each group are allocated atomically so they always
+    receive identical bitwidths and preserve FusedTrellisProjection.can_fuse().
     """
     if method not in ("knapsack", "greedy"):
         raise ValueError(f"method must be 'knapsack' or 'greedy', got {method!r}")
@@ -456,33 +557,87 @@ def allocate_mixed_precision(
     if not specs:
         return SensitivityPlan(bits_by_layer={}, expected_bpw=0.0, bit_histogram={})
 
-    seen_names: set[str] = set()
+    spec_by_name: dict[str, LayerSpec] = {}
     for spec in specs:
-        if spec.name in seen_names:
+        if spec.name in spec_by_name:
             raise ValueError(f"duplicate layer name in specs: {spec.name!r}")
-        seen_names.add(spec.name)
+        spec_by_name[spec.name] = spec
 
-    n_layers = len(specs)
     total_params = sum(s.out_features * s.in_features for s in specs)
     if total_params <= 0:
         raise ValueError("total parameter count across specs must be positive")
 
-    layer_bytes = [
-        [estimate_layer_bytes(s.out_features, s.in_features, b) for b in levels]
-        for s in specs
-    ]
+    resolved_groups: list[tuple[str, ...]] = []
+    if fusion_groups is True:
+        resolved_groups = infer_fusion_groups(specs)
+    elif fusion_groups:
+        for grp in fusion_groups:
+            members = tuple(n for n in grp if n in spec_by_name)
+            if len(members) >= 2:
+                resolved_groups.append(members)
 
-    min_bytes = sum(row[0] for row in layer_bytes)
-    max_bytes = sum(row[-1] for row in layer_bytes)
+    # Partition specs into atomic knapsack items (grouped siblings + singletons).
+    items: list[list[LayerSpec]] = []
+    assigned: set[str] = set()
+    for grp in resolved_groups:
+        grp_specs: list[LayerSpec] = []
+        for name in grp:
+            if name in assigned:
+                raise ValueError(f"layer {name!r} appears in multiple fusion_groups")
+            assigned.add(name)
+            grp_specs.append(spec_by_name[name])
+        items.append(grp_specs)
+    for spec in specs:
+        if spec.name not in assigned:
+            items.append([spec])
+
+    n_items = len(items)
+    n_levels = len(levels)
+
+    # Each atomic item respects the strictest bitwidth floor among its members
+    # (e.g. GDN linear_attn.out_proj >= 4b when target_bpw >= 3.0).
+    item_eff_bits: list[list[int]] = []
+    item_bytes: list[list[int]] = []
+    item_vals: list[list[float]] = []
+    item_sens: list[float] = []
+
+    for grp_specs in items:
+        floor_b = max(_spec_min_bit_floor(s, target_bpw, levels) for s in grp_specs)
+        eff_bits_row = [max(b, floor_b) for b in levels]
+        item_eff_bits.append(eff_bits_row)
+
+        bytes_row = [
+            sum(estimate_layer_bytes(s.out_features, s.in_features, b) for s in grp_specs)
+            for b in eff_bits_row
+        ]
+        item_bytes.append(bytes_row)
+
+        d0 = sum(_layer_distortion_at_bit(s, eff_bits_row[0]) for s in grp_specs)
+        vals_row = [
+            max(0.0, d0 - sum(_layer_distortion_at_bit(s, b) for s in grp_specs))
+            for b in eff_bits_row
+        ]
+        item_vals.append(vals_row)
+        item_sens.append(sum(float(s.sensitivity) for s in grp_specs))
+
+    min_bytes = sum(row[0] for row in item_bytes)
+    max_bytes = sum(row[-1] for row in item_bytes)
     min_bpw = (min_bytes * 8.0) / float(total_params)
     max_bpw = (max_bytes * 8.0) / float(total_params)
 
-    if target_bpw <= min_bpw or len(levels) == 1:
-        bits_by_layer = {s.name: levels[0] for s in specs}
+    if target_bpw <= min_bpw or n_levels == 1:
+        bits_by_layer: dict[str, int] = {}
+        for grp_specs, eff_row in zip(items, item_eff_bits):
+            b0 = eff_row[0]
+            for s in grp_specs:
+                bits_by_layer[s.name] = b0
+        hist: dict[int, int] = {}
+        for b in bits_by_layer.values():
+            hist[b] = hist.get(b, 0) + 1
         return SensitivityPlan(
             bits_by_layer=bits_by_layer,
             expected_bpw=min_bpw,
-            bit_histogram={levels[0]: n_layers},
+            bit_histogram=dict(sorted(hist.items())),
         )
 
     if target_bpw >= max_bpw:
@@ -490,35 +645,33 @@ def allocate_mixed_precision(
         return SensitivityPlan(
             bits_by_layer=bits_by_layer,
             expected_bpw=max_bpw,
-            bit_histogram={levels[-1]: n_layers},
+            bit_histogram={levels[-1]: len(specs)},
         )
 
     target_bytes = int(math.floor((target_bpw * float(total_params)) / 8.0 + 1e-9))
     extra_budget = max(0, target_bytes - min_bytes)
 
-    layer_costs = [
-        [row[l] - row[0] for l in range(len(levels))]
-        for row in layer_bytes
+    item_costs = [
+        [row[l] - row[0] for l in range(n_levels)]
+        for row in item_bytes
     ]
-    layer_vals: list[list[float]] = []
-    sensitivities: list[float] = []
-    for s in specs:
-        d0 = _layer_distortion_at_bit(s, levels[0])
-        layer_vals.append([max(0.0, d0 - _layer_distortion_at_bit(s, b)) for b in levels])
-        sensitivities.append(float(s.sensitivity))
 
     if method == "knapsack":
         level_idx = _knapsack_allocate_levels(
-            layer_costs, layer_vals, sensitivities, extra_budget
+            item_costs, item_vals, item_sens, extra_budget
         )
     else:
         level_idx = _greedy_allocate_levels(
-            layer_costs, layer_vals, sensitivities, extra_budget
+            item_costs, item_vals, item_sens, extra_budget
         )
 
-    cur_bytes = sum(layer_bytes[i][level_idx[i]] for i in range(n_layers))
-    bits_by_layer = {specs[i].name: levels[level_idx[i]] for i in range(n_layers)}
-    hist: dict[int, int] = {}
+    cur_bytes = sum(item_bytes[i][level_idx[i]] for i in range(n_items))
+    bits_by_layer = {}
+    for i, grp_specs in enumerate(items):
+        chosen_b = item_eff_bits[i][level_idx[i]]
+        for s in grp_specs:
+            bits_by_layer[s.name] = chosen_b
+    hist = {}
     for b in bits_by_layer.values():
         hist[b] = hist.get(b, 0) + 1
     expected_bpw = (cur_bytes * 8.0) / float(total_params)
@@ -634,6 +787,7 @@ def apply_minima_gdn_policy(
     min_bits: int = 2,
     max_bits: int = 4,
     method: str = "knapsack",
+    fusion_groups: Sequence[Sequence[str]] | bool | None = None,
 ) -> SensitivityPlan:
     """Allocate per-layer bitwidths using Minima's GDN-safe 4-bit policy.
 
@@ -681,6 +835,7 @@ def apply_minima_gdn_policy(
                 min_bits=min_bits,
                 max_bits=max_bits,
                 method=method,
+                fusion_groups=fusion_groups,
             )
             bits_by_layer.update(other_plan.bits_by_layer)
             other_bytes = sum(
@@ -728,6 +883,7 @@ def apply_minima_gdn_policy(
         min_bits=min_bits,
         max_bits=max_bits,
         method=method,
+        fusion_groups=fusion_groups,
     )
     capped = False
     for s in gdn_specs:
@@ -1309,6 +1465,37 @@ _BUILTIN_CALIBRATION_CORPUS: dict[str, tuple[str, ...]] = {
             "stabilizes the empirical Hessian spectrum across all functional heads and MLP neurons.\n"
         ),
     ),
+    "reasoning": (
+        (
+            "Question: A 36-layer hybrid decoder alternates 3 Gated DeltaNet layers and 1 full "
+            "softmax attention layer. If each GDN linear_attn.out_proj stays at 4 bits while "
+            "middle MLP gate/up projections drop to 2 bits, compute the net bit delta per block.\n"
+            "Reasoning:\n"
+            "1. In every 4-layer group there are 3 GDN blocks and 1 full-attention block.\n"
+            "2. Suppose hidden_size = 4096 and intermediate_size = 12288. Each MLP gate_proj and "
+            "up_proj has 4096 * 12288 = 50,331,648 params, so dropping both from 3b to 2b saves "
+            "100,663,296 bits per block.\n"
+            "3. Each linear_attn.out_proj has 4096 * 4096 = 16,777,216 params, so raising it from "
+            "3b to 4b costs only 16,777,216 bits, less than one sixth of the MLP savings.\n"
+            "4. Check: net savings per GDN block = 100.66M - 16.78M = 83.89M bits (~10.49 MB).\n"
+            "Answer: Protecting linear_attn.out_proj at 4 bits is easily funded by middle gate/up "
+            "compression while preserving recurrent state fidelity across long contexts.\n"
+        ),
+        (
+            "Question: Prove that for any orthogonal matrix Q and vector x in R^d, standard "
+            "weight-free RMSNorm satisfies RMSNorm(x Q) = RMSNorm(x) Q, and explain why a "
+            "post-norm weight vector g does not commute with Q.\n"
+            "Reasoning:\n"
+            "1. Since Q^T Q = I, ||x Q||_2^2 = x Q Q^T x^T = ||x||_2^2, so rms(x Q) = rms(x).\n"
+            "2. Dividing by the scalar rms(x) commutes with right-multiplication by Q, hence "
+            "(x Q) / rms(x Q) = (x / rms(x)) Q.\n"
+            "3. When a diagonal gain diag(g) multiplies after RMS division, (y Q) diag(g) equals "
+            "(y diag(g)) Q only if Q diag(g) = diag(g) Q, which fails whenever g is non-constant.\n"
+            "Answer: Pre-norm weights can be folded into the next linear layer before applying Q, "
+            "whereas post-norm architectures skip global residual rotation and use per-head V-O "
+            "folding or epilogue row scales instead.\n"
+        ),
+    ),
     "chat": (
         (
             "<|im_start|>system\n"
@@ -1360,6 +1547,94 @@ _BUILTIN_CALIBRATION_CORPUS: dict[str, tuple[str, ...]] = {
         ),
     ),
 }
+
+_BUILTIN_CHAT_CONVERSATIONS: tuple[tuple[dict[str, str], ...], ...] = (
+    (
+        {
+            "role": "system",
+            "content": "You are a concise numerical algorithms assistant. Show brief reasoning before the final answer.",
+        },
+        {
+            "role": "user",
+            "content": (
+                "Explain why sibling projections (q_proj, k_proj, v_proj) and (gate_proj, up_proj) "
+                "must share the same bitwidth when fused into a single GEMV kernel."
+            ),
+        },
+        {
+            "role": "assistant",
+            "content": (
+                "Fused sibling projections read the same rotated input vector once and iterate over "
+                "concatenated packed weight tiles with a single bit-unpacking stride. Assigning "
+                "identical bitwidths and signs_in preserves FusedTrellisProjection.can_fuse() so "
+                "mixed-precision allocation adds zero extra kernel launches during decode."
+            ),
+        },
+    ),
+    (
+        {
+            "role": "user",
+            "content": (
+                "Write a Python function to compute a damped positive-definite Hessian "
+                "H = eps * H_all + (1 - eps) * H_routed for a sparse MoE expert."
+            ),
+        },
+        {
+            "role": "assistant",
+            "content": (
+                "def blend_expert_hessian(h_all, h_routed, eps=0.01, damp=1e-4):\n"
+                "    h = eps * h_all + (1.0 - eps) * h_routed\n"
+                "    diag_mean = max(float(h.diagonal().mean().item()), 1e-8)\n"
+                "    idx = range(h.shape[0])\n"
+                "    h[idx, idx] += damp * diag_mean\n"
+                "    return h\n"
+            ),
+        },
+    ),
+)
+
+
+def format_calibration_chat(
+    tokenizer: Any,
+    messages: Sequence[dict[str, str]],
+    enable_thinking: bool = True,
+) -> str:
+    """Format chat messages with tokenizer.apply_chat_template when available, else safe ASCII fallback."""
+    msg_list = [dict(m) for m in messages]
+    apply_fn = getattr(tokenizer, "apply_chat_template", None)
+    if callable(apply_fn):
+        # Some HF tokenizers expose apply_chat_template but have chat_template=None.
+        has_template = getattr(tokenizer, "chat_template", None) is not None
+        if has_template or not hasattr(tokenizer, "chat_template"):
+            try:
+                rendered = apply_fn(
+                    msg_list,
+                    tokenize=False,
+                    add_generation_prompt=False,
+                    enable_thinking=enable_thinking,
+                )
+                if isinstance(rendered, str) and rendered.strip():
+                    return rendered
+            except TypeError:
+                try:
+                    rendered = apply_fn(
+                        msg_list,
+                        tokenize=False,
+                        add_generation_prompt=False,
+                    )
+                    if isinstance(rendered, str) and rendered.strip():
+                        return rendered
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+    lines: list[str] = []
+    for msg in msg_list:
+        role = str(msg.get("role", "user")).strip() or "user"
+        content = str(msg.get("content", "")).strip()
+        lines.append(f"{role}:\n{content}\n")
+    return "\n".join(lines)
 
 
 def _encode_text(tokenizer: Any, text: str) -> list[int]:
@@ -1423,12 +1698,15 @@ def build_calibration_mixture(
     seq_len: int = 512,
     n_chunks: int = 8,
     use_wikitext: bool = True,
+    enable_thinking: bool = True,
 ) -> list[torch.Tensor]:
     """Build a multi-domain calibration batch list of shape [1, seq_len] token ID tensors.
 
-    Mixes code (Python, Rust, SQL), math/reasoning, technical prose, and structured
-    chat/tool-calling transcripts. If WikiText-2 is already cached locally it is added
-    as an extra domain; otherwise runs completely offline with zero network calls.
+    Mixes code (Python, Rust, SQL), math, technical prose, step-by-step reasoning, and
+    chat/tool-calling transcripts (rendered via tokenizer.apply_chat_template with
+    enable_thinking when supported, falling back safely to plain ASCII). If WikiText-2
+    is already cached locally it is added as an extra domain; otherwise runs completely
+    offline with zero network calls.
     """
     if seq_len <= 0:
         raise ValueError(f"seq_len must be positive, got {seq_len}")
@@ -1440,6 +1718,13 @@ def build_calibration_mixture(
     domain_texts: dict[str, list[str]] = {
         domain: list(passages) for domain, passages in _BUILTIN_CALIBRATION_CORPUS.items()
     }
+    templated_chats = [
+        format_calibration_chat(tokenizer, conv, enable_thinking=enable_thinking)
+        for conv in _BUILTIN_CHAT_CONVERSATIONS
+    ]
+    if templated_chats:
+        domain_texts["chat"] = templated_chats + domain_texts.get("chat", [])
+
     if use_wikitext:
         wt_passages = _try_load_local_wikitext()
         if wt_passages:

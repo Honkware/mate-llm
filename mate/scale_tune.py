@@ -106,6 +106,31 @@ def _can_use_max_decode(
     )
 
 
+def _is_ih4_lut_tensor(lut_f32: torch.Tensor) -> bool:
+    """Return True when lut_f32 carries the positive IH4-DP4A sentinel at index 0."""
+    return lut_f32.numel() == HALF_TABLE_LEN and float(lut_f32.reshape(-1)[0].item()) > 0.0
+
+
+def _decode_tile_states_torch(
+    packed: torch.Tensor,
+    t_lo: int,
+    t_hi: int,
+    bits: int,
+    trellis_depth: int,
+) -> torch.Tensor:
+    """Unpack trellis state indices q of shape [n_tiles, 256] in [0, 2^trellis_depth - 1]."""
+    bpt = (TILE_LEN * bits) // 8
+    mask = (1 << trellis_depth) - 1
+    chunk_bytes = packed[t_lo * bpt : t_hi * bpt].reshape(-1, bpt).to(torch.int64)
+    ext = torch.cat([chunk_bytes, chunk_bytes[:, :3]], dim=1)
+    byte_idx, bit_off = _get_bit_layout(bits, trellis_depth, packed.device)
+
+    w0 = ext[:, byte_idx]
+    w1 = ext[:, byte_idx + 1]
+    w2 = ext[:, byte_idx + 2]
+    return ((w0 | (w1 << 8) | (w2 << 16)) >> bit_off) & mask
+
+
 def _decode_tile_indices_torch(
     packed: torch.Tensor,
     t_lo: int,
@@ -116,23 +141,56 @@ def _decode_tile_indices_torch(
     a1: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Decode CPTC folded LUT indices [n_tiles, 256] in [0, 63] and sign mask (idx >= 64)."""
-    bpt = (TILE_LEN * bits) // 8
-    mask = (1 << trellis_depth) - 1
-    chunk_bytes = packed[t_lo * bpt : t_hi * bpt].reshape(-1, bpt).to(torch.int64)
-    ext = torch.cat([chunk_bytes, chunk_bytes[:, :3]], dim=1)
-    byte_idx, bit_off = _get_bit_layout(bits, trellis_depth, packed.device)
-
-    w0 = ext[:, byte_idx]
-    w1 = ext[:, byte_idx + 1]
-    w2 = ext[:, byte_idx + 2]
-    q = ((w0 | (w1 << 8) | (w2 << 16)) >> bit_off) & mask
-
+    q = _decode_tile_states_torch(packed, t_lo, t_hi, bits, trellis_depth)
     x0 = ((q * a0) & 0xFFFF) >> 10
     x1 = ((q * a1) & 0xFFFF) >> 10
     idx = x0 + x1
     pos = idx >= HALF_TABLE_LEN
     fold = torch.where(pos, (2 * HALF_TABLE_LEN - 2) - idx, idx)
     return fold, pos
+
+
+def _decode_ih4_unit_tiles_torch(
+    packed: torch.Tensor,
+    t_lo: int,
+    t_hi: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    inv_scale: float,
+) -> torch.Tensor:
+    """Decode unit-scale IH4-DP4A pure-ALU codebook tiles [n_tiles, 256] in float32."""
+    q = _decode_tile_states_torch(packed, t_lo, t_hi, bits, trellis_depth)
+    mult = ((int(a1) & 0xFFFF) << 16) | (int(a0) & 0xFFFF)
+    h = (q * mult) & 0xFFFFFFFF
+    s = (h & 0xFF) + ((h >> 8) & 0xFF) + ((h >> 16) & 0xFF) + ((h >> 24) & 0xFF)
+    return (s.to(torch.float32) - 510.0) * float(inv_scale)
+
+
+def _decode_unit_tiles_torch(
+    packed: torch.Tensor,
+    t_lo: int,
+    t_hi: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    lut_f32: torch.Tensor,
+    is_ih4: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Decode unit-scale tiles [n_tiles, 256] for either IH4-DP4A or symmetric LUT64."""
+    if is_ih4:
+        inv_scale = float(lut_f32.reshape(-1)[0].item())
+        w_unit = _decode_ih4_unit_tiles_torch(
+            packed, t_lo, t_hi, bits, trellis_depth, a0, a1, inv_scale
+        )
+        return w_unit, None, None
+    fold, pos = _decode_tile_indices_torch(
+        packed, t_lo, t_hi, bits, trellis_depth, a0, a1
+    )
+    vals = lut_f32[fold]
+    return torch.where(pos, -vals, vals), fold, pos
 
 
 def _decode_tiles_cpu(
@@ -205,6 +263,7 @@ class _TunableTrellisLinearFn(torch.autograd.Function):
         x_rot = _signed_fwht_f32(x_in, signs_in, subspace_dim, inverse=False)
         scales_f32 = as_f32_contiguous(tile_scales)
         lut_f32_c = as_f32_contiguous(lut_f32)
+        is_ih4 = _is_ih4_lut_tensor(lut_f32_c)
 
         tile_rows = TILE_LEN // subspace_dim
         n_groups = padded_in // subspace_dim
@@ -249,11 +308,10 @@ class _TunableTrellisLinearFn(torch.autograd.Function):
                     nb = p1 - p0
                     t_lo = p0 * n_groups
                     t_hi = p1 * n_groups
-                    fold, pos = _decode_tile_indices_torch(
-                        packed, t_lo, t_hi, bits, trellis_depth, a0, a1
+                    w_unit, _, _ = _decode_unit_tiles_torch(
+                        packed, t_lo, t_hi, bits, trellis_depth, a0, a1, lut_f32_c, is_ih4
                     )
-                    vals = lut_f32_c[fold]
-                    vals = torch.where(pos, -vals, vals) * scales_f32[t_lo:t_hi].unsqueeze(1)
+                    vals = w_unit * scales_f32[t_lo:t_hi].unsqueeze(1)
                     r0 = p0 * tile_rows
                     r1 = min(out_features, p1 * tile_rows)
                     w_chunk = (
@@ -262,6 +320,25 @@ class _TunableTrellisLinearFn(torch.autograd.Function):
                         .reshape(nb * tile_rows, padded_in)[: r1 - r0]
                     )
                     y[:, r0:r1] = x_rot @ w_chunk.T
+        elif is_ih4:
+            chunk_blocks = max(1, _CPU_CHUNK_TILES // n_groups)
+            for p0 in range(0, total_blocks, chunk_blocks):
+                p1 = min(total_blocks, p0 + chunk_blocks)
+                nb = p1 - p0
+                t_lo = p0 * n_groups
+                t_hi = p1 * n_groups
+                w_unit, _, _ = _decode_unit_tiles_torch(
+                    packed, t_lo, t_hi, bits, trellis_depth, a0, a1, lut_f32_c, True
+                )
+                vals = w_unit * scales_f32[t_lo:t_hi].unsqueeze(1)
+                r0 = p0 * tile_rows
+                r1 = min(out_features, p1 * tile_rows)
+                w_chunk = (
+                    vals.view(nb, n_groups, tile_rows, subspace_dim)
+                    .permute(0, 2, 1, 3)
+                    .reshape(nb * tile_rows, padded_in)[: r1 - r0]
+                )
+                y[:, r0:r1] = x_rot @ w_chunk.T
         else:
             chunk_blocks = max(1, _CPU_CHUNK_TILES // n_groups)
             out_buf = torch.empty((chunk_blocks * n_groups, TILE_LEN), dtype=torch.float32)
@@ -305,7 +382,7 @@ class _TunableTrellisLinearFn(torch.autograd.Function):
             a0,
             a1,
             subspace_dim,
-            bool(tune_lut),
+            bool(tune_lut) and not is_ih4,
         )
         out_shape = (*orig_shape[:-1], out_features)
         return y.reshape(out_shape).to(orig_dtype)
@@ -340,6 +417,9 @@ class _TunableTrellisLinearFn(torch.autograd.Function):
         x_rot = as_f32_contiguous(x_rot_saved) if (need_dscales or need_dlut) else None
         scales_f32 = as_f32_contiguous(tile_scales)
         lut_f32_c = as_f32_contiguous(lut_f32)
+        is_ih4 = _is_ih4_lut_tensor(lut_f32_c)
+        if is_ih4:
+            need_dlut = False
 
         tile_rows = TILE_LEN // subspace_dim
         n_groups = padded_in // subspace_dim
@@ -368,7 +448,7 @@ class _TunableTrellisLinearFn(torch.autograd.Function):
             and not need_dlut
             and _can_use_max_decode(get_max_gpu_ops(), bits, trellis_depth, subspace_dim, n_groups)
         )
-        use_cpu_lib = device.type == "cpu" and not need_dlut
+        use_cpu_lib = device.type == "cpu" and not need_dlut and not is_ih4
 
         if device.type != "cpu":
             chunk_blocks = max(1, _GPU_CHUNK_TILES // n_groups)
@@ -428,11 +508,9 @@ class _TunableTrellisLinearFn(torch.autograd.Function):
                     a1,
                 )
             else:
-                fold, pos = _decode_tile_indices_torch(
-                    packed, t_lo, t_hi, bits, trellis_depth, a0, a1
+                w_unit_tiles, fold, pos = _decode_unit_tiles_torch(
+                    packed, t_lo, t_hi, bits, trellis_depth, a0, a1, lut_f32_c, is_ih4
                 )
-                vals = lut_f32_c[fold]
-                w_unit_tiles = torch.where(pos, -vals, vals)
 
             dy_chunk = dy2d[:, r0:r1]
 
@@ -507,7 +585,9 @@ class ScaleTunableTrellisLinear(nn.Module):
 
         self.base = base
         self._target: TrellisLinear = target
-        self.tune_lut = bool(tune_lut)
+        self._is_ih4 = _is_ih4_lut_tensor(target.lut_f32)
+        # IH4-DP4A uses a pure-ALU codebook whose lut_f32[0] is a fixed sentinel.
+        self.tune_lut = bool(tune_lut) and not self._is_ih4
 
         self.tile_scales = nn.Parameter(
             target.tile_scales.detach().to(dtype=torch.float32).clone(),
@@ -805,9 +885,44 @@ def _collect_norm_weight_params(model: nn.Module) -> list[nn.Parameter]:
     return params
 
 
+def _is_layer_scalar_name(name: str) -> bool:
+    leaf = name.rsplit(".", 1)[-1].lower()
+    return leaf == "layer_scalar" or leaf.endswith("_layer_scalar")
+
+
+def _collect_layer_scalar_targets(
+    model: nn.Module,
+) -> tuple[list[nn.Parameter], list[tuple[nn.Module, str, torch.Tensor, bool]]]:
+    """Collect Gemma-4 layer_scalar parameters and buffers across a module tree."""
+    seen: set[int] = set()
+    scalar_params: list[nn.Parameter] = []
+    scalar_buffers: list[tuple[nn.Module, str, torch.Tensor, bool]] = []
+
+    for mod in model.modules():
+        for pname, param in mod._parameters.items():
+            if param is None or not _is_layer_scalar_name(pname):
+                continue
+            if param.is_floating_point() and param.numel() >= 1 and param.ndim <= 1:
+                pid = id(param)
+                if pid not in seen:
+                    seen.add(pid)
+                    scalar_params.append(param)
+        non_persistent = getattr(mod, "_non_persistent_buffers_set", set())
+        for bname, buf in list(mod._buffers.items()):
+            if buf is None or not _is_layer_scalar_name(bname):
+                continue
+            if buf.is_floating_point() and buf.numel() >= 1 and buf.ndim <= 1:
+                bid = id(buf)
+                if bid not in seen:
+                    seen.add(bid)
+                    persistent = bname not in non_persistent
+                    scalar_buffers.append((mod, bname, buf, persistent))
+    return scalar_params, scalar_buffers
+
+
 @dataclass(slots=True)
 class ScaleTuneReport:
-    """Summary metrics from post-quantization trellis scale/codebook/norm KL distillation."""
+    """Summary metrics from post-quantization trellis scale/codebook/norm/scalar KL distillation."""
 
     kl_start: float
     kl_end: float
@@ -819,6 +934,7 @@ class ScaleTuneReport:
     tuned_lut_params: int = 0
     kl_history: list[float] = field(default_factory=list)
     tuned_norm_params: int = 0
+    tuned_layer_scalar_params: int = 0
 
 
 def tune_quantized_scales(
@@ -835,15 +951,19 @@ def tune_quantized_scales(
     assistant_masks: list[torch.Tensor] | None = None,
     grad_clip: float = 1.0,
     verbose: bool = False,
+    tune_layer_scalars: bool = True,
+    layer_scalar_lr_mult: float = 0.1,
+    top_k: int | None = 64,
 ) -> ScaleTuneReport:
-    """Tune TrellisLinear tile_scales (and optional lut_f32 and 1D norm weights) via KL distillation.
+    """Tune TrellisLinear tile_scales, 1D norm weights, and Gemma-4 layer_scalar via KL distillation.
 
     Wraps every TrellisLinear module (including DoubleHadamardTrellisLinear.inner) with
     ScaleTunableTrellisLinear, freezes all non-tuned parameters, optionally unfreezes
-    1D RMSNorm/LayerNorm weight parameters at lr * norm_lr_mult (NariQ joint norm
-    distillation), runs AdamW over trainable parameters, syncs tuned buffers back
-    in-place, and cleanly restores the original module tree and requires_grad flags
-    with zero extra checkpoint bytes.
+    1D RMSNorm/LayerNorm weight parameters at lr * norm_lr_mult and Gemma-4 layer_scalar
+    parameters/buffers at lr * layer_scalar_lr_mult, runs AdamW over trainable parameters
+    using top-k (default top-64) teacher KL divergence when ref_model is provided, syncs
+    tuned buffers back in-place, and cleanly restores the original module tree and
+    requires_grad flags with zero extra checkpoint bytes.
     """
     if steps < 0:
         raise ValueError(f"steps must be non-negative, got {steps}")
@@ -851,8 +971,12 @@ def tune_quantized_scales(
         raise ValueError(f"lr must be positive, got {lr}")
     if norm_lr_mult <= 0.0:
         raise ValueError(f"norm_lr_mult must be positive, got {norm_lr_mult}")
+    if layer_scalar_lr_mult <= 0.0:
+        raise ValueError(f"layer_scalar_lr_mult must be positive, got {layer_scalar_lr_mult}")
     if temperature <= 0.0:
         raise ValueError(f"temperature must be positive, got {temperature}")
+    if top_k is not None and top_k <= 0:
+        raise ValueError(f"top_k must be positive or None, got {top_k}")
 
     batch_list = list(batches)
     if not batch_list:
@@ -862,7 +986,7 @@ def tune_quantized_scales(
         if ref_model is None:
             raise ValueError("Either ref_log_probs or ref_model must be provided")
         ref_list = cache_reference_logits(
-            ref_model, batch_list, temperature=temperature
+            ref_model, batch_list, temperature=temperature, top_k=top_k
         )
     else:
         ref_list = list(ref_log_probs)
@@ -934,7 +1058,10 @@ def tune_quantized_scales(
     tuned_scales_count = 0
     tuned_lut_params = 0
     tuned_norm_params = 0
+    tuned_layer_scalar_params = 0
     saved_norm_weights: list[tuple[nn.Parameter, torch.Tensor]] = []
+    saved_scalar_params: list[tuple[nn.Parameter, torch.Tensor]] = []
+    promoted_scalar_buffers: list[tuple[nn.Module, str, torch.Tensor, nn.Parameter, bool]] = []
 
     for _, wrapper in wrapped_entries:
         # Scale AdamW step size to each layer's RMS scale magnitude so lr=1e-2
@@ -962,6 +1089,30 @@ def tune_quantized_scales(
                 tuned_norm_params += np_param.numel()
             param_groups.append({"params": norm_params, "lr": norm_lr})
             all_trainable.extend(norm_params)
+
+    if tune_layer_scalars and not standalone_root:
+        scalar_params, scalar_buffers = _collect_layer_scalar_targets(model)
+        scalar_trainable: list[nn.Parameter] = []
+        for sp in scalar_params:
+            saved_scalar_params.append((sp, sp.detach().clone()))
+            sp.requires_grad = True
+            scalar_trainable.append(sp)
+            tuned_layer_scalar_params += sp.numel()
+        for parent_mod, bname, orig_buf, persistent in scalar_buffers:
+            # Temporarily promote buffer to float32 Parameter so autograd updates it cleanly.
+            promoted = nn.Parameter(
+                orig_buf.detach().to(dtype=torch.float32).clone(),
+                requires_grad=True,
+            )
+            del parent_mod._buffers[bname]
+            parent_mod.register_parameter(bname, promoted)
+            promoted_scalar_buffers.append((parent_mod, bname, orig_buf, promoted, persistent))
+            scalar_trainable.append(promoted)
+            tuned_layer_scalar_params += promoted.numel()
+        if scalar_trainable:
+            scalar_lr = float(lr) * float(layer_scalar_lr_mult)
+            param_groups.append({"params": scalar_trainable, "lr": scalar_lr})
+            all_trainable.extend(scalar_trainable)
 
     optimizer = torch.optim.AdamW(param_groups, lr=lr, weight_decay=0.0)
     scheduler = (
@@ -1039,10 +1190,25 @@ def tune_quantized_scales(
             if not standalone_root:
                 _set_submodule(model, name, wrapper.base)
 
+        if promoted_scalar_buffers:
+            with torch.no_grad():
+                for parent_mod, bname, orig_buf, promoted, persistent in promoted_scalar_buffers:
+                    del parent_mod._parameters[bname]
+                    if succeeded:
+                        orig_buf.copy_(
+                            promoted.detach().to(device=orig_buf.device, dtype=orig_buf.dtype)
+                        )
+                    parent_mod.register_buffer(bname, orig_buf, persistent=persistent)
+
         if not succeeded and saved_norm_weights:
             with torch.no_grad():
                 for np_param, orig_data in saved_norm_weights:
                     np_param.copy_(orig_data)
+
+        if not succeeded and saved_scalar_params:
+            with torch.no_grad():
+                for sp_param, orig_data in saved_scalar_params:
+                    sp_param.copy_(orig_data)
 
         for p, req in saved_req_grad:
             p.requires_grad = req
@@ -1068,4 +1234,5 @@ def tune_quantized_scales(
         tuned_lut_params=tuned_lut_params,
         kl_history=kl_history,
         tuned_norm_params=tuned_norm_params,
+        tuned_layer_scalar_params=tuned_layer_scalar_params,
     )
