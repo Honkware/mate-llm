@@ -259,6 +259,76 @@ def _ancestor_mask_to_bool_2d(
     raise ValueError(f"ancestor_mask must be 1D or 2D, got ndim={ancestor_mask.ndim}")
 
 
+def compute_x_bias_i8(x_i8: torch.Tensor) -> torch.Tensor:
+    """Compute per-64-element IH4-DP4A activation bias x_bias[blk] = -255 * sum_64(x_i8)."""
+    if x_i8.dtype != torch.int8:
+        raise ValueError(f"x_i8 must have dtype torch.int8, got {x_i8.dtype}")
+    if x_i8.numel() % 64 != 0:
+        raise ValueError(f"x_i8 numel must be divisible by 64, got {x_i8.numel()}")
+    if x_i8.is_cuda:
+        fn = getattr(cuda_ext, "compute_x_bias_i8", None)
+        if callable(fn):
+            return fn(x_i8)
+    blocks = x_i8.contiguous().reshape(*x_i8.shape[:-1], -1, 64)
+    return (-255 * blocks.to(torch.int32).sum(dim=-1)).to(torch.int32).contiguous()
+
+
+def _unpack_residual_rmsnorm_fwht_i8_result(
+    res: tuple[Any, ...],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    if len(res) == 4:
+        return res[0], res[1], res[2], res[3]
+    return res[0], res[1], None, res[2]
+
+
+def _unpack_swiglu_packed_fwht_i8_result(
+    res: tuple[Any, ...],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    if len(res) == 3:
+        return res[0], res[1], res[2]
+    return res[0], res[1], None
+
+
+def _forward_from_rotated_i8_with_bias(
+    proj: Any,
+    x_i8: torch.Tensor,
+    x_sc: torch.Tensor,
+    *,
+    out_dtype: torch.dtype,
+    x_bias: torch.Tensor | None = None,
+    packed: bool = False,
+) -> Any:
+    fn = proj.forward_packed_from_rotated_i8 if packed else proj.forward_from_rotated_i8
+    if x_bias is not None:
+        try:
+            return fn(x_i8, x_sc, out_dtype=out_dtype, x_bias=x_bias)
+        except TypeError:
+            pass
+    return fn(x_i8, x_sc, out_dtype=out_dtype)
+
+
+def _propagate_fused_sibling_metadata(
+    fused: FusedTrellisProjection,
+    siblings: Sequence[nn.Module],
+) -> bool:
+    """Propagate input_already_rotated and svh buffers onto fused_linear; reject mixed rotation."""
+    rot_flags = [bool(getattr(m, "input_already_rotated", False)) for m in siblings]
+    if any(rot_flags) and not all(rot_flags):
+        return False
+    fused_lin = fused.fused_linear
+    if fused_lin is not None:
+        fused_lin.input_already_rotated = bool(all(rot_flags))
+        sib_svh = [getattr(m, "svh", None) for m in siblings]
+        if any(s is not None for s in sib_svh):
+            dev = fused_lin.packed.device
+            fused_svh = torch.ones((fused_lin.out_features,), dtype=torch.float32, device=dev)
+            for s, (r0, r1) in zip(sib_svh, fused._row_slices):
+                if s is not None:
+                    fused_svh[r0:r1] = s.detach().to(device=dev, dtype=torch.float32)
+            fused_lin.register_buffer("svh", fused_svh.contiguous())
+    return True
+
+
 @dataclass(slots=True)
 class _ExtractedLayer:
     input_layernorm: nn.Module
@@ -295,6 +365,9 @@ class _ExtractedLayer:
     down_is_trellis: bool = False
     o_is_trellis: bool = False
     skip_o_fwht: bool = False
+    qkv_input_already_rotated: bool = False
+    gate_up_input_already_rotated: bool = False
+    down_input_already_rotated: bool = False
 
 
 def _infer_layer_geometry(
@@ -585,17 +658,23 @@ class FastDecodeRunner:
             if fuse_projections:
                 qkv_sibs = (attn.q_proj, attn.k_proj, attn.v_proj)
                 if FusedTrellisProjection.can_fuse(qkv_sibs, require_shared_signs=True):
-                    qkv_fused = FusedTrellisProjection.from_trellis_linears(qkv_sibs)
+                    cand_qkv = FusedTrellisProjection.from_trellis_linears(qkv_sibs)
+                    if _propagate_fused_sibling_metadata(cand_qkv, qkv_sibs):
+                        qkv_fused = cand_qkv
                 gu_sibs = (mlp.gate_proj, mlp.up_proj)
                 if FusedTrellisProjection.can_fuse(gu_sibs, require_shared_signs=True):
-                    gate_up_fused = FusedTrellisProjection.from_trellis_linears(gu_sibs)
+                    cand_gu = FusedTrellisProjection.from_trellis_linears(gu_sibs)
+                    if _propagate_fused_sibling_metadata(cand_gu, gu_sibs):
+                        gate_up_fused = cand_gu
 
             q_norm_mod = getattr(attn, "q_norm", None)
             k_norm_mod = getattr(attn, "k_norm", None)
             o_is_trellis = isinstance(attn.o_proj, TrellisLinear)
-            skip_o_fwht = False
+            o_already_rotated = bool(getattr(attn.o_proj, "input_already_rotated", False))
+            skip_o_fwht = o_already_rotated
             if (
-                o_is_trellis
+                not skip_o_fwht
+                and o_is_trellis
                 and head_dim in (64, 128)
                 and attn.o_proj.subspace_dim == head_dim
                 and attn.o_proj.padded_in == num_heads * head_dim
@@ -603,6 +682,20 @@ class FastDecodeRunner:
                 and isinstance(attn.o_proj.signs_in, torch.Tensor)
             ):
                 skip_o_fwht = bool(torch.all(attn.o_proj.signs_in == 1).item())
+
+            qkv_input_already_rotated = bool(
+                qkv_fused is not None
+                and qkv_fused.fused_linear is not None
+                and getattr(qkv_fused.fused_linear, "input_already_rotated", False)
+            )
+            gate_up_input_already_rotated = bool(
+                gate_up_fused is not None
+                and gate_up_fused.fused_linear is not None
+                and getattr(gate_up_fused.fused_linear, "input_already_rotated", False)
+            )
+            down_input_already_rotated = bool(
+                getattr(mlp.down_proj, "input_already_rotated", False)
+            )
 
             extracted_layers.append(
                 _ExtractedLayer(
@@ -640,6 +733,9 @@ class FastDecodeRunner:
                     down_is_trellis=isinstance(mlp.down_proj, TrellisLinear),
                     o_is_trellis=o_is_trellis,
                     skip_o_fwht=skip_o_fwht,
+                    qkv_input_already_rotated=qkv_input_already_rotated,
+                    gate_up_input_already_rotated=gate_up_input_already_rotated,
+                    down_input_already_rotated=down_input_already_rotated,
                 )
             )
 
@@ -832,6 +928,8 @@ class FastDecodeRunner:
         lm_lin = self._lm_head
         return bool(
             lm_lin.bias is None
+            and getattr(lm_lin, "svh", None) is None
+            and not bool(getattr(lm_lin, "input_already_rotated", False))
             and lm_lin.bits in (2, 3, 4)
             and lm_lin.trellis_depth <= 10
             and lm_lin.subspace_dim in (64, 128)
@@ -1051,37 +1149,44 @@ class FastDecodeRunner:
                 use_fusions
                 and layer.qkv_fused is not None
                 and layer.qkv_fused.shared_signs
+                and not layer.qkv_input_already_rotated
                 and layer.in_norm_params is not None
             ):
                 nw, n_eps, n_off = layer.in_norm_params
                 use_qkv_i8 = layer.qkv_fused.uses_dp4a_i8(hidden.dtype)
                 if use_qkv_i8:
                     if pending_mlp_out is not None:
-                        x_i8, x_sc, hidden = cuda_ext.residual_rmsnorm_fwht_i8(
-                            pending_mlp_out,
-                            hidden,
-                            nw,
-                            layer.qkv_fused.signs_in,
-                            eps=n_eps,
-                            padded_in=layer.qkv_fused.padded_in,
-                            subspace_dim=layer.qkv_fused.subspace_dim,
-                            weight_offset=n_off,
+                        x_i8, x_sc, x_bias, hidden_new = _unpack_residual_rmsnorm_fwht_i8_result(
+                            cuda_ext.residual_rmsnorm_fwht_i8(
+                                pending_mlp_out,
+                                hidden,
+                                nw,
+                                layer.qkv_fused.signs_in,
+                                eps=n_eps,
+                                padded_in=layer.qkv_fused.padded_in,
+                                subspace_dim=layer.qkv_fused.subspace_dim,
+                                weight_offset=n_off,
+                            )
                         )
+                        assert hidden_new is not None
+                        hidden = hidden_new
                         pending_mlp_out = None
                     else:
-                        x_i8, x_sc, _ = cuda_ext.residual_rmsnorm_fwht_i8(
-                            hidden,
-                            None,
-                            nw,
-                            layer.qkv_fused.signs_in,
-                            eps=n_eps,
-                            padded_in=layer.qkv_fused.padded_in,
-                            subspace_dim=layer.qkv_fused.subspace_dim,
-                            weight_offset=n_off,
+                        x_i8, x_sc, x_bias, _ = _unpack_residual_rmsnorm_fwht_i8_result(
+                            cuda_ext.residual_rmsnorm_fwht_i8(
+                                hidden,
+                                None,
+                                nw,
+                                layer.qkv_fused.signs_in,
+                                eps=n_eps,
+                                padded_in=layer.qkv_fused.padded_in,
+                                subspace_dim=layer.qkv_fused.subspace_dim,
+                                weight_offset=n_off,
+                            )
                         )
                     residual = hidden
-                    q_lin, k_lin, v_lin = layer.qkv_fused.forward_from_rotated_i8(
-                        x_i8, x_sc, out_dtype=hidden.dtype
+                    q_lin, k_lin, v_lin = _forward_from_rotated_i8_with_bias(
+                        layer.qkv_fused, x_i8, x_sc, out_dtype=hidden.dtype, x_bias=x_bias
                     )
                 else:
                     if pending_mlp_out is not None:
@@ -1469,7 +1574,7 @@ class FastDecodeRunner:
 
             if o_done:
                 pass
-            elif has_bhsd_fwht and layer.o_is_trellis:
+            elif has_bhsd_fwht and layer.o_is_trellis and not layer.skip_o_fwht:
                 o_lin = layer.o_proj
                 assert isinstance(o_lin, TrellisLinear)
                 if o_lin.uses_dp4a_i8(hidden.dtype):
@@ -1514,21 +1619,27 @@ class FastDecodeRunner:
                 use_fusions
                 and layer.gate_up_fused is not None
                 and layer.gate_up_fused.shared_signs
+                and not layer.gate_up_input_already_rotated
                 and layer.post_attn_norm_params is not None
             ):
                 nw, n_eps, n_off = layer.post_attn_norm_params
                 use_gu_i8 = layer.gate_up_fused.uses_dp4a_i8(hidden.dtype)
+                mlp_x_bias: torch.Tensor | None = None
                 if use_gu_i8:
-                    mlp_i8, mlp_sc, hidden = cuda_ext.residual_rmsnorm_fwht_i8(
-                        attn_out,
-                        residual,
-                        nw,
-                        layer.gate_up_fused.signs_in,
-                        eps=n_eps,
-                        padded_in=layer.gate_up_fused.padded_in,
-                        subspace_dim=layer.gate_up_fused.subspace_dim,
-                        weight_offset=n_off,
+                    mlp_i8, mlp_sc, mlp_x_bias, hidden_new = _unpack_residual_rmsnorm_fwht_i8_result(
+                        cuda_ext.residual_rmsnorm_fwht_i8(
+                            attn_out,
+                            residual,
+                            nw,
+                            layer.gate_up_fused.signs_in,
+                            eps=n_eps,
+                            padded_in=layer.gate_up_fused.padded_in,
+                            subspace_dim=layer.gate_up_fused.subspace_dim,
+                            weight_offset=n_off,
+                        )
                     )
+                    assert hidden_new is not None
+                    hidden = hidden_new
                 else:
                     mlp_rot, hidden = cuda_ext.residual_rmsnorm_fwht(
                         attn_out,
@@ -1543,27 +1654,39 @@ class FastDecodeRunner:
                 if (
                     layer.is_silu
                     and layer.down_is_trellis
+                    and not layer.down_input_already_rotated
                     and layer.gate_up_fused.has_contiguous_packed
                 ):
                     down_lin = layer.down_proj
                     assert isinstance(down_lin, TrellisLinear)
                     if use_gu_i8:
-                        gate_up = layer.gate_up_fused.forward_packed_from_rotated_i8(
-                            mlp_i8, mlp_sc, out_dtype=hidden.dtype
+                        gate_up = _forward_from_rotated_i8_with_bias(
+                            layer.gate_up_fused,
+                            mlp_i8,
+                            mlp_sc,
+                            out_dtype=hidden.dtype,
+                            x_bias=mlp_x_bias,
+                            packed=True,
                         )
                     else:
                         gate_up = layer.gate_up_fused.forward_packed_from_rotated(
                             mlp_rot, out_dtype=hidden.dtype
                         )
                     if down_lin.uses_dp4a_i8(hidden.dtype):
-                        down_i8, down_sc = cuda_ext.swiglu_packed_fwht_i8(
-                            gate_up,
-                            down_lin.signs_in,
-                            padded_in=down_lin.padded_in,
-                            subspace_dim=down_lin.subspace_dim,
+                        down_i8, down_sc, down_x_bias = _unpack_swiglu_packed_fwht_i8_result(
+                            cuda_ext.swiglu_packed_fwht_i8(
+                                gate_up,
+                                down_lin.signs_in,
+                                padded_in=down_lin.padded_in,
+                                subspace_dim=down_lin.subspace_dim,
+                            )
                         )
-                        mlp_out = down_lin.forward_from_rotated_i8(
-                            down_i8, down_sc, out_dtype=hidden.dtype
+                        mlp_out = _forward_from_rotated_i8_with_bias(
+                            down_lin,
+                            down_i8,
+                            down_sc,
+                            out_dtype=hidden.dtype,
+                            x_bias=down_x_bias,
                         )
                     else:
                         down_rot = cuda_ext.swiglu_packed_fwht(
@@ -1573,10 +1696,14 @@ class FastDecodeRunner:
                             subspace_dim=down_lin.subspace_dim,
                         )
                         mlp_out = down_lin.forward_from_rotated(down_rot, out_dtype=hidden.dtype)
-                elif layer.is_silu and layer.down_is_trellis:
+                elif layer.is_silu and layer.down_is_trellis and not layer.down_input_already_rotated:
                     if use_gu_i8:
-                        gate_o, up_o = layer.gate_up_fused.forward_from_rotated_i8(
-                            mlp_i8, mlp_sc, out_dtype=hidden.dtype
+                        gate_o, up_o = _forward_from_rotated_i8_with_bias(
+                            layer.gate_up_fused,
+                            mlp_i8,
+                            mlp_sc,
+                            out_dtype=hidden.dtype,
+                            x_bias=mlp_x_bias,
                         )
                     else:
                         gate_o, up_o = layer.gate_up_fused.forward_from_rotated(
@@ -1594,8 +1721,12 @@ class FastDecodeRunner:
                     mlp_out = down_lin.forward_from_rotated(down_rot, out_dtype=hidden.dtype)
                 else:
                     if use_gu_i8:
-                        gate_o, up_o = layer.gate_up_fused.forward_from_rotated_i8(
-                            mlp_i8, mlp_sc, out_dtype=hidden.dtype
+                        gate_o, up_o = _forward_from_rotated_i8_with_bias(
+                            layer.gate_up_fused,
+                            mlp_i8,
+                            mlp_sc,
+                            out_dtype=hidden.dtype,
+                            x_bias=mlp_x_bias,
                         )
                     else:
                         gate_o, up_o = layer.gate_up_fused.forward_from_rotated(
@@ -1613,7 +1744,12 @@ class FastDecodeRunner:
                 else:
                     gate_o = layer.gate_proj(h_mlp)
                     up_o = layer.up_proj(h_mlp)
-                if use_fusions and layer.is_silu and layer.down_is_trellis:
+                if (
+                    use_fusions
+                    and layer.is_silu
+                    and layer.down_is_trellis
+                    and not layer.down_input_already_rotated
+                ):
                     down_lin = layer.down_proj
                     assert isinstance(down_lin, TrellisLinear)
                     down_rot = cuda_ext.swiglu_fwht(
@@ -1648,37 +1784,43 @@ class FastDecodeRunner:
         if (
             use_fusions
             and isinstance(self._lm_head, TrellisLinear)
+            and not bool(getattr(self._lm_head, "input_already_rotated", False))
             and self._final_norm_params is not None
         ):
             nw, n_eps, n_off = self._final_norm_params
             lm_lin = self._lm_head
             if lm_lin.uses_dp4a_i8(hidden.dtype):
                 if pending_mlp_out is not None:
-                    lm_i8, lm_sc, _ = cuda_ext.residual_rmsnorm_fwht_i8(
-                        pending_mlp_out,
-                        hidden,
-                        nw,
-                        lm_lin.signs_in,
-                        eps=n_eps,
-                        padded_in=lm_lin.padded_in,
-                        subspace_dim=lm_lin.subspace_dim,
-                        weight_offset=n_off,
+                    lm_i8, lm_sc, lm_x_bias, _ = _unpack_residual_rmsnorm_fwht_i8_result(
+                        cuda_ext.residual_rmsnorm_fwht_i8(
+                            pending_mlp_out,
+                            hidden,
+                            nw,
+                            lm_lin.signs_in,
+                            eps=n_eps,
+                            padded_in=lm_lin.padded_in,
+                            subspace_dim=lm_lin.subspace_dim,
+                            weight_offset=n_off,
+                        )
                     )
                 else:
-                    lm_i8, lm_sc, _ = cuda_ext.residual_rmsnorm_fwht_i8(
-                        hidden,
-                        None,
-                        nw,
-                        lm_lin.signs_in,
-                        eps=n_eps,
-                        padded_in=lm_lin.padded_in,
-                        subspace_dim=lm_lin.subspace_dim,
-                        weight_offset=n_off,
+                    lm_i8, lm_sc, lm_x_bias, _ = _unpack_residual_rmsnorm_fwht_i8_result(
+                        cuda_ext.residual_rmsnorm_fwht_i8(
+                            hidden,
+                            None,
+                            nw,
+                            lm_lin.signs_in,
+                            eps=n_eps,
+                            padded_in=lm_lin.padded_in,
+                            subspace_dim=lm_lin.subspace_dim,
+                            weight_offset=n_off,
+                        )
                     )
                 if (
                     greedy_argmax_only
                     and m_tok == 1
                     and lm_lin.bias is None
+                    and getattr(lm_lin, "svh", None) is None
                     and lm_lin.bits in (2, 3, 4)
                     and lm_lin.trellis_depth <= 10
                     and lm_lin.subspace_dim in (64, 128)
@@ -1735,7 +1877,9 @@ class FastDecodeRunner:
                             max_seq_len=self.max_seq_len,
                         )
                         return None, next_token
-                logits = lm_lin.forward_from_rotated_i8(lm_i8, lm_sc, out_dtype=hidden.dtype)
+                logits = _forward_from_rotated_i8_with_bias(
+                    lm_lin, lm_i8, lm_sc, out_dtype=hidden.dtype, x_bias=lm_x_bias
+                )
             else:
                 if pending_mlp_out is not None:
                     lm_rot, _ = cuda_ext.residual_rmsnorm_fwht(
@@ -1856,6 +2000,8 @@ class FastDecodeRunner:
         return bool(
             lm_lin.uses_dp4a_i8(self.dtype)
             and lm_lin.bias is None
+            and getattr(lm_lin, "svh", None) is None
+            and not bool(getattr(lm_lin, "input_already_rotated", False))
             and lm_lin.bits in (2, 3, 4)
             and lm_lin.trellis_depth <= 10
             and lm_lin.subspace_dim in (64, 128)

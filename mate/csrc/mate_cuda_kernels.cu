@@ -2901,20 +2901,25 @@ torch::Tensor mate_cuda_trellis_gemv_v3(
     torch::Tensor lut_f32, int64_t out_features, int64_t padded_in,
     int64_t bits, int64_t trellis_depth, int64_t a0, int64_t a1,
     int64_t subspace_dim, int64_t out_dtype_code,
-    c10::optional<torch::Tensor> residual, bool poly_alu);
+    c10::optional<torch::Tensor> residual, bool poly_alu,
+    c10::optional<torch::Tensor> svh);
+torch::Tensor mate_cuda_compute_x_bias_i8(torch::Tensor x_i8);
 torch::Tensor mate_cuda_trellis_gemv_v3_i8(
     torch::Tensor x_rot, torch::Tensor packed, torch::Tensor tile_scales,
     torch::Tensor lut_f32, int64_t out_features, int64_t padded_in,
     int64_t bits, int64_t trellis_depth, int64_t a0, int64_t a1,
     int64_t subspace_dim, int64_t out_dtype_code,
-    c10::optional<torch::Tensor> residual);
+    c10::optional<torch::Tensor> residual,
+    c10::optional<torch::Tensor> svh);
 torch::Tensor mate_cuda_trellis_gemv_v3_i8_preq(
     torch::Tensor x_i8, torch::Tensor x_scales,
     torch::Tensor packed, torch::Tensor tile_scales,
     torch::Tensor lut_f32, int64_t out_features, int64_t padded_in,
     int64_t bits, int64_t trellis_depth, int64_t a0, int64_t a1,
     int64_t subspace_dim, int64_t out_dtype_code,
-    c10::optional<torch::Tensor> residual);
+    c10::optional<torch::Tensor> residual,
+    c10::optional<torch::Tensor> x_bias,
+    c10::optional<torch::Tensor> svh);
 torch::Tensor mate_cuda_trellis_gemv_v3_i8_argmax_preq(
     torch::Tensor x_i8, torch::Tensor x_scales,
     torch::Tensor packed, torch::Tensor tile_scales,
@@ -3720,11 +3725,30 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("mate_cuda_kvarn_decode_attn", &mate_cuda::mate_cuda_kvarn_decode_attn,
           "Split-KV GQA KVarN (K4/V2, K4/V4, K2/V2) + FP16 sink/tail decode attention");
     m.def("mate_cuda_trellis_gemv_v3", &mate_v3::mate_cuda_trellis_gemv_v3,
-          "Zero-weight-SMEM LDG.128 + precomputed state_lut trellis GEMV v3");
+          "Zero-weight-SMEM LDG.128 + precomputed state_lut trellis GEMV v3",
+          py::arg("x_rot"), py::arg("packed"), py::arg("tile_scales"),
+          py::arg("lut_f32"), py::arg("out_features"), py::arg("padded_in"),
+          py::arg("bits"), py::arg("trellis_depth"), py::arg("a0"),
+          py::arg("a1"), py::arg("subspace_dim"), py::arg("out_dtype_code"),
+          py::arg("residual") = c10::nullopt, py::arg("poly_alu") = false,
+          py::arg("svh") = c10::nullopt);
+    m.def("mate_cuda_compute_x_bias_i8", &mate_v3::mate_cuda_compute_x_bias_i8,
+          "Precompute -255 * sum_64(x_i8) per 64-element INT8 block");
     m.def("mate_cuda_trellis_gemv_v3_i8", &mate_v3::mate_cuda_trellis_gemv_v3_i8,
-          "DP4A INT8 pair-LUT trellis GEMV v3.5 (M=1, K=2..4, L<=10)");
+          "DP4A INT8 pair-LUT trellis GEMV v3.5 (M=1, K=2..4, L<=10)",
+          py::arg("x_rot"), py::arg("packed"), py::arg("tile_scales"),
+          py::arg("lut_f32"), py::arg("out_features"), py::arg("padded_in"),
+          py::arg("bits"), py::arg("trellis_depth"), py::arg("a0"),
+          py::arg("a1"), py::arg("subspace_dim"), py::arg("out_dtype_code"),
+          py::arg("residual") = c10::nullopt, py::arg("svh") = c10::nullopt);
     m.def("mate_cuda_trellis_gemv_v3_i8_preq", &mate_v3::mate_cuda_trellis_gemv_v3_i8_preq,
-          "DP4A INT8 pair-LUT trellis GEMV from pre-quantized INT8 activations");
+          "DP4A INT8 pair-LUT trellis GEMV from pre-quantized INT8 activations",
+          py::arg("x_i8"), py::arg("x_scales"), py::arg("packed"),
+          py::arg("tile_scales"), py::arg("lut_f32"), py::arg("out_features"),
+          py::arg("padded_in"), py::arg("bits"), py::arg("trellis_depth"),
+          py::arg("a0"), py::arg("a1"), py::arg("subspace_dim"),
+          py::arg("out_dtype_code"), py::arg("residual") = c10::nullopt,
+          py::arg("x_bias") = c10::nullopt, py::arg("svh") = c10::nullopt);
     m.def("mate_cuda_trellis_gemv_v3_i8_argmax_preq", &mate_v3::mate_cuda_trellis_gemv_v3_i8_argmax_preq,
           "Fused DP4A INT8 trellis GEMV + greedy argmax + optional step advance (zero logit HBM)",
           py::arg("x_i8"),
