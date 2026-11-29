@@ -229,11 +229,13 @@ def _make_codebook_cached(
     sa0, sa1 = shifted_multipliers(trellis_depth, a0, a1)
     lut_raw = triangular_gaussian_lut()
     lut_e2m5 = encode_e2m5_unsigned(-lut_raw)
-    lut_f32 = -decode_e2m5_unsigned(lut_e2m5)
+    if quantize_lut_to_i8:
+        lut_f32 = -decode_e2m5_unsigned(lut_e2m5)
+    else:
+        lut_f32 = lut_raw.astype(np.float32, copy=True)
     lut_f32[HALF_TABLE_LEN - 1] = 0.0
 
-    # TQIR constraint: map the 64-entry LUT onto [-127, 0] int8 with a shared scale
-    # so offline Viterbi optimizes over values reproducible exactly by INT8 GEMM.
+    # Map the 64-entry LUT onto [-127, 0] int8 with a shared scale for INT8 GEMM paths.
     max_abs = float(np.max(np.abs(lut_f32)))
     i8_scale = max_abs / 127.0 if max_abs > 0.0 else 1.0
     lut_i8 = np.clip(np.rint(lut_f32 / i8_scale), -127, 0).astype(np.int8)
@@ -262,7 +264,7 @@ def make_codebook(
     trellis_depth: int = 12,
     a0: int = DEFAULT_A0,
     a1: int = DEFAULT_A1,
-    quantize_lut_to_i8: bool = True,
+    quantize_lut_to_i8: bool = False,
     poly_alu: bool = False,
     ih4_dp4a: bool = False,
 ) -> CPTCCodebook:
