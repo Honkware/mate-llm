@@ -7505,7 +7505,7 @@ static int dispatch_trellis_gemv_v3_i8_argmax_bits(
             dim3(static_cast<unsigned int>(gx), 1u, 1u), block, 0, stream, use_pdl,
             reinterpret_cast<const uint4*>(x_i8_gmem), x_scales_gmem,
             reinterpret_cast<const uint4*>(packed_u32), tile_scales, lut_f32,
-            out_features, padded_in, ih4_mult);
+            out_features, padded_in, ih4_mult, static_cast<const int32_t*>(nullptr));
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return gx;
     }
