@@ -136,3 +136,19 @@ Measured on x86_64 Linux (AVX2/FMA; AVX-512 VNNI `vpdpbusd.512` cross-compile ve
 | Register FWHT `512x4096` (`B=128`) | 6.875 ms | **1.069 ms** | **6.43x** |
 | Register FWHT `512x4096` (`B=256`) | 7.353 ms | **1.198 ms** | **6.14x** |
 | `down_proj` `2048x18944` (`3b, M=1, 2t`) | 4.980 ms | **4.005 ms** | **1.24x** (zero worker heap allocs) |
+
+---
+
+## 6. `Qwen/Qwen3-8B` v2 Quality & Decode Speed (RTX 5090, `sm_120a`, 32 GB)
+
+Measured on NVIDIA GeForce RTX 5090 (`sm_120a`, 170 SMs, 31.36 GB VRAM, CUDA 12.8, PyTorch 2.8) with sequential GPTAQ asymmetric LDLQ, GPU curvature-weighted Viterbi, per-head V-O Hadamard folding (`R2`), and KL tile-scale distillation (`steps=12, lr=5e-4`) evaluated on `wikitext-2-raw-v1:test` (32 x 512 = 16,352 tokens, BF16 reference PPL = `11.3825`). Decode speed measured with `FastDecodeRunner` (`R4KV` 4-bit KV cache, CUDA Graphs enabled):
+
+| Variant | Depth `L` | WT-2 PPL (`delta PPL`) | KLD (top-64) | Top-1 | `d=128` (`tok/s`) | `d=32,768` (`tok/s`) | Peak VRAM (`d=128` / `d=32K`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `CPTC-4b` (fast path) | 10 | 11.5811 (+0.1986)* | 0.047966* | 91.73%* | **223.15** (4.481 ms/tok) | **148.40** (6.738 ms/tok) | **6.36 GB** / 13.52 GB |
+| `CPTC-4b` (deep trellis) | 12 | **11.5091** (+0.1266) | **0.047277** | **91.84%** | 172.72 (5.790 ms/tok) | 123.97 (8.066 ms/tok) | **6.36 GB** / 13.52 GB |
+| `CPTC-3b` | 11 | **11.9132** (+0.5307) | **0.156078** | **85.21%** | 168.45 (5.936 ms/tok) | 120.13 (8.324 ms/tok) | **5.58 GB** / 12.75 GB |
+| `CPTC-2b` | 10 | **15.1109** (+3.7284) | **0.583872** | **72.12%** | **354.84** (2.818 ms/tok) | **194.36** (5.145 ms/tok) | **4.78 GB** / 11.94 GB |
+
+*Note: `CPTC-4b (L=10)` quality row shows pre-tune sequential GPTAQ (`90.6s` total quantize time); `L=10` stays on the `trellis_gemv_v3` shared-memory LUT fast path (`223.15 tok/s` at `d=128`, `148.40 tok/s` at `d=32,768`), while `trellis6 L=12` CUDA `lm_head` encoding achieves `0.02094` relative L2 error.*
+

@@ -24,6 +24,7 @@ mate/
     mate_sparse_r4kv.cu  Sparse QSA and FP4-MLA latent KV kernels
     mate_screened_head.cu Screened LM-head top-k projection
     mate_doorbell_moe.cu 3-tier VRAM/RAM/NVMe pinned-DMA expert offload
+    runtime/             Bare-metal C++20 mate-serve binary and libmate_runtime.so (mmap, BPE/Unigram, Jinja2, epoll HTTP/SSE)
   cuda_ext/              PyTorch custom_op wrappers and prebuilt/JIT loader
   hybrid_decode.py       Unified decode/verify/prefill runner for hybrid GDN, MoE, and looped models
   inkling_mtp.py         Pretrained DFlare + Markov Head drafter for Inkling-2-Mini (mtp.safetensors)
