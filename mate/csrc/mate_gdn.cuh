@@ -2,6 +2,8 @@
 
 #include <torch/extension.h>
 #include <c10/util/Optional.h>
+#include <cuda_runtime_api.h>
+#include <cstddef>
 
 namespace mate_gdn {
 
@@ -233,6 +235,50 @@ torch::Tensor mate_cuda_gdn_bole_tree_verify(
     double norm_eps = 1e-6,
     double pace_clip_alpha = 0.0,
     int64_t neumann_max_depth = 8);
+
+torch::Tensor mate_cuda_gdn_deltalog_append(
+    torch::Tensor qkv,
+    torch::Tensor z,
+    torch::Tensor a,
+    torch::Tensor b,
+    torch::Tensor A_log,
+    torch::Tensor dt_bias,
+    torch::Tensor norm_w,
+    torch::Tensor state_base,
+    torch::Tensor log_k,
+    torch::Tensor log_delta,
+    torch::Tensor log_g,
+    torch::Tensor log_cursor,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    double norm_eps = 1e-6,
+    bool use_sigmoid_gate = false);
+
+void mate_cuda_gdn_deltalog_merge(
+    torch::Tensor state_base,
+    torch::Tensor log_k,
+    torch::Tensor log_delta,
+    torch::Tensor log_g,
+    torch::Tensor log_cursor,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim);
+
+cudaError_t mate_gdn_set_l2_persistence(
+    cudaStream_t stream,
+    void* state_ptr,
+    size_t n_bytes,
+    float hit_ratio = 1.0f);
+
+cudaError_t mate_gdn_reset_l2_persistence(cudaStream_t stream);
+
+void mate_cuda_gdn_set_l2_persistence(
+    torch::Tensor state,
+    double hit_ratio = 1.0);
+
+void mate_cuda_gdn_reset_l2_persistence();
 
 void register_gdn_ops(pybind11::module_& m);
 

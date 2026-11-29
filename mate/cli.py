@@ -180,6 +180,8 @@ def _cmd_serve(args: argparse.Namespace) -> None:
         speculative=_normalize_speculative_arg(args.speculative),
         draft_model=args.draft_model,
         draft_bits=args.draft_bits,
+        batch_spec_threshold=args.batch_spec_threshold,
+        batch_spec_min=args.batch_spec_min,
     )
 
 
@@ -205,6 +207,8 @@ def _cmd_chat(args: argparse.Namespace) -> None:
         backend=args.backend,
         draft_model=args.draft_model,
         draft_bits=args.draft_bits,
+        batch_spec_threshold=args.batch_spec_threshold,
+        batch_spec_min=args.batch_spec_min,
     )
     run_interactive_chat(
         engine,
@@ -295,6 +299,8 @@ def _cmd_run(args: argparse.Namespace) -> None:
             backend=str(flags["backend"]),
             speculative=flags["speculative"],
             draft_model=flags["draft_model"],
+            batch_spec_threshold=args.batch_spec_threshold,
+            batch_spec_min=args.batch_spec_min,
         )
         return
 
@@ -315,6 +321,8 @@ def _cmd_run(args: argparse.Namespace) -> None:
         speculative=flags["speculative"],
         backend=str(flags["backend"]),
         draft_model=flags["draft_model"],
+        batch_spec_threshold=args.batch_spec_threshold,
+        batch_spec_min=args.batch_spec_min,
     )
 
     if args.prompt is not None:
@@ -387,6 +395,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--prefer-quality", action="store_true", help="Prefer higher KV/weight precision over margin")
     p_run.add_argument("--json", action="store_true", help="Emit JSON output when combined with --dry-run")
     p_run.add_argument("--dry-run", action="store_true", help="Print resolved auto-fit launch config and exit 0")
+    p_run.add_argument(
+        "--batch-spec-threshold",
+        type=float,
+        default=0.0,
+        help="Stop speculative drafting once top-1 draft prob drops below this threshold (0.0 disables)",
+    )
+    p_run.add_argument(
+        "--batch-spec-min",
+        type=int,
+        default=1,
+        help="Minimum draft tokens before --batch-spec-threshold can stop drafting early (default: 1)",
+    )
     p_run.set_defaults(func=_cmd_run)
 
     p_q = sub.add_parser(
@@ -437,6 +457,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_srv.add_argument("--draft-model", default=None, help="Optional HF draft model ID or local path for speculative decoding")
     p_srv.add_argument("--draft-bits", type=int, default=None, help="Optional trellis bitwidth for quantizing the draft model")
+    p_srv.add_argument(
+        "--batch-spec-threshold",
+        type=float,
+        default=0.0,
+        help="Stop speculative drafting once top-1 draft prob drops below this threshold (0.0 disables)",
+    )
+    p_srv.add_argument(
+        "--batch-spec-min",
+        type=int,
+        default=1,
+        help="Minimum draft tokens before --batch-spec-threshold can stop drafting early (default: 1)",
+    )
     p_srv.set_defaults(func=_cmd_serve)
 
     p_chat = sub.add_parser("chat", help="Start an interactive terminal chat session")
@@ -470,6 +502,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_chat.add_argument("--draft-model", default=None, help="Optional HF draft model ID or local path for speculative decoding")
     p_chat.add_argument("--draft-bits", type=int, default=None, help="Optional trellis bitwidth for quantizing the draft model")
+    p_chat.add_argument(
+        "--batch-spec-threshold",
+        type=float,
+        default=0.0,
+        help="Stop speculative drafting once top-1 draft prob drops below this threshold (0.0 disables)",
+    )
+    p_chat.add_argument(
+        "--batch-spec-min",
+        type=int,
+        default=1,
+        help="Minimum draft tokens before --batch-spec-threshold can stop drafting early (default: 1)",
+    )
     p_chat.set_defaults(func=_cmd_chat)
     return p
 

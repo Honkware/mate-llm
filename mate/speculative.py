@@ -631,6 +631,79 @@ class _DraftDistribution:
         return out
 
 
+def should_stop_adaptive_draft(
+    top1_prob: float,
+    drafted_count: int,
+    threshold: float = 0.0,
+    min_tokens: int = 1,
+) -> bool:
+    """Return True when confidence-gated speculative drafting should stop early.
+
+    Disabled whenever ``threshold <= 0.0``. Never stops before ``min_tokens``
+    draft tokens have been produced.
+    """
+    thresh = float(threshold)
+    if thresh <= 0.0:
+        return False
+    min_k = max(0, int(min_tokens))
+    if int(drafted_count) < min_k:
+        return False
+    return float(top1_prob) < thresh
+
+
+@dataclass(slots=True)
+class AdaptiveDraftGate:
+    """Confidence-gated early stopping controller for speculative drafting.
+
+    Stops drafting once the draft distribution's top-1 probability drops below
+    ``threshold`` after at least ``min_tokens`` tokens have been drafted.
+    """
+
+    threshold: float = 0.0
+    min_tokens: int = 1
+
+    def __post_init__(self) -> None:
+        self.threshold = float(self.threshold)
+        self.min_tokens = max(0, int(self.min_tokens))
+
+    @property
+    def enabled(self) -> bool:
+        return self.threshold > 0.0
+
+    def should_stop(self, top1_prob: float, drafted_count: int) -> bool:
+        return should_stop_adaptive_draft(
+            top1_prob=top1_prob,
+            drafted_count=drafted_count,
+            threshold=self.threshold,
+            min_tokens=self.min_tokens,
+        )
+
+    def effective_length(
+        self,
+        top1_probs: Sequence[float],
+        max_k: int | None = None,
+    ) -> int:
+        """Return draft prefix length kept before confidence drops below threshold."""
+        n = len(top1_probs)
+        cap = n if max_k is None else min(n, max(0, int(max_k)))
+        if cap == 0 or not self.enabled:
+            return cap
+        kept = 0
+        for i in range(cap):
+            kept = i + 1
+            if self.should_stop(float(top1_probs[i]), kept):
+                break
+        return kept
+
+
+def _draft_dist_top1_prob(dist: _DraftDistribution) -> float:
+    if dist.full_probs is not None and dist.full_probs.numel() > 0:
+        return float(dist.full_probs.max().item())
+    if dist.sub_probs is not None and dist.sub_probs.numel() > 0:
+        return float(dist.sub_probs.max().item())
+    return float(dist.prob_of_token)
+
+
 class _SlidingWindowKVRing:
     """Compact static sliding-window KV ring buffer with O(1) crop() rollback."""
 
@@ -1488,8 +1561,9 @@ class NativeMTPDrafter:
         temperature: float = 0.0,
         top_p: float = 1.0,
         rng: torch.Generator | None = None,
+        adaptive_gate: AdaptiveDraftGate | None = None,
     ) -> tuple[list[int], list[_DraftDistribution]]:
-        """Run k recursive MTP steps, returning draft tokens and their sampling distributions."""
+        """Run up to k recursive MTP steps, returning draft tokens and their sampling distributions."""
         if k <= 0:
             return [], []
 
@@ -1497,22 +1571,29 @@ class NativeMTPDrafter:
         draft_dists: list[_DraftDistribution] = []
         cur_tok = int(last_token_id)
         cur_hidden = last_hidden
+        gate_active = adaptive_gate is not None and adaptive_gate.enabled
 
         with torch.no_grad():
             for step in range(k):
                 next_hidden, head_hidden = self.step_hidden(cur_tok, cur_hidden, step_idx=step)
                 vec_h = head_hidden[0, -1, :]
+                top1_prob = 1.0
 
                 if self.fr_spec_head is not None:
                     sub_logits, top_ids = self.fr_spec_head.draft_logits(vec_h)
                     if temperature <= 0.0:
-                        sub_idx = int(torch.argmax(sub_logits.to(torch.float32)).item())
+                        sub_f32 = sub_logits.to(torch.float32)
+                        sub_idx = int(torch.argmax(sub_f32).item())
                         next_tok = int(top_ids[sub_idx].item())
+                        if gate_active:
+                            top1_prob = float(torch.softmax(sub_f32, dim=-1).max().item())
                         dist = _DraftDistribution(token_id=next_tok, prob_of_token=1.0, is_point_mass=True)
                     else:
                         sub_probs = _logits_to_probs(sub_logits, temperature, top_p)
                         sub_idx = _sample_from_probs(sub_probs, rng=rng)
                         next_tok = int(top_ids[sub_idx].item())
+                        if gate_active:
+                            top1_prob = float(sub_probs.max().item())
                         q_prob = float(self.fr_spec_head.shortlist_prob(sub_probs, next_tok))
                         dist = _DraftDistribution(
                             token_id=next_tok,
@@ -1524,11 +1605,16 @@ class NativeMTPDrafter:
                 else:
                     logits = self._project_full_logits(vec_h)
                     if temperature <= 0.0:
-                        next_tok = int(torch.argmax(logits.to(torch.float32)).item())
+                        logits_f32 = logits.to(torch.float32)
+                        next_tok = int(torch.argmax(logits_f32).item())
+                        if gate_active:
+                            top1_prob = float(torch.softmax(logits_f32, dim=-1).max().item())
                         dist = _DraftDistribution(token_id=next_tok, prob_of_token=1.0, is_point_mass=True)
                     else:
                         probs = _logits_to_probs(logits, temperature, top_p)
                         next_tok = _sample_from_probs(probs, rng=rng)
+                        if gate_active:
+                            top1_prob = float(probs.max().item())
                         dist = _DraftDistribution(
                             token_id=next_tok,
                             prob_of_token=float(probs[next_tok].item()),
@@ -1537,6 +1623,8 @@ class NativeMTPDrafter:
 
                 draft_tokens.append(next_tok)
                 draft_dists.append(dist)
+                if gate_active and adaptive_gate is not None and adaptive_gate.should_stop(top1_prob, len(draft_tokens)):
+                    break
                 cur_tok = next_tok
                 cur_hidden = next_hidden
 
@@ -3756,6 +3844,8 @@ class SpeculativeConfig:
     valid_vocab_size: int | None = None
     pre_norm_hidden: bool = False
     dflash2_block_size: int = 4
+    batch_spec_threshold: float = 0.0
+    batch_spec_min: int = 1
 
     def __post_init__(self) -> None:
         if self.mode not in ("suffix", "mtp", "dflash2", "hybrid", "auto"):
@@ -3775,6 +3865,12 @@ class SpeculativeConfig:
             raise ValueError(f"probe_interval must be >= 1, got {self.probe_interval}")
         if self.relaxed_topk < 1:
             raise ValueError(f"relaxed_topk must be >= 1, got {self.relaxed_topk}")
+        if not (0.0 <= self.batch_spec_threshold <= 1.0):
+            raise ValueError(
+                f"batch_spec_threshold must be in [0.0, 1.0], got {self.batch_spec_threshold}"
+            )
+        if self.batch_spec_min < 1:
+            raise ValueError(f"batch_spec_min must be >= 1, got {self.batch_spec_min}")
 
 
 @dataclass(slots=True)
@@ -4068,6 +4164,10 @@ class SpeculativeDecoder:
         self.state_replay_fn = state_replay_fn
         self.dflash2_drafter: DFlash2Drafter | None = dflash2_drafter
         self.bucket_scheduler: DSparkBucketScheduler | None = bucket_scheduler
+        self.adaptive_gate = AdaptiveDraftGate(
+            threshold=self.config.batch_spec_threshold,
+            min_tokens=self.config.batch_spec_min,
+        )
         self._lock = threading.Lock()
 
         self.suffix_speculator = suffix_speculator or SuffixSpeculator(
@@ -4192,6 +4292,11 @@ class SpeculativeDecoder:
                 rng=rng,
             )
             if dflash_draft:
+                if self.adaptive_gate.enabled and dflash_dists:
+                    top1_probs = [_draft_dist_top1_prob(d) for d in dflash_dists]
+                    keep_k = self.adaptive_gate.effective_length(top1_probs, max_k=len(dflash_draft))
+                    dflash_draft = dflash_draft[:keep_k]
+                    dflash_dists = dflash_dists[:keep_k]
                 return dflash_draft, dflash_dists, "dflash2"
 
         if self.active_mode in ("mtp", "hybrid") and self.mtp_drafter is not None and last_hidden is not None:
@@ -4203,6 +4308,7 @@ class SpeculativeDecoder:
                 temperature=temperature,
                 top_p=top_p,
                 rng=rng,
+                adaptive_gate=self.adaptive_gate,
             )
             if mtp_draft:
                 return mtp_draft, mtp_dists, "mtp"
@@ -5754,12 +5860,20 @@ class SpeculativeEngineDriver:
         dice_sampler: DICESampler | None = None,
         tokenizer: Any = None,
         max_draft_tokens: int = 6,
+        batch_spec_threshold: float = 0.0,
+        batch_spec_min: int = 1,
     ) -> None:
         self.backend = backend
         self.speculator = speculator
         self.dice_sampler = dice_sampler
         self.tokenizer = tokenizer
         self.max_draft_tokens = max(1, int(max_draft_tokens))
+        self.batch_spec_threshold = float(batch_spec_threshold)
+        self.batch_spec_min = max(1, int(batch_spec_min))
+        self.adaptive_gate = AdaptiveDraftGate(
+            threshold=self.batch_spec_threshold,
+            min_tokens=self.batch_spec_min,
+        )
 
     def generate(
         self,
@@ -5839,6 +5953,13 @@ class SpeculativeEngineDriver:
                 if budget >= 1
                 else ([], None)
             )
+            if draft and self.adaptive_gate.enabled and isinstance(meta, dict):
+                raw_probs = meta.get("top1_probs")
+                if raw_probs is None:
+                    raw_probs = meta.get("confidences")
+                if raw_probs is not None:
+                    keep_k = self.adaptive_gate.effective_length(raw_probs, max_k=len(draft))
+                    draft = draft[:keep_k]
 
             if not draft:
                 step_logits = self.backend.decode_one(

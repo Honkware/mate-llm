@@ -7648,6 +7648,670 @@ torch::Tensor mate_cuda_gdn_bole_tree_verify(
     return is_3d ? out_2d.view({batch_sz, m_tok_3d, val_dim}) : out_2d;
 }
 
+__device__ __forceinline__ float gdn_sigmoid(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float gdn_clamp_decay_log(float g_raw) {
+    // Prevent sticky NaN/Inf and decay overflow in recurrent state updates.
+    if (!isfinite(g_raw)) {
+        return -20.0f;
+    }
+    return fminf(0.0f, fmaxf(-20.0f, g_raw));
+}
+
+__device__ __forceinline__ float gdn_sanitize_finite(float x) {
+    return isfinite(x) ? x : 0.0f;
+}
+
+static constexpr int GDN_DELTALOG_MAX_STEPS = 32;
+
+__global__ void deltalog_cursor_inc_kernel(int32_t* __restrict__ cursor, int max_log_len) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        int cur = cursor[0];
+        if (cur < 0) cur = 0;
+        if (cur < max_log_len) {
+            cursor[0] = cur + 1;
+        }
+    }
+}
+
+__global__ void deltalog_cursor_reset_kernel(int32_t* __restrict__ cursor) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        cursor[0] = 0;
+    }
+}
+
+// DeltaLog deferred state materialization (append step).
+// Keeps base state S_0 read-only while appending rank-1 update vectors to a compact
+// per-layer update log and computing S_t @ q_t from S_0 plus <= M log dot products.
+// Grid: (num_v_heads, batch_sz), Block: head_v_dim threads (multiple of 32, <= 256).
+template <bool SIGMOID_GATE>
+__global__ void __launch_bounds__(256, 1)
+mate_gdn_deltalog_append_kernel(
+    const void* __restrict__ qkv,
+    const void* __restrict__ z,
+    const void* __restrict__ a_in,
+    const void* __restrict__ b_in,
+    const void* __restrict__ A_log,
+    const void* __restrict__ dt_bias,
+    const void* __restrict__ norm_w,
+    const void* __restrict__ state_base,
+    float* __restrict__ log_k,
+    float* __restrict__ log_delta,
+    float* __restrict__ log_g,
+    int32_t* __restrict__ log_cursor,
+    void* __restrict__ out,
+    int num_k_heads,
+    int num_v_heads,
+    int head_k_dim,
+    int head_v_dim,
+    int max_log_len,
+    int cursor_per_head,
+    int qkv_dtype,
+    int z_dtype,
+    int a_dtype,
+    int b_dtype,
+    int alog_dtype,
+    int dt_dtype,
+    int nw_dtype,
+    float norm_eps,
+    int state_is_bf16) {
+    const int hv = static_cast<int>(blockIdx.x);
+    const int bs = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int n_warps = static_cast<int>(blockDim.x) >> 5;
+
+    const int kv_repeat = num_v_heads / num_k_heads;
+    const int hk = hv / kv_repeat;
+
+    const int64_t key_dim = static_cast<int64_t>(num_k_heads) * head_k_dim;
+    const int64_t val_dim = static_cast<int64_t>(num_v_heads) * head_v_dim;
+    const int64_t qkv_stride = key_dim * 2 + val_dim;
+    const int64_t qkv_base = static_cast<int64_t>(bs) * qkv_stride;
+    const int64_t head_slot = static_cast<int64_t>(bs) * num_v_heads + hv;
+
+    __shared__ float sh_q[256];
+    __shared__ float sh_k[256];
+    __shared__ float sh_reduce[8];
+    __shared__ float sh_reduce2[8];
+    __shared__ float sh_w_decay[GDN_DELTALOG_MAX_STEPS];
+    __shared__ float sh_dot_kk[GDN_DELTALOG_MAX_STEPS];
+    __shared__ float sh_dot_kq[GDN_DELTALOG_MAX_STEPS];
+    __shared__ float sh_total_decay;
+    __shared__ float sh_dot_kq_self;
+    __shared__ float sh_g_val;
+    __shared__ float sh_beta;
+    __shared__ int sh_cur_len;
+
+    // 1. Load and L2-normalize q and k in FP32.
+    float q_sq = 0.0f;
+    float k_sq = 0.0f;
+    for (int i = tid; i < head_k_dim; i += static_cast<int>(blockDim.x)) {
+        const float qv = gdn_load_typed(qkv, qkv_base + static_cast<int64_t>(hk) * head_k_dim + i, qkv_dtype);
+        const float kv = gdn_load_typed(qkv, qkv_base + key_dim + static_cast<int64_t>(hk) * head_k_dim + i, qkv_dtype);
+        sh_q[i] = qv;
+        sh_k[i] = kv;
+        q_sq += qv * qv;
+        k_sq += kv * kv;
+    }
+
+    #pragma unroll
+    for (int delta = 16; delta > 0; delta >>= 1) {
+        q_sq += __shfl_xor_sync(0xFFFFFFFFu, q_sq, delta);
+        k_sq += __shfl_xor_sync(0xFFFFFFFFu, k_sq, delta);
+    }
+    if (lane == 0) {
+        sh_reduce[warp_id] = q_sq;
+        sh_reduce2[warp_id] = k_sq;
+    }
+    __syncthreads();
+
+    const int64_t log_g_base = head_slot * static_cast<int64_t>(max_log_len);
+    const int64_t log_k_head_off = head_slot * static_cast<int64_t>(max_log_len) * head_k_dim;
+    const int64_t log_d_head_off = head_slot * static_cast<int64_t>(max_log_len) * head_v_dim;
+    float* __restrict__ log_g_head = log_g + log_g_base;
+    float* __restrict__ log_k_head = log_k + log_k_head_off;
+    float* __restrict__ log_d_head = log_delta + log_d_head_off;
+
+    if (tid == 0) {
+        float tot_q = 0.0f;
+        float tot_k = 0.0f;
+        for (int w = 0; w < n_warps; ++w) {
+            tot_q += sh_reduce[w];
+            tot_k += sh_reduce2[w];
+        }
+        sh_reduce[0] = rsqrtf(tot_q + 1e-6f) * rsqrtf(static_cast<float>(head_k_dim));
+        sh_reduce2[0] = rsqrtf(tot_k + 1e-6f);
+
+        const float a_val = gdn_load_typed(a_in, head_slot, a_dtype);
+        const float b_val = gdn_load_typed(b_in, head_slot, b_dtype);
+        const float alog_val = gdn_load_typed(A_log, hv, alog_dtype);
+        const float dt_val = gdn_load_typed(dt_bias, hv, dt_dtype);
+        const float g_raw = -expf(alog_val) * gdn_softplus(a_val + dt_val);
+        const float g_val = gdn_clamp_decay_log(g_raw);
+        sh_g_val = g_val;
+        sh_beta = gdn_sanitize_finite(gdn_sigmoid(b_val));
+
+        int cur_len = log_cursor[cursor_per_head ? head_slot : 0];
+        if (cur_len < 0) cur_len = 0;
+        if (cur_len >= max_log_len) cur_len = max_log_len - 1;
+        sh_cur_len = cur_len;
+
+        // Suffix-sum cumulative log-decay so sh_w_decay[r] = exp(G_{t+1} - G_{r+1}).
+        float g_suffix = g_val;
+        for (int r = cur_len - 1; r >= 0; --r) {
+            sh_w_decay[r] = expf(gdn_clamp_decay_log(g_suffix));
+            g_suffix += gdn_clamp_decay_log(log_g_head[r]);
+        }
+        sh_total_decay = expf(gdn_clamp_decay_log(g_suffix));
+    }
+    __syncthreads();
+
+    const float q_scale = sh_reduce[0];
+    const float k_scale = sh_reduce2[0];
+    const int cur_len = sh_cur_len;
+    const float total_decay = sh_total_decay;
+    const float beta = sh_beta;
+    const float g_val = sh_g_val;
+
+    float kq_self = 0.0f;
+    for (int i = tid; i < head_k_dim; i += static_cast<int>(blockDim.x)) {
+        const float qn = sh_q[i] * q_scale;
+        const float kn = sh_k[i] * k_scale;
+        sh_q[i] = qn;
+        sh_k[i] = kn;
+        kq_self = fmaf(kn, qn, kq_self);
+    }
+    #pragma unroll
+    for (int delta = 16; delta > 0; delta >>= 1) {
+        kq_self += __shfl_xor_sync(0xFFFFFFFFu, kq_self, delta);
+    }
+    if (lane == 0) {
+        sh_reduce[warp_id] = kq_self;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < n_warps; ++w) tot += sh_reduce[w];
+        sh_dot_kq_self = tot;
+    }
+    __syncthreads();
+
+    // 2. Compute scalar dot products against the <= M-1 logged key vectors.
+    for (int r = 0; r < cur_len; ++r) {
+        const float* __restrict__ kr_ptr = log_k_head + static_cast<int64_t>(r) * head_k_dim;
+        float d_kk = 0.0f;
+        float d_kq = 0.0f;
+        for (int i = tid; i < head_k_dim; i += static_cast<int>(blockDim.x)) {
+            const float kri = kr_ptr[i];
+            d_kk = fmaf(kri, sh_k[i], d_kk);
+            d_kq = fmaf(kri, sh_q[i], d_kq);
+        }
+        #pragma unroll
+        for (int delta = 16; delta > 0; delta >>= 1) {
+            d_kk += __shfl_xor_sync(0xFFFFFFFFu, d_kk, delta);
+            d_kq += __shfl_xor_sync(0xFFFFFFFFu, d_kq, delta);
+        }
+        if (lane == 0) {
+            sh_reduce[warp_id] = d_kk;
+            sh_reduce2[warp_id] = d_kq;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float s_kk = 0.0f;
+            float s_kq = 0.0f;
+            for (int w = 0; w < n_warps; ++w) {
+                s_kk += sh_reduce[w];
+                s_kq += sh_reduce2[w];
+            }
+            sh_dot_kk[r] = s_kk;
+            sh_dot_kq[r] = s_kq;
+        }
+        __syncthreads();
+    }
+
+    // 3. Single read-only pass over base state S_0 to compute S_0^T k_t and S_0^T q_t.
+    const int64_t s_head_off = head_slot * static_cast<int64_t>(head_k_dim) * head_v_dim;
+    const float* __restrict__ s0_f32 = reinterpret_cast<const float*>(state_base) + s_head_off;
+    const __nv_bfloat16* __restrict__ s0_bf16 =
+        reinterpret_cast<const __nv_bfloat16*>(state_base) + s_head_off;
+
+    const int64_t v_off =
+        qkv_base + key_dim * 2 + static_cast<int64_t>(hv) * head_v_dim + tid;
+    const int64_t z_off =
+        static_cast<int64_t>(bs) * val_dim + static_cast<int64_t>(hv) * head_v_dim + tid;
+    const float v_j = (tid < head_v_dim) ? gdn_load_typed(qkv, v_off, qkv_dtype) : 0.0f;
+
+    float s0_k = 0.0f;
+    float s0_q = 0.0f;
+    if (tid < head_v_dim) {
+        for (int i = 0; i < head_k_dim; ++i) {
+            const int64_t pos = static_cast<int64_t>(i) * head_v_dim + tid;
+            const float s0_ij = state_is_bf16
+                ? __bfloat162float(s0_bf16[pos])
+                : s0_f32[pos];
+            s0_k = fmaf(s0_ij, sh_k[i], s0_k);
+            s0_q = fmaf(s0_ij, sh_q[i], s0_q);
+        }
+    }
+
+    float kv_mem = total_decay * s0_k;
+    float out_j = total_decay * s0_q;
+    if (tid < head_v_dim) {
+        for (int r = 0; r < cur_len; ++r) {
+            const float d_rj = log_d_head[static_cast<int64_t>(r) * head_v_dim + tid];
+            const float w_r = sh_w_decay[r];
+            kv_mem = fmaf(w_r * sh_dot_kk[r], d_rj, kv_mem);
+            out_j = fmaf(w_r * sh_dot_kq[r], d_rj, out_j);
+        }
+    }
+
+    const float delta_j = gdn_sanitize_finite((v_j - kv_mem) * beta);
+    out_j = gdn_sanitize_finite(fmaf(sh_dot_kq_self, delta_j, out_j));
+
+    // 4. Append tiny rank-1 update (k_t, delta_t, g_t) to the update log.
+    float* __restrict__ log_k_slot = log_k_head + static_cast<int64_t>(cur_len) * head_k_dim;
+    float* __restrict__ log_d_slot = log_d_head + static_cast<int64_t>(cur_len) * head_v_dim;
+    for (int i = tid; i < head_k_dim; i += static_cast<int>(blockDim.x)) {
+        log_k_slot[i] = sh_k[i];
+    }
+    if (tid < head_v_dim) {
+        log_d_slot[tid] = delta_j;
+    }
+    if (tid == 0) {
+        log_g_head[cur_len] = g_val;
+        if (cursor_per_head) {
+            log_cursor[head_slot] = cur_len + 1;
+        }
+    }
+
+    // 5. Fused RMSNorm_plain(out_j, norm_w) * (SIGMOID_GATE ? sigmoid(z) : silu(z)).
+    float out_sq = (tid < head_v_dim) ? (out_j * out_j) : 0.0f;
+    #pragma unroll
+    for (int delta = 16; delta > 0; delta >>= 1) {
+        out_sq += __shfl_xor_sync(0xFFFFFFFFu, out_sq, delta);
+    }
+    if (lane == 0) {
+        sh_reduce[warp_id] = out_sq;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < n_warps; ++w) tot += sh_reduce[w];
+        sh_reduce[0] = rsqrtf(tot / static_cast<float>(head_v_dim) + norm_eps);
+    }
+    __syncthreads();
+
+    if (tid < head_v_dim) {
+        const float inv_rms = sh_reduce[0];
+        const float nw = gdn_load_typed(norm_w, tid, nw_dtype);
+        const float zv = gdn_load_typed(z, z_off, z_dtype);
+        const float gate_val = SIGMOID_GATE ? gdn_sigmoid(zv) : gdn_silu(zv);
+        const float normed = gdn_sanitize_finite(out_j * inv_rms * nw * gate_val);
+        gdn_store_typed(out, z_off, normed, qkv_dtype);
+    }
+}
+
+// DeltaLog deferred state materialization (batched rank-M merge step).
+// Flushes all accumulated rank-1 log entries into S_0 in a single pass with
+// decay clamping and isfinite() sanitization, then resets the log cursor.
+__global__ void __launch_bounds__(256, 1)
+mate_gdn_deltalog_merge_kernel(
+    void* __restrict__ state_base,
+    const float* __restrict__ log_k,
+    const float* __restrict__ log_delta,
+    const float* __restrict__ log_g,
+    int32_t* __restrict__ log_cursor,
+    int num_v_heads,
+    int head_k_dim,
+    int head_v_dim,
+    int max_log_len,
+    int cursor_per_head,
+    int state_is_bf16) {
+    const int hv = static_cast<int>(blockIdx.x);
+    const int bs = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int64_t head_slot = static_cast<int64_t>(bs) * num_v_heads + hv;
+
+    __shared__ float sh_w_decay[GDN_DELTALOG_MAX_STEPS];
+    __shared__ float sh_total_decay;
+    __shared__ int sh_log_len;
+
+    const float* __restrict__ log_g_head = log_g + head_slot * static_cast<int64_t>(max_log_len);
+    const float* __restrict__ log_k_head =
+        log_k + head_slot * static_cast<int64_t>(max_log_len) * head_k_dim;
+    const float* __restrict__ log_d_head =
+        log_delta + head_slot * static_cast<int64_t>(max_log_len) * head_v_dim;
+
+    if (tid == 0) {
+        int L = log_cursor[cursor_per_head ? head_slot : 0];
+        if (L < 0) L = 0;
+        if (L > max_log_len) L = max_log_len;
+        sh_log_len = L;
+        float g_suffix = 0.0f;
+        for (int r = L - 1; r >= 0; --r) {
+            sh_w_decay[r] = expf(gdn_clamp_decay_log(g_suffix));
+            g_suffix += gdn_clamp_decay_log(log_g_head[r]);
+        }
+        sh_total_decay = expf(gdn_clamp_decay_log(g_suffix));
+    }
+    __syncthreads();
+
+    const int L = sh_log_len;
+    if (L <= 0) {
+        return;
+    }
+
+    const float total_decay = sh_total_decay;
+    float delta_scaled[GDN_DELTALOG_MAX_STEPS];
+    if (tid < head_v_dim) {
+        for (int r = 0; r < L; ++r) {
+            const float d_rj = gdn_sanitize_finite(
+                log_d_head[static_cast<int64_t>(r) * head_v_dim + tid]);
+            delta_scaled[r] = d_rj * sh_w_decay[r];
+        }
+
+        const int64_t s_head_off = head_slot * static_cast<int64_t>(head_k_dim) * head_v_dim;
+        float* __restrict__ s_head_f32 = reinterpret_cast<float*>(state_base) + s_head_off;
+        __nv_bfloat16* __restrict__ s_head_bf16 =
+            reinterpret_cast<__nv_bfloat16*>(state_base) + s_head_off;
+
+        const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(state_base);
+        const uint32_t layer_salt =
+            (static_cast<uint32_t>((ptr_bits >> 6) ^ (ptr_bits >> 34)) * 0x9e3779b1u) ^
+            (static_cast<uint32_t>(bs) * 0x85ebca6bu);
+        const uint32_t base_seed =
+            layer_salt ^ (static_cast<uint32_t>(hv) << 14) ^ static_cast<uint32_t>(tid);
+
+        for (int i = 0; i < head_k_dim; ++i) {
+            const int64_t pos = static_cast<int64_t>(i) * head_v_dim + tid;
+            const float s0_ij = state_is_bf16
+                ? __bfloat162float(s_head_bf16[pos])
+                : s_head_f32[pos];
+            float acc = gdn_sanitize_finite(s0_ij) * total_decay;
+            for (int r = 0; r < L; ++r) {
+                const float k_ri = log_k_head[static_cast<int64_t>(r) * head_k_dim + i];
+                acc = fmaf(k_ri, delta_scaled[r], acc);
+            }
+            acc = gdn_sanitize_finite(acc);
+            if (state_is_bf16) {
+                s_head_bf16[pos] =
+                    gdn_bf16_sr_store(acc, base_seed ^ (static_cast<uint32_t>(i) << 7));
+            } else {
+                s_head_f32[pos] = acc;
+            }
+        }
+    }
+
+    if (cursor_per_head && tid == 0) {
+        log_cursor[head_slot] = 0;
+    }
+}
+
+torch::Tensor mate_cuda_gdn_deltalog_append(
+    torch::Tensor qkv,
+    torch::Tensor z,
+    torch::Tensor a,
+    torch::Tensor b,
+    torch::Tensor A_log,
+    torch::Tensor dt_bias,
+    torch::Tensor norm_w,
+    torch::Tensor state_base,
+    torch::Tensor log_k,
+    torch::Tensor log_delta,
+    torch::Tensor log_g,
+    torch::Tensor log_cursor,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    double norm_eps,
+    bool use_sigmoid_gate) {
+    TORCH_CHECK(qkv.is_cuda() && state_base.is_cuda(), "DeltaLog inputs must be CUDA tensors");
+    TORCH_CHECK(head_k_dim > 0 && head_k_dim <= 256, "head_k_dim must be in [1, 256]");
+    TORCH_CHECK(head_v_dim > 0 && head_v_dim <= 256, "head_v_dim must be in [1, 256]");
+    TORCH_CHECK(num_k_heads > 0 && num_v_heads > 0 && (num_v_heads % num_k_heads) == 0,
+                "num_v_heads must be a positive multiple of num_k_heads");
+    TORCH_CHECK(log_k.scalar_type() == torch::kFloat32 &&
+                log_delta.scalar_type() == torch::kFloat32 &&
+                log_g.scalar_type() == torch::kFloat32,
+                "log_k, log_delta, log_g must be float32 tensors");
+    TORCH_CHECK(log_cursor.scalar_type() == torch::kInt32, "log_cursor must be int32");
+    TORCH_CHECK(state_base.scalar_type() == torch::kFloat32 ||
+                state_base.scalar_type() == torch::kBFloat16,
+                "state_base must be float32 or bfloat16");
+
+    const c10::cuda::CUDAGuard device_guard(qkv.device());
+    qkv = qkv.contiguous();
+    z = z.contiguous();
+    a = a.contiguous();
+    b = b.contiguous();
+    A_log = A_log.contiguous();
+    dt_bias = dt_bias.contiguous();
+    norm_w = norm_w.contiguous();
+    state_base = state_base.contiguous();
+    log_k = log_k.contiguous();
+    log_delta = log_delta.contiguous();
+    log_g = log_g.contiguous();
+    log_cursor = log_cursor.contiguous();
+
+    const int batch_sz = static_cast<int>(state_base.size(0));
+    const int max_log_len = static_cast<int>(log_g.size(-1));
+    TORCH_CHECK(max_log_len > 0 && max_log_len <= GDN_DELTALOG_MAX_STEPS,
+                "DeltaLog max_log_len must be in [1, 32]");
+
+    const int cursor_per_head =
+        (log_cursor.numel() >= static_cast<int64_t>(batch_sz) * num_v_heads) ? 1 : 0;
+    const int state_is_bf16 = (state_base.scalar_type() == torch::kBFloat16) ? 1 : 0;
+
+    auto out = torch::empty_like(z, qkv.options());
+    const int block_threads = ((static_cast<int>(head_v_dim) + 31) / 32) * 32;
+    const dim3 grid(static_cast<unsigned int>(num_v_heads), static_cast<unsigned int>(batch_sz));
+    const dim3 block(static_cast<unsigned int>(block_threads));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    if (use_sigmoid_gate) {
+        mate_gdn_deltalog_append_kernel<true><<<grid, block, 0, stream>>>(
+            qkv.data_ptr(),
+            z.data_ptr(),
+            a.data_ptr(),
+            b.data_ptr(),
+            A_log.data_ptr(),
+            dt_bias.data_ptr(),
+            norm_w.data_ptr(),
+            state_base.data_ptr(),
+            log_k.data_ptr<float>(),
+            log_delta.data_ptr<float>(),
+            log_g.data_ptr<float>(),
+            log_cursor.data_ptr<int32_t>(),
+            out.data_ptr(),
+            static_cast<int>(num_k_heads),
+            static_cast<int>(num_v_heads),
+            static_cast<int>(head_k_dim),
+            static_cast<int>(head_v_dim),
+            max_log_len,
+            cursor_per_head,
+            gdn_dtype_to_code(qkv.scalar_type()),
+            gdn_dtype_to_code(z.scalar_type()),
+            gdn_dtype_to_code(a.scalar_type()),
+            gdn_dtype_to_code(b.scalar_type()),
+            gdn_dtype_to_code(A_log.scalar_type()),
+            gdn_dtype_to_code(dt_bias.scalar_type()),
+            gdn_dtype_to_code(norm_w.scalar_type()),
+            static_cast<float>(norm_eps),
+            state_is_bf16);
+    } else {
+        mate_gdn_deltalog_append_kernel<false><<<grid, block, 0, stream>>>(
+            qkv.data_ptr(),
+            z.data_ptr(),
+            a.data_ptr(),
+            b.data_ptr(),
+            A_log.data_ptr(),
+            dt_bias.data_ptr(),
+            norm_w.data_ptr(),
+            state_base.data_ptr(),
+            log_k.data_ptr<float>(),
+            log_delta.data_ptr<float>(),
+            log_g.data_ptr<float>(),
+            log_cursor.data_ptr<int32_t>(),
+            out.data_ptr(),
+            static_cast<int>(num_k_heads),
+            static_cast<int>(num_v_heads),
+            static_cast<int>(head_k_dim),
+            static_cast<int>(head_v_dim),
+            max_log_len,
+            cursor_per_head,
+            gdn_dtype_to_code(qkv.scalar_type()),
+            gdn_dtype_to_code(z.scalar_type()),
+            gdn_dtype_to_code(a.scalar_type()),
+            gdn_dtype_to_code(b.scalar_type()),
+            gdn_dtype_to_code(A_log.scalar_type()),
+            gdn_dtype_to_code(dt_bias.scalar_type()),
+            gdn_dtype_to_code(norm_w.scalar_type()),
+            static_cast<float>(norm_eps),
+            state_is_bf16);
+    }
+    if (!cursor_per_head) {
+        deltalog_cursor_inc_kernel<<<1, 1, 0, stream>>>(
+            log_cursor.data_ptr<int32_t>(), max_log_len);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
+void mate_cuda_gdn_deltalog_merge(
+    torch::Tensor state_base,
+    torch::Tensor log_k,
+    torch::Tensor log_delta,
+    torch::Tensor log_g,
+    torch::Tensor log_cursor,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim) {
+    TORCH_CHECK(state_base.is_cuda(), "state_base must be a CUDA tensor");
+    TORCH_CHECK(head_k_dim > 0 && head_k_dim <= 256, "head_k_dim must be in [1, 256]");
+    TORCH_CHECK(head_v_dim > 0 && head_v_dim <= 256, "head_v_dim must be in [1, 256]");
+    TORCH_CHECK(log_k.scalar_type() == torch::kFloat32 &&
+                log_delta.scalar_type() == torch::kFloat32 &&
+                log_g.scalar_type() == torch::kFloat32,
+                "log_k, log_delta, log_g must be float32 tensors");
+    TORCH_CHECK(log_cursor.scalar_type() == torch::kInt32, "log_cursor must be int32");
+    TORCH_CHECK(state_base.scalar_type() == torch::kFloat32 ||
+                state_base.scalar_type() == torch::kBFloat16,
+                "state_base must be float32 or bfloat16");
+
+    const c10::cuda::CUDAGuard device_guard(state_base.device());
+    state_base = state_base.contiguous();
+    log_k = log_k.contiguous();
+    log_delta = log_delta.contiguous();
+    log_g = log_g.contiguous();
+    log_cursor = log_cursor.contiguous();
+
+    const int batch_sz = static_cast<int>(state_base.size(0));
+    const int max_log_len = static_cast<int>(log_g.size(-1));
+    TORCH_CHECK(max_log_len > 0 && max_log_len <= GDN_DELTALOG_MAX_STEPS,
+                "DeltaLog max_log_len must be in [1, 32]");
+
+    const int cursor_per_head =
+        (log_cursor.numel() >= static_cast<int64_t>(batch_sz) * num_v_heads) ? 1 : 0;
+    const int state_is_bf16 = (state_base.scalar_type() == torch::kBFloat16) ? 1 : 0;
+
+    const int block_threads = ((static_cast<int>(head_v_dim) + 31) / 32) * 32;
+    const dim3 grid(static_cast<unsigned int>(num_v_heads), static_cast<unsigned int>(batch_sz));
+    const dim3 block(static_cast<unsigned int>(block_threads));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    mate_gdn_deltalog_merge_kernel<<<grid, block, 0, stream>>>(
+        state_base.data_ptr(),
+        log_k.data_ptr<float>(),
+        log_delta.data_ptr<float>(),
+        log_g.data_ptr<float>(),
+        log_cursor.data_ptr<int32_t>(),
+        static_cast<int>(num_v_heads),
+        static_cast<int>(head_k_dim),
+        static_cast<int>(head_v_dim),
+        max_log_len,
+        cursor_per_head,
+        state_is_bf16);
+    if (!cursor_per_head) {
+        deltalog_cursor_reset_kernel<<<1, 1, 0, stream>>>(
+            log_cursor.data_ptr<int32_t>());
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+cudaError_t mate_gdn_set_l2_persistence(
+    cudaStream_t stream,
+    void* state_ptr,
+    size_t n_bytes,
+    float hit_ratio) {
+    if (state_ptr == nullptr || n_bytes == 0) {
+        return cudaSuccess;
+    }
+    int dev = 0;
+    cudaError_t err = cudaGetDevice(&dev);
+    if (err != cudaSuccess) {
+        return err;
+    }
+    int max_l2 = 0;
+    err = cudaDeviceGetAttribute(&max_l2, cudaDevAttrMaxPersistingL2CacheSize, dev);
+    if (err != cudaSuccess || max_l2 <= 0) {
+        return cudaSuccess;
+    }
+    const size_t cap_bytes = static_cast<size_t>(max_l2);
+    const size_t window_bytes = (n_bytes < cap_bytes) ? n_bytes : cap_bytes;
+    size_t cur_limit = 0;
+    if (cudaDeviceGetLimit(&cur_limit, cudaLimitPersistingL2CacheSize) == cudaSuccess &&
+        cur_limit < window_bytes) {
+        cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, window_bytes);
+    }
+
+    cudaStreamAttrValue attr = {};
+    attr.accessPolicyWindow.base_ptr = state_ptr;
+    attr.accessPolicyWindow.num_bytes = window_bytes;
+    attr.accessPolicyWindow.hitRatio =
+        (hit_ratio < 0.0f) ? 0.0f : ((hit_ratio > 1.0f) ? 1.0f : hit_ratio);
+    attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+    attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+    return cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr);
+}
+
+cudaError_t mate_gdn_reset_l2_persistence(cudaStream_t stream) {
+    cudaStreamAttrValue attr = {};
+    attr.accessPolicyWindow.base_ptr = nullptr;
+    attr.accessPolicyWindow.num_bytes = 0;
+    attr.accessPolicyWindow.hitRatio = 0.0f;
+    attr.accessPolicyWindow.hitProp = cudaAccessPropertyNormal;
+    attr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
+    cudaError_t err = cudaStreamSetAttribute(
+        stream, cudaStreamAttributeAccessPolicyWindow, &attr);
+    if (err != cudaSuccess) {
+        return err;
+    }
+    return cudaCtxResetPersistingL2Cache();
+}
+
+void mate_cuda_gdn_set_l2_persistence(
+    torch::Tensor state,
+    double hit_ratio) {
+    TORCH_CHECK(state.is_cuda(), "state must be a CUDA tensor");
+    const c10::cuda::CUDAGuard device_guard(state.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const size_t n_bytes = static_cast<size_t>(state.numel()) * state.element_size();
+    cudaError_t err = mate_gdn_set_l2_persistence(
+        stream, state.data_ptr(), n_bytes, static_cast<float>(hit_ratio));
+    C10_CUDA_CHECK(err);
+}
+
+void mate_cuda_gdn_reset_l2_persistence() {
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cudaError_t err = mate_gdn_reset_l2_persistence(stream);
+    C10_CUDA_CHECK(err);
+}
+
 void register_gdn_ops(pybind11::module_& m) {
     m.def("mate_cuda_gdn_replay_fold_h2_fp8", &mate_cuda_gdn_replay_fold_h2_fp8,
           "ReplaySSM + PACE + H2-GDN FP8 checkpoint fold",
@@ -7773,6 +8437,42 @@ void register_gdn_ops(pybind11::module_& m) {
           pybind11::arg("ring_pos_t"),
           pybind11::arg("accept_len_t"),
           pybind11::arg("accept_path_opt") = c10::nullopt);
+    m.def("mate_cuda_gdn_deltalog_append", &mate_cuda_gdn_deltalog_append,
+          "DeltaLog deferred GDN decode append step (read-only base state, silu or sigmoid gate)",
+          pybind11::arg("qkv"),
+          pybind11::arg("z"),
+          pybind11::arg("a"),
+          pybind11::arg("b"),
+          pybind11::arg("A_log"),
+          pybind11::arg("dt_bias"),
+          pybind11::arg("norm_w"),
+          pybind11::arg("state_base"),
+          pybind11::arg("log_k"),
+          pybind11::arg("log_delta"),
+          pybind11::arg("log_g"),
+          pybind11::arg("log_cursor"),
+          pybind11::arg("num_k_heads"),
+          pybind11::arg("num_v_heads"),
+          pybind11::arg("head_k_dim"),
+          pybind11::arg("head_v_dim"),
+          pybind11::arg("norm_eps") = 1e-6,
+          pybind11::arg("use_sigmoid_gate") = false);
+    m.def("mate_cuda_gdn_deltalog_merge", &mate_cuda_gdn_deltalog_merge,
+          "DeltaLog batched rank-M merge into base GDN state with isfinite/decay clamping",
+          pybind11::arg("state_base"),
+          pybind11::arg("log_k"),
+          pybind11::arg("log_delta"),
+          pybind11::arg("log_g"),
+          pybind11::arg("log_cursor"),
+          pybind11::arg("num_v_heads"),
+          pybind11::arg("head_k_dim"),
+          pybind11::arg("head_v_dim"));
+    m.def("mate_cuda_gdn_set_l2_persistence", &mate_cuda_gdn_set_l2_persistence,
+          "Pin GDN base state window in persisting L2 cache on the active CUDA stream",
+          pybind11::arg("state"),
+          pybind11::arg("hit_ratio") = 1.0);
+    m.def("mate_cuda_gdn_reset_l2_persistence", &mate_cuda_gdn_reset_l2_persistence,
+          "Reset persisting L2 cache access policy window on the active CUDA stream");
 }
 
 }  // namespace mate_gdn

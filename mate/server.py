@@ -3249,6 +3249,8 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
         enable_speculation: bool = True,
         confidence_threshold: float = 0.50,
         min_spec_width: int = 1,
+        batch_spec_threshold: float = 0.0,
+        batch_spec_min: int = 1,
         eagle4_controller: Eagle4WidthController | None = None,
         cost_model: StepCostModel | None = None,
         enable_dcut: bool = False,
@@ -3288,6 +3290,14 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
         self.enable_speculation = bool(enable_speculation)
         self.confidence_threshold = float(confidence_threshold)
         self.min_spec_width = max(1, int(min_spec_width))
+        self.batch_spec_threshold = float(batch_spec_threshold)
+        self.batch_spec_min = max(1, int(batch_spec_min))
+        from .speculative import AdaptiveDraftGate
+
+        self.adaptive_gate = AdaptiveDraftGate(
+            threshold=self.batch_spec_threshold,
+            min_tokens=self.batch_spec_min,
+        )
         self.cost_model = cost_model or (
             eagle4_controller.cost_model if (eagle4_controller is not None and eagle4_controller.cost_model is not None) else StepCostModel()
         )
@@ -3583,6 +3593,15 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
             confidence_threshold=self.confidence_threshold,
             min_spec_width=self.min_spec_width,
         )
+        if self.adaptive_gate.enabled:
+            if isinstance(q_probs, torch.Tensor) and q_probs.ndim >= 2:
+                top1_probs = [float(v) for v in q_probs.max(dim=-1).values.tolist()]
+            elif isinstance(q_probs, torch.Tensor) and q_probs.ndim == 1:
+                top1_probs = [float(v) for v in q_probs.tolist()]
+            else:
+                top1_probs = confs
+            gate_k = self.adaptive_gate.effective_length(top1_probs, max_k=len(drafts))
+            keep_k = min(keep_k, gate_k)
         if keep_k < len(drafts):
             drafts = drafts[:keep_k]
             if isinstance(q_probs, torch.Tensor):
@@ -4175,6 +4194,8 @@ class MateEngine:
         telemetry: BatchTelemetry | None = None,
         draft_model: str | Any | None = None,
         draft_bits: int | None = None,
+        batch_spec_threshold: float = 0.0,
+        batch_spec_min: int = 1,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -4186,6 +4207,8 @@ class MateEngine:
         self.speculative = speculative
         self.draft_model = draft_model
         self.draft_bits = draft_bits
+        self.batch_spec_threshold = float(batch_spec_threshold)
+        self.batch_spec_min = max(1, int(batch_spec_min))
         self.quant_bits = int(quant_bits)
         self.kv_bits = int(kv_bits)
         self.enable_continuous_batching = bool(enable_continuous_batching)
@@ -4234,6 +4257,8 @@ class MateEngine:
             prefill_chunk_size=prefill_chunk_size,
             max_tokens_per_step=max_tokens_per_step,
             enable_speculation=eff_spec,
+            batch_spec_threshold=self.batch_spec_threshold,
+            batch_spec_min=self.batch_spec_min,
             pdscope=self.pdscope,
             memory_watchdog=self.memory_watchdog,
             telemetry=self.telemetry,
@@ -4906,9 +4931,19 @@ class MateEngine:
             from .speculative import SpeculativeConfig, SpeculativeDecoder
 
             decoder = getattr(self, "_spec_decoder", None)
-            if decoder is None or decoder.config.mode != self.speculative:
+            if (
+                decoder is None
+                or decoder.config.mode != self.speculative
+                or decoder.config.batch_spec_threshold != self.batch_spec_threshold
+                or decoder.config.batch_spec_min != self.batch_spec_min
+            ):
                 decoder = SpeculativeDecoder.from_engine(
-                    self, config=SpeculativeConfig(mode=self.speculative)
+                    self,
+                    config=SpeculativeConfig(
+                        mode=self.speculative,
+                        batch_spec_threshold=self.batch_spec_threshold,
+                        batch_spec_min=self.batch_spec_min,
+                    ),
                 )
                 self._spec_decoder = decoder
             with self._spec_lock:
@@ -5817,6 +5852,8 @@ def serve_model(
     speculative: str | None = "auto",
     draft_model: str | None = None,
     draft_bits: int | None = None,
+    batch_spec_threshold: float = 0.0,
+    batch_spec_min: int = 1,
 ) -> None:
     """Load a Hugging Face model (or MATE checkpoint) and serve OpenAI-compatible HTTP endpoints."""
     model, tokenizer = _load_model_and_tokenizer(
@@ -5839,6 +5876,8 @@ def serve_model(
         max_batch_size=max_batch_size,
         draft_model=draft_model,
         draft_bits=draft_bits,
+        batch_spec_threshold=batch_spec_threshold,
+        batch_spec_min=batch_spec_min,
     )
     server = create_server(engine, host=host, port=port, verbose=verbose)
     bound_host, bound_port = server.server_address[:2]
