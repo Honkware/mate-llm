@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import ctypes
+import math
 import mmap
 import os
 import struct
@@ -35,6 +36,23 @@ ENGRAM_FMT_BF16 = 5
 
 DEFAULT_HASH_SEED = 0x243F6A8885A308D3
 DEFAULT_TRELLIS_DEPTH = 12
+
+# Hy4-Flash HF config uses 1-based engram_layer_ids=[2,12,22,32]; decoder layers are 0-based.
+HY4_FLASH_ENGRAM_LAYER_IDS_1BASED: tuple[int, ...] = (2, 12, 22, 32)
+HY4_FLASH_ENGRAM_LAYER_IDS: tuple[int, ...] = (1, 11, 21, 31)
+HY4_FLASH_ENGRAM_SEED_STRIDE: int = 10007
+
+# Qwen3.8-Flash-Next (qwen4_exp) PLE/Engram sits at 0-based layer 1 (1-based ple_layer_ids=[2]).
+QWEN38_FLASH_NEXT_ENGRAM_LAYER_ID: int = 1
+QWEN38_FLASH_NEXT_EOS_TOKEN_ID: int = 248044
+QWEN38_FLASH_NEXT_IM_END_TOKEN_ID: int = 248046
+QWEN38_FLASH_NEXT_CONV_KERNEL: int = 4
+QWEN38_FLASH_NEXT_CONV_DILATION: int = 3
+QWEN38_FLASH_NEXT_HASH_MULTIPLIERS: tuple[int, int, int] = (
+    23703573157769,
+    20109073645365,
+    8052911324071,
+)
 
 _HASH_M_ORD = np.uint64(0x9E3779B97F4A7C15)
 _HASH_M_TOK = np.uint64(0xBF58476D1CE4E5B9)
@@ -207,6 +225,56 @@ def _bf16_tensor_as_u16(t: torch.Tensor) -> np.ndarray:
 # Deterministic Multi-Order N-Gram Rolling Hash
 
 
+def resolve_hy4_engram_layer_ids(
+    layer_ids: Sequence[int] | None = None,
+    *,
+    one_based: bool = True,
+) -> tuple[int, ...]:
+    """Return 0-based Hy4-Flash Engram decoder layer indices ([1, 11, 21, 31]).
+
+    HF configs store 1-based engram_layer_ids ([2, 12, 22, 32]); subtracting 1
+    fixes the off-by-one mismatch against 0-based decoder layers.
+    """
+    if layer_ids is None:
+        return HY4_FLASH_ENGRAM_LAYER_IDS
+    resolved: list[int] = []
+    for raw in layer_ids:
+        idx = int(raw) - 1 if one_based else int(raw)
+        if idx < 0:
+            raise ValueError(f"resolved Engram layer_idx must be >= 0, got {idx} from {raw}")
+        resolved.append(idx)
+    return tuple(resolved)
+
+
+def hy4_engram_layer_seed(
+    base_seed: int,
+    layer_idx: int,
+    *,
+    stride: int = HY4_FLASH_ENGRAM_SEED_STRIDE,
+) -> int:
+    """Compute Hy4-Flash per-layer hash seed: seed + 10007 * (layer_idx + 1)."""
+    if int(layer_idx) < 0:
+        raise ValueError(f"layer_idx must be >= 0, got {layer_idx}")
+    return int(base_seed) + int(stride) * (int(layer_idx) + 1)
+
+
+def hy4_engram_hash_multipliers(
+    base_seed: int,
+    layer_idx: int,
+    num_multipliers: int,
+    vocab_bound: int,
+    *,
+    stride: int = HY4_FLASH_ENGRAM_SEED_STRIDE,
+) -> np.ndarray:
+    """Draw deterministic odd Hy4-Flash hash multipliers seeded by 1-based layer_id."""
+    if num_multipliers <= 0 or vocab_bound <= 1:
+        raise ValueError("num_multipliers must be > 0 and vocab_bound must be > 1")
+    layer_seed = hy4_engram_layer_seed(base_seed, layer_idx, stride=stride)
+    rng = np.random.default_rng(layer_seed)
+    vals = rng.integers(1, int(vocab_bound), size=int(num_multipliers), dtype=np.int64)
+    return (vals | np.int64(1)).astype(np.int64)
+
+
 def _hash_ngrams_numpy(
     tokens: np.ndarray,
     query_start: int,
@@ -216,6 +284,7 @@ def _hash_ngrams_numpy(
     table_size: int,
     seed: int,
     pad_token: int,
+    eos_token_id: int | None = None,
 ) -> np.ndarray:
     seq_len = int(tokens.shape[0])
     n_query = seq_len - query_start
@@ -230,12 +299,23 @@ def _hash_ngrams_numpy(
     is_pow2 = (table_size & (table_size - 1)) == 0
     mask = np.uint64(table_size - 1)
 
+    last_eos_before: np.ndarray | None = None
+    if eos_token_id is not None:
+        eos_pos = np.where(tokens == int(eos_token_id), np.arange(seq_len, dtype=np.int64), -1)
+        pref_eos = np.maximum.accumulate(eos_pos)
+        last_eos_before = np.empty(seq_len, dtype=np.int64)
+        last_eos_before[0] = -1
+        if seq_len > 1:
+            last_eos_before[1:] = pref_eos[:-1]
+
     with np.errstate(over="ignore"):
         acc = np.full(n_query, np.uint64(seed & 0xFFFFFFFFFFFFFFFF), dtype=np.uint64)
         head_mix = head_idx * _HASH_HEAD_MULT + _HASH_HEAD_ADD
         for lag in range(max_order):
             src_idx = positions - lag
             valid = src_idx >= 0
+            if last_eos_before is not None and lag > 0:
+                valid = valid & (src_idx > last_eos_before[positions])
             safe_idx = np.where(valid, src_idx, 0)
             tk = np.where(valid, tok_u64[safe_idx], pad_u64)
             acc = (acc ^ (tk * _HASH_M_TOK)) * _HASH_M_MIX
@@ -266,6 +346,10 @@ def hash_ngrams(
     seed: int = DEFAULT_HASH_SEED,
     pad_token: int = -1,
     query_start: int = 0,
+    *,
+    layer_idx: int | None = None,
+    layer_seed_stride: int = HY4_FLASH_ENGRAM_SEED_STRIDE,
+    eos_token_id: int | None = None,
 ) -> np.ndarray:
     """Hash token windows into deterministic multi-order (order, head) table row indices."""
     if isinstance(token_ids, torch.Tensor):
@@ -281,31 +365,46 @@ def hash_ngrams(
     if min_order < 1 or max_order < min_order or num_heads < 1 or table_size <= 0:
         raise ValueError("invalid n-gram hash parameters")
 
-    _, fn = _get_symbol(("mate_engram_hash_ngrams",))
-    if fn is not None:
-        n_query = seq_len - query_start
-        n_orders = max_order - min_order + 1
-        out = np.empty((n_query, n_orders, num_heads), dtype=np.int64)
-        rc = int(
-            fn(
-                _ptr_i64(tok_arr),
-                _ptr_i64(out),
-                seq_len,
-                query_start,
-                min_order,
-                max_order,
-                num_heads,
-                table_size,
-                int(seed) & 0xFFFFFFFFFFFFFFFF,
-                int(pad_token),
+    eff_seed = (
+        hy4_engram_layer_seed(seed, layer_idx, stride=layer_seed_stride)
+        if layer_idx is not None
+        else int(seed)
+    )
+
+    if eos_token_id is None:
+        _, fn = _get_symbol(("mate_engram_hash_ngrams",))
+        if fn is not None:
+            n_query = seq_len - query_start
+            n_orders = max_order - min_order + 1
+            out = np.empty((n_query, n_orders, num_heads), dtype=np.int64)
+            rc = int(
+                fn(
+                    _ptr_i64(tok_arr),
+                    _ptr_i64(out),
+                    seq_len,
+                    query_start,
+                    min_order,
+                    max_order,
+                    num_heads,
+                    table_size,
+                    int(eff_seed) & 0xFFFFFFFFFFFFFFFF,
+                    int(pad_token),
+                )
             )
-        )
-        if rc != 0:
-            raise RuntimeError(f"mate_engram_hash_ngrams failed with rc={rc}")
-        return out
+            if rc != 0:
+                raise RuntimeError(f"mate_engram_hash_ngrams failed with rc={rc}")
+            return out
 
     return _hash_ngrams_numpy(
-        tok_arr, query_start, min_order, max_order, num_heads, table_size, seed, pad_token
+        tok_arr,
+        query_start,
+        min_order,
+        max_order,
+        num_heads,
+        table_size,
+        eff_seed,
+        pad_token,
+        eos_token_id=eos_token_id,
     )
 
 
@@ -1552,6 +1651,9 @@ class EngramPrefetchEngine:
         combine_mode: str = "mean",
         ring_buffers: int = 2,
         max_gather_rows: int = 256,
+        layer_idx: int | None = None,
+        layer_seed_stride: int = HY4_FLASH_ENGRAM_SEED_STRIDE,
+        eos_token_id: int | None = None,
     ) -> None:
         if dtype not in (torch.bfloat16, torch.float32):
             raise ValueError(f"unsupported dtype: {dtype}")
@@ -1570,6 +1672,9 @@ class EngramPrefetchEngine:
         self.pad_token = int(pad_token)
         self.combine_mode = combine_mode
         self.num_buffers = int(ring_buffers)
+        self.layer_idx = None if layer_idx is None else int(layer_idx)
+        self.layer_seed_stride = int(layer_seed_stride)
+        self.eos_token_id = None if eos_token_id is None else int(eos_token_id)
 
         self.cache = EngramHotRowCache(
             num_table_rows=table.num_rows,
@@ -1689,6 +1794,9 @@ class EngramPrefetchEngine:
             seed=self.hash_seed,
             pad_token=self.pad_token,
             query_start=qstart,
+            layer_idx=self.layer_idx,
+            layer_seed_stride=self.layer_seed_stride,
+            eos_token_id=self.eos_token_id,
         )
         n_query, n_orders, num_heads = row_grid.shape
         all_rows = row_grid.reshape(-1)
@@ -1811,6 +1919,9 @@ class EngramPrefetchEngine:
             seed=self.hash_seed,
             pad_token=self.pad_token,
             query_start=qstart,
+            layer_idx=self.layer_idx,
+            layer_seed_stride=self.layer_seed_stride,
+            eos_token_id=self.eos_token_id,
         )
         n_query, n_orders, num_heads = row_grid.shape
         all_rows = row_grid.reshape(-1)
@@ -1856,3 +1967,255 @@ class EngramPrefetchEngine:
             self.close()
         except Exception:
             pass
+
+
+# Frontier MoE Engram / PLE Norms & Qwen3.8-Flash-Next Layer-1 Dilated Conv1d
+
+
+def engram_rmsnorm_fp32(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    eps: float | None = 1e-6,
+    weight_offset: float = 0.0,
+) -> torch.Tensor:
+    """Plain FP32 Engram RMSNorm (normalizes and multiplies weight in FP32).
+
+    Both Hy4-Flash WeightOnlyNorm and Qwen3.8-Flash-Next Engram norms accumulate
+    in FP32; weight_offset=0.0 applies plain * w (set 1.0 for zero-centered 1+w).
+    """
+    xf = x.to(torch.float32)
+    eff_eps = float(torch.finfo(torch.float32).eps) if eps is None else float(eps)
+    inv_rms = torch.rsqrt((xf * xf).mean(dim=-1, keepdim=True) + eff_eps)
+    wf = weight.to(device=xf.device, dtype=torch.float32)
+    if weight_offset != 0.0:
+        wf = wf + float(weight_offset)
+    return xf * inv_rms * wf
+
+
+class DilatedDepthwiseConv1dRing:
+    """Causal depthwise conv1d ring buffer for Qwen3.8-Flash-Next PLE (kernel=4, dilation=3).
+
+    Maintains the last 1 + (kernel_size - 1) * dilation = 10 steps so single-step
+    decode matches full-sequence causal conv1d at lags (0, 3, 6, 9).
+    """
+
+    def __init__(
+        self,
+        channels: int,
+        *,
+        kernel_size: int = QWEN38_FLASH_NEXT_CONV_KERNEL,
+        dilation: int = QWEN38_FLASH_NEXT_CONV_DILATION,
+        batch_size: int = 1,
+        device: str | torch.device = "cpu",
+        dtype: torch.dtype = torch.float32,
+    ) -> None:
+        if kernel_size < 1 or dilation < 1:
+            raise ValueError("kernel_size and dilation must be >= 1")
+        self.channels = int(channels)
+        self.kernel_size = int(kernel_size)
+        self.dilation = int(dilation)
+        self.ring_len = 1 + (self.kernel_size - 1) * self.dilation
+        self.buffer = torch.zeros(
+            (int(batch_size), self.channels, self.ring_len),
+            device=torch.device(device),
+            dtype=dtype,
+        )
+
+    def reset(self) -> None:
+        self.buffer.zero_()
+
+    def step(
+        self,
+        x_t: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        *,
+        apply_silu: bool = True,
+    ) -> torch.Tensor:
+        """Advance ring by one token x_t [B, C] and evaluate dilated depthwise conv1d."""
+        xf = x_t.to(device=self.buffer.device, dtype=torch.float32)
+        if xf.ndim == 1:
+            xf = xf.unsqueeze(0)
+        if xf.shape != (self.buffer.shape[0], self.channels):
+            raise ValueError(
+                f"expected x_t shape {(self.buffer.shape[0], self.channels)}, got {tuple(xf.shape)}"
+            )
+        if self.ring_len > 1:
+            self.buffer[:, :, :-1] = self.buffer[:, :, 1:].clone()
+        self.buffer[:, :, -1] = xf.to(dtype=self.buffer.dtype)
+
+        # Kernel tap j in 0..K-1 multiplies lag (K - 1 - j) * dilation.
+        wf = weight.to(device=self.buffer.device, dtype=torch.float32)
+        if wf.ndim == 3:
+            wf = wf.squeeze(1)
+        acc = torch.zeros_like(xf)
+        for j in range(self.kernel_size):
+            lag = (self.kernel_size - 1 - j) * self.dilation
+            tap = self.buffer[:, :, self.ring_len - 1 - lag].to(torch.float32)
+            acc = acc + tap * wf[:, j].unsqueeze(0)
+        if bias is not None:
+            acc = acc + bias.to(device=self.buffer.device, dtype=torch.float32).unsqueeze(0)
+        if apply_silu:
+            acc = torch.nn.functional.silu(acc)
+        return acc.to(dtype=x_t.dtype)
+
+
+class Qwen38EngramLayer1:
+    """Exact Qwen3.8-Flash-Next Layer-1 (0-based) PLE/Engram fusion block.
+
+    Applies key/query FP32 Engram RMSNorms, signed-sqrt sigmoid gating, and
+    causal depthwise conv1d (kernel=4, dilation=3) onto 4 residual streams R.
+    """
+
+    def __init__(
+        self,
+        *,
+        key_proj_weight: torch.Tensor,
+        value_proj_weight: torch.Tensor,
+        norm_key_weight: torch.Tensor,
+        norm_query_weight: torch.Tensor,
+        norm_conv_weight: torch.Tensor,
+        conv1d_weight: torch.Tensor,
+        conv1d_bias: torch.Tensor | None = None,
+        num_streams: int = 4,
+        layer_idx: int = QWEN38_FLASH_NEXT_ENGRAM_LAYER_ID,
+        eos_token_id: int = QWEN38_FLASH_NEXT_EOS_TOKEN_ID,
+        conv_kernel_size: int = QWEN38_FLASH_NEXT_CONV_KERNEL,
+        conv_dilation: int = QWEN38_FLASH_NEXT_CONV_DILATION,
+        norm_eps: float = 1e-6,
+        norm_weight_offset: float = 0.0,
+    ) -> None:
+        self.key_proj_weight = key_proj_weight
+        self.value_proj_weight = value_proj_weight
+        self.norm_key_weight = norm_key_weight
+        self.norm_query_weight = norm_query_weight
+        self.norm_conv_weight = norm_conv_weight
+        self.conv1d_weight = conv1d_weight
+        self.conv1d_bias = conv1d_bias
+        self.num_streams = int(num_streams)
+        self.layer_idx = int(layer_idx)
+        self.eos_token_id = int(eos_token_id)
+        self.conv_kernel_size = int(conv_kernel_size)
+        self.conv_dilation = int(conv_dilation)
+        self.norm_eps = float(norm_eps)
+        self.norm_weight_offset = float(norm_weight_offset)
+        self.hidden_size = int(value_proj_weight.shape[0])
+        self._conv_ring: DilatedDepthwiseConv1dRing | None = None
+
+    def reset_state(self) -> None:
+        if self._conv_ring is not None:
+            self._conv_ring.reset()
+
+    def _compute_gated_normed(
+        self,
+        streams: torch.Tensor,
+        emb: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute gated PLE delta G and FP32-normed conv input N for [B, T, C, D]."""
+        bsz, seq_len, n_streams, dim = streams.shape
+        if n_streams != self.num_streams or dim != self.hidden_size:
+            raise ValueError(
+                f"expected streams [B, T, {self.num_streams}, {self.hidden_size}], got {tuple(streams.shape)}"
+            )
+        emb_f = emb.to(device=streams.device, dtype=torch.float32)
+        k_raw = torch.nn.functional.linear(
+            emb_f, self.key_proj_weight.to(device=streams.device, dtype=torch.float32)
+        ).view(bsz, seq_len, n_streams, dim)
+        v = torch.nn.functional.linear(
+            emb_f, self.value_proj_weight.to(device=streams.device, dtype=torch.float32)
+        )
+        k = engram_rmsnorm_fp32(
+            k_raw,
+            self.norm_key_weight.view(1, 1, n_streams, dim),
+            eps=self.norm_eps,
+            weight_offset=self.norm_weight_offset,
+        )
+        q = engram_rmsnorm_fp32(
+            streams,
+            self.norm_query_weight.view(1, 1, n_streams, dim),
+            eps=self.norm_eps,
+            weight_offset=self.norm_weight_offset,
+        )
+        s = (k * q).sum(dim=-1) / math.sqrt(float(dim))
+        sp = torch.sign(s) * torch.sqrt(s.abs().clamp_min(1e-6))
+        g = torch.sigmoid(sp).unsqueeze(-1) * v.unsqueeze(-2)
+        n = engram_rmsnorm_fp32(
+            g,
+            self.norm_conv_weight.view(1, 1, n_streams, dim),
+            eps=self.norm_eps,
+            weight_offset=self.norm_weight_offset,
+        )
+        return g, n
+
+    def forward_sequence(
+        self,
+        streams: torch.Tensor,
+        emb: torch.Tensor,
+        *,
+        update_ring: bool = True,
+    ) -> torch.Tensor:
+        """Apply Layer-1 Engram fusion over a full sequence [B, T, C, D]."""
+        bsz, seq_len, n_streams, dim = streams.shape
+        g, n = self._compute_gated_normed(streams, emb)
+        ch = n_streams * dim
+        n_bct = n.reshape(bsz, seq_len, ch).transpose(1, 2).contiguous()
+        pad_left = (self.conv_kernel_size - 1) * self.conv_dilation
+        n_pad = torch.nn.functional.pad(n_bct, (pad_left, 0))
+        wf = self.conv1d_weight.to(device=streams.device, dtype=torch.float32)
+        if wf.ndim == 2:
+            wf = wf.unsqueeze(1)
+        bf = (
+            self.conv1d_bias.to(device=streams.device, dtype=torch.float32)
+            if self.conv1d_bias is not None
+            else None
+        )
+        conv_bct = torch.nn.functional.conv1d(
+            n_pad, wf, bias=bf, dilation=self.conv_dilation, groups=ch
+        )
+        conv = torch.nn.functional.silu(conv_bct).transpose(1, 2).reshape(bsz, seq_len, n_streams, dim)
+
+        if update_ring:
+            ring = DilatedDepthwiseConv1dRing(
+                ch,
+                kernel_size=self.conv_kernel_size,
+                dilation=self.conv_dilation,
+                batch_size=bsz,
+                device=streams.device,
+                dtype=torch.float32,
+            )
+            tail = n_pad[:, :, -ring.ring_len :]
+            ring.buffer.copy_(tail)
+            self._conv_ring = ring
+
+        return (streams.to(torch.float32) + g + conv).to(dtype=streams.dtype)
+
+    def forward_step(self, streams: torch.Tensor, emb: torch.Tensor) -> torch.Tensor:
+        """Apply stateful single-token Layer-1 Engram fusion for [B, 1, C, D] or [B, C, D]."""
+        squeezed = streams.ndim == 3
+        st_4d = streams.unsqueeze(1) if squeezed else streams
+        emb_3d = emb.unsqueeze(1) if emb.ndim == 2 else emb
+        bsz, seq_len, n_streams, dim = st_4d.shape
+        if seq_len != 1:
+            raise ValueError(f"forward_step expects T=1, got T={seq_len}")
+        ch = n_streams * dim
+        if self._conv_ring is None or self._conv_ring.buffer.shape[0] != bsz:
+            self._conv_ring = DilatedDepthwiseConv1dRing(
+                ch,
+                kernel_size=self.conv_kernel_size,
+                dilation=self.conv_dilation,
+                batch_size=bsz,
+                device=st_4d.device,
+                dtype=torch.float32,
+            )
+        g, n = self._compute_gated_normed(st_4d, emb_3d)
+        conv_flat = self._conv_ring.step(
+            n.reshape(bsz, ch),
+            self.conv1d_weight,
+            bias=self.conv1d_bias,
+            apply_silu=True,
+        )
+        conv = conv_flat.reshape(bsz, 1, n_streams, dim)
+        out = (st_4d.to(torch.float32) + g + conv).to(dtype=streams.dtype)
+        return out.squeeze(1) if squeezed else out
+

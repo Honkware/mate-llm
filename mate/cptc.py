@@ -308,3 +308,148 @@ def effective_bits_from_mse(mse: float, variance: float = 1.0) -> float:
     if mse <= 0.0:
         return float("inf")
     return -0.5 * math.log2(mse / variance)
+
+
+def cptc_effective_depth(a0: int, a1: int) -> int:
+    """Return effective trellis depth L = 16 - ctz((a0 | a1) & 0xFFFF)."""
+    combined = (int(a0) | int(a1)) & 0xFFFF
+    if combined == 0:
+        raise ValueError("a0 | a1 must be non-zero in the low 16 bits")
+    tz = (combined & -combined).bit_length() - 1
+    return 16 - tz
+
+
+def fit_empirical_cptc_lut(
+    samples: np.ndarray,
+    bits: int = 2,
+    trellis_depth: int = 12,
+    a0: int = DEFAULT_A0,
+    a1: int = DEFAULT_A1,
+) -> np.ndarray:
+    """Fit a 64-entry symmetric CPTC LUT to an empirical sample density.
+
+    Preserves the 64-byte mirror-symmetric triangular-law LUT layout (0% runtime
+    decode overhead) while adapting levels to non-Gaussian post-Hadamard or
+    bimodal matmul-aware weight distributions.
+    """
+    if not (1 <= int(bits) <= 6):
+        raise ValueError(f"bits must be in [1, 6], got {bits}")
+    if not (6 <= int(trellis_depth) <= 16):
+        raise ValueError(f"trellis_depth must be in [6, 16], got {trellis_depth}")
+
+    arr = np.asarray(samples, dtype=np.float64).reshape(-1)
+    arr = arr[np.isfinite(arr)]
+    if arr.size == 0:
+        return triangular_gaussian_lut()
+
+    rms = float(np.sqrt(np.mean(arr * arr)))
+    if rms <= 1e-12:
+        return np.zeros(HALF_TABLE_LEN, dtype=np.float32)
+
+    # Work on unit-RMS negative magnitudes so the fitted LUT is directly
+    # compatible with per-tile RMS normalization and E2M5 packing.
+    neg_sorted = np.sort(-np.abs(arr) / rms)
+    n = int(neg_sorted.size)
+
+    # Use exact state histogram under (sa0, sa1) when multipliers are unshifted odd
+    # defaults; fall back to shifted_multipliers for caller-supplied base multipliers.
+    if ((int(a0) | int(a1)) & 1) == 1:
+        sa0, sa1 = shifted_multipliers(int(trellis_depth), int(a0), int(a1))
+    else:
+        sa0, sa1 = int(a0) & 0xFFFF, int(a1) & 0xFFFF
+
+    n_states = 1 << int(trellis_depth)
+    q = np.arange(n_states, dtype=np.uint32)
+    x0 = ((q * np.uint32(sa0)) & np.uint32(0xFFFF)) >> np.uint32(16 - TAP_BITS)
+    x1 = ((q * np.uint32(sa1)) & np.uint32(0xFFFF)) >> np.uint32(16 - TAP_BITS)
+    idx = (x0 + x1).astype(np.int32)
+    counts = np.bincount(idx, minlength=FULL_TABLE_LEN).astype(np.float64)
+    # Symmetrize opposite bins so negative and positive halves share identical mass.
+    sym_counts = 0.5 * (counts + counts[::-1])
+    total = float(np.sum(sym_counts))
+    if total <= 0.0:
+        return triangular_gaussian_lut()
+
+    # Negative half bins 0..62 occupy cumulative probability in [0, 0.5 - m_63/2]
+    # on the full symmetric line, which maps to [0, 1 - m_63] on neg_sorted.
+    neg_masses = (2.0 * sym_counts[: HALF_TABLE_LEN - 1]) / total
+    lut = np.zeros(HALF_TABLE_LEN, dtype=np.float32)
+    cumsum = np.empty(n + 1, dtype=np.float64)
+    cumsum[0] = 0.0
+    np.cumsum(neg_sorted, out=cumsum[1:])
+
+    cdf_prev = 0.0
+    for i in range(HALF_TABLE_LEN - 1):
+        mass = float(neg_masses[i])
+        cdf_next = min(1.0, cdf_prev + mass)
+        if cdf_next <= cdf_prev:
+            pos = min(n - 1, max(0, int(round(cdf_prev * (n - 1)))))
+            lut[i] = np.float32(neg_sorted[pos])
+            continue
+        f_lo = cdf_prev * n
+        f_hi = cdf_next * n
+        i_lo = int(math.floor(f_lo))
+        i_hi = int(math.floor(f_hi))
+        i_lo = min(max(i_lo, 0), n - 1)
+        i_hi = min(max(i_hi, 0), n - 1)
+        if i_lo == i_hi:
+            mean_val = float(neg_sorted[i_lo])
+        else:
+            # Exact piecewise-constant integral over empirical order statistics.
+            area = (1.0 - (f_lo - i_lo)) * float(neg_sorted[i_lo])
+            if i_hi > i_lo + 1:
+                area += float(cumsum[i_hi] - cumsum[i_lo + 1])
+            frac_hi = f_hi - i_hi
+            if frac_hi > 0.0:
+                area += frac_hi * float(neg_sorted[i_hi])
+            mean_val = area / (f_hi - f_lo)
+        lut[i] = np.float32(min(0.0, mean_val))
+        cdf_prev = cdf_next
+
+    lut[HALF_TABLE_LEN - 1] = np.float32(0.0)
+    return lut
+
+
+@functools.lru_cache(maxsize=64)
+def _make_tqir_int4_codebook_cached(
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+) -> CPTCCodebook:
+    if not (1 <= bits <= 6):
+        raise ValueError(f"bits must be in [1, 6], got {bits}")
+    sa0, sa1 = shifted_multipliers(trellis_depth, a0, a1)
+    lut_raw = triangular_gaussian_lut()
+    max_abs = float(np.max(np.abs(lut_raw)))
+    step = max_abs / 7.0 if max_abs > 0.0 else 1.0
+    # TQIR Table VI FP-encoded INT4 grid: exact integers in [-7, 0] (symmetric [-7..7]).
+    lut_i8 = np.clip(np.rint(lut_raw / step), -7, 0).astype(np.int8)
+    lut_i8[HALF_TABLE_LEN - 1] = np.int8(0)
+    lut_f32 = lut_i8.astype(np.float32)
+    lut_e2m5 = encode_e2m5_unsigned(-lut_f32)
+
+    lut_f32.setflags(write=False)
+    lut_i8.setflags(write=False)
+    lut_e2m5.setflags(write=False)
+    return CPTCCodebook(
+        bits=bits,
+        trellis_depth=trellis_depth,
+        a0=sa0,
+        a1=sa1,
+        lut_f32=lut_f32,
+        lut_i8=lut_i8,
+        lut_e2m5=lut_e2m5,
+        i8_scale=1.0,
+    )
+
+
+def make_tqir_int4_codebook(
+    bits: int = 3,
+    trellis_depth: int = 12,
+    a0: int = DEFAULT_A0,
+    a1: int = DEFAULT_A1,
+) -> CPTCCodebook:
+    """Construct TQIR Table VI FP-encoded INT4 codebook on the exact [-7..7] integer grid."""
+    return _make_tqir_int4_codebook_cached(int(bits), int(trellis_depth), int(a0), int(a1))
+

@@ -319,12 +319,14 @@ def is_hybrid_supported_model(model: Any) -> bool:
         for k in (
             "qwen3_5",
             "qwen3_8",
+            "qwen4_exp",
             "flash_next",
             "gemma4",
             "inkling",
             "ouro",
             "huginn",
             "hy4",
+            "hy_v4",
             "deepseek",
         )
     ):
@@ -348,6 +350,285 @@ def is_hybrid_supported_model(model: Any) -> bool:
             "moe",
         )
     )
+
+
+# Exact Frontier MoE Building Blocks (Qwen3.8-Flash-Next & Hy4-Flash)
+
+
+def apply_gdn_output_gate(
+    out: torch.Tensor,
+    norm_weight: torch.Tensor,
+    z: torch.Tensor,
+    *,
+    norm_eps: float = 1e-6,
+    output_gate_type: str = "silu",
+) -> torch.Tensor:
+    """Apply GDN plain-*w RMSNorm and output gate ('silu' or 'sigmoid').
+
+    Preserves plain * w on linear_attn.norm.weight (never 1+w) even on qwen4_exp
+    where all other RMSNorms use zero-centered (1+w).
+    """
+    out_f = out.to(torch.float32)
+    inv_rms = torch.rsqrt((out_f * out_f).mean(dim=-1, keepdim=True) + float(norm_eps))
+    wf = norm_weight.to(device=out_f.device, dtype=torch.float32)
+    zf = z.to(device=out_f.device, dtype=torch.float32)
+    gate_kind = str(output_gate_type).strip().lower()
+    if gate_kind == "sigmoid":
+        gate = torch.sigmoid(zf)
+    elif gate_kind == "silu":
+        gate = F.silu(zf)
+    else:
+        raise ValueError(f"unsupported GDN output_gate_type: {output_gate_type!r}")
+    return out_f * inv_rms * wf * gate
+
+
+def qwen4_gated_residual_read(
+    streams: torch.Tensor,
+    hc_norm_weight: torch.Tensor,
+    input_mix_weight_down: torch.Tensor,
+    input_mix_weight_up: torch.Tensor,
+    block_inject_weight: torch.Tensor | None = None,
+    *,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Exact Qwen3.8-Flash-Next GatedResidual read: 4xD (1+w) RMSNorm -> W_down -> sigmoid(W_up) -> mean.
+
+    Computes 4 independent per-stream zero-centered (1+w) RMSNorms over D, low-rank
+    bottleneck lo = silu((W_down @ xn_flat) / C), elementwise gate = sigmoid(W_up @ lo),
+    collapsed input mixed = (1/C) * sum_c(gate[c] * xn[c]), and optional scalar injection
+    weights w_inj = 2 * sigmoid((W_inj @ xn_flat) / C).
+    """
+    if streams.ndim < 2:
+        raise ValueError(f"streams must have shape [..., C, D], got {tuple(streams.shape)}")
+    num_streams = int(streams.shape[-2])
+    hidden = int(streams.shape[-1])
+    prefix = streams.shape[:-2]
+
+    sf = streams.to(torch.float32)
+    inv_rms = torch.rsqrt((sf * sf).mean(dim=-1, keepdim=True) + float(eps))
+    nw = hc_norm_weight.to(device=sf.device, dtype=torch.float32).view(
+        *([1] * len(prefix)), num_streams, hidden
+    )
+    xn = sf * inv_rms * (1.0 + nw)
+    xn_flat = xn.reshape(*prefix, num_streams * hidden)
+
+    w_down = input_mix_weight_down.to(device=sf.device, dtype=torch.float32)
+    w_up = input_mix_weight_up.to(device=sf.device, dtype=torch.float32)
+    lo = F.silu(F.linear(xn_flat, w_down) / float(num_streams))
+    gate = torch.sigmoid(F.linear(lo, w_up)).reshape(*prefix, num_streams, hidden)
+    mixed = (gate * xn).mean(dim=-2)
+
+    w_inj: torch.Tensor | None = None
+    if block_inject_weight is not None:
+        w_b = block_inject_weight.to(device=sf.device, dtype=torch.float32)
+        w_inj = 2.0 * torch.sigmoid(F.linear(xn_flat, w_b) / float(num_streams))
+    return mixed.to(dtype=streams.dtype), w_inj
+
+
+def qwen4_gated_residual_scatter(
+    streams: torch.Tensor,
+    sublayer_out: torch.Tensor,
+    w_inj: torch.Tensor,
+) -> torch.Tensor:
+    """Identity residual scatter for Qwen3.8-Flash-Next GatedResidual (no 4x4 M_res matrix)."""
+    sf = streams.to(torch.float32)
+    yf = sublayer_out.to(device=sf.device, dtype=torch.float32).unsqueeze(-2)
+    wf = w_inj.to(device=sf.device, dtype=torch.float32).unsqueeze(-1)
+    return (sf + yf * wf).to(dtype=streams.dtype)
+
+
+def qwen4_gated_residual_final_mix(
+    streams: torch.Tensor,
+    hc_norm_weight: torch.Tensor,
+    input_mix_weight_down: torch.Tensor,
+    input_mix_weight_up: torch.Tensor,
+    *,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Final hyper_connection_mixer for Qwen3.8-Flash-Next (feeds lm_head directly, no model.norm)."""
+    mixed, _ = qwen4_gated_residual_read(
+        streams,
+        hc_norm_weight,
+        input_mix_weight_down,
+        input_mix_weight_up,
+        block_inject_weight=None,
+        eps=eps,
+    )
+    return mixed
+
+
+def hy4_rmsnorm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Exact HYV4FlashRMSNorm: FP32 normalize -> cast to input dtype -> plain * weight."""
+    xf = x.to(torch.float32)
+    inv_rms = torch.rsqrt((xf * xf).mean(dim=-1, keepdim=True) + float(eps))
+    normed = (xf * inv_rms).to(dtype=x.dtype)
+    return normed * weight.to(device=x.device, dtype=x.dtype)
+
+
+def hy4_ihc_read(
+    streams: torch.Tensor,
+    hc_fn: torch.Tensor,
+    hc_base: torch.Tensor,
+    hc_scale: torch.Tensor,
+    *,
+    norm_eps: float = 1e-6,
+    hc_eps: float = 0.0,
+    hc_magnitude: float = 2.0,
+    out_dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact Hy4-Flash FP32 iHC read (unweighted RMSNorm -> sigmoid pre/post, no Sinkhorn)."""
+    if streams.ndim < 2:
+        raise ValueError(f"streams must have shape [..., C, D], got {tuple(streams.shape)}")
+    num_streams = int(streams.shape[-2])
+    hidden = int(streams.shape[-1])
+    prefix = streams.shape[:-2]
+
+    sf = streams.to(torch.float32)
+    x_flat = sf.reshape(*prefix, num_streams * hidden)
+    x_norm = x_flat * torch.rsqrt((x_flat * x_flat).mean(dim=-1, keepdim=True) + float(norm_eps))
+
+    fn_f = hc_fn.to(device=sf.device, dtype=torch.float32)
+    base_f = hc_base.to(device=sf.device, dtype=torch.float32).reshape(-1)
+    scale_f = hc_scale.to(device=sf.device, dtype=torch.float32).reshape(-1)
+    logits = F.linear(x_norm, fn_f)
+    pre_logits = logits[..., :num_streams] * scale_f[0] + base_f[:num_streams]
+    post_logits = logits[..., num_streams:] * scale_f[1] + base_f[num_streams:]
+
+    pre_w = torch.sigmoid(pre_logits) + float(hc_eps)
+    post_w = torch.sigmoid(post_logits) * float(hc_magnitude)
+    collapsed = (pre_w.unsqueeze(-1) * sf).sum(dim=-2)
+    dst_dtype = streams.dtype if out_dtype is None else out_dtype
+    return collapsed.to(dtype=dst_dtype), post_w
+
+
+def hy4_ihc_expand(
+    streams: torch.Tensor,
+    sublayer_out: torch.Tensor,
+    post_w: torch.Tensor,
+) -> torch.Tensor:
+    """Exact Hy4-Flash FP32 identity residual expand (streams unchanged, no 4x4 matrix)."""
+    sf = streams.to(torch.float32)
+    yf = sublayer_out.to(device=sf.device, dtype=torch.float32).unsqueeze(-2)
+    pw = post_w.to(device=sf.device, dtype=torch.float32).unsqueeze(-1)
+    return sf + pw * yf
+
+
+def hy4_hyper_head(
+    streams: torch.Tensor,
+    head_weight: torch.Tensor,
+    *,
+    head_base: torch.Tensor | None = None,
+    head_scale: torch.Tensor | float | None = None,
+    norm_eps: float = 1e-6,
+    final_norm_weight: torch.Tensor | None = None,
+    final_norm_eps: float = 1e-6,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """HYV4FlashHyperHead: FP32 4-stream collapse followed by optional plain final model.norm."""
+    if streams.ndim < 2:
+        raise ValueError(f"streams must have shape [..., C, D], got {tuple(streams.shape)}")
+    num_streams = int(streams.shape[-2])
+    hidden = int(streams.shape[-1])
+    prefix = streams.shape[:-2]
+
+    sf = streams.to(torch.float32)
+    wf = head_weight.to(device=sf.device, dtype=torch.float32)
+    if wf.ndim == 1:
+        w = wf.view(*([1] * len(prefix)), num_streams, 1)
+        collapsed = (w * sf).sum(dim=-2)
+    elif wf.ndim == 2:
+        x_flat = sf.reshape(*prefix, num_streams * hidden)
+        x_norm = x_flat * torch.rsqrt((x_flat * x_flat).mean(dim=-1, keepdim=True) + float(norm_eps))
+        logits = F.linear(x_norm, wf)
+        if head_scale is not None:
+            sc = (
+                head_scale.to(device=sf.device, dtype=torch.float32)
+                if isinstance(head_scale, torch.Tensor)
+                else float(head_scale)
+            )
+            logits = logits * sc
+        if head_base is not None:
+            logits = logits + head_base.to(device=sf.device, dtype=torch.float32)
+        w = torch.sigmoid(logits).unsqueeze(-1)
+        collapsed = (w * sf).sum(dim=-2)
+    else:
+        raise ValueError(f"unsupported head_weight ndim={wf.ndim}")
+
+    dst_dtype = streams.dtype if out_dtype is None else out_dtype
+    out = collapsed.to(dtype=dst_dtype)
+    if final_norm_weight is not None:
+        out = hy4_rmsnorm(out, final_norm_weight, eps=final_norm_eps)
+    return out
+
+
+def hy4_clamped_swiglu(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    *,
+    swiglu_limit: float = 0.0,
+    is_routed: bool = True,
+) -> torch.Tensor:
+    """Hy4-Flash SwiGLU: clamp routed experts only (Layer-0 dense and shared experts unclamped)."""
+    if is_routed and float(swiglu_limit) > 0.0:
+        lim = float(swiglu_limit)
+        gate = gate.clamp(max=lim)
+        up = up.clamp(min=-lim, max=lim)
+    return F.silu(gate) * up
+
+
+@dataclass
+class DFly2DrafterHooks:
+    """Hy4-Flash 5-layer DFly2 speculative drafter hooks (KV Share + Index Share).
+
+    Shares target sparse MLA KV buffers by reference (0 extra KV VRAM) and reuses
+    target compressed-indexer top-K indices (constant O(max_topk) cost to 1M ctx).
+    Bypassed during prefill.
+    """
+
+    num_layers: int = 5
+    target_sparse_layer_map: tuple[int, ...] = (0, 1, 2, 3, 4)
+    bypass_prefill: bool = True
+    max_topk: int = 2048
+
+    def __post_init__(self) -> None:
+        self._shared_kv: dict[int, Any] = {}
+        self._shared_indices: dict[int, torch.Tensor] = {}
+
+    def should_run(self, *, is_prefill: bool = False) -> bool:
+        return not (is_prefill and self.bypass_prefill)
+
+    def target_layer_for(self, drafter_layer_idx: int) -> int:
+        idx = int(drafter_layer_idx)
+        if not (0 <= idx < self.num_layers):
+            raise IndexError(f"drafter_layer_idx={idx} out of range [0, {self.num_layers})")
+        if idx < len(self.target_sparse_layer_map):
+            return int(self.target_sparse_layer_map[idx])
+        return idx
+
+    def bind_target_kv(self, target_layer_idx: int, kv_cache: Any) -> None:
+        self._shared_kv[int(target_layer_idx)] = kv_cache
+
+    def get_shared_kv(self, drafter_layer_idx: int) -> Any:
+        return self._shared_kv.get(self.target_layer_for(drafter_layer_idx))
+
+    def publish_target_indices(self, target_layer_idx: int, topk_indices: torch.Tensor) -> None:
+        if topk_indices.shape[-1] > self.max_topk:
+            topk_indices = topk_indices[..., : self.max_topk]
+        self._shared_indices[int(target_layer_idx)] = topk_indices
+
+    def get_shared_indices(self, drafter_layer_idx: int) -> torch.Tensor | None:
+        return self._shared_indices.get(self.target_layer_for(drafter_layer_idx))
+
+    def clear_indices(self) -> None:
+        self._shared_indices.clear()
+
+    def extra_kv_bytes(self) -> int:
+        return 0
 
 
 def _apply_optional_proj(
@@ -445,6 +726,7 @@ class _MoEBlockSpec:
     shared_down_proj: nn.Module | None = None
     shared_act_fn: Any = None
     shared_uses_moe_signs: bool = False
+    swiglu_limit: float = 0.0
 
 
 def _pick_slab_key(slabs: dict[str, Any], *keys: str) -> Any:
@@ -880,6 +1162,7 @@ def _extract_moe_spec(
         shared_down_proj=shared_down,
         shared_act_fn=shared_act,
         shared_uses_moe_signs=shared_uses_moe_signs,
+        swiglu_limit=float(getattr(mlp, "swiglu_limit", 0.0) or 0.0),
     )
 
 
@@ -926,6 +1209,7 @@ class _GDNLayerSpec:
     moe: _MoEBlockSpec | None = None
     pre_attn_hyper: _HyperResSpec | None = None
     post_attn_hyper: _HyperResSpec | None = None
+    output_gate_type: str = "silu"
 
 
 def _extract_scaleless_rmsnorm_eps(norm: nn.Module | None, head_dim: int, device: torch.device, dtype: torch.dtype) -> float | None:
@@ -1500,6 +1784,15 @@ class HybridFastDecodeRunner:
                     (1, self._gdn_tape_cap, la.num_v_heads), dtype=self.dtype, device=self.device
                 )
                 in_norm_p = _extract_rmsnorm_params(layer.input_layernorm)
+                raw_ogt = getattr(la, "output_gate_type", None) or getattr(cfg, "output_gate_type", None)
+                if raw_ogt is None:
+                    mtype_low = str(getattr(cfg, "model_type", "")).lower()
+                    raw_ogt = (
+                        "sigmoid"
+                        if ("qwen4_exp" in mtype_low or "flash_next" in mtype_low)
+                        else "silu"
+                    )
+                output_gate_type = str(raw_ogt).strip().lower()
                 self._specs.append(
                     _GDNLayerSpec(
                         layer_idx=idx,
@@ -1543,6 +1836,7 @@ class HybridFastDecodeRunner:
                         moe=moe_spec,
                         pre_attn_hyper=pre_h,
                         post_attn_hyper=post_h,
+                        output_gate_type=output_gate_type,
                     )
                 )
             else:
@@ -4021,6 +4315,7 @@ class HybridFastDecodeRunner:
         return (
             self._use_cuda_fusions
             and not self.gdn_state_fp8
+            and spec.output_gate_type == "silu"
             and spec.out_is_trellis
             and isinstance(spec.out_proj, TrellisLinear)
             and spec.head_k_dim == 128
@@ -4752,7 +5047,7 @@ class HybridFastDecodeRunner:
                 # 2) Causal conv1d update + SiLU + Gated DeltaNet recurrent step + RMSNormGated
                 conv_st = self._gdn_conv_states[spec.layer_idx]
                 rec_st = self._gdn_rec_states[spec.layer_idx]
-                if self.gdn_state_fp8:
+                if self.gdn_state_fp8 and spec.output_gate_type == "silu":
                     assert a_t is not None and b_t is not None
                     if use_fusions:
                         qkv_conv = cuda_ext.causal_conv1d_update(
@@ -4787,7 +5082,7 @@ class HybridFastDecodeRunner:
                         pace_clip_alpha=self.pace_clip_alpha,
                     )
                     attn_out = spec.out_proj(gdn_out.unsqueeze(1))
-                elif use_fusions:
+                elif use_fusions and spec.output_gate_type == "silu":
                     if use_fused_ab:
                         assert isinstance(spec.out_proj, TrellisLinear)
                         assert x_i8_ab is not None and x_sc_ab is not None
@@ -4927,8 +5222,13 @@ class HybridFastDecodeRunner:
                     out = (rec_f32 * q.unsqueeze(-1)).sum(dim=-2)
                     if rec_st.dtype != torch.float32:
                         rec_st.copy_(rec_f32.to(rec_st.dtype))
-                    out = out * torch.rsqrt((out * out).mean(dim=-1, keepdim=True) + spec.gdn_norm_eps)
-                    out = out * spec.gdn_norm_weight.float() * F.silu(z_lin.float().view(1, spec.num_v_heads, spec.head_v_dim))
+                    out = apply_gdn_output_gate(
+                        out,
+                        spec.gdn_norm_weight,
+                        z_lin.view(1, spec.num_v_heads, spec.head_v_dim),
+                        norm_eps=spec.gdn_norm_eps,
+                        output_gate_type=spec.output_gate_type,
+                    )
                     gdn_out = out.reshape(1, -1).to(hidden.dtype)
                     attn_out = spec.out_proj(gdn_out.unsqueeze(1))
 
@@ -6432,7 +6732,7 @@ class HybridFastDecodeRunner:
                         qkv_conv = F.silu(conv_out).transpose(1, 2)
 
                         rec_st = self._gdn_rec_states[spec.layer_idx]
-                        if self._use_cuda_fusions:
+                        if self._use_cuda_fusions and spec.output_gate_type == "silu":
                             gdn_out = cuda_ext.gdn_prefill_chunk(
                                 qkv_conv.contiguous(),
                                 z_lin.contiguous(),
@@ -6471,9 +6771,12 @@ class HybridFastDecodeRunner:
                                 delta = (v - kv_mem) * beta
                                 rec_f32.add_(k.unsqueeze(-1) * delta.unsqueeze(-2))
                                 out = (rec_f32 * q.unsqueeze(-1)).sum(dim=-2)
-                                out = out * torch.rsqrt((out * out).mean(dim=-1, keepdim=True) + spec.gdn_norm_eps)
-                                out = out * spec.gdn_norm_weight.float() * F.silu(
-                                    z_lin[:, t_i, :].float().view(1, spec.num_v_heads, spec.head_v_dim)
+                                out = apply_gdn_output_gate(
+                                    out,
+                                    spec.gdn_norm_weight,
+                                    z_lin[:, t_i, :].view(1, spec.num_v_heads, spec.head_v_dim),
+                                    norm_eps=spec.gdn_norm_eps,
+                                    output_gate_type=spec.output_gate_type,
                                 )
                                 outs.append(out.reshape(1, -1).to(hidden.dtype))
                             if rec_st.dtype != torch.float32:
