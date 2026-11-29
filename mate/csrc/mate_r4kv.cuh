@@ -2,9 +2,24 @@
 
 #include <torch/extension.h>
 #include <c10/util/Optional.h>
+#include <cstdint>
 #include <vector>
 
 namespace mate_r4kv {
+
+// 32-token interleaved SOA KV page for D=128 4-bit K/V with group-32 FP16 scales.
+// Layout keeps nibbles and scales in the same DRAM page for 128-bit streaming loads.
+struct alignas(128) R4KVPage32 {
+    static constexpr int TOKENS = 32;
+    static constexpr int BYTES_PER_TOK = 64;
+    static constexpr int SCALE_GROUPS = 4;
+
+    uint8_t k_packed[TOKENS * BYTES_PER_TOK];
+    uint16_t k_scales[TOKENS * SCALE_GROUPS];
+    uint8_t v_packed[TOKENS * BYTES_PER_TOK];
+    uint16_t v_scales[TOKENS * SCALE_GROUPS];
+};
+static_assert(sizeof(R4KVPage32) == 4608, "R4KVPage32 size must stay 4608 bytes");
 
 torch::Tensor mate_cuda_qk_norm_rope_r4_pack(
     torch::Tensor q_in,

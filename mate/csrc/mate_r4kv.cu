@@ -208,16 +208,18 @@ __device__ __forceinline__ void r4_warp_fwht_smem(
 }
 
 __device__ __forceinline__ float r4_fast_exp2f(float x) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-    const float xc = fmaxf(x, -126.0f);
+    const float xc = fminf(fmaxf(x, -126.0f), 127.0f);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    float res;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(res) : "f"(xc));
+    return res;
+#else
     const float nf = floorf(xc);
     const float f = xc - nf;
     const int n = static_cast<int>(nf);
     const float p = fmaf(fmaf(fmaf(0.07896726f, f, 0.22469316f), f, 0.69632477f), f, 0.99990029f);
     const float pow2n = __uint_as_float(static_cast<uint32_t>(n + 127) << 23);
     return pow2n * p;
-#else
-    return exp2f(x);
 #endif
 }
 
@@ -1545,6 +1547,48 @@ __device__ __forceinline__ uint2 r4_ldg_u2(const uint2* __restrict__ ptr) {
 #endif
 }
 
+// 128-bit streaming global load bypassing L1 allocation so bulk KV streaming
+// does not evict model weights or L2-persisted attention sinks.
+__device__ __forceinline__ uint4 r4_ldcs_u4(const uint4* __restrict__ ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint4 out;
+    asm("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+        : "l"(ptr));
+    return out;
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 350)
+    return __ldg(ptr);
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ uint4 r4_page32_load_k_u4(
+    const R4KVPage32* __restrict__ pages, int64_t page_idx, int tok_in_page, int vec4_idx) {
+    const uint4* base = reinterpret_cast<const uint4*>(
+        pages[page_idx].k_packed + tok_in_page * R4KVPage32::BYTES_PER_TOK);
+    return r4_ldcs_u4(base + vec4_idx);
+}
+
+__device__ __forceinline__ uint4 r4_page32_load_v_u4(
+    const R4KVPage32* __restrict__ pages, int64_t page_idx, int tok_in_page, int vec4_idx) {
+    const uint4* base = reinterpret_cast<const uint4*>(
+        pages[page_idx].v_packed + tok_in_page * R4KVPage32::BYTES_PER_TOK);
+    return r4_ldcs_u4(base + vec4_idx);
+}
+
+__device__ __forceinline__ uint4 r4_page32_load_k_scales_u4(
+    const R4KVPage32* __restrict__ pages, int64_t page_idx, int vec4_idx) {
+    const uint4* base = reinterpret_cast<const uint4*>(pages[page_idx].k_scales);
+    return r4_ldcs_u4(base + vec4_idx);
+}
+
+__device__ __forceinline__ uint4 r4_page32_load_v_scales_u4(
+    const R4KVPage32* __restrict__ pages, int64_t page_idx, int vec4_idx) {
+    const uint4* base = reinterpret_cast<const uint4*>(pages[page_idx].v_scales);
+    return r4_ldcs_u4(base + vec4_idx);
+}
+
 __device__ __forceinline__ int32_t r4_dp4a_u8s8(uint32_t a_u8, uint32_t b_s8, int32_t c) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
     int32_t out;
@@ -1962,6 +2006,145 @@ __device__ __forceinline__ void r4_online_softmax_update_h2(
     }
 }
 
+// Rescales running FP16 accumulator once per 16-token block using the block max.
+template <int N_H2>
+__device__ __forceinline__ void r4_deferred_softmax_rescale_block16(
+    float m_blk,
+    float& m_val,
+    float& l_val,
+    __half2 acc[N_H2]) {
+    if (l_val == 0.0f) {
+        m_val = m_blk;
+    } else if (m_blk > m_val) {
+        const float diff = fmaxf(m_val - m_blk, R4_EXP_CLAMP_LOG2);
+        const float alpha = r4_fast_exp2f(diff);
+        const __half2 h_alpha = __float2half2_rn(alpha);
+        #pragma unroll
+        for (int i = 0; i < N_H2; ++i) {
+            acc[i] = __hmul2(acc[i], h_alpha);
+        }
+        l_val *= alpha;
+        m_val = m_blk;
+    }
+}
+
+// Accumulates one active token after block-level rescaling (sc <= m_val).
+template <int N_H2>
+__device__ __forceinline__ void r4_deferred_softmax_accum_token_h2(
+    float sc,
+    float vs,
+    const __half2 vh[N_H2],
+    float m_val,
+    float& l_val,
+    __half2 acc[N_H2]) {
+    const float diff = sc - m_val;
+    if (diff > R4_VSKIP_LOG2) {
+        const float w_exp = r4_fast_exp2f(fmaxf(diff, R4_EXP_CLAMP_LOG2));
+        l_val += w_exp;
+        const __half2 h_wv = __float2half2_rn(w_exp * R4_PROB_SCALE * vs);
+        #pragma unroll
+        for (int i = 0; i < N_H2; ++i) {
+            acc[i] = __hfma2(h_wv, vh[i], acc[i]);
+        }
+    }
+}
+
+template <int N_H2>
+__device__ __forceinline__ void r4_deferred_softmax_overflow_guard_h2(
+    float& m_val,
+    float& l_val,
+    __half2 acc[N_H2]) {
+    if (l_val > R4_L_OVERFLOW_THRESH) {
+        const __half2 h_down = __float2half2_rn(R4_INV_PROB_SCALE);
+        #pragma unroll
+        for (int i = 0; i < N_H2; ++i) {
+            acc[i] = __hmul2(acc[i], h_down);
+        }
+        l_val *= R4_INV_PROB_SCALE;
+        m_val += 4.0f;
+    }
+}
+
+// Builds a 16-bit per-token active mask where max_g(s[g, t] - m_new[g]) > R4_VSKIP_LOG2 (-11.5 * log2(e)).
+template <int G_TILE>
+__device__ __forceinline__ uint32_t r4_ballot_vskip_mask16(
+    const float s_blk[G_TILE][16],
+    const float m_new[G_TILE],
+    int g_cnt,
+    int valid_toks,
+    int lane) {
+    bool tok_active = false;
+    if (lane < valid_toks && lane < 16) {
+        float max_diff = -1e30f;
+        #pragma unroll
+        for (int g = 0; g < G_TILE; ++g) {
+            if (g < g_cnt) {
+                max_diff = fmaxf(max_diff, s_blk[g][lane] - m_new[g]);
+            }
+        }
+        tok_active = (max_diff > R4_VSKIP_LOG2);
+    }
+    return __ballot_sync(0xFFFFFFFFu, tok_active) & 0xFFFFu;
+}
+
+// Consumes one 16-token half of an R4KVPage32 with block-deferred rescaling and per-token V-skip.
+template <int G_TILE, int V_BITS>
+__device__ __forceinline__ void r4kv_page32_decode_block16_step(
+    const R4KVPage32* __restrict__ pages,
+    int64_t page_idx,
+    int tok_base_in_page,
+    int valid_toks,
+    int g_cnt,
+    int blk16,
+    int sc_grp,
+    int lane,
+    const float s_blk[G_TILE][16],
+    float m_p[G_TILE],
+    float l_p[G_TILE],
+    __half2 acc[G_TILE][8]) {
+    if (valid_toks <= 0) return;
+    #pragma unroll
+    for (int g = 0; g < G_TILE; ++g) {
+        if (g < g_cnt) {
+            float m_blk = s_blk[g][0];
+            #pragma unroll
+            for (int t = 1; t < 16; ++t) {
+                if (t < valid_toks) {
+                    m_blk = fmaxf(m_blk, s_blk[g][t]);
+                }
+            }
+            r4_deferred_softmax_rescale_block16<8>(m_blk, m_p[g], l_p[g], acc[g]);
+        }
+    }
+
+    uint32_t v_mask = r4_ballot_vskip_mask16<G_TILE>(s_blk, m_p, g_cnt, valid_toks, lane);
+    #pragma unroll 1
+    while (v_mask != 0u) {
+        const int t = __ffs(static_cast<int>(v_mask)) - 1;
+        v_mask &= (v_mask - 1u);
+        const int tok_in_page = tok_base_in_page + t;
+        const uint4 v4 = r4_page32_load_v_u4(pages, page_idx, tok_in_page, blk16 >> 1);
+        const uint2 vw = ((blk16 & 1) == 0) ? make_uint2(v4.x, v4.y) : make_uint2(v4.z, v4.w);
+        const uint16_t vs_raw = pages[page_idx].v_scales[tok_in_page * R4KVPage32::SCALE_GROUPS + sc_grp];
+        const float vs = __half2float(*reinterpret_cast<const __half*>(&vs_raw));
+        __half2 vh[8];
+        r4_unpack_16_h2_word_perm<V_BITS>(vw, vh);
+        #pragma unroll
+        for (int g = 0; g < G_TILE; ++g) {
+            if (g < g_cnt) {
+                r4_deferred_softmax_accum_token_h2<8>(s_blk[g][t], vs, vh, m_p[g], l_p[g], acc[g]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int g = 0; g < G_TILE; ++g) {
+        if (g < g_cnt) {
+            r4_deferred_softmax_overflow_guard_h2<8>(m_p[g], l_p[g], acc[g]);
+        }
+    }
+}
+
 __device__ __forceinline__ void r4_write_partial_from_sh_acc(
     const __half* __restrict__ sh_acc,
     const float* __restrict__ sh_w,
@@ -2187,7 +2370,7 @@ __device__ __forceinline__ void r4_cta_merge_head(
 }
 
 template <int K_BITS, int V_BITS, int G_TILE, bool HAS_CARRIER = false, bool DUAL_RES_Q = false, bool Q_IN_SMEM = (G_TILE >= 5)>
-__global__ void __launch_bounds__(R4_ATTN_THREADS, (G_TILE >= 8) ? 2 : 4)
+__global__ void __launch_bounds__(R4_ATTN_THREADS, (G_TILE >= 8) ? 2 : ((G_TILE <= 4 && !HAS_CARRIER && !DUAL_RES_Q) ? 6 : 4))
 r4kv_decode_attn_kernel(
     const float* __restrict__ q_in,
     const uint8_t* __restrict__ k_packed,
@@ -2548,6 +2731,8 @@ r4kv_decode_attn_kernel(
             // 2-stage decoupled K/V pipeline (unrolled by 2: t0, t1):
             //   K(t1) load overlaps K(t0) dp4a -> conditional V(t0) load overlaps K(t1) dp4a ->
             //   conditional V(t1) + K(t2) loads overlap V(t0) lop3 + __hfma2 -> consume V(t1).
+            // Prevent nvcc sm_120 auto-unroller from truncating 64-bit KV pointer offsets.
+            #pragma unroll 1
             for (int t_base = t_start; t_base < t_end; t_base += 2 * n_toks) {
                 const int t_v0 = t0;
                 const bool active_v0 = active0;
@@ -3178,6 +3363,7 @@ r4kv_decode_attn_8e_kernel(
             }
 
             int iter_idx = 0;
+            #pragma unroll 1
             for (int t_base = t_start; t_base < t_end; t_base += N_TOKS, ++iter_idx) {
                 const int t_v = t_cur;
                 const bool active_v = active_cur;
@@ -3500,7 +3686,7 @@ r4kv_decode_attn_8e_kernel(
 // Uses non-volatile cached 128-bit uint4 (8x FP16) loads with #pragma unroll 4,
 // 1-pass register-cached m_s/l_s with r4_fast_exp2f, single SMEM reduction,
 // and 2-warp parallel D=512 FWHT epilogue.
-__global__ void __launch_bounds__(R4_ATTN_THREADS, 4)
+__global__ void __launch_bounds__(R4_ATTN_THREADS, 6)
 r4kv_merge_fwht_kernel(
     const void* __restrict__ partial_out,
     const float* __restrict__ partial_m,
@@ -3980,6 +4166,7 @@ r4kv_tree_verify_attn_kernel(
                 }
             }
 
+            #pragma unroll 1
             for (int t_base = 0; t_base < prefix_len; t_base += n_toks) {
                 const int t_v = t_cur;
                 const bool active_v = active_cur;
@@ -4486,7 +4673,7 @@ __device__ __forceinline__ int64_t r4_paged_token_slot_cached(
 }
 
 template <int K_BITS, int V_BITS, int G_TILE, bool HAS_CARRIER, bool DUAL_RES_Q>
-__global__ void __launch_bounds__(R4_ATTN_THREADS, 4)
+__global__ void __launch_bounds__(R4_ATTN_THREADS, (G_TILE <= 4 && !HAS_CARRIER && !DUAL_RES_Q) ? 6 : 4)
 r4kv_paged_decode_attn_kernel(
     const float* __restrict__ q_in,
     const uint8_t* __restrict__ k_pool_packed,
@@ -4766,6 +4953,7 @@ r4kv_paged_decode_attn_kernel(
                 }
             }
 
+            #pragma unroll 1
             for (int t_base = t_start; t_base < t_end; t_base += n_toks) {
                 const int t_v = t_cur;
                 const int64_t slot_v = slot_cur;
@@ -5314,6 +5502,7 @@ r4kv_multiq_tree_verify_kernel(
                     }
                 }
 
+                #pragma unroll 1
                 for (int t_base = t_start; t_base < t_end; t_base += n_toks) {
                     const int t_v = t_cur;
                     const int64_t slot_v = slot_cur;
@@ -5931,6 +6120,7 @@ r4kv_multiq16_tree_verify_kernel(
                     }
                 }
 
+                #pragma unroll 1
                 for (int t_base = t_start; t_base < t_end; t_base += n_toks) {
                     const int t_v = t_cur;
                     const int64_t slot_v = slot_cur;
@@ -6370,7 +6560,7 @@ r4kv_multiq16_tree_verify_kernel(
 //   sigmoid output gate, full-attn log length scaling, optional sliding window.
 // ---------------------------------------------------------------------------
 
-__global__ void __launch_bounds__(R4_ATTN_THREADS, 4)
+__global__ void __launch_bounds__(R4_ATTN_THREADS, 6)
 inkling_merge_splits_kernel(
     const void* __restrict__ partial_out,
     const float* __restrict__ partial_m,
@@ -6669,6 +6859,8 @@ inkling_decode_attn_dense_kernel(
         const bool has_rel = (q_rel_ptr != nullptr && rel_table_ptr != nullptr && d_rel > 0);
         const float inv_dim = 1.0f / static_cast<float>(dim);
 
+        // Prevent nvcc sm_120 auto-unroller from truncating 64-bit KV pointer offsets.
+        #pragma unroll 1
         for (int t_base = t_start; t_base < t_end; t_base += n_toks) {
             const int t = t_base + grp;
             const bool active = (t < t_end);
@@ -7063,6 +7255,8 @@ r4kv_inkling_decode_attn_kernel(
         const bool has_rel = (q_rel_ptr != nullptr && rel_table_ptr != nullptr && d_rel > 0);
         const float inv_dim = 1.0f / static_cast<float>(dim);
 
+        // Prevent nvcc sm_120 auto-unroller from truncating 64-bit KV pointer offsets.
+        #pragma unroll 1
         for (int t_base = t_start; t_base < t_end; t_base += n_toks) {
             const int t = t_base + grp;
             const bool active = (t < t_end);
@@ -8174,7 +8368,7 @@ torch::Tensor mate_cuda_r4kv_decode_attn_ext(
     }
     int n_g_tiles = (gqa_ratio + g_tile - 1) / g_tile;
 
-    int min_tok_per_split = (dim >= 256) ? 128 : ((eff_sm >= 100) ? 64 : 256);
+    int min_tok_per_split = (eff_sm >= 100) ? 512 : ((dim >= 256) ? 128 : 256);
 
     int num_splits = 1;
     const int cap_splits = (max_splits < 1)
@@ -8182,12 +8376,9 @@ torch::Tensor mate_cuda_r4kv_decode_attn_ext(
         : ((max_splits > R4_MAX_SPLITS_CAP) ? R4_MAX_SPLITS_CAP : static_cast<int>(max_splits));
     int64_t eff_len = (seq_len_hint > 0) ? seq_len_hint : max_seq_len;
     if (eff_len > max_seq_len) eff_len = max_seq_len;
-    const int64_t split_min_len = (eff_sm >= 100) ? 128 : 512;
+    const int64_t split_min_len = 512;
     if (cap_splits > 1 && eff_len >= split_min_len) {
         const int64_t base_blocks = b_sz * n_kv_heads * n_g_tiles;
-        if (eff_sm >= 100 && base_blocks <= 16 && (eff_len <= 2048 || dim >= 256)) {
-            min_tok_per_split = 32;
-        }
         const int64_t target_ctas = (eff_sm >= 100)
             ? (((eff_len >= 16384) || (dim >= 256 && base_blocks <= 8 && eff_len >= 4096))
                    ? (static_cast<int64_t>(eff_sm) * 4)
@@ -8195,7 +8386,10 @@ torch::Tensor mate_cuda_r4kv_decode_attn_ext(
             : ((eff_len >= 2048) ? (static_cast<int64_t>(eff_sm) * 4) : (static_cast<int64_t>(eff_sm) * 2));
         num_splits = static_cast<int>(target_ctas / base_blocks);
 
-        // Bound by min_toks_per_split (32 for Blackwell small-grid, 64 for Blackwell D<=128, 128 for D>=256).
+        // Enforce at least 512 tokens per split on Blackwell (caps d=32K splits to <= 64).
+        if (eff_sm >= 100 && min_tok_per_split < 512) {
+            min_tok_per_split = 512;
+        }
         const int max_splits_tok = static_cast<int>((eff_len + min_tok_per_split - 1) / min_tok_per_split);
         if (num_splits > max_splits_tok) num_splits = max_splits_tok;
 
@@ -8277,7 +8471,11 @@ torch::Tensor mate_cuda_r4kv_decode_attn_ext(
     } else if (env_sl != nullptr && env_sl[0] == '0') {
         single_launch_merge = 0;
     } else if (eff_sm >= 100) {
-        single_launch_merge = (num_splits > 1 && total_tiles <= R4_SPLIT_DONE_SLOTS) ? 1 : 0;
+        // Route large split counts and wider GQA tiles to the 32-CTA r4kv_merge_fwht_kernel
+        // with 128-bit uint4 loads and PDL chaining instead of the serial 8-CTA tail.
+        single_launch_merge =
+            (num_splits > 1 && num_splits <= 16 &&
+             max_g_cnt <= 2 && total_tiles <= R4_SPLIT_DONE_SLOTS) ? 1 : 0;
     } else {
         single_launch_merge =
             (num_splits > 1 && num_splits <= 16 &&
