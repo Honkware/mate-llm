@@ -5767,7 +5767,7 @@ def _load_model_and_tokenizer(
         from transformers import AutoModelForCausalLM, AutoTokenizer
     except ImportError as exc:
         raise RuntimeError(
-            "transformers is required to load Hugging Face models (install mate-quant[hf])"
+            "transformers is required to load Hugging Face models (install mate-llm[hf])"
         ) from exc
 
     target_dev = torch.device(device) if device else torch.device("cuda" if torch.cuda.is_available() else "cpu")

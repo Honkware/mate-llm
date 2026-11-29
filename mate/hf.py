@@ -806,7 +806,7 @@ def load_quantized_model(
         from transformers import AutoConfig, AutoTokenizer
     except ImportError as exc:
         raise RuntimeError(
-            "transformers is required to load MATE Hugging Face repos (install mate-quant[hf])"
+            "transformers is required to load MATE Hugging Face repos (install mate-llm[hf])"
         ) from exc
 
     local_path = Path(repo_or_dir)
@@ -822,7 +822,7 @@ def load_quantized_model(
             from huggingface_hub import snapshot_download
         except ImportError as exc:
             raise RuntimeError(
-                "huggingface_hub is required to download MATE repos (install mate-quant[hf])"
+                "huggingface_hub is required to download MATE repos (install mate-llm[hf])"
             ) from exc
         local_dir = Path(snapshot_download(repo_id=str(repo_or_dir)))
 

@@ -107,7 +107,7 @@ def _cmd_quantize(args: argparse.Namespace) -> None:
             from transformers import AutoModelForCausalLM
         except ImportError:
             print(
-                "quantize failed: transformers is required for Hugging Face models (install mate-quant[hf])",
+                "quantize failed: transformers is required for Hugging Face models (install mate-llm[hf])",
                 file=sys.stderr,
             )
             sys.exit(1)

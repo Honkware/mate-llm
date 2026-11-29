@@ -38,7 +38,7 @@ Quantize a GGUF v2/v3 file or Hugging Face model to a mate `.safetensors` checkp
 # Quantize a GGUF file directly
 mate quantize model.gguf -o model-3b.safetensors --bits 3 --routed-bits 2 --depth 10 --beam 0
 
-# Quantize a Hugging Face model ID or local directory (requires mate-quant[hf])
+# Quantize a Hugging Face model ID or local directory (requires mate-llm[hf])
 mate quantize HuggingFaceTB/SmolLM2-135M -o smollm2-3b.safetensors --bits 3 --depth 10
 
 # Inspect layer counts, bitwidth, compressed size, and metadata
