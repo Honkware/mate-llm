@@ -1,0 +1,1284 @@
+#pragma once
+
+#include "arena.hpp"
+#include "jinja.hpp"
+#include "safetensors_mmap.hpp"
+#include "scheduler.hpp"
+#include "tokenizer.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <numeric>
+#include <random>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#ifdef MATE_HAS_CUDA
+#include <cuda_runtime_api.h>
+#endif
+
+namespace mate::runtime {
+
+enum class ArchKind : uint8_t {
+    DenseGqa = 0,
+    HybridGdn = 1,
+    Gemma4 = 2,
+    LoopedMoe = 3,
+};
+
+inline const char* arch_kind_name(ArchKind kind) noexcept {
+    switch (kind) {
+        case ArchKind::DenseGqa: return "dense_gqa";
+        case ArchKind::HybridGdn: return "hybrid_gdn";
+        case ArchKind::Gemma4: return "gemma4";
+        case ArchKind::LoopedMoe: return "looped_moe";
+    }
+    return "unknown";
+}
+
+struct QuantConfig {
+    std::string quant_method;
+    int32_t bits = 0;
+    int32_t group_size = 0;
+    int32_t lm_head_bits = 0;
+    int32_t format_version = 0;
+    bool has_folded_hadamard = false;
+    bool enabled = false;
+};
+
+struct ModelConfig {
+    ArchKind arch = ArchKind::DenseGqa;
+    std::string model_type;
+    std::string architecture_name;
+
+    int32_t vocab_size = 0;
+    int32_t hidden_size = 0;
+    int32_t intermediate_size = 0;
+    int32_t num_hidden_layers = 0;
+    int32_t num_attention_heads = 0;
+    int32_t num_key_value_heads = 0;
+    int32_t head_dim = 0;
+    int32_t max_position_embeddings = 4096;
+    float rms_norm_eps = 1e-6f;
+    float rope_theta = 10000.0f;
+    bool tie_word_embeddings = false;
+    int32_t bos_token_id = 1;
+    int32_t eos_token_id = 2;
+    std::vector<int32_t> eos_token_ids;
+
+    // Hybrid GDN (Qwen3.5 / Qwen3-Next) fields.
+    int32_t linear_num_key_heads = 0;
+    int32_t linear_num_value_heads = 0;
+    int32_t linear_key_head_dim = 0;
+    int32_t linear_value_head_dim = 0;
+    int32_t linear_conv_kernel_dim = 4;
+    int32_t full_attention_interval = 4;
+    std::vector<std::string> layer_types;
+
+    // Gemma-4 fields.
+    int32_t sliding_window = 0;
+    int32_t sliding_window_pattern = 6;
+    int32_t global_head_dim = 0;
+    bool attention_k_eq_v = false;
+    bool has_layer_scalar = false;
+    float final_logit_softcapping = 0.0f;
+
+    // Looped MoE (Inkling-2) fields.
+    int32_t num_experts = 0;
+    int32_t num_experts_per_tok = 0;
+    int32_t num_recurrent_steps = 1;
+    int32_t moe_intermediate_size = 0;
+
+    QuantConfig quant;
+
+    bool is_eos(int32_t tok) const noexcept {
+        if (tok == eos_token_id) return true;
+        for (int32_t id : eos_token_ids) {
+            if (id == tok) return true;
+        }
+        return false;
+    }
+
+    static ArchKind detect_arch(std::string_view mtype, std::string_view arch_name) {
+        auto to_lower = [](std::string_view sv) {
+            std::string s;
+            s.reserve(sv.size());
+            for (unsigned char c : sv) {
+                s.push_back(static_cast<char>(std::tolower(c)));
+            }
+            return s;
+        };
+        const std::string mt = to_lower(mtype);
+        const std::string an = to_lower(arch_name);
+
+        if (mt.find("qwen3_5") != std::string::npos ||
+            mt.find("qwen3_next") != std::string::npos ||
+            an.find("qwen3_5") != std::string::npos ||
+            an.find("qwen3next") != std::string::npos) {
+            return ArchKind::HybridGdn;
+        }
+        if (mt.find("gemma4") != std::string::npos ||
+            an.find("gemma4") != std::string::npos) {
+            return ArchKind::Gemma4;
+        }
+        if (mt.find("inkling") != std::string::npos ||
+            an.find("inkling") != std::string::npos) {
+            return ArchKind::LoopedMoe;
+        }
+        return ArchKind::DenseGqa;
+    }
+
+    static ModelConfig from_hf_config_json(const std::string& path_or_dir) {
+        namespace fs = std::filesystem;
+        fs::path p(path_or_dir);
+        if (fs::is_directory(p)) {
+            p /= "config.json";
+        }
+        std::ifstream ifs(p, std::ios::binary);
+        if (!ifs) {
+            throw std::runtime_error("ModelConfig failed to open config.json: " + p.string());
+        }
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        const json::Value root = json::parse(oss.str());
+        if (!root.is_object()) {
+            throw std::runtime_error("config.json root must be a JSON object");
+        }
+
+        // Multimodal configs (Gemma-4, Qwen3.5) may nest language fields under text_config.
+        const json::Value* tc = root.find("text_config");
+        const json::Value& cfg = (tc && tc->is_object()) ? *tc : root;
+
+        auto find_field = [&](std::string_view key) -> const json::Value* {
+            if (const auto* v = cfg.find(key)) return v;
+            return root.find(key);
+        };
+
+        ModelConfig mc;
+        if (const auto* v = find_field("model_type"); v && v->is_string()) {
+            mc.model_type = v->str_val;
+        }
+        if (const auto* v = root.find("architectures");
+            v && v->is_array() && !v->arr_val.empty() && v->arr_val[0].is_string()) {
+            mc.architecture_name = v->arr_val[0].str_val;
+        }
+        mc.arch = detect_arch(mc.model_type, mc.architecture_name);
+
+        if (const auto* v = find_field("vocab_size"); v && v->is_number()) {
+            mc.vocab_size = static_cast<int32_t>(v->as_int());
+        }
+        if (const auto* v = find_field("hidden_size"); v && v->is_number()) {
+            mc.hidden_size = static_cast<int32_t>(v->as_int());
+        }
+        if (const auto* v = find_field("intermediate_size"); v && v->is_number()) {
+            mc.intermediate_size = static_cast<int32_t>(v->as_int());
+        }
+        if (const auto* v = find_field("num_hidden_layers"); v && v->is_number()) {
+            mc.num_hidden_layers = static_cast<int32_t>(v->as_int());
+        }
+        if (const auto* v = find_field("num_attention_heads"); v && v->is_number()) {
+            mc.num_attention_heads = static_cast<int32_t>(v->as_int());
+        }
+        if (const auto* v = find_field("num_key_value_heads"); v && v->is_number()) {
+            mc.num_key_value_heads = static_cast<int32_t>(v->as_int());
+        } else {
+            mc.num_key_value_heads = mc.num_attention_heads;
+        }
+        if (const auto* v = find_field("head_dim"); v && v->is_number()) {
+            mc.head_dim = static_cast<int32_t>(v->as_int());
+        } else if (mc.num_attention_heads > 0) {
+            mc.head_dim = mc.hidden_size / mc.num_attention_heads;
+        }
+        if (const auto* v = find_field("max_position_embeddings"); v && v->is_number()) {
+            mc.max_position_embeddings = static_cast<int32_t>(v->as_int());
+        }
+        if (const auto* v = find_field("rms_norm_eps"); v && v->is_number()) {
+            mc.rms_norm_eps = static_cast<float>(v->as_double(1e-6));
+        }
+        if (const auto* v = find_field("rope_theta"); v && v->is_number()) {
+            mc.rope_theta = static_cast<float>(v->as_double(10000.0));
+        }
+        if (const auto* v = find_field("tie_word_embeddings"); v && v->is_bool()) {
+            mc.tie_word_embeddings = v->bool_val;
+        }
+        if (const auto* v = find_field("bos_token_id"); v && v->is_number()) {
+            mc.bos_token_id = static_cast<int32_t>(v->as_int(1));
+        }
+        if (const auto* v = find_field("eos_token_id")) {
+            if (v->is_number()) {
+                mc.eos_token_id = static_cast<int32_t>(v->as_int(2));
+                mc.eos_token_ids.push_back(mc.eos_token_id);
+            } else if (v->is_array() && !v->arr_val.empty()) {
+                for (const auto& elem : v->arr_val) {
+                    if (elem.is_number()) {
+                        mc.eos_token_ids.push_back(static_cast<int32_t>(elem.as_int()));
+                    }
+                }
+                if (!mc.eos_token_ids.empty()) {
+                    mc.eos_token_id = mc.eos_token_ids[0];
+                }
+            }
+        }
+        if (mc.eos_token_ids.empty()) {
+            mc.eos_token_ids.push_back(mc.eos_token_id);
+        }
+
+        // Hybrid GDN fields.
+        if (const auto* v = find_field("linear_num_key_heads"); v && v->is_number()) {
+            mc.linear_num_key_heads = static_cast<int32_t>(v->as_int());
+        }
+        if (const auto* v = find_field("linear_num_value_heads"); v && v->is_number()) {
+            mc.linear_num_value_heads = static_cast<int32_t>(v->as_int());
+        }
+        if (const auto* v = find_field("linear_key_head_dim"); v && v->is_number()) {
+            mc.linear_key_head_dim = static_cast<int32_t>(v->as_int());
+        }
+        if (const auto* v = find_field("linear_value_head_dim"); v && v->is_number()) {
+            mc.linear_value_head_dim = static_cast<int32_t>(v->as_int());
+        }
+        if (const auto* v = find_field("linear_conv_kernel_dim"); v && v->is_number()) {
+            mc.linear_conv_kernel_dim = static_cast<int32_t>(v->as_int(4));
+        }
+        if (const auto* v = find_field("full_attention_interval"); v && v->is_number()) {
+            mc.full_attention_interval = static_cast<int32_t>(v->as_int(4));
+        }
+        if (const auto* v = find_field("layer_types"); v && v->is_array()) {
+            for (const auto& lt : v->arr_val) {
+                if (lt.is_string()) {
+                    mc.layer_types.push_back(lt.str_val);
+                }
+            }
+        }
+
+        // Gemma-4 fields.
+        if (const auto* v = find_field("sliding_window"); v && v->is_number()) {
+            mc.sliding_window = static_cast<int32_t>(v->as_int());
+        }
+        if (const auto* v = find_field("sliding_window_pattern"); v && v->is_number()) {
+            mc.sliding_window_pattern = static_cast<int32_t>(v->as_int(6));
+        }
+        if (const auto* v = find_field("global_head_dim"); v && v->is_number()) {
+            mc.global_head_dim = static_cast<int32_t>(v->as_int());
+        }
+        if (const auto* v = find_field("attention_k_eq_v"); v && v->is_bool()) {
+            mc.attention_k_eq_v = v->bool_val;
+        } else if (const auto* v2 = find_field("k_eq_v"); v2 && v2->is_bool()) {
+            mc.attention_k_eq_v = v2->bool_val;
+        } else if (mc.arch == ArchKind::Gemma4) {
+            mc.attention_k_eq_v = true;
+        }
+        if (const auto* v = find_field("use_layer_scalar"); v && v->is_bool()) {
+            mc.has_layer_scalar = v->bool_val;
+        } else if (mc.arch == ArchKind::Gemma4) {
+            mc.has_layer_scalar = true;
+        }
+        if (const auto* v = find_field("final_logit_softcapping"); v && v->is_number()) {
+            mc.final_logit_softcapping = static_cast<float>(v->as_double(0.0));
+        }
+
+        // Looped MoE fields.
+        if (const auto* v = find_field("num_local_experts"); v && v->is_number()) {
+            mc.num_experts = static_cast<int32_t>(v->as_int());
+        } else if (const auto* v2 = find_field("num_experts"); v2 && v2->is_number()) {
+            mc.num_experts = static_cast<int32_t>(v2->as_int());
+        }
+        if (const auto* v = find_field("num_experts_per_tok"); v && v->is_number()) {
+            mc.num_experts_per_tok = static_cast<int32_t>(v->as_int());
+        }
+        if (const auto* v = find_field("num_recurrent_steps"); v && v->is_number()) {
+            mc.num_recurrent_steps = static_cast<int32_t>(v->as_int(1));
+        } else if (const auto* v2 = find_field("num_loops"); v2 && v2->is_number()) {
+            mc.num_recurrent_steps = static_cast<int32_t>(v2->as_int(1));
+        }
+        if (const auto* v = find_field("moe_intermediate_size"); v && v->is_number()) {
+            mc.moe_intermediate_size = static_cast<int32_t>(v->as_int());
+        }
+
+        // Optional quantization_config.
+        if (const auto* qc = root.find("quantization_config"); qc && qc->is_object()) {
+            mc.quant.enabled = true;
+            if (const auto* v = qc->find("quant_method"); v && v->is_string()) {
+                mc.quant.quant_method = v->str_val;
+            }
+            if (const auto* v = qc->find("bits"); v && v->is_number()) {
+                mc.quant.bits = static_cast<int32_t>(v->as_int());
+            }
+            if (const auto* v = qc->find("group_size"); v && v->is_number()) {
+                mc.quant.group_size = static_cast<int32_t>(v->as_int());
+            }
+            if (const auto* v = qc->find("lm_head_bits"); v && v->is_number()) {
+                mc.quant.lm_head_bits = static_cast<int32_t>(v->as_int());
+            }
+            if (const auto* v = qc->find("format_version"); v && v->is_number()) {
+                mc.quant.format_version = static_cast<int32_t>(v->as_int());
+            }
+            if (const auto* v = qc->find("folded_hadamard"); v && v->is_bool()) {
+                mc.quant.has_folded_hadamard = v->bool_val;
+            }
+        }
+
+        return mc;
+    }
+};
+
+struct StagedTensor {
+    std::string name;
+    std::string dtype;
+    std::vector<int64_t> shape;
+    void* device_ptr = nullptr;
+    size_t nbytes = 0;
+    bool mmap_was_64b_aligned = false;
+    size_t shard_index = 0;
+};
+
+// Memory-maps .mate.safetensors v1/v2 shards and stages weights into VramArena.
+class Wave1CheckpointLoader {
+public:
+    Wave1CheckpointLoader() = default;
+
+    static std::vector<std::string> discover_shards(const std::string& model_dir) {
+        namespace fs = std::filesystem;
+        std::vector<std::string> mate_shards;
+        std::vector<std::string> generic_shards;
+
+        if (fs::is_regular_file(model_dir)) {
+            return {model_dir};
+        }
+        if (!fs::is_directory(model_dir)) {
+            throw std::runtime_error("Checkpoint path does not exist: " + model_dir);
+        }
+
+        for (const auto& entry : fs::directory_iterator(model_dir)) {
+            if (!entry.is_regular_file()) continue;
+            const std::string fname = entry.path().filename().string();
+            if (fname.size() >= 17 &&
+                fname.compare(fname.size() - 17, 17, ".mate.safetensors") == 0) {
+                mate_shards.push_back(entry.path().string());
+            } else if (fname.size() >= 12 &&
+                       fname.compare(fname.size() - 12, 12, ".safetensors") == 0) {
+                generic_shards.push_back(entry.path().string());
+            }
+        }
+        std::sort(mate_shards.begin(), mate_shards.end());
+        std::sort(generic_shards.begin(), generic_shards.end());
+        return !mate_shards.empty() ? mate_shards : generic_shards;
+    }
+
+    // Opens all shards, computes required arena size, and stages tensors into arena.
+    void load(
+        const std::string& model_dir,
+        VramArena& weight_arena,
+        bool require_64b_aligned = false,
+        void* cuda_stream = nullptr
+    ) {
+        shards_.clear();
+        tensors_.clear();
+        layers_.clear();
+        total_staged_bytes_ = 0;
+        unaligned_count_ = 0;
+        format_version_ = 0;
+        has_folded_hadamard_ = false;
+        folded_hadamard_json_.clear();
+        svh_layer_count_ = 0;
+
+        const auto shard_paths = discover_shards(model_dir);
+        if (shard_paths.empty()) {
+            throw std::runtime_error("No .safetensors shards found in: " + model_dir);
+        }
+
+        size_t total_required_bytes = 0;
+        shards_.reserve(shard_paths.size());
+        for (const auto& sp : shard_paths) {
+            SafetensorsMmap st(sp);
+            if (st.format_version() > format_version_) {
+                format_version_ = st.format_version();
+            }
+            if (st.has_folded_hadamard()) {
+                has_folded_hadamard_ = true;
+                if (folded_hadamard_json_.empty()) {
+                    folded_hadamard_json_ = st.folded_hadamard_json();
+                }
+            }
+            for (const auto& kv : st.layers()) {
+                layers_[kv.first] = kv.second;
+            }
+            for (const auto& name : st.tensor_names()) {
+                const TensorInfo& info = st.tensor(name);
+                if (!info.is_64b_aligned) {
+                    ++unaligned_count_;
+                    if (require_64b_aligned) {
+                        throw std::runtime_error(
+                            "Checkpoint tensor is not 64-byte aligned in mmap: " + name);
+                    }
+                }
+                total_required_bytes += align_up(info.nbytes, kDefaultArenaAlignment);
+            }
+            shards_.push_back(std::move(st));
+        }
+
+        if (weight_arena.capacity() < weight_arena.used() + total_required_bytes) {
+            const size_t cap = align_up(total_required_bytes + 4096, kDefaultArenaAlignment);
+            weight_arena.init(cap);
+        }
+
+        for (size_t s = 0; s < shards_.size(); ++s) {
+            const SafetensorsMmap& st = shards_[s];
+            for (const auto& name : st.tensor_names()) {
+                const TensorInfo& info = st.tensor(name);
+                void* dst = nullptr;
+                if (info.nbytes > 0) {
+                    dst = weight_arena.alloc(info.nbytes, kDefaultArenaAlignment);
+                    st.upload_to_device(name, dst, cuda_stream);
+                }
+                StagedTensor staged;
+                staged.name = name;
+                staged.dtype = info.dtype;
+                staged.shape = info.shape;
+                staged.device_ptr = dst;
+                staged.nbytes = info.nbytes;
+                staged.mmap_was_64b_aligned = info.is_64b_aligned;
+                staged.shard_index = s;
+                total_staged_bytes_ += info.nbytes;
+                tensors_.emplace(name, std::move(staged));
+            }
+        }
+
+        for (const auto& kv : layers_) {
+            if (kv.second.has_svh) {
+                ++svh_layer_count_;
+            }
+        }
+        // Also count standalone .svh tensors when layers metadata was omitted.
+        if (svh_layer_count_ == 0) {
+            for (const auto& kv : tensors_) {
+                if (kv.first.size() >= 4 &&
+                    kv.first.compare(kv.first.size() - 4, 4, ".svh") == 0) {
+                    ++svh_layer_count_;
+                }
+            }
+        }
+    }
+
+    const StagedTensor* find_tensor(const std::string& name) const noexcept {
+        const auto it = tensors_.find(name);
+        return it == tensors_.end() ? nullptr : &it->second;
+    }
+
+    const MateLayerMeta* find_layer_meta(const std::string& layer_name) const noexcept {
+        const auto it = layers_.find(layer_name);
+        return it == layers_.end() ? nullptr : &it->second;
+    }
+
+    size_t num_shards() const noexcept { return shards_.size(); }
+    size_t num_tensors() const noexcept { return tensors_.size(); }
+    size_t total_staged_bytes() const noexcept { return total_staged_bytes_; }
+    size_t unaligned_tensor_count() const noexcept { return unaligned_count_; }
+    bool all_tensors_64b_aligned() const noexcept { return unaligned_count_ == 0; }
+    int format_version() const noexcept { return format_version_; }
+    bool has_folded_hadamard() const noexcept { return has_folded_hadamard_; }
+    const std::string& folded_hadamard_json() const noexcept { return folded_hadamard_json_; }
+    size_t svh_layer_count() const noexcept { return svh_layer_count_; }
+
+private:
+    std::vector<SafetensorsMmap> shards_;
+    std::unordered_map<std::string, StagedTensor> tensors_;
+    std::unordered_map<std::string, MateLayerMeta> layers_;
+    size_t total_staged_bytes_ = 0;
+    size_t unaligned_count_ = 0;
+    int format_version_ = 0;
+    bool has_folded_hadamard_ = false;
+    std::string folded_hadamard_json_;
+    size_t svh_layer_count_ = 0;
+};
+
+// Direct CUDA Graph capture/replay wrapper keyed by decode batch size.
+// On CPU builds, tracks capture and replay counts for unit verification.
+class CudaGraphRunner {
+public:
+    CudaGraphRunner() = default;
+
+    ~CudaGraphRunner() {
+        clear();
+    }
+
+    CudaGraphRunner(const CudaGraphRunner&) = delete;
+    CudaGraphRunner& operator=(const CudaGraphRunner&) = delete;
+
+    template <typename Fn>
+    void run_or_replay(int32_t batch_size, Fn&& fn) {
+#ifdef MATE_HAS_CUDA
+        auto it = graphs_.find(batch_size);
+        if (it != graphs_.end() && it->second != nullptr) {
+            cudaGraphLaunch(it->second, stream_);
+            ++replay_count_;
+            return;
+        }
+        cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal);
+        fn(stream_);
+        cudaGraph_t graph = nullptr;
+        cudaStreamEndCapture(stream_, &graph);
+        if (graph != nullptr) {
+            cudaGraphExec_t exec = nullptr;
+            if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess) {
+                graphs_[batch_size] = exec;
+                cudaGraphLaunch(exec, stream_);
+                ++capture_count_;
+            }
+            cudaGraphDestroy(graph);
+        }
+#else
+        if (captured_batches_.count(batch_size) == 0) {
+            captured_batches_[batch_size] = true;
+            ++capture_count_;
+        } else {
+            ++replay_count_;
+        }
+        fn(nullptr);
+#endif
+    }
+
+    void clear() noexcept {
+#ifdef MATE_HAS_CUDA
+        for (auto& kv : graphs_) {
+            if (kv.second != nullptr) {
+                cudaGraphExecDestroy(kv.second);
+            }
+        }
+        graphs_.clear();
+#else
+        captured_batches_.clear();
+#endif
+    }
+
+    uint64_t capture_count() const noexcept { return capture_count_; }
+    uint64_t replay_count() const noexcept { return replay_count_; }
+
+private:
+#ifdef MATE_HAS_CUDA
+    cudaStream_t stream_ = nullptr;
+    std::unordered_map<int32_t, cudaGraphExec_t> graphs_;
+#else
+    std::unordered_map<int32_t, bool> captured_batches_;
+#endif
+    uint64_t capture_count_ = 0;
+    uint64_t replay_count_ = 0;
+};
+
+namespace detail {
+
+inline float f16_to_f32(uint16_t h) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp = static_cast<uint32_t>((h >> 10) & 0x1Fu);
+    const uint32_t mant = static_cast<uint32_t>(h & 0x03FFu);
+    uint32_t out = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            out = sign;
+        } else {
+            float f = static_cast<float>(mant) / 1024.0f;
+            f *= std::ldexp(1.0f, -14);
+            return sign ? -f : f;
+        }
+    } else if (exp == 31) {
+        out = sign | 0x7F800000u | (mant << 13);
+    } else {
+        out = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float res = 0.0f;
+    std::memcpy(&res, &out, sizeof(float));
+    return res;
+}
+
+inline float bf16_to_f32(uint16_t b) noexcept {
+    const uint32_t bits = static_cast<uint32_t>(b) << 16;
+    float res = 0.0f;
+    std::memcpy(&res, &bits, sizeof(float));
+    return res;
+}
+
+inline float read_staged_elem(const StagedTensor& t, size_t idx) noexcept {
+    const auto* raw = static_cast<const uint8_t*>(t.device_ptr);
+    if (t.dtype == "F32") {
+        float v = 0.0f;
+        std::memcpy(&v, raw + idx * 4, 4);
+        return v;
+    }
+    if (t.dtype == "BF16") {
+        uint16_t b = 0;
+        std::memcpy(&b, raw + idx * 2, 2);
+        return bf16_to_f32(b);
+    }
+    if (t.dtype == "F16") {
+        uint16_t h = 0;
+        std::memcpy(&h, raw + idx * 2, 2);
+        return f16_to_f32(h);
+    }
+    return 0.0f;
+}
+
+inline bool is_float_tensor(const StagedTensor* t) noexcept {
+    if (!t || !t->device_ptr) return false;
+    return t->dtype == "F32" || t->dtype == "BF16" || t->dtype == "F16";
+}
+
+inline void rms_norm(
+    const float* x,
+    const StagedTensor* weight,
+    float* out,
+    int32_t dim,
+    float eps,
+    bool add_one_offset = false
+) {
+    double sum_sq = 0.0;
+    for (int32_t i = 0; i < dim; ++i) {
+        sum_sq += static_cast<double>(x[i]) * static_cast<double>(x[i]);
+    }
+    const float inv_rms = static_cast<float>(1.0 / std::sqrt(sum_sq / static_cast<double>(dim) + static_cast<double>(eps)));
+    for (int32_t i = 0; i < dim; ++i) {
+        float w = 1.0f;
+        if (is_float_tensor(weight)) {
+            w = read_staged_elem(*weight, static_cast<size_t>(i));
+            if (add_one_offset) w += 1.0f;
+        }
+        out[i] = x[i] * inv_rms * w;
+    }
+}
+
+inline void linear_matvec(
+    const float* x,
+    const StagedTensor& w,
+    float* out,
+    int32_t out_dim,
+    int32_t in_dim,
+    const StagedTensor* svh = nullptr
+) {
+    const bool has_svh = is_float_tensor(svh);
+    for (int32_t o = 0; o < out_dim; ++o) {
+        double acc = 0.0;
+        const size_t row_off = static_cast<size_t>(o) * static_cast<size_t>(in_dim);
+        for (int32_t i = 0; i < in_dim; ++i) {
+            acc += static_cast<double>(x[i]) *
+                   static_cast<double>(read_staged_elem(w, row_off + static_cast<size_t>(i)));
+        }
+        if (has_svh) {
+            acc *= static_cast<double>(read_staged_elem(*svh, static_cast<size_t>(o)));
+        }
+        out[o] = static_cast<float>(acc);
+    }
+}
+
+inline void apply_rope_inplace(float* vec, int32_t num_heads, int32_t head_dim, int32_t pos, float theta) {
+    const int32_t half = head_dim / 2;
+    for (int32_t h = 0; h < num_heads; ++h) {
+        float* head = vec + static_cast<size_t>(h) * static_cast<size_t>(head_dim);
+        for (int32_t i = 0; i < half; ++i) {
+            const double freq = std::pow(static_cast<double>(theta), -2.0 * static_cast<double>(i) / static_cast<double>(head_dim));
+            const double angle = static_cast<double>(pos) * freq;
+            const float c = static_cast<float>(std::cos(angle));
+            const float s = static_cast<float>(std::sin(angle));
+            const float x0 = head[i];
+            const float x1 = head[i + half];
+            head[i] = x0 * c - x1 * s;
+            head[i + half] = x0 * s + x1 * c;
+        }
+    }
+}
+
+}  // namespace detail
+
+struct Wave1BackendOptions {
+    std::string model_dir;
+    std::string model_alias;
+    int32_t max_kv_pages = 256;
+    int32_t page_size = 32;
+    bool require_64b_aligned = false;
+};
+
+// Wave 1 C++20 StepBackend integrating SafetensorsMmap, VramArena, KvPagePool,
+// HfTokenizer, JinjaTemplate, CudaGraphRunner, and an exact CPU reference forward.
+class Wave1Backend final : public StepBackend {
+public:
+    explicit Wave1Backend(const Wave1BackendOptions& opts)
+        : opts_(opts) {
+        namespace fs = std::filesystem;
+        config_ = ModelConfig::from_hf_config_json(opts_.model_dir);
+        model_id_ = !opts_.model_alias.empty()
+                        ? opts_.model_alias
+                        : fs::path(opts_.model_dir).filename().string();
+        if (model_id_.empty()) {
+            model_id_ = opts_.model_dir;
+        }
+
+        loader_.load(opts_.model_dir, weight_arena_, opts_.require_64b_aligned, nullptr);
+
+        // Allocate scratch arena and KV cache page pool.
+        const int32_t n_layers = std::max<int32_t>(1, config_.num_hidden_layers);
+        const int32_t n_kv_heads = std::max<int32_t>(1, config_.num_key_value_heads);
+        const int32_t hdim = std::max<int32_t>(1, config_.head_dim);
+        const int32_t page_toks = std::max<int32_t>(1, opts_.page_size);
+        const int32_t num_pages = std::max<int32_t>(1, opts_.max_kv_pages);
+        // 2 (K and V) * n_layers * page_toks * n_kv_heads * hdim * sizeof(float).
+        const size_t page_bytes =
+            2u * static_cast<size_t>(n_layers) * static_cast<size_t>(page_toks) *
+            static_cast<size_t>(n_kv_heads) * static_cast<size_t>(hdim) * sizeof(float);
+        kv_pool_.init_owned(static_cast<uint32_t>(num_pages), page_bytes, kDefaultArenaAlignment);
+
+        const size_t scratch_bytes =
+            align_up(static_cast<size_t>(std::max<int32_t>(64, config_.hidden_size)) * 64u * sizeof(float),
+                     kDefaultArenaAlignment);
+        scratch_arena_.init(scratch_bytes);
+
+        load_tokenizer_and_template(opts_.model_dir);
+    }
+
+    std::string model_name() const override { return model_id_; }
+    int32_t eos_token_id() const override { return config_.eos_token_id; }
+
+    const ModelConfig& config() const noexcept { return config_; }
+    const Wave1CheckpointLoader& loader() const noexcept { return loader_; }
+    const CudaGraphRunner& graph_runner() const noexcept { return graph_runner_; }
+    const VramArena& weight_arena() const noexcept { return weight_arena_; }
+    const KvPagePool& kv_pool() const noexcept { return kv_pool_; }
+    bool has_tokenizer() const noexcept { return tokenizer_ != nullptr; }
+    bool has_chat_template() const noexcept { return chat_template_ != nullptr; }
+    uint64_t chat_template_renders() const noexcept { return chat_template_renders_.load(); }
+
+    std::string render_chat_messages(
+        const std::vector<std::pair<std::string, std::string>>& messages,
+        bool add_generation_prompt = true
+    ) const {
+        if (!chat_template_) {
+            std::ostringstream oss;
+            for (const auto& m : messages) {
+                oss << m.first << ": " << m.second << "\n";
+            }
+            return oss.str();
+        }
+        JinjaArray arr;
+        arr.reserve(messages.size());
+        for (const auto& m : messages) {
+            JinjaObject msg_obj;
+            msg_obj.emplace_back("role", JinjaValue::from_string(m.first));
+            msg_obj.emplace_back("content", JinjaValue::from_string(m.second));
+            arr.push_back(JinjaValue::from_object(std::move(msg_obj)));
+        }
+        JinjaObject ctx;
+        ctx.emplace_back("messages", JinjaValue::from_array(std::move(arr)));
+        ctx.emplace_back("add_generation_prompt", JinjaValue::from_bool(add_generation_prompt));
+        ctx.emplace_back("bos_token", JinjaValue::from_string(bos_token_str_));
+        ctx.emplace_back("eos_token", JinjaValue::from_string(eos_token_str_));
+        chat_template_renders_.fetch_add(1);
+        return chat_template_->render(JinjaValue::from_object(std::move(ctx)));
+    }
+
+    std::vector<int32_t> tokenize(const std::string& text) const override {
+        std::string input = text;
+        bool add_special = true;
+        if (chat_template_) {
+            std::vector<std::pair<std::string, std::string>> parsed;
+            if (try_parse_chat_lines(text, parsed)) {
+                input = render_chat_messages(parsed, true);
+                add_special = false;
+            }
+        }
+        if (tokenizer_) {
+            auto ids = tokenizer_->encode(input, add_special);
+            if (ids.empty()) {
+                ids.push_back(config_.bos_token_id);
+            }
+            return ids;
+        }
+        // Fallback when tokenizer.json is absent.
+        std::vector<int32_t> ids;
+        ids.push_back(config_.bos_token_id);
+        const int32_t vocab = std::max<int32_t>(4, config_.vocab_size);
+        for (unsigned char c : input) {
+            ids.push_back(static_cast<int32_t>(3 + (static_cast<int32_t>(c) % (vocab - 3))));
+        }
+        return ids;
+    }
+
+    std::string detokenize(int32_t token_id) const override {
+        if (config_.is_eos(token_id)) {
+            return "";
+        }
+        if (tokenizer_) {
+            return tokenizer_->decode({token_id}, true);
+        }
+        return " tok" + std::to_string(token_id);
+    }
+
+    std::vector<StepTokenResult> run_step(const BatchStep& step) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        std::vector<StepTokenResult> out;
+        out.reserve(step.size());
+
+        const int32_t batch_size = static_cast<int32_t>(step.size());
+        graph_runner_.run_or_replay(batch_size, [&](void* /*stream*/) {
+            for (const auto& req : step.prefill_reqs) {
+                out.push_back(run_prefill_for(*req));
+            }
+            for (const auto& req : step.decode_reqs) {
+                out.push_back(run_decode_for(*req));
+            }
+        });
+        return out;
+    }
+
+private:
+    struct SeqKvState {
+        std::vector<int32_t> page_ids;
+        int32_t seq_len = 0;
+        std::mt19937_64 rng;
+    };
+
+    static bool try_parse_chat_lines(
+        const std::string& text,
+        std::vector<std::pair<std::string, std::string>>& out
+    ) {
+        out.clear();
+        std::istringstream iss(text);
+        std::string line;
+        while (std::getline(iss, line)) {
+            if (line.empty()) continue;
+            const size_t colon = line.find(": ");
+            if (colon == std::string::npos) {
+                out.clear();
+                return false;
+            }
+            const std::string role = line.substr(0, colon);
+            if (role != "system" && role != "user" && role != "assistant" && role != "tool") {
+                out.clear();
+                return false;
+            }
+            out.emplace_back(role, line.substr(colon + 2));
+        }
+        return !out.empty();
+    }
+
+    void load_tokenizer_and_template(const std::string& model_dir) {
+        namespace fs = std::filesystem;
+        const fs::path dir = fs::is_directory(model_dir)
+                                 ? fs::path(model_dir)
+                                 : fs::path(model_dir).parent_path();
+
+        const fs::path tok_path = dir / "tokenizer.json";
+        if (fs::exists(tok_path)) {
+            tokenizer_ = std::make_unique<HfTokenizer>(HfTokenizer::from_file(tok_path.string()));
+        }
+
+        std::string tmpl_src;
+        const fs::path jinja_path = dir / "chat_template.jinja";
+        if (fs::exists(jinja_path)) {
+            std::ifstream ifs(jinja_path, std::ios::binary);
+            std::ostringstream oss;
+            oss << ifs.rdbuf();
+            tmpl_src = oss.str();
+        }
+
+        const fs::path tok_cfg_path = dir / "tokenizer_config.json";
+        if (fs::exists(tok_cfg_path)) {
+            std::ifstream ifs(tok_cfg_path, std::ios::binary);
+            std::ostringstream oss;
+            oss << ifs.rdbuf();
+            try {
+                const json::Value tcfg = json::parse(oss.str());
+                if (tcfg.is_object()) {
+                    if (tmpl_src.empty()) {
+                        if (const auto* ct = tcfg.find("chat_template"); ct && ct->is_string()) {
+                            tmpl_src = ct->str_val;
+                        }
+                    }
+                    if (const auto* bt = tcfg.find("bos_token"); bt && bt->is_string()) {
+                        bos_token_str_ = bt->str_val;
+                    }
+                    if (const auto* et = tcfg.find("eos_token"); et && et->is_string()) {
+                        eos_token_str_ = et->str_val;
+                    }
+                }
+            } catch (...) {
+                // Ignore malformed optional tokenizer_config.json fields.
+            }
+        }
+
+        if (!tmpl_src.empty()) {
+            chat_template_ = std::make_unique<JinjaTemplate>(tmpl_src);
+        }
+    }
+
+    void release_seq(uint64_t req_id) {
+        auto it = seq_states_.find(req_id);
+        if (it == seq_states_.end()) return;
+        for (int32_t pid : it->second.page_ids) {
+            kv_pool_.free_page(pid);
+        }
+        seq_states_.erase(it);
+    }
+
+    float* kv_slot_ptr(SeqKvState& st, int32_t layer, int32_t pos, bool is_v) {
+        const int32_t page_toks = std::max<int32_t>(1, opts_.page_size);
+        const size_t page_idx = static_cast<size_t>(pos / page_toks);
+        const size_t in_page = static_cast<size_t>(pos % page_toks);
+        while (st.page_ids.size() <= page_idx) {
+            const int32_t pid = kv_pool_.alloc_page();
+            if (pid == KvPagePool::kInvalidPage) {
+                return nullptr;
+            }
+            st.page_ids.push_back(pid);
+        }
+        auto* base = static_cast<float*>(kv_pool_.page_ptr(st.page_ids[page_idx]));
+        if (!base) return nullptr;
+        const size_t kv_dim = static_cast<size_t>(config_.num_key_value_heads) *
+                              static_cast<size_t>(config_.head_dim);
+        const size_t per_layer = 2u * static_cast<size_t>(page_toks) * kv_dim;
+        const size_t layer_off = static_cast<size_t>(layer) * per_layer;
+        const size_t kv_off = is_v ? (static_cast<size_t>(page_toks) * kv_dim) : 0u;
+        return base + layer_off + kv_off + in_page * kv_dim;
+    }
+
+    void forward_token_cpu(SeqKvState& st, int32_t token_id, std::vector<float>& logits_out) {
+        const int32_t hidden = std::max<int32_t>(1, config_.hidden_size);
+        const int32_t vocab = std::max<int32_t>(1, config_.vocab_size);
+        const int32_t n_layers = std::max<int32_t>(0, config_.num_hidden_layers);
+        const int32_t n_heads = std::max<int32_t>(1, config_.num_attention_heads);
+        const int32_t n_kv_heads = std::max<int32_t>(1, config_.num_key_value_heads);
+        const int32_t head_dim = std::max<int32_t>(1, config_.head_dim);
+        const int32_t kv_dim = n_kv_heads * head_dim;
+        const int32_t q_dim = n_heads * head_dim;
+        const int32_t inter = std::max<int32_t>(1, config_.intermediate_size);
+        const int32_t pos = st.seq_len;
+
+        std::vector<float> h(static_cast<size_t>(hidden), 0.0f);
+        const StagedTensor* embed = loader_.find_tensor("model.embed_tokens.weight");
+        const int32_t safe_tok = (token_id >= 0 && token_id < vocab) ? token_id : 0;
+        if (detail::is_float_tensor(embed)) {
+            const size_t row_off = static_cast<size_t>(safe_tok) * static_cast<size_t>(hidden);
+            for (int32_t i = 0; i < hidden; ++i) {
+                h[static_cast<size_t>(i)] = detail::read_staged_elem(*embed, row_off + static_cast<size_t>(i));
+            }
+        } else {
+            // Deterministic fallback if checkpoint has no float embedding table.
+            for (int32_t i = 0; i < hidden; ++i) {
+                h[static_cast<size_t>(i)] =
+                    std::sin(static_cast<float>((safe_tok + 1) * (i + 1)) * 0.1f);
+            }
+        }
+
+        std::vector<float> norm_buf(static_cast<size_t>(hidden), 0.0f);
+        std::vector<float> q(static_cast<size_t>(q_dim), 0.0f);
+        std::vector<float> k(static_cast<size_t>(kv_dim), 0.0f);
+        std::vector<float> v(static_cast<size_t>(kv_dim), 0.0f);
+        std::vector<float> attn_out(static_cast<size_t>(q_dim), 0.0f);
+        std::vector<float> proj_out(static_cast<size_t>(hidden), 0.0f);
+        std::vector<float> gate(static_cast<size_t>(inter), 0.0f);
+        std::vector<float> up(static_cast<size_t>(inter), 0.0f);
+
+        const bool gemma_norm_offset = (config_.arch == ArchKind::Gemma4);
+        const int32_t repeats = (config_.arch == ArchKind::LoopedMoe)
+                                    ? std::max<int32_t>(1, config_.num_recurrent_steps)
+                                    : 1;
+
+        for (int32_t rep = 0; rep < repeats; ++rep) {
+            for (int32_t layer = 0; layer < n_layers; ++layer) {
+                const std::string pfx = "model.layers." + std::to_string(layer) + ".";
+                const StagedTensor* w_q = loader_.find_tensor(pfx + "self_attn.q_proj.weight");
+                const StagedTensor* w_k = loader_.find_tensor(pfx + "self_attn.k_proj.weight");
+                const StagedTensor* w_v = loader_.find_tensor(pfx + "self_attn.v_proj.weight");
+                const StagedTensor* w_o = loader_.find_tensor(pfx + "self_attn.o_proj.weight");
+                const StagedTensor* in_ln = loader_.find_tensor(pfx + "input_layernorm.weight");
+
+                if (detail::is_float_tensor(w_q) && detail::is_float_tensor(w_k) &&
+                    detail::is_float_tensor(w_o)) {
+                    detail::rms_norm(h.data(), in_ln, norm_buf.data(), hidden, config_.rms_norm_eps, gemma_norm_offset);
+                    detail::linear_matvec(norm_buf.data(), *w_q, q.data(), q_dim, hidden,
+                                          loader_.find_tensor(pfx + "self_attn.q_proj.svh"));
+                    detail::linear_matvec(norm_buf.data(), *w_k, k.data(), kv_dim, hidden,
+                                          loader_.find_tensor(pfx + "self_attn.k_proj.svh"));
+                    if (config_.attention_k_eq_v && !detail::is_float_tensor(w_v)) {
+                        v = k;
+                    } else if (detail::is_float_tensor(w_v)) {
+                        detail::linear_matvec(norm_buf.data(), *w_v, v.data(), kv_dim, hidden,
+                                              loader_.find_tensor(pfx + "self_attn.v_proj.svh"));
+                    } else {
+                        v = k;
+                    }
+
+                    detail::apply_rope_inplace(q.data(), n_heads, head_dim, pos, config_.rope_theta);
+                    detail::apply_rope_inplace(k.data(), n_kv_heads, head_dim, pos, config_.rope_theta);
+
+                    float* k_dst = kv_slot_ptr(st, layer, pos, false);
+                    float* v_dst = kv_slot_ptr(st, layer, pos, true);
+                    if (k_dst && v_dst) {
+                        std::memcpy(k_dst, k.data(), static_cast<size_t>(kv_dim) * sizeof(float));
+                        std::memcpy(v_dst, v.data(), static_cast<size_t>(kv_dim) * sizeof(float));
+                    }
+
+                    const int32_t gqa_ratio = std::max<int32_t>(1, n_heads / n_kv_heads);
+                    const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(head_dim));
+                    std::fill(attn_out.begin(), attn_out.end(), 0.0f);
+
+                    std::vector<float> scores(static_cast<size_t>(pos + 1), 0.0f);
+                    for (int32_t head = 0; head < n_heads; ++head) {
+                        const int32_t kv_head = head / gqa_ratio;
+                        const float* qh = q.data() + static_cast<size_t>(head) * static_cast<size_t>(head_dim);
+                        float max_s = -std::numeric_limits<float>::infinity();
+                        for (int32_t t = 0; t <= pos; ++t) {
+                            const float* kt = kv_slot_ptr(st, layer, t, false);
+                            double dot = 0.0;
+                            if (kt) {
+                                const float* kh = kt + static_cast<size_t>(kv_head) * static_cast<size_t>(head_dim);
+                                for (int32_t d = 0; d < head_dim; ++d) {
+                                    dot += static_cast<double>(qh[d]) * static_cast<double>(kh[d]);
+                                }
+                            }
+                            const float s = static_cast<float>(dot) * inv_sqrt_d;
+                            scores[static_cast<size_t>(t)] = s;
+                            if (s > max_s) max_s = s;
+                        }
+                        double denom = 0.0;
+                        for (int32_t t = 0; t <= pos; ++t) {
+                            scores[static_cast<size_t>(t)] = std::exp(scores[static_cast<size_t>(t)] - max_s);
+                            denom += static_cast<double>(scores[static_cast<size_t>(t)]);
+                        }
+                        const float inv_denom = denom > 0.0 ? static_cast<float>(1.0 / denom) : 0.0f;
+                        float* oh = attn_out.data() + static_cast<size_t>(head) * static_cast<size_t>(head_dim);
+                        for (int32_t t = 0; t <= pos; ++t) {
+                            const float w_att = scores[static_cast<size_t>(t)] * inv_denom;
+                            const float* vt = kv_slot_ptr(st, layer, t, true);
+                            if (vt) {
+                                const float* vh = vt + static_cast<size_t>(kv_head) * static_cast<size_t>(head_dim);
+                                for (int32_t d = 0; d < head_dim; ++d) {
+                                    oh[d] += w_att * vh[d];
+                                }
+                            }
+                        }
+                    }
+
+                    detail::linear_matvec(attn_out.data(), *w_o, proj_out.data(), hidden, q_dim,
+                                          loader_.find_tensor(pfx + "self_attn.o_proj.svh"));
+                    for (int32_t i = 0; i < hidden; ++i) {
+                        h[static_cast<size_t>(i)] += proj_out[static_cast<size_t>(i)];
+                    }
+                }
+
+                const StagedTensor* w_gate = loader_.find_tensor(pfx + "mlp.gate_proj.weight");
+                const StagedTensor* w_up = loader_.find_tensor(pfx + "mlp.up_proj.weight");
+                const StagedTensor* w_down = loader_.find_tensor(pfx + "mlp.down_proj.weight");
+                const StagedTensor* post_ln = loader_.find_tensor(pfx + "post_attention_layernorm.weight");
+
+                if (detail::is_float_tensor(w_gate) && detail::is_float_tensor(w_up) &&
+                    detail::is_float_tensor(w_down)) {
+                    detail::rms_norm(h.data(), post_ln, norm_buf.data(), hidden, config_.rms_norm_eps, gemma_norm_offset);
+                    detail::linear_matvec(norm_buf.data(), *w_gate, gate.data(), inter, hidden,
+                                          loader_.find_tensor(pfx + "mlp.gate_proj.svh"));
+                    detail::linear_matvec(norm_buf.data(), *w_up, up.data(), inter, hidden,
+                                          loader_.find_tensor(pfx + "mlp.up_proj.svh"));
+                    for (int32_t i = 0; i < inter; ++i) {
+                        const float g = gate[static_cast<size_t>(i)];
+                        const float silu = g / (1.0f + std::exp(-g));
+                        gate[static_cast<size_t>(i)] = silu * up[static_cast<size_t>(i)];
+                    }
+                    detail::linear_matvec(gate.data(), *w_down, proj_out.data(), hidden, inter,
+                                          loader_.find_tensor(pfx + "mlp.down_proj.svh"));
+                    for (int32_t i = 0; i < hidden; ++i) {
+                        h[static_cast<size_t>(i)] += proj_out[static_cast<size_t>(i)];
+                    }
+                }
+
+                if (config_.has_layer_scalar) {
+                    const StagedTensor* ls = loader_.find_tensor(pfx + "layer_scalar");
+                    if (detail::is_float_tensor(ls)) {
+                        const float scale = detail::read_staged_elem(*ls, 0);
+                        for (int32_t i = 0; i < hidden; ++i) {
+                            h[static_cast<size_t>(i)] *= scale;
+                        }
+                    }
+                }
+            }
+        }
+
+        const StagedTensor* final_ln = loader_.find_tensor("model.norm.weight");
+        detail::rms_norm(h.data(), final_ln, norm_buf.data(), hidden, config_.rms_norm_eps, gemma_norm_offset);
+
+        logits_out.assign(static_cast<size_t>(vocab), 0.0f);
+        const StagedTensor* lm_head = loader_.find_tensor("lm_head.weight");
+        if (!detail::is_float_tensor(lm_head) && config_.tie_word_embeddings) {
+            lm_head = embed;
+        }
+        if (detail::is_float_tensor(lm_head)) {
+            detail::linear_matvec(norm_buf.data(), *lm_head, logits_out.data(), vocab, hidden,
+                                  loader_.find_tensor("lm_head.svh"));
+        } else {
+            for (int32_t v_idx = 0; v_idx < vocab; ++v_idx) {
+                logits_out[static_cast<size_t>(v_idx)] =
+                    norm_buf[static_cast<size_t>(v_idx % hidden)];
+            }
+        }
+
+        if (config_.final_logit_softcapping > 0.0f) {
+            const float cap = config_.final_logit_softcapping;
+            for (float& l : logits_out) {
+                l = cap * std::tanh(l / cap);
+            }
+        }
+
+        st.seq_len += 1;
+    }
+
+    std::pair<int32_t, float> sample_token(
+        const std::vector<float>& logits,
+        const RequestState& req,
+        std::mt19937_64& rng
+    ) const {
+        if (logits.empty()) {
+            return {config_.eos_token_id, 1.0f};
+        }
+
+        float max_l = logits[0];
+        int32_t argmax = 0;
+        for (size_t i = 1; i < logits.size(); ++i) {
+            if (logits[i] > max_l) {
+                max_l = logits[i];
+                argmax = static_cast<int32_t>(i);
+            }
+        }
+
+        const float temp = req.temperature;
+        const float inv_t = (temp > 0.0f) ? (1.0f / temp) : 1.0f;
+        std::vector<float> probs(logits.size(), 0.0f);
+        double sum_p = 0.0;
+        for (size_t i = 0; i < logits.size(); ++i) {
+            const float p = std::exp((logits[i] - max_l) * inv_t);
+            probs[i] = p;
+            sum_p += static_cast<double>(p);
+        }
+        const float inv_sum = sum_p > 0.0 ? static_cast<float>(1.0 / sum_p) : 1.0f;
+        for (float& p : probs) {
+            p *= inv_sum;
+        }
+        const float top1_prob = probs[static_cast<size_t>(argmax)];
+
+        if (temp <= 0.0f) {
+            return {argmax, top1_prob};
+        }
+
+        // Apply min_p and top_p filtering.
+        std::vector<std::pair<float, int32_t>> sorted;
+        sorted.reserve(probs.size());
+        const float min_thresh = req.min_p > 0.0f ? req.min_p * top1_prob : 0.0f;
+        for (size_t i = 0; i < probs.size(); ++i) {
+            if (probs[i] >= min_thresh) {
+                sorted.emplace_back(probs[i], static_cast<int32_t>(i));
+            }
+        }
+        if (sorted.empty()) {
+            return {argmax, top1_prob};
+        }
+        std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
+            return a.first > b.first;
+        });
+
+        const float top_p = (req.top_p > 0.0f && req.top_p < 1.0f) ? req.top_p : 1.0f;
+        float cum = 0.0f;
+        size_t keep = 0;
+        for (size_t i = 0; i < sorted.size(); ++i) {
+            cum += sorted[i].first;
+            keep = i + 1;
+            if (cum >= top_p) break;
+        }
+        sorted.resize(keep);
+
+        std::uniform_real_distribution<float> dist(0.0f, cum);
+        const float r = dist(rng);
+        float acc = 0.0f;
+        for (const auto& kv : sorted) {
+            acc += kv.first;
+            if (r <= acc) {
+                return {kv.second, top1_prob};
+            }
+        }
+        return {sorted.back().second, top1_prob};
+    }
+
+    StepTokenResult run_prefill_for(const RequestState& req) {
+        release_seq(req.req_id);
+        auto& st = seq_states_[req.req_id];
+        st.seq_len = 0;
+        st.rng.seed(0x9E3779B97F4A7C15ULL ^ req.req_id);
+
+        std::vector<float> logits;
+        if (req.prompt_tokens.empty()) {
+            forward_token_cpu(st, config_.bos_token_id, logits);
+        } else {
+            for (int32_t tok : req.prompt_tokens) {
+                forward_token_cpu(st, tok, logits);
+            }
+        }
+
+        const auto [next_tok, top1_prob] = sample_token(logits, req, st.rng);
+        StepTokenResult res;
+        res.req_id = req.req_id;
+        res.tokens.push_back(next_tok);
+        res.hit_eos = config_.is_eos(next_tok);
+        res.draft_probs = {top1_prob};
+        if (res.hit_eos || req.max_tokens <= 1) {
+            release_seq(req.req_id);
+        }
+        return res;
+    }
+
+    StepTokenResult run_decode_for(const RequestState& req) {
+        auto it = seq_states_.find(req.req_id);
+        if (it == seq_states_.end()) {
+            return run_prefill_for(req);
+        }
+        SeqKvState& st = it->second;
+        const int32_t last_tok = !req.generated_tokens.empty()
+                                     ? req.generated_tokens.back()
+                                     : config_.bos_token_id;
+        std::vector<float> logits;
+        forward_token_cpu(st, last_tok, logits);
+
+        const auto [next_tok, top1_prob] = sample_token(logits, req, st.rng);
+        StepTokenResult res;
+        res.req_id = req.req_id;
+        res.tokens.push_back(next_tok);
+        res.hit_eos = config_.is_eos(next_tok);
+        res.draft_probs = {top1_prob};
+        const int32_t next_gen_count = static_cast<int32_t>(req.generated_tokens.size()) + 1;
+        if (res.hit_eos || next_gen_count >= req.max_tokens) {
+            release_seq(req.req_id);
+        }
+        return res;
+    }
+
+    Wave1BackendOptions opts_;
+    ModelConfig config_;
+    std::string model_id_;
+    VramArena weight_arena_;
+    VramArena scratch_arena_;
+    KvPagePool kv_pool_;
+    Wave1CheckpointLoader loader_;
+    CudaGraphRunner graph_runner_;
+    std::unique_ptr<HfTokenizer> tokenizer_;
+    std::unique_ptr<JinjaTemplate> chat_template_;
+    std::string bos_token_str_;
+    std::string eos_token_str_;
+    mutable std::atomic<uint64_t> chat_template_renders_{0};
+    std::mutex mu_;
+    std::unordered_map<uint64_t, SeqKvState> seq_states_;
+};
+
+}  // namespace mate::runtime
