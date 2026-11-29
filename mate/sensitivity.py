@@ -20,6 +20,7 @@ from ._policy import (
     is_gdn_qkvz_proj,
     is_gemma4_global_attn_layer,
     is_gemma4_global_attn_proj,
+    minima_skip_names,
 )
 from .quantize import (
     TILE_LEN,
@@ -183,12 +184,15 @@ def score_layer_sensitivity(
     model_config: Any | None = None,
     is_global_attn: bool = False,
     module_names: Iterable[str] | None = None,
+    h_out_diag: torch.Tensor | None = None,
+    h_out_trace: float | None = None,
 ) -> float:
     """Score per-layer quantization sensitivity using normalized Hessian alignment, outliers, and role.
 
     Uses parameter-count baseline (scale-invariant across RMSNorm blocks so layers with large
     raw activation magnitudes do not starve attention projections) modulated by normalized
-    Hessian-weight channel alignment, weight outlier crest factor, role, projection, block
+    Hessian-weight channel alignment, optional KronQ output-gradient sensitivity (tr(H_G) * tr(H_X)
+    via h_out_diag / h_out_trace), weight outlier crest factor, role, projection, block
     position, and Gemma-4 global-attention (k_eq_v) boost. Because the score scales linearly
     with parameter count, marginal distortion per byte (delta_score / delta_bytes) is size-invariant.
     """
@@ -227,6 +231,43 @@ def score_layer_sensitivity(
         align = float((h_norm * w_col_norm).mean().item())
         hess_factor = min(2.5, max(0.65, 0.55 + 0.45 * align))
 
+    out_factor = 1.0
+    if h_out_diag is not None:
+        hg = h_out_diag.detach().to(device=w.device, dtype=torch.float32)
+        if hg.ndim == 2 and hg.shape[0] == hg.shape[1]:
+            hg = hg.diagonal()
+        else:
+            hg = hg.reshape(-1)
+        if hg.numel() != w.shape[0]:
+            raise ValueError(
+                f"h_out_diag length {hg.numel()} does not match out_features {w.shape[0]}"
+            )
+        hg_pos = hg.clamp(min=0.0)
+        hg_mean = float(hg_pos.mean().item())
+        if hg_mean <= 0.0:
+            return 0.0
+        h_out_norm = hg_pos / hg_mean
+        row_norm_sq = (w * w).sum(dim=1)
+        row_mean = max(float(row_norm_sq.mean().item()), 1e-12)
+        row_norm_sq_norm = row_norm_sq / row_mean
+        # KronQ output-gradient alignment and trace modulation differentiate sibling
+        # projections (q/k/v, gate/up) that share identical input Hessian H_X.
+        out_align = float((h_out_norm * row_norm_sq_norm).mean().item())
+        out_align_factor = min(2.5, max(0.65, 0.55 + 0.45 * out_align))
+        trace_val = (
+            float(h_out_trace)
+            if h_out_trace is not None
+            else float(hg_pos.sum().item())
+        )
+        if trace_val <= 0.0:
+            return 0.0
+        out_trace_mod = trace_val / float(w.shape[0])
+        out_factor = out_align_factor * out_trace_mod
+    elif h_out_trace is not None:
+        if float(h_out_trace) <= 0.0:
+            return 0.0
+        out_factor = float(h_out_trace) / float(w.shape[0])
+
     rms = math.sqrt(w_energy / float(w.numel()))
     w_max = float(w.abs().max().item())
     crest = w_max / max(rms, 1e-12)
@@ -246,6 +287,7 @@ def score_layer_sensitivity(
     return float(
         base_energy
         * hess_factor
+        * out_factor
         * outlier_factor
         * role_mult
         * proj_mult
@@ -258,6 +300,8 @@ def collect_layer_specs(
     model: nn.Module,
     hessian_diags: dict[str, torch.Tensor] | None = None,
     skip_names: tuple[str, ...] = DEFAULT_SKIP_NAMES,
+    *,
+    h_out_diags: dict[str, torch.Tensor] | None = None,
 ) -> list[LayerSpec]:
     """Inspect quantizable nn.Linear layers in a model and score their sensitivity."""
     candidates: list[tuple[str, nn.Linear, str]] = []
@@ -285,6 +329,7 @@ def collect_layer_specs(
     specs: list[LayerSpec] = []
     for name, mod, role in candidates:
         h_diag = hessian_diags.get(name) if hessian_diags is not None else None
+        hg_diag = h_out_diags.get(name) if h_out_diags is not None else None
         parent_prefix = name.rsplit(".", 1)[0] if "." in name else ""
         parent_mod = parent_modules.get(parent_prefix)
         is_global = is_gemma4_global_attn_proj(
@@ -302,6 +347,7 @@ def collect_layer_specs(
             model_config=model_config,
             is_global_attn=is_global,
             module_names=all_linear_names,
+            h_out_diag=hg_diag,
         )
         specs.append(
             LayerSpec(
@@ -729,10 +775,10 @@ def is_gdn_projection(name: str) -> bool:
 class MinimaGDNPolicy:
     """Minima (arXiv:2609.04098) all-GDN 4-bit quantization policy.
 
+    Seals conv1d, A_log, dt_bias, and norm layers in BF16/FP32 while allowing
     Gated DeltaNet projections (in_proj_qkv, in_proj_z, in_proj_a, in_proj_b,
-    out_proj) tolerate 4-bit quantization cleanly when global scales are aligned
-    across sibling projections, allowing full 4-bit GDN compression without
-    starving softmax attention or boundary MLP projections.
+    in_proj_ba, out_proj) to quantize at 4-bit when target_bpw > 2.5 (skipping
+    gate projections in_proj_a/in_proj_b/in_proj_ba only at <= 2.5 bpw).
     """
 
     gdn_bits: int = 4
@@ -742,8 +788,39 @@ class MinimaGDNPolicy:
     gdn_sensitivity_scale: float = 0.65
     align_global_scales: bool = True
     pin_gdn_4b: bool = True
+    gate_skip_bpw_threshold: float = 2.5
+    sealed_patterns: tuple[str, ...] = ("conv1d", "a_log", "dt_bias", "norm")
 
-    def target_bits_for(self, name: str) -> int:
+    def is_sealed_fp(self, name: str) -> bool:
+        """Return True if module/parameter must remain sealed in BF16/FP32."""
+        low = name.lower()
+        return any(pat.lower() in low for pat in self.sealed_patterns)
+
+    def should_skip(self, name: str, target_bpw: float = 4.0) -> bool:
+        """Return True if layer should be kept in BF16/FP32 under this Minima policy."""
+        if self.is_sealed_fp(name):
+            return True
+        if is_gdn_gate_projection(name):
+            return float(target_bpw) <= float(self.gate_skip_bpw_threshold)
+        return False
+
+    def skip_names_for_bpw(
+        self,
+        target_bpw: float = 4.0,
+        base_skip_names: tuple[str, ...] = DEFAULT_SKIP_NAMES,
+    ) -> tuple[str, ...]:
+        """Return effective skip patterns for collect_layer_specs / quantizers at target_bpw."""
+        return minima_skip_names(
+            target_bpw=target_bpw,
+            base_skip_names=base_skip_names,
+            gate_skip_bpw_threshold=self.gate_skip_bpw_threshold,
+        )
+
+    def target_bits_for(self, name: str, target_bpw: float | None = None) -> int:
+        if self.is_sealed_fp(name):
+            return 16
+        if target_bpw is not None and self.should_skip(name, target_bpw=target_bpw):
+            return 16
         low = name.lower()
         leaf = low.rsplit(".", 1)[-1]
         if is_gdn_gate_projection(name):
@@ -762,12 +839,17 @@ def minima_gdn_policy(
     gdn_sensitivity_scale: float = 0.65,
     align_global_scales: bool = True,
     pin_gdn_4b: bool = True,
+    gate_skip_bpw_threshold: float = 2.5,
 ) -> MinimaGDNPolicy:
     """Construct a Minima GDN-safe all-4b quantization policy."""
     if gdn_bits < 2 or gdn_gate_bits < 2 or gdn_out_bits < 2 or max_gdn_bits < 2:
         raise ValueError("Minima GDN bitwidths must be >= 2")
     if gdn_sensitivity_scale <= 0.0:
         raise ValueError(f"gdn_sensitivity_scale must be positive, got {gdn_sensitivity_scale}")
+    if gate_skip_bpw_threshold < 0.0:
+        raise ValueError(
+            f"gate_skip_bpw_threshold must be non-negative, got {gate_skip_bpw_threshold}"
+        )
     return MinimaGDNPolicy(
         gdn_bits=int(gdn_bits),
         gdn_gate_bits=int(gdn_gate_bits),
@@ -776,6 +858,7 @@ def minima_gdn_policy(
         gdn_sensitivity_scale=float(gdn_sensitivity_scale),
         align_global_scales=bool(align_global_scales),
         pin_gdn_4b=bool(pin_gdn_4b),
+        gate_skip_bpw_threshold=float(gate_skip_bpw_threshold),
     )
 
 
@@ -791,8 +874,11 @@ def apply_minima_gdn_policy(
 ) -> SensitivityPlan:
     """Allocate per-layer bitwidths using Minima's GDN-safe 4-bit policy.
 
+    Always seals conv1d, A_log, dt_bias, and norm layers in BF16/FP32 (16-bit),
+    and skips GDN gate projections (in_proj_a/in_proj_b/in_proj_ba) only when
+    target_bpw <= policy.gate_skip_bpw_threshold (default 2.5 bpw).
     When policy.pin_gdn_4b is True and target_bpw >= 3.85 (all-4b GDN regime),
-    every GDN projection is pinned to its 4-bit Minima target while remaining
+    every active GDN projection is pinned to its 4-bit Minima target while remaining
     bytes are allocated across non-GDN attention and MLP layers. At lower mixed-
     precision budgets, GDN sensitivities are scaled by policy.gdn_sensitivity_scale
     and capped at policy.max_gdn_bits so softmax attention and MLP layers receive
@@ -802,10 +888,13 @@ def apply_minima_gdn_policy(
         return SensitivityPlan(bits_by_layer={}, expected_bpw=0.0, bit_histogram={})
 
     pol = minima_gdn_policy() if policy is None else policy
+    sealed_specs: list[LayerSpec] = []
     gdn_specs: list[LayerSpec] = []
     other_specs: list[LayerSpec] = []
     for s in specs:
-        if is_gdn_projection(s.name):
+        if pol.should_skip(s.name, target_bpw=target_bpw):
+            sealed_specs.append(s)
+        elif is_gdn_projection(s.name):
             gdn_specs.append(s)
         else:
             other_specs.append(s)
@@ -814,11 +903,26 @@ def apply_minima_gdn_policy(
     if total_params <= 0:
         raise ValueError("total parameter count across specs must be positive")
 
+    sealed_bits: dict[str, int] = {s.name: 16 for s in sealed_specs}
+    sealed_bytes = sum(s.out_features * s.in_features * 2 for s in sealed_specs)
+    active_specs = gdn_specs + other_specs
+
+    if not active_specs:
+        hist = {16: len(sealed_specs)} if sealed_specs else {}
+        return SensitivityPlan(
+            bits_by_layer=sealed_bits,
+            expected_bpw=(sealed_bytes * 8.0) / float(total_params),
+            bit_histogram=hist,
+        )
+
     if pol.pin_gdn_4b and gdn_specs and target_bpw >= 3.85:
-        bits_by_layer: dict[str, int] = {}
+        bits_by_layer: dict[str, int] = dict(sealed_bits)
         gdn_bytes = 0
         for s in gdn_specs:
-            b = max(max(2, int(min_bits)), min(int(max_bits), pol.target_bits_for(s.name)))
+            b = max(
+                max(2, int(min_bits)),
+                min(int(max_bits), pol.target_bits_for(s.name, target_bpw=target_bpw)),
+            )
             bits_by_layer[s.name] = b
             gdn_bytes += estimate_layer_bytes(s.out_features, s.in_features, b)
 
@@ -826,7 +930,7 @@ def apply_minima_gdn_policy(
         if other_specs:
             other_params = sum(s.out_features * s.in_features for s in other_specs)
             total_target_bytes = (float(target_bpw) * float(total_params)) / 8.0
-            rem_bytes = max(0.0, total_target_bytes - float(gdn_bytes))
+            rem_bytes = max(0.0, total_target_bytes - float(gdn_bytes + sealed_bytes))
             other_target_bpw = (rem_bytes * 8.0) / float(other_params)
             other_plan = allocate_mixed_precision(
                 other_specs,
@@ -846,7 +950,7 @@ def apply_minima_gdn_policy(
         hist: dict[int, int] = {}
         for b in bits_by_layer.values():
             hist[b] = hist.get(b, 0) + 1
-        expected_bpw = ((gdn_bytes + other_bytes) * 8.0) / float(total_params)
+        expected_bpw = ((sealed_bytes + gdn_bytes + other_bytes) * 8.0) / float(total_params)
         return SensitivityPlan(
             bits_by_layer=bits_by_layer,
             expected_bpw=expected_bpw,
@@ -854,7 +958,7 @@ def apply_minima_gdn_policy(
         )
 
     adjusted_specs: list[LayerSpec] = []
-    for s in specs:
+    for s in active_specs:
         if is_gdn_projection(s.name):
             adj_dist = None
             if s.distortion_by_bit is not None:
@@ -890,17 +994,19 @@ def apply_minima_gdn_policy(
         if plan.bits_by_layer[s.name] > pol.max_gdn_bits:
             plan.bits_by_layer[s.name] = pol.max_gdn_bits
             capped = True
-    if capped:
-        total_bytes = sum(
-            estimate_layer_bytes(s.out_features, s.in_features, plan.bits_by_layer[s.name])
-            for s in specs
+    if capped or sealed_specs:
+        bits_by_layer = dict(sealed_bits)
+        bits_by_layer.update(plan.bits_by_layer)
+        active_bytes = sum(
+            estimate_layer_bytes(s.out_features, s.in_features, bits_by_layer[s.name])
+            for s in active_specs
         )
         hist = {}
-        for b in plan.bits_by_layer.values():
+        for b in bits_by_layer.values():
             hist[b] = hist.get(b, 0) + 1
         return SensitivityPlan(
-            bits_by_layer=plan.bits_by_layer,
-            expected_bpw=(total_bytes * 8.0) / float(total_params),
+            bits_by_layer=bits_by_layer,
+            expected_bpw=((sealed_bytes + active_bytes) * 8.0) / float(total_params),
             bit_histogram=dict(sorted(hist.items())),
         )
     return plan
@@ -1127,23 +1233,31 @@ def build_probability_banded_lm_head_plan(
     n_bands: int = 16,
     min_bits: int = 2,
     max_bits: int = 8,
+    *,
+    min_rare_bits: int = 2,
 ) -> LMHeadBandPlan:
     """Build NariQ's probability-ranked multi-band lm_head quantization plan.
 
     Sorts vocabulary rows by descending mean predicted probability, partitions them
     into `n_bands` contiguous bands (default 16), and solves a Multiple-Choice
-    Knapsack DP to allocate bitwidths in [max(2, min_bits), max_bits] minimizing
-    probability-weighted logit MSE while keeping rare/multilingual bands >= 2 bpw.
+    Knapsack DP to allocate bitwidths in [eff_min, max_bits] minimizing
+    probability-weighted logit MSE while enforcing the rare-token floor
+    `min_rare_bits` (never dropping rare tokens below 2-bit when min_rare_bits >= 2).
     """
     if token_probs.ndim == 0:
         raise ValueError("token_probs must have at least 1 dimension")
     if n_bands <= 0:
         raise ValueError(f"n_bands must be positive, got {n_bands}")
+    if int(min_rare_bits) <= 0:
+        raise ValueError(f"min_rare_bits must be positive, got {min_rare_bits}")
 
-    eff_min = max(2, int(min_bits))
+    rare_floor = max(2, int(min_rare_bits)) if int(min_rare_bits) >= 2 else int(min_rare_bits)
+    eff_min = max(rare_floor, int(min_bits))
     eff_max = int(max_bits)
     if eff_max < eff_min:
-        raise ValueError(f"max_bits ({eff_max}) must be >= max(2, min_bits) ({eff_min})")
+        raise ValueError(
+            f"max_bits ({eff_max}) must be >= effective min_bits ({eff_min}, min_rare_bits={min_rare_bits})"
+        )
 
     device = token_probs.device
     if token_probs.ndim == 1:
@@ -1693,13 +1807,73 @@ def _try_load_local_wikitext(max_chars: int = 24000) -> list[str]:
     return passages
 
 
+_CHATML_TURN_RE = re.compile(r"<\|im_start\|>([a-zA-Z0-9_-]+)\n(.*?)(?:<\|im_end\|>|$)", re.DOTALL)
+
+
+def _encode_chat_with_weights(
+    tokenizer: Any,
+    conv: Sequence[dict[str, str]],
+    *,
+    enable_thinking: bool,
+    prompt_token_weight: float,
+) -> tuple[list[int], list[float]]:
+    """Encode a structured chat conversation with assistant-only token weights."""
+    full_text = format_calibration_chat(tokenizer, conv, enable_thinking=enable_thinking)
+    full_toks = _encode_text(tokenizer, full_text)
+    if not full_toks:
+        return [], []
+
+    weights = [float(prompt_token_weight)] * len(full_toks)
+    prev_len = 0
+    for idx, msg in enumerate(conv):
+        prefix_text = format_calibration_chat(
+            tokenizer, conv[: idx + 1], enable_thinking=enable_thinking
+        )
+        prefix_toks = _encode_text(tokenizer, prefix_text)
+        cur_len = min(len(prefix_toks), len(full_toks))
+        if cur_len > prev_len:
+            role = str(msg.get("role", "user")).strip().lower()
+            w_val = 1.0 if role == "assistant" else float(prompt_token_weight)
+            for pos in range(prev_len, cur_len):
+                weights[pos] = w_val
+            prev_len = cur_len
+    return full_toks, weights
+
+
+def _encode_chatml_text_with_weights(
+    tokenizer: Any,
+    text: str,
+    *,
+    prompt_token_weight: float,
+) -> tuple[list[int], list[float]]:
+    """Encode raw ChatML text with assistant turns weighted 1.0 and prompt/tool turns masked."""
+    matches = list(_CHATML_TURN_RE.finditer(text))
+    if not matches:
+        toks = _encode_text(tokenizer, text)
+        return toks, [1.0] * len(toks)
+
+    toks: list[int] = []
+    weights: list[float] = []
+    for match in matches:
+        role = match.group(1).strip().lower()
+        seg_toks = _encode_text(tokenizer, match.group(0))
+        if seg_toks:
+            w_val = 1.0 if role == "assistant" else float(prompt_token_weight)
+            toks.extend(seg_toks)
+            weights.extend([w_val] * len(seg_toks))
+    return toks, weights
+
+
 def build_calibration_mixture(
     tokenizer: Any,
     seq_len: int = 512,
     n_chunks: int = 8,
     use_wikitext: bool = True,
     enable_thinking: bool = True,
-) -> list[torch.Tensor]:
+    *,
+    agent_mask_tokens: bool = False,
+    prompt_token_weight: float = 0.0,
+) -> list[torch.Tensor] | list[tuple[torch.Tensor, torch.Tensor]]:
     """Build a multi-domain calibration batch list of shape [1, seq_len] token ID tensors.
 
     Mixes code (Python, Rust, SQL), math, technical prose, step-by-step reasoning, and
@@ -1707,23 +1881,32 @@ def build_calibration_mixture(
     enable_thinking when supported, falling back safely to plain ASCII). If WikiText-2
     is already cached locally it is added as an extra domain; otherwise runs completely
     offline with zero network calls.
+
+    When `agent_mask_tokens=True`, returns `(input_ids, token_weights)` pairs where
+    assistant tokens in chat/agentic turns have weight 1.0 and user/system/tool prompt
+    tokens receive `prompt_token_weight` (default 0.0 for assistant-only weighting).
     """
     if seq_len <= 0:
         raise ValueError(f"seq_len must be positive, got {seq_len}")
     if n_chunks < 0:
         raise ValueError(f"n_chunks must be non-negative, got {n_chunks}")
+    if float(prompt_token_weight) < 0.0:
+        raise ValueError(
+            f"prompt_token_weight must be non-negative, got {prompt_token_weight}"
+        )
     if n_chunks == 0:
         return []
 
     domain_texts: dict[str, list[str]] = {
         domain: list(passages) for domain, passages in _BUILTIN_CALIBRATION_CORPUS.items()
     }
-    templated_chats = [
-        format_calibration_chat(tokenizer, conv, enable_thinking=enable_thinking)
-        for conv in _BUILTIN_CHAT_CONVERSATIONS
-    ]
-    if templated_chats:
-        domain_texts["chat"] = templated_chats + domain_texts.get("chat", [])
+    if not agent_mask_tokens:
+        templated_chats = [
+            format_calibration_chat(tokenizer, conv, enable_thinking=enable_thinking)
+            for conv in _BUILTIN_CHAT_CONVERSATIONS
+        ]
+        if templated_chats:
+            domain_texts["chat"] = templated_chats + domain_texts.get("chat", [])
 
     if use_wikitext:
         wt_passages = _try_load_local_wikitext()
@@ -1734,37 +1917,98 @@ def build_calibration_mixture(
     sep = [int(eos_id)] if isinstance(eos_id, int) else []
 
     domain_streams: list[list[int]] = []
-    for passages in domain_texts.values():
+    domain_weight_streams: list[list[float]] = []
+    for domain, passages in domain_texts.items():
         stream: list[int] = []
-        for text in passages:
-            toks = _encode_text(tokenizer, text)
-            if toks:
-                if stream and sep:
-                    stream.extend(sep)
-                stream.extend(toks)
+        w_stream: list[float] = []
+        if agent_mask_tokens and domain == "chat":
+            sep_w = [float(prompt_token_weight)] * len(sep)
+            for conv in _BUILTIN_CHAT_CONVERSATIONS:
+                toks, w_toks = _encode_chat_with_weights(
+                    tokenizer,
+                    conv,
+                    enable_thinking=enable_thinking,
+                    prompt_token_weight=float(prompt_token_weight),
+                )
+                if toks:
+                    if stream and sep:
+                        stream.extend(sep)
+                        w_stream.extend(sep_w)
+                    stream.extend(toks)
+                    w_stream.extend(w_toks)
+            for text in passages:
+                toks, w_toks = _encode_chatml_text_with_weights(
+                    tokenizer,
+                    text,
+                    prompt_token_weight=float(prompt_token_weight),
+                )
+                if toks:
+                    if stream and sep:
+                        stream.extend(sep)
+                        w_stream.extend(sep_w)
+                    stream.extend(toks)
+                    w_stream.extend(w_toks)
+        else:
+            sep_w = [1.0] * len(sep)
+            for text in passages:
+                toks = _encode_text(tokenizer, text)
+                if toks:
+                    if stream and sep:
+                        stream.extend(sep)
+                        if agent_mask_tokens:
+                            w_stream.extend(sep_w)
+                    stream.extend(toks)
+                    if agent_mask_tokens:
+                        w_stream.extend([1.0] * len(toks))
         if stream:
             domain_streams.append(stream)
+            if agent_mask_tokens:
+                domain_weight_streams.append(w_stream)
 
     if not domain_streams:
         raise ValueError("tokenizer produced zero tokens for all calibration passages")
 
     n_domains = len(domain_streams)
     cursors = [0] * n_domains
-    chunks: list[torch.Tensor] = []
+    if not agent_mask_tokens:
+        chunks: list[torch.Tensor] = []
+        for chunk_idx in range(n_chunks):
+            d_idx = chunk_idx % n_domains
+            stream = domain_streams[d_idx]
+            stream_len = len(stream)
+            pos = cursors[d_idx]
 
+            buf: list[int] = []
+            while len(buf) < seq_len:
+                take = min(seq_len - len(buf), stream_len - pos)
+                buf.extend(stream[pos : pos + take])
+                pos = (pos + take) % stream_len
+
+            cursors[d_idx] = pos
+            chunks.append(torch.tensor(buf, dtype=torch.long).unsqueeze(0))
+        return chunks
+
+    weighted_chunks: list[tuple[torch.Tensor, torch.Tensor]] = []
     for chunk_idx in range(n_chunks):
         d_idx = chunk_idx % n_domains
         stream = domain_streams[d_idx]
+        w_stream = domain_weight_streams[d_idx]
         stream_len = len(stream)
         pos = cursors[d_idx]
 
-        buf: list[int] = []
+        buf = []
+        w_buf: list[float] = []
         while len(buf) < seq_len:
             take = min(seq_len - len(buf), stream_len - pos)
             buf.extend(stream[pos : pos + take])
+            w_buf.extend(w_stream[pos : pos + take])
             pos = (pos + take) % stream_len
 
         cursors[d_idx] = pos
-        chunks.append(torch.tensor(buf, dtype=torch.long).unsqueeze(0))
-
-    return chunks
+        weighted_chunks.append(
+            (
+                torch.tensor(buf, dtype=torch.long).unsqueeze(0),
+                torch.tensor(w_buf, dtype=torch.float32).unsqueeze(0),
+            )
+        )
+    return weighted_chunks

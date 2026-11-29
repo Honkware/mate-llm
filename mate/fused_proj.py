@@ -514,6 +514,7 @@ class BandedLMHeadLinear(nn.Module):
         banded_top_k: int | None = None,
         banded_hot_bits: int = 8,
         banded_tail_bits: int = 5,
+        fp32_accum: bool = True,
     ) -> BandedLMHeadLinear:
         """Build a multi-band quantized lm_head from an nn.Linear and token probability distribution."""
         if hot_precision not in ("auto", "trellis", "int8", "nf12", "bf16"):
@@ -521,6 +522,7 @@ class BandedLMHeadLinear(nn.Module):
                 f"hot_precision must be 'auto', 'trellis', 'int8', 'nf12', or 'bf16', "
                 f"got {hot_precision!r}"
             )
+        eff_compute_mode = "fp32" if fp32_accum else compute_mode
         vocab_size, in_features = linear.weight.shape
         device = linear.weight.device
 
@@ -636,7 +638,7 @@ class BandedLMHeadLinear(nn.Module):
                     beam_width=beam_width,
                     seed=seed,
                     role="head",
-                    compute_mode=compute_mode,
+                    compute_mode=eff_compute_mode,
                 )
                 eff_bits = b
             elif b <= 8:
@@ -826,6 +828,7 @@ def quantize_lm_head(
     banded_top_k: int | None = None,
     banded_hot_bits: int = 8,
     banded_tail_bits: int = 5,
+    fp32_accum: bool = True,
 ) -> nn.Module | None | tuple[int, int, nn.Module | None]:
     """Quantize or compress a model's lm_head in-place.
 
@@ -841,6 +844,10 @@ def quantize_lm_head(
     - "banded": probability-ranked multi-band BandedLMHeadLinear keeping hot tokens
       at higher precision (e.g. 8-bit top-K / 5-bit tail when banded_top_k is set,
       or probability-allocated multi-band otherwise).
+
+    When ``fp32_accum=True`` (default, LFQ final-block accumulation guard), LM-head
+    TrellisLinear modules are forced to ``compute_mode="fp32"`` to eliminate final-block
+    logit drift on long-CoT and Gemma-4 models.
     """
     if mode not in ("skip", "nf12", "trellis4", "trellis5", "trellis6", "int8", "banded"):
         raise ValueError(
@@ -849,6 +856,8 @@ def quantize_lm_head(
         )
     if mode == "skip":
         return (0, 0, None) if return_stats else None
+
+    eff_compute_mode = "fp32" if fp32_accum else compute_mode
 
     found = _find_lm_head(model, lm_head_name=lm_head_name)
     if found is None:
@@ -884,7 +893,7 @@ def quantize_lm_head(
             beam_width=beam_width,
             seed=seed,
             role="head",
-            compute_mode=compute_mode,
+            compute_mode=eff_compute_mode,
         )
         if orig_dev.type != "cpu":
             repl = repl.to(device=orig_dev)
@@ -909,11 +918,12 @@ def quantize_lm_head(
             hessian=hessian,
             beam_width=beam_width,
             seed=seed,
-            compute_mode=compute_mode,
+            compute_mode=eff_compute_mode,
             hot_precision=hot_precision,
             banded_top_k=banded_top_k,
             banded_hot_bits=banded_hot_bits,
             banded_tail_bits=banded_tail_bits,
+            fp32_accum=fp32_accum,
         )
         if orig_dev.type != "cpu":
             repl = repl.to(device=orig_dev)

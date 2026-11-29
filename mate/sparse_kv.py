@@ -12,6 +12,7 @@ from .cuda_ext._ops_sparse_kv import (
     CSA2_FULL,
     CSA2_REINDEX,
     CSA2_REUSE,
+    _select_topk_with_forced_ref,
     has_sparse_kv_ops,
     mla_fp4_decode,
     mla_fp4_pack,
@@ -29,6 +30,100 @@ from .static_kv import (
 )
 
 _VALID_TIERS = frozenset({"vram", "pinned_ram"})
+
+
+def score_vase_eviction(
+    attn_scores: torch.Tensor,
+    v_states: torch.Tensor,
+    value_norm_weight: float = 0.25,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Compute VaSE Value-Norm protected KV eviction importance scores.
+
+    Modulates per-token (or per-block) attention importance scores by each entry's
+    relative Value L2 norm so high-norm Value tokens are protected from eviction,
+    preventing chain-of-thought repetition loops under aggressive KV compression.
+
+    Args:
+        attn_scores: Attention importance tensor with sequence/block axis last
+            (e.g. ``[B, H, S]``, ``[B, H, Q, S]``, ``[B, S]``, or ``[S]``).
+        v_states: Value states tensor with head_dim last and matching sequence/block
+            axis at ``-2`` (e.g. ``[B, H_kv, S, D]``, ``[B, S, D]``, or ``[S, D]``).
+        value_norm_weight: Non-negative weight controlling Value L2 norm protection.
+            ``0.0`` returns ``attn_scores`` unchanged in FP32.
+        eps: Numerical floor for scale normalization.
+
+    Returns:
+        FP32 tensor with the same shape as ``attn_scores``.
+    """
+    w = float(value_norm_weight)
+    if not math.isfinite(w) or w < 0.0:
+        raise ValueError(f"value_norm_weight must be finite and >= 0.0, got {value_norm_weight}")
+    attn_f = attn_scores.to(torch.float32)
+    if w == 0.0:
+        return attn_f
+    if v_states.ndim < 2:
+        raise ValueError(
+            f"v_states must have at least 2 dimensions [..., S, D], got shape {tuple(v_states.shape)}"
+        )
+
+    v_norm = torch.linalg.vector_norm(
+        v_states.to(device=attn_f.device, dtype=torch.float32), ord=2, dim=-1
+    )
+    if v_norm.shape[-1] != attn_f.shape[-1]:
+        raise ValueError(
+            f"v_states sequence dim ({v_norm.shape[-1]}) does not match attn_scores last dim "
+            f"({attn_f.shape[-1]})"
+        )
+
+    if v_norm.shape != attn_f.shape:
+        if attn_f.ndim == 4 and v_norm.ndim == 3:
+            h_q = int(attn_f.shape[1])
+            h_kv = int(v_norm.shape[1])
+            if h_q != h_kv:
+                if h_kv == 1:
+                    v_norm = v_norm.expand(v_norm.shape[0], h_q, v_norm.shape[2])
+                elif h_q % h_kv == 0:
+                    v_norm = v_norm.repeat_interleave(h_q // h_kv, dim=1)
+                else:
+                    v_norm = v_norm.mean(dim=1, keepdim=True).expand(
+                        v_norm.shape[0], h_q, v_norm.shape[2]
+                    )
+            v_norm = v_norm.unsqueeze(2)
+        elif attn_f.ndim == 3 and v_norm.ndim == 3:
+            h_q = int(attn_f.shape[1])
+            h_kv = int(v_norm.shape[1])
+            if h_q != h_kv:
+                if h_kv == 1:
+                    v_norm = v_norm.expand(v_norm.shape[0], h_q, v_norm.shape[2])
+                elif h_q % h_kv == 0:
+                    v_norm = v_norm.repeat_interleave(h_q // h_kv, dim=1)
+                else:
+                    v_norm = v_norm.mean(dim=1, keepdim=True)
+        elif attn_f.ndim == 3 and v_norm.ndim == 2:
+            v_norm = v_norm.unsqueeze(1)
+        elif attn_f.ndim == 2 and v_norm.ndim == 3:
+            v_norm = v_norm.mean(dim=1)
+        elif attn_f.ndim == 1 and v_norm.ndim >= 2:
+            v_norm = v_norm.reshape(-1, v_norm.shape[-1]).mean(dim=0)
+        elif attn_f.ndim == 2 and v_norm.ndim == 1:
+            v_norm = v_norm.unsqueeze(0)
+        elif attn_f.ndim == 4 and v_norm.ndim == 2:
+            v_norm = v_norm.unsqueeze(1).unsqueeze(2)
+
+    eps_f = float(eps)
+    v_norm_mean = v_norm.mean(dim=-1, keepdim=True).clamp(min=eps_f)
+    v_norm_rel = v_norm / v_norm_mean
+
+    finite = torch.isfinite(attn_f)
+    finite_cnt = finite.to(torch.float32).sum(dim=-1, keepdim=True).clamp(min=1.0)
+    attn_abs_sum = torch.where(finite, attn_f.abs(), torch.zeros_like(attn_f)).sum(
+        dim=-1, keepdim=True
+    )
+    attn_scale = (attn_abs_sum / finite_cnt).clamp(min=eps_f)
+
+    modulated = attn_f + w * attn_scale * v_norm_rel
+    return torch.where(finite, modulated, attn_f)
 
 
 def _alloc_pool_tensor(
@@ -107,6 +202,7 @@ class SparseR4KVCache:
         layer_csa2_modes: Sequence[int] | None = None,
         layer_reuse_source: Sequence[int] | None = None,
         max_spec_tokens: int = 16,
+        vase_value_norm_weight: float = 0.0,
     ) -> None:
         if rate not in _R4KV_RATES:
             raise ValueError(f"unknown r4kv rate {rate!r}; choose from {sorted(_R4KV_RATES)}")
@@ -116,6 +212,12 @@ class SparseR4KVCache:
             raise ValueError("invalid SparseR4KVCache geometry")
         if page_size < 1 or top_k_blocks < 1:
             raise ValueError(f"page_size={page_size} and top_k_blocks={top_k_blocks} must be >= 1")
+        vase_w = float(vase_value_norm_weight)
+        if not math.isfinite(vase_w) or vase_w < 0.0:
+            raise ValueError(
+                f"vase_value_norm_weight must be finite and >= 0.0, got {vase_value_norm_weight}"
+            )
+        self.vase_value_norm_weight = vase_w
 
         self.num_layers = int(num_layers)
         self.n_kv_heads = int(n_kv_heads)
@@ -208,6 +310,14 @@ class SparseR4KVCache:
             torch.zeros(
                 (self.max_batch_size, self.max_blocks_per_seq),
                 dtype=torch.int32,
+                device=self.device,
+            )
+            for _ in range(self.num_layers)
+        ]
+        self.v_blk_norm: list[torch.Tensor] = [
+            torch.zeros(
+                (self.max_batch_size, self.max_blocks_per_seq),
+                dtype=torch.float32,
                 device=self.device,
             )
             for _ in range(self.num_layers)
@@ -362,6 +472,7 @@ class SparseR4KVCache:
         for idx in range(self.num_layers):
             self.k_blk_summary[idx].zero_()
             self._blk_tok_counts[idx].zero_()
+            self.v_blk_norm[idx].zero_()
             self.cached_block_indices[idx] = None
             self._m1_cached_block_indices[idx].fill_(-1)
             self._vram_mirror[idx].clear()
@@ -412,6 +523,7 @@ class SparseR4KVCache:
             if keep_blocks < self.max_blocks_per_seq:
                 self.k_blk_summary[idx][seq_id, keep_blocks:].zero_()
                 self._blk_tok_counts[idx][seq_id, keep_blocks:].zero_()
+                self.v_blk_norm[idx][seq_id, keep_blocks:].zero_()
             stale_keys = [
                 k for k in self._tail_k_idx
                 if k[0] == idx and k[1] == seq_id and k[2] >= keep_blocks
@@ -679,11 +791,48 @@ class SparseR4KVCache:
                             del mirror_map[mk]
 
             self._update_block_summaries(layer_idx, k_idx_use[bi], start_pos, sid)
+            self._update_v_block_norms(layer_idx, v_one, start_pos, sid)
             if end_pos > self._host_seq_lens[sid]:
                 self._host_seq_lens[sid] = end_pos
                 self.seq_lens[sid] = end_pos
             if sid == 0 and end_pos > self.seq_len:
                 self.seq_len = end_pos
+
+    def _update_v_block_norms(
+        self,
+        layer_idx: int,
+        v_one: torch.Tensor,
+        start_pos: int,
+        seq_id: int,
+    ) -> None:
+        # v_one: [M, H_kv, D]
+        m_tok = int(v_one.shape[0])
+        if m_tok == 0:
+            return
+        tok_norm = torch.linalg.vector_norm(
+            v_one.to(device=self.device, dtype=torch.float32), ord=2, dim=-1
+        ).mean(dim=1)  # [M]
+        v_row = self.v_blk_norm[layer_idx][seq_id]
+        ps = self.page_size
+        end_pos = start_pos + m_tok
+        first_blk = start_pos // ps
+        last_blk = (end_pos - 1) // ps
+        for ub in range(first_blk, last_blk + 1):
+            blk_lo = ub * ps
+            tok_lo = start_pos if start_pos > blk_lo else blk_lo
+            blk_hi = blk_lo + ps
+            tok_hi = end_pos if end_pos < blk_hi else blk_hi
+            s_lo = tok_lo - blk_lo
+            s_hi = tok_hi - blk_lo
+            src_lo = tok_lo - start_pos
+            src_hi = tok_hi - start_pos
+            seg_mean = tok_norm[src_lo:src_hi].mean()
+            if s_lo == 0:
+                v_row[ub] = seg_mean
+            else:
+                prev_cnt = float(s_lo)
+                add_cnt = float(s_hi - s_lo)
+                v_row[ub] = (v_row[ub] * prev_cnt + seg_mean * add_cnt) / (prev_cnt + add_cnt)
 
     def write_one_gpu(
         self,
@@ -758,9 +907,94 @@ class SparseR4KVCache:
         old_val = summary_row.index_select(0, blk_i64).to(dtype=torch.float32)
         upd_val = torch.where(is_first, new_val, (old_val * cnt_f + new_val) * inv_cnt1)
         summary_row.index_copy_(0, blk_i64, upd_val.to(dtype=self.summary_dtype))
+
+        v_tok_norm = torch.linalg.vector_norm(
+            v_one.to(device=self.device, dtype=torch.float32), ord=2, dim=-1
+        ).mean(dim=1)  # [1]
+        v_row = self.v_blk_norm[layer_idx][seq_id]
+        old_vn = v_row.index_select(0, blk_i64)
+        cnt_1d = slot_in_blk.to(dtype=torch.float32)
+        upd_vn = torch.where(
+            slot_in_blk == 0,
+            v_tok_norm,
+            (old_vn * cnt_1d + v_tok_norm) / (cnt_1d + 1.0),
+        )
+        v_row.index_copy_(0, blk_i64, upd_vn)
+
         self._blk_tok_counts[layer_idx][seq_id].index_copy_(
             0, blk_i64, (slot_in_blk + 1).to(dtype=torch.int32)
         )
+
+    def _select_blocks_vase(
+        self,
+        q_dev: torch.Tensor,
+        k_sum: torch.Tensor,
+        v_norms: torch.Tensor,
+        seq_t: torch.Tensor,
+        top_k_blocks: int,
+        n_sink_blocks: int,
+        n_local_blocks: int,
+        idx_weights: torch.Tensor | None,
+        idx_scale: float,
+        relu_scores: bool,
+        value_norm_weight: float,
+        out_indices: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        squeezed_m = q_dev.ndim == 3
+        q4 = q_dev.unsqueeze(1) if squeezed_m else q_dev
+        k4 = k_sum.unsqueeze(0) if k_sum.ndim == 3 else k_sum
+        batch_size, m_q, h_idx_q, d_idx = q4.shape
+        _, n_blk_cap, h_idx_k, _ = k4.shape
+        if k4.shape[0] == 1 and batch_size > 1:
+            k4 = k4.expand(batch_size, -1, -1, -1)
+
+        qf = q4.to(torch.float32)
+        kf = k4.to(torch.float32)
+        if h_idx_q != h_idx_k:
+            kf = kf.repeat_interleave(h_idx_q // h_idx_k, dim=2)
+
+        scale = float(idx_scale) if idx_scale > 0.0 else (1.0 / math.sqrt(float(d_idx)))
+        dots = torch.einsum("bmhd,bnhd->bmhn", qf, kf) * scale
+        if relu_scores:
+            dots = torch.relu(dots)
+        if idx_weights is not None and idx_weights.numel() > 0:
+            wf = idx_weights.to(device=qf.device, dtype=torch.float32)
+            if wf.numel() == h_idx_q:
+                wf = wf.reshape(1, 1, h_idx_q, 1)
+            else:
+                wf = wf.reshape(batch_size, m_q, h_idx_q, 1)
+            scores = (dots * wf).sum(dim=2)
+        else:
+            scores = dots.sum(dim=2)
+
+        seq_flat = seq_t.reshape(-1)
+        mod_scores = scores.clone()
+        for b in range(batch_size):
+            s_len = int(seq_flat[b if seq_flat.numel() > 1 else 0].item())
+            num_valid = min(n_blk_cap, (s_len + self.page_size - 1) // self.page_size) if s_len > 0 else 0
+            if num_valid > 0:
+                vn_b = v_norms[b, :num_valid].unsqueeze(-1)  # [num_valid, 1]
+                mod_scores[b, :, :num_valid] = score_vase_eviction(
+                    scores[b, :, :num_valid],
+                    vn_b,
+                    value_norm_weight=value_norm_weight,
+                )
+
+        sel_idx, sel_sc = _select_topk_with_forced_ref(
+            mod_scores,
+            seq_len_tensor=seq_t,
+            page_size=self.page_size,
+            top_k_blocks=int(top_k_blocks),
+            n_sink_blocks=int(n_sink_blocks),
+            n_local_blocks=int(n_local_blocks),
+        )
+        if squeezed_m:
+            sel_idx = sel_idx.squeeze(1)
+            sel_sc = sel_sc.squeeze(1)
+        if out_indices is not None and out_indices.numel() == sel_idx.numel():
+            out_indices.reshape_as(sel_idx).copy_(sel_idx)
+            sel_idx = out_indices
+        return sel_idx, sel_sc
 
     def select_blocks(
         self,
@@ -774,6 +1008,7 @@ class SparseR4KVCache:
         idx_scale: float = -1.0,
         relu_scores: bool = True,
         q_pos: torch.Tensor | None = None,
+        vase_value_norm_weight: float | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run QSA HyTopK 4Q/1K block selection over block summaries on compute device."""
         q_dev = q_idx.to(self.device)
@@ -781,14 +1016,25 @@ class SparseR4KVCache:
         m_q = int(q_dev.shape[1]) if q_dev.ndim == 4 else 1
         if bsz == 1:
             k_sum = self.k_blk_summary[layer_idx][seq_id : seq_id + 1]
+            v_norms = self.v_blk_norm[layer_idx][seq_id : seq_id + 1]
             seq_t = self.seq_lens[seq_id : seq_id + 1]
         else:
             k_sum = self.k_blk_summary[layer_idx][:bsz]
+            v_norms = self.v_blk_norm[layer_idx][:bsz]
             seq_t = self.seq_lens[:bsz]
 
         eff_top_k = self.top_k_blocks if top_k_blocks is None else int(top_k_blocks)
         eff_sink = self.n_sink_blocks if n_sink_blocks is None else int(n_sink_blocks)
         eff_local = self.n_local_blocks if n_local_blocks is None else int(n_local_blocks)
+        eff_vase = (
+            self.vase_value_norm_weight
+            if vase_value_norm_weight is None
+            else float(vase_value_norm_weight)
+        )
+        if not math.isfinite(eff_vase) or eff_vase < 0.0:
+            raise ValueError(
+                f"vase_value_norm_weight must be finite and >= 0.0, got {eff_vase}"
+            )
 
         # During multi-token speculative verify, each query m at q_pos[m] must only see
         # causal blocks <= q_pos[m] // page_size so its local window and top-K match M=1 decode.
@@ -816,18 +1062,33 @@ class SparseR4KVCache:
                                 )
                                 else idx_weights
                             )
-                            si, sci = qsa_hytopk_select(
-                                q_idx=q_slice,
-                                k_blk_summary=k_sum,
-                                seq_len_tensor=st_i,
-                                page_size=self.page_size,
-                                top_k_blocks=eff_top_k,
-                                n_sink_blocks=eff_sink,
-                                n_local_blocks=eff_local,
-                                idx_weights=iw_i,
-                                idx_scale=idx_scale,
-                                relu_scores=relu_scores,
-                            )
+                            if eff_vase > 0.0:
+                                si, sci = self._select_blocks_vase(
+                                    q_dev=q_slice,
+                                    k_sum=k_sum,
+                                    v_norms=v_norms,
+                                    seq_t=st_i,
+                                    top_k_blocks=eff_top_k,
+                                    n_sink_blocks=eff_sink,
+                                    n_local_blocks=eff_local,
+                                    idx_weights=iw_i,
+                                    idx_scale=idx_scale,
+                                    relu_scores=relu_scores,
+                                    value_norm_weight=eff_vase,
+                                )
+                            else:
+                                si, sci = qsa_hytopk_select(
+                                    q_idx=q_slice,
+                                    k_blk_summary=k_sum,
+                                    seq_len_tensor=st_i,
+                                    page_size=self.page_size,
+                                    top_k_blocks=eff_top_k,
+                                    n_sink_blocks=eff_sink,
+                                    n_local_blocks=eff_local,
+                                    idx_weights=iw_i,
+                                    idx_scale=idx_scale,
+                                    relu_scores=relu_scores,
+                                )
                             sel_parts.append(si)
                             sc_parts.append(sci)
                         sel_idx = torch.cat(sel_parts, dim=1)
@@ -840,19 +1101,35 @@ class SparseR4KVCache:
             static_buf = self._m1_cached_block_indices[layer_idx]
             out_idx_buf = static_buf.squeeze(1) if q_dev.ndim == 3 else static_buf
 
-        sel_idx, sel_sc = qsa_hytopk_select(
-            q_idx=q_dev,
-            k_blk_summary=k_sum,
-            seq_len_tensor=seq_t,
-            page_size=self.page_size,
-            top_k_blocks=eff_top_k,
-            n_sink_blocks=eff_sink,
-            n_local_blocks=eff_local,
-            idx_weights=idx_weights,
-            idx_scale=idx_scale,
-            relu_scores=relu_scores,
-            out_indices=out_idx_buf,
-        )
+        if eff_vase > 0.0:
+            sel_idx, sel_sc = self._select_blocks_vase(
+                q_dev=q_dev,
+                k_sum=k_sum,
+                v_norms=v_norms,
+                seq_t=seq_t,
+                top_k_blocks=eff_top_k,
+                n_sink_blocks=eff_sink,
+                n_local_blocks=eff_local,
+                idx_weights=idx_weights,
+                idx_scale=idx_scale,
+                relu_scores=relu_scores,
+                value_norm_weight=eff_vase,
+                out_indices=out_idx_buf,
+            )
+        else:
+            sel_idx, sel_sc = qsa_hytopk_select(
+                q_idx=q_dev,
+                k_blk_summary=k_sum,
+                seq_len_tensor=seq_t,
+                page_size=self.page_size,
+                top_k_blocks=eff_top_k,
+                n_sink_blocks=eff_sink,
+                n_local_blocks=eff_local,
+                idx_weights=idx_weights,
+                idx_scale=idx_scale,
+                relu_scores=relu_scores,
+                out_indices=out_idx_buf,
+            )
         self.cached_block_indices[layer_idx] = sel_idx
         return sel_idx, sel_sc
 
@@ -2710,4 +2987,5 @@ __all__ = [
     "mla_sparse_decode",
     "qsa_hytopk_select",
     "r4kv_sparse_block_decode",
+    "score_vase_eviction",
 ]

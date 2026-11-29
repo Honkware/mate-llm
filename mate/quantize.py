@@ -522,10 +522,14 @@ def optimize_signrot_signs(
     subspace_dim: int = SUBSPACE_DIM,
     n_passes: int = 2,
     seed: int = 0,
+    down_proj_outlier_unify: bool = False,
 ) -> np.ndarray:
-    """Optimize per-channel {-1, +1} Hadamard signs to minimize rotated kurtosis.
+    """Optimize per-channel {-1, +1} Hadamard signs to minimize rotated kurtosis or peak magnitude.
 
-    Accepts 2D/ND activations [..., K] or a 1D Hessian diagonal [K].
+    Accepts 2D/ND activations or weights [..., K] or a 1D Hessian diagonal [K].
+    When down_proj_outlier_unify is True, performs SignRot 1-pass massive-outlier
+    sign unification per Hadamard block so outlier columns cancel peak magnitude
+    rather than stacking constructively under FWHT.
     Returns an int8 sign vector of shape [padded_in] with values in {-1, +1}.
     """
     b = int(subspace_dim)
@@ -550,8 +554,15 @@ def optimize_signrot_signs(
 
     padded_in = pad_in_features(in_features, subspace_dim=b)
     if x2d.shape[0] > 256:
-        stride = max(1, x2d.shape[0] // 256)
-        x2d = x2d[::stride][:256]
+        # Preserve top peak-magnitude rows so massive outliers are never dropped by striding.
+        n_rows = x2d.shape[0]
+        row_peak = np.max(np.abs(x2d), axis=1)
+        top_k = 64
+        top_idx = np.argpartition(row_peak, -top_k)[-top_k:]
+        stride = max(1, n_rows // (256 - top_k))
+        stride_idx = np.arange(0, n_rows, stride)[: (256 - top_k)]
+        sel_idx = np.unique(np.concatenate([top_idx, stride_idx]))
+        x2d = x2d[sel_idx]
     if padded_in > in_features:
         x2d = np.pad(x2d, ((0, 0), (0, padded_in - in_features)), mode="constant")
     x2d = np.ascontiguousarray(x2d, dtype=np.float32)
@@ -569,6 +580,63 @@ def optimize_signrot_signs(
         col_energy = np.sum(xb * xb, axis=0)
         if float(np.max(col_energy)) <= 1e-20:
             continue
+        if down_proj_outlier_unify:
+            # 1-pass massive-outlier sign unification: order columns by peak magnitude
+            # (with L2 energy tie-breaker) and greedily assign signs to suppress post-FWHT peak.
+            col_peak = np.max(np.abs(xb), axis=0)
+            score = col_peak.astype(np.float64) * 1e6 + np.sqrt(col_energy.astype(np.float64))
+            order = np.argsort(-score, kind="stable")
+            sb = np.ones((b,), dtype=np.float32)
+            y = np.zeros_like(xb, dtype=np.float32)
+            for j in order:
+                if col_energy[j] <= 1e-20:
+                    continue
+                term = xb[:, j : j + 1] * h_b[j : j + 1, :]
+                y_pos = y + term
+                y_neg = y - term
+                p_pos = float(np.max(np.abs(y_pos)))
+                p_neg = float(np.max(np.abs(y_neg)))
+                if abs(p_pos - p_neg) <= 1e-6 * max(p_pos, p_neg, 1e-12):
+                    k_pos = float(np.sum((y_pos * y_pos) ** 2))
+                    k_neg = float(np.sum((y_neg * y_neg) ** 2))
+                    choose_neg = k_neg < k_pos
+                else:
+                    choose_neg = p_neg < p_pos
+                if choose_neg:
+                    sb[j] = np.float32(-1.0)
+                    y = y_neg
+                else:
+                    sb[j] = np.float32(1.0)
+                    y = y_pos
+
+            if passes > 1:
+                cur_peak = float(np.max(np.abs(y)))
+                cur_kurt = float(np.sum((y * y) ** 2))
+                for _ in range(passes - 1):
+                    improved = False
+                    for j in order:
+                        if col_energy[j] <= 1e-20:
+                            break
+                        delta = (-2.0 * sb[j]) * xb[:, j : j + 1] * h_b[j : j + 1, :]
+                        y_cand = y + delta
+                        cand_peak = float(np.max(np.abs(y_cand)))
+                        if cand_peak > cur_peak * (1.0 + 1e-7):
+                            continue
+                        cand_kurt = float(np.sum((y_cand * y_cand) ** 2))
+                        if (cand_peak < cur_peak * (1.0 - 1e-6)) or (
+                            cand_peak <= cur_peak * (1.0 + 1e-7)
+                            and cand_kurt < cur_kurt * (1.0 - 1e-7)
+                        ):
+                            sb[j] = -sb[j]
+                            y = y_cand
+                            cur_peak = cand_peak
+                            cur_kurt = cand_kurt
+                            improved = True
+                    if not improved:
+                        break
+            signs[c0:c1] = np.where(sb >= 0.0, np.int8(1), np.int8(-1))
+            continue
+
         order = np.argsort(-col_energy, kind="stable")
         sb = signs[c0:c1].astype(np.float32, copy=True)
         y = (xb * sb[None, :]) @ h_b
@@ -592,6 +660,22 @@ def optimize_signrot_signs(
         signs[c0:c1] = np.where(sb >= 0.0, np.int8(1), np.int8(-1))
 
     return signs
+
+
+def compute_signrot_down_proj_signs(
+    weight: torch.Tensor | np.ndarray,
+    subspace_dim: int = 64,
+    n_passes: int = 1,
+    seed: int = 0,
+) -> np.ndarray:
+    """Compute 1-pass SignRot massive-outlier sign unification signs for down_proj weights."""
+    return optimize_signrot_signs(
+        weight,
+        subspace_dim=subspace_dim,
+        n_passes=n_passes,
+        seed=seed,
+        down_proj_outlier_unify=True,
+    )
 
 
 def compute_svh_scales(
@@ -639,6 +723,34 @@ def compute_svh_scales(
     return np.ascontiguousarray(svh, dtype=np.float32)
 
 
+def _apply_trust_region_step_np(
+    w_rows: np.ndarray,
+    step: np.ndarray,
+    tr_alpha: float,
+) -> np.ndarray:
+    """Apply trust-region-bounded Newton step w_rows -= beta * step per output row."""
+    alpha = abs(float(tr_alpha))
+    if alpha == 0.0:
+        return w_rows
+    w64 = w_rows.astype(np.float64, copy=False)
+    st = np.nan_to_num(step.astype(np.float64, copy=False), nan=0.0, posinf=0.0, neginf=0.0)
+    w_norm = np.linalg.norm(w64, axis=1)
+    row_scale = np.maximum(np.max(np.abs(st), axis=1), 1e-12)
+    st_n = st / row_scale[:, None]
+    s_norm_n = np.linalg.norm(st_n, axis=1)
+    s_norm = s_norm_n * row_scale
+    max_step = alpha * w_norm
+    finite = np.isfinite(s_norm) & np.isfinite(w_norm)
+    clamp = finite & (s_norm > max_step) & (s_norm_n > 1e-12)
+    keep = finite & (s_norm <= max_step) & (s_norm > 1e-12)
+    delta = np.zeros_like(st)
+    if np.any(keep):
+        delta[keep] = st[keep]
+    if np.any(clamp):
+        delta[clamp] = (max_step[clamp] / np.maximum(s_norm_n[clamp], 1e-12))[:, None] * st_n[clamp]
+    return (w64 - delta).astype(np.float32)
+
+
 def _ldlq_group_quantize(
     w_rot: np.ndarray,
     hessian_rot: np.ndarray,
@@ -648,6 +760,10 @@ def _ldlq_group_quantize(
     energy_ordering: bool = True,
     dx_x_rot: np.ndarray | None = None,
     gptaq_alpha: float = 0.25,
+    grad_w_rot: np.ndarray | None = None,
+    tr_alpha: float = 0.25,
+    h_out: np.ndarray | None = None,
+    jarq_iters: int = 1,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Hessian-aware LDLQ error feedback across subspace groups + Mojo Viterbi.
 
@@ -668,6 +784,7 @@ def _ldlq_group_quantize(
         w_work = w_rot.copy()
 
     c_work = dx_x_rot
+    g_work = grad_w_rot
     if energy_ordering and n_groups > 1:
         group_energy = (
             np.diag(hessian_rot).astype(np.float64).reshape(n_groups, subspace_dim).sum(axis=1)
@@ -684,6 +801,8 @@ def _ldlq_group_quantize(
             h_work = np.ascontiguousarray(hessian_rot[np.ix_(col_perm, col_perm)])
             if c_work is not None:
                 c_work = np.ascontiguousarray(c_work[np.ix_(col_perm, col_perm)])
+            if g_work is not None:
+                g_work = np.ascontiguousarray(g_work[:, col_perm])
         else:
             h_work = hessian_rot
     else:
@@ -735,6 +854,20 @@ def _ldlq_group_quantize(
             np.float32
         )
 
+    # G^2PTQ trust-region first-order gradient compensation: W <- W - beta * (G @ H^-1).
+    if g_work is not None and tr_alpha != 0.0:
+        step = (g_work[:out_n].astype(np.float64) @ r_inv) @ r_inv.T
+        w_work[:out_n] = _apply_trust_region_step_np(w_work[:out_n], step, tr_alpha)
+
+    row_w_3d: np.ndarray | None = None
+    if h_out is not None:
+        rw_pad = np.zeros((n_blocks * tile_rows,), dtype=np.float64)
+        ho_flat = np.asarray(h_out, dtype=np.float64).reshape(-1)
+        n_copy = min(out_n, ho_flat.size)
+        rw_pad[:n_copy] = np.maximum(ho_flat[:n_copy], 1e-12)
+        row_w_3d = rw_pad.reshape(n_blocks, tile_rows, 1)
+
+    n_jarq = max(1, int(jarq_iters))
     bpt = (TILE_LEN * codec.codebook.bits) // 8
     packed_grid = np.zeros((n_blocks, n_groups, bpt), dtype=np.uint8)
     scales_grid = np.zeros((n_blocks, n_groups), dtype=np.float32)
@@ -744,13 +877,76 @@ def _ldlq_group_quantize(
         c1 = c0 + subspace_dim
         block = w_work[:, c0:c1]
         tiles_g = np.ascontiguousarray(block.reshape(n_blocks, TILE_LEN), dtype=np.float32)
+        l_gg = r_mat[c0:c1, c0:c1].T
+        s_gg = l_gg @ l_gg.T
         p_g, s_g = codec.encode_tiles(tiles_g)
+
+        if row_w_3d is not None or n_jarq > 1:
+            blk64 = block.astype(np.float64)
+            blk_3d = blk64.reshape(n_blocks, tile_rows, subspace_dim)
+
+            def _refit_np(p_c: np.ndarray, s_c: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+                dec = codec.decode_tiles(p_c, s_c).reshape(n_blocks, tile_rows, subspace_dim)
+                safe = np.where(np.abs(s_c) > np.float32(1e-12), s_c, np.float32(1.0))
+                u_b = (dec / safe[:, None, None]).reshape(n_blocks * tile_rows, subspace_dim).astype(np.float64)
+                u_s = u_b @ s_gg
+                num_3 = (blk64 * u_s).reshape(n_blocks, tile_rows, subspace_dim)
+                den_3 = (u_b * u_s).reshape(n_blocks, tile_rows, subspace_dim)
+                if row_w_3d is not None:
+                    num = (row_w_3d * num_3).sum(axis=(1, 2))
+                    den = (row_w_3d * den_3).sum(axis=(1, 2))
+                else:
+                    num = num_3.sum(axis=(1, 2))
+                    den = den_3.sum(axis=(1, 2))
+                valid = (np.abs(s_c) > 1e-12) & (den > 1e-12) & np.isfinite(num) & np.isfinite(den)
+                s_opt = np.where(valid, num / np.maximum(den, 1e-12), s_c.astype(np.float64))
+                s_ref = np.where((s_opt > 0.0) & np.isfinite(s_opt), s_opt, s_c.astype(np.float64)).astype(np.float32)
+                dec_ref = (u_b.reshape(n_blocks, tile_rows, subspace_dim) * s_ref[:, None, None]).reshape(
+                    n_blocks * tile_rows, subspace_dim
+                )
+                err = blk64 - dec_ref
+                es = err @ s_gg
+                loss_3 = (err * es).reshape(n_blocks, tile_rows, subspace_dim)
+                loss = (row_w_3d * loss_3).sum(axis=(1, 2)) if row_w_3d is not None else loss_3.sum(axis=(1, 2))
+                return s_ref, dec_ref.astype(np.float32), loss
+
+            best_p = p_g
+            best_s, best_dec, best_loss = _refit_np(p_g, s_g)
+            if n_jarq > 1:
+                d_diag = np.maximum(np.diag(s_gg), 1e-12)
+                s_off_inv_d = (s_gg - np.diag(d_diag)) / d_diag[None, :]
+                blk_norm = np.linalg.norm(blk_3d.reshape(n_blocks, TILE_LEN), axis=1)
+                for it in range(1, n_jarq):
+                    dw = (blk64 - best_dec.astype(np.float64)) @ s_off_inv_d
+                    dw_flat = dw.reshape(n_blocks, TILE_LEN)
+                    dw_norm = np.maximum(np.linalg.norm(dw_flat, axis=1), 1e-12)
+                    cap = np.minimum(1.0, (0.5 * blk_norm) / dw_norm)
+                    eta = 0.5 / float(it)
+                    w_cand = np.ascontiguousarray(
+                        (blk_3d.reshape(n_blocks, TILE_LEN) + (eta * cap)[:, None] * dw_flat).astype(np.float32)
+                    )
+                    p_cand, s_cand_raw = codec.encode_tiles(w_cand)
+                    s_cand, dec_cand, cand_loss = _refit_np(p_cand, s_cand_raw)
+                    improved = (cand_loss < best_loss) & np.isfinite(cand_loss)
+                    if not np.any(improved):
+                        break
+                    best_loss = np.where(improved, cand_loss, best_loss)
+                    best_p = np.where(improved[:, None], p_cand, best_p)
+                    best_s = np.where(improved, s_cand, best_s)
+                    best_dec = np.where(
+                        improved[:, None, None],
+                        dec_cand.reshape(n_blocks, tile_rows, subspace_dim),
+                        best_dec.reshape(n_blocks, tile_rows, subspace_dim),
+                    ).reshape(n_blocks * tile_rows, subspace_dim)
+            p_g, s_g, dec_g = best_p, best_s, best_dec
+        else:
+            dec_g = codec.decode_tiles(p_g, s_g).reshape(n_blocks * tile_rows, subspace_dim) if g > 0 else None
+
         orig_g = int(perm[g])
         packed_grid[:, orig_g, :] = p_g
         scales_grid[:, orig_g] = s_g
 
         if g > 0:
-            dec_g = codec.decode_tiles(p_g, s_g).reshape(n_blocks * tile_rows, subspace_dim)
             err_g = (block - dec_g).astype(np.float64)
             # Block identity for upper-triangular R: R_00^-1 R_01 = -(R^-1)_01 R_11.
             fb = -(r_inv[:c0, c0:c1] @ r_mat[c0:c1, c0:c1]).T
@@ -1141,12 +1337,13 @@ def schur_replay_block_scales(
     schur_block: np.ndarray,
     subspace_dim: int,
     fallback_scales: np.ndarray | None = None,
+    h_out: np.ndarray | None = None,
 ) -> np.ndarray:
     """Closed-form Schur-complement block-Hessian optimal tile scales.
 
     Given rotated block weights W_g [n_blocks * tile_rows, B], unit-scale decoded
     codewords U_g [n_blocks * tile_rows, B], and block Schur complement S_gg [B, B],
-    computes s* = tr(W_g S_gg U_g^T) / tr(U_g S_gg U_g^T) per 256-weight tile.
+    computes s* = tr(H_G W_g S_gg U_g^T) / tr(H_G U_g S_gg U_g^T) per 256-weight tile.
     """
     tile_rows = TILE_LEN // subspace_dim
     n_blocks = w_block.shape[0] // tile_rows
@@ -1154,8 +1351,17 @@ def schur_replay_block_scales(
     u64 = np.asarray(u_block, dtype=np.float64)
     s64 = np.asarray(schur_block, dtype=np.float64)
     us = u64 @ s64
-    num = (w64 * us).reshape(n_blocks, tile_rows, subspace_dim).sum(axis=(1, 2))
-    den = (u64 * us).reshape(n_blocks, tile_rows, subspace_dim).sum(axis=(1, 2))
+    num_3d = (w64 * us).reshape(n_blocks, tile_rows, subspace_dim)
+    den_3d = (u64 * us).reshape(n_blocks, tile_rows, subspace_dim)
+    if h_out is not None:
+        rw = _resolve_tile_row_weights(h_out, n_blocks, tile_rows)
+        assert rw is not None
+        rw64 = rw.astype(np.float64)[:, :, None]
+        num = (rw64 * num_3d).sum(axis=(1, 2))
+        den = (rw64 * den_3d).sum(axis=(1, 2))
+    else:
+        num = num_3d.sum(axis=(1, 2))
+        den = den_3d.sum(axis=(1, 2))
     fb = (
         np.ones((n_blocks,), dtype=np.float64)
         if fallback_scales is None
@@ -1177,13 +1383,16 @@ def _schur_replay_ldlq_quantize(
     gptaq_alpha: float = 0.25,
     h_out: np.ndarray | None = None,
     schur_block: int = 16,
+    grad_w_rot: np.ndarray | None = None,
+    tr_alpha: float = 0.25,
+    jarq_iters: int = 1,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Schur Replay block-Hessian LDLQ avoiding full KxK triangular inversion.
 
     Factors H_rot + damp*I = L L^T once (no KxK inverse R^-1). For each block g
     from n_groups - 1 down to 0, the exact block Schur complement is S_gg = L_gg L_gg^T,
     accumulated L-space error is solved locally via a tiny B x B triangular solve
-    on L_gg, tile scales are refined in closed form under S_gg, and residual error
+    on L_gg, tile scales are refined in closed form under H_G x S_gg, and residual error
     is replayed into earlier blocks in L-space via a single GEMM e_g @ L_{g, <g}.
     """
     out_n, padded_in = w_rot.shape
@@ -1197,6 +1406,7 @@ def _schur_replay_ldlq_quantize(
         w_work = w_rot.copy()
 
     c_work = dx_x_rot
+    g_work = grad_w_rot
     if energy_ordering and n_groups > 1:
         group_energy = (
             np.diag(hessian_rot).astype(np.float64).reshape(n_groups, subspace_dim).sum(axis=1)
@@ -1211,6 +1421,8 @@ def _schur_replay_ldlq_quantize(
             h_work = np.ascontiguousarray(hessian_rot[np.ix_(col_perm, col_perm)], dtype=np.float64)
             if c_work is not None:
                 c_work = np.ascontiguousarray(c_work[np.ix_(col_perm, col_perm)], dtype=np.float64)
+            if g_work is not None:
+                g_work = np.ascontiguousarray(g_work[:, col_perm])
         else:
             h_work = np.array(hessian_rot, dtype=np.float64, copy=True)
     else:
@@ -1236,11 +1448,22 @@ def _schur_replay_ldlq_quantize(
             np.float32
         )
 
+    # G^2PTQ trust-region first-order gradient compensation without explicit KxK inverse.
+    if g_work is not None and tr_alpha != 0.0:
+        y_g = np.linalg.solve(l_mat, g_work[:out_n].astype(np.float64).T)
+        step = np.linalg.solve(l_mat.T, y_g).T
+        w_work[:out_n] = _apply_trust_region_step_np(w_work[:out_n], step, tr_alpha)
+
     h_out_pad: np.ndarray | None = None
+    row_w_3d: np.ndarray | None = None
     if h_out is not None:
         h_out_pad = np.ones((n_blocks * tile_rows,), dtype=np.float32)
         h_out_pad[:out_n] = np.maximum(np.asarray(h_out, dtype=np.float32).reshape(-1)[:out_n], np.float32(1e-12))
+        rw_zero = np.zeros((n_blocks * tile_rows,), dtype=np.float64)
+        rw_zero[:out_n] = h_out_pad[:out_n].astype(np.float64)
+        row_w_3d = rw_zero.reshape(n_blocks, tile_rows, 1)
 
+    n_jarq = max(1, int(jarq_iters))
     bpt = (TILE_LEN * codec.codebook.bits) // 8
     packed_grid = np.zeros((n_blocks, n_groups, bpt), dtype=np.uint8)
     scales_grid = np.zeros((n_blocks, n_groups), dtype=np.float32)
@@ -1261,40 +1484,83 @@ def _schur_replay_ldlq_quantize(
             block = w_work[:, c0:c1]
 
         tiles_g = np.ascontiguousarray(block.reshape(n_blocks, TILE_LEN), dtype=np.float32)
-        if curvature_weight:
-            d_blk = np.maximum(np.diag(s_gg).astype(np.float32), np.float32(1e-12))
-            p_g, s_g = curvature_schur_viterbi_encode(
-                tiles_g,
-                d_blk,
-                codec.codebook,
-                schur_hessian=s_gg,
-                schur_block=schur_block,
-                h_out=h_out_pad,
-                subspace_dim=subspace_dim,
-            )
-        else:
-            p_g, s_g = codec.encode_tiles(tiles_g)
+        d_blk = np.maximum(np.diag(s_gg).astype(np.float32), np.float32(1e-12)) if curvature_weight else None
 
-        dec_raw = codec.decode_tiles(p_g, s_g).reshape(n_blocks, tile_rows, subspace_dim)
-        safe_s = np.where(np.abs(s_g) > np.float32(1e-12), s_g, np.float32(1.0))
-        u_block = (dec_raw / safe_s[:, None, None]).reshape(n_blocks * tile_rows, subspace_dim)
-        if h_out_pad is None:
+        def _encode_block(t_in: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            if curvature_weight:
+                assert d_blk is not None
+                return curvature_schur_viterbi_encode(
+                    t_in,
+                    d_blk,
+                    codec.codebook,
+                    schur_hessian=s_gg,
+                    schur_block=schur_block,
+                    h_out=h_out_pad,
+                    subspace_dim=subspace_dim,
+                )
+            return codec.encode_tiles(t_in)
+
+        blk64 = block.astype(np.float64)
+
+        def _refit_schur(p_c: np.ndarray, s_c: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            dec_raw = codec.decode_tiles(p_c, s_c).reshape(n_blocks, tile_rows, subspace_dim)
+            safe_s = np.where(np.abs(s_c) > np.float32(1e-12), s_c, np.float32(1.0))
+            u_b = (dec_raw / safe_s[:, None, None]).reshape(n_blocks * tile_rows, subspace_dim)
             s_opt = schur_replay_block_scales(
-                block, u_block, s_gg, subspace_dim, fallback_scales=s_g
+                block, u_b, s_gg, subspace_dim, fallback_scales=s_c, h_out=h_out_pad
             )
-            s_final = np.where(np.abs(s_g) > np.float32(1e-12), s_opt, s_g).astype(np.float32)
-        else:
-            s_final = s_g.astype(np.float32)
+            s_ref = np.where(
+                (np.abs(s_c) > np.float32(1e-12)) & (s_opt > np.float32(0.0)) & np.isfinite(s_opt),
+                s_opt,
+                s_c,
+            ).astype(np.float32)
+            dec_ref = (
+                u_b.reshape(n_blocks, tile_rows, subspace_dim) * s_ref[:, None, None]
+            ).reshape(n_blocks * tile_rows, subspace_dim)
+            err = blk64 - dec_ref.astype(np.float64)
+            es = err @ s_gg
+            loss_3 = (err * es).reshape(n_blocks, tile_rows, subspace_dim)
+            loss = (row_w_3d * loss_3).sum(axis=(1, 2)) if row_w_3d is not None else loss_3.sum(axis=(1, 2))
+            return s_ref, dec_ref, loss
+
+        p_g, s_g = _encode_block(tiles_g)
+        best_p = p_g
+        best_s, best_dec, best_loss = _refit_schur(p_g, s_g)
+
+        if n_jarq > 1:
+            d_diag = np.maximum(np.diag(s_gg), 1e-12)
+            s_off_inv_d = (s_gg - np.diag(d_diag)) / d_diag[None, :]
+            blk_flat = blk64.reshape(n_blocks, TILE_LEN)
+            blk_norm = np.linalg.norm(blk_flat, axis=1)
+            for it in range(1, n_jarq):
+                dw = (blk64 - best_dec.astype(np.float64)) @ s_off_inv_d
+                dw_flat = dw.reshape(n_blocks, TILE_LEN)
+                dw_norm = np.maximum(np.linalg.norm(dw_flat, axis=1), 1e-12)
+                cap = np.minimum(1.0, (0.5 * blk_norm) / dw_norm)
+                eta = 0.5 / float(it)
+                w_cand = np.ascontiguousarray(
+                    (blk_flat + (eta * cap)[:, None] * dw_flat).astype(np.float32)
+                )
+                p_cand, s_cand_raw = _encode_block(w_cand)
+                s_cand, dec_cand, cand_loss = _refit_schur(p_cand, s_cand_raw)
+                improved = (cand_loss < best_loss) & np.isfinite(cand_loss)
+                if not np.any(improved):
+                    break
+                best_loss = np.where(improved, cand_loss, best_loss)
+                best_p = np.where(improved[:, None], p_cand, best_p)
+                best_s = np.where(improved, s_cand, best_s)
+                best_dec = np.where(
+                    improved[:, None, None],
+                    dec_cand.reshape(n_blocks, tile_rows, subspace_dim),
+                    best_dec.reshape(n_blocks, tile_rows, subspace_dim),
+                ).reshape(n_blocks * tile_rows, subspace_dim)
 
         orig_g = int(perm[g])
-        packed_grid[:, orig_g, :] = p_g
-        scales_grid[:, orig_g] = s_final
+        packed_grid[:, orig_g, :] = best_p
+        scales_grid[:, orig_g] = best_s
 
         if g > 0:
-            dec_g = (
-                u_block.reshape(n_blocks, tile_rows, subspace_dim) * s_final[:, None, None]
-            ).reshape(n_blocks * tile_rows, subspace_dim)
-            err_g = block.astype(np.float64) - dec_g.astype(np.float64)
+            err_g = blk64 - best_dec.astype(np.float64)
             # Replay quantization error into earlier blocks in L-space (zero KxK inverse).
             err_l[:, :c0] += err_g @ l_mat[c0:c1, :c0]
 
@@ -1315,6 +1581,9 @@ def _ldlq_group_quantize_gpu(
     gptaq_alpha: float = 0.25,
     curvature_weight: bool = False,
     h_out: torch.Tensor | None = None,
+    jarq_iters: int = 1,
+    grad_w: torch.Tensor | None = None,
+    tr_alpha: float = 0.25,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """GPU-resident Hessian-aware LDLQ error feedback + MAX Mojo/CUDA GPU Viterbi."""
     dev = w_rot.device
@@ -1331,6 +1600,28 @@ def _ldlq_group_quantize_gpu(
         w_work = w_rot.clone()
 
     c_work = dx_x_rot
+    g_work: torch.Tensor | None = None
+    if grad_w is not None:
+        g_work = grad_w.detach().to(device=dev, dtype=torch.float32)
+        if g_work.ndim != 2 or g_work.shape[0] < out_n:
+            raise ValueError(
+                f"grad_w must be 2D with at least {out_n} rows, got {tuple(g_work.shape)}"
+            )
+        if g_work.shape[1] < padded_in:
+            g_work = torch.cat(
+                [
+                    g_work[:out_n],
+                    torch.zeros((out_n, padded_in - g_work.shape[1]), dtype=torch.float32, device=dev),
+                ],
+                dim=1,
+            )
+        elif g_work.shape[1] > padded_in:
+            raise ValueError(
+                f"grad_w column count {g_work.shape[1]} exceeds padded_in {padded_in}"
+            )
+        else:
+            g_work = g_work[:out_n]
+
     if energy_ordering and n_groups > 1:
         group_energy = h_rot.diagonal().to(dtype=torch.float64).reshape(n_groups, subspace_dim).sum(dim=1)
         desc_order = torch.argsort(group_energy, descending=True, stable=True)
@@ -1344,6 +1635,8 @@ def _ldlq_group_quantize_gpu(
             h_work = h_rot.index_select(0, col_perm).index_select(1, col_perm).contiguous()
             if c_work is not None:
                 c_work = c_work.index_select(0, col_perm).index_select(1, col_perm).contiguous()
+            if g_work is not None:
+                g_work = g_work.index_select(1, col_perm).contiguous()
         else:
             h_work = h_rot
         perm_list = [int(x) for x in perm.tolist()]
@@ -1409,6 +1702,51 @@ def _ldlq_group_quantize_gpu(
         w_work[:out_n].addmm_(w_orig, p_mat, alpha=float(gptaq_alpha))
         del p_mat, w_orig
 
+    # G^2PTQ trust-region first-order gradient compensation: W <- W - beta * (G @ H^-1).
+    if g_work is not None and tr_alpha != 0.0:
+        step = (g_work @ r_inv) @ r_inv.T
+        step = torch.nan_to_num(step, nan=0.0, posinf=0.0, neginf=0.0)
+        w_norm = torch.linalg.vector_norm(w_work[:out_n], dim=1)
+        row_scale = step.abs().amax(dim=1).clamp_min(1e-12)
+        step_n = step / row_scale[:, None]
+        s_norm_n = torch.linalg.vector_norm(step_n, dim=1)
+        s_norm = s_norm_n * row_scale
+        max_step = abs(float(tr_alpha)) * w_norm
+        finite_row = torch.isfinite(s_norm) & torch.isfinite(w_norm)
+        clamp_row = finite_row & (s_norm > max_step) & (s_norm_n > 1e-12)
+        keep_row = finite_row & (s_norm <= max_step) & (s_norm > 1e-12)
+        scaled_step = (max_step / s_norm_n.clamp_min(1e-12))[:, None] * step_n
+        delta = torch.where(
+            clamp_row[:, None],
+            scaled_step,
+            torch.where(keep_row[:, None], step, torch.zeros_like(step)),
+        )
+        w_work[:out_n].sub_(delta)
+        del g_work, step, w_norm, row_scale, step_n, s_norm_n, s_norm, max_step
+        del finite_row, clamp_row, keep_row, scaled_step, delta
+
+    row_w: torch.Tensor | None = None
+    if h_out is not None:
+        ho = h_out.detach().to(device=dev, dtype=torch.float32)
+        if ho.ndim == 2 and tuple(ho.shape) == (n_blocks, tile_rows):
+            row_w = ho.clamp_min(1e-12).unsqueeze(2)
+        else:
+            ho_flat = ho.reshape(-1)
+            if ho_flat.numel() == tile_rows:
+                row_w = ho_flat.clamp_min(1e-12).view(1, tile_rows, 1).expand(n_blocks, tile_rows, 1)
+            elif ho_flat.numel() == n_blocks * tile_rows:
+                row_w = ho_flat.clamp_min(1e-12).view(n_blocks, tile_rows, 1)
+            elif ho_flat.numel() >= out_n:
+                rw_pad = torch.zeros((n_blocks * tile_rows,), dtype=torch.float32, device=dev)
+                rw_pad[:out_n] = ho_flat[:out_n].clamp_min(1e-12)
+                row_w = rw_pad.view(n_blocks, tile_rows, 1)
+            else:
+                raise ValueError(
+                    f"h_out shape {tuple(ho.shape)} incompatible with out_n={out_n}, "
+                    f"n_blocks={n_blocks}, tile_rows={tile_rows}"
+                )
+
+    n_jarq = max(1, int(jarq_iters))
     bpt = (TILE_LEN * codec.codebook.bits) // 8
     packed_grid = torch.empty((n_blocks, n_groups, bpt), dtype=torch.uint8, device=dev)
     scales_grid = torch.empty((n_blocks, n_groups), dtype=torch.float32, device=dev)
@@ -1425,6 +1763,38 @@ def _ldlq_group_quantize_gpu(
             if curvature_weight
             else None
         )
+
+        def _refit_scale_and_loss(
+            p_cand: torch.Tensor, s_cand: torch.Tensor, compute_loss: bool
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+            dec = codec.decode_tiles_gpu(p_cand, s_cand).reshape(n_blocks * tile_rows, subspace_dim)
+            safe_s = torch.where(s_cand.abs() > 1e-12, s_cand, torch.ones_like(s_cand))
+            u_blk = (
+                dec.reshape(n_blocks, tile_rows, subspace_dim) / safe_s[:, None, None]
+            ).reshape(n_blocks * tile_rows, subspace_dim)
+            u_s = u_blk @ s_gg
+            num_3d = (block * u_s).reshape(n_blocks, tile_rows, subspace_dim)
+            den_3d = (u_blk * u_s).reshape(n_blocks, tile_rows, subspace_dim)
+            if row_w is not None:
+                num = (row_w * num_3d).sum(dim=(1, 2))
+                den = (row_w * den_3d).sum(dim=(1, 2))
+            else:
+                num = num_3d.sum(dim=(1, 2))
+                den = den_3d.sum(dim=(1, 2))
+            valid = (s_cand.abs() > 1e-12) & (den > 1e-12) & torch.isfinite(num) & torch.isfinite(den)
+            s_opt = torch.where(valid, num / den.clamp_min(1e-12), s_cand)
+            s_ref = torch.where((s_opt > 0.0) & torch.isfinite(s_opt), s_opt, s_cand)
+            dec_ref = (
+                u_blk.reshape(n_blocks, tile_rows, subspace_dim) * s_ref[:, None, None]
+            ).reshape(n_blocks * tile_rows, subspace_dim)
+            if not compute_loss:
+                return s_ref, dec_ref, None
+            err = block - dec_ref
+            es = err @ s_gg
+            loss_3d = (err * es).reshape(n_blocks, tile_rows, subspace_dim)
+            loss = (row_w * loss_3d).sum(dim=(1, 2)) if row_w is not None else loss_3d.sum(dim=(1, 2))
+            return s_ref, dec_ref, loss
+
         p_g, s_g = codec.encode_tiles_gpu(
             tiles_g,
             d_col=d_col_g,
@@ -1433,32 +1803,56 @@ def _ldlq_group_quantize_gpu(
             n_groups=1,
             scale_iters=3,
         )
-        dec_g = codec.decode_tiles_gpu(p_g, s_g).reshape(n_blocks * tile_rows, subspace_dim)
+        # Closed-form optimal tile scale under the exact Kronecker Schur Hessian H_G x S_gg.
+        best_p = p_g
+        best_s, best_dec, best_loss = _refit_scale_and_loss(p_g, s_g, compute_loss=(n_jarq > 1))
 
-        # Closed-form optimal tile scale under the exact conditional Schur Hessian S_gg = L_gg L_gg^T.
-        if h_out is None:
-            safe_s = torch.where(s_g.abs() > 1e-12, s_g, torch.ones_like(s_g))
-            u_blk = (
-                dec_g.reshape(n_blocks, tile_rows, subspace_dim) / safe_s[:, None, None]
-            ).reshape(n_blocks * tile_rows, subspace_dim)
-            u_s = u_blk @ s_gg
-            num = (block * u_s).reshape(n_blocks, tile_rows, subspace_dim).sum(dim=(1, 2))
-            den = (u_blk * u_s).reshape(n_blocks, tile_rows, subspace_dim).sum(dim=(1, 2))
-            valid = (s_g.abs() > 1e-12) & (den > 1e-12) & torch.isfinite(num) & torch.isfinite(den)
-            s_opt = torch.where(valid, num / den.clamp_min(1e-12), s_g)
-            s_final = torch.where((s_opt > 0.0) & torch.isfinite(s_opt), s_opt, s_g)
-            dec_g = (
-                u_blk.reshape(n_blocks, tile_rows, subspace_dim) * s_final[:, None, None]
-            ).reshape(n_blocks * tile_rows, subspace_dim)
-        else:
-            s_final = s_g
+        # JARQ alternating GPU refit: damped off-diagonal Schur residual re-encode + H_G x S_gg scale refit,
+        # accepting per-tile updates only when exact H_G x S_gg distortion strictly decreases.
+        if n_jarq > 1:
+            assert best_loss is not None
+            d_diag = torch.diagonal(s_gg).clamp_min(1e-12)
+            s_off_inv_d = (s_gg - torch.diag(d_diag)) / d_diag.unsqueeze(0)
+            blk_3d = block.reshape(n_blocks, tile_rows, subspace_dim)
+            blk_norm = torch.linalg.vector_norm(blk_3d, dim=(1, 2))
+            for it in range(1, n_jarq):
+                dw_3d = ((block - best_dec) @ s_off_inv_d).reshape(n_blocks, tile_rows, subspace_dim)
+                dw_norm = torch.linalg.vector_norm(dw_3d, dim=(1, 2)).clamp_min(1e-12)
+                cap = torch.minimum(torch.ones_like(dw_norm), (0.5 * blk_norm) / dw_norm)
+                eta = 0.5 / float(it)
+                tiles_cand = (
+                    blk_3d + (eta * cap)[:, None, None] * dw_3d
+                ).reshape(n_blocks, TILE_LEN).contiguous()
+                p_cand, s_cand_raw = codec.encode_tiles_gpu(
+                    tiles_cand,
+                    d_col=d_col_g,
+                    h_out=h_out,
+                    subspace_dim=subspace_dim,
+                    n_groups=1,
+                    scale_iters=3,
+                )
+                s_cand, dec_cand, cand_loss = _refit_scale_and_loss(
+                    p_cand, s_cand_raw, compute_loss=True
+                )
+                assert cand_loss is not None
+                improved = (cand_loss < best_loss) & torch.isfinite(cand_loss)
+                if not bool(torch.any(improved)):
+                    break
+                best_loss = torch.where(improved, cand_loss, best_loss)
+                best_p = torch.where(improved[:, None], p_cand, best_p)
+                best_s = torch.where(improved, s_cand, best_s)
+                best_dec = torch.where(
+                    improved[:, None, None],
+                    dec_cand.reshape(n_blocks, tile_rows, subspace_dim),
+                    best_dec.reshape(n_blocks, tile_rows, subspace_dim),
+                ).reshape(n_blocks * tile_rows, subspace_dim)
 
         orig_g = perm_list[g]
-        packed_grid[:, orig_g, :] = p_g
-        scales_grid[:, orig_g] = s_final
+        packed_grid[:, orig_g, :] = best_p
+        scales_grid[:, orig_g] = best_s
 
         if g > 0:
-            err_g = block - dec_g
+            err_g = block - best_dec
             fb = -(r_inv[:c0, c0:c1] @ r_mat[c0:c1, c0:c1]).T
             w_work[:, :c0].addmm_(err_g, fb)
 
@@ -1532,6 +1926,9 @@ def quantize_matrix(
     h_out: torch.Tensor | np.ndarray | None = None,
     schur_block: int = 16,
     skip_input_rotation: bool = False,
+    jarq_iters: int = 1,
+    grad_w: torch.Tensor | None = None,
+    tr_alpha: float = 0.25,
 ) -> QuantizedMatrix:
     """Quantize a 2D [out_features, in_features] matrix into CPTC-TQIR format."""
     if weight.ndim != 2:
@@ -1560,6 +1957,10 @@ def quantize_matrix(
     if dX_X is not None and tuple(dX_X.shape) != (in_features, in_features):
         raise ValueError(
             f"dX_X must have shape ({in_features}, {in_features}), got {tuple(dX_X.shape)}"
+        )
+    if grad_w is not None and tuple(grad_w.shape) != (out_features, in_features):
+        raise ValueError(
+            f"grad_w must have shape ({out_features}, {in_features}), got {tuple(grad_w.shape)}"
         )
 
     h_out_np: np.ndarray | None = None
@@ -1638,6 +2039,22 @@ def quantize_matrix(
                             dx_rot_t.T.contiguous(), signs_t, b, inverse=False
                         ).T.contiguous()
 
+                g_rot_t: torch.Tensor | None = None
+                if grad_w is not None and tr_alpha != 0.0:
+                    g_t = grad_w.detach().to(device=dev, dtype=torch.float32)
+                    if svh_t is not None:
+                        g_t = g_t / svh_t
+                    if padded_in > in_features:
+                        g_t = torch.cat(
+                            [g_t, torch.zeros((out_features, padded_in - in_features), dtype=torch.float32, device=dev)],
+                            dim=1,
+                        )
+                    if skip_input_rotation:
+                        g_rot_t = g_t.contiguous()
+                    else:
+                        g_rot_t = _signed_fwht_torch(g_t, signs_t, b, inverse=False)
+                        del g_t
+
                 packed_t, scales_t = _ldlq_group_quantize_gpu(
                     w_rot_t,
                     h_rot_t,
@@ -1649,8 +2066,11 @@ def quantize_matrix(
                     gptaq_alpha=gptaq_alpha,
                     curvature_weight=bool(curvature_weight),
                     h_out=h_out_t,
+                    jarq_iters=jarq_iters,
+                    grad_w=g_rot_t,
+                    tr_alpha=tr_alpha,
                 )
-                del h_rot_t, w_rot_t, dx_rot_t
+                del h_rot_t, w_rot_t, dx_rot_t, g_rot_t
                 packed_cpu = packed_t.reshape(-1).cpu()
                 scales_cpu = scales_t.cpu()
                 del packed_t, scales_t
@@ -1792,6 +2212,15 @@ def quantize_matrix(
                 dx_rot = _signed_fwht_np(dx_np, signs_np, b, inverse=False)
                 dx_rot = _signed_fwht_np(dx_rot.T, signs_np, b, inverse=False).T
 
+        g_rot: np.ndarray | None = None
+        if grad_w is not None and tr_alpha != 0.0:
+            g_np = grad_w.detach().cpu().to(torch.float32).numpy()
+            if svh_np is not None:
+                g_np = (g_np / svh_np[:, None]).astype(np.float32, copy=False)
+            if padded_in > in_features:
+                g_np = np.pad(g_np, ((0, 0), (0, padded_in - in_features)), mode="constant")
+            g_rot = g_np if skip_input_rotation else _signed_fwht_np(g_np, signs_np, b, inverse=False)
+
         if schur_replay or curvature_weight:
             packed_2d, scales_1d = _schur_replay_ldlq_quantize(
                 w_rot,
@@ -1805,6 +2234,9 @@ def quantize_matrix(
                 gptaq_alpha=gptaq_alpha,
                 h_out=h_out_np,
                 schur_block=schur_block,
+                grad_w_rot=g_rot,
+                tr_alpha=tr_alpha,
+                jarq_iters=jarq_iters,
             )
         else:
             packed_2d, scales_1d = _ldlq_group_quantize(
@@ -1816,6 +2248,10 @@ def quantize_matrix(
                 energy_ordering=energy_ordering,
                 dx_x_rot=dx_rot,
                 gptaq_alpha=gptaq_alpha,
+                grad_w_rot=g_rot,
+                tr_alpha=tr_alpha,
+                h_out=h_out_np,
+                jarq_iters=jarq_iters,
             )
     elif curvature_weight and hessian is not None:
         h_np = hessian.detach().cpu().to(torch.float32).numpy()
@@ -1894,6 +2330,9 @@ def quantize_matrix_ldlq(
     h_out: torch.Tensor | np.ndarray | None = None,
     schur_block: int = 16,
     skip_input_rotation: bool = False,
+    jarq_iters: int = 1,
+    grad_w: torch.Tensor | None = None,
+    tr_alpha: float = 0.25,
 ) -> QuantizedMatrix:
     """Hessian-aware LDLQ (and optional GPTAQ asymmetric) matrix quantizer."""
     return quantize_matrix(
@@ -1918,6 +2357,9 @@ def quantize_matrix_ldlq(
         h_out=h_out,
         schur_block=schur_block,
         skip_input_rotation=skip_input_rotation,
+        jarq_iters=jarq_iters,
+        grad_w=grad_w,
+        tr_alpha=tr_alpha,
     )
 
 

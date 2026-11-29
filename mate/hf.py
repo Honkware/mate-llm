@@ -180,6 +180,7 @@ def _collect_calibration_inputs(
         if name in target_names and isinstance(mod, nn.Linear):
             handles.append(mod.register_forward_hook(make_hook(name)))
 
+    model_dev = next(model.parameters()).device if any(True for _ in model.parameters()) else torch.device("cpu")
     was_training = model.training
     model.eval()
     try:
@@ -188,10 +189,11 @@ def _collect_calibration_inputs(
                 batch_ptr_to_group.clear()
                 cur_parent[0] = ""
                 cur_live_tensors.clear()
-                if isinstance(batch, dict):
-                    model(**batch)
+                b_dev = _move_nested(batch, model_dev)
+                if isinstance(b_dev, dict):
+                    model(**b_dev)
                 else:
-                    model(batch)
+                    model(b_dev)
     finally:
         cur_live_tensors.clear()
         for h in handles:
@@ -202,6 +204,137 @@ def _collect_calibration_inputs(
     for gid in name_to_group.values():
         ref_counts[gid] = ref_counts.get(gid, 0) + 1
     return name_to_group, group_chunks, ref_counts
+
+
+def _collect_hessian_diags(
+    model: nn.Module,
+    calibration_batches: Iterable[Any],
+    target_names: set[str],
+) -> dict[str, torch.Tensor]:
+    """Accumulate per-layer input Hessian diagonals (1/N) sum(x^2) on device without buffering activations."""
+    diag_sums: dict[str, torch.Tensor] = {}
+    diag_counts: dict[str, int] = {}
+    handles: list[Any] = []
+
+    def make_hook(name: str):
+        def _hook(_mod: nn.Module, inp: tuple[Any, ...], _out: Any) -> None:
+            if not inp or not isinstance(inp[0], torch.Tensor):
+                return
+            x = inp[0].detach()
+            if x.ndim < 2:
+                return
+            x2d = x.reshape(-1, x.shape[-1]).to(dtype=torch.float32)
+            sq = (x2d * x2d).sum(dim=0)
+            if name not in diag_sums:
+                diag_sums[name] = sq
+                diag_counts[name] = int(x2d.shape[0])
+            else:
+                diag_sums[name].add_(sq)
+                diag_counts[name] += int(x2d.shape[0])
+
+        return _hook
+
+    for name, mod in model.named_modules():
+        if name in target_names and isinstance(mod, nn.Linear):
+            handles.append(mod.register_forward_hook(make_hook(name)))
+
+    model_dev = next(model.parameters()).device if any(True for _ in model.parameters()) else torch.device("cpu")
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.no_grad():
+            for batch in calibration_batches:
+                b_dev = _move_nested(batch, model_dev)
+                if isinstance(b_dev, dict):
+                    model(**b_dev)
+                else:
+                    model(b_dev)
+    finally:
+        for h in handles:
+            h.remove()
+        model.train(was_training)
+
+    return {
+        name: (s / float(max(1, diag_counts.get(name, 1)))).cpu()
+        for name, s in diag_sums.items()
+    }
+
+
+def _collect_output_grad_cov(
+    model: nn.Module,
+    calibration_batches: Iterable[Any],
+    target_names: set[str],
+) -> dict[str, torch.Tensor]:
+    """Collect per-layer output-gradient covariance diag(H_G) = (1/N) sum(g_y^2) via 1 backward pass."""
+    grad_sums: dict[str, torch.Tensor] = {}
+    grad_counts: dict[str, int] = {}
+    handles: list[Any] = []
+
+    def make_bwd_hook(name: str):
+        def _hook(_mod: nn.Module, _grad_in: Any, grad_out: tuple[Any, ...]) -> None:
+            if not grad_out or not isinstance(grad_out[0], torch.Tensor):
+                return
+            g = grad_out[0].detach()
+            if g.ndim < 2:
+                return
+            g2d = g.reshape(-1, g.shape[-1]).to(dtype=torch.float32)
+            sq = (g2d * g2d).sum(dim=0)
+            if name not in grad_sums:
+                grad_sums[name] = sq
+                grad_counts[name] = int(g2d.shape[0])
+            else:
+                grad_sums[name].add_(sq)
+                grad_counts[name] += int(g2d.shape[0])
+
+        return _hook
+
+    saved_req_grad: list[tuple[nn.Parameter, bool]] = []
+    for p in model.parameters():
+        saved_req_grad.append((p, p.requires_grad))
+        p.requires_grad_(False)
+
+    # Enable grad on first target weight or input embeddings so autograd builds the graph.
+    for name, mod in model.named_modules():
+        if name in target_names and isinstance(mod, nn.Linear):
+            mod.weight.requires_grad_(True)
+            handles.append(mod.register_full_backward_hook(make_bwd_hook(name)))
+
+    model_dev = next(model.parameters()).device if any(True for _ in model.parameters()) else torch.device("cpu")
+    was_training = model.training
+    model.eval()
+    try:
+        for batch in calibration_batches:
+            model.zero_grad(set_to_none=True)
+            b_dev = _move_nested(batch, model_dev)
+            if isinstance(b_dev, dict):
+                input_ids = b_dev.get("input_ids")
+                out = model(**b_dev)
+            else:
+                input_ids = b_dev if isinstance(b_dev, torch.Tensor) else None
+                out = model(b_dev)
+            logits = out.logits if hasattr(out, "logits") else (out[0] if isinstance(out, tuple) else out)
+            if not isinstance(logits, torch.Tensor) or not logits.requires_grad:
+                continue
+            if input_ids is not None and logits.ndim == 3 and logits.shape[1] >= 2:
+                shift_logits = logits[:, :-1, :].reshape(-1, logits.shape[-1]).float()
+                shift_labels = input_ids[:, 1:].reshape(-1).long()
+                loss = torch.nn.functional.cross_entropy(shift_logits, shift_labels)
+            else:
+                loss = (logits.float() ** 2).mean()
+            loss.backward()
+            del out, logits, loss
+    finally:
+        model.zero_grad(set_to_none=True)
+        for h in handles:
+            h.remove()
+        for p, rg in saved_req_grad:
+            p.requires_grad_(rg)
+        model.train(was_training)
+
+    return {
+        name: (s / float(max(1, grad_counts.get(name, 1)))).cpu()
+        for name, s in grad_sums.items()
+    }
 
 
 def _materialize_hessian(chunks: list[torch.Tensor], device: torch.device) -> torch.Tensor:
@@ -523,14 +656,18 @@ def _quantize_trellis_with_optional_gptaq(
     compute_mode: str,
     auto_svh: bool = False,
     subspace_dim: int | None = None,
+    h_out: torch.Tensor | None = None,
+    jarq_iters: int = 1,
+    grad_w: torch.Tensor | None = None,
+    tr_alpha: float = 0.25,
 ) -> TrellisLinear:
-    """Quantize an nn.Linear to TrellisLinear, forwarding dX_X, svh, and subspace_dim."""
+    """Quantize an nn.Linear to TrellisLinear, forwarding dX_X, svh, h_out, jarq_iters, grad_w, and subspace_dim."""
     input_rotated = bool(getattr(lin, "input_already_rotated", False))
     svh_np = None
     if auto_svh and lin.weight.shape[0] >= 256:
         svh_fn = getattr(_quantize_mod, "compute_svh_scales", None)
         if callable(svh_fn):
-            svh_np = svh_fn(lin.weight.data)
+            svh_np = svh_fn(lin.weight.data, h_out=h_out)
 
     if mode == "ldlq" and hessian is not None:
         ldlq_fn = getattr(_quantize_mod, "quantize_matrix_ldlq", None)
@@ -549,6 +686,10 @@ def _quantize_trellis_with_optional_gptaq(
                 "skip_input_rotation": input_rotated,
                 "svh": svh_np,
                 "subspace_dim": subspace_dim,
+                "h_out": h_out,
+                "jarq_iters": jarq_iters,
+                "grad_w": grad_w,
+                "tr_alpha": tr_alpha,
             }
             if dX_X is not None and dx_key is not None:
                 call_kw[dx_key] = dX_X
@@ -572,6 +713,14 @@ def _quantize_trellis_with_optional_gptaq(
             extra_kw["svh"] = svh_np
         if "subspace_dim" in qm_params:
             extra_kw["subspace_dim"] = subspace_dim
+        if "h_out" in qm_params and h_out is not None:
+            extra_kw["h_out"] = h_out
+        if "jarq_iters" in qm_params:
+            extra_kw["jarq_iters"] = jarq_iters
+        if "grad_w" in qm_params and grad_w is not None:
+            extra_kw["grad_w"] = grad_w
+            if "tr_alpha" in qm_params:
+                extra_kw["tr_alpha"] = tr_alpha
         qm = _quantize_mod.quantize_matrix(
             lin.weight.data,
             bits=bits,
@@ -634,6 +783,9 @@ def quantize_model(
     auto_svh: bool = False,
     subspace_dim: int | None = None,
     awq_mlp_smooth: bool = False,
+    kronq_h_out: bool = False,
+    jarq_iters: int = 1,
+    g2ptq_alpha: float = 0.0,
 ) -> QuantReport:
     """Replace eligible nn.Linear layers in-place using CPTC-TQIR, HRQ, or INT8.
 
@@ -698,7 +850,8 @@ def quantize_model(
     name_to_group: dict[str, int] = {}
     group_chunks: dict[int, list[torch.Tensor]] = {}
     group_refs: dict[int, int] = {}
-    if ((mode == "ldlq" and not use_sequential) or target_bpw is not None) and cal_batches is not None:
+    seq_hess_diags: dict[str, torch.Tensor] | None = None
+    if mode == "ldlq" and not use_sequential and cal_batches is not None:
         t_h0 = time.perf_counter()
         name_to_group, group_chunks, group_refs = _collect_calibration_inputs(
             model, cal_batches, {n for n, _ in targets}
@@ -709,6 +862,30 @@ def quantize_model(
                 f"  collected calibration inputs for {len(name_to_group)} layers "
                 f"({len(group_chunks)} unique groups, {act_mb:.1f} MB) "
                 f"in {time.perf_counter() - t_h0:.1f}s",
+                flush=True,
+            )
+    elif use_sequential and target_bpw is not None and cal_batches is not None:
+        t_h0 = time.perf_counter()
+        sens_batches = cal_batches[:8] if len(cal_batches) > 8 else cal_batches
+        seq_hess_diags = _collect_hessian_diags(
+            model, sens_batches, {n for n, _ in targets}
+        )
+        if verbose:
+            print(
+                f"  collected streaming Hessian diags for {len(seq_hess_diags)} layers "
+                f"({len(sens_batches)} batches) in {time.perf_counter() - t_h0:.1f}s",
+                flush=True,
+            )
+
+    h_out_diags: dict[str, torch.Tensor] = {}
+    if kronq_h_out and cal_batches is not None and targets:
+        t_hg0 = time.perf_counter()
+        hg_batches = cal_batches[:8] if (isinstance(cal_batches, list) and len(cal_batches) > 8) else cal_batches
+        h_out_diags = _collect_output_grad_cov(model, hg_batches, {n for n, _ in targets})
+        if verbose:
+            print(
+                f"  collected KronQ output-gradient cov diag(H_G) for {len(h_out_diags)} layers "
+                f"in {time.perf_counter() - t_hg0:.1f}s",
                 flush=True,
             )
 
@@ -734,14 +911,18 @@ def quantize_model(
                 continue
             lin = model.get_submodule(name)
             assert isinstance(lin, nn.Linear)
-            gid = name_to_group.get(name)
-            h_diag = group_diags.get(gid) if gid is not None else None
+            if seq_hess_diags is not None:
+                h_diag = seq_hess_diags.get(name)
+            else:
+                gid = name_to_group.get(name)
+                h_diag = group_diags.get(gid) if gid is not None else None
             sens = score_layer_sensitivity(
                 name=name,
                 weight=lin.weight,
                 role=role,
                 hessian_diag=h_diag,
                 total_layers=total_layers,
+                h_out_diag=h_out_diags.get(name),
             )
             specs.append(
                 LayerSpec(
@@ -753,11 +934,15 @@ def quantize_model(
                 )
             )
         del group_diags
+        seq_hess_diags = None
+        cand_bits = tuple(range(max(2, int(min_bits)), max(int(min_bits), int(max_bits)) + 1))
         plan = allocate_mixed_precision(
             specs,
             target_bpw=target_bpw,
+            candidate_bits=cand_bits,
             min_bits=min_bits,
             max_bits=max_bits,
+            fusion_groups=True,
         )
         bits_by_layer = plan.bits_by_layer
         bit_histogram = dict(plan.bit_histogram)
@@ -798,6 +983,7 @@ def quantize_model(
         role: str,
         hess: torch.Tensor | None,
         dx_x: torch.Tensor | None = None,
+        grad_w: torch.Tensor | None = None,
     ) -> None:
         nonlocal orig_bytes, quant_bytes, quantized_so_far
         lin = model.get_submodule(name)
@@ -849,6 +1035,12 @@ def quantize_model(
                     seed=layer_seed,
                     role=role,
                     compute_mode=pol.compute_mode,
+                    subspace_dim_in=subspace_dim,
+                    subspace_dim_out=subspace_dim,
+                    dX_X=dx_x,
+                    jarq_iters=jarq_iters,
+                    grad_w=grad_w,
+                    tr_alpha=g2ptq_alpha if g2ptq_alpha > 0.0 else 0.25,
                 )
             else:
                 repl = _quantize_trellis_with_optional_gptaq(
@@ -864,6 +1056,10 @@ def quantize_model(
                     compute_mode=pol.compute_mode,
                     auto_svh=auto_svh,
                     subspace_dim=subspace_dim,
+                    h_out=h_out_diags.get(name),
+                    jarq_iters=jarq_iters,
+                    grad_w=grad_w,
+                    tr_alpha=g2ptq_alpha if g2ptq_alpha > 0.0 else 0.25,
                 )
             quant_bytes += repl.weight_bytes()
 
@@ -928,107 +1124,169 @@ def quantize_model(
                 except Exception:
                     keep_on_gpu = False
 
-            fp_acts: dict[str, list[torch.Tensor]] = {}
+            n_cal = len(block_in_q)
+            chunk_bs = 16
             next_block_in_fp: list[torch.Tensor] = []
-            if gptaq:
-                next_block_in_fp, fp_acts = _run_decoder_block(
-                    block,
-                    block_in_fp,
-                    passed_as_kw,
-                    layer_aux[l_idx],
-                    hook_mods,
-                    return_outputs=(l_idx + 1 < len(decoder_layers)),
-                    keep_acts_on_device=keep_on_gpu,
-                )
+            hess_by_name: dict[str, torch.Tensor] = {}
+            dx_by_name: dict[str, torch.Tensor] = {}
+            tok_by_name: dict[str, int] = {}
+            # Map each target name to its canonical sibling representative (dedup q/k/v, gate/up).
+            canon_map: dict[str, str] = {}
 
-            if l_idx == 0 and gptaq:
-                q_acts = fp_acts
-            else:
-                _, q_acts = _run_decoder_block(
-                    block,
-                    block_in_q,
-                    passed_as_kw,
-                    layer_aux[l_idx],
-                    hook_mods,
-                    return_outputs=False,
-                    keep_acts_on_device=keep_on_gpu,
-                )
+            for b0 in range(0, n_cal, chunk_bs):
+                b1 = min(n_cal, b0 + chunk_bs)
+                fp_acts_ch: dict[str, list[torch.Tensor]] = {}
+                if gptaq:
+                    out_fp_ch, fp_acts_ch = _run_decoder_block(
+                        block,
+                        block_in_fp[b0:b1],
+                        passed_as_kw[b0:b1],
+                        layer_aux[l_idx][b0:b1],
+                        hook_mods,
+                        return_outputs=(l_idx + 1 < len(decoder_layers)),
+                        keep_acts_on_device=keep_on_gpu,
+                    )
+                    if l_idx + 1 < len(decoder_layers):
+                        next_block_in_fp.extend(out_fp_ch)
+
+                if l_idx == 0 and gptaq:
+                    q_acts_ch = fp_acts_ch
+                else:
+                    _, q_acts_ch = _run_decoder_block(
+                        block,
+                        block_in_q[b0:b1],
+                        passed_as_kw[b0:b1],
+                        layer_aux[l_idx][b0:b1],
+                        hook_mods,
+                        return_outputs=False,
+                        keep_acts_on_device=keep_on_gpu,
+                    )
+
+                if eff_seq_mode == "ldlq":
+                    seen_id_to_canon: dict[int, str] = {}
+                    for name, _ in blk_targets:
+                        if name not in q_acts_ch or not q_acts_ch[name]:
+                            continue
+                        first_id = id(q_acts_ch[name][0])
+                        if first_id in seen_id_to_canon:
+                            canon_map[name] = seen_id_to_canon[first_id]
+                            continue
+                        canon_name = canon_map.get(name, name)
+                        seen_id_to_canon[first_id] = canon_name
+                        canon_map[name] = canon_name
+                        lin_dev = hook_mods[name].weight.device if name in hook_mods else seq_dev
+                        dev_acc = lin_dev if lin_dev.type == "cuda" else torch.device("cpu")
+                        d_in = int(q_acts_ch[name][0].shape[-1])
+                        if canon_name not in hess_by_name:
+                            hess_by_name[canon_name] = torch.zeros((d_in, d_in), dtype=torch.float32, device=dev_acc)
+                            tok_by_name[canon_name] = 0
+                        h_acc = hess_by_name[canon_name]
+                        has_fp_ch = gptaq and l_idx > 0 and name in fp_acts_ch and bool(fp_acts_ch[name])
+                        if has_fp_ch and canon_name not in dx_by_name:
+                            dx_by_name[canon_name] = torch.zeros((d_in, d_in), dtype=torch.float32, device=dev_acc)
+                        dx_acc = dx_by_name.get(canon_name) if has_fp_ch else None
+                        for idx_c, ch_q in enumerate(q_acts_ch[name]):
+                            xq = ch_q.to(device=dev_acc, dtype=torch.float32)
+                            h_acc.addmm_(xq.T, xq)
+                            tok_by_name[canon_name] += int(xq.shape[0])
+                            if dx_acc is not None:
+                                xf = fp_acts_ch[name][idx_c].to(device=dev_acc, dtype=torch.float32)
+                                dx_acc.addmm_((xf - xq).T, xq)
+                                del xf
+                            del xq
+
+                fp_acts_ch.clear()
+                q_acts_ch.clear()
+
+            for cname, h_acc in hess_by_name.items():
+                inv_n = 1.0 / float(max(1, tok_by_name.get(cname, 1)))
+                h_acc.mul_(inv_n)
+                if cname in dx_by_name:
+                    dx_by_name[cname].mul_(inv_n)
 
             if awq_mlp_smooth:
                 mlp_mod = getattr(block, "mlp", None)
                 up_proj = getattr(mlp_mod, "up_proj", None) if mlp_mod is not None else None
                 down_proj = getattr(mlp_mod, "down_proj", None) if mlp_mod is not None else None
                 down_name = f"{blk_prefix}mlp.down_proj"
+                down_canon = canon_map.get(down_name, down_name)
                 if (
                     isinstance(up_proj, nn.Linear)
                     and isinstance(down_proj, nn.Linear)
                     and up_proj.bias is None
                     and up_proj.out_features == down_proj.in_features
-                    and down_name in q_acts
-                    and bool(q_acts[down_name])
+                    and down_canon in hess_by_name
                 ):
                     with torch.no_grad():
-                        d_ff = down_proj.in_features
+                        h_down = hess_by_name[down_canon]
                         dev_m = down_proj.weight.device
-                        act_sq = torch.zeros((d_ff,), dtype=torch.float32, device=dev_m)
-                        n_tok = 0
-                        for ch in q_acts[down_name]:
-                            xf = ch.to(device=dev_m, dtype=torch.float32)
-                            act_sq.add_(xf.pow(2).sum(dim=0))
-                            n_tok += int(xf.shape[0])
-                        act_rms = (act_sq / float(max(1, n_tok))).sqrt().clamp_min(1e-6)
+                        act_rms = h_down.diagonal().to(device=dev_m, dtype=torch.float32).clamp_min(1e-12).sqrt()
                         w_rms = down_proj.weight.float().pow(2).mean(dim=0).sqrt().clamp_min(1e-6)
                         s = (act_rms.pow(0.5) / w_rms.pow(0.5)).clamp(0.25, 4.0)
                         s = s / torch.exp(s.log().mean()).clamp_min(1e-6)
                         up_proj.weight.data.div_(s.to(up_proj.weight.dtype).unsqueeze(1))
                         down_proj.weight.data.mul_(s.to(down_proj.weight.dtype).unsqueeze(0))
-                        inv_s_dev = (1.0 / s).to(dtype=q_acts[down_name][0].dtype, device=q_acts[down_name][0].device)
-                        q_acts[down_name] = [ch * inv_s_dev for ch in q_acts[down_name]]
-                        if down_name in fp_acts and fp_acts[down_name]:
-                            if fp_acts is not q_acts:
-                                inv_s_fp = (1.0 / s).to(dtype=fp_acts[down_name][0].dtype, device=fp_acts[down_name][0].device)
-                                fp_acts[down_name] = [ch * inv_s_fp for ch in fp_acts[down_name]]
+                        inv_s = (1.0 / s).to(device=h_down.device, dtype=torch.float32)
+                        h_down.mul_(inv_s.unsqueeze(1)).mul_(inv_s.unsqueeze(0))
+                        if down_canon in dx_by_name:
+                            dx_by_name[down_canon].mul_(inv_s.unsqueeze(1)).mul_(inv_s.unsqueeze(0))
 
-            hess_cache: dict[tuple[int, int], tuple[torch.Tensor | None, torch.Tensor | None]] = {}
+            grad_w_by_name: dict[str, torch.Tensor] = {}
+            if g2ptq_alpha > 0.0 and gptaq and l_idx > 0 and next_block_in_fp and eff_seq_mode == "ldlq":
+                blk_dev = next(block.parameters()).device if any(True for _ in block.parameters()) else seq_dev
+                saved_blk_rg = [(p, p.requires_grad) for p in block.parameters()]
+                for p, _ in saved_blk_rg:
+                    p.requires_grad_(False)
+                for name, _ in blk_targets:
+                    lin_m = model.get_submodule(name)
+                    if isinstance(lin_m, nn.Linear):
+                        lin_m.weight.requires_grad_(True)
+                n_g2 = min(8, len(block_in_q), len(next_block_in_fp))
+                try:
+                    block.zero_grad(set_to_none=True)
+                    for b_i in range(n_g2):
+                        h_q = block_in_q[b_i].to(device=blk_dev)
+                        h_fp_out = next_block_in_fp[b_i].to(device=blk_dev, dtype=torch.float32)
+                        extra_args, extra_kwargs = layer_aux[l_idx][b_i]
+                        args_d = _move_nested(extra_args, blk_dev)
+                        kwargs_d = _move_nested(extra_kwargs, blk_dev)
+                        if passed_as_kw[b_i]:
+                            out_q = block(hidden_states=h_q, **kwargs_d)
+                        else:
+                            out_q = block(h_q, *args_d, **kwargs_d)
+                        out_q_h = (out_q[0] if isinstance(out_q, tuple) else out_q).float()
+                        loss_g2 = 0.5 * torch.nn.functional.mse_loss(out_q_h, h_fp_out) / float(max(1, n_g2))
+                        loss_g2.backward()
+                        del h_q, h_fp_out, out_q, out_q_h, loss_g2
+                    for name, _ in blk_targets:
+                        lin_m = model.get_submodule(name)
+                        if isinstance(lin_m, nn.Linear) and lin_m.weight.grad is not None:
+                            grad_w_by_name[name] = lin_m.weight.grad.detach().clone()
+                finally:
+                    block.zero_grad(set_to_none=True)
+                    for p, rg in saved_blk_rg:
+                        p.requires_grad_(rg)
+
             for name, role in blk_targets:
                 lin = model.get_submodule(name)
                 assert isinstance(lin, nn.Linear)
-                orig_dev = lin.weight.device
-                has_q = eff_seq_mode == "ldlq" and name in q_acts and bool(q_acts[name])
-                has_fp = (
-                    gptaq
-                    and l_idx > 0
-                    and has_q
-                    and name in fp_acts
-                    and bool(fp_acts[name])
-                )
-                cache_key = (
-                    id(q_acts[name][0]) if has_q else 0,
-                    id(fp_acts[name][0]) if has_fp else 0,
-                )
-                if has_q and cache_key in hess_cache:
-                    hess, dx_x = hess_cache[cache_key]
-                else:
-                    hess = _materialize_hessian(q_acts[name], orig_dev) if has_q else None
-                    dx_x = (
-                        _materialize_gptaq_cross_hessian(fp_acts[name], q_acts[name], orig_dev)
-                        if has_fp
-                        else None
-                    )
-                    if has_q:
-                        hess_cache[cache_key] = (hess, dx_x)
+                cname = canon_map.get(name, name)
+                hess = hess_by_name.get(cname) if eff_seq_mode == "ldlq" else None
+                dx_x = dx_by_name.get(cname) if (gptaq and l_idx > 0 and eff_seq_mode == "ldlq") else None
+                gw = grad_w_by_name.pop(name, None)
                 saved_mode = mode
                 if eff_seq_mode != mode:
                     mode = eff_seq_mode
                 try:
-                    _quantize_one_target(target_index[name], name, role, hess, dx_x=dx_x)
+                    _quantize_one_target(target_index[name], name, role, hess, dx_x=dx_x, grad_w=gw)
                 finally:
                     mode = saved_mode
+                del gw
                 handled_targets.add(name)
 
-            hess_cache.clear()
-            fp_acts.clear()
-            q_acts.clear()
+            grad_w_by_name.clear()
+            hess_by_name.clear()
+            dx_by_name.clear()
 
             if l_idx + 1 < len(decoder_layers):
                 block_in_q, _ = _run_decoder_block(

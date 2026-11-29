@@ -16,6 +16,29 @@ _GDN_MARKERS: tuple[str, ...] = (
     "gated_delta",
 )
 _GLOBAL_ATTN_PROJS: tuple[str, ...] = ("q_proj", "k_proj", "o_proj")
+_LATENT_MOE_SHARED_MARKERS: tuple[str, ...] = (
+    "latent_down",
+    "latent_up",
+    "shared_down",
+    "shared_up",
+)
+_MINIMA_SEALED_NAMES: tuple[str, ...] = (
+    "conv1d",
+    "A_log",
+    "dt_bias",
+    "norm",
+)
+_GDN_RELAXABLE_GATE_NAMES: tuple[str, ...] = (
+    "in_proj_a",
+    "in_proj_b",
+    "in_proj_ba",
+)
+
+
+def is_latent_moe_shared_proj(name: str) -> bool:
+    """Return True if name is a LatentMoE shared latent down/up projection."""
+    low = name.lower()
+    return any(marker in low for marker in _LATENT_MOE_SHARED_MARKERS)
 
 
 @dataclass(slots=True)
@@ -28,13 +51,31 @@ class RoleQuantPolicy:
     trellis_depth: int = 12
     beam_width: int = 0
     compute_mode: str = "fp32"
+    latent_shared_bits: int = 8  # LatentMoE shared down/up projection protection (8 or 16-bit)
+
+    def bits_for_module(self, name: str) -> int:
+        """Resolve target quantization bitwidth for a module name."""
+        if is_latent_moe_shared_proj(name):
+            return int(self.latent_shared_bits)
+        role = classify_module_role(name)
+        if role == "head":
+            return 16
+        if role == "shared_expert":
+            return int(self.shared_expert_bits)
+        if role == "routed_expert":
+            return int(self.routed_expert_bits)
+        return int(self.dense_bits)
 
 
 def classify_module_role(name: str) -> str:
     low = name.lower()
     if "lm_head" in low or "embed" in low:
         return "head"
-    if "shared_expert" in low or "shared_mlp" in low:
+    if (
+        "shared_expert" in low
+        or "shared_mlp" in low
+        or is_latent_moe_shared_proj(low)
+    ):
         return "shared_expert"
     if "experts." in low or "block_sparse_moe.experts" in low or "routed" in low:
         return "routed_expert"
@@ -61,6 +102,33 @@ DEFAULT_SKIP_NAMES: tuple[str, ...] = (
     "in_proj_b",
     "in_proj_ba",
 )
+
+
+def minima_skip_names(
+    target_bpw: float = 4.0,
+    base_skip_names: tuple[str, ...] = DEFAULT_SKIP_NAMES,
+    gate_skip_bpw_threshold: float = 2.5,
+) -> tuple[str, ...]:
+    """Build Minima GDN skip list: seal conv1d/A_log/dt_bias/norm, relax in_proj_a/b/ba above 2.5 bpw."""
+    relax_gates = float(target_bpw) > float(gate_skip_bpw_threshold)
+    out: list[str] = []
+    seen: set[str] = set()
+    for name in base_skip_names:
+        if relax_gates and name in _GDN_RELAXABLE_GATE_NAMES:
+            continue
+        if name not in seen:
+            out.append(name)
+            seen.add(name)
+    if not relax_gates:
+        for name in _GDN_RELAXABLE_GATE_NAMES:
+            if name not in seen:
+                out.append(name)
+                seen.add(name)
+    for name in _MINIMA_SEALED_NAMES:
+        if name not in seen:
+            out.append(name)
+            seen.add(name)
+    return tuple(out)
 
 
 def _extract_policy_layer_index(name: str) -> int | None:

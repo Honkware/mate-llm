@@ -649,16 +649,86 @@ def _depth_priority_score(layer_idx: int, expert_idx: int, total_layers: int) ->
     return pos_score - (expert_idx * 1e-6)
 
 
+def calibrate_natscale_jeffreys(
+    scores: Sequence[float] | torch.Tensor,
+    target_tau: float = 1.0,
+    max_iters: int = 48,
+) -> tuple[list[float], float]:
+    """Calibrate expert sensitivity scores to target Jeffreys divergence tau (default 1.0 nat).
+
+    Finds inverse temperature beta >= 0 so Boltzmann weights p_beta(i) = softmax(beta * s_i)
+    satisfy J(p_beta || u) = D_KL(p_beta || u) + D_KL(u || p_beta) = target_tau relative to
+    the uniform distribution u. Prevents flat or overly peaked scores from collapsing allocation.
+    """
+    if float(target_tau) <= 0.0:
+        raise ValueError(f"target_tau must be positive, got {target_tau}")
+    vals = (
+        [float(x) for x in scores.detach().reshape(-1).tolist()]
+        if isinstance(scores, torch.Tensor)
+        else [float(x) for x in scores]
+    )
+    n = len(vals)
+    if n == 0:
+        return [], 0.0
+    if n == 1:
+        return [1.0], 0.0
+
+    mean_v = sum(vals) / float(n)
+    centered = [v - mean_v for v in vals]
+    span = max(centered) - min(centered)
+    if span <= 1e-12:
+        return [1.0 / float(n)] * n, 0.0
+
+    norm_s = [c / span for c in centered]
+
+    def _softmax_and_jeffreys(b: float) -> tuple[list[float], float]:
+        logits = [b * x for x in norm_s]
+        m = max(logits)
+        exps = [math.exp(x - m) for x in logits]
+        z = sum(exps)
+        probs = [e / z for e in exps]
+        j_div = b * sum(p * x for p, x in zip(probs, norm_s))
+        return probs, j_div
+
+    lo = 0.0
+    hi = 1.0
+    _, j_hi = _softmax_and_jeffreys(hi)
+    while j_hi < float(target_tau) and hi < 1e6:
+        hi *= 2.0
+        _, j_hi = _softmax_and_jeffreys(hi)
+
+    probs = [1.0 / float(n)] * n
+    mid = hi
+    for _ in range(max_iters):
+        mid = 0.5 * (lo + hi)
+        probs, j_mid = _softmax_and_jeffreys(mid)
+        if abs(j_mid - float(target_tau)) <= 1e-9:
+            break
+        if j_mid < float(target_tau):
+            lo = mid
+        else:
+            hi = mid
+
+    return probs, mid / span
+
+
 def assign_routed_expert_bits(
     expert_keys: Sequence[str],
     profile: str | QuantProfile,
     sensitivity_ranks: Mapping[str, float] | None = None,
     total_layers: int | None = None,
+    *,
+    natscale_contrast: bool = False,
+    natscale_target_tau: float = 1.0,
 ) -> dict[str, int]:
     """Assign bitwidths across routed MoE expert keys by layer range or sensitivity rank.
 
     All projections belonging to the same (layer_idx, expert_idx) receive the same
     bitwidth so contiguous experts.mate records and slot_table bit tags remain uniform.
+    When `natscale_contrast=True`, calibrates expert sensitivity score spread to
+    `natscale_target_tau` (default 1.0 nat) via Jeffreys-contrast temperature scaling
+    (NatScale, arXiv:2610.20353) and performs rate-distortion bit allocation against
+    the profile's average routed bit budget.
     """
     prof = get_quant_profile(profile)
     if not expert_keys:
@@ -711,6 +781,55 @@ def assign_routed_expert_bits(
     scored.sort(key=lambda item: (-item[0], item[1], item[2], item[3][2]))
 
     n_groups = len(scored)
+    if natscale_contrast:
+        cal_weights, _ = calibrate_natscale_jeffreys(
+            [item[0] for item in scored], target_tau=float(natscale_target_tau)
+        )
+        cand_bits = sorted({int(b) for b, _ in prof.routed_bit_fractions})
+        if len(cand_bits) == 1:
+            out = {}
+            for item in scored:
+                for k in groups[item[3]]:
+                    out[k] = cand_bits[0]
+            return out
+
+        frac_sum = sum(float(f) for _, f in prof.routed_bit_fractions)
+        target_bpw = sum(
+            float(b) * float(f) for b, f in prof.routed_bit_fractions
+        ) / max(frac_sum, 1e-12)
+        level_idx = [0] * n_groups
+        extra_bits = max(0, int(round((target_bpw - float(cand_bits[0])) * n_groups)))
+
+        while extra_bits > 0:
+            best_j = -1
+            best_gain = -1.0
+            best_step = 0
+            for j in range(n_groups):
+                lvl = level_idx[j]
+                if lvl + 1 >= len(cand_bits):
+                    continue
+                cur_b = cand_bits[lvl]
+                next_b = cand_bits[lvl + 1]
+                step = next_b - cur_b
+                if step > extra_bits:
+                    continue
+                gain = cal_weights[j] * ((2.0 ** (-2 * cur_b)) - (2.0 ** (-2 * next_b))) / float(step)
+                if gain > best_gain + 1e-15:
+                    best_gain = gain
+                    best_j = j
+                    best_step = step
+            if best_j < 0:
+                break
+            level_idx[best_j] += 1
+            extra_bits -= best_step
+
+        out = {}
+        for j, item in enumerate(scored):
+            bits = cand_bits[level_idx[j]]
+            for k in groups[item[3]]:
+                out[k] = int(bits)
+        return out
+
     sorted_fracs = sorted(prof.routed_bit_fractions, key=lambda kv: -kv[0])
     out = {}
     cursor = 0
@@ -2942,12 +3061,17 @@ def align_moe_router_logits(
     lr: float = 1e-2,
     output_loss_weight: float = 0.0,
     temperature: float = 1.0,
+    topk_structure_weight: float = 0.0,
+    top_k: int = 2,
 ) -> tuple[torch.Tensor, torch.Tensor | None, dict[str, float]]:
     """Align quantized-input MoE router logits to FP teacher routing via EAQuant/GEMQ KL steps.
 
     Runs 30-50 lightweight Adam steps on a float32 copy of the small FP32 router matrix
     (and optional e_score_correction_bias) so upstream quantization drift does not cause
-    tokens to switch experts. Zero extra bytes and zero decode runtime overhead.
+    tokens to switch experts. When `topk_structure_weight > 0.0`, adds a VSRAQ
+    (arXiv:2606.05688) top-k routing-structure margin loss preserving the separation
+    between the k-th selected expert logit and the (k+1)-th non-selected expert logit.
+    Zero extra bytes and zero decode runtime overhead.
     """
     if steps < 0:
         raise ValueError(f"steps must be non-negative, got {steps}")
@@ -2955,6 +3079,12 @@ def align_moe_router_logits(
         raise ValueError(f"lr must be positive, got {lr}")
     if temperature <= 0.0:
         raise ValueError(f"temperature must be positive, got {temperature}")
+    if float(topk_structure_weight) < 0.0:
+        raise ValueError(
+            f"topk_structure_weight must be non-negative, got {topk_structure_weight}"
+        )
+    if int(top_k) < 1:
+        raise ValueError(f"top_k must be >= 1, got {top_k}")
 
     orig_dtype = router_weight.dtype
     orig_device = router_weight.device
@@ -2979,14 +3109,30 @@ def align_moe_router_logits(
     )
 
     inv_t = 1.0 / float(temperature)
+    k_int = int(top_k)
+    n_experts = int(w_fp.shape[0])
+    use_topk_structure = float(topk_structure_weight) > 0.0 and n_experts > k_int
+
+    teacher_topk_idx: torch.Tensor | None = None
+    teacher_margin: torch.Tensor | None = None
+    non_topk_mask: torch.Tensor | None = None
     with torch.no_grad():
         teacher_logits = xfp @ w_fp.T
         if bias_f32 is not None:
             teacher_logits = teacher_logits + bias_f32
         if corr_fp is not None:
             teacher_logits = teacher_logits + corr_fp
-        teacher_log_p = torch.nn.functional.log_softmax(teacher_logits * inv_t, dim=-1)
+        teacher_scaled = teacher_logits * inv_t
+        teacher_log_p = torch.nn.functional.log_softmax(teacher_scaled, dim=-1)
         teacher_p = torch.exp(teacher_log_p)
+        if use_topk_structure:
+            t_top_vals, t_top_idx = torch.topk(
+                teacher_scaled, k=k_int + 1, dim=-1, largest=True, sorted=True
+            )
+            teacher_topk_idx = t_top_idx[:, :k_int]
+            teacher_margin = (t_top_vals[:, k_int - 1] - t_top_vals[:, k_int]).clamp(min=0.0)
+            non_topk_mask = torch.ones_like(teacher_scaled, dtype=torch.bool)
+            non_topk_mask.scatter_(-1, teacher_topk_idx, False)
 
     w_param = torch.nn.Parameter(w_fp.clone())
     trainable: list[torch.nn.Parameter] = [w_param]
@@ -2995,36 +3141,56 @@ def align_moe_router_logits(
         corr_param = torch.nn.Parameter(corr_fp.clone())
         trainable.append(corr_param)
 
-    def _compute_loss() -> tuple[torch.Tensor, float]:
+    def _compute_loss() -> tuple[torch.Tensor, float, float, float, float]:
         logits_q = xq @ w_param.T
         if bias_f32 is not None:
             logits_q = logits_q + bias_f32
         if corr_param is not None:
             logits_q = logits_q + corr_param
-        log_q = torch.nn.functional.log_softmax(logits_q * inv_t, dim=-1)
+        logits_scaled = logits_q * inv_t
+        log_q = torch.nn.functional.log_softmax(logits_scaled, dim=-1)
         kl = (teacher_p * (teacher_log_p - log_q)).sum(dim=-1).mean()
         loss = kl
         if moe_q_fn is not None and moe_fp_out is not None and output_loss_weight > 0.0:
-            probs_q = torch.softmax(logits_q * inv_t, dim=-1)
+            probs_q = torch.softmax(logits_scaled, dim=-1)
             out_q = moe_q_fn(xq, probs_q)
             out_ref = moe_fp_out.detach().to(device=orig_device, dtype=torch.float32).reshape_as(out_q)
             loss = loss + float(output_loss_weight) * torch.nn.functional.mse_loss(out_q, out_ref)
-        return loss, float(kl.detach().item())
+
+        margin_loss_val = 0.0
+        mean_margin_val = 0.0
+        exact_match_val = 0.0
+        if (
+            use_topk_structure
+            and teacher_topk_idx is not None
+            and teacher_margin is not None
+            and non_topk_mask is not None
+        ):
+            q_topk_min = torch.gather(logits_scaled, dim=-1, index=teacher_topk_idx).amin(dim=-1)
+            q_non_topk_max = logits_scaled.masked_fill(~non_topk_mask, float("-inf")).amax(dim=-1)
+            q_margin = q_topk_min - q_non_topk_max
+            margin_loss = torch.nn.functional.relu(teacher_margin - q_margin).pow(2).mean()
+            loss = loss + float(topk_structure_weight) * margin_loss
+            margin_loss_val = float(margin_loss.detach().item())
+            mean_margin_val = float(q_margin.detach().mean().item())
+            exact_match_val = float((q_margin.detach() > 0.0).to(torch.float32).mean().item())
+
+        return loss, float(kl.detach().item()), margin_loss_val, mean_margin_val, exact_match_val
 
     with torch.no_grad():
-        _, kl_start = _compute_loss()
+        _, kl_start, mloss_start, margin_start, match_start = _compute_loss()
 
     if steps > 0:
         opt = torch.optim.Adam(trainable, lr=float(lr))
         for _ in range(steps):
             opt.zero_grad(set_to_none=True)
-            loss, _ = _compute_loss()
+            loss, _, _, _, _ = _compute_loss()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(trainable, max_norm=1.0)
             opt.step()
 
     with torch.no_grad():
-        _, kl_end = _compute_loss()
+        _, kl_end, mloss_end, margin_end, match_end = _compute_loss()
 
     kl_reduction_pct = ((kl_start - kl_end) / kl_start) * 100.0 if kl_start > 1e-12 else 0.0
     aligned_w = w_param.detach().to(device=orig_device, dtype=orig_dtype)
@@ -3033,12 +3199,19 @@ def align_moe_router_logits(
         if corr_param is not None and e_score_correction_bias is not None
         else None
     )
-    metrics = {
+    metrics: dict[str, float] = {
         "kl_start": float(kl_start),
         "kl_end": float(kl_end),
         "kl_reduction_pct": float(kl_reduction_pct),
         "steps": float(steps),
     }
+    if use_topk_structure:
+        metrics["topk_margin_loss_start"] = float(mloss_start)
+        metrics["topk_margin_loss_end"] = float(mloss_end)
+        metrics["topk_margin_start"] = float(margin_start)
+        metrics["topk_margin_end"] = float(margin_end)
+        metrics["topk_exact_match_start"] = float(match_start)
+        metrics["topk_exact_match_end"] = float(match_end)
     return aligned_w, aligned_corr, metrics
 
 

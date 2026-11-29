@@ -12,7 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 import time
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 import numpy as np
 import torch
@@ -35,8 +35,11 @@ from .linear import TrellisLinear
 from .quantize import TILE_LEN
 
 __all__ = [
+    "DEFAULT_OVERTHINKING_MARKERS",
     "ScaleTuneReport",
     "ScaleTunableTrellisLinear",
+    "apply_overthinking_penalty",
+    "build_overthinking_logit_bias",
     "cache_reference_logits",
     "mix_calibration_batches",
     "tune_quantized_scales",
@@ -790,7 +793,11 @@ def _move_batch(batch: Any, device: torch.device) -> Any:
 
 def _forward_model(model: nn.Module, batch: Any) -> torch.Tensor:
     if isinstance(batch, dict):
-        out = model(**batch)
+        if "loss_mask" in batch:
+            fwd_kwargs = {k: v for k, v in batch.items() if k != "loss_mask"}
+            out = model(**fwd_kwargs)
+        else:
+            out = model(**batch)
     elif isinstance(batch, (tuple, list)):
         out = model(*batch)
     else:
@@ -800,6 +807,18 @@ def _forward_model(model: nn.Module, batch: Any) -> torch.Tensor:
     if isinstance(out, (tuple, list)):
         return out[0]
     return out
+
+
+def _extract_batch_input_ids(batch: Any) -> torch.Tensor | None:
+    """Return integer input_ids tensor from a calibration batch if available."""
+    if isinstance(batch, dict):
+        ids = batch.get("input_ids")
+        if isinstance(ids, torch.Tensor) and not ids.is_floating_point():
+            return ids
+        return None
+    if isinstance(batch, torch.Tensor) and not batch.is_floating_point() and batch.ndim >= 2:
+        return batch
+    return None
 
 
 @torch.no_grad()
@@ -891,6 +910,45 @@ def _kl_sum_and_count(
         return (kl_per_tok * m).sum(), count
 
     return kl_per_tok.sum(), float(kl_per_tok.numel())
+
+
+def _ce_sum_and_count(
+    student_logits: torch.Tensor,
+    input_ids: torch.Tensor,
+    mask: torch.Tensor | None,
+) -> tuple[torch.Tensor, float]:
+    """Compute FP32 next-token cross-entropy sum over active positions and active token count."""
+    if student_logits.ndim < 2 or student_logits.shape[-2] < 2:
+        return student_logits.new_zeros((), dtype=torch.float32), 0.0
+    if input_ids.shape != student_logits.shape[:-1]:
+        raise ValueError(
+            f"input_ids shape {tuple(input_ids.shape)} does not match student logits prefix "
+            f"{tuple(student_logits.shape[:-1])}"
+        )
+    shift_logits = student_logits[..., :-1, :].to(torch.float32)
+    shift_targets = input_ids[..., 1:].to(device=shift_logits.device, dtype=torch.long)
+    vocab = int(shift_logits.shape[-1])
+    ce_per_tok = F.cross_entropy(
+        shift_logits.reshape(-1, vocab),
+        shift_targets.reshape(-1),
+        reduction="none",
+    ).reshape(shift_targets.shape)
+
+    if mask is not None:
+        m = mask.to(device=ce_per_tok.device, dtype=torch.float32)
+        if m.shape == student_logits.shape[:-1]:
+            m_shift = m[..., 1:]
+        elif m.shape == ce_per_tok.shape:
+            m_shift = m
+        else:
+            raise ValueError(
+                f"loss_mask shape {tuple(m.shape)} does not match token shape "
+                f"{tuple(student_logits.shape[:-1])}"
+            )
+        count = float(m_shift.sum().item())
+        return (ce_per_tok * m_shift).sum(), count
+
+    return ce_per_tok.sum(), float(ce_per_tok.numel())
 
 
 def mix_calibration_batches(
@@ -1027,6 +1085,8 @@ class ScaleTuneReport:
     kl_history: list[float] = field(default_factory=list)
     tuned_norm_params: int = 0
     tuned_layer_scalar_params: int = 0
+    ce_start: float = 0.0
+    ce_end: float = 0.0
 
 
 def tune_quantized_scales(
@@ -1046,8 +1106,10 @@ def tune_quantized_scales(
     tune_layer_scalars: bool = True,
     layer_scalar_lr_mult: float = 0.1,
     top_k: int | None = 64,
+    loss_masks: Sequence[torch.Tensor | None] | None = None,
+    ce_weight: float = 0.0,
 ) -> ScaleTuneReport:
-    """Tune TrellisLinear tile_scales, 1D norm weights, and Gemma-4 layer_scalar via KL distillation.
+    """Tune TrellisLinear tile_scales, 1D norm weights, and Gemma-4 layer_scalar via KL/CE distillation.
 
     Wraps every TrellisLinear module (including DoubleHadamardTrellisLinear.inner) with
     ScaleTunableTrellisLinear, freezes all non-tuned parameters, optionally unfreezes
@@ -1056,6 +1118,11 @@ def tune_quantized_scales(
     using top-k (default top-64) teacher KL divergence when ref_model is provided, syncs
     tuned buffers back in-place, and cleanly restores the original module tree and
     requires_grad flags with zero extra checkpoint bytes.
+
+    Supports NariQ assistant/model-written token masking via ``loss_masks`` (or
+    ``assistant_masks``) and/or a per-batch ``"loss_mask"`` key in dict batches, as well
+    as LFQ final-block FP32 cross-entropy grounding via ``ce_weight`` in ``[0.0, 1.0]``
+    combining ``(1 - ce_weight) * kl + ce_weight * ce`` against ``input_ids[..., 1:]``.
     """
     if steps < 0:
         raise ValueError(f"steps must be non-negative, got {steps}")
@@ -1069,47 +1136,122 @@ def tune_quantized_scales(
         raise ValueError(f"temperature must be positive, got {temperature}")
     if top_k is not None and top_k <= 0:
         raise ValueError(f"top_k must be positive or None, got {top_k}")
+    ce_w = float(ce_weight)
+    if not math.isfinite(ce_w) or not (0.0 <= ce_w <= 1.0):
+        raise ValueError(f"ce_weight must be in [0.0, 1.0], got {ce_weight}")
+    if assistant_masks is not None and loss_masks is not None:
+        raise ValueError("Specify at most one of assistant_masks or loss_masks")
 
     batch_list = list(batches)
     if not batch_list:
         raise ValueError("batches must be non-empty")
 
-    if ref_log_probs is None:
-        if ref_model is None:
-            raise ValueError("Either ref_log_probs or ref_model must be provided")
-        ref_list = cache_reference_logits(
-            ref_model, batch_list, temperature=temperature, top_k=top_k
-        )
-    else:
-        ref_list = list(ref_log_probs)
-
-    if len(ref_list) != len(batch_list):
-        raise ValueError(
-            f"len(ref_log_probs)={len(ref_list)} does not match len(batches)={len(batch_list)}"
-        )
-
-    mask_list: list[torch.Tensor | None]
-    if assistant_masks is not None:
-        mask_list = list(assistant_masks)
-        if len(mask_list) != len(batch_list):
+    use_kl = (ce_w < 1.0) or (ref_log_probs is not None) or (ref_model is not None)
+    ref_list: list[torch.Tensor | None]
+    if use_kl:
+        if ref_log_probs is None:
+            if ref_model is None:
+                raise ValueError("Either ref_log_probs or ref_model must be provided")
+            ref_list = list(
+                cache_reference_logits(
+                    ref_model, batch_list, temperature=temperature, top_k=top_k
+                )
+            )
+        else:
+            ref_list = list(ref_log_probs)
+        if len(ref_list) != len(batch_list):
             raise ValueError(
-                f"len(assistant_masks)={len(mask_list)} does not match len(batches)={len(batch_list)}"
+                f"len(ref_log_probs)={len(ref_list)} does not match len(batches)={len(batch_list)}"
             )
     else:
-        mask_list = [None] * len(batch_list)
+        ref_list = [None] * len(batch_list)
+
+    explicit_masks: list[torch.Tensor | None] | None = None
+    if loss_masks is not None:
+        explicit_masks = list(loss_masks)
+        if len(explicit_masks) != len(batch_list):
+            raise ValueError(
+                f"len(loss_masks)={len(explicit_masks)} does not match len(batches)={len(batch_list)}"
+            )
+    elif assistant_masks is not None:
+        explicit_masks = list(assistant_masks)
+        if len(explicit_masks) != len(batch_list):
+            raise ValueError(
+                f"len(assistant_masks)={len(explicit_masks)} does not match len(batches)={len(batch_list)}"
+            )
+
+    mask_list: list[torch.Tensor | None] = []
+    for idx, batch in enumerate(batch_list):
+        m_exp = explicit_masks[idx] if explicit_masks is not None else None
+        m_dict = batch.get("loss_mask") if isinstance(batch, dict) else None
+        if m_dict is not None and not isinstance(m_dict, torch.Tensor):
+            raise TypeError(
+                f"batch['loss_mask'] must be a torch.Tensor or None, got {type(m_dict).__name__}"
+            )
+        if m_exp is not None and m_dict is not None:
+            if m_exp.shape != m_dict.shape:
+                raise ValueError(
+                    f"loss_mask shape {tuple(m_exp.shape)} does not match batch['loss_mask'] "
+                    f"shape {tuple(m_dict.shape)}"
+                )
+            mask_list.append(
+                m_exp.to(torch.float32) * m_dict.to(device=m_exp.device, dtype=torch.float32)
+            )
+        elif m_exp is not None:
+            mask_list.append(m_exp)
+        else:
+            mask_list.append(m_dict)
+
+    input_ids_list: list[torch.Tensor | None] = []
+    if ce_w > 0.0:
+        for batch in batch_list:
+            ids = _extract_batch_input_ids(batch)
+            if ids is None:
+                raise ValueError(
+                    "ce_weight > 0 requires integer input_ids in calibration batches"
+                )
+            if ids.ndim < 2 or ids.shape[-1] < 2:
+                raise ValueError(
+                    f"ce_weight > 0 requires input_ids with sequence length >= 2, got {tuple(ids.shape)}"
+                )
+            input_ids_list.append(ids)
+    else:
+        input_ids_list = [None] * len(batch_list)
 
     t0 = time.perf_counter()
     dev = _infer_model_device(model)
 
     # Compute total active tokens across all calibration batches for exact gradient accumulation.
     total_active_tokens = 0.0
-    for ref_lp, mask in zip(ref_list, mask_list):
-        if mask is not None:
-            total_active_tokens += float(mask.to(torch.float32).sum().item())
-        else:
-            total_active_tokens += float(math.prod(ref_lp.shape[:-1]))
-    if total_active_tokens <= 0.0:
-        raise ValueError("Total active tokens across batches/assistant_masks must be positive")
+    if use_kl:
+        for ref_lp, mask in zip(ref_list, mask_list):
+            assert ref_lp is not None
+            if mask is not None:
+                total_active_tokens += float(mask.to(torch.float32).sum().item())
+            else:
+                total_active_tokens += float(math.prod(ref_lp.shape[:-1]))
+        if total_active_tokens <= 0.0:
+            raise ValueError("Total active tokens across batches/loss_masks must be positive")
+
+    total_ce_tokens = 0.0
+    if ce_w > 0.0:
+        for ids, mask in zip(input_ids_list, mask_list):
+            assert ids is not None
+            shift_shape = ids[..., 1:].shape
+            if mask is not None:
+                if mask.shape == ids.shape:
+                    total_ce_tokens += float(mask[..., 1:].to(torch.float32).sum().item())
+                elif mask.shape == shift_shape:
+                    total_ce_tokens += float(mask.to(torch.float32).sum().item())
+                else:
+                    raise ValueError(
+                        f"loss_mask shape {tuple(mask.shape)} does not match input_ids shape "
+                        f"{tuple(ids.shape)}"
+                    )
+            else:
+                total_ce_tokens += float(math.prod(shift_shape))
+        if total_ce_tokens <= 0.0:
+            raise ValueError("Total active CE tokens across batches/loss_masks must be positive")
 
     # Save parameter grad flags, training mode, and KV cache flag.
     saved_req_grad: list[tuple[nn.Parameter, bool]] = [
@@ -1218,17 +1360,28 @@ def tune_quantized_scales(
     kl_history: list[float] = []
     kl_start = 0.0
     kl_end = 0.0
+    ce_start = 0.0
+    ce_end = 0.0
     succeeded = False
 
-    def _eval_kl() -> float:
+    def _eval_metrics() -> tuple[float, float]:
         kl_acc = 0.0
+        ce_acc = 0.0
         with torch.no_grad():
-            for batch, ref_lp, mask in zip(batch_list, ref_list, mask_list):
+            for batch, ref_lp, mask, ids in zip(batch_list, ref_list, mask_list, input_ids_list):
                 mb = _move_batch(batch, dev)
                 logits = _forward_model(exec_model, mb)
-                kl_sum, _ = _kl_sum_and_count(logits, ref_lp, temperature, mask)
-                kl_acc += float(kl_sum.item())
-        return kl_acc / total_active_tokens
+                if use_kl:
+                    assert ref_lp is not None
+                    kl_sum, _ = _kl_sum_and_count(logits, ref_lp, temperature, mask)
+                    kl_acc += float(kl_sum.item())
+                if ce_w > 0.0:
+                    assert ids is not None
+                    ce_sum, _ = _ce_sum_and_count(logits, ids, mask)
+                    ce_acc += float(ce_sum.item())
+        kl_val = (kl_acc / total_active_tokens) if use_kl else 0.0
+        ce_val = (ce_acc / total_ce_tokens) if ce_w > 0.0 else 0.0
+        return kl_val, ce_val
 
     try:
         exec_model.eval()
@@ -1236,26 +1389,58 @@ def tune_quantized_scales(
             model.config.use_cache = False
 
         if steps == 0:
-            kl_start = _eval_kl()
+            kl_start, ce_start = _eval_metrics()
             kl_end = kl_start
+            ce_end = ce_start
             kl_history.append(kl_start)
         else:
             for step in range(steps):
                 optimizer.zero_grad(set_to_none=True)
                 step_kl = 0.0
+                step_ce = 0.0
 
-                for batch, ref_lp, mask in zip(batch_list, ref_list, mask_list):
+                for batch, ref_lp, mask, ids in zip(
+                    batch_list, ref_list, mask_list, input_ids_list
+                ):
                     mb = _move_batch(batch, dev)
                     logits = _forward_model(exec_model, mb)
-                    kl_sum, count = _kl_sum_and_count(logits, ref_lp, temperature, mask)
-                    if count <= 0.0:
+
+                    kl_contrib: torch.Tensor | None = None
+                    if use_kl:
+                        assert ref_lp is not None
+                        kl_sum, kl_count = _kl_sum_and_count(logits, ref_lp, temperature, mask)
+                        if kl_count > 0.0:
+                            kl_contrib = kl_sum / total_active_tokens
+                            step_kl += float(kl_contrib.detach().item())
+
+                    ce_contrib: torch.Tensor | None = None
+                    if ce_w > 0.0:
+                        assert ids is not None
+                        ce_sum, ce_count = _ce_sum_and_count(logits, ids, mask)
+                        if ce_count > 0.0:
+                            ce_contrib = ce_sum / total_ce_tokens
+                            step_ce += float(ce_contrib.detach().item())
+
+                    loss_contrib: torch.Tensor | None = None
+                    if ce_w == 0.0:
+                        loss_contrib = kl_contrib
+                    elif ce_w == 1.0:
+                        loss_contrib = ce_contrib
+                    else:
+                        if kl_contrib is not None and ce_contrib is not None:
+                            loss_contrib = (1.0 - ce_w) * kl_contrib + ce_w * ce_contrib
+                        elif kl_contrib is not None:
+                            loss_contrib = (1.0 - ce_w) * kl_contrib
+                        elif ce_contrib is not None:
+                            loss_contrib = ce_w * ce_contrib
+
+                    if loss_contrib is None:
                         continue
-                    loss_contrib = kl_sum / total_active_tokens
                     loss_contrib.backward()
-                    step_kl += float(loss_contrib.detach().item())
 
                 if step == 0:
                     kl_start = step_kl
+                    ce_start = step_ce
                 kl_history.append(step_kl)
 
                 if grad_clip is not None and grad_clip > 0.0:
@@ -1265,13 +1450,21 @@ def tune_quantized_scales(
                 if scheduler is not None:
                     scheduler.step()
 
-                if verbose and (step == 0 or (step + 1) == steps or (step + 1) % max(1, steps // 5) == 0):
-                    print(
-                        f"  [scale_tune step {step + 1:3d}/{steps}] kl={step_kl:.6f}",
-                        flush=True,
-                    )
+                if verbose and (
+                    step == 0 or (step + 1) == steps or (step + 1) % max(1, steps // 5) == 0
+                ):
+                    if ce_w > 0.0:
+                        print(
+                            f"  [scale_tune step {step + 1:3d}/{steps}] kl={step_kl:.6f} ce={step_ce:.6f}",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"  [scale_tune step {step + 1:3d}/{steps}] kl={step_kl:.6f}",
+                            flush=True,
+                        )
 
-            kl_end = _eval_kl()
+            kl_end, ce_end = _eval_metrics()
             kl_history.append(kl_end)
 
         succeeded = True
@@ -1327,4 +1520,127 @@ def tune_quantized_scales(
         kl_history=kl_history,
         tuned_norm_params=tuned_norm_params,
         tuned_layer_scalar_params=tuned_layer_scalar_params,
+        ce_start=ce_start,
+        ce_end=ce_end,
     )
+
+
+DEFAULT_OVERTHINKING_MARKERS: tuple[str, ...] = (
+    "Wait",
+    "Hmm",
+    "Alternatively",
+    "Let me double check",
+    "Let me double-check",
+    "Let me recheck",
+    "Hold on",
+    "Actually",
+    "Wait,",
+    "Hmm,",
+    "But wait",
+    "On second thought",
+)
+
+
+def _encode_marker_ids(tokenizer: Any, text: str) -> list[int]:
+    try:
+        ids = tokenizer.encode(text, add_special_tokens=False)
+    except TypeError:
+        ids = tokenizer.encode(text)
+    if isinstance(ids, torch.Tensor):
+        ids = ids.reshape(-1).tolist()
+    return [int(t) for t in ids]
+
+
+def build_overthinking_logit_bias(
+    tokenizer: Any,
+    penalty: float = -0.35,
+    markers: Sequence[str] | None = None,
+) -> dict[int, float]:
+    """Build a zero-training logit bias map penalizing hesitation/overthinking markers.
+
+    Targets the leading token IDs of common reasoning hesitation markers (such as
+    "Wait", "Hmm", "Alternatively", "Let me double check") along with single-token
+    space-prefixed BPE variants so decode suppresses redundant backtracking loops
+    without any model retraining.
+    """
+    pen = float(penalty)
+    if not math.isfinite(pen) or pen > 0.0:
+        raise ValueError(f"penalty must be finite and <= 0.0, got {penalty}")
+    if tokenizer is None:
+        return {}
+
+    eff_markers = DEFAULT_OVERTHINKING_MARKERS if markers is None else markers
+    bias: dict[int, float] = {}
+    for marker in eff_markers:
+        if not marker:
+            continue
+        ids = _encode_marker_ids(tokenizer, marker)
+        if ids and ids[0] >= 0:
+            bias[ids[0]] = pen
+        spaced = _encode_marker_ids(tokenizer, " " + marker)
+        if len(spaced) == 1 and spaced[0] >= 0:
+            bias[spaced[0]] = pen
+    return bias
+
+
+def apply_overthinking_penalty(
+    logits: torch.Tensor,
+    token_ids: Sequence[int] | torch.Tensor | dict[int, float],
+    penalty: float | None = None,
+    in_place: bool = False,
+) -> torch.Tensor:
+    """Apply an additive logit penalty to hesitation-marker token IDs along the vocab dim.
+
+    Accepts either a sequence/tensor of token IDs with a scalar ``penalty`` or a
+    ``dict[int, float]`` produced by :func:`build_overthinking_logit_bias`.
+    """
+    if logits.ndim < 1:
+        raise ValueError(f"logits must have at least 1 dimension, got shape {tuple(logits.shape)}")
+    vocab_size = int(logits.shape[-1])
+
+    if isinstance(token_ids, dict):
+        if not token_ids:
+            return logits if in_place else logits.clone()
+        valid_ids: list[int] = []
+        valid_vals: list[float] = []
+        override = float(penalty) if penalty is not None else None
+        if override is not None and (not math.isfinite(override) or override > 0.0):
+            raise ValueError(f"penalty must be finite and <= 0.0, got {penalty}")
+        for tid, val in token_ids.items():
+            itid = int(tid)
+            if 0 <= itid < vocab_size:
+                v = override if override is not None else float(val)
+                if not math.isfinite(v) or v > 0.0:
+                    raise ValueError(f"penalty must be finite and <= 0.0, got {v}")
+                valid_ids.append(itid)
+                valid_vals.append(v)
+        if not valid_ids:
+            return logits if in_place else logits.clone()
+        out = logits if in_place else logits.clone()
+        idx_t = torch.tensor(valid_ids, dtype=torch.long, device=out.device)
+        val_t = torch.tensor(valid_vals, dtype=out.dtype, device=out.device)
+        out[..., idx_t] = out[..., idx_t] + val_t
+        return out
+
+    if penalty is None:
+        raise ValueError("penalty must be provided when token_ids is not a dict")
+    pen = float(penalty)
+    if not math.isfinite(pen) or pen > 0.0:
+        raise ValueError(f"penalty must be finite and <= 0.0, got {penalty}")
+
+    if isinstance(token_ids, torch.Tensor):
+        raw_ids = token_ids.reshape(-1).to(device=logits.device, dtype=torch.long)
+        valid_mask = (raw_ids >= 0) & (raw_ids < vocab_size)
+        idx_t = torch.unique(raw_ids[valid_mask])
+    else:
+        filtered = sorted({int(t) for t in token_ids if 0 <= int(t) < vocab_size})
+        if not filtered:
+            return logits if in_place else logits.clone()
+        idx_t = torch.tensor(filtered, dtype=torch.long, device=logits.device)
+
+    if idx_t.numel() == 0 or pen == 0.0:
+        return logits if in_place else logits.clone()
+    out = logits if in_place else logits.clone()
+    out[..., idx_t] = out[..., idx_t] + pen
+    return out
+
