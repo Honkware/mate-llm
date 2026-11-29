@@ -3773,6 +3773,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Single-launch fused QK-RMSNorm + RoPE + FWHT+SO(4) + E8 K/V pack");
     m.def("mate_cuda_kvarn_decode_attn", &mate_cuda::mate_cuda_kvarn_decode_attn,
           "Split-KV GQA KVarN (K4/V2, K4/V4, K2/V2) + FP16 sink/tail decode attention");
+    m.def("mate_cuda_gemma4_compact_fp8_pack", &mate_cuda::mate_cuda_gemma4_compact_fp8_pack,
+          "Gemma-4 640-row k_eq_v compact KV dynamic per-row FP8 (max|row|/448) pack");
+    m.def("mate_cuda_gemma4_compact_fp8_decode_attn", &mate_cuda::mate_cuda_gemma4_compact_fp8_decode_attn,
+          "Gemma-4 640-row k_eq_v compact KV dynamic per-row FP8 decode attention",
+          py::arg("q_in"), py::arg("compact_buf"), py::arg("compact_scales"),
+          py::arg("seq_len_tensor"), py::arg("rot_dim"), py::arg("attn_scale"),
+          py::arg("attn_softcap") = 0.0, py::arg("sliding_window") = 0,
+          py::arg("pos_tensor") = c10::nullopt);
     m.def("mate_cuda_trellis_gemv_v3", &mate_v3::mate_cuda_trellis_gemv_v3,
           "Zero-weight-SMEM LDG.128 + precomputed state_lut trellis GEMV v3",
           py::arg("x_rot"), py::arg("packed"), py::arg("tile_scales"),

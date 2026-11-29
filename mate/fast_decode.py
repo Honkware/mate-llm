@@ -33,16 +33,20 @@ from ._hf_utils import (
 from ._protocols import EngineStepBackend, SpeculatorProtocol
 from ._sampling import _is_eos, _logits_to_probs, _sample_next_token
 from ._trellis_dispatch import quantize_rotated_group_i8
+from .double_hadamard import _is_k_eq_v_attention
 from .fused_proj import FusedTrellisProjection
 from .linear import TrellisLinear, maybe_pack_fp16_tile_scales
 from .static_kv import (
     PagedR4KVCache,
     StaticE8KVCache,
     StaticFP16KVCache,
+    StaticGemma4CompactKVCache,
     StaticKVarNKVCache,
     StaticR4KVCache,
     _fwht_last_dim_torch,
     _sdpa_attend_range,
+    resolve_kv_shared_layer_owners,
+    should_allow_key_centering,
 )
 
 
@@ -469,7 +473,7 @@ class _ExtractedLayer:
     post_feedforward_layernorm: nn.Module | None
     q_proj: nn.Module
     k_proj: nn.Module
-    v_proj: nn.Module
+    v_proj: nn.Module | None
     o_proj: nn.Module
     q_norm: nn.Module | None
     k_norm: nn.Module | None
@@ -500,6 +504,9 @@ class _ExtractedLayer:
     qkv_input_already_rotated: bool = False
     gate_up_input_already_rotated: bool = False
     down_input_already_rotated: bool = False
+    k_eq_v: bool = False
+    kv_owner_layer: int | None = None
+    allow_key_centering: bool = True
 
 
 def _infer_layer_geometry(
@@ -579,9 +586,15 @@ def is_supported_model(model: Any) -> bool:
         if not (callable(in_norm) and callable(post_norm) and attn is not None and mlp is not None):
             return False
 
-        for proj_name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+        for proj_name in ("q_proj", "k_proj", "o_proj"):
             if not callable(getattr(attn, proj_name, None)):
                 return False
+        v_proj = getattr(attn, "v_proj", None)
+        if v_proj is None:
+            if not _is_k_eq_v_attention(attn, model):
+                return False
+        elif not callable(v_proj):
+            return False
         for mlp_name in ("gate_proj", "up_proj", "down_proj", "act_fn"):
             if not callable(getattr(mlp, mlp_name, None)):
                 return False
@@ -633,13 +646,21 @@ class FastDecodeRunner:
         screened_head_coarse_bits: int = 2,
         draft_model: Any | None = None,
         draft_bits: int | None = None,
+        gemma4_rot_dim: int | None = None,
+        gemma4_kv_storage: str = "fp8",
+        use_polygraph: bool = False,
+        polygraph_max_m: int | None = None,
     ) -> None:
         if max_seq_len < 1:
             raise ValueError(f"max_seq_len must be positive, got {max_seq_len}")
+        if polygraph_max_m is not None and int(polygraph_max_m) < 1:
+            raise ValueError(f"polygraph_max_m must be >= 1, got {polygraph_max_m}")
         if kv_mode == "r4":
             kv_mode = "r4kv"
-        if kv_mode not in ("e8", "fp16", "kvarn", "r4kv"):
-            raise ValueError(f"kv_mode must be 'e8', 'fp16', 'kvarn', or 'r4kv', got {kv_mode!r}")
+        if kv_mode not in ("e8", "fp16", "kvarn", "r4kv", "gemma4_compact"):
+            raise ValueError(
+                f"kv_mode must be 'e8', 'fp16', 'kvarn', 'r4kv', or 'gemma4_compact', got {kv_mode!r}"
+            )
         if not is_supported_model(model):
             raise ValueError(
                 f"model of type {type(model).__name__} is not supported by FastDecodeRunner "
@@ -664,6 +685,10 @@ class FastDecodeRunner:
         self.e8_rate_v = e8_rate_v
         self.kvarn_preset = kvarn_preset
         self.r4_rate = r4_rate
+        self.gemma4_rot_dim = gemma4_rot_dim
+        self.gemma4_kv_storage = str(gemma4_kv_storage)
+        self.use_polygraph = bool(use_polygraph)
+        self._polygraph_max_m_arg = int(polygraph_max_m) if polygraph_max_m is not None else None
         self.seed = int(seed)
         self.pin_embed_tokens = bool(pin_embed_tokens)
         self._screened_head_mode = use_screened_head
@@ -717,6 +742,10 @@ class FastDecodeRunner:
 
         backbone_rotary = getattr(backbone, "rotary_emb", None)
         layer_types = getattr(config, "layer_types", None) if config is not None else None
+        num_kv_shared_layers = int(getattr(config, "num_kv_shared_layers", 0) or 0) if config is not None else 0
+        layer_kv_owners = resolve_kv_shared_layer_owners(
+            len(backbone.layers), num_kv_shared_layers, layer_types=layer_types
+        )
         rope_cache_by_key: dict[tuple[int, str | None], tuple[torch.Tensor, torch.Tensor]] = {}
 
         extracted_layers: list[_ExtractedLayer] = []
@@ -781,6 +810,12 @@ class FastDecodeRunner:
             if sliding_window is not None or attn_softcap is not None:
                 any_layer_special_attn = True
 
+            is_k_eq_v = _is_k_eq_v_attention(attn, model)
+            owner_idx = layer_kv_owners[idx]
+            kv_owner_layer = None if owner_idx == idx else owner_idx
+            allow_key_centering = should_allow_key_centering(attn_softcap)
+            v_proj_mod = getattr(attn, "v_proj", None)
+
             pre_ffn_norm = getattr(layer, "pre_feedforward_layernorm", None)
             post_ffn_norm = getattr(layer, "post_feedforward_layernorm", None)
             has_gemma_norms = callable(pre_ffn_norm) and callable(post_ffn_norm)
@@ -788,7 +823,8 @@ class FastDecodeRunner:
             qkv_fused: Any = None
             gate_up_fused: Any = None
             if fuse_projections:
-                qkv_fused = _try_fuse_siblings((attn.q_proj, attn.k_proj, attn.v_proj))
+                if v_proj_mod is not None:
+                    qkv_fused = _try_fuse_siblings((attn.q_proj, attn.k_proj, v_proj_mod))
                 gate_up_fused = _try_fuse_siblings((mlp.gate_proj, mlp.up_proj))
 
             q_norm_mod = getattr(attn, "q_norm", None)
@@ -829,7 +865,7 @@ class FastDecodeRunner:
                     post_feedforward_layernorm=post_ffn_norm if has_gemma_norms else None,
                     q_proj=attn.q_proj,
                     k_proj=attn.k_proj,
-                    v_proj=attn.v_proj,
+                    v_proj=v_proj_mod,
                     o_proj=attn.o_proj,
                     q_norm=q_norm_mod,
                     k_norm=k_norm_mod,
@@ -860,6 +896,9 @@ class FastDecodeRunner:
                     qkv_input_already_rotated=qkv_input_already_rotated,
                     gate_up_input_already_rotated=gate_up_input_already_rotated,
                     down_input_already_rotated=down_input_already_rotated,
+                    k_eq_v=is_k_eq_v,
+                    kv_owner_layer=kv_owner_layer,
+                    allow_key_centering=allow_key_centering,
                 )
             )
 
@@ -901,7 +940,13 @@ class FastDecodeRunner:
             self._vocab_size = 0
 
         if kv_mode == "fp16":
-            self.kv_cache: StaticFP16KVCache | StaticE8KVCache | StaticKVarNKVCache | StaticR4KVCache = StaticFP16KVCache(
+            self.kv_cache: (
+                StaticFP16KVCache
+                | StaticE8KVCache
+                | StaticKVarNKVCache
+                | StaticR4KVCache
+                | StaticGemma4CompactKVCache
+            ) = StaticFP16KVCache(
                 num_layers=self.num_layers,
                 n_kv_heads=self.n_kv_heads,
                 head_dim=self.head_dim,
@@ -930,6 +975,21 @@ class FastDecodeRunner:
                 rate=self.r4_rate,
                 device=self.device,
                 dtype=self.dtype,
+                layer_softcaps=[layer.attn_softcap for layer in extracted_layers],
+            )
+        elif kv_mode == "gemma4_compact":
+            self.kv_cache = StaticGemma4CompactKVCache(
+                num_layers=self.num_layers,
+                n_kv_heads=self.n_kv_heads,
+                head_dim=self.head_dim,
+                max_seq_len=self.max_seq_len,
+                rot_dim=self.gemma4_rot_dim,
+                k_eq_v_layers=[layer.k_eq_v for layer in extracted_layers],
+                layer_kv_owners=layer_kv_owners,
+                storage_dtype=self.gemma4_kv_storage,
+                device=self.device,
+                dtype=self.dtype,
+                layer_softcaps=[layer.attn_softcap for layer in extracted_layers],
             )
         else:
             self.kv_cache = StaticE8KVCache(
@@ -1002,6 +1062,41 @@ class FastDecodeRunner:
         self._verify_tree_static_logits: dict[int, torch.Tensor] = {}
         self._verify_tree_tap_bufs: dict[int, tuple[torch.Tensor, ...]] = {}
         self._verify_tree_last_hidden_buf: dict[int, torch.Tensor] = {}
+
+        default_poly_max_m = 16 if isinstance(self.kv_cache, StaticR4KVCache) else 8
+        self._polygraph_max_m: int = (
+            self._polygraph_max_m_arg
+            if self._polygraph_max_m_arg is not None
+            else default_poly_max_m
+        )
+        self._polygraph_plan_buf: torch.Tensor = torch.zeros(
+            (cuda_ext.POLYGRAPH_PLAN_SIZE,), dtype=torch.int32, device=self.device
+        )
+        self._polygraph_verify_graph: Any = None
+        self._polygraph_capture_count: int = 0
+        self._polygraph_replay_count: int = 0
+        self._polygraph_plan_generation: int = 0
+        self._polygraph_last_plan: dict[str, int] = {
+            "active_batch": 0,
+            "max_batch": 1,
+            "active_tokens": 0,
+            "max_tokens": self._polygraph_max_m,
+            "active_tiles": 0,
+            "max_tiles": self._polygraph_max_m,
+            "start_pos": 0,
+            "seq_len": 0,
+        }
+        self._polygraph_static_ids: torch.Tensor | None = None
+        self._polygraph_host_ids: torch.Tensor | None = None
+        self._polygraph_static_pos: torch.Tensor | None = None
+        self._polygraph_static_pos_vec: torch.Tensor | None = None
+        self._polygraph_static_seq_len: torch.Tensor | None = None
+        self._polygraph_static_logits: torch.Tensor | None = None
+        self._polygraph_arange: torch.Tensor | None = None
+        self._polygraph_tap_bufs: tuple[torch.Tensor, ...] | None = None
+        self._polygraph_last_hidden_buf: torch.Tensor | None = None
+        if self.use_polygraph:
+            self._alloc_polygraph_io_buffers()
 
         self._custom_tap_layers: tuple[int, ...] | None = None
         self._last_hidden_tap: torch.Tensor | None = None
@@ -1155,6 +1250,10 @@ class FastDecodeRunner:
         self._verify_tree_static_logits.clear()
         self._verify_tree_tap_bufs.clear()
         self._verify_tree_last_hidden_buf.clear()
+        self._polygraph_verify_graph = None
+        self._polygraph_static_logits = None
+        self._polygraph_tap_bufs = None
+        self._polygraph_last_hidden_buf = None
 
     def _alloc_tap_buffers(
         self, bucket_m: int
@@ -1357,13 +1456,18 @@ class FastDecodeRunner:
                 else:
                     q_raw = layer.q_proj(h).view(1, m_tok, layer.num_heads, layer.head_dim)
                     k_raw = layer.k_proj(h).view(1, m_tok, layer.num_kv_heads, layer.head_dim)
-                    v_raw = layer.v_proj(h).view(1, m_tok, layer.num_kv_heads, layer.head_dim)
+                    if layer.v_proj is not None:
+                        v_raw = layer.v_proj(h).view(1, m_tok, layer.num_kv_heads, layer.head_dim)
+                    else:
+                        v_raw = k_raw
 
             # 2) QK-Norm + RoPE + KV write + causal attention.
             can_fuse_qk = (
                 (use_fused_e8 or use_fused_r4)
                 and layer.sliding_window is None
                 and layer.attn_softcap is None
+                and layer.kv_owner_layer is None
+                and not isinstance(self.kv_cache, StaticGemma4CompactKVCache)
                 and (layer.q_norm is None or layer.q_norm_params is not None)
                 and (layer.k_norm is None or layer.k_norm_params is not None)
             )
@@ -1673,11 +1777,17 @@ class FastDecodeRunner:
                 sin = layer.sin_cache.index_select(0, pos_vec).view(1, 1, m_tok, layer.head_dim)
                 q, k = _apply_rope(q, k, cos, sin)
 
-                write_pos = pos_vec if isinstance(self.kv_cache, StaticFP16KVCache) else pos_t
-                self.kv_cache.write_m_graph(idx, k, v, write_pos)
+                write_pos = (
+                    pos_vec
+                    if isinstance(self.kv_cache, (StaticFP16KVCache, StaticGemma4CompactKVCache))
+                    else pos_t
+                )
+                read_idx = layer.kv_owner_layer if layer.kv_owner_layer is not None else idx
+                if layer.kv_owner_layer is None:
+                    self.kv_cache.write_m_graph(idx, k, v, write_pos)
                 if ancestor_mask is not None and isinstance(self.kv_cache, StaticR4KVCache):
                     attn_out = self.kv_cache.tree_verify_attend(
-                        idx,
+                        read_idx,
                         q,
                         prefix_len=pos_t,
                         scaling=layer.scaling,
@@ -1687,9 +1797,11 @@ class FastDecodeRunner:
                     )
                 else:
                     attn_out = self.kv_cache.attend_m_graph(
-                        idx,
+                        read_idx,
                         q,
-                        pos_vec if isinstance(self.kv_cache, StaticFP16KVCache) else pos_t,
+                        pos_vec
+                        if isinstance(self.kv_cache, (StaticFP16KVCache, StaticGemma4CompactKVCache))
+                        else pos_t,
                         seq_len_t=seq_len_t,
                         scaling=layer.scaling,
                         sliding_window=layer.sliding_window,
@@ -2363,6 +2475,117 @@ class FastDecodeRunner:
         else:
             self._verify_last_hidden_buf.pop(bucket_m, None)
 
+    def _alloc_polygraph_io_buffers(self) -> None:
+        max_m = self._polygraph_max_m
+        pin = self.device.type == "cuda"
+        self._polygraph_static_ids = torch.zeros((1, max_m), dtype=torch.long, device=self.device)
+        self._polygraph_host_ids = torch.zeros((1, max_m), dtype=torch.long, pin_memory=pin)
+        self._polygraph_static_pos = torch.zeros((1,), dtype=torch.long, device=self.device)
+        self._polygraph_arange = torch.arange(max_m, dtype=torch.long, device=self.device)
+        self._polygraph_static_pos_vec = self._polygraph_arange.clone()
+        self._polygraph_static_seq_len = torch.zeros((1,), dtype=torch.long, device=self.device)
+
+    def _update_polygraph_plan(self, m_eff: int, start_pos: int) -> None:
+        max_m = self._polygraph_max_m
+        eff = int(m_eff)
+        pos_i = int(start_pos)
+        seq_len = pos_i + eff
+        cuda_ext.polygraph_update_plan(
+            self._polygraph_plan_buf,
+            active_batch=1,
+            max_batch=1,
+            active_tokens=eff,
+            max_tokens=max_m,
+            active_tiles=eff,
+            max_tiles=max_m,
+            start_pos=pos_i,
+            seq_len=seq_len,
+        )
+        self._polygraph_plan_generation += 1
+        self._polygraph_last_plan = {
+            "active_batch": 1,
+            "max_batch": 1,
+            "active_tokens": eff,
+            "max_tokens": max_m,
+            "active_tiles": eff,
+            "max_tiles": max_m,
+            "start_pos": pos_i,
+            "seq_len": seq_len,
+        }
+
+    def polygraph_stats(self) -> dict[str, Any]:
+        """Return PolyGraph single-graph verify state and last PlanBuffer fields."""
+        plan_vals = [int(v) for v in self._polygraph_plan_buf.detach().cpu().tolist()]
+        return {
+            "enabled": bool(self.use_polygraph),
+            "max_m": int(self._polygraph_max_m),
+            "graph_captured": bool(self._polygraph_verify_graph is not None),
+            "capture_count": int(self._polygraph_capture_count),
+            "replay_count": int(self._polygraph_replay_count),
+            "plan_generation": int(self._polygraph_plan_generation),
+            "last_plan": dict(self._polygraph_last_plan),
+            "plan_buf": plan_vals,
+        }
+
+    def _capture_polygraph_verify(self, pos: int) -> None:
+        max_m = self._polygraph_max_m
+        if self._polygraph_static_ids is None:
+            self._alloc_polygraph_io_buffers()
+        assert self._polygraph_static_ids is not None
+        assert self._polygraph_static_pos is not None
+        assert self._polygraph_static_pos_vec is not None
+        assert self._polygraph_static_seq_len is not None
+        assert self._polygraph_arange is not None
+
+        ids_buf = self._polygraph_static_ids
+        pos_buf = self._polygraph_static_pos
+        arange_buf = self._polygraph_arange
+        pos_vec_buf = self._polygraph_static_pos_vec
+        seq_len_buf = self._polygraph_static_seq_len
+        pos_buf.fill_(int(pos))
+        seq_len_buf.fill_(int(pos + max_m))
+        tap_layer_map, tap_bufs, last_hidden_buf = self._alloc_tap_buffers(max_m)
+
+        side_stream = torch.cuda.Stream(device=self.device)
+        side_stream.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(side_stream):
+            with torch.no_grad():
+                for _ in range(2):
+                    pos_vec_buf.copy_(pos_buf + arange_buf)
+                    _ = self._forward_m_step_body(
+                        ids_buf,
+                        pos_buf,
+                        pos_vec_buf,
+                        seq_len_buf,
+                        m_tok=max_m,
+                        tap_layer_map=tap_layer_map,
+                        tap_bufs=tap_bufs,
+                        last_hidden_buf=last_hidden_buf,
+                    )
+        torch.cuda.current_stream(self.device).wait_stream(side_stream)
+        torch.cuda.synchronize(self.device)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, pool=self._graph_pool):
+            with torch.no_grad():
+                pos_vec_buf.copy_(pos_buf + arange_buf)
+                logits, _ = self._forward_m_step_body(
+                    ids_buf,
+                    pos_buf,
+                    pos_vec_buf,
+                    seq_len_buf,
+                    m_tok=max_m,
+                    tap_layer_map=tap_layer_map,
+                    tap_bufs=tap_bufs,
+                    last_hidden_buf=last_hidden_buf,
+                )
+
+        self._polygraph_verify_graph = graph
+        self._polygraph_capture_count += 1
+        self._polygraph_static_logits = logits
+        self._polygraph_tap_bufs = tuple(tap_bufs) if tap_bufs is not None else None
+        self._polygraph_last_hidden_buf = last_hidden_buf
+
     def _forward_verify_bucket(
         self,
         verify_ids: list[int],
@@ -2370,10 +2593,51 @@ class FastDecodeRunner:
         *,
         capture_hidden: bool = False,
     ) -> torch.Tensor:
-        """Run M=2..16 speculative chain verify via bucketed CUDA Graph (M in {2, 4, 8, 16}) when active."""
+        """Run M=2..16 speculative chain verify via bucketed CUDA Graph or single PolyGraph."""
         m_eff = len(verify_ids)
-        max_b = 16 if isinstance(self.kv_cache, StaticR4KVCache) else 8
         want_tap = bool(capture_hidden or self._custom_tap_layers)
+        if self.use_polygraph:
+            max_m = self._polygraph_max_m
+            self._update_polygraph_plan(m_eff, int(start_pos))
+            if (
+                not self.use_cuda_graph
+                or self._pinned_embed_weight is not None
+                or m_eff > max_m
+                or (start_pos + max_m) > self.max_seq_len
+            ):
+                verify_t = torch.tensor([verify_ids], dtype=torch.long, device=self.device)
+                return self._forward_range(
+                    verify_t, start_pos=start_pos, last_only=False, capture_hidden=want_tap
+                )
+
+            if self._polygraph_verify_graph is None:
+                self._capture_polygraph_verify(start_pos)
+
+            assert self._polygraph_host_ids is not None
+            assert self._polygraph_static_ids is not None
+            assert self._polygraph_static_pos is not None
+            assert self._polygraph_static_seq_len is not None
+            assert self._polygraph_static_logits is not None
+            host_ids = self._polygraph_host_ids
+            for j in range(m_eff):
+                host_ids[0, j] = int(verify_ids[j])
+            if m_eff < max_m:
+                host_ids[0, m_eff:].zero_()
+            self._polygraph_static_ids.copy_(
+                host_ids, non_blocking=(self.device.type == "cuda")
+            )
+            self._polygraph_static_pos.fill_(int(start_pos))
+            self._polygraph_static_seq_len.fill_(int(start_pos + max_m))
+            self._polygraph_verify_graph.replay()
+            self._polygraph_replay_count += 1
+            self.kv_cache.seq_len = int(start_pos + m_eff)
+            if self._polygraph_tap_bufs is not None:
+                self._last_layer_taps = tuple(b[:, :m_eff, :] for b in self._polygraph_tap_bufs)
+            if self._polygraph_last_hidden_buf is not None:
+                self._last_hidden_tap = self._polygraph_last_hidden_buf[:, :m_eff, :]
+            return self._polygraph_static_logits[:, :m_eff, :]
+
+        max_b = 16 if isinstance(self.kv_cache, StaticR4KVCache) else 8
         if (
             not self.use_cuda_graph
             or self._pinned_embed_weight is not None
@@ -2567,20 +2831,29 @@ class FastDecodeRunner:
         include_tree: bool = False,
         tree_buckets: Sequence[int] = (4, 8),
     ) -> None:
-        """Pre-capture bucketed verify CUDA graphs before latency-sensitive serving."""
+        """Pre-capture bucketed verify CUDA graphs (or single PolyGraph) before serving."""
         if not self.use_cuda_graph or self._pinned_embed_weight is not None:
             return
         saved_len = int(self.kv_cache.seq_len)
-        warm_pos = max(1, min(saved_len, self.max_seq_len - 16))
-        for b in buckets:
-            bi = int(b)
-            if bi not in self._verify_graphs and (warm_pos + bi) <= self.max_seq_len:
-                self._capture_verify_graph(bi, warm_pos)
+        if self.use_polygraph:
+            warm_pos = max(1, min(saved_len, self.max_seq_len - self._polygraph_max_m))
+            if (
+                self._polygraph_verify_graph is None
+                and (warm_pos + self._polygraph_max_m) <= self.max_seq_len
+            ):
+                self._capture_polygraph_verify(warm_pos)
+        else:
+            warm_pos = max(1, min(saved_len, self.max_seq_len - 16))
+            for b in buckets:
+                bi = int(b)
+                if bi not in self._verify_graphs and (warm_pos + bi) <= self.max_seq_len:
+                    self._capture_verify_graph(bi, warm_pos)
         if include_tree and isinstance(self.kv_cache, StaticR4KVCache):
+            tree_warm_pos = max(1, min(saved_len, self.max_seq_len - 16))
             for tb in tree_buckets:
                 tbi = int(tb)
-                if tbi not in self._verify_tree_graphs and (warm_pos + tbi) <= self.max_seq_len:
-                    self._capture_verify_tree_graph(tbi, warm_pos)
+                if tbi not in self._verify_tree_graphs and (tree_warm_pos + tbi) <= self.max_seq_len:
+                    self._capture_verify_tree_graph(tbi, tree_warm_pos)
         self.kv_cache.crop(saved_len)
 
     def _load_static_token_id(self, token_id: torch.Tensor | int) -> None:
@@ -2806,7 +3079,10 @@ class FastDecodeRunner:
                 else:
                     q = layer.q_proj(h).view(1, m, layer.num_heads, layer.head_dim)
                     k = layer.k_proj(h).view(1, m, layer.num_kv_heads, layer.head_dim)
-                    v = layer.v_proj(h).view(1, m, layer.num_kv_heads, layer.head_dim)
+                    if layer.v_proj is not None:
+                        v = layer.v_proj(h).view(1, m, layer.num_kv_heads, layer.head_dim)
+                    else:
+                        v = k
                 if layer.q_norm is not None:
                     q = layer.q_norm(q)
                 if layer.k_norm is not None:
@@ -2823,14 +3099,16 @@ class FastDecodeRunner:
                     sin = layer.sin_cache[start_pos:end_pos].view(1, 1, m, layer.head_dim)
                 q, k = _apply_rope(q, k, cos, sin)
 
-                self.kv_cache.write_range(idx, k, v, start_pos)
+                read_idx = layer.kv_owner_layer if layer.kv_owner_layer is not None else idx
+                if layer.kv_owner_layer is None:
+                    self.kv_cache.write_range(idx, k, v, start_pos)
                 if tree_mask is not None:
                     attn_out = self._attend_tree_range(
-                        idx, layer, q, k, v, start_pos=start_pos, tree_mask=tree_mask
+                        read_idx, layer, q, k, v, start_pos=start_pos, tree_mask=tree_mask
                     )
                 else:
                     attn_out = self.kv_cache.attend_range(
-                        idx,
+                        read_idx,
                         q,
                         start_pos=start_pos,
                         scaling=layer.scaling,
@@ -2975,6 +3253,21 @@ class FastDecodeRunner:
         ids_2d = self._normalize_ids_2d(token_ids)
         m_eff = int(ids_2d.shape[1])
         graph_tap_ok = (not capture_hidden) or bool(self._custom_tap_layers)
+        if self.use_polygraph and ancestor_mask is None:
+            if graph_tap_ok and 1 <= m_eff <= self._polygraph_max_m:
+                return self._forward_verify_bucket(
+                    [int(t) for t in ids_2d[0].detach().cpu().tolist()],
+                    start_pos=int(start_pos),
+                    capture_hidden=bool(capture_hidden),
+                )
+            self._update_polygraph_plan(m_eff, int(start_pos))
+            return self._forward_range(
+                ids_2d,
+                start_pos=int(start_pos),
+                last_only=False,
+                ancestor_mask=ancestor_mask,
+                capture_hidden=bool(capture_hidden),
+            )
         if graph_tap_ok and self.use_cuda_graph and 2 <= m_eff <= 16:
             if ancestor_mask is None:
                 max_b = 16 if isinstance(self.kv_cache, StaticR4KVCache) else 8

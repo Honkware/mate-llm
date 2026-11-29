@@ -17,11 +17,26 @@ _DEFAULT_SUBSPACE_DIM = 128
 def _parse_dp4a_bits(raw: str) -> frozenset[int]:
     val = raw.strip().lower()
     if val in ("1", "all"):
+        return frozenset((2, 3, 4, 5, 6))
+    if val == "234":
         return frozenset((2, 3, 4))
     if val == "23":
         return frozenset((2, 3))
     if val == "2":
         return frozenset((2,))
+    if "," in val:
+        parsed = []
+        for tok in val.split(","):
+            tok = tok.strip()
+            if tok.isdigit():
+                b = int(tok)
+                if 2 <= b <= 6:
+                    parsed.append(b)
+        return frozenset(parsed)
+    if val.isdigit():
+        b = int(val)
+        if 2 <= b <= 6:
+            return frozenset((b,))
     return frozenset()
 
 

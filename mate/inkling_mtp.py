@@ -1416,14 +1416,21 @@ class _StaticDraftBuffers:
     buf_static_ctx: torch.Tensor
     out_draft_ids: torch.Tensor
     out_draft_logits: torch.Tensor
+    in_block_taps: torch.Tensor | None = None
+    in_block_pos: torch.Tensor | None = None
+    in_crop_seq_lens: torch.Tensor | None = None
     graph_greedy: Any = None
     graph_greedy_with_tap: Any = None
+    graph_greedy_with_block_tap: Any = None
     graph_backbone: Any = None
     graph_backbone_with_tap: Any = None
+    graph_backbone_with_block_tap: Any = None
     graph_stochastic: Any = None
     graph_stochastic_with_tap: Any = None
+    graph_stochastic_with_block_tap: Any = None
     captured_on_cuda: bool = False
     include_tap_ingest: bool = False
+    include_block_tap_ingest: bool = False
     greedy_materialize_logits: bool = True
     markov_shortlist_k: int = 0
 
@@ -2321,6 +2328,7 @@ class InklingMtpDrafter(nn.Module):
         block_len: int,
         num_draft_tokens: int,
         include_tap_ingest: bool,
+        include_block_tap_ingest: bool = False,
         greedy_materialize_logits: bool = True,
         markov_shortlist_k: int = 0,
     ) -> _StaticDraftBuffers:
@@ -2337,6 +2345,18 @@ class InklingMtpDrafter(nn.Module):
         mask_local = torch.zeros((batch_size, 1, 1, total_kv), dtype=torch.bool, device=dev)
         mask_global[:, :, :, max_ctx : max_ctx + block_len] = True
         mask_local[:, :, :, max_ctx : max_ctx + block_len] = True
+
+        in_block_taps: torch.Tensor | None = None
+        in_block_pos: torch.Tensor | None = None
+        in_crop_seq_lens: torch.Tensor | None = None
+        if include_block_tap_ingest:
+            in_block_taps = torch.zeros(
+                (batch_size, block_len, self.config.num_taps, hidden),
+                dtype=dt,
+                device=dev,
+            )
+            in_block_pos = torch.zeros((batch_size, block_len), dtype=torch.long, device=dev)
+            in_crop_seq_lens = torch.zeros((batch_size,), dtype=torch.long, device=dev)
 
         return _StaticDraftBuffers(
             batch_size=batch_size,
@@ -2363,7 +2383,11 @@ class InklingMtpDrafter(nn.Module):
             buf_static_ctx=torch.zeros((batch_size, num_draft_tokens, 3 * r), dtype=torch.float32, device=dev),
             out_draft_ids=torch.zeros((batch_size, num_draft_tokens), dtype=torch.long, device=dev),
             out_draft_logits=torch.zeros((batch_size, num_draft_tokens, valid_v), dtype=dt, device=dev),
+            in_block_taps=in_block_taps,
+            in_block_pos=in_block_pos,
+            in_crop_seq_lens=in_crop_seq_lens,
             include_tap_ingest=bool(include_tap_ingest),
+            include_block_tap_ingest=bool(include_block_tap_ingest),
             greedy_materialize_logits=bool(greedy_materialize_logits),
             markov_shortlist_k=int(markov_shortlist_k),
         )
@@ -2402,14 +2426,54 @@ class InklingMtpDrafter(nn.Module):
         torch.add(state.in_pos_t, 1, out=state.work_pos_t)
         self._static_seq_lens_pool[:bsz].copy_(state.work_pos_t)
 
+    def _execute_static_block_tap_ingest(self, state: _StaticDraftBuffers) -> None:
+        """Scatter block_len state.in_block_taps into static KV/f_rnn pools at state.in_block_pos."""
+        assert state.in_block_taps is not None
+        assert state.in_block_pos is not None
+        assert state.in_crop_seq_lens is not None
+        bsz = state.batch_size
+        blk_len = state.block_len
+        max_ctx = state.max_ctx_len
+        n_kv = self.config.num_key_value_heads
+        hd = self.config.head_dim
+        hidden = self.config.hidden_size
+
+        pos_clamped = state.in_block_pos.clamp(0, max_ctx - 1)
+        idx_kv = pos_clamped.unsqueeze(1).unsqueeze(-1).expand(bsz, n_kv, blk_len, hd)
+
+        for i, layer in enumerate(self.layers):
+            assert isinstance(layer, InklingMtpLayer)
+            ctx_i = _mix_rmsnorm(
+                state.in_block_taps, self.fuse_alpha[i], layer.dflare_norm_weight, layer.eps
+            )
+            k_new, v_new = layer.self_attn.project_context_kv_static(ctx_i, pos_clamped, self.rope)
+            self._static_k_pool[i][:bsz].scatter_(2, idx_kv, k_new)
+            self._static_v_pool[i][:bsz].scatter_(2, idx_kv, v_new)
+
+        f_rnn_new = _mix_rmsnorm(
+            state.in_block_taps,
+            self.fuse_alpha[-1],
+            self.markov_head.dflare_norm_weight,
+            self.markov_head.eps,
+        )
+        idx_h = pos_clamped.unsqueeze(-1).expand(bsz, blk_len, hidden)
+        assert self._static_f_rnn_pool is not None
+        assert self._static_seq_lens_pool is not None
+        self._static_f_rnn_pool[:bsz].scatter_(1, idx_h, f_rnn_new)
+        torch.clamp(state.in_crop_seq_lens, 0, state.max_ctx_len, out=state.work_pos_t)
+        self._static_seq_lens_pool[:bsz].copy_(state.work_pos_t)
+
     def _execute_static_backbone(
         self,
         state: _StaticDraftBuffers,
         *,
         with_tap_ingest: bool = False,
+        with_block_tap_ingest: bool = False,
     ) -> None:
         """Run 3-layer parallel block forward + LM head + Markov static_ctx into static buffers."""
-        if with_tap_ingest:
+        if with_block_tap_ingest:
+            self._execute_static_block_tap_ingest(state)
+        elif with_tap_ingest:
             self._execute_static_tap_ingest(state)
         else:
             state.work_pos_t.copy_(state.in_pos_t)
@@ -2553,9 +2617,14 @@ class InklingMtpDrafter(nn.Module):
         state: _StaticDraftBuffers,
         *,
         with_tap_ingest: bool = False,
+        with_block_tap_ingest: bool = False,
     ) -> None:
         """Full 3-layer parallel block forward + recurrent folded Markov head + greedy argmax."""
-        self._execute_static_backbone(state, with_tap_ingest=with_tap_ingest)
+        self._execute_static_backbone(
+            state,
+            with_tap_ingest=with_tap_ingest,
+            with_block_tap_ingest=with_block_tap_ingest,
+        )
         self._execute_static_markov_greedy(state)
 
     def _execute_static_markov_stochastic_graphed(
@@ -2598,10 +2667,15 @@ class InklingMtpDrafter(nn.Module):
         state: _StaticDraftBuffers,
         *,
         with_tap_ingest: bool = False,
+        with_block_tap_ingest: bool = False,
         seed: int = 0,
     ) -> None:
         """Full 3-layer parallel block forward + recurrent Markov head + fused stochastic sample."""
-        self._execute_static_backbone(state, with_tap_ingest=with_tap_ingest)
+        self._execute_static_backbone(
+            state,
+            with_tap_ingest=with_tap_ingest,
+            with_block_tap_ingest=with_block_tap_ingest,
+        )
         self._execute_static_markov_stochastic_graphed(state, seed=seed)
 
     def _execute_static_markov_stochastic(
@@ -2687,19 +2761,21 @@ class InklingMtpDrafter(nn.Module):
                 st.block_len,
                 st.num_draft_tokens,
                 st.include_tap_ingest,
+                st.include_block_tap_ingest,
                 st.greedy_materialize_logits,
                 st.markov_shortlist_k,
             )
             for st in self._draft_graphs.values()
         ]
         self._draft_graphs.clear()
-        for bsz, blk_len, k_draft, inc_tap, mat_lg, sl_k in specs:
+        for bsz, blk_len, k_draft, inc_tap, inc_blk_tap, mat_lg, sl_k in specs:
             self.capture_draft_graph(
                 batch_size=bsz,
                 block_len=blk_len,
                 max_ctx_len=self._static_pool_max_ctx,
                 num_draft_tokens=k_draft,
                 include_tap_ingest=inc_tap,
+                include_block_tap_ingest=inc_blk_tap,
                 greedy_materialize_logits=mat_lg,
                 markov_shortlist_k=sl_k if sl_k > 0 else None,
             )
@@ -2713,6 +2789,7 @@ class InklingMtpDrafter(nn.Module):
         max_ctx_len: int | None = None,
         num_draft_tokens: int | None = None,
         include_tap_ingest: bool = True,
+        include_block_tap_ingest: bool = False,
         max_batch_size: int | None = None,
         greedy_materialize_logits: bool | None = None,
         markov_shortlist_k: int | None = None,
@@ -2727,6 +2804,8 @@ class InklingMtpDrafter(nn.Module):
           softcap/Gumbel-max sampler (0 temp allocations for any T > 0, top_p = 1.0).
         - ``*_with_tap`` variants (when ``include_tap_ingest`` is True): fuses 1-token hidden
           tap scatter into the same single CUDA Graph.
+        - ``*_with_block_tap`` variants (when ``include_block_tap_ingest`` is True): fuses
+          ``block_len`` verify-block tap scatter + seq_len rollback into the same single CUDA Graph.
 
         On CPU, allocates the exact same static buffers and validates the static execution path
         so CPU parity tests exercise the identical tensor math.
@@ -2777,6 +2856,7 @@ class InklingMtpDrafter(nn.Module):
             block_len=blk_len,
             num_draft_tokens=k_draft,
             include_tap_ingest=include_tap_ingest,
+            include_block_tap_ingest=include_block_tap_ingest,
             greedy_materialize_logits=resolved_greedy_logits,
             markov_shortlist_k=resolved_shortlist_k,
         )
@@ -2786,9 +2866,16 @@ class InklingMtpDrafter(nn.Module):
         assert self._static_f_rnn_pool is not None
         saved_seq_lens = self._static_seq_lens_pool[:bsz].clone()
         last_slot = state.max_ctx_len - 1
-        saved_k_last = [self._static_k_pool[i][:bsz, :, last_slot : last_slot + 1, :].clone() for i in range(self.config.num_hidden_layers)]
-        saved_v_last = [self._static_v_pool[i][:bsz, :, last_slot : last_slot + 1, :].clone() for i in range(self.config.num_hidden_layers)]
-        saved_f_last = self._static_f_rnn_pool[:bsz, last_slot : last_slot + 1, :].clone()
+        save_start = max(0, state.max_ctx_len - blk_len) if include_block_tap_ingest else last_slot
+        saved_k_tail = [
+            self._static_k_pool[i][:bsz, :, save_start : state.max_ctx_len, :].clone()
+            for i in range(self.config.num_hidden_layers)
+        ]
+        saved_v_tail = [
+            self._static_v_pool[i][:bsz, :, save_start : state.max_ctx_len, :].clone()
+            for i in range(self.config.num_hidden_layers)
+        ]
+        saved_f_tail = self._static_f_rnn_pool[:bsz, save_start : state.max_ctx_len, :].clone()
 
         try:
             state.in_anchor_ids.zero_()
@@ -2796,6 +2883,16 @@ class InklingMtpDrafter(nn.Module):
             state.in_pos_t.fill_(1)
             state.in_inv_temp.fill_(1.0)
             state.in_step_counter.zero_()
+            if include_block_tap_ingest:
+                assert state.in_block_taps is not None
+                assert state.in_block_pos is not None
+                assert state.in_crop_seq_lens is not None
+                state.in_block_taps.zero_()
+                blk_pos = (
+                    torch.arange(blk_len, dtype=torch.long, device=self.device) + save_start
+                ).clamp(0, last_slot)
+                state.in_block_pos.copy_(blk_pos.unsqueeze(0).expand(bsz, blk_len))
+                state.in_crop_seq_lens.fill_(1)
 
             if is_cuda:
                 has_fused_stoch = _get_softcap_gumbel_sample_op() is not None
@@ -2816,6 +2913,12 @@ class InklingMtpDrafter(nn.Module):
                             if has_fused_stoch:
                                 self._execute_static_stochastic(state, with_tap_ingest=True)
                         state.in_pos_t.fill_(1)
+                    if include_block_tap_ingest:
+                        for _ in range(2):
+                            self._execute_static_greedy(state, with_block_tap_ingest=True)
+                            self._execute_static_backbone(state, with_block_tap_ingest=True)
+                            if has_fused_stoch:
+                                self._execute_static_stochastic(state, with_block_tap_ingest=True)
 
                     g_greedy = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(g_greedy, stream=capture_stream):
@@ -2849,6 +2952,23 @@ class InklingMtpDrafter(nn.Module):
                             with torch.cuda.graph(g_stochastic_tap, stream=capture_stream):
                                 self._execute_static_stochastic(state, with_tap_ingest=True)
 
+                    g_greedy_blk = None
+                    g_backbone_blk = None
+                    g_stochastic_blk = None
+                    if include_block_tap_ingest:
+                        g_greedy_blk = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(g_greedy_blk, stream=capture_stream):
+                            self._execute_static_greedy(state, with_block_tap_ingest=True)
+
+                        g_backbone_blk = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(g_backbone_blk, stream=capture_stream):
+                            self._execute_static_backbone(state, with_block_tap_ingest=True)
+
+                        if has_fused_stoch:
+                            g_stochastic_blk = torch.cuda.CUDAGraph()
+                            with torch.cuda.graph(g_stochastic_blk, stream=capture_stream):
+                                self._execute_static_stochastic(state, with_block_tap_ingest=True)
+
                 torch.cuda.current_stream(self.device).wait_stream(capture_stream)
                 state.in_step_counter.zero_()
                 state.graph_greedy = g_greedy
@@ -2857,20 +2977,57 @@ class InklingMtpDrafter(nn.Module):
                 state.graph_backbone_with_tap = g_backbone_tap
                 state.graph_stochastic = g_stochastic
                 state.graph_stochastic_with_tap = g_stochastic_tap
+                state.graph_greedy_with_block_tap = g_greedy_blk
+                state.graph_backbone_with_block_tap = g_backbone_blk
+                state.graph_stochastic_with_block_tap = g_stochastic_blk
                 state.captured_on_cuda = True
             else:
                 # Dry-run static execution on CPU to validate all static buffer shapes.
                 self._execute_static_greedy(state, with_tap_ingest=False)
+                if include_block_tap_ingest:
+                    self._execute_static_greedy(state, with_block_tap_ingest=True)
                 state.captured_on_cuda = False
         finally:
             self._static_seq_lens_pool[:bsz].copy_(saved_seq_lens)
             for i in range(self.config.num_hidden_layers):
-                self._static_k_pool[i][:bsz, :, last_slot : last_slot + 1, :].copy_(saved_k_last[i])
-                self._static_v_pool[i][:bsz, :, last_slot : last_slot + 1, :].copy_(saved_v_last[i])
-            self._static_f_rnn_pool[:bsz, last_slot : last_slot + 1, :].copy_(saved_f_last)
+                self._static_k_pool[i][:bsz, :, save_start : state.max_ctx_len, :].copy_(saved_k_tail[i])
+                self._static_v_pool[i][:bsz, :, save_start : state.max_ctx_len, :].copy_(saved_v_tail[i])
+            self._static_f_rnn_pool[:bsz, save_start : state.max_ctx_len, :].copy_(saved_f_tail)
 
         self._draft_graphs[(bsz, blk_len, k_draft)] = state
         return state
+
+    @torch.no_grad()
+    def capture_dspark_7draft_graph(
+        self,
+        batch_size: int = 1,
+        max_ctx_len: int = 2048,
+        *,
+        block_len: int = 8,
+        num_draft_tokens: int = 7,
+        include_tap_ingest: bool = True,
+        include_block_tap_ingest: bool = True,
+        max_batch_size: int | None = None,
+        greedy_materialize_logits: bool | None = None,
+        markov_shortlist_k: int | None = None,
+    ) -> _StaticDraftBuffers:
+        """Capture static buffers and CUDA Graphs for 7-draft DSpark block drafting.
+
+        Defaults to ``block_len=8``, ``num_draft_tokens=7``, and ``include_block_tap_ingest=True``
+        so verify-block tap scatter + seq_len rollback + 3-layer DFlare + 7-step Markov head
+        execute inside a single CUDA Graph replay.
+        """
+        return self.capture_draft_graph(
+            batch_size=batch_size,
+            block_len=block_len,
+            max_ctx_len=max_ctx_len,
+            num_draft_tokens=num_draft_tokens,
+            include_tap_ingest=include_tap_ingest,
+            include_block_tap_ingest=include_block_tap_ingest,
+            max_batch_size=max_batch_size,
+            greedy_materialize_logits=greedy_materialize_logits,
+            markov_shortlist_k=markov_shortlist_k,
+        )
 
     @torch.no_grad()
     def capture_draft_graphs(
@@ -2881,6 +3038,7 @@ class InklingMtpDrafter(nn.Module):
         max_ctx_len: int | None = None,
         num_draft_tokens: int | None = None,
         include_tap_ingest: bool = True,
+        include_block_tap_ingest: bool = False,
         greedy_materialize_logits: bool | None = None,
         markov_shortlist_k: int | None = None,
     ) -> dict[int, _StaticDraftBuffers]:
@@ -2897,6 +3055,7 @@ class InklingMtpDrafter(nn.Module):
                 max_ctx_len=max_ctx_len,
                 num_draft_tokens=num_draft_tokens,
                 include_tap_ingest=include_tap_ingest,
+                include_block_tap_ingest=include_block_tap_ingest,
                 max_batch_size=max_b,
                 greedy_materialize_logits=greedy_materialize_logits,
                 markov_shortlist_k=markov_shortlist_k,
@@ -2927,6 +3086,8 @@ class InklingMtpDrafter(nn.Module):
         tapped_hiddens: Any = None,
         *,
         pos_t: torch.Tensor | None = None,
+        block_positions: torch.Tensor | None = None,
+        crop_seq_lens: torch.Tensor | None = None,
         num_draft_tokens: int | None = None,
         block_len: int | None = None,
         temperature: float = 0.0,
@@ -2938,8 +3099,9 @@ class InklingMtpDrafter(nn.Module):
         """Zero-host-sync static-buffer / CUDA-Graph parallel block drafting.
 
         Accepts device-resident ``anchor_token_ids [B]`` (or scalar/1D), optional ``tapped_hiddens``,
-        and optional GPU ``pos_t [B]`` (int32 or int64). Executes with zero ``.item()``, zero
-        ``.cpu()``, and zero ``.tolist()`` calls.
+        optional GPU ``pos_t [B]`` (int32 or int64), optional ``block_positions [B, block_len]``,
+        and optional ``crop_seq_lens [B]``. Executes with zero ``.item()``, zero ``.cpu()``,
+        and zero ``.tolist()`` calls.
 
         Returns:
             ``(draft_ids [B, K], draft_logits [B, K, V])`` by default, or
@@ -3008,7 +3170,7 @@ class InklingMtpDrafter(nn.Module):
 
         batch_changed = self._ctx_batch_size != bsz
         if batch_changed or self._gpu_seq_lens is None:
-            should_zero = batch_changed and (pos_t is None)
+            should_zero = batch_changed and (pos_t is None) and (crop_seq_lens is None)
             self._bind_ctx_views_to_static_pool(bsz, zero_seq_lens=should_zero)
             if should_zero:
                 self._ctx_len = 0
@@ -3035,11 +3197,32 @@ class InklingMtpDrafter(nn.Module):
             else:
                 raise ValueError(f"pos_t expected shape ({bsz},), (1,), or (), got {tuple(p.shape)}")
 
+        crop_b: torch.Tensor | None = None
+        if crop_seq_lens is not None:
+            if not isinstance(crop_seq_lens, torch.Tensor):
+                raise TypeError(
+                    f"crop_seq_lens must be a torch.Tensor, got {type(crop_seq_lens).__name__}"
+                )
+            c = crop_seq_lens.detach()
+            if c.device != self.device:
+                c = c.to(device=self.device, non_blocking=True)
+            if c.ndim == 0:
+                crop_b = c.expand(bsz)
+            elif c.ndim == 1 and int(c.shape[0]) == 1 and bsz > 1:
+                crop_b = c.expand(bsz)
+            elif c.ndim == 1 and int(c.shape[0]) == bsz:
+                crop_b = c
+            else:
+                raise ValueError(
+                    f"crop_seq_lens expected shape ({bsz},), (1,), or (), got {tuple(c.shape)}"
+                )
+
         use_tap_ingest = False
+        use_block_tap_ingest = False
         if tapped_hiddens is not None:
             targets = self._normalize_tapped_hiddens(tapped_hiddens, expected_batch=bsz)
             t_new = int(targets.shape[1])
-            if t_new == 1 and state.include_tap_ingest:
+            if t_new == 1 and state.include_tap_ingest and block_positions is None and crop_b is None:
                 state.in_taps.copy_(targets)
                 if pos_b is not None:
                     state.in_pos_t.copy_(pos_b)
@@ -3048,25 +3231,85 @@ class InklingMtpDrafter(nn.Module):
                     state.in_pos_t.copy_(self._gpu_seq_lens)
                 use_tap_ingest = True
                 self._ctx_len_dirty = True
+            elif t_new == state.block_len and state.include_block_tap_ingest:
+                assert state.in_block_taps is not None
+                assert state.in_block_pos is not None
+                assert state.in_crop_seq_lens is not None
+                state.in_block_taps.copy_(targets)
+                if block_positions is not None:
+                    bp = block_positions.detach()
+                    if bp.device != self.device:
+                        bp = bp.to(device=self.device, non_blocking=True)
+                    bp = bp.to(dtype=torch.long)
+                    if bp.ndim == 1 and int(bp.shape[0]) == state.block_len:
+                        state.in_block_pos.copy_(bp.unsqueeze(0).expand(bsz, state.block_len))
+                    elif bp.ndim == 2 and tuple(bp.shape) == (bsz, state.block_len):
+                        state.in_block_pos.copy_(bp)
+                    else:
+                        raise ValueError(
+                            f"block_positions expected shape ({bsz}, {state.block_len}) or ({state.block_len},), got {tuple(bp.shape)}"
+                        )
+                    if crop_b is not None:
+                        state.in_crop_seq_lens.copy_(crop_b)
+                    elif pos_b is not None:
+                        state.in_crop_seq_lens.copy_(pos_b)
+                    else:
+                        torch.add(state.in_block_pos[:, -1], 1, out=state.in_crop_seq_lens)
+                else:
+                    if pos_b is not None:
+                        base_pos = pos_b.to(dtype=torch.long)
+                    else:
+                        assert self._gpu_seq_lens is not None
+                        base_pos = self._gpu_seq_lens
+                    torch.add(base_pos.unsqueeze(1), state.draft_offsets, out=state.in_block_pos)
+                    if crop_b is not None:
+                        state.in_crop_seq_lens.copy_(crop_b)
+                    else:
+                        torch.add(base_pos, t_new, out=state.in_crop_seq_lens)
+                use_block_tap_ingest = True
+                self._ctx_len_dirty = True
             elif t_new > 0:
-                if pos_b is not None:
+                if block_positions is not None:
+                    self.append_context_gpu(targets, positions_gpu=block_positions, expected_batch=bsz)
+                    if crop_b is not None:
+                        self.crop_gpu(crop_b)
+                        state.in_pos_t.copy_(crop_b)
+                    elif pos_b is not None:
+                        self.crop_gpu(pos_b)
+                        state.in_pos_t.copy_(pos_b)
+                    else:
+                        assert self._gpu_seq_lens is not None
+                        state.in_pos_t.copy_(self._gpu_seq_lens)
+                elif pos_b is not None:
                     assert self._static_arange_pool is not None
                     pos_2d = pos_b.to(dtype=torch.long).unsqueeze(1) + self._static_arange_pool[:t_new].unsqueeze(0)
                     self.append_context_gpu(targets, positions_gpu=pos_2d, expected_batch=bsz)
-                    state.in_pos_t.copy_(pos_b)
-                    state.in_pos_t.add_(t_new)
+                    if crop_b is not None:
+                        self.crop_gpu(crop_b)
+                        state.in_pos_t.copy_(crop_b)
+                    else:
+                        state.in_pos_t.copy_(pos_b)
+                        state.in_pos_t.add_(t_new)
                 else:
                     self.append_context_gpu(targets, expected_batch=bsz)
-                    assert self._gpu_seq_lens is not None
-                    state.in_pos_t.copy_(self._gpu_seq_lens)
+                    if crop_b is not None:
+                        self.crop_gpu(crop_b)
+                        state.in_pos_t.copy_(crop_b)
+                    else:
+                        assert self._gpu_seq_lens is not None
+                        state.in_pos_t.copy_(self._gpu_seq_lens)
             else:
-                if pos_b is not None:
+                if crop_b is not None:
+                    state.in_pos_t.copy_(crop_b)
+                elif pos_b is not None:
                     state.in_pos_t.copy_(pos_b)
                 else:
                     assert self._gpu_seq_lens is not None
                     state.in_pos_t.copy_(self._gpu_seq_lens)
         else:
-            if pos_b is not None:
+            if crop_b is not None:
+                state.in_pos_t.copy_(crop_b)
+            elif pos_b is not None:
                 state.in_pos_t.copy_(pos_b)
             else:
                 assert self._gpu_seq_lens is not None
@@ -3080,7 +3323,12 @@ class InklingMtpDrafter(nn.Module):
                 else bool(return_logits)
             )
             if need_logits == state.greedy_materialize_logits:
-                if use_tap_ingest:
+                if use_block_tap_ingest:
+                    if state.graph_greedy_with_block_tap is not None:
+                        state.graph_greedy_with_block_tap.replay()
+                    else:
+                        self._execute_static_greedy(state, with_block_tap_ingest=True)
+                elif use_tap_ingest:
                     if state.graph_greedy_with_tap is not None:
                         state.graph_greedy_with_tap.replay()
                     else:
@@ -3091,7 +3339,12 @@ class InklingMtpDrafter(nn.Module):
                     else:
                         self._execute_static_greedy(state, with_tap_ingest=False)
             else:
-                if use_tap_ingest:
+                if use_block_tap_ingest:
+                    if state.graph_backbone_with_block_tap is not None:
+                        state.graph_backbone_with_block_tap.replay()
+                    else:
+                        self._execute_static_backbone(state, with_block_tap_ingest=True)
+                elif use_tap_ingest:
                     if state.graph_backbone_with_tap is not None:
                         state.graph_backbone_with_tap.replay()
                     else:
@@ -3123,14 +3376,24 @@ class InklingMtpDrafter(nn.Module):
             and (rng is None)
             and (k_draft == state.num_draft_tokens)
         ):
-            stoch_graph = state.graph_stochastic_with_tap if use_tap_ingest else state.graph_stochastic
+            if use_block_tap_ingest:
+                stoch_graph = state.graph_stochastic_with_block_tap
+            elif use_tap_ingest:
+                stoch_graph = state.graph_stochastic_with_tap
+            else:
+                stoch_graph = state.graph_stochastic
             if stoch_graph is not None:
                 state.in_inv_temp.fill_(1.0 / temp)
                 stoch_graph.replay()
                 return state.out_draft_ids[:, :k_draft], state.out_draft_logits[:, :k_draft, :]
 
         # Fallback: replay captured 3-layer backbone graph + zero-sync Markov sampling.
-        if use_tap_ingest:
+        if use_block_tap_ingest:
+            if state.graph_backbone_with_block_tap is not None:
+                state.graph_backbone_with_block_tap.replay()
+            else:
+                self._execute_static_backbone(state, with_block_tap_ingest=True)
+        elif use_tap_ingest:
             if state.graph_backbone_with_tap is not None:
                 state.graph_backbone_with_tap.replay()
             else:
@@ -3529,30 +3792,72 @@ class InklingMtpSpeculatorAdapter:
             target_features=target_features,
             target_visits=target_visits,
         )
-        if taps is not None:
-            self.drafter.append_context(taps, expected_batch=1)
-
         k = self.max_draft_tokens if max_k is None else min(self.max_draft_tokens, int(max_k))
-        if k <= 0 or self.drafter.context_len <= 0:
-            self._last_k = 0
-            return RoutedProposal(
-                tier=0,
-                source="inkling_mtp",
-                draft_tokens=[],
-                draft_dists=[],
-                confidences=[],
-                verify_m=1,
-                verifier_mode=self.config.verifier_mode,
-            )
-
-        draft_ids, draft_probs = self.drafter.draft_step(
-            int(last_token),
-            None,
-            num_draft_tokens=k,
-            temperature=float(temperature),
-            top_p=float(top_p),
-            rng=rng,
+        blk_len = (
+            max(self.drafter.config.block_size, k + 1)
+            if k > 0
+            else self.drafter.config.block_size
         )
+        graph_state = (
+            self.drafter._find_static_state(1, blk_len, k)
+            if (k > 0 and self.drafter._draft_graphs)
+            else None
+        )
+
+        if graph_state is not None:
+            targets: torch.Tensor | None = None
+            t_new = 0
+            if taps is not None:
+                targets = self.drafter._normalize_tapped_hiddens(taps, expected_batch=1)
+                t_new = int(targets.shape[1])
+            if (self.drafter.context_len + t_new) <= 0:
+                self._last_k = 0
+                return RoutedProposal(
+                    tier=0,
+                    source="inkling_mtp",
+                    draft_tokens=[],
+                    draft_dists=[],
+                    confidences=[],
+                    verify_m=1,
+                    verifier_mode=self.config.verifier_mode,
+                )
+            anchor_t = torch.tensor([int(last_token)], dtype=torch.long, device=self.drafter.device)
+            ids_2d, probs_3d = self.drafter.draft_block_gpu(
+                anchor_t,
+                targets,
+                num_draft_tokens=k,
+                block_len=blk_len,
+                temperature=float(temperature),
+                top_p=float(top_p),
+                rng=rng,
+                return_probs=True,
+            )
+            draft_ids = [int(x) for x in ids_2d[0].detach().cpu().tolist()]
+            draft_probs = probs_3d[0]
+        else:
+            if taps is not None:
+                self.drafter.append_context(taps, expected_batch=1)
+
+            if k <= 0 or self.drafter.context_len <= 0:
+                self._last_k = 0
+                return RoutedProposal(
+                    tier=0,
+                    source="inkling_mtp",
+                    draft_tokens=[],
+                    draft_dists=[],
+                    confidences=[],
+                    verify_m=1,
+                    verifier_mode=self.config.verifier_mode,
+                )
+
+            draft_ids, draft_probs = self.drafter.draft_step(
+                int(last_token),
+                None,
+                num_draft_tokens=k,
+                temperature=float(temperature),
+                top_p=float(top_p),
+                rng=rng,
+            )
         is_greedy = float(temperature) <= 0.0
         dists: list[_DraftDistribution] = []
         confs: list[float] = []

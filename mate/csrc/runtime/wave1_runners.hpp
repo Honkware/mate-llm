@@ -7,6 +7,7 @@
 #include "tokenizer.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -21,6 +22,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -503,7 +505,63 @@ private:
     size_t svh_layer_count_ = 0;
 };
 
-// Direct CUDA Graph capture/replay wrapper keyed by decode batch size.
+#if defined(MATE_HAS_CUDA) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
+inline constexpr bool kHasCudaGraphConditional = true;
+#else
+inline constexpr bool kHasCudaGraphConditional = false;
+#endif
+
+// Fixed-address 64-byte aligned plan buffer for PolyGraph single-graph execution.
+// Updated in-place before each graph replay so one captured CUDA Graph serves
+// varying batch sizes, token counts, tile counts, and active expert counts.
+struct alignas(64) PolyGraphPlanBuffer {
+    static constexpr uint32_t kDaMoeSwitchBucketCount = 3;
+
+    int32_t active_batch = 1;
+    int32_t max_batch = 1;
+    int32_t active_tokens = 1;
+    int32_t max_tokens = 1;
+    int32_t start_pos = 0;
+    int32_t seq_len = 0;
+    int32_t active_tiles = 1;
+    int32_t max_tiles = 1;
+    int32_t active_experts = 0;
+    int32_t total_experts = 0;
+    uint32_t mode_flags = 0;
+    uint32_t plan_generation = 0;
+
+    constexpr bool should_tile_exit(int32_t tile_idx) const noexcept {
+        return (tile_idx < 0) || (tile_idx >= active_tiles);
+    }
+
+    // Deterministic DA-MoE SWITCH bucket selection:
+    //   0 = sparse (active <= 25% of total, or empty)
+    //   1 = medium (25% < active <= 50% of total)
+    //   2 = dense  (active > 50% of total)
+    constexpr uint32_t select_damoe_switch_bucket() const noexcept {
+        if (total_experts <= 0 || active_experts <= 0) {
+            return 0u;
+        }
+        const int64_t total = static_cast<int64_t>(total_experts);
+        const int64_t clamped = (active_experts > total_experts)
+            ? total
+            : static_cast<int64_t>(active_experts);
+        if (clamped * 4 <= total) {
+            return 0u;
+        }
+        if (clamped * 2 <= total) {
+            return 1u;
+        }
+        return 2u;
+    }
+};
+
+static_assert(sizeof(PolyGraphPlanBuffer) == 64, "PolyGraphPlanBuffer must be 64 bytes");
+static_assert(alignof(PolyGraphPlanBuffer) == 64, "PolyGraphPlanBuffer must be 64-byte aligned");
+static_assert(std::is_trivially_copyable_v<PolyGraphPlanBuffer>, "PolyGraphPlanBuffer must be trivially copyable");
+
+// Direct CUDA Graph capture/replay wrapper keyed by decode batch size, plus
+// PolyGraph single plan-buffered capture/replay (run_with_plan).
 // On CPU builds, tracks capture and replay counts for unit verification.
 class CudaGraphRunner {
 public:
@@ -549,6 +607,55 @@ public:
 #endif
     }
 
+    // Single-graph PolyGraph execution: updates the fixed-address PlanBuffer
+    // and replays one captured graph across varying runtime shapes.
+    template <typename Fn>
+    void run_with_plan(const PolyGraphPlanBuffer& plan, Fn&& fn) {
+        host_plan_ = plan;
+        host_plan_.plan_generation = ++poly_generation_;
+#ifdef MATE_HAS_CUDA
+        if (device_plan_ == nullptr) {
+            if (cudaMalloc(reinterpret_cast<void**>(&device_plan_), sizeof(PolyGraphPlanBuffer)) != cudaSuccess) {
+                device_plan_ = nullptr;
+            }
+        }
+        if (device_plan_ != nullptr) {
+            cudaMemcpyAsync(
+                device_plan_,
+                &host_plan_,
+                sizeof(PolyGraphPlanBuffer),
+                cudaMemcpyHostToDevice,
+                stream_);
+        }
+        if (poly_graph_exec_ != nullptr) {
+            cudaGraphLaunch(poly_graph_exec_, stream_);
+            ++poly_replay_count_;
+            return;
+        }
+        cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal);
+        invoke_plan_fn(fn, stream_, device_plan_);
+        cudaGraph_t graph = nullptr;
+        cudaStreamEndCapture(stream_, &graph);
+        if (graph != nullptr) {
+            cudaGraphExec_t exec = nullptr;
+            if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess) {
+                poly_graph_exec_ = exec;
+                cudaGraphLaunch(poly_graph_exec_, stream_);
+                ++poly_capture_count_;
+            }
+            cudaGraphDestroy(graph);
+        }
+#else
+        if (!poly_captured_) {
+            poly_captured_ = true;
+            ++poly_capture_count_;
+        } else {
+            ++poly_replay_count_;
+        }
+        invoke_plan_fn(fn, nullptr, &host_plan_);
+#endif
+    }
+
     void clear() noexcept {
 #ifdef MATE_HAS_CUDA
         for (auto& kv : graphs_) {
@@ -557,23 +664,212 @@ public:
             }
         }
         graphs_.clear();
+        if (poly_graph_exec_ != nullptr) {
+            cudaGraphExecDestroy(poly_graph_exec_);
+            poly_graph_exec_ = nullptr;
+        }
+        if (device_plan_ != nullptr) {
+            cudaFree(device_plan_);
+            device_plan_ = nullptr;
+        }
 #else
         captured_batches_.clear();
+        poly_captured_ = false;
 #endif
     }
 
     uint64_t capture_count() const noexcept { return capture_count_; }
     uint64_t replay_count() const noexcept { return replay_count_; }
+    uint64_t poly_capture_count() const noexcept { return poly_capture_count_; }
+    uint64_t poly_replay_count() const noexcept { return poly_replay_count_; }
+    const PolyGraphPlanBuffer& last_plan() const noexcept { return host_plan_; }
+    const PolyGraphPlanBuffer* plan_buffer_ptr() const noexcept {
+#ifdef MATE_HAS_CUDA
+        return device_plan_;
+#else
+        return &host_plan_;
+#endif
+    }
 
 private:
+    template <typename Fn, typename StreamT>
+    static void invoke_plan_fn(Fn&& fn, StreamT stream, const PolyGraphPlanBuffer* plan_ptr) {
+        if constexpr (std::is_invocable_v<Fn&, StreamT, const PolyGraphPlanBuffer*>) {
+            fn(stream, plan_ptr);
+        } else if constexpr (std::is_invocable_v<Fn&, const PolyGraphPlanBuffer*>) {
+            fn(plan_ptr);
+        } else {
+            fn(stream);
+        }
+    }
+
 #ifdef MATE_HAS_CUDA
     cudaStream_t stream_ = nullptr;
     std::unordered_map<int32_t, cudaGraphExec_t> graphs_;
+    cudaGraphExec_t poly_graph_exec_ = nullptr;
+    PolyGraphPlanBuffer* device_plan_ = nullptr;
 #else
     std::unordered_map<int32_t, bool> captured_batches_;
+    bool poly_captured_ = false;
 #endif
+    PolyGraphPlanBuffer host_plan_{};
     uint64_t capture_count_ = 0;
     uint64_t replay_count_ = 0;
+    uint64_t poly_capture_count_ = 0;
+    uint64_t poly_replay_count_ = 0;
+    uint32_t poly_generation_ = 0;
+};
+
+// DA-MoE conditional SWITCH graph runner.
+// On CUDA >= 12.8, builds a single cudaGraphNodeTypeConditional SWITCH node
+// (cudaGraphCondTypeSwitch) with one child graph per expert-density bucket.
+// On CPU and CUDA < 12.8, dispatches directly to the matching branch callback.
+class DaMoeConditionalSwitchRunner {
+public:
+    static constexpr uint32_t kNumBuckets = PolyGraphPlanBuffer::kDaMoeSwitchBucketCount;
+
+    DaMoeConditionalSwitchRunner() = default;
+
+    ~DaMoeConditionalSwitchRunner() {
+        clear();
+    }
+
+    DaMoeConditionalSwitchRunner(const DaMoeConditionalSwitchRunner&) = delete;
+    DaMoeConditionalSwitchRunner& operator=(const DaMoeConditionalSwitchRunner&) = delete;
+
+    static constexpr bool has_native_conditional() noexcept {
+        return kHasCudaGraphConditional;
+    }
+
+#if defined(MATE_HAS_CUDA) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
+    // Build a native CUDA 12.8+ conditional SWITCH graph with 3 branches:
+    //   0 = sparse, 1 = medium, 2 = dense.
+    // selector_fn(root_graph, cond_handle, &selector_node) adds the device node
+    // that invokes cudaGraphSetConditional(cond_handle, bucket).
+    // branch_builder(bucket_idx, child_graph) populates each SWITCH case graph.
+    template <typename SelectorBuilderFn, typename BranchBuilderFn>
+    bool build_switch_graph(SelectorBuilderFn&& selector_builder, BranchBuilderFn&& branch_builder) {
+        clear();
+        if (cudaGraphCreate(&root_graph_, 0) != cudaSuccess) {
+            root_graph_ = nullptr;
+            return false;
+        }
+        if (cudaGraphConditionalHandleCreate(
+                &cond_handle_,
+                root_graph_,
+                0u,
+                cudaGraphCondAssignDefault) != cudaSuccess) {
+            clear();
+            return false;
+        }
+        cudaGraphNode_t selector_node = nullptr;
+        selector_builder(root_graph_, cond_handle_, &selector_node);
+
+        cudaGraphNodeParams cond_params{};
+        cond_params.type = cudaGraphNodeTypeConditional;
+        cond_params.conditional.handle = cond_handle_;
+        cond_params.conditional.type = cudaGraphCondTypeSwitch;
+        cond_params.conditional.size = static_cast<unsigned int>(kNumBuckets);
+
+        const cudaGraphNode_t* deps = (selector_node != nullptr) ? &selector_node : nullptr;
+        const size_t num_deps = (selector_node != nullptr) ? 1u : 0u;
+        cudaGraphNode_t cond_node = nullptr;
+        if (cudaGraphAddNode(&cond_node, root_graph_, deps, num_deps, &cond_params) != cudaSuccess) {
+            clear();
+            return false;
+        }
+        for (uint32_t b = 0; b < kNumBuckets; ++b) {
+            branch_builder(b, cond_params.conditional.phGraph_out[b]);
+        }
+        if (cudaGraphInstantiate(&graph_exec_, root_graph_, nullptr, nullptr, 0) != cudaSuccess) {
+            graph_exec_ = nullptr;
+            clear();
+            return false;
+        }
+        return true;
+    }
+
+    bool launch_switch_graph(cudaStream_t stream = nullptr) noexcept {
+        if (graph_exec_ == nullptr) {
+            return false;
+        }
+        if (cudaGraphLaunch(graph_exec_, stream) != cudaSuccess) {
+            return false;
+        }
+        ++dispatch_count_;
+        return true;
+    }
+#endif
+
+    // Dispatch using plan.select_damoe_switch_bucket() to the matching branch.
+    // On CUDA >= 12.8 with a built switch graph, callers may launch directly via
+    // launch_switch_graph(); dispatch() always provides exact branch fallback.
+    template <typename SparseFn, typename MediumFn, typename DenseFn>
+    uint32_t dispatch(
+        const PolyGraphPlanBuffer& plan,
+        SparseFn&& sparse_fn,
+        MediumFn&& medium_fn,
+        DenseFn&& dense_fn) {
+        const uint32_t bucket = plan.select_damoe_switch_bucket();
+        last_bucket_ = bucket;
+        ++dispatch_count_;
+        if (bucket < kNumBuckets) {
+            ++bucket_counts_[bucket];
+        }
+        if (bucket == 0u) {
+            invoke_branch(sparse_fn, plan);
+        } else if (bucket == 1u) {
+            invoke_branch(medium_fn, plan);
+        } else {
+            invoke_branch(dense_fn, plan);
+        }
+        return bucket;
+    }
+
+    void clear() noexcept {
+#if defined(MATE_HAS_CUDA) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
+        if (graph_exec_ != nullptr) {
+            cudaGraphExecDestroy(graph_exec_);
+            graph_exec_ = nullptr;
+        }
+        if (root_graph_ != nullptr) {
+            cudaGraphDestroy(root_graph_);
+            root_graph_ = nullptr;
+        }
+        cond_handle_ = 0;
+#endif
+    }
+
+    void reset_stats() noexcept {
+        last_bucket_ = 0;
+        dispatch_count_ = 0;
+        bucket_counts_.fill(0);
+    }
+
+    uint32_t last_bucket() const noexcept { return last_bucket_; }
+    uint64_t dispatch_count() const noexcept { return dispatch_count_; }
+    uint64_t bucket_count(uint32_t bucket) const noexcept {
+        return (bucket < kNumBuckets) ? bucket_counts_[bucket] : 0;
+    }
+
+private:
+    template <typename BranchFn>
+    static void invoke_branch(BranchFn&& fn, const PolyGraphPlanBuffer& plan) {
+        if constexpr (std::is_invocable_v<BranchFn&, const PolyGraphPlanBuffer&>) {
+            fn(plan);
+        } else {
+            fn();
+        }
+    }
+
+#if defined(MATE_HAS_CUDA) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
+    cudaGraph_t root_graph_ = nullptr;
+    cudaGraphExec_t graph_exec_ = nullptr;
+    cudaGraphConditionalHandle cond_handle_ = 0;
+#endif
+    uint32_t last_bucket_ = 0;
+    uint64_t dispatch_count_ = 0;
+    std::array<uint64_t, kNumBuckets> bucket_counts_{};
 };
 
 namespace detail {

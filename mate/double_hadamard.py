@@ -1058,6 +1058,136 @@ def fold_vo_head_hadamard(
     }
 
 
+def fold_gemma4_k_eq_v_compact_weights(
+    model: nn.Module,
+    *,
+    rot_dim: int | None = None,
+    permute_o_proj: bool = False,
+) -> dict[str, Any]:
+    """Fold unrotated k_norm weights into q_norm for lossless Gemma-4 k_eq_v compact KV.
+
+    On Gemma-4 global attention layers where keys and values share the same projection
+    (``k_eq_v``), partial RoPE rotates ``[:rot_dim]`` while ``[rot_dim:]`` remains unrotated.
+    Folding ``k_norm``'s unrotated gain ``w_U`` into ``q_norm``'s unrotated gain (and setting
+    ``k_norm``'s unrotated gain to identity, handling unit-offset Gemma RMSNorm ``1 + w``)
+    preserves ``<q_U, k_U>`` bit-identically while making the unrotated K and V channels
+    identical so only ``[k_rot, shared_unrot, v_rot]`` (``head_dim + rot_dim`` elements,
+    e.g. 640 for ``head_dim=512, rot_dim=128``) needs to be stored in the KV cache.
+
+    When ``permute_o_proj=True``, each head's columns in ``o_proj.weight`` are also permuted
+    by ``[rot_dim..head_dim-1, 0..rot_dim-1]`` so ``V`` can be read as a single contiguous
+    slice ``row[rot_dim : head_dim + rot_dim]`` without runtime reordering.
+    """
+    cfg = getattr(model, "config", None)
+    layers_folded = 0
+    layers_skipped_non_k_eq_v = 0
+    layers_skipped_other = 0
+    folded_rot_dims: list[int] = []
+    folded_compact_dims: list[int] = []
+
+    attn_modules: list[nn.Module] = []
+    layers = _find_decoder_layers_for_folding(model)
+    if layers is not None:
+        for layer in layers:
+            for attr in ("self_attn", "attn"):
+                mod = getattr(layer, attr, None)
+                if mod is not None:
+                    attn_modules.append(mod)
+                    break
+    else:
+        for mod in model.modules():
+            if hasattr(mod, "o_proj") and hasattr(mod, "k_proj"):
+                attn_modules.append(mod)
+
+    with torch.no_grad():
+        for attn in attn_modules:
+            if not _is_k_eq_v_attention(attn, model):
+                layers_skipped_non_k_eq_v += 1
+                continue
+
+            q_norm = getattr(attn, "q_norm", None)
+            k_norm = getattr(attn, "k_norm", None)
+            q_w = getattr(q_norm, "weight", None) if q_norm is not None else None
+            k_w = getattr(k_norm, "weight", None) if k_norm is not None else None
+            if not isinstance(q_w, torch.Tensor) or not isinstance(k_w, torch.Tensor):
+                layers_skipped_other += 1
+                continue
+            if q_w.ndim != 1 or k_w.ndim != 1 or q_w.shape != k_w.shape:
+                layers_skipped_other += 1
+                continue
+
+            d_head = int(q_w.shape[0])
+            if d_head < 2:
+                layers_skipped_other += 1
+                continue
+
+            if rot_dim is not None:
+                d_rot = int(rot_dim)
+            else:
+                d_rot_cand = (
+                    getattr(attn, "rotary_ndims", None)
+                    or getattr(attn, "rot_dim", None)
+                    or (getattr(cfg, "global_rotary_dim", None) if cfg is not None else None)
+                    or (getattr(cfg, "rotary_dim", None) if cfg is not None else None)
+                )
+                d_rot = int(d_rot_cand) if isinstance(d_rot_cand, int) and d_rot_cand > 0 else (d_head // 4)
+
+            if d_rot <= 0 or d_rot >= d_head:
+                layers_skipped_other += 1
+                continue
+
+            q_unit_off = _is_unit_offset_rmsnorm(q_norm)
+            k_unit_off = _is_unit_offset_rmsnorm(k_norm)
+
+            q_gain = q_w.detach().to(torch.float64)
+            k_gain = k_w.detach().to(torch.float64)
+            if q_unit_off:
+                q_gain = q_gain + 1.0
+            if k_unit_off:
+                k_gain = k_gain + 1.0
+
+            q_gain_new = q_gain.clone()
+            q_gain_new[d_rot:] = q_gain[d_rot:] * k_gain[d_rot:]
+
+            k_gain_new = k_gain.clone()
+            k_gain_new[d_rot:] = 1.0
+
+            q_w_new = (q_gain_new - 1.0) if q_unit_off else q_gain_new
+            k_w_new = (k_gain_new - 1.0) if k_unit_off else k_gain_new
+            q_w.copy_(q_w_new.to(dtype=q_w.dtype))
+            k_w.copy_(k_w_new.to(dtype=k_w.dtype))
+
+            if permute_o_proj:
+                o_proj = getattr(attn, "o_proj", None)
+                if isinstance(o_proj, nn.Linear) and o_proj.in_features % d_head == 0:
+                    n_q = o_proj.in_features // d_head
+                    perm = torch.cat(
+                        (
+                            torch.arange(d_rot, d_head, device=o_proj.weight.device, dtype=torch.long),
+                            torch.arange(0, d_rot, device=o_proj.weight.device, dtype=torch.long),
+                        )
+                    )
+                    wo = o_proj.weight.detach().reshape(o_proj.out_features, n_q, d_head)
+                    wo_perm = wo.index_select(2, perm).contiguous().reshape(o_proj.out_features, o_proj.in_features)
+                    o_proj.weight.copy_(wo_perm)
+
+            layers_folded += 1
+            folded_rot_dims.append(d_rot)
+            folded_compact_dims.append(d_head + d_rot)
+
+    meta = {
+        "applied": layers_folded > 0,
+        "layers_folded": layers_folded,
+        "layers_skipped_non_k_eq_v": layers_skipped_non_k_eq_v,
+        "layers_skipped_other": layers_skipped_other,
+        "rot_dims": sorted(set(folded_rot_dims)),
+        "compact_dims": sorted(set(folded_compact_dims)),
+        "o_proj_permuted": bool(permute_o_proj),
+    }
+    model._mate_gemma4_compact_kv = meta
+    return meta
+
+
 def _find_norm_consumers(model: nn.Module, norm_name: str) -> list[nn.Linear]:
     """Resolve the linear layers immediately consuming a named RMSNorm."""
     if norm_name in ("model.norm", "norm", "transformer.ln_f"):

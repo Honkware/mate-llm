@@ -5984,7 +5984,7 @@ class HybridFastDecodeRunner:
                 if (
                     greedy_argmax_only
                     and lm_lin.bias is None
-                    and lm_lin.bits in (2, 3, 4)
+                    and lm_lin.bits in (2, 3, 4, 5, 6)
                     and lm_lin.trellis_depth <= 10
                     and lm_lin.subspace_dim in (64, 128)
                     and (self._final_logit_softcapping is None or self._final_logit_softcapping > 0.0)

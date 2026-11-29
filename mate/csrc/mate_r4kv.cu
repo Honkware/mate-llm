@@ -207,9 +207,35 @@ __device__ __forceinline__ void r4_warp_fwht_smem(
     }
 }
 
+// FA-4 FMA-emulated exp2 on Blackwell sm_120a avoids the SFU pipe bottleneck.
+// Overridable at compile time via -DMATE_USE_FMA_EXP2=0/1.
+#ifndef MATE_R4_SM120A_FMA_EXP2
+#if defined(MATE_USE_FMA_EXP2)
+#define MATE_R4_SM120A_FMA_EXP2 MATE_USE_FMA_EXP2
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && \
+    (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL) || \
+     defined(__CUDA_ARCH_FAMILY_SPECIFIC__) || defined(MATE_ARCH_SM120A))
+#define MATE_R4_SM120A_FMA_EXP2 1
+#else
+#define MATE_R4_SM120A_FMA_EXP2 0
+#endif
+#endif
+
 __device__ __forceinline__ float r4_fast_exp2f(float x) {
     const float xc = fminf(fmaxf(x, -126.0f), 127.0f);
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if MATE_R4_SM120A_FMA_EXP2
+    // Degree-5 minimax Horner FMA polynomial for 2^f on [0, 1) (< 1.5e-7 rel err).
+    const float nf = floorf(xc);
+    const float f = xc - nf;
+    const int n = static_cast<int>(nf);
+    float p = fmaf(1.8775767e-3f, f, 8.9893397e-3f);
+    p = fmaf(p, f, 5.5826318e-2f);
+    p = fmaf(p, f, 2.4015361e-1f);
+    p = fmaf(p, f, 6.9315308e-1f);
+    p = fmaf(p, f, 1.0f);
+    const float pow2n = __uint_as_float(static_cast<uint32_t>(n + 127) << 23);
+    return pow2n * p;
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     float res;
     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(res) : "f"(xc));
     return res;
@@ -4485,7 +4511,7 @@ r4kv_tree_verify_attn_kernel(
             for (int delta = 16; delta > 0; delta >>= 1) {
                 m_blk = fmaxf(m_blk, __shfl_xor_sync(0xFFFFFFFFu, m_blk, delta));
             }
-            const float my_w = has_g ? exp2f(my_m - m_blk) : 0.0f;
+            const float my_w = has_g ? r4_fast_exp2f(my_m - m_blk) : 0.0f;
             float l_blk = my_l * my_w;
             #pragma unroll
             for (int delta = 16; delta > 0; delta >>= 1) {
@@ -5121,7 +5147,7 @@ r4kv_paged_decode_attn_kernel(
                 for (int delta = 16; delta > 0; delta >>= 1) {
                     m_blk = fmaxf(m_blk, __shfl_xor_sync(0xFFFFFFFFu, m_blk, delta));
                 }
-                const float my_w = has_g ? exp2f(my_m - m_blk) : 0.0f;
+                const float my_w = has_g ? r4_fast_exp2f(my_m - m_blk) : 0.0f;
                 float l_blk = my_l * my_w;
                 #pragma unroll
                 for (int delta = 16; delta > 0; delta >>= 1) {
@@ -5833,7 +5859,7 @@ r4kv_multiq_tree_verify_kernel(
                 for (int delta = 16; delta > 0; delta >>= 1) {
                     m_blk = fmaxf(m_blk, __shfl_xor_sync(0xFFFFFFFFu, m_blk, delta));
                 }
-                const float my_w = has_g ? exp2f(my_m - m_blk) : 0.0f;
+                const float my_w = has_g ? r4_fast_exp2f(my_m - m_blk) : 0.0f;
                 float l_blk = my_l * my_w;
                 #pragma unroll
                 for (int delta = 16; delta > 0; delta >>= 1) {
@@ -6452,7 +6478,7 @@ r4kv_multiq16_tree_verify_kernel(
                 for (int delta = 16; delta > 0; delta >>= 1) {
                     m_blk = fmaxf(m_blk, __shfl_xor_sync(0xFFFFFFFFu, m_blk, delta));
                 }
-                const float my_w = has_g ? exp2f(my_m - m_blk) : 0.0f;
+                const float my_w = has_g ? r4_fast_exp2f(my_m - m_blk) : 0.0f;
                 float l_blk = my_l * my_w;
                 #pragma unroll
                 for (int delta = 16; delta > 0; delta >>= 1) {
@@ -6627,7 +6653,7 @@ inkling_merge_splits_kernel(
             const float ls = reg_l[k];
             float ws = 0.0f;
             if (ls > 0.0f) {
-                ws = ls * exp2f(reg_m[k] - m_tot);
+                ws = ls * r4_fast_exp2f(reg_m[k] - m_tot);
             }
             reg_l[k] = ws;
             l_loc += ws;
@@ -6644,8 +6670,8 @@ inkling_merge_splits_kernel(
         if (sink_logit != nullptr && l_tot > 0.0f) {
             const float s_log2 = r4_load_typed(sink_logit, qh, sink_dtype) * R4_LOG2E;
             const float m_all = fmaxf(m_tot, s_log2);
-            const float l_real = l_tot * exp2f(m_tot - m_all);
-            const float l_sink = exp2f(s_log2 - m_all);
+            const float l_real = l_tot * r4_fast_exp2f(m_tot - m_all);
+            const float l_sink = r4_fast_exp2f(s_log2 - m_all);
             sink_scale = l_real / fmaxf(l_real + l_sink, 1e-12f);
         }
         const float inv_l = (l_tot > 0.0f) ? (sink_scale / fmaxf(l_tot, 1e-12f)) : 0.0f;
@@ -6700,7 +6726,7 @@ inkling_merge_splits_kernel(
             float v = sh_out[d];
             if (attn_gate != nullptr) {
                 const float g = r4_load_typed(attn_gate, gate_head_off + d, gate_dtype);
-                v *= 1.0f / (1.0f + expf(-g));
+                v *= r4_sigmoid(g);
             }
             dst[d] = v;
         }
@@ -6941,47 +6967,50 @@ inkling_decode_attn_dense_kernel(
                 }
             }
 
-            float v_reg[16];
-            float v_sq = 0.0f;
-            if (active) {
-                const int64_t tok_off = kv_head_base + static_cast<int64_t>(t) * dim + blk * 16;
-                #pragma unroll
-                for (int i = 0; i < 16; ++i) {
-                    const float vv = r4_load_typed(v_cache, tok_off + i, kv_dtype);
-                    v_reg[i] = vv;
-                    v_sq = fmaf(vv, vv, v_sq);
-                }
-            }
-            if (v_norm_eps > 0.0f) {
-                v_sq += __shfl_xor_sync(0xFFFFFFFFu, v_sq, 2);
-                v_sq += __shfl_xor_sync(0xFFFFFFFFu, v_sq, 1);
-                if (lanes_per_tok >= 8) v_sq += __shfl_xor_sync(0xFFFFFFFFu, v_sq, 4);
-                if (lanes_per_tok >= 16) v_sq += __shfl_xor_sync(0xFFFFFFFFu, v_sq, 8);
-                if (lanes_per_tok >= 32) v_sq += __shfl_xor_sync(0xFFFFFFFFu, v_sq, 16);
-                if (active) {
-                    const float inv_rms = rsqrtf(v_sq * inv_dim + v_norm_eps);
+            const bool do_v = active && (l_val == 0.0f || (sc - m_val) >= R4_VSKIP_LOG2);
+            if (__any_sync(0xFFFFFFFFu, do_v)) {
+                float v_reg[16];
+                float v_sq = 0.0f;
+                if (do_v) {
+                    const int64_t tok_off = kv_head_base + static_cast<int64_t>(t) * dim + blk * 16;
                     #pragma unroll
-                    for (int i = 0; i < 16; ++i) v_reg[i] *= inv_rms;
+                    for (int i = 0; i < 16; ++i) {
+                        const float vv = r4_load_typed(v_cache, tok_off + i, kv_dtype);
+                        v_reg[i] = vv;
+                        v_sq = fmaf(vv, vv, v_sq);
+                    }
                 }
-            }
+                if (v_norm_eps > 0.0f) {
+                    v_sq += __shfl_xor_sync(0xFFFFFFFFu, v_sq, 2);
+                    v_sq += __shfl_xor_sync(0xFFFFFFFFu, v_sq, 1);
+                    if (lanes_per_tok >= 8) v_sq += __shfl_xor_sync(0xFFFFFFFFu, v_sq, 4);
+                    if (lanes_per_tok >= 16) v_sq += __shfl_xor_sync(0xFFFFFFFFu, v_sq, 8);
+                    if (lanes_per_tok >= 32) v_sq += __shfl_xor_sync(0xFFFFFFFFu, v_sq, 16);
+                    if (do_v) {
+                        const float inv_rms = rsqrtf(v_sq * inv_dim + v_norm_eps);
+                        #pragma unroll
+                        for (int i = 0; i < 16; ++i) v_reg[i] *= inv_rms;
+                    }
+                }
 
-            if (active) {
-                if (l_val == 0.0f) {
-                    m_val = sc;
-                    l_val = 1.0f;
-                    #pragma unroll
-                    for (int i = 0; i < 16; ++i) acc[i] = v_reg[i];
-                } else if (sc > m_val) {
-                    const float alpha = exp2f(m_val - sc);
-                    m_val = sc;
-                    l_val = fmaf(l_val, alpha, 1.0f);
-                    #pragma unroll
-                    for (int i = 0; i < 16; ++i) acc[i] = fmaf(acc[i], alpha, v_reg[i]);
-                } else {
-                    const float w_exp = exp2f(sc - m_val);
-                    l_val += w_exp;
-                    #pragma unroll
-                    for (int i = 0; i < 16; ++i) acc[i] = fmaf(v_reg[i], w_exp, acc[i]);
+                if (do_v) {
+                    if (l_val == 0.0f) {
+                        m_val = sc;
+                        l_val = 1.0f;
+                        #pragma unroll
+                        for (int i = 0; i < 16; ++i) acc[i] = v_reg[i];
+                    } else if (sc > m_val) {
+                        const float alpha = r4_fast_exp2f(m_val - sc);
+                        m_val = sc;
+                        l_val = fmaf(l_val, alpha, 1.0f);
+                        #pragma unroll
+                        for (int i = 0; i < 16; ++i) acc[i] = fmaf(acc[i], alpha, v_reg[i]);
+                    } else {
+                        const float w_exp = r4_fast_exp2f(sc - m_val);
+                        l_val += w_exp;
+                        #pragma unroll
+                        for (int i = 0; i < 16; ++i) acc[i] = fmaf(v_reg[i], w_exp, acc[i]);
+                    }
                 }
             }
         }
@@ -7004,7 +7033,7 @@ inkling_decode_attn_dense_kernel(
             for (int delta = 16; delta > 0; delta >>= 1) {
                 m_blk = fmaxf(m_blk, __shfl_xor_sync(0xFFFFFFFFu, m_blk, delta));
             }
-            const float my_w = has_g ? exp2f(my_m - m_blk) : 0.0f;
+            const float my_w = has_g ? r4_fast_exp2f(my_m - m_blk) : 0.0f;
             float l_blk = my_l * my_w;
             #pragma unroll
             for (int delta = 16; delta > 0; delta >>= 1) {
@@ -7015,8 +7044,8 @@ inkling_decode_attn_dense_kernel(
             if (num_splits == 1 && sink_logit_ptr != nullptr && l_blk > 0.0f) {
                 const float s_log2 = r4_load_typed(sink_logit_ptr, qh, sink_dtype) * R4_LOG2E;
                 const float m_all = fmaxf(m_blk, s_log2);
-                const float l_real = l_blk * exp2f(m_blk - m_all);
-                const float l_sink = exp2f(s_log2 - m_all);
+                const float l_real = l_blk * r4_fast_exp2f(m_blk - m_all);
+                const float l_sink = r4_fast_exp2f(s_log2 - m_all);
                 sink_scale = l_real / fmaxf(l_real + l_sink, 1e-12f);
             }
             const float inv_l = (l_blk > 0.0f) ? (sink_scale / fmaxf(l_blk, 1e-12f)) : 0.0f;
@@ -7040,7 +7069,7 @@ inkling_decode_attn_dense_kernel(
                 }
                 if (attn_gate_ptr != nullptr) {
                     const float g = r4_load_typed(attn_gate_ptr, gate_head_off + d, gate_dtype);
-                    o *= 1.0f / (1.0f + expf(-g));
+                    o *= r4_sigmoid(g);
                 }
                 dst[d] = o;
             }
@@ -7436,7 +7465,7 @@ r4kv_inkling_decode_attn_kernel(
             for (int delta = 16; delta > 0; delta >>= 1) {
                 m_blk = fmaxf(m_blk, __shfl_xor_sync(0xFFFFFFFFu, m_blk, delta));
             }
-            const float my_w = has_g ? exp2f(my_m - m_blk) : 0.0f;
+            const float my_w = has_g ? r4_fast_exp2f(my_m - m_blk) : 0.0f;
             float l_blk = my_l * my_w;
             #pragma unroll
             for (int delta = 16; delta > 0; delta >>= 1) {
@@ -7446,8 +7475,8 @@ r4kv_inkling_decode_attn_kernel(
             if (num_splits == 1 && sink_logit_ptr != nullptr && l_blk > 0.0f) {
                 const float s_log2 = r4_load_typed(sink_logit_ptr, qh, sink_dtype) * R4_LOG2E;
                 const float m_all = fmaxf(m_blk, s_log2);
-                const float l_real = l_blk * exp2f(m_blk - m_all);
-                const float l_sink = exp2f(s_log2 - m_all);
+                const float l_real = l_blk * r4_fast_exp2f(m_blk - m_all);
+                const float l_sink = r4_fast_exp2f(s_log2 - m_all);
                 sink_scale = l_real / fmaxf(l_real + l_sink, 1e-12f);
             }
             const float inv_l = (l_blk > 0.0f) ? (R4_INV_PROB_SCALE * sink_scale / fmaxf(l_blk, 1e-12f)) : 0.0f;

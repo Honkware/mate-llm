@@ -94,6 +94,34 @@ private:
     std::unordered_map<uint64_t, std::vector<int64_t>> table_;
 };
 
+// Zero-host-sync GPU update of fixed-address int32[8] PolyGraph PlanBuffer.
+// Layout: [0]=active_batch, [1]=max_batch, [2]=active_tokens, [3]=max_tokens,
+//         [4]=active_tiles, [5]=max_tiles, [6]=start_pos, [7]=seq_len.
+void mate_cuda_polygraph_update_plan(
+    torch::Tensor plan_buf,
+    int64_t active_batch,
+    int64_t max_batch,
+    int64_t active_tokens,
+    int64_t max_tokens,
+    int64_t active_tiles,
+    int64_t max_tiles,
+    int64_t start_pos,
+    int64_t seq_len);
+
+// CUDA-Graph-safe tile-guarded copy kernel reading active_tiles from plan_buf[4].
+// Inactive tiles (blockIdx.x >= plan_buf[4]) exit immediately without touching dst.
+void mate_cuda_polygraph_tile_guard_copy(
+    torch::Tensor src,
+    torch::Tensor dst,
+    torch::Tensor plan_buf);
+
+// Compute DA-MoE SWITCH bucket index (0=sparse, 1=medium, 2=dense) on GPU
+// from active_experts int32 tensor and total_experts count.
+void mate_cuda_damoe_select_switch_bucket(
+    torch::Tensor active_experts,
+    int64_t total_experts,
+    torch::Tensor out_bucket);
+
 void register_spec_gpu_ops(pybind11::module_& m);
 
 }  // namespace mate_spec_gpu

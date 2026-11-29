@@ -2197,6 +2197,169 @@ def inkling_dyn_conv4(
     )
 
 
+def _gemma4_compact_fp8_pack_ref(
+    k_in: torch.Tensor,
+    v_in: torch.Tensor,
+    compact_buf: torch.Tensor,
+    compact_scales: torch.Tensor,
+    pos_t: torch.Tensor,
+    rot_dim: int,
+) -> None:
+    """Exact PyTorch CPU/fallback reference for Gemma-4 compact dynamic per-row FP8 pack."""
+    b, h_kv, m_tok, head_dim = k_in.shape
+    if rot_dim <= 0 or rot_dim > head_dim:
+        raise ValueError(f"rot_dim must be in (0, head_dim], got rot_dim={rot_dim}, head_dim={head_dim}")
+    row = torch.cat((k_in.to(torch.float32), v_in[..., :rot_dim].to(torch.float32)), dim=-1)
+    amax = row.abs().amax(dim=-1)
+    scales = torch.where(amax > 1e-12, amax / 448.0, torch.ones_like(amax))
+    inv_scales = torch.where(amax > 1e-12, 448.0 / amax, torch.zeros_like(amax))
+    scaled = (row * inv_scales.unsqueeze(-1)).clamp(-448.0, 448.0)
+    q_u8 = scaled.to(torch.float8_e4m3fn).view(torch.uint8)
+
+    if pos_t.numel() == m_tok and m_tok > 1:
+        pos_idx = pos_t.to(device=compact_buf.device, dtype=torch.long).reshape(m_tok)
+    else:
+        base = int(pos_t.reshape(-1)[0].item())
+        pos_idx = torch.arange(base, base + m_tok, device=compact_buf.device, dtype=torch.long)
+
+    max_seq = int(compact_buf.shape[2])
+    valid = (pos_idx >= 0) & (pos_idx < max_seq)
+    if bool(valid.all().item()):
+        compact_buf.index_copy_(2, pos_idx, q_u8.to(device=compact_buf.device))
+        compact_scales.index_copy_(2, pos_idx, scales.to(device=compact_scales.device, dtype=torch.float32))
+    else:
+        for i in range(m_tok):
+            p = int(pos_idx[i].item())
+            if 0 <= p < max_seq:
+                compact_buf[:, :, p, :].copy_(q_u8[:, :, i, :].to(device=compact_buf.device))
+                compact_scales[:, :, p].copy_(scales[:, :, i].to(device=compact_scales.device, dtype=torch.float32))
+
+
+def gemma4_compact_fp8_pack(
+    k_in: torch.Tensor,
+    v_in: torch.Tensor,
+    compact_buf: torch.Tensor,
+    compact_scales: torch.Tensor,
+    pos_tensor: torch.Tensor | int,
+    rot_dim: int,
+) -> None:
+    """Pack Gemma-4 k_eq_v [k_rot, shared_unrot, v_rot] rows with dynamic per-row FP8 (max|row|/448)."""
+    if isinstance(pos_tensor, torch.Tensor):
+        pos_t = pos_tensor
+    else:
+        pos_t = torch.tensor([int(pos_tensor)], dtype=torch.int64, device=k_in.device)
+    if not (k_in.is_cuda and _cuda_ext_available()):
+        _gemma4_compact_fp8_pack_ref(k_in, v_in, compact_buf, compact_scales, pos_t, int(rot_dim))
+        return
+    ext = get_cuda_ext()
+    ext.mate_cuda_gemma4_compact_fp8_pack(
+        k_in, v_in, compact_buf, compact_scales, pos_t, int(rot_dim)
+    )
+
+
+def _gemma4_compact_fp8_decode_attn_ref(
+    q_in: torch.Tensor,
+    compact_buf: torch.Tensor,
+    compact_scales: torch.Tensor,
+    seq_len_t: torch.Tensor,
+    rot_dim: int,
+    attn_scale: float,
+    attn_softcap: float = 0.0,
+    sliding_window: int = 0,
+    pos_tensor: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Exact PyTorch CPU/fallback reference for Gemma-4 compact dynamic per-row FP8 decode attention."""
+    b, h_q, m_q, head_dim = q_in.shape
+    h_kv = int(compact_buf.shape[1])
+    max_seq = int(compact_buf.shape[2])
+    total_seq = min(int(seq_len_t.reshape(-1)[0].item()), max_seq)
+    if total_seq <= 0:
+        return torch.zeros_like(q_in)
+
+    raw_u8 = compact_buf[:, :, :total_seq, :]
+    sc = compact_scales[:, :, :total_seq].to(torch.float32).unsqueeze(-1)
+    deq = raw_u8.view(torch.float8_e4m3fn).to(torch.float32) * sc
+
+    k_full = deq[..., :head_dim]
+    v_full = torch.cat((deq[..., head_dim : head_dim + rot_dim], deq[..., rot_dim:head_dim]), dim=-1)
+
+    if pos_tensor is not None:
+        if pos_tensor.numel() == m_q and m_q > 1:
+            q_pos = pos_tensor.to(device=q_in.device, dtype=torch.long).reshape(m_q, 1)
+        else:
+            base = int(pos_tensor.reshape(-1)[0].item())
+            q_pos = torch.arange(base, base + m_q, device=q_in.device, dtype=torch.long).reshape(m_q, 1)
+    else:
+        base = max(0, total_seq - m_q)
+        q_pos = torch.arange(base, base + m_q, device=q_in.device, dtype=torch.long).reshape(m_q, 1)
+
+    k_pos = torch.arange(total_seq, device=q_in.device, dtype=torch.long).reshape(1, total_seq)
+    mask = k_pos <= q_pos
+    if sliding_window > 0:
+        mask = mask & (k_pos > (q_pos - int(sliding_window)))
+
+    gqa = h_q // h_kv
+    if gqa > 1:
+        k_exp = k_full.repeat_interleave(gqa, dim=1)
+        v_exp = v_full.repeat_interleave(gqa, dim=1)
+    else:
+        k_exp = k_full
+        v_exp = v_full
+
+    qf = q_in.to(torch.float32)
+    scores = torch.matmul(qf, k_exp.transpose(-2, -1)) * float(attn_scale)
+    if attn_softcap > 0.0:
+        cap = float(attn_softcap)
+        scores = cap * torch.tanh(scores / cap)
+    scores = scores.masked_fill(~mask.view(1, 1, m_q, total_seq), float("-inf"))
+    probs = torch.softmax(scores, dim=-1)
+    probs = torch.where(torch.isfinite(probs), probs, torch.zeros_like(probs))
+    out = torch.matmul(probs, v_exp)
+    return out.to(dtype=q_in.dtype)
+
+
+def gemma4_compact_fp8_decode_attn(
+    q_in: torch.Tensor,
+    compact_buf: torch.Tensor,
+    compact_scales: torch.Tensor,
+    seq_len: torch.Tensor | int,
+    rot_dim: int,
+    attn_scale: float,
+    attn_softcap: float = 0.0,
+    sliding_window: int = 0,
+    pos_tensor: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Decode/verify attention over Gemma-4 compact dynamic per-row FP8 KV buffers."""
+    if isinstance(seq_len, torch.Tensor):
+        seq_t = seq_len
+    else:
+        seq_t = torch.tensor([int(seq_len)], dtype=torch.int64, device=q_in.device)
+    if not (q_in.is_cuda and _cuda_ext_available()):
+        return _gemma4_compact_fp8_decode_attn_ref(
+            q_in,
+            compact_buf,
+            compact_scales,
+            seq_t,
+            int(rot_dim),
+            float(attn_scale),
+            attn_softcap=float(attn_softcap),
+            sliding_window=int(sliding_window),
+            pos_tensor=pos_tensor,
+        )
+    ext = get_cuda_ext()
+    return ext.mate_cuda_gemma4_compact_fp8_decode_attn(
+        q_in,
+        compact_buf,
+        compact_scales,
+        seq_t,
+        int(rot_dim),
+        float(attn_scale),
+        float(attn_softcap),
+        int(sliding_window),
+        pos_tensor,
+    )
+
+
 # Direct C++-name aliases for callers matching kernel names verbatim
 mate_cuda_e8_decode_attn = e8_decode_attn
 mate_cuda_e8_decode_attn_v2 = e8_decode_attn_v2
@@ -2205,6 +2368,8 @@ mate_cuda_e8_pack_token = e8_pack_token
 mate_cuda_e8_rotate = e8_rotate
 mate_cuda_qk_norm_rope_e8_pack = qk_norm_rope_e8_pack
 mate_cuda_kvarn_decode_attn = kvarn_decode_attn
+mate_cuda_gemma4_compact_fp8_pack = gemma4_compact_fp8_pack
+mate_cuda_gemma4_compact_fp8_decode_attn = gemma4_compact_fp8_decode_attn
 mate_cuda_qk_norm_rope_r4_pack = qk_norm_rope_r4_pack
 mate_cuda_r4_pack_range = r4_pack_range
 mate_cuda_r4_unpack_range = r4_unpack_range

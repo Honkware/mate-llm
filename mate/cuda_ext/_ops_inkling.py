@@ -1389,6 +1389,50 @@ def inkling_router_topk(
     )
 
 
+def inkling_set_l2_persistence(
+    tensor: torch.Tensor | None,
+    hit_ratio: float = 1.0,
+) -> bool:
+    """Pin tensor bytes in persisting L2 cache on the active CUDA stream.
+
+    Returns True when the CUDA persistence op was invoked, or False on CPU /
+    when the compiled CUDA extension does not export the optional L2 op.
+    """
+    if tensor is None or (not isinstance(tensor, torch.Tensor)) or (not tensor.is_cuda):
+        return False
+    if tensor.numel() == 0:
+        return False
+    if _use_direct_ext() and is_available():
+        try:
+            ext = get_cuda_ext()
+        except Exception:
+            return False
+        fn = getattr(ext, "mate_cuda_inkling_set_l2_persistence", None)
+        if fn is not None:
+            ratio = min(1.0, max(0.0, float(hit_ratio)))
+            fn(tensor, ratio)
+            return True
+    return False
+
+
+def inkling_reset_l2_persistence() -> bool:
+    """Reset the persisting L2 cache access policy window on the active CUDA stream.
+
+    Returns True when the CUDA reset op was invoked, or False on CPU /
+    when the compiled CUDA extension does not export the optional L2 op.
+    """
+    if torch.cuda.is_available() and _use_direct_ext() and is_available():
+        try:
+            ext = get_cuda_ext()
+        except Exception:
+            return False
+        fn = getattr(ext, "mate_cuda_inkling_reset_l2_persistence", None)
+        if fn is not None:
+            fn()
+            return True
+    return False
+
+
 __all__ = [
     "KV_MODE_UNCOMPRESSED",
     "KV_MODE_FP8_E4M3",
@@ -1414,4 +1458,6 @@ __all__ = [
     "inkling_post_mlp_res_ref",
     "inkling_router_topk",
     "inkling_router_topk_ref",
+    "inkling_set_l2_persistence",
+    "inkling_reset_l2_persistence",
 ]

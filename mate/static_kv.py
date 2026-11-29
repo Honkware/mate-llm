@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -1307,6 +1307,7 @@ class StaticR4KVCache:
         carrier_enabled: bool = False,
         dual_res_q: bool = False,
         rope_inv_freq: torch.Tensor | None = None,
+        layer_softcaps: Sequence[float | None] | None = None,
     ) -> None:
         if rate not in _R4KV_RATES:
             raise ValueError(f"unknown r4kv rate {rate!r}; choose from {sorted(_R4KV_RATES)}")
@@ -1359,6 +1360,16 @@ class StaticR4KVCache:
         ]
         self.carrier_enabled = bool(carrier_enabled)
         self.dual_res_q = bool(dual_res_q)
+        if layer_softcaps is not None:
+            if len(layer_softcaps) != self.num_layers:
+                raise ValueError(
+                    f"layer_softcaps length {len(layer_softcaps)} != num_layers {self.num_layers}"
+                )
+            self._layer_allow_key_centering: list[bool] = [
+                should_allow_key_centering(sc) for sc in layer_softcaps
+            ]
+        else:
+            self._layer_allow_key_centering = [True] * self.num_layers
         self.rope_inv_freq: torch.Tensor | None = (
             rope_inv_freq.to(device=self.device, dtype=torch.float32).contiguous()
             if rope_inv_freq is not None
@@ -1385,8 +1396,21 @@ class StaticR4KVCache:
     def set_rope_inv_freq(self, inv_freq: torch.Tensor) -> None:
         self.rope_inv_freq = inv_freq.to(device=self.device, dtype=torch.float32).contiguous()
 
-    def extract_carrier(self, layer_idx: int, k_pre_rope: torch.Tensor) -> torch.Tensor:
-        """Extract static pre-RoPE mean key ``b_K`` [H_kv, D] from prefill keys in-place."""
+    def extract_carrier(
+        self,
+        layer_idx: int,
+        k_pre_rope: torch.Tensor,
+        attn_softcap: float | None = None,
+    ) -> torch.Tensor | None:
+        """Extract static pre-RoPE mean key ``b_K`` [H_kv, D] from prefill keys in-place.
+
+        Automatically disables carrier key-centering when ``attn_softcap`` is active
+        (either on the layer or passed explicitly), because ``cap * tanh(s / cap)`` is
+        not shift-invariant.
+        """
+        if not self._layer_allow_key_centering[layer_idx] or not should_allow_key_centering(attn_softcap):
+            self._carrier_valid[layer_idx] = False
+            return None
         if not self.carrier_bk:
             self.carrier_bk = [
                 torch.zeros((self.n_kv_heads, self.head_dim), dtype=torch.float32, device=self.device)
@@ -1406,7 +1430,13 @@ class StaticR4KVCache:
         self._carrier_valid[layer_idx] = True
         return self.carrier_bk[layer_idx]
 
-    def _active_carrier(self, layer_idx: int) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    def _active_carrier(
+        self,
+        layer_idx: int,
+        attn_softcap: float | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if not self._layer_allow_key_centering[layer_idx] or not should_allow_key_centering(attn_softcap):
+            return None, None
         if self.carrier_enabled and self._carrier_valid[layer_idx] and self.carrier_bk:
             return self.carrier_bk[layer_idx], self.rope_inv_freq
         return None, None
@@ -1571,8 +1601,14 @@ class StaticR4KVCache:
         vs = self.v_scales[layer_idx].index_select(2, slot_indices)
         return self._unpack_packed(kp, ks, self.k_bits), self._unpack_packed(vp, vs, self.v_bits)
 
-    def _restore_carrier_keys(self, layer_idx: int, k_rec: torch.Tensor, start_pos: int = 0) -> torch.Tensor:
-        bk_opt, inv_freq_opt = self._active_carrier(layer_idx)
+    def _restore_carrier_keys(
+        self,
+        layer_idx: int,
+        k_rec: torch.Tensor,
+        start_pos: int = 0,
+        attn_softcap: float | None = None,
+    ) -> torch.Tensor:
+        bk_opt, inv_freq_opt = self._active_carrier(layer_idx, attn_softcap=attn_softcap)
         if bk_opt is None:
             return k_rec
         length = int(k_rec.shape[2])
@@ -1591,7 +1627,7 @@ class StaticR4KVCache:
         sliding_window: int | None = None,
         softcap: float | None = None,
     ) -> torch.Tensor:
-        del sliding_window, softcap
+        del sliding_window
         m = int(q.shape[2])
         end_pos = start_pos + m
         if self._prefill_fast_kv is not None and self._prefill_fast_kv[0] == layer_idx and start_pos == 0:
@@ -1612,10 +1648,10 @@ class StaticR4KVCache:
             if self.head_dim != self.padded_dim:
                 k_full = k_full[..., : self.head_dim]
                 v_full = v_full[..., : self.head_dim]
-            k_full = self._restore_carrier_keys(layer_idx, k_full, start_pos=0)
+            k_full = self._restore_carrier_keys(layer_idx, k_full, start_pos=0, attn_softcap=softcap)
         else:
             k_full = self._unpack_prefix(self.k_packed[layer_idx], self.k_scales[layer_idx], end_pos, self.k_bits).to(q.dtype)
-            k_full = self._restore_carrier_keys(layer_idx, k_full, start_pos=0)
+            k_full = self._restore_carrier_keys(layer_idx, k_full, start_pos=0, attn_softcap=softcap)
             v_full = self._unpack_prefix(self.v_packed[layer_idx], self.v_scales[layer_idx], end_pos, self.v_bits).to(q.dtype)
         use_gqa = q.shape[1] != k_full.shape[1]
         if start_pos == 0:
@@ -3040,6 +3076,461 @@ class ResidualQuantLoopKVCache:
         }
 
 
+def should_allow_key_centering(attn_softcap: float | None) -> bool:
+    """Return True iff key mean-offset centering is mathematically safe.
+
+    Attention logit soft-capping ``cap * tanh(s / cap)`` is not shift-invariant,
+    so key-centering must be disabled whenever ``attn_softcap`` is active (> 0).
+    """
+    return attn_softcap is None or float(attn_softcap) <= 0.0
+
+
+def resolve_kv_shared_layer_owners(
+    num_layers: int,
+    num_kv_shared_layers: int,
+    layer_types: Sequence[str] | None = None,
+) -> list[int]:
+    """Resolve KV owner layer index for each layer in a Gemma-4 shared-KV stack.
+
+    Non-shared layers own their own KV buffers (``owners[l] == l``). The trailing
+    ``num_kv_shared_layers`` layers alias the last non-shared layer of the same
+    ``layer_types`` entry (or the last non-shared layer when ``layer_types`` is omitted).
+    """
+    n_layers = int(num_layers)
+    if n_layers < 1:
+        raise ValueError(f"num_layers must be >= 1, got {num_layers}")
+    n_shared = max(0, min(int(num_kv_shared_layers), n_layers))
+    if n_shared == 0:
+        return list(range(n_layers))
+    n_owned = n_layers - n_shared
+    if n_owned < 1:
+        raise ValueError(
+            f"num_kv_shared_layers ({num_kv_shared_layers}) must be < num_layers ({num_layers})"
+        )
+
+    owners = list(range(n_layers))
+    use_types = layer_types is not None and len(layer_types) >= n_layers
+    for layer_idx in range(n_owned, n_layers):
+        owner_idx = n_owned - 1
+        if use_types:
+            assert layer_types is not None
+            target_type = str(layer_types[layer_idx])
+            for cand in range(n_owned - 1, -1, -1):
+                if str(layer_types[cand]) == target_type:
+                    owner_idx = cand
+                    break
+        owners[layer_idx] = owner_idx
+    return owners
+
+
+def fp8_e4m3_dynamic_row_quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize the last dimension of ``x`` to FP8 E4M3FN using ``scale = max(|row|) / 448.0``.
+
+    Returns ``(q_u8, scales_f32)`` where ``q_u8`` has dtype ``torch.uint8`` (raw E4M3FN bits)
+    and ``scales_f32`` has shape ``x.shape[:-1]`` and dtype ``torch.float32``.
+    Zero rows safely receive ``scale = 1.0`` and zero quantized codes.
+    """
+    xf = x.to(torch.float32)
+    amax = xf.abs().amax(dim=-1)
+    scales = torch.where(amax > 1e-12, amax / 448.0, torch.ones_like(amax))
+    inv_scales = torch.where(amax > 1e-12, 448.0 / amax, torch.zeros_like(amax))
+    scaled = (xf * inv_scales.unsqueeze(-1)).clamp(-448.0, 448.0)
+    q_u8 = scaled.to(torch.float8_e4m3fn).view(torch.uint8)
+    return q_u8, scales.to(torch.float32)
+
+
+def fp8_e4m3_dynamic_row_dequantize(q: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """Dequantize ``uint8`` FP8 E4M3FN rows with per-row ``float32`` scales."""
+    if q.dtype == torch.uint8:
+        qf = q.view(torch.float8_e4m3fn).to(torch.float32)
+    else:
+        qf = q.to(torch.float32)
+    return qf * scales.to(torch.float32).unsqueeze(-1)
+
+
+class StaticGemma4CompactKVCache:
+    """Pre-allocated Gemma-4 640-row ``k_eq_v`` compact KV cache with dynamic per-row FP8.
+
+    For ``k_eq_v`` layers with ``head_dim`` (e.g. 512) and partial RoPE ``rot_dim`` (e.g. 128),
+    stores a single compact row ``[k_rot (rot_dim), shared_unrot (head_dim - rot_dim), v_rot (rot_dim)]``
+    of width ``compact_dim = head_dim + rot_dim`` (640 vs 1024, 1.60x per-layer reduction).
+
+    Supports:
+      - ``storage_dtype="fp8"``: dynamic per-row FP8 E4M3FN (``scale = max|row| / 448.0``)
+      - ``storage_dtype="fp16" | "bf16" | "fp32"``: lossless floating-point compact storage
+      - Strict owner buffer AND scale aliasing for ``num_kv_shared_layers``:
+        ``compact_bufs[shared] is compact_bufs[owner]`` and
+        ``compact_scales[shared] is compact_scales[owner]``, with no-op writes on shared layers
+      - Soft-cap key-centering guard (``should_allow_key_centering``).
+    """
+
+    supports_paged: bool = False
+
+    def __init__(
+        self,
+        num_layers: int,
+        n_kv_heads: int,
+        head_dim: int,
+        max_seq_len: int,
+        rot_dim: int | None = None,
+        k_eq_v_layers: Sequence[bool] | None = None,
+        layer_kv_owners: Sequence[int] | None = None,
+        storage_dtype: str = "fp8",
+        device: str | torch.device = "cpu",
+        dtype: torch.dtype = torch.bfloat16,
+        layer_softcaps: Sequence[float | None] | None = None,
+    ) -> None:
+        if num_layers < 1 or n_kv_heads < 1 or head_dim < 2 or max_seq_len < 1:
+            raise ValueError(
+                f"invalid StaticGemma4CompactKVCache geometry: layers={num_layers}, "
+                f"kv_heads={n_kv_heads}, head_dim={head_dim}, max_seq_len={max_seq_len}"
+            )
+        storage_key = str(storage_dtype).lower()
+        if storage_key not in ("fp8", "fp16", "bf16", "fp32"):
+            raise ValueError(
+                f"storage_dtype must be 'fp8', 'fp16', 'bf16', or 'fp32', got {storage_dtype!r}"
+            )
+
+        self.num_layers = int(num_layers)
+        self.n_kv_heads = int(n_kv_heads)
+        self.head_dim = int(head_dim)
+        self.max_seq_len = int(max_seq_len)
+        self.rot_dim = int(rot_dim) if rot_dim is not None else (self.head_dim // 4)
+        if self.rot_dim <= 0 or self.rot_dim > self.head_dim:
+            raise ValueError(
+                f"rot_dim must be in (0, head_dim], got rot_dim={self.rot_dim}, head_dim={self.head_dim}"
+            )
+        self.unrot_dim = self.head_dim - self.rot_dim
+        self.compact_dim = self.head_dim + self.rot_dim
+        self.storage_dtype = storage_key
+        self.device = torch.device(device)
+        self.dtype = dtype
+        self.seq_len = 0
+
+        if k_eq_v_layers is not None:
+            if len(k_eq_v_layers) != self.num_layers:
+                raise ValueError(
+                    f"k_eq_v_layers length {len(k_eq_v_layers)} != num_layers {self.num_layers}"
+                )
+            self.k_eq_v_layers: list[bool] = [bool(v) for v in k_eq_v_layers]
+        else:
+            self.k_eq_v_layers = [True] * self.num_layers
+
+        if layer_kv_owners is not None:
+            if len(layer_kv_owners) != self.num_layers:
+                raise ValueError(
+                    f"layer_kv_owners length {len(layer_kv_owners)} != num_layers {self.num_layers}"
+                )
+            owners = [int(o) for o in layer_kv_owners]
+            for idx, owner in enumerate(owners):
+                if owner < 0 or owner > idx:
+                    raise ValueError(
+                        f"invalid owner {owner} for layer {idx} (must satisfy 0 <= owner <= layer)"
+                    )
+                # Flatten any chained owner references so owner always owns its own storage.
+                while owners[owner] != owner:
+                    owner = owners[owner]
+                owners[idx] = owner
+            self.layer_kv_owners: list[int] = owners
+        else:
+            self.layer_kv_owners = list(range(self.num_layers))
+
+        if layer_softcaps is not None:
+            if len(layer_softcaps) != self.num_layers:
+                raise ValueError(
+                    f"layer_softcaps length {len(layer_softcaps)} != num_layers {self.num_layers}"
+                )
+            self.layer_softcaps: list[float | None] = [
+                (float(sc) if sc is not None else None) for sc in layer_softcaps
+            ]
+        else:
+            self.layer_softcaps = [None] * self.num_layers
+        self.layer_allow_key_centering: list[bool] = [
+            should_allow_key_centering(sc) for sc in self.layer_softcaps
+        ]
+
+        buf_torch_dtype = {
+            "fp8": torch.uint8,
+            "fp16": torch.float16,
+            "bf16": torch.bfloat16,
+            "fp32": torch.float32,
+        }[self.storage_dtype]
+        self._buf_torch_dtype = buf_torch_dtype
+
+        self.compact_bufs: list[torch.Tensor] = []
+        self.compact_scales: list[torch.Tensor] = []
+        for idx in range(self.num_layers):
+            owner = self.layer_kv_owners[idx]
+            if owner == idx:
+                row_dim = self.compact_dim if self.k_eq_v_layers[idx] else (2 * self.head_dim)
+                buf = torch.zeros(
+                    (1, self.n_kv_heads, self.max_seq_len, row_dim),
+                    dtype=buf_torch_dtype,
+                    device=self.device,
+                )
+                scales = torch.ones(
+                    (1, self.n_kv_heads, self.max_seq_len),
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                self.compact_bufs.append(buf)
+                self.compact_scales.append(scales)
+            else:
+                # Strict owner buffer and scale aliasing (prevents uninitialized scale reads).
+                self.compact_bufs.append(self.compact_bufs[owner])
+                self.compact_scales.append(self.compact_scales[owner])
+
+        self.arange_t: torch.Tensor = torch.arange(
+            self.max_seq_len, dtype=torch.long, device=self.device
+        )
+
+    @property
+    def supports_cuda_graph(self) -> bool:
+        return self.device.type == "cuda" and self.storage_dtype == "fp8" and all(self.k_eq_v_layers)
+
+    def is_shared_layer(self, layer_idx: int) -> bool:
+        return self.layer_kv_owners[layer_idx] != layer_idx
+
+    def allow_key_centering(self, layer_idx: int, softcap: float | None = None) -> bool:
+        return self.layer_allow_key_centering[layer_idx] and should_allow_key_centering(softcap)
+
+    def reset(self) -> None:
+        self.seq_len = 0
+
+    def crop(self, new_len: int) -> None:
+        if new_len < 0:
+            self.seq_len = max(0, self.seq_len - abs(int(new_len)))
+        else:
+            self.seq_len = max(0, min(self.seq_len, int(new_len)))
+
+    def compact_range(self, start_pos: int, path_indices: list[int] | tuple[int, ...]) -> None:
+        """Compact accepted topological tree KV slots on owned layers only."""
+        s0 = int(start_pos)
+        n_keep = len(path_indices)
+        if n_keep > 0 and list(path_indices) != list(range(n_keep)):
+            for dst_i, src_i in enumerate(path_indices):
+                if dst_i != src_i:
+                    d_slot = s0 + dst_i
+                    s_slot = s0 + int(src_i)
+                    for idx in range(self.num_layers):
+                        if self.layer_kv_owners[idx] != idx:
+                            continue
+                        self.compact_bufs[idx][:, :, d_slot, :].copy_(
+                            self.compact_bufs[idx][:, :, s_slot, :]
+                        )
+                        self.compact_scales[idx][:, :, d_slot].copy_(
+                            self.compact_scales[idx][:, :, s_slot]
+                        )
+        self.crop(s0 + n_keep)
+
+    def _pack_row(self, layer_idx: int, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        if self.k_eq_v_layers[layer_idx]:
+            return torch.cat((k, v[..., : self.rot_dim]), dim=-1)
+        return torch.cat((k, v), dim=-1)
+
+    def _reconstruct_kv(
+        self,
+        layer_idx: int,
+        end_pos: int,
+        out_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        buf_slice = self.compact_bufs[layer_idx][:, :, :end_pos, :]
+        if self.storage_dtype == "fp8":
+            sc_slice = self.compact_scales[layer_idx][:, :, :end_pos]
+            row = fp8_e4m3_dynamic_row_dequantize(buf_slice, sc_slice).to(dtype=out_dtype)
+        else:
+            row = buf_slice.to(dtype=out_dtype)
+        k_full = row[..., : self.head_dim]
+        if self.k_eq_v_layers[layer_idx]:
+            v_rot = row[..., self.head_dim : self.head_dim + self.rot_dim]
+            v_unrot = row[..., self.rot_dim : self.head_dim]
+            v_full = torch.cat((v_rot, v_unrot), dim=-1)
+        else:
+            v_full = row[..., self.head_dim : 2 * self.head_dim]
+        return k_full, v_full
+
+    def write_range(
+        self,
+        layer_idx: int,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        start_pos: int,
+    ) -> None:
+        if self.is_shared_layer(layer_idx):
+            return
+        m = int(k.shape[2])
+        end_pos = int(start_pos) + m
+        if start_pos < 0 or end_pos > self.max_seq_len:
+            raise ValueError(
+                f"KV write [{start_pos}:{end_pos}] exceeds max_seq_len={self.max_seq_len}"
+            )
+        if self.storage_dtype == "fp8" and self.k_eq_v_layers[layer_idx]:
+            _ops_kv.gemma4_compact_fp8_pack(
+                k,
+                v,
+                self.compact_bufs[layer_idx],
+                self.compact_scales[layer_idx],
+                int(start_pos),
+                self.rot_dim,
+            )
+            return
+        row = self._pack_row(layer_idx, k, v)
+        if self.storage_dtype == "fp8":
+            q_u8, scales = fp8_e4m3_dynamic_row_quantize(row)
+            self.compact_bufs[layer_idx][:, :, start_pos:end_pos, :] = q_u8
+            self.compact_scales[layer_idx][:, :, start_pos:end_pos] = scales
+        else:
+            self.compact_bufs[layer_idx][:, :, start_pos:end_pos, :] = row.to(
+                dtype=self._buf_torch_dtype
+            )
+
+    def write_m_graph(
+        self,
+        layer_idx: int,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        pos_vec: torch.Tensor,
+    ) -> None:
+        """Graph-safe M>=1 compact KV write (no-op on shared layers)."""
+        if self.is_shared_layer(layer_idx):
+            return
+        if self.storage_dtype == "fp8" and self.k_eq_v_layers[layer_idx]:
+            _ops_kv.gemma4_compact_fp8_pack(
+                k,
+                v,
+                self.compact_bufs[layer_idx],
+                self.compact_scales[layer_idx],
+                pos_vec,
+                self.rot_dim,
+            )
+            return
+        pos_idx = pos_vec.to(device=self.device, dtype=torch.long).reshape(-1)
+        row = self._pack_row(layer_idx, k, v)
+        if self.storage_dtype == "fp8":
+            q_u8, scales = fp8_e4m3_dynamic_row_quantize(row)
+            self.compact_bufs[layer_idx].index_copy_(2, pos_idx, q_u8)
+            self.compact_scales[layer_idx].index_copy_(2, pos_idx, scales)
+        else:
+            self.compact_bufs[layer_idx].index_copy_(
+                2, pos_idx, row.to(dtype=self._buf_torch_dtype)
+            )
+
+    def write_m1_graph(
+        self,
+        layer_idx: int,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        pos_t: torch.Tensor,
+    ) -> None:
+        self.write_m_graph(layer_idx, k, v, pos_t)
+
+    def attend_range(
+        self,
+        layer_idx: int,
+        q: torch.Tensor,
+        start_pos: int,
+        scaling: float,
+        sliding_window: int | None = None,
+        softcap: float | None = None,
+    ) -> torch.Tensor:
+        m = int(q.shape[2])
+        end_pos = int(start_pos) + m
+        eff_softcap = softcap if softcap is not None else self.layer_softcaps[layer_idx]
+        if self.storage_dtype == "fp8" and self.k_eq_v_layers[layer_idx]:
+            pos_t = torch.tensor([int(start_pos)], dtype=torch.int64, device=q.device)
+            return _ops_kv.gemma4_compact_fp8_decode_attn(
+                q,
+                self.compact_bufs[layer_idx],
+                self.compact_scales[layer_idx],
+                end_pos,
+                self.rot_dim,
+                float(scaling),
+                attn_softcap=float(eff_softcap) if eff_softcap is not None else 0.0,
+                sliding_window=int(sliding_window) if sliding_window is not None else 0,
+                pos_tensor=pos_t,
+            )
+        k_full, v_full = self._reconstruct_kv(layer_idx, end_pos, out_dtype=q.dtype)
+        return _sdpa_attend_range(
+            q,
+            k_full,
+            v_full,
+            start_pos=start_pos,
+            scaling=scaling,
+            sliding_window=sliding_window,
+            softcap=eff_softcap,
+        )
+
+    def attend_m_graph(
+        self,
+        layer_idx: int,
+        q: torch.Tensor,
+        pos_vec: torch.Tensor,
+        seq_len_t: torch.Tensor,
+        scaling: float,
+        sliding_window: int | None = None,
+        softcap: float | None = None,
+    ) -> torch.Tensor:
+        eff_softcap = softcap if softcap is not None else self.layer_softcaps[layer_idx]
+        if self.storage_dtype == "fp8" and self.k_eq_v_layers[layer_idx]:
+            return _ops_kv.gemma4_compact_fp8_decode_attn(
+                q,
+                self.compact_bufs[layer_idx],
+                self.compact_scales[layer_idx],
+                seq_len_t,
+                self.rot_dim,
+                float(scaling),
+                attn_softcap=float(eff_softcap) if eff_softcap is not None else 0.0,
+                sliding_window=int(sliding_window) if sliding_window is not None else 0,
+                pos_tensor=pos_vec,
+            )
+        end_pos = int(seq_len_t.reshape(-1)[0].item()) if isinstance(seq_len_t, torch.Tensor) else int(seq_len_t)
+        start_pos = int(pos_vec.reshape(-1)[0].item()) if isinstance(pos_vec, torch.Tensor) else int(pos_vec)
+        k_full, v_full = self._reconstruct_kv(layer_idx, max(end_pos, start_pos + int(q.shape[2])), out_dtype=q.dtype)
+        return _sdpa_attend_range(
+            q,
+            k_full,
+            v_full,
+            start_pos=start_pos,
+            scaling=scaling,
+            sliding_window=sliding_window,
+            softcap=eff_softcap,
+        )
+
+    def memory_stats(self) -> dict[str, Any]:
+        seen_bufs: set[int] = set()
+        seen_scales: set[int] = set()
+        compact_bytes = 0
+        owned_layers = 0
+        shared_layers = 0
+        for idx in range(self.num_layers):
+            if self.layer_kv_owners[idx] == idx:
+                owned_layers += 1
+            else:
+                shared_layers += 1
+            buf = self.compact_bufs[idx]
+            if id(buf) not in seen_bufs:
+                seen_bufs.add(id(buf))
+                compact_bytes += int(buf.numel() * buf.element_size())
+            if self.storage_dtype == "fp8":
+                sc = self.compact_scales[idx]
+                if id(sc) not in seen_scales:
+                    seen_scales.add(id(sc))
+                    compact_bytes += int(sc.numel() * sc.element_size())
+        fp16_bytes = self.num_layers * 2 * self.n_kv_heads * self.max_seq_len * self.head_dim * 2
+        ratio = (fp16_bytes / compact_bytes) if compact_bytes > 0 else 0.0
+        return {
+            "fp16_bytes": fp16_bytes,
+            "compact_bytes": compact_bytes,
+            "compression_ratio": ratio,
+            "head_dim": self.head_dim,
+            "rot_dim": self.rot_dim,
+            "compact_dim": self.compact_dim,
+            "storage_dtype": self.storage_dtype,
+            "owned_layers": owned_layers,
+            "shared_layers": shared_layers,
+        }
+
+
 __all__ = [
     "KVCacheProtocol",
     "PagePoolProtocol",
@@ -3047,10 +3538,15 @@ __all__ = [
     "ResidualQuantLoopKVCache",
     "StaticE8KVCache",
     "StaticFP16KVCache",
+    "StaticGemma4CompactKVCache",
     "StaticKVarNKVCache",
     "StaticR4KVCache",
     "apply_rope_split_half",
     "carrier_kv_recurrence_dots",
     "dual_residual_dequantize_q",
     "dual_residual_quantize_q",
+    "fp8_e4m3_dynamic_row_dequantize",
+    "fp8_e4m3_dynamic_row_quantize",
+    "resolve_kv_shared_layer_owners",
+    "should_allow_key_centering",
 ]

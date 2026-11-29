@@ -3063,3 +3063,432 @@ torch::Tensor mate_cuda_kvarn_decode_attn(
 
     return out;
 }
+
+// ---------------------------------------------------------------------------
+// 5. Gemma-4 640-row k_eq_v compact KV + dynamic per-row FP8 E4M3 (max|row|/448)
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ uint8_t kv2_float_to_fp8_e4m3_rn(float x) {
+    const uint32_t bits = __float_as_uint(x);
+    const uint32_t sign = (bits >> 31) & 1u;
+    const float ax = fabsf(x);
+    if (isnan(ax)) {
+        return static_cast<uint8_t>((sign << 7) | 0x7Fu);
+    }
+    if (ax >= 448.0f) {
+        return static_cast<uint8_t>((sign << 7) | 0x7Eu);
+    }
+    if (ax < 0.015625f) {
+        // Subnormal range: smallest normal is 2^-6 = 0.015625, step is 2^-9 = 1/512.
+        const int m_sub = __float2int_rn(ax * 512.0f);
+        if (m_sub <= 0) {
+            return static_cast<uint8_t>(sign << 7);
+        }
+        if (m_sub >= 8) {
+            return static_cast<uint8_t>((sign << 7) | (1u << 3));
+        }
+        return static_cast<uint8_t>((sign << 7) | static_cast<uint32_t>(m_sub));
+    }
+    const uint32_t abits = bits & 0x7FFFFFFFu;
+    int exp_unbiased = static_cast<int>((abits >> 23) & 0xFFu) - 127;
+    int e4 = exp_unbiased + 7;
+    const uint32_t mant23 = abits & 0x7FFFFFu;
+    uint32_t m3 = mant23 >> 20;
+    const uint32_t rem = mant23 & 0xFFFFFu;
+    if (rem > 0x80000u || (rem == 0x80000u && (m3 & 1u))) {
+        m3 += 1u;
+        if (m3 == 8u) {
+            m3 = 0u;
+            e4 += 1;
+        }
+    }
+    if (e4 >= 15 && m3 >= 7u) {
+        e4 = 15;
+        m3 = 6u;
+    }
+    return static_cast<uint8_t>((sign << 7) | (static_cast<uint32_t>(e4) << 3) | m3);
+}
+
+__device__ __forceinline__ float kv2_fp8_e4m3_to_float(uint8_t b) {
+    const uint32_t sign = (b >> 7) & 1u;
+    const int e = static_cast<int>((b >> 3) & 0xFu);
+    const int m = static_cast<int>(b & 0x7u);
+    float val;
+    if (e == 0) {
+        val = static_cast<float>(m) * (1.0f / 512.0f);
+    } else if (e == 15 && m == 7) {
+        val = 0.0f;
+    } else {
+        val = ldexpf(1.0f + static_cast<float>(m) * 0.125f, e - 7);
+    }
+    return sign ? -val : val;
+}
+
+__global__ void gemma4_compact_fp8_pack_kernel(
+    const void* __restrict__ k_in,
+    const void* __restrict__ v_in,
+    uint8_t* __restrict__ compact_buf,
+    float* __restrict__ compact_scales,
+    const void* __restrict__ pos_ptr,
+    int n_kv_heads,
+    int m_tok,
+    int head_dim,
+    int rot_dim,
+    int max_seq_len,
+    int kv_dtype_code,
+    int pos_is_i64,
+    int pos_is_vec) {
+    const int m_idx = static_cast<int>(blockIdx.x);
+    const int h_kv = static_cast<int>(blockIdx.y);
+    const int b = static_cast<int>(blockIdx.z);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int compact_dim = head_dim + rot_dim;
+
+    int dst_pos;
+    if (pos_is_vec) {
+        dst_pos = pos_is_i64
+            ? static_cast<int>(reinterpret_cast<const int64_t*>(pos_ptr)[m_idx])
+            : static_cast<int>(reinterpret_cast<const int32_t*>(pos_ptr)[m_idx]);
+    } else {
+        const int base_pos = pos_is_i64
+            ? static_cast<int>(reinterpret_cast<const int64_t*>(pos_ptr)[0])
+            : static_cast<int>(reinterpret_cast<const int32_t*>(pos_ptr)[0]);
+        dst_pos = base_pos + m_idx;
+    }
+    if (dst_pos < 0 || dst_pos >= max_seq_len) {
+        return;
+    }
+
+    const int64_t kv_row_off =
+        ((static_cast<int64_t>(b) * n_kv_heads + h_kv) * m_tok + m_idx) * head_dim;
+
+    float local_amax = 0.0f;
+    for (int c = tid; c < compact_dim; c += blockDim.x) {
+        float val;
+        if (c < head_dim) {
+            val = load_rms_typed(k_in, kv_row_off + c, kv_dtype_code);
+        } else {
+            val = load_rms_typed(v_in, kv_row_off + (c - head_dim), kv_dtype_code);
+        }
+        local_amax = fmaxf(local_amax, fabsf(val));
+    }
+
+    // Warp + block reduction for row_amax.
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_amax = fmaxf(local_amax, __shfl_xor_sync(0xFFFFFFFFu, local_amax, offset));
+    }
+    __shared__ float smem_amax[8];
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+    if (lane_id == 0) {
+        smem_amax[warp_id] = local_amax;
+    }
+    __syncthreads();
+
+    float row_amax = 0.0f;
+    if (tid == 0) {
+        const int n_warps = (blockDim.x + 31) >> 5;
+        for (int w = 0; w < n_warps; ++w) {
+            row_amax = fmaxf(row_amax, smem_amax[w]);
+        }
+        smem_amax[0] = row_amax;
+    }
+    __syncthreads();
+    row_amax = smem_amax[0];
+
+    const float row_scale = (row_amax > 1e-12f) ? (row_amax * (1.0f / 448.0f)) : 1.0f;
+    const float inv_scale = (row_amax > 1e-12f) ? (448.0f / row_amax) : 0.0f;
+
+    const int64_t scale_idx =
+        (static_cast<int64_t>(b) * n_kv_heads + h_kv) * max_seq_len + dst_pos;
+    if (tid == 0) {
+        compact_scales[scale_idx] = row_scale;
+    }
+
+    uint8_t* dst_row = compact_buf + scale_idx * compact_dim;
+    for (int c = tid; c < compact_dim; c += blockDim.x) {
+        float val;
+        if (c < head_dim) {
+            val = load_rms_typed(k_in, kv_row_off + c, kv_dtype_code);
+        } else {
+            val = load_rms_typed(v_in, kv_row_off + (c - head_dim), kv_dtype_code);
+        }
+        dst_row[c] = kv2_float_to_fp8_e4m3_rn(val * inv_scale);
+    }
+}
+
+void mate_cuda_gemma4_compact_fp8_pack(
+    const torch::Tensor& k_in,
+    const torch::Tensor& v_in,
+    torch::Tensor& compact_buf,
+    torch::Tensor& compact_scales,
+    const torch::Tensor& pos_tensor,
+    int64_t rot_dim) {
+    TORCH_CHECK(k_in.is_cuda() && v_in.is_cuda(), "k_in and v_in must be CUDA tensors");
+    TORCH_CHECK(compact_buf.is_cuda() && compact_scales.is_cuda(), "compact buffers must be CUDA tensors");
+    TORCH_CHECK(pos_tensor.is_cuda(), "pos_tensor must be a CUDA tensor");
+    TORCH_CHECK(compact_buf.is_contiguous() && compact_scales.is_contiguous(), "compact buffers must be contiguous");
+    TORCH_CHECK(k_in.dim() == 4 && v_in.dim() == 4, "k_in and v_in must be 4D [B, H_kv, M, D]");
+    TORCH_CHECK(k_in.sizes() == v_in.sizes(), "k_in and v_in must have identical shapes");
+    TORCH_CHECK(compact_buf.scalar_type() == torch::kUInt8, "compact_buf must be uint8");
+    TORCH_CHECK(compact_scales.scalar_type() == torch::kFloat32, "compact_scales must be float32");
+
+    const auto k_c = k_in.contiguous();
+    const auto v_c = v_in.contiguous();
+    const auto pos_c = pos_tensor.contiguous();
+    const int64_t batch_sz = k_c.size(0);
+    const int64_t n_kv_heads = k_c.size(1);
+    const int64_t m_tok = k_c.size(2);
+    const int64_t head_dim = k_c.size(3);
+    const int64_t max_seq_len = compact_buf.size(2);
+
+    TORCH_CHECK(rot_dim > 0 && rot_dim <= head_dim, "rot_dim must be in (0, head_dim]");
+    TORCH_CHECK(compact_buf.size(3) == head_dim + rot_dim, "compact_buf last dim must be head_dim + rot_dim");
+
+    const int kv_dtype_code = scalar_type_to_code(k_c.scalar_type());
+    const int pos_is_i64 = (pos_c.scalar_type() == torch::kInt64) ? 1 : 0;
+    const int pos_is_vec = (pos_c.numel() == m_tok && m_tok > 1) ? 1 : 0;
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const dim3 grid(
+        static_cast<unsigned int>(m_tok),
+        static_cast<unsigned int>(n_kv_heads),
+        static_cast<unsigned int>(batch_sz));
+    const int threads = 256;
+    gemma4_compact_fp8_pack_kernel<<<grid, threads, 0, stream>>>(
+        k_c.data_ptr(),
+        v_c.data_ptr(),
+        compact_buf.data_ptr<uint8_t>(),
+        compact_scales.data_ptr<float>(),
+        pos_c.data_ptr(),
+        static_cast<int>(n_kv_heads),
+        static_cast<int>(m_tok),
+        static_cast<int>(head_dim),
+        static_cast<int>(rot_dim),
+        static_cast<int>(max_seq_len),
+        kv_dtype_code,
+        pos_is_i64,
+        pos_is_vec);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+__global__ void gemma4_compact_fp8_decode_attn_kernel(
+    const void* __restrict__ q_in,
+    const uint8_t* __restrict__ compact_buf,
+    const float* __restrict__ compact_scales,
+    const void* __restrict__ seq_len_ptr,
+    const void* __restrict__ pos_ptr,
+    void* __restrict__ out_ptr,
+    int n_q_heads,
+    int n_kv_heads,
+    int gqa_ratio,
+    int m_q,
+    int head_dim,
+    int rot_dim,
+    int max_seq_len,
+    float attn_scale,
+    float attn_softcap,
+    int sliding_window,
+    int q_dtype_code,
+    int seq_is_i64,
+    int pos_provided,
+    int pos_is_i64,
+    int pos_is_vec) {
+    const int m_idx = static_cast<int>(blockIdx.x);
+    const int h_q = static_cast<int>(blockIdx.y);
+    const int b = static_cast<int>(blockIdx.z);
+    const int h_kv = h_q / gqa_ratio;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int compact_dim = head_dim + rot_dim;
+
+    extern __shared__ float smem[];
+    float* q_smem = smem;
+    float* acc_smem = smem + head_dim;
+    float* reduce_smem = acc_smem + head_dim;
+
+    const int64_t q_row_off =
+        ((static_cast<int64_t>(b) * n_q_heads + h_q) * m_q + m_idx) * head_dim;
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+        q_smem[d] = load_rms_typed(q_in, q_row_off + d, q_dtype_code);
+        acc_smem[d] = 0.0f;
+    }
+    __syncthreads();
+
+    const int total_seq = seq_is_i64
+        ? static_cast<int>(reinterpret_cast<const int64_t*>(seq_len_ptr)[0])
+        : static_cast<int>(reinterpret_cast<const int32_t*>(seq_len_ptr)[0]);
+
+    int q_pos = total_seq - m_q + m_idx;
+    if (pos_provided) {
+        if (pos_is_vec) {
+            q_pos = pos_is_i64
+                ? static_cast<int>(reinterpret_cast<const int64_t*>(pos_ptr)[m_idx])
+                : static_cast<int>(reinterpret_cast<const int32_t*>(pos_ptr)[m_idx]);
+        } else {
+            const int base_pos = pos_is_i64
+                ? static_cast<int>(reinterpret_cast<const int64_t*>(pos_ptr)[0])
+                : static_cast<int>(reinterpret_cast<const int32_t*>(pos_ptr)[0]);
+            q_pos = base_pos + m_idx;
+        }
+    }
+
+    int t_end = q_pos + 1;
+    if (t_end > total_seq) {
+        t_end = total_seq;
+    }
+    if (t_end > max_seq_len) {
+        t_end = max_seq_len;
+    }
+    int t_start = 0;
+    if (sliding_window > 0 && (q_pos - sliding_window + 1) > 0) {
+        t_start = q_pos - sliding_window + 1;
+    }
+
+    const int64_t kv_base_scale = (static_cast<int64_t>(b) * n_kv_heads + h_kv) * max_seq_len;
+    float m_cur = -1e30f;
+    float l_cur = 0.0f;
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+    const int n_warps = (blockDim.x + 31) >> 5;
+
+    for (int t = t_start; t < t_end; ++t) {
+        const float row_scale = compact_scales[kv_base_scale + t];
+        const uint8_t* row = compact_buf + (kv_base_scale + t) * compact_dim;
+
+        float dot = 0.0f;
+        for (int d = tid; d < head_dim; d += blockDim.x) {
+            dot = fmaf(q_smem[d], kv2_fp8_e4m3_to_float(row[d]), dot);
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, offset);
+        }
+        if (lane_id == 0) {
+            reduce_smem[warp_id] = dot;
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            float total_dot = 0.0f;
+            for (int w = 0; w < n_warps; ++w) {
+                total_dot += reduce_smem[w];
+            }
+            float score = total_dot * row_scale * attn_scale;
+            if (attn_softcap > 0.0f) {
+                score = attn_softcap * tanhf(score / attn_softcap);
+            }
+            const float m_new = fmaxf(m_cur, score);
+            const float alpha = (l_cur > 0.0f) ? expf(m_cur - m_new) : 0.0f;
+            const float p = expf(score - m_new);
+            l_cur = l_cur * alpha + p;
+            m_cur = m_new;
+            reduce_smem[0] = alpha;
+            reduce_smem[1] = p * row_scale;
+        }
+        __syncthreads();
+
+        const float alpha = reduce_smem[0];
+        const float p_scaled = reduce_smem[1];
+        for (int d = tid; d < head_dim; d += blockDim.x) {
+            const uint8_t v_byte = (d < rot_dim) ? row[head_dim + d] : row[d];
+            acc_smem[d] = fmaf(p_scaled, kv2_fp8_e4m3_to_float(v_byte), acc_smem[d] * alpha);
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        reduce_smem[0] = (l_cur > 0.0f) ? (1.0f / l_cur) : 0.0f;
+    }
+    __syncthreads();
+    const float inv_l = reduce_smem[0];
+
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+        store_rms_typed(out_ptr, q_row_off + d, acc_smem[d] * inv_l, q_dtype_code);
+    }
+}
+
+torch::Tensor mate_cuda_gemma4_compact_fp8_decode_attn(
+    const torch::Tensor& q_in,
+    const torch::Tensor& compact_buf,
+    const torch::Tensor& compact_scales,
+    const torch::Tensor& seq_len_tensor,
+    int64_t rot_dim,
+    double attn_scale,
+    double attn_softcap,
+    int64_t sliding_window,
+    c10::optional<torch::Tensor> pos_tensor) {
+    TORCH_CHECK(q_in.is_cuda() && compact_buf.is_cuda() && compact_scales.is_cuda(),
+                "gemma4_compact_fp8_decode_attn inputs must be CUDA tensors");
+    TORCH_CHECK(seq_len_tensor.is_cuda(), "seq_len_tensor must be a CUDA tensor");
+    TORCH_CHECK(compact_buf.is_contiguous() && compact_scales.is_contiguous(),
+                "compact buffers must be contiguous");
+    TORCH_CHECK(q_in.dim() == 4, "q_in must be 4D [B, H_q, M_q, D]");
+    TORCH_CHECK(compact_buf.scalar_type() == torch::kUInt8, "compact_buf must be uint8");
+    TORCH_CHECK(compact_scales.scalar_type() == torch::kFloat32, "compact_scales must be float32");
+
+    const auto q_c = q_in.contiguous();
+    const auto seq_c = seq_len_tensor.contiguous();
+    const int64_t batch_sz = q_c.size(0);
+    const int64_t n_q_heads = q_c.size(1);
+    const int64_t m_q = q_c.size(2);
+    const int64_t head_dim = q_c.size(3);
+    const int64_t n_kv_heads = compact_buf.size(1);
+    const int64_t max_seq_len = compact_buf.size(2);
+    const int gqa_ratio = static_cast<int>(n_q_heads / n_kv_heads);
+
+    TORCH_CHECK(n_q_heads % n_kv_heads == 0, "n_q_heads must be divisible by n_kv_heads");
+    TORCH_CHECK(rot_dim > 0 && rot_dim <= head_dim, "rot_dim must be in (0, head_dim]");
+    TORCH_CHECK(compact_buf.size(3) == head_dim + rot_dim, "compact_buf last dim must be head_dim + rot_dim");
+
+    auto out = torch::empty_like(q_c);
+    const int q_dtype_code = scalar_type_to_code(q_c.scalar_type());
+    const int seq_is_i64 = (seq_c.scalar_type() == torch::kInt64) ? 1 : 0;
+
+    torch::Tensor pos_c;
+    const void* pos_ptr = nullptr;
+    int pos_provided = 0;
+    int pos_is_i64 = 0;
+    int pos_is_vec = 0;
+    if (pos_tensor.has_value() && pos_tensor.value().defined()) {
+        TORCH_CHECK(pos_tensor.value().is_cuda(), "pos_tensor must be a CUDA tensor");
+        pos_c = pos_tensor.value().contiguous();
+        pos_ptr = pos_c.data_ptr();
+        pos_provided = 1;
+        pos_is_i64 = (pos_c.scalar_type() == torch::kInt64) ? 1 : 0;
+        pos_is_vec = (pos_c.numel() == m_q && m_q > 1) ? 1 : 0;
+    }
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const dim3 grid(
+        static_cast<unsigned int>(m_q),
+        static_cast<unsigned int>(n_q_heads),
+        static_cast<unsigned int>(batch_sz));
+    const int threads = 256;
+    const size_t smem_bytes = static_cast<size_t>(2 * head_dim + 8) * sizeof(float);
+    gemma4_compact_fp8_decode_attn_kernel<<<grid, threads, smem_bytes, stream>>>(
+        q_c.data_ptr(),
+        compact_buf.data_ptr<uint8_t>(),
+        compact_scales.data_ptr<float>(),
+        seq_c.data_ptr(),
+        pos_ptr,
+        out.data_ptr(),
+        static_cast<int>(n_q_heads),
+        static_cast<int>(n_kv_heads),
+        gqa_ratio,
+        static_cast<int>(m_q),
+        static_cast<int>(head_dim),
+        static_cast<int>(rot_dim),
+        static_cast<int>(max_seq_len),
+        static_cast<float>(attn_scale),
+        static_cast<float>(attn_softcap),
+        static_cast<int>(sliding_window),
+        q_dtype_code,
+        seq_is_i64,
+        pos_provided,
+        pos_is_i64,
+        pos_is_vec);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+

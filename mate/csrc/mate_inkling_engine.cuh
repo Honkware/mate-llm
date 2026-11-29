@@ -2,7 +2,9 @@
 
 #include <torch/extension.h>
 #include <c10/util/Optional.h>
+#include <cuda_runtime_api.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <tuple>
 #include <vector>
@@ -211,6 +213,21 @@ std::tuple<torch::Tensor, torch::Tensor> mate_cuda_inkling_router_topk(
     int64_t top_k = 8,
     double route_scale = 8.0,
     bool renorm = true);
+
+// 8. L2 cache persistence window pinning for hot Inkling state tensors.
+cudaError_t mate_inkling_set_l2_persistence(
+    cudaStream_t stream,
+    void* ptr,
+    size_t n_bytes,
+    float hit_ratio = 1.0f);
+
+cudaError_t mate_inkling_reset_l2_persistence(cudaStream_t stream);
+
+void mate_cuda_inkling_set_l2_persistence(
+    torch::Tensor tensor,
+    double hit_ratio = 1.0);
+
+void mate_cuda_inkling_reset_l2_persistence();
 
 void register_inkling_engine_ops(pybind11::module_& m);
 

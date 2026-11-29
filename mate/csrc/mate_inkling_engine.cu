@@ -11521,6 +11521,87 @@ std::tuple<torch::Tensor, torch::Tensor> mate_cuda_inkling_router_topk(
     return std::make_tuple(topk_ids, topk_weights);
 }
 
+cudaError_t mate_inkling_set_l2_persistence(
+    cudaStream_t stream,
+    void* ptr,
+    size_t n_bytes,
+    float hit_ratio) {
+    if (ptr == nullptr || n_bytes == 0) {
+        return cudaSuccess;
+    }
+    int dev = 0;
+    cudaError_t err = cudaGetDevice(&dev);
+    if (err != cudaSuccess) {
+        return err;
+    }
+    int max_l2 = 0;
+    err = cudaDeviceGetAttribute(&max_l2, cudaDevAttrMaxPersistingL2CacheSize, dev);
+    if (err != cudaSuccess || max_l2 <= 0) {
+        return cudaSuccess;
+    }
+    const size_t cap_bytes = static_cast<size_t>(max_l2);
+    const size_t window_bytes = (n_bytes < cap_bytes) ? n_bytes : cap_bytes;
+
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    const bool is_capturing =
+        (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess) &&
+        (cap_status != cudaStreamCaptureStatusNone);
+    if (!is_capturing) {
+        size_t cur_limit = 0;
+        if (cudaDeviceGetLimit(&cur_limit, cudaLimitPersistingL2CacheSize) == cudaSuccess &&
+            cur_limit < window_bytes) {
+            cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, window_bytes);
+        }
+    }
+
+    cudaStreamAttrValue attr = {};
+    attr.accessPolicyWindow.base_ptr = ptr;
+    attr.accessPolicyWindow.num_bytes = window_bytes;
+    attr.accessPolicyWindow.hitRatio =
+        (hit_ratio < 0.0f) ? 0.0f : ((hit_ratio > 1.0f) ? 1.0f : hit_ratio);
+    attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+    attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+    return cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr);
+}
+
+cudaError_t mate_inkling_reset_l2_persistence(cudaStream_t stream) {
+    cudaStreamAttrValue attr = {};
+    attr.accessPolicyWindow.base_ptr = nullptr;
+    attr.accessPolicyWindow.num_bytes = 0;
+    attr.accessPolicyWindow.hitRatio = 0.0f;
+    attr.accessPolicyWindow.hitProp = cudaAccessPropertyNormal;
+    attr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
+    cudaError_t err = cudaStreamSetAttribute(
+        stream, cudaStreamAttributeAccessPolicyWindow, &attr);
+    if (err != cudaSuccess) {
+        return err;
+    }
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+        cap_status != cudaStreamCaptureStatusNone) {
+        return cudaSuccess;
+    }
+    return cudaCtxResetPersistingL2Cache();
+}
+
+void mate_cuda_inkling_set_l2_persistence(
+    torch::Tensor tensor,
+    double hit_ratio) {
+    TORCH_CHECK(tensor.is_cuda(), "tensor must be a CUDA tensor");
+    const c10::cuda::CUDAGuard device_guard(tensor.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const size_t n_bytes = static_cast<size_t>(tensor.numel()) * tensor.element_size();
+    cudaError_t err = mate_inkling_set_l2_persistence(
+        stream, tensor.data_ptr(), n_bytes, static_cast<float>(hit_ratio));
+    C10_CUDA_CHECK(err);
+}
+
+void mate_cuda_inkling_reset_l2_persistence() {
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cudaError_t err = mate_inkling_reset_l2_persistence(stream);
+    C10_CUDA_CHECK(err);
+}
+
 void register_inkling_engine_ops(pybind11::module_& m) {
     namespace py = pybind11;
 
@@ -11716,6 +11797,18 @@ void register_inkling_engine_ops(pybind11::module_& m) {
         py::arg("top_k") = 8,
         py::arg("route_scale") = 8.0,
         py::arg("renorm") = true);
+
+    m.def(
+        "mate_cuda_inkling_set_l2_persistence",
+        &mate_cuda_inkling_set_l2_persistence,
+        "Pin Inkling state tensor window in persisting L2 cache on the active CUDA stream",
+        py::arg("tensor"),
+        py::arg("hit_ratio") = 1.0);
+
+    m.def(
+        "mate_cuda_inkling_reset_l2_persistence",
+        &mate_cuda_inkling_reset_l2_persistence,
+        "Reset Inkling persisting L2 cache access policy window on the active CUDA stream");
 }
 
 }  // namespace mate_inkling

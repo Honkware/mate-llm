@@ -619,11 +619,217 @@ class CppSuffixTrie:
         return self.size()
 
 
+POLYGRAPH_PLAN_SIZE = 8
+POLYGRAPH_SLOT_ACTIVE_BATCH = 0
+POLYGRAPH_SLOT_MAX_BATCH = 1
+POLYGRAPH_SLOT_ACTIVE_TOKENS = 2
+POLYGRAPH_SLOT_MAX_TOKENS = 3
+POLYGRAPH_SLOT_ACTIVE_TILES = 4
+POLYGRAPH_SLOT_MAX_TILES = 5
+POLYGRAPH_SLOT_START_POS = 6
+POLYGRAPH_SLOT_SEQ_LEN = 7
+
+
+def has_polygraph_ops() -> bool:
+    """Return True if the compiled CUDA extension exports PolyGraph / DA-MoE ops."""
+    if not is_available():
+        return False
+    try:
+        ext = get_cuda_ext()
+    except Exception:
+        return False
+    return (
+        hasattr(ext, "mate_cuda_polygraph_update_plan")
+        and hasattr(ext, "mate_cuda_polygraph_tile_guard_copy")
+        and hasattr(ext, "mate_cuda_damoe_select_switch_bucket")
+    )
+
+
+def polygraph_update_plan(
+    plan_buf: torch.Tensor,
+    *,
+    active_batch: int = 1,
+    max_batch: int = 1,
+    active_tokens: int = 1,
+    max_tokens: int = 1,
+    active_tiles: int = 1,
+    max_tiles: int = 1,
+    start_pos: int = 0,
+    seq_len: int = 0,
+) -> torch.Tensor:
+    """Zero-host-sync update of a fixed-address int32[8] PolyGraph PlanBuffer.
+
+    Layout:
+      [0] active_batch, [1] max_batch, [2] active_tokens, [3] max_tokens,
+      [4] active_tiles, [5] max_tiles, [6] start_pos, [7] seq_len.
+    """
+    if plan_buf.dtype != torch.int32:
+        raise ValueError(f"plan_buf must have dtype int32, got {plan_buf.dtype}")
+    if plan_buf.numel() < POLYGRAPH_PLAN_SIZE:
+        raise ValueError(
+            f"plan_buf must have at least {POLYGRAPH_PLAN_SIZE} elements, got {plan_buf.numel()}"
+        )
+
+    if (
+        plan_buf.is_cuda
+        and plan_buf.is_contiguous()
+        and _use_direct_ext()
+        and has_polygraph_ops()
+    ):
+        ext = get_cuda_ext()
+        ext.mate_cuda_polygraph_update_plan(
+            plan_buf,
+            int(active_batch),
+            int(max_batch),
+            int(active_tokens),
+            int(max_tokens),
+            int(active_tiles),
+            int(max_tiles),
+            int(start_pos),
+            int(seq_len),
+        )
+        return plan_buf
+
+    vals = torch.tensor(
+        [
+            int(active_batch),
+            int(max_batch),
+            int(active_tokens),
+            int(max_tokens),
+            int(active_tiles),
+            int(max_tiles),
+            int(start_pos),
+            int(seq_len),
+        ],
+        dtype=torch.int32,
+        device=plan_buf.device,
+    )
+    plan_buf.view(-1)[:POLYGRAPH_PLAN_SIZE].copy_(vals)
+    return plan_buf
+
+
+def polygraph_tile_guard_copy(
+    src: torch.Tensor,
+    dst: torch.Tensor,
+    plan_buf: torch.Tensor,
+) -> torch.Tensor:
+    """CUDA-Graph-safe tile-guarded copy reading active_tiles from plan_buf[4].
+
+    Copies tiles ``[0 .. active_tiles)`` along dimension 0 from ``src`` to ``dst``
+    and leaves inactive tiles ``[active_tiles .. max_tiles)`` untouched.
+    """
+    if src.ndim < 1:
+        raise ValueError("src must have at least 1 dimension [max_tiles, ...]")
+    if src.shape != dst.shape:
+        raise ValueError(f"src and dst shape mismatch: {tuple(src.shape)} vs {tuple(dst.shape)}")
+    if src.dtype != dst.dtype:
+        raise ValueError(f"src and dst dtype mismatch: {src.dtype} vs {dst.dtype}")
+    if plan_buf.dtype != torch.int32:
+        raise ValueError(f"plan_buf must have dtype int32, got {plan_buf.dtype}")
+    if plan_buf.numel() < POLYGRAPH_PLAN_SIZE:
+        raise ValueError(
+            f"plan_buf must have at least {POLYGRAPH_PLAN_SIZE} elements, got {plan_buf.numel()}"
+        )
+
+    if (
+        src.is_cuda
+        and dst.is_cuda
+        and plan_buf.is_cuda
+        and src.is_contiguous()
+        and dst.is_contiguous()
+        and plan_buf.is_contiguous()
+        and _use_direct_ext()
+        and has_polygraph_ops()
+    ):
+        ext = get_cuda_ext()
+        ext.mate_cuda_polygraph_tile_guard_copy(src, dst, plan_buf)
+        return dst
+
+    max_tiles = int(src.shape[0])
+    if max_tiles == 0 or src.numel() == 0:
+        return dst
+    active_tiles = int(plan_buf.view(-1)[POLYGRAPH_SLOT_ACTIVE_TILES].item())
+    active_tiles = max(0, min(active_tiles, max_tiles))
+    if active_tiles > 0:
+        dst[:active_tiles].copy_(src[:active_tiles])
+    return dst
+
+
+def damoe_select_switch_bucket(
+    active_experts: torch.Tensor | int,
+    total_experts: int,
+    out_bucket: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Select DA-MoE SWITCH bucket index (0=sparse, 1=medium, 2=dense).
+
+    Bucket rule (exact integer math matching PolyGraphPlanBuffer and CUDA):
+      - 0 (sparse): total_experts <= 0 or active <= 0 or active * 4 <= total_experts
+      - 1 (medium): 25% < active <= 50% (active * 2 <= total_experts)
+      - 2 (dense):  active > 50% of total_experts
+    """
+    if isinstance(active_experts, int):
+        active_t = torch.tensor([int(active_experts)], dtype=torch.int32)
+    else:
+        active_t = active_experts
+        if active_t.dtype != torch.int32:
+            active_t = active_t.to(dtype=torch.int32)
+
+    dev = active_t.device
+    if out_bucket is None:
+        out_bucket = torch.empty_like(active_t, dtype=torch.int32, device=dev)
+    elif out_bucket.numel() < active_t.numel():
+        raise ValueError(
+            f"out_bucket must have at least {active_t.numel()} elements, got {out_bucket.numel()}"
+        )
+
+    if (
+        active_t.is_cuda
+        and out_bucket.is_cuda
+        and active_t.is_contiguous()
+        and out_bucket.is_contiguous()
+        and out_bucket.dtype == torch.int32
+        and _use_direct_ext()
+        and has_polygraph_ops()
+    ):
+        ext = get_cuda_ext()
+        ext.mate_cuda_damoe_select_switch_bucket(active_t, int(total_experts), out_bucket)
+        return out_bucket
+
+    n = active_t.numel()
+    if n == 0:
+        return out_bucket
+
+    total = int(total_experts)
+    if total <= 0:
+        out_bucket.view(-1)[:n].zero_()
+        return out_bucket
+
+    a64 = active_t.to(dtype=torch.int64).clamp(min=0, max=total)
+    buckets = torch.full_like(a64, 2, dtype=torch.int32)
+    buckets = torch.where((a64 * 2) <= total, torch.ones_like(buckets), buckets)
+    buckets = torch.where((a64 == 0) | ((a64 * 4) <= total), torch.zeros_like(buckets), buckets)
+    out_bucket.view(-1)[:n].copy_(buckets.view(-1).to(device=out_bucket.device, dtype=out_bucket.dtype))
+    return out_bucket
+
+
 __all__ = [
     "CppSuffixTrie",
+    "POLYGRAPH_PLAN_SIZE",
+    "POLYGRAPH_SLOT_ACTIVE_BATCH",
+    "POLYGRAPH_SLOT_ACTIVE_TILES",
+    "POLYGRAPH_SLOT_ACTIVE_TOKENS",
+    "POLYGRAPH_SLOT_MAX_BATCH",
+    "POLYGRAPH_SLOT_MAX_TILES",
+    "POLYGRAPH_SLOT_MAX_TOKENS",
+    "POLYGRAPH_SLOT_SEQ_LEN",
+    "POLYGRAPH_SLOT_START_POS",
+    "damoe_select_switch_bucket",
     "gpu_sample_top_p_min_p",
     "has_cpp_suffix_trie",
+    "has_polygraph_ops",
     "has_spec_gpu_ops",
+    "polygraph_tile_guard_copy",
+    "polygraph_update_plan",
     "spec_verify_greedy",
     "spec_verify_stochastic",
 ]

@@ -28,6 +28,8 @@ constexpr int SPARSE_ATTN_THREADS = 128;
 constexpr int SPARSE_TOPK_THREADS = 256;
 constexpr int SPARSE_MAX_ROPE_DIM = 128;
 constexpr int MLA_SPLITK_MAX_SPLITS = 32;
+constexpr float SPARSE_LOG2E = 1.44269504088896340736f;
+constexpr float SPARSE_VSKIP_LOG2 = -16.591f;  // -11.5 * log2(e)
 
 struct MlaSplitKScratch {
     torch::Tensor partial_o;
@@ -210,10 +212,45 @@ __device__ __forceinline__ __half2 sparse_ldg_half2(const __half2* __restrict__ 
 #endif
 }
 
+// FA-4 FMA-emulated exp2 on Blackwell sm_120a avoids the SFU pipe bottleneck.
+// Overridable at compile time via -DMATE_USE_FMA_EXP2=0/1.
+#ifndef MATE_SPARSE_SM120A_FMA_EXP2
+#if defined(MATE_USE_FMA_EXP2)
+#define MATE_SPARSE_SM120A_FMA_EXP2 MATE_USE_FMA_EXP2
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && \
+    (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL) || \
+     defined(__CUDA_ARCH_FAMILY_SPECIFIC__) || defined(MATE_ARCH_SM120A))
+#define MATE_SPARSE_SM120A_FMA_EXP2 1
+#else
+#define MATE_SPARSE_SM120A_FMA_EXP2 0
+#endif
+#endif
+
+__device__ __forceinline__ float sparse_fast_exp2f(float x) {
+    const float xc = fminf(fmaxf(x, -126.0f), 127.0f);
+#if MATE_SPARSE_SM120A_FMA_EXP2 || !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 800)
+    // Degree-5 minimax Horner FMA polynomial for 2^f on [0, 1) (< 1.5e-7 rel err).
+    const float nf = floorf(xc);
+    const float f = xc - nf;
+    const int n = static_cast<int>(nf);
+    float p = fmaf(1.8775767e-3f, f, 8.9893397e-3f);
+    p = fmaf(p, f, 5.5826318e-2f);
+    p = fmaf(p, f, 2.4015361e-1f);
+    p = fmaf(p, f, 6.9315308e-1f);
+    p = fmaf(p, f, 1.0f);
+    const float pow2n = __uint_as_float(static_cast<uint32_t>(n + 127) << 23);
+    return pow2n * p;
+#else
+    float res;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(res) : "f"(xc));
+    return res;
+#endif
+}
+
 __device__ __forceinline__ float sparse_sigmoid(float x) {
     if (x <= -80.0f) return 0.0f;
     if (x >= 80.0f) return 1.0f;
-    return 1.0f / (1.0f + expf(-x));
+    return 1.0f / (1.0f + sparse_fast_exp2f(-x * SPARSE_LOG2E));
 }
 
 __device__ __forceinline__ uint32_t sparse_float_to_ordered_u32(float f) {
@@ -984,6 +1021,7 @@ r4kv_sparse_block_decode_kernel(
         ? (block_table + static_cast<int64_t>(b) * max_logical_blocks)
         : nullptr;
 
+    const float attn_scale_log2 = attn_scale * SPARSE_LOG2E;
     float m_i = -INFINITY;
     float l_i = 0.0f;
 
@@ -1034,11 +1072,16 @@ r4kv_sparse_block_decode_kernel(
             for (int delta = 16; delta >= 1; delta >>= 1) {
                 dot += __shfl_xor_sync(0xFFFFFFFFu, dot, delta);
             }
-            dot *= attn_scale;
+            dot *= attn_scale_log2;
+
+            // Warp-uniform BLASST online-max Value-load skip (dot, m_i, l_i are warp-uniform).
+            if (l_i > 0.0f && (dot - m_i) < SPARSE_VSKIP_LOG2) {
+                continue;
+            }
 
             const float m_new = fmaxf(m_i, dot);
-            const float alpha = (m_i == -INFINITY) ? 0.0f : expf(m_i - m_new);
-            const float p = expf(dot - m_new);
+            const float alpha = (m_i == -INFINITY) ? 0.0f : sparse_fast_exp2f(m_i - m_new);
+            const float p = sparse_fast_exp2f(dot - m_new);
             l_i = fmaf(l_i, alpha, p);
             m_i = m_new;
 
@@ -1075,10 +1118,10 @@ r4kv_sparse_block_decode_kernel(
 
     if (warp_id == 0) {
         float m_all = fmaxf(fmaxf(s_m[0], s_m[1]), fmaxf(s_m[2], s_m[3]));
-        const float w0 = (s_l[0] > 0.0f && s_m[0] > -INFINITY) ? expf(s_m[0] - m_all) : 0.0f;
-        const float w1 = (s_l[1] > 0.0f && s_m[1] > -INFINITY) ? expf(s_m[1] - m_all) : 0.0f;
-        const float w2 = (s_l[2] > 0.0f && s_m[2] > -INFINITY) ? expf(s_m[2] - m_all) : 0.0f;
-        const float w3 = (s_l[3] > 0.0f && s_m[3] > -INFINITY) ? expf(s_m[3] - m_all) : 0.0f;
+        const float w0 = (s_l[0] > 0.0f && s_m[0] > -INFINITY) ? sparse_fast_exp2f(s_m[0] - m_all) : 0.0f;
+        const float w1 = (s_l[1] > 0.0f && s_m[1] > -INFINITY) ? sparse_fast_exp2f(s_m[1] - m_all) : 0.0f;
+        const float w2 = (s_l[2] > 0.0f && s_m[2] > -INFINITY) ? sparse_fast_exp2f(s_m[2] - m_all) : 0.0f;
+        const float w3 = (s_l[3] > 0.0f && s_m[3] > -INFINITY) ? sparse_fast_exp2f(s_m[3] - m_all) : 0.0f;
         const float l_all = w0 * s_l[0] + w1 * s_l[1] + w2 * s_l[2] + w3 * s_l[3];
         const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
 
@@ -1199,6 +1242,7 @@ mla_sparse_decode_kernel(
         ? (block_table + static_cast<int64_t>(b) * max_logical_blocks)
         : nullptr;
 
+    const float attn_scale_log2 = attn_scale * SPARSE_LOG2E;
     float m_i = -INFINITY;
     float l_i = 0.0f;
 
@@ -1248,11 +1292,16 @@ mla_sparse_decode_kernel(
             for (int delta = 16; delta >= 1; delta >>= 1) {
                 dot += __shfl_xor_sync(0xFFFFFFFFu, dot, delta);
             }
-            dot *= attn_scale;
+            dot *= attn_scale_log2;
+
+            // Warp-uniform BLASST online-max V-skip (dot, m_i, l_i are warp-uniform).
+            if (l_i > 0.0f && (dot - m_i) < SPARSE_VSKIP_LOG2) {
+                continue;
+            }
 
             const float m_new = fmaxf(m_i, dot);
-            const float alpha = (m_i == -INFINITY) ? 0.0f : expf(m_i - m_new);
-            const float p = expf(dot - m_new);
+            const float alpha = (m_i == -INFINITY) ? 0.0f : sparse_fast_exp2f(m_i - m_new);
+            const float p = sparse_fast_exp2f(dot - m_new);
             l_i = fmaf(l_i, alpha, p);
             m_i = m_new;
 
@@ -1275,10 +1324,10 @@ mla_sparse_decode_kernel(
 
     if (warp_id == 0) {
         const float m_all = fmaxf(fmaxf(s_m[0], s_m[1]), fmaxf(s_m[2], s_m[3]));
-        const float w0 = (s_l[0] > 0.0f && s_m[0] > -INFINITY) ? expf(s_m[0] - m_all) : 0.0f;
-        const float w1 = (s_l[1] > 0.0f && s_m[1] > -INFINITY) ? expf(s_m[1] - m_all) : 0.0f;
-        const float w2 = (s_l[2] > 0.0f && s_m[2] > -INFINITY) ? expf(s_m[2] - m_all) : 0.0f;
-        const float w3 = (s_l[3] > 0.0f && s_m[3] > -INFINITY) ? expf(s_m[3] - m_all) : 0.0f;
+        const float w0 = (s_l[0] > 0.0f && s_m[0] > -INFINITY) ? sparse_fast_exp2f(s_m[0] - m_all) : 0.0f;
+        const float w1 = (s_l[1] > 0.0f && s_m[1] > -INFINITY) ? sparse_fast_exp2f(s_m[1] - m_all) : 0.0f;
+        const float w2 = (s_l[2] > 0.0f && s_m[2] > -INFINITY) ? sparse_fast_exp2f(s_m[2] - m_all) : 0.0f;
+        const float w3 = (s_l[3] > 0.0f && s_m[3] > -INFINITY) ? sparse_fast_exp2f(s_m[3] - m_all) : 0.0f;
         const float l_all = w0 * s_l[0] + w1 * s_l[1] + w2 * s_l[2] + w3 * s_l[3];
         const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
 
@@ -1505,6 +1554,7 @@ mla_fp4_decode_kernel(
         : nullptr;
 
     const int c_bpt = d_c >> 1;
+    const float attn_scale_log2 = attn_scale * SPARSE_LOG2E;
     float m_i = -INFINITY;
     float l_i = 0.0f;
 
@@ -1610,11 +1660,16 @@ mla_fp4_decode_kernel(
             for (int delta = 16; delta >= 1; delta >>= 1) {
                 dot += __shfl_xor_sync(0xFFFFFFFFu, dot, delta);
             }
-            dot *= attn_scale;
+            dot *= attn_scale_log2;
+
+            // Warp-uniform BLASST online-max V-skip (dot, m_i, l_i are warp-uniform).
+            if (l_i > 0.0f && (dot - m_i) < SPARSE_VSKIP_LOG2) {
+                continue;
+            }
 
             const float m_new = fmaxf(m_i, dot);
-            const float alpha = (m_i == -INFINITY) ? 0.0f : expf(m_i - m_new);
-            const float p = expf(dot - m_new);
+            const float alpha = (m_i == -INFINITY) ? 0.0f : sparse_fast_exp2f(m_i - m_new);
+            const float p = sparse_fast_exp2f(dot - m_new);
             l_i = fmaf(l_i, alpha, p);
             m_i = m_new;
 
@@ -1662,10 +1717,10 @@ mla_fp4_decode_kernel(
 
     if (warp_id == 0) {
         const float m_all = fmaxf(fmaxf(s_m[0], s_m[1]), fmaxf(s_m[2], s_m[3]));
-        const float w0 = (s_l[0] > 0.0f && s_m[0] > -INFINITY) ? expf(s_m[0] - m_all) : 0.0f;
-        const float w1 = (s_l[1] > 0.0f && s_m[1] > -INFINITY) ? expf(s_m[1] - m_all) : 0.0f;
-        const float w2 = (s_l[2] > 0.0f && s_m[2] > -INFINITY) ? expf(s_m[2] - m_all) : 0.0f;
-        const float w3 = (s_l[3] > 0.0f && s_m[3] > -INFINITY) ? expf(s_m[3] - m_all) : 0.0f;
+        const float w0 = (s_l[0] > 0.0f && s_m[0] > -INFINITY) ? sparse_fast_exp2f(s_m[0] - m_all) : 0.0f;
+        const float w1 = (s_l[1] > 0.0f && s_m[1] > -INFINITY) ? sparse_fast_exp2f(s_m[1] - m_all) : 0.0f;
+        const float w2 = (s_l[2] > 0.0f && s_m[2] > -INFINITY) ? sparse_fast_exp2f(s_m[2] - m_all) : 0.0f;
+        const float w3 = (s_l[3] > 0.0f && s_m[3] > -INFINITY) ? sparse_fast_exp2f(s_m[3] - m_all) : 0.0f;
         const float l_all = w0 * s_l[0] + w1 * s_l[1] + w2 * s_l[2] + w3 * s_l[3];
 
         if constexpr (SPLIT_K) {
@@ -1754,7 +1809,7 @@ mla_fp4_splitk_merge_kernel(
         float l_all = 0.0f;
         for (int s = 0; s < num_splits; ++s) {
             const float ws = (sh_l[s] > 0.0f && sh_m[s] > -INFINITY)
-                ? expf(sh_m[s] - m_all)
+                ? sparse_fast_exp2f(sh_m[s] - m_all)
                 : 0.0f;
             sh_w[s] = ws;
             l_all = fmaf(ws, sh_l[s], l_all);

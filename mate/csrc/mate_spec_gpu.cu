@@ -1706,6 +1706,219 @@ int64_t MateCppSuffixTrie::size() const {
     return static_cast<int64_t>(history_.size());
 }
 
+namespace {
+
+constexpr int kPolyGraphPlanElems = 8;
+
+__global__ void polygraph_update_plan_kernel(
+    int32_t* __restrict__ plan_buf,
+    int32_t active_batch,
+    int32_t max_batch,
+    int32_t active_tokens,
+    int32_t max_tokens,
+    int32_t active_tiles,
+    int32_t max_tiles,
+    int32_t start_pos,
+    int32_t seq_len) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        plan_buf[0] = active_batch;
+        plan_buf[1] = max_batch;
+        plan_buf[2] = active_tokens;
+        plan_buf[3] = max_tokens;
+        plan_buf[4] = active_tiles;
+        plan_buf[5] = max_tiles;
+        plan_buf[6] = start_pos;
+        plan_buf[7] = seq_len;
+    }
+}
+
+template <typename T>
+__global__ void polygraph_tile_guard_copy_kernel(
+    const T* __restrict__ src,
+    T* __restrict__ dst,
+    const int32_t* __restrict__ plan_buf,
+    int64_t tile_elems) {
+    if (static_cast<int32_t>(blockIdx.x) >= plan_buf[4]) {
+        return;
+    }
+    const int64_t tile_base = static_cast<int64_t>(blockIdx.x) * tile_elems;
+    for (int64_t i = static_cast<int64_t>(threadIdx.x); i < tile_elems; i += static_cast<int64_t>(blockDim.x)) {
+        dst[tile_base + i] = src[tile_base + i];
+    }
+}
+
+__device__ __forceinline__ uint32_t compute_damoe_switch_bucket(
+    int32_t active_experts,
+    int32_t total_experts) {
+    if (total_experts <= 0 || active_experts <= 0) {
+        return 0u;
+    }
+    const int64_t total = static_cast<int64_t>(total_experts);
+    const int64_t clamped = (active_experts > total_experts)
+        ? total
+        : static_cast<int64_t>(active_experts);
+    if (clamped * 4 <= total) {
+        return 0u;
+    }
+    if (clamped * 2 <= total) {
+        return 1u;
+    }
+    return 2u;
+}
+
+__global__ void damoe_select_switch_bucket_kernel(
+    const int32_t* __restrict__ active_experts,
+    int32_t total_experts,
+    int32_t* __restrict__ out_bucket,
+    int64_t n) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x)
+        + static_cast<int64_t>(threadIdx.x);
+    if (idx >= n) {
+        return;
+    }
+    out_bucket[idx] = static_cast<int32_t>(
+        compute_damoe_switch_bucket(active_experts[idx], total_experts));
+}
+
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
+__global__ void damoe_set_conditional_switch_kernel(
+    cudaGraphConditionalHandle handle,
+    const int32_t* __restrict__ active_experts,
+    int32_t total_experts,
+    int32_t* __restrict__ out_bucket) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        const uint32_t bucket = compute_damoe_switch_bucket(active_experts[0], total_experts);
+        if (out_bucket != nullptr) {
+            out_bucket[0] = static_cast<int32_t>(bucket);
+        }
+        cudaGraphSetConditional(handle, bucket);
+    }
+}
+#endif
+
+}  // namespace
+
+void mate_cuda_polygraph_update_plan(
+    torch::Tensor plan_buf,
+    int64_t active_batch,
+    int64_t max_batch,
+    int64_t active_tokens,
+    int64_t max_tokens,
+    int64_t active_tiles,
+    int64_t max_tiles,
+    int64_t start_pos,
+    int64_t seq_len) {
+    TORCH_CHECK(plan_buf.is_cuda(), "plan_buf must be a CUDA tensor");
+    TORCH_CHECK(plan_buf.scalar_type() == torch::kInt32, "plan_buf must have int32 dtype");
+    TORCH_CHECK(plan_buf.is_contiguous(), "plan_buf must be contiguous");
+    TORCH_CHECK(
+        plan_buf.numel() >= kPolyGraphPlanElems,
+        "plan_buf must have at least 8 int32 elements");
+
+    const c10::cuda::CUDAGuard device_guard(plan_buf.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    polygraph_update_plan_kernel<<<1, 1, 0, stream>>>(
+        plan_buf.data_ptr<int32_t>(),
+        static_cast<int32_t>(active_batch),
+        static_cast<int32_t>(max_batch),
+        static_cast<int32_t>(active_tokens),
+        static_cast<int32_t>(max_tokens),
+        static_cast<int32_t>(active_tiles),
+        static_cast<int32_t>(max_tiles),
+        static_cast<int32_t>(start_pos),
+        static_cast<int32_t>(seq_len));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void mate_cuda_polygraph_tile_guard_copy(
+    torch::Tensor src,
+    torch::Tensor dst,
+    torch::Tensor plan_buf) {
+    TORCH_CHECK(src.is_cuda() && dst.is_cuda() && plan_buf.is_cuda(),
+        "src, dst, and plan_buf must be CUDA tensors");
+    TORCH_CHECK(src.is_contiguous() && dst.is_contiguous() && plan_buf.is_contiguous(),
+        "src, dst, and plan_buf must be contiguous");
+    TORCH_CHECK(src.sizes() == dst.sizes(), "src and dst must have identical shapes");
+    TORCH_CHECK(src.scalar_type() == dst.scalar_type(), "src and dst must have identical dtypes");
+    TORCH_CHECK(src.dim() >= 1, "src must have at least 1 dimension [max_tiles, ...]");
+    TORCH_CHECK(plan_buf.scalar_type() == torch::kInt32, "plan_buf must have int32 dtype");
+    TORCH_CHECK(
+        plan_buf.numel() >= kPolyGraphPlanElems,
+        "plan_buf must have at least 8 int32 elements");
+
+    const int64_t max_tiles = src.size(0);
+    if (max_tiles <= 0 || src.numel() == 0) {
+        return;
+    }
+    const int64_t tile_elems = src.numel() / max_tiles;
+    const c10::cuda::CUDAGuard device_guard(src.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const dim3 grid(static_cast<unsigned int>(max_tiles));
+    const dim3 block(static_cast<unsigned int>(kBlockThreads));
+    const int32_t* plan_ptr = plan_buf.data_ptr<int32_t>();
+
+    switch (src.scalar_type()) {
+        case torch::kFloat32:
+            polygraph_tile_guard_copy_kernel<float><<<grid, block, 0, stream>>>(
+                src.data_ptr<float>(), dst.data_ptr<float>(), plan_ptr, tile_elems);
+            break;
+        case torch::kFloat16:
+            polygraph_tile_guard_copy_kernel<at::Half><<<grid, block, 0, stream>>>(
+                src.data_ptr<at::Half>(), dst.data_ptr<at::Half>(), plan_ptr, tile_elems);
+            break;
+        case torch::kBFloat16:
+            polygraph_tile_guard_copy_kernel<at::BFloat16><<<grid, block, 0, stream>>>(
+                src.data_ptr<at::BFloat16>(), dst.data_ptr<at::BFloat16>(), plan_ptr, tile_elems);
+            break;
+        case torch::kInt32:
+            polygraph_tile_guard_copy_kernel<int32_t><<<grid, block, 0, stream>>>(
+                src.data_ptr<int32_t>(), dst.data_ptr<int32_t>(), plan_ptr, tile_elems);
+            break;
+        case torch::kInt64:
+            polygraph_tile_guard_copy_kernel<int64_t><<<grid, block, 0, stream>>>(
+                src.data_ptr<int64_t>(), dst.data_ptr<int64_t>(), plan_ptr, tile_elems);
+            break;
+        case torch::kUInt8:
+            polygraph_tile_guard_copy_kernel<uint8_t><<<grid, block, 0, stream>>>(
+                src.data_ptr<uint8_t>(), dst.data_ptr<uint8_t>(), plan_ptr, tile_elems);
+            break;
+        default:
+            TORCH_CHECK(false, "unsupported dtype for mate_cuda_polygraph_tile_guard_copy");
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void mate_cuda_damoe_select_switch_bucket(
+    torch::Tensor active_experts,
+    int64_t total_experts,
+    torch::Tensor out_bucket) {
+    TORCH_CHECK(active_experts.is_cuda() && out_bucket.is_cuda(),
+        "active_experts and out_bucket must be CUDA tensors");
+    TORCH_CHECK(active_experts.scalar_type() == torch::kInt32,
+        "active_experts must have int32 dtype");
+    TORCH_CHECK(out_bucket.scalar_type() == torch::kInt32,
+        "out_bucket must have int32 dtype");
+    TORCH_CHECK(active_experts.is_contiguous() && out_bucket.is_contiguous(),
+        "active_experts and out_bucket must be contiguous");
+    TORCH_CHECK(out_bucket.numel() >= active_experts.numel(),
+        "out_bucket must have at least active_experts.numel() elements");
+
+    const int64_t n = active_experts.numel();
+    if (n <= 0) {
+        return;
+    }
+    const c10::cuda::CUDAGuard device_guard(active_experts.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int threads = 128;
+    const int blocks = static_cast<int>((n + threads - 1) / threads);
+    damoe_select_switch_bucket_kernel<<<blocks, threads, 0, stream>>>(
+        active_experts.data_ptr<int32_t>(),
+        static_cast<int32_t>(total_experts),
+        out_bucket.data_ptr<int32_t>(),
+        n);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 void register_spec_gpu_ops(pybind11::module_& m) {
     m.def(
         "mate_cuda_spec_verify_greedy",
@@ -1754,6 +1967,33 @@ void register_spec_gpu_ops(pybind11::module_& m) {
         pybind11::arg("out_tokens"),
         pybind11::arg("out_softcapped_logits"),
         pybind11::arg("inv_temp_gpu") = c10::nullopt);
+    m.def(
+        "mate_cuda_polygraph_update_plan",
+        &mate_cuda_polygraph_update_plan,
+        "Zero-host-sync GPU update of int32[8] PolyGraph PlanBuffer",
+        pybind11::arg("plan_buf"),
+        pybind11::arg("active_batch"),
+        pybind11::arg("max_batch"),
+        pybind11::arg("active_tokens"),
+        pybind11::arg("max_tokens"),
+        pybind11::arg("active_tiles"),
+        pybind11::arg("max_tiles"),
+        pybind11::arg("start_pos"),
+        pybind11::arg("seq_len"));
+    m.def(
+        "mate_cuda_polygraph_tile_guard_copy",
+        &mate_cuda_polygraph_tile_guard_copy,
+        "CUDA-Graph-safe tile-guarded copy reading active_tiles from plan_buf[4]",
+        pybind11::arg("src"),
+        pybind11::arg("dst"),
+        pybind11::arg("plan_buf"));
+    m.def(
+        "mate_cuda_damoe_select_switch_bucket",
+        &mate_cuda_damoe_select_switch_bucket,
+        "Compute DA-MoE SWITCH bucket index (0=sparse, 1=medium, 2=dense) on GPU",
+        pybind11::arg("active_experts"),
+        pybind11::arg("total_experts"),
+        pybind11::arg("out_bucket"));
     pybind11::class_<MateCppSuffixTrie>(m, "MateCppSuffixTrie")
         .def(pybind11::init<>())
         .def("reset", &MateCppSuffixTrie::reset)
