@@ -397,6 +397,9 @@ class _FusedDoubleHadamardProjection(nn.Module):
                 parts[i] = parts[i] + b.to(parts[i].dtype)
         return tuple(parts)
 
+    def _split_output(self, z: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        return self._split_and_bias(self._finish_packed(z))
+
     def forward_packed_from_rotated_i8(
         self,
         x_i8: torch.Tensor,
