@@ -2147,6 +2147,8 @@ class HybridFastDecodeRunner:
                         else "silu"
                     )
                 output_gate_type = str(raw_ogt).strip().lower()
+                if output_gate_type == "swish":
+                    output_gate_type = "silu"
                 self._specs.append(
                     _GDNLayerSpec(
                         layer_idx=idx,
