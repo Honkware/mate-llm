@@ -2138,9 +2138,9 @@ class HybridFastDecodeRunner:
                     (1, self._gdn_tape_cap, la.num_v_heads), dtype=self.dtype, device=self.device
                 )
                 in_norm_p = _extract_rmsnorm_params(layer.input_layernorm)
-                raw_ogt = getattr(la, "output_gate_type", None) or getattr(cfg, "output_gate_type", None)
+                raw_ogt = getattr(la, "output_gate_type", None) or getattr(config, "output_gate_type", None)
                 if raw_ogt is None:
-                    mtype_low = str(getattr(cfg, "model_type", "")).lower()
+                    mtype_low = str(getattr(config, "model_type", "")).lower()
                     raw_ogt = (
                         "sigmoid"
                         if ("qwen4_exp" in mtype_low or "flash_next" in mtype_low)
