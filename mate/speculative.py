@@ -11599,6 +11599,540 @@ class UnifiedSpeculatorRouter:
         }
 
 
+# ---------------------------------------------------------------------------
+# Vegas Collect-2-Query 100% Lossless Sparse Self-Speculative Drafter
+#   arXiv:2602.07223: Collect phase records top-k KV pages from target full-KV
+#   attention scores/norms; 2-Query phase amortizes sparse-KV page refresh over
+#   2 query steps (uniting recent local window + collected top-k pages) and
+#   drafts tokens verified 100% losslessly via lossless_verify_chain/tree.
+#   Plugs directly into UnifiedSpeculatorRouter.self_spec_drafter (Tier 2.5).
+# ---------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class VegasCollect2QueryConfig:
+    """Configuration for Vegas Collect-2-Query lossless sparse self-speculation."""
+
+    max_draft: int = 8
+    top_k_pages: int = 16
+    page_size: int = 16
+    local_window: int = 32
+    refresh_interval: int = 2
+    min_confidence: float = 0.0
+    valid_vocab_size: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.max_draft < 1:
+            raise ValueError(f"max_draft must be >= 1, got {self.max_draft}")
+        if self.top_k_pages < 1:
+            raise ValueError(f"top_k_pages must be >= 1, got {self.top_k_pages}")
+        if self.page_size < 1:
+            raise ValueError(f"page_size must be >= 1, got {self.page_size}")
+        if self.local_window < 1:
+            raise ValueError(f"local_window must be >= 1, got {self.local_window}")
+        if self.refresh_interval < 1:
+            raise ValueError(f"refresh_interval must be >= 1, got {self.refresh_interval}")
+
+
+class VegasSelfSpecDrafter:
+    """Zero-extra-weight Vegas Collect-2-Query sparse self-speculative drafter (Tier 2.5).
+
+    Operates in two phases:
+      1. Collect phase: ``collect_kv_importance(...)`` ingests per-token or per-page
+         importance scores/norms produced during full-KV target forward passes and
+         retains the top-k KV page indices per layer.
+      2. 2-Query phase: ``propose(...)`` drafts up to ``max_k`` tokens by calling
+         ``sparse_step_fn(token_id, active_page_indices, step_idx)`` with the union of
+         the recent local KV pages and the top-k collected pages, refreshing the sparse
+         index every ``refresh_interval`` (default 2) draft queries.
+
+    100% Lossless Guarantee: draft outputs are always verified against the exact full-KV
+    target model via ``lossless_verify_chain`` or ``lossless_verify_tree``.
+    """
+
+    def __init__(
+        self,
+        sparse_step_fn: Callable[[int, tuple[int, ...], int], torch.Tensor],
+        *,
+        config: VegasCollect2QueryConfig | None = None,
+    ) -> None:
+        if not callable(sparse_step_fn):
+            raise TypeError("sparse_step_fn must be callable")
+        self.config = config or VegasCollect2QueryConfig()
+        self.sparse_step_fn = sparse_step_fn
+        self._collected_pages: dict[int, list[int]] = {}
+        self._merged_top_pages: tuple[int, ...] = ()
+        self._active_pages: tuple[int, ...] = ()
+        self._seq_len: int = 0
+        self._query_counter: int = 0
+        self.collect_count: int = 0
+        self.draft_queries: int = 0
+        self.sparse_index_refreshes: int = 0
+
+    @property
+    def seq_len(self) -> int:
+        return self._seq_len
+
+    @property
+    def active_pages(self) -> tuple[int, ...]:
+        return self._active_pages
+
+    def reset(self) -> None:
+        """Reset collected page indices and query counters for a new request."""
+        self._collected_pages.clear()
+        self._merged_top_pages = ()
+        self._active_pages = ()
+        self._seq_len = 0
+        self._query_counter = 0
+
+    def crop(self, new_len: int) -> None:
+        """Roll back logical sequence length and drop pages beyond new_len."""
+        target = max(0, int(new_len))
+        self._seq_len = target
+        max_valid_page = (target + self.config.page_size - 1) // self.config.page_size
+        for lid in list(self._collected_pages.keys()):
+            self._collected_pages[lid] = [p for p in self._collected_pages[lid] if p < max_valid_page]
+        self._rebuild_merged_pages()
+        self._active_pages = self._build_active_pages(self._seq_len)
+
+    def collect_kv_importance(
+        self,
+        importance_scores: torch.Tensor | Sequence[float],
+        *,
+        layer_id: int = 0,
+        seq_len: int | None = None,
+        is_page_level: bool = False,
+    ) -> tuple[int, ...]:
+        """Collect phase: record top-k important KV page indices from target attention/norms.
+
+        Args:
+            importance_scores: 1D/ND tensor or sequence of token-level or page-level scores.
+                Multi-dimensional tensors are reduced by max over leading dims (batch/head).
+            layer_id: Target layer identifier for per-layer page tracking.
+            seq_len: Optional logical sequence length (inferred from token-level scores if None).
+            is_page_level: If True, last dim is already indexed by page; otherwise grouped by page_size.
+        """
+        if isinstance(importance_scores, torch.Tensor):
+            sc = importance_scores.detach().to(dtype=torch.float32)
+            while sc.ndim > 1:
+                sc = sc.max(dim=0).values
+        else:
+            sc = torch.tensor(list(importance_scores), dtype=torch.float32)
+
+        n_elems = int(sc.numel())
+        if n_elems == 0:
+            self._collected_pages[int(layer_id)] = []
+            self._rebuild_merged_pages()
+            return ()
+
+        ps = int(self.config.page_size)
+        if is_page_level:
+            page_scores = sc
+            inferred_len = n_elems * ps
+        else:
+            inferred_len = n_elems
+            n_pages = (n_elems + ps - 1) // ps
+            pad = n_pages * ps - n_elems
+            if pad > 0:
+                sc_pad = F.pad(sc, (0, pad), value=float("-inf"))
+            else:
+                sc_pad = sc
+            page_scores = sc_pad.view(n_pages, ps).max(dim=-1).values
+
+        if seq_len is not None:
+            self._seq_len = max(self._seq_len, int(seq_len))
+        else:
+            self._seq_len = max(self._seq_len, inferred_len)
+
+        k_take = min(int(self.config.top_k_pages), int(page_scores.numel()))
+        top_idx = torch.topk(page_scores, k=k_take, largest=True, sorted=True).indices.tolist()
+        pages_sorted = sorted(int(p) for p in top_idx)
+        self._collected_pages[int(layer_id)] = pages_sorted
+        self.collect_count += 1
+        self._rebuild_merged_pages()
+        self._active_pages = self._build_active_pages(self._seq_len)
+        return self._active_pages
+
+    def _rebuild_merged_pages(self) -> None:
+        if not self._collected_pages:
+            self._merged_top_pages = ()
+            return
+        freq: dict[int, int] = {}
+        for pages in self._collected_pages.values():
+            for p in pages:
+                freq[p] = freq.get(p, 0) + 1
+        ranked = sorted(freq.keys(), key=lambda p: (-freq[p], p))
+        self._merged_top_pages = tuple(sorted(ranked[: int(self.config.top_k_pages)]))
+
+    def _build_active_pages(self, seq_len: int) -> tuple[int, ...]:
+        ps = int(self.config.page_size)
+        total_pages = (max(0, int(seq_len)) + ps - 1) // ps
+        if total_pages <= 0:
+            return ()
+        local_pages = (int(self.config.local_window) + ps - 1) // ps
+        start_local = max(0, total_pages - local_pages)
+        union_set = set(range(start_local, total_pages))
+        for p in self._merged_top_pages:
+            if 0 <= p < total_pages:
+                union_set.add(p)
+        return tuple(sorted(union_set))
+
+    def propose(
+        self,
+        last_token: int,
+        *,
+        max_k: int | None = None,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        rng: torch.Generator | None = None,
+    ) -> tuple[list[int], list[_DraftDistribution], list[float]]:
+        """2-Query phase: draft up to max_k tokens over the collected sparse KV page set."""
+        k_cap = int(self.config.max_draft) if max_k is None else min(int(self.config.max_draft), int(max_k))
+        if k_cap <= 0:
+            return [], [], []
+
+        draft_tokens: list[int] = []
+        draft_dists: list[_DraftDistribution] = []
+        confidences: list[float] = []
+        cur_tok = int(last_token)
+        temp = float(temperature)
+        tp = float(top_p)
+        v_cap = self.config.valid_vocab_size
+
+        for step_idx in range(k_cap):
+            # 2-Query refresh cadence: amortize sparse page union update every refresh_interval queries.
+            if (self._query_counter % int(self.config.refresh_interval)) == 0 or not self._active_pages:
+                self._active_pages = self._build_active_pages(self._seq_len + step_idx)
+                self.sparse_index_refreshes += 1
+
+            raw_logits = self.sparse_step_fn(cur_tok, self._active_pages, step_idx)
+            self._query_counter += 1
+            self.draft_queries += 1
+
+            if raw_logits.ndim == 3:
+                logits_1d = raw_logits[0, -1, :]
+            elif raw_logits.ndim == 2:
+                logits_1d = raw_logits[-1, :]
+            else:
+                logits_1d = raw_logits
+
+            logits_f = _mask_padding_logits(logits_1d.detach().to(dtype=torch.float32), v_cap)
+            if temp <= 0.0:
+                probs = torch.softmax(logits_f, dim=-1)
+                tok_id = int(torch.argmax(logits_f).item())
+                conf = float(probs[tok_id].item())
+                dist = _DraftDistribution(token_id=tok_id, prob_of_token=1.0, is_point_mass=True)
+            else:
+                probs = _batched_logits_to_probs(logits_f.unsqueeze(0), temp, tp, valid_vocab_size=v_cap)[0]
+                if rng is not None:
+                    tok_id = int(torch.multinomial(probs, num_samples=1, generator=rng).item())
+                else:
+                    tok_id = int(torch.multinomial(probs, num_samples=1).item())
+                conf = float(probs[tok_id].item())
+                dist = _DraftDistribution(
+                    token_id=tok_id,
+                    prob_of_token=conf,
+                    full_probs=probs,
+                    is_point_mass=False,
+                )
+
+            if self.config.min_confidence > 0.0 and conf < self.config.min_confidence and draft_tokens:
+                break
+
+            draft_tokens.append(tok_id)
+            draft_dists.append(dist)
+            confidences.append(conf)
+            cur_tok = tok_id
+
+        return draft_tokens, draft_dists, confidences
+
+
+# ---------------------------------------------------------------------------
+# U36: P-EAGLE / MFD (Parallel EAGLE + Masked Feature Diffusion) Block Drafter
+#   Reuses FeatureSink, DFlash2DraftBlock, and _project_shared_lm_head to
+#   perform parallel multi-step EAGLE feature conditioning + one-pass MFD
+#   block-diffusion denoising. Plugs into UnifiedSpeculatorRouter Tier 2.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class PEagleMFDConfig:
+    """Configuration for U36 P-EAGLE / MFD one-pass parallel block drafter."""
+
+    hidden_size: int
+    vocab_size: int
+    num_attention_heads: int = 8
+    num_kv_heads: int | None = None
+    intermediate_size: int | None = None
+    num_layers: int = 2
+    block_size: int = 8
+    target_layer_ids: tuple[int, ...] = (0, -1)
+    mask_token_id: int = 0
+    mfd_conf_threshold: float = 0.35
+    mfd_min_span: int = 1
+    window_size: int = 2048
+    rms_eps: float = 1e-6
+    qwen35_norm: bool = False
+    valid_vocab_size: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.hidden_size < 1:
+            raise ValueError(f"hidden_size must be >= 1, got {self.hidden_size}")
+        if self.vocab_size < 1:
+            raise ValueError(f"vocab_size must be >= 1, got {self.vocab_size}")
+        if self.block_size < 2:
+            raise ValueError(f"block_size must be >= 2, got {self.block_size}")
+        if self.num_layers < 1:
+            raise ValueError(f"num_layers must be >= 1, got {self.num_layers}")
+        if self.mfd_min_span < 1:
+            raise ValueError(f"mfd_min_span must be >= 1, got {self.mfd_min_span}")
+
+    def to_dflash2_config(self) -> DFlash2Config:
+        eff_blk = int(self.block_size)
+        if eff_blk not in (2, 4, 6, 8, 16):
+            eff_blk = min((2, 4, 6, 8, 16), key=lambda b: abs(b - eff_blk))
+        return DFlash2Config(
+            hidden_size=int(self.hidden_size),
+            vocab_size=int(self.vocab_size),
+            num_attention_heads=int(self.num_attention_heads),
+            num_key_value_heads=self.num_kv_heads,
+            intermediate_size=self.intermediate_size,
+            num_layers=int(self.num_layers),
+            block_size=eff_blk,
+            target_layer_ids=tuple(int(i) for i in self.target_layer_ids),
+            window_size=int(self.window_size),
+            rms_eps=float(self.rms_eps),
+            qwen35_norm=bool(self.qwen35_norm),
+            valid_vocab_size=self.valid_vocab_size,
+        )
+
+
+def select_mfd_draft_span(
+    confidences: Sequence[float],
+    *,
+    conf_threshold: float = 0.35,
+    min_span: int = 1,
+    max_span: int | None = None,
+) -> int:
+    """Select the contiguous prefix of MFD unmasked draft slots passing conf_threshold."""
+    n = len(confidences)
+    if n == 0:
+        return 0
+    cap = n if max_span is None else min(n, max(0, int(max_span)))
+    if cap <= 0:
+        return 0
+    floor = min(cap, max(1, int(min_span)))
+    thresh = float(conf_threshold)
+    if thresh <= 0.0:
+        return cap
+    span = 0
+    for c in confidences[:cap]:
+        if float(c) >= thresh:
+            span += 1
+        else:
+            break
+    return max(floor, span)
+
+
+class PEagleMFDDrafter(nn.Module):
+    """U36 P-EAGLE / MFD one-pass block-diffusion drafter for UnifiedSpeculatorRouter Tier 2.
+
+    Combines:
+      1. P-EAGLE parallel multi-step feature conditioning via ``FeatureSink`` +
+         fused anchor-embedding/feature projection (``eagle_fuse``) + per-slot
+         diffusion embeddings (``slot_embed``, ``mask_embed``).
+      2. One-pass MFD (Masked Feature Diffusion) denoising through a stack of
+         ``DFlash2DraftBlock`` layers and shared target ``lm_head`` projection via
+         ``_project_shared_lm_head``.
+      3. Confidence-guided unmask span selection via ``select_mfd_draft_span``.
+    """
+
+    is_fixed_block_drafter: bool = True
+    needs_hidden_tap: bool = True
+
+    def __init__(
+        self,
+        config: PEagleMFDConfig,
+        *,
+        embed_tokens: nn.Embedding | None = None,
+        lm_head: nn.Module | torch.Tensor | None = None,
+    ) -> None:
+        super().__init__()
+        self.config = config
+        h = int(config.hidden_size)
+        b_sz = int(config.block_size)
+        self.block_size = b_sz
+        self.target_layer_ids = tuple(int(i) for i in config.target_layer_ids)
+
+        self.feature_sink = FeatureSink(
+            hidden_size=h,
+            target_layer_ids=config.target_layer_ids,
+            window_size=config.window_size,
+            rms_eps=config.rms_eps,
+            qwen35_norm=config.qwen35_norm,
+        )
+        # P-EAGLE fusion: combines target context feature + anchor token embedding.
+        self.eagle_fuse = nn.Linear(2 * h, h, bias=False)
+        self.slot_embed = nn.Embedding(b_sz, h)
+        self.mask_embed = nn.Parameter(torch.zeros(h))
+
+        dflash_cfg = config.to_dflash2_config()
+        self.blocks = nn.ModuleList([DFlash2DraftBlock(dflash_cfg) for _ in range(int(config.num_layers))])
+        norm_init = torch.zeros(h) if config.qwen35_norm else torch.ones(h)
+        self.final_norm_weight = nn.Parameter(norm_init)
+
+        self._embed_tokens: nn.Embedding = (
+            embed_tokens if embed_tokens is not None else nn.Embedding(int(config.vocab_size), h)
+        )
+        self._lm_head: nn.Module | torch.Tensor = (
+            lm_head if lm_head is not None else nn.Linear(h, int(config.vocab_size), bias=False)
+        )
+        self._last_ctx_h: torch.Tensor | None = None
+
+    @property
+    def seq_len(self) -> int:
+        return self.feature_sink.seq_len
+
+    def reset(self) -> None:
+        self.feature_sink.reset()
+        for blk in self.blocks:
+            blk.reset()
+        self._last_ctx_h = None
+
+    def crop(self, new_len: int) -> None:
+        self.feature_sink.crop(new_len)
+        for blk in self.blocks:
+            blk.crop(new_len)
+
+    def observe_context(self, target_features: Any) -> torch.Tensor:
+        """Ingest target hidden taps into FeatureSink and update block context KV rings."""
+        h_ctx = self.feature_sink.update(target_features)
+        for blk in self.blocks:
+            blk.update_context_kv(h_ctx)
+        self._last_ctx_h = h_ctx[:, -1:, :].detach()
+        return h_ctx
+
+    def forward_block_logits(
+        self,
+        anchor_token: int | torch.Tensor,
+        *,
+        hidden: torch.Tensor | None = None,
+        num_slots: int | None = None,
+    ) -> torch.Tensor:
+        """Run one-pass P-EAGLE + MFD denoising and return logits [K, V] for K = num_slots - 1."""
+        dev = self.eagle_fuse.weight.device
+        dt = self.eagle_fuse.weight.dtype
+        n_slots = self.block_size if num_slots is None else max(2, min(self.block_size, int(num_slots)))
+
+        if isinstance(anchor_token, torch.Tensor):
+            tok_t = anchor_token.reshape(1).to(device=self._embed_tokens.weight.device, dtype=torch.long)
+        else:
+            tok_t = torch.tensor([int(anchor_token)], device=self._embed_tokens.weight.device, dtype=torch.long)
+        anchor_emb = self._embed_tokens(tok_t).to(device=dev, dtype=dt)  # [1, H]
+
+        if hidden is not None:
+            ctx = hidden.detach().to(device=dev, dtype=dt)
+            if ctx.ndim == 3:
+                ctx = ctx[:, -1, :]
+            elif ctx.ndim == 1:
+                ctx = ctx.unsqueeze(0)
+            else:
+                ctx = ctx[-1:, :]
+        elif self._last_ctx_h is not None:
+            ctx = self._last_ctx_h[:, -1, :].to(device=dev, dtype=dt)
+        else:
+            ctx = torch.zeros_like(anchor_emb)
+
+        # Parallel EAGLE conditioning: slot 0 is anchor, slots 1..n_slots-1 are masked diffusion slots.
+        fused_anchor = self.eagle_fuse(torch.cat([ctx, anchor_emb], dim=-1))  # [1, H]
+        slot_ids = torch.arange(n_slots, device=dev, dtype=torch.long)
+        pos_emb = self.slot_embed(slot_ids).unsqueeze(0).to(dtype=dt)  # [1, n_slots, H]
+
+        mask_vec = self.mask_embed.to(device=dev, dtype=dt).view(1, 1, -1)
+        x = mask_vec.expand(1, n_slots, -1).clone()
+        x[:, 0, :] = fused_anchor
+        x[:, 1:, :] = x[:, 1:, :] + fused_anchor.unsqueeze(1)
+        x = x + pos_emb
+
+        anchor_state = fused_anchor.unsqueeze(1)
+        for blk in self.blocks:
+            x = blk(x, anchor_state=anchor_state)
+
+        draft_h = _rms_norm(
+            x[:, 1:, :],
+            self.final_norm_weight,
+            eps=self.config.rms_eps,
+            qwen35_norm=self.config.qwen35_norm,
+        ).squeeze(0)  # [n_slots - 1, H]
+        return _project_shared_lm_head(self._lm_head, draft_h, self.config.valid_vocab_size)
+
+    @torch.inference_mode()
+    def propose(
+        self,
+        last_token: int,
+        *,
+        max_k: int | None = None,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        hidden: torch.Tensor | None = None,
+        rng: torch.Generator | None = None,
+    ) -> tuple[list[int], list[_DraftDistribution], list[float]]:
+        """One-pass P-EAGLE/MFD block proposal compatible with UnifiedSpeculatorRouter Tier 2."""
+        max_slots_k = self.block_size - 1
+        k_cap = max_slots_k if max_k is None else min(max_slots_k, max(0, int(max_k)))
+        if k_cap <= 0:
+            return [], [], []
+
+        logits = self.forward_block_logits(last_token, hidden=hidden, num_slots=k_cap + 1)
+        logits_f = logits.detach().to(dtype=torch.float32)
+        temp = float(temperature)
+        tp = float(top_p)
+        v_cap = self.config.valid_vocab_size
+
+        raw_tokens: list[int] = []
+        raw_dists: list[_DraftDistribution] = []
+        raw_confs: list[float] = []
+
+        if temp <= 0.0:
+            probs_2d = torch.softmax(logits_f, dim=-1)
+            tok_ids = torch.argmax(logits_f, dim=-1).tolist()
+            for idx, tid in enumerate(tok_ids):
+                t_int = int(tid)
+                conf = float(probs_2d[idx, t_int].item())
+                raw_tokens.append(t_int)
+                raw_dists.append(_DraftDistribution(token_id=t_int, prob_of_token=1.0, is_point_mass=True))
+                raw_confs.append(conf)
+        else:
+            probs_2d = _batched_logits_to_probs(logits_f, temp, tp, valid_vocab_size=v_cap)
+            for idx in range(int(probs_2d.shape[0])):
+                row = probs_2d[idx]
+                if rng is not None:
+                    t_int = int(torch.multinomial(row, num_samples=1, generator=rng).item())
+                else:
+                    t_int = int(torch.multinomial(row, num_samples=1).item())
+                conf = float(row[t_int].item())
+                raw_tokens.append(t_int)
+                raw_dists.append(
+                    _DraftDistribution(
+                        token_id=t_int,
+                        prob_of_token=conf,
+                        full_probs=row,
+                        is_point_mass=False,
+                    )
+                )
+                raw_confs.append(conf)
+
+        keep_n = select_mfd_draft_span(
+            raw_confs,
+            conf_threshold=self.config.mfd_conf_threshold,
+            min_span=self.config.mfd_min_span,
+            max_span=k_cap,
+        )
+        return raw_tokens[:keep_n], raw_dists[:keep_n], raw_confs[:keep_n]
+
+    propose_with_dists = propose
+
+
 __all__ = [
     "AdaptiveMBudgetConfig",
     "AdaptiveMBudgetController",
@@ -11622,6 +12156,8 @@ __all__ = [
     "GaaDGrammarDrafter",
     "LosslessVerifyResult",
     "NativeMTPDrafter",
+    "PEagleMFDConfig",
+    "PEagleMFDDrafter",
     "RoutedProposal",
     "SAMSpeculator",
     "SpeculativeChunk",
@@ -11636,12 +12172,15 @@ __all__ = [
     "TokenRecyclingSpeculator",
     "UnifiedSpeculatorRouter",
     "UnifiedSpeculatorRouterConfig",
+    "VegasCollect2QueryConfig",
+    "VegasSelfSpecDrafter",
     "build_ddtree_from_log_probs",
     "evict_prune_chain",
     "evict_prune_tree",
     "lossless_verify_chain",
     "lossless_verify_tree",
     "profile_sps",
+    "select_mfd_draft_span",
     "truncate_by_confidence",
     "verify_greedy_vectorized",
     "verify_rejection_vectorized",

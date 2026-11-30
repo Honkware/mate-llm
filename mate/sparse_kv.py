@@ -5,6 +5,7 @@ import math
 from typing import Any, Sequence
 
 import torch
+import torch.nn.functional as F
 
 from . import cuda_ext
 from .cuda_ext import _ops_sparse_kv as _sparse_ops
@@ -203,6 +204,7 @@ class SparseR4KVCache:
         layer_reuse_source: Sequence[int] | None = None,
         max_spec_tokens: int = 16,
         vase_value_norm_weight: float = 0.0,
+        enable_slack_kv: bool = False,
     ) -> None:
         if rate not in _R4KV_RATES:
             raise ValueError(f"unknown r4kv rate {rate!r}; choose from {sorted(_R4KV_RATES)}")
@@ -393,6 +395,19 @@ class SparseR4KVCache:
         self._vram_mirror: list[
             dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]
         ] = [{} for _ in range(self.num_layers)]
+        self.enable_slack_kv: bool = bool(enable_slack_kv)
+        self.gaterq_sign_index: GateRQKeySignIndex | None = (
+            GateRQKeySignIndex(
+                num_layers=self.num_layers,
+                max_blocks_per_seq=self.max_blocks_per_seq,
+                h_idx_k=self.h_idx_k,
+                d_idx=self.d_idx,
+                max_batch_size=self.max_batch_size,
+                device=self.device,
+            )
+            if self.enable_slack_kv
+            else None
+        )
         self.draft_tight_topk_calls: int = 0
         self.draft_pinned_ram_transfers: int = 0
 
@@ -481,6 +496,8 @@ class SparseR4KVCache:
         self.last_staged_block_count = 0
         self.last_staged_bytes = 0
         self._tail_k_idx.clear()
+        if self.gaterq_sign_index is not None:
+            self.gaterq_sign_index.reset()
 
     def sync_host_seq_len(self, new_len: int, seq_id: int = 0) -> None:
         """Update host-side sequence length mirrors after CUDA Graph replay with zero GPU sync."""
@@ -652,6 +669,15 @@ class SparseR4KVCache:
             ]
             for k in drop_keys:
                 del self._tail_k_idx[k]
+
+        if self.gaterq_sign_index is not None:
+            blk_ids = list(range(first_blk, last_blk + 1))
+            self.gaterq_sign_index.update_blocks(
+                layer_idx,
+                blk_ids,
+                summary[first_blk : last_blk + 1],
+                seq_id=seq_id,
+            )
 
     def write_range(
         self,
@@ -1132,6 +1158,37 @@ class SparseR4KVCache:
             )
         self.cached_block_indices[layer_idx] = sel_idx
         return sel_idx, sel_sc
+
+    def select_blocks_gaterq_1bit(
+        self,
+        layer_idx: int,
+        q_idx: torch.Tensor,
+        *,
+        seq_id: int = 0,
+        top_k_blocks: int | None = None,
+        n_sink_blocks: int | None = None,
+        n_local_blocks: int | None = None,
+        relu_scores: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Select top-K KV blocks using the 1-bit GateRQ key-sign index (requires enable_slack_kv=True)."""
+        if self.gaterq_sign_index is None:
+            raise RuntimeError(
+                "SparseR4KVCache.select_blocks_gaterq_1bit requires enable_slack_kv=True"
+            )
+        eff_top_k = self.top_k_blocks if top_k_blocks is None else int(top_k_blocks)
+        eff_sink = self.n_sink_blocks if n_sink_blocks is None else int(n_sink_blocks)
+        eff_local = self.n_local_blocks if n_local_blocks is None else int(n_local_blocks)
+        valid_blocks = (self._host_seq_lens[seq_id] + self.page_size - 1) // self.page_size
+        return self.gaterq_sign_index.score_blocks(
+            layer_idx=layer_idx,
+            q=q_idx,
+            seq_id=seq_id,
+            num_valid_blocks=valid_blocks,
+            top_k=eff_top_k,
+            n_sink_blocks=eff_sink,
+            n_local_blocks=eff_local,
+            relu_scores=relu_scores,
+        )
 
     def stage_selected_blocks(
         self,
@@ -3714,11 +3771,400 @@ class MLALatentFP4Cache:
         }
 
 
+# SlackKV: 1-Bit GateRQ Key-Sign Index + Cross-Layer Residual Q-Lookahead
+
+
+def pack_gaterq_key_signs(k_summary: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack [..., D] key summaries into 1-bit little-endian uint8 signs + FP16 mean-abs scales.
+
+    Matches ``mate/engram.py:encode_gaterq1_rows``: bit b of byte j is 1 iff
+    ``k[..., 8*j + b] >= 0.0`` (little-endian), and the L2-optimal symmetric
+    1-bit scale per row is ``mean(|k|)`` stored in FP16.
+    """
+    if k_summary.ndim < 1:
+        raise ValueError(f"k_summary must have ndim >= 1, got shape {tuple(k_summary.shape)}")
+    dim = int(k_summary.shape[-1])
+    if dim < 1:
+        raise ValueError(f"k_summary last dim must be >= 1, got {dim}")
+
+    k_f = k_summary.detach().to(dtype=torch.float32)
+    scales_f16 = k_f.abs().mean(dim=-1).clamp(0.0, 65504.0).to(dtype=torch.float16)
+
+    bits = (k_f >= 0.0).to(dtype=torch.uint8)
+    pad = (8 - (dim % 8)) % 8
+    if pad > 0:
+        bits = F.pad(bits, (0, pad), value=0)
+    n_bytes = (dim + pad) // 8
+    bits_8 = bits.reshape(*k_f.shape[:-1], n_bytes, 8)
+    bit_weights = torch.tensor(
+        [1, 2, 4, 8, 16, 32, 64, 128],
+        dtype=torch.uint8,
+        device=k_f.device,
+    )
+    sign_packed = (bits_8 * bit_weights).sum(dim=-1, dtype=torch.int16).to(dtype=torch.uint8)
+    return sign_packed.contiguous(), scales_f16.contiguous()
+
+
+def score_gaterq_key_signs(
+    q: torch.Tensor,
+    sign_packed: torch.Tensor,
+    scales_f16: torch.Tensor,
+    dim: int,
+) -> torch.Tensor:
+    """Compute 1-bit GateRQ key-sign dot-product scores sum_d q_d * (scale * sign(k_d))."""
+    d = int(dim)
+    if d < 1:
+        raise ValueError(f"dim must be >= 1, got {dim}")
+    expected_bytes = (d + 7) // 8
+    if int(sign_packed.shape[-1]) != expected_bytes:
+        raise ValueError(
+            f"sign_packed last dim {sign_packed.shape[-1]} != expected {expected_bytes} for dim={d}"
+        )
+    if int(q.shape[-1]) != d:
+        raise ValueError(f"q last dim {q.shape[-1]} != dim={d}")
+
+    shifts = torch.arange(8, dtype=torch.uint8, device=sign_packed.device)
+    unpacked_bits = ((sign_packed.unsqueeze(-1) >> shifts) & 1).reshape(
+        *sign_packed.shape[:-1], expected_bytes * 8
+    )[..., :d]
+    signs_f32 = unpacked_bits.to(dtype=torch.float32) * 2.0 - 1.0
+    k_hat = signs_f32 * scales_f16.to(device=sign_packed.device, dtype=torch.float32).unsqueeze(-1)
+    q_f32 = q.to(device=sign_packed.device, dtype=torch.float32)
+    return (q_f32 * k_hat).sum(dim=-1)
+
+
+class GateRQKeySignIndex:
+    """Compact per-layer 1-bit GateRQ key-sign block index (~12.8x-15.5x smaller than FP16)."""
+
+    def __init__(
+        self,
+        num_layers: int,
+        max_blocks_per_seq: int,
+        h_idx_k: int,
+        d_idx: int,
+        *,
+        max_batch_size: int = 1,
+        device: str | torch.device = "cpu",
+    ) -> None:
+        if num_layers < 1 or max_blocks_per_seq < 1 or h_idx_k < 1 or d_idx < 1 or max_batch_size < 1:
+            raise ValueError("GateRQKeySignIndex geometry dimensions must all be >= 1")
+        self.num_layers = int(num_layers)
+        self.max_blocks_per_seq = int(max_blocks_per_seq)
+        self.h_idx_k = int(h_idx_k)
+        self.d_idx = int(d_idx)
+        self.max_batch_size = int(max_batch_size)
+        self.device = torch.device(device)
+        self.packed_bytes = (self.d_idx + 7) // 8
+
+        self.sign_packed: list[torch.Tensor] = [
+            torch.zeros(
+                (self.max_batch_size, self.max_blocks_per_seq, self.h_idx_k, self.packed_bytes),
+                dtype=torch.uint8,
+                device=self.device,
+            )
+            for _ in range(self.num_layers)
+        ]
+        self.scales_f16: list[torch.Tensor] = [
+            torch.zeros(
+                (self.max_batch_size, self.max_blocks_per_seq, self.h_idx_k),
+                dtype=torch.float16,
+                device=self.device,
+            )
+            for _ in range(self.num_layers)
+        ]
+
+    def reset(self) -> None:
+        for lid in range(self.num_layers):
+            self.sign_packed[lid].zero_()
+            self.scales_f16[lid].zero_()
+
+    def update_blocks(
+        self,
+        layer_idx: int,
+        block_ids: torch.Tensor | Sequence[int],
+        k_summary: torch.Tensor,
+        *,
+        seq_id: int = 0,
+    ) -> None:
+        """Encode and store 1-bit GateRQ signs and FP16 scales for given block IDs."""
+        lid = int(layer_idx)
+        sid = int(seq_id)
+        if not (0 <= lid < self.num_layers):
+            raise ValueError(f"layer_idx {lid} out of range [0, {self.num_layers})")
+        if not (0 <= sid < self.max_batch_size):
+            raise ValueError(f"seq_id {sid} out of range [0, {self.max_batch_size})")
+
+        if isinstance(block_ids, torch.Tensor):
+            idx_t = block_ids.detach().to(device=self.device, dtype=torch.long).reshape(-1)
+        else:
+            idx_t = torch.tensor(list(block_ids), dtype=torch.long, device=self.device).reshape(-1)
+        if idx_t.numel() == 0:
+            return
+
+        k_dev = k_summary.detach().to(device=self.device)
+        if k_dev.ndim == 2:
+            k_dev = k_dev.unsqueeze(1)
+        if k_dev.ndim != 3 or int(k_dev.shape[0]) != int(idx_t.numel()):
+            raise ValueError(
+                f"k_summary must have shape [N_blk, H_idx_k, D_idx] matching {idx_t.numel()} blocks, "
+                f"got {tuple(k_dev.shape)}"
+            )
+        if int(k_dev.shape[1]) != self.h_idx_k or int(k_dev.shape[2]) != self.d_idx:
+            raise ValueError(
+                f"k_summary head/dim {(int(k_dev.shape[1]), int(k_dev.shape[2]))} != "
+                f"({self.h_idx_k}, {self.d_idx})"
+            )
+
+        packed, scales = pack_gaterq_key_signs(k_dev)
+        self.sign_packed[lid][sid].index_copy_(0, idx_t, packed)
+        self.scales_f16[lid][sid].index_copy_(0, idx_t, scales)
+
+    def score_blocks(
+        self,
+        layer_idx: int,
+        q: torch.Tensor,
+        *,
+        seq_id: int = 0,
+        num_valid_blocks: int | None = None,
+        top_k: int | None = None,
+        n_sink_blocks: int = 0,
+        n_local_blocks: int = 0,
+        relu_scores: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Score valid blocks via 1-bit GateRQ index and optionally select top-K with sink/local protection."""
+        lid = int(layer_idx)
+        sid = int(seq_id)
+        if not (0 <= lid < self.num_layers):
+            raise ValueError(f"layer_idx {lid} out of range [0, {self.num_layers})")
+        if not (0 <= sid < self.max_batch_size):
+            raise ValueError(f"seq_id {sid} out of range [0, {self.max_batch_size})")
+
+        n_valid = (
+            self.max_blocks_per_seq
+            if num_valid_blocks is None
+            else max(0, min(int(num_valid_blocks), self.max_blocks_per_seq))
+        )
+        if n_valid == 0:
+            return (
+                torch.empty((0,), dtype=torch.int32, device=self.device),
+                torch.empty((0,), dtype=torch.float32, device=self.device),
+            )
+
+        q_dev = q.detach().to(device=self.device, dtype=torch.float32)
+        if q_dev.ndim == 1:
+            q_h = q_dev.view(1, 1, self.d_idx)
+        elif q_dev.ndim == 2:
+            q_h = q_dev.unsqueeze(0)
+        else:
+            q_h = q_dev.reshape(-1, q_dev.shape[-1]).unsqueeze(0)
+
+        h_q = int(q_h.shape[1])
+        packed_valid = self.sign_packed[lid][sid, :n_valid]  # [N_valid, H_k, packed_bytes]
+        scales_valid = self.scales_f16[lid][sid, :n_valid]   # [N_valid, H_k]
+
+        if h_q == self.h_idx_k:
+            k_p = packed_valid
+            k_s = scales_valid
+        elif self.h_idx_k == 1:
+            k_p = packed_valid.expand(n_valid, h_q, self.packed_bytes)
+            k_s = scales_valid.expand(n_valid, h_q)
+        elif h_q % self.h_idx_k == 0:
+            rep = h_q // self.h_idx_k
+            k_p = packed_valid.repeat_interleave(rep, dim=1)
+            k_s = scales_valid.repeat_interleave(rep, dim=1)
+        else:
+            q_h = q_h.mean(dim=1, keepdim=True).expand(1, self.h_idx_k, self.d_idx)
+            k_p = packed_valid
+            k_s = scales_valid
+
+        raw_scores = score_gaterq_key_signs(q_h, k_p, k_s, self.d_idx)  # [N_valid, H]
+        if relu_scores:
+            raw_scores = F.relu(raw_scores)
+        blk_scores = raw_scores.mean(dim=-1)  # [N_valid]
+
+        if top_k is None:
+            all_idx = torch.arange(n_valid, dtype=torch.int32, device=self.device)
+            return all_idx, blk_scores
+
+        eff_k = max(0, min(int(top_k), n_valid))
+        if eff_k == 0:
+            return (
+                torch.empty((0,), dtype=torch.int32, device=self.device),
+                torch.empty((0,), dtype=torch.float32, device=self.device),
+            )
+
+        sink_end = max(0, min(int(n_sink_blocks), n_valid))
+        local_start = max(0, n_valid - max(0, int(n_local_blocks)))
+        protected_set: set[int] = set(range(0, sink_end)) | set(range(local_start, n_valid))
+
+        if len(protected_set) >= eff_k:
+            # Keep sink blocks first, then most recent local blocks up to eff_k.
+            sink_list = list(range(0, min(sink_end, eff_k)))
+            rem = eff_k - len(sink_list)
+            local_only = [b for b in range(local_start, n_valid) if b >= sink_end]
+            chosen = sorted(sink_list + local_only[-rem:] if rem > 0 else sink_list)
+            sel_idx = torch.tensor(chosen, dtype=torch.int32, device=self.device)
+            return sel_idx, blk_scores[sel_idx.long()]
+
+        sel_scores = blk_scores.clone()
+        if protected_set:
+            prot_t = torch.tensor(sorted(protected_set), dtype=torch.long, device=self.device)
+            sel_scores[prot_t] = float("inf")
+
+        top_idx = torch.topk(sel_scores, k=eff_k, largest=True, sorted=False).indices
+        top_idx_sorted = torch.sort(top_idx).values.to(dtype=torch.int32)
+        return top_idx_sorted, blk_scores[top_idx_sorted.long()]
+
+    def memory_bytes(self) -> int:
+        total = 0
+        for lid in range(self.num_layers):
+            total += self.sign_packed[lid].numel() * self.sign_packed[lid].element_size()
+            total += self.scales_f16[lid].numel() * self.scales_f16[lid].element_size()
+        return int(total)
+
+    def fp16_equivalent_bytes(self) -> int:
+        return int(
+            self.num_layers
+            * self.max_batch_size
+            * self.max_blocks_per_seq
+            * self.h_idx_k
+            * self.d_idx
+            * 2
+        )
+
+    def compression_ratio_vs_fp16(self) -> float:
+        mem = self.memory_bytes()
+        if mem <= 0:
+            return 0.0
+        return float(self.fp16_equivalent_bytes()) / float(mem)
+
+
+class SlackKVLookaheadController:
+    """Cross-layer residual Q-Lookahead controller with online normalized LMS updates."""
+
+    def __init__(
+        self,
+        num_layers: int,
+        hidden_dim: int,
+        d_idx: int,
+        *,
+        lookahead_horizon: int = 1,
+        lr: float = 0.05,
+        slack_min_layer: int = 2,
+        device: str | torch.device = "cpu",
+    ) -> None:
+        if num_layers < 1 or hidden_dim < 1 or d_idx < 1:
+            raise ValueError("SlackKVLookaheadController dimensions must be >= 1")
+        if lookahead_horizon < 1:
+            raise ValueError(f"lookahead_horizon must be >= 1, got {lookahead_horizon}")
+        lr_f = float(lr)
+        if not math.isfinite(lr_f) or lr_f <= 0.0:
+            raise ValueError(f"lr must be finite and > 0, got {lr}")
+
+        self.num_layers = int(num_layers)
+        self.hidden_dim = int(hidden_dim)
+        self.d_idx = int(d_idx)
+        self.lookahead_horizon = int(lookahead_horizon)
+        self.lr = lr_f
+        self.slack_min_layer = int(slack_min_layer)
+        self.device = torch.device(device)
+
+        # Initialize each layer predictor to identity slice so cold-start preserves query direction.
+        self.weights: list[torch.Tensor] = []
+        diag_n = min(self.d_idx, self.hidden_dim)
+        for _ in range(self.num_layers):
+            w = torch.zeros((self.d_idx, self.hidden_dim), dtype=torch.float32, device=self.device)
+            w[:diag_n, :diag_n] = torch.eye(diag_n, dtype=torch.float32, device=self.device)
+            self.weights.append(w)
+
+        self.update_steps: list[int] = [0] * self.num_layers
+
+    def predict_next_query(self, src_layer: int, residual_or_q: torch.Tensor) -> torch.Tensor:
+        """Predict target query direction for layer ``src_layer + lookahead_horizon``."""
+        lid = int(src_layer)
+        if not (0 <= lid < self.num_layers):
+            raise ValueError(f"src_layer {lid} out of range [0, {self.num_layers})")
+        x = residual_or_q.detach().to(device=self.device, dtype=torch.float32)
+        if int(x.shape[-1]) != self.hidden_dim:
+            raise ValueError(
+                f"residual_or_q last dim {x.shape[-1]} != hidden_dim={self.hidden_dim}"
+            )
+        return F.linear(x, self.weights[lid])
+
+    def online_update(
+        self,
+        src_layer: int,
+        prev_residual: torch.Tensor,
+        actual_target_q: torch.Tensor,
+    ) -> float:
+        """Single-step normalized LMS update returning mean cosine similarity before update."""
+        lid = int(src_layer)
+        if not (0 <= lid < self.num_layers):
+            raise ValueError(f"src_layer {lid} out of range [0, {self.num_layers})")
+
+        x = prev_residual.detach().to(device=self.device, dtype=torch.float32).reshape(
+            -1, self.hidden_dim
+        )
+        y = actual_target_q.detach().to(device=self.device, dtype=torch.float32).reshape(
+            -1, self.d_idx
+        )
+        if int(x.shape[0]) != int(y.shape[0]) or int(x.shape[0]) == 0:
+            raise ValueError("prev_residual and actual_target_q must have matching non-empty batch size")
+
+        q_hat = F.linear(x, self.weights[lid])
+        cos_before = float(
+            F.cosine_similarity(q_hat, y, dim=-1, eps=1e-8).mean().item()
+        )
+
+        err = y - q_hat
+        x_norm_sq = (x * x).sum(dim=-1, keepdim=True).clamp(min=1e-6)
+        grad = (err / x_norm_sq).T @ x / float(x.shape[0])
+        self.weights[lid].add_(self.lr * grad)
+        self.update_steps[lid] += 1
+        return cos_before
+
+    def plan_prefetch_blocks(
+        self,
+        src_layer: int,
+        residual_or_q: torch.Tensor,
+        sign_index: GateRQKeySignIndex,
+        *,
+        top_k_blocks: int,
+        seq_id: int = 0,
+        n_sink_blocks: int = 4,
+        n_local_blocks: int = 32,
+        num_valid_blocks: int = 0,
+    ) -> tuple[int, torch.Tensor]:
+        """Plan asynchronous KV block prefetch for slack target layer using 1-bit GateRQ index."""
+        target_layer = int(src_layer) + self.lookahead_horizon
+        if (
+            target_layer < self.slack_min_layer
+            or target_layer >= self.num_layers
+            or target_layer >= sign_index.num_layers
+            or int(num_valid_blocks) <= 0
+        ):
+            return -1, torch.empty((0,), dtype=torch.int32, device=sign_index.device)
+
+        q_hat = self.predict_next_query(src_layer, residual_or_q)
+        pred_blocks, _scores = sign_index.score_blocks(
+            layer_idx=target_layer,
+            q=q_hat,
+            seq_id=seq_id,
+            num_valid_blocks=int(num_valid_blocks),
+            top_k=int(top_k_blocks),
+            n_sink_blocks=int(n_sink_blocks),
+            n_local_blocks=int(n_local_blocks),
+        )
+        return target_layer, pred_blocks
+
+
 __all__ = [
     "CSA2_FULL",
     "CSA2_REINDEX",
     "CSA2_REUSE",
+    "GateRQKeySignIndex",
     "MLALatentFP4Cache",
+    "SlackKVLookaheadController",
     "SparseR4KVCache",
     "compute_raq_mla_dual_role_transform",
     "fuse_raq_mla_weights",
@@ -3731,7 +4177,9 @@ __all__ = [
     "mla_fp4_pack",
     "mla_indexpool_select",
     "mla_sparse_decode",
+    "pack_gaterq_key_signs",
     "qsa_hytopk_select",
     "r4kv_sparse_block_decode",
+    "score_gaterq_key_signs",
     "score_vase_eviction",
 ]

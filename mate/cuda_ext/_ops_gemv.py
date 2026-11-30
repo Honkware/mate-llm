@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 from typing import Optional
+import math
+import struct
 
+import numpy as np
 import torch
 
 from ._build import _use_direct_ext, code_to_dtype, dtype_to_code, get_cuda_ext
@@ -1399,6 +1402,7 @@ def trellis_gemm_t2tc(
     use_nvfp4_sm120a: bool = False,
     deterministic: bool = False,
     fp4_act_mode: int = 0,
+    split_e2m1: bool = False,
 ) -> torch.Tensor:
     """Direct-to-register Trellis-to-TensorCore GEMM (IMMA.16832 / sm_120a NVFP4) for M >= 1."""
     orig_shape = x_rot_i8.shape
@@ -1409,6 +1413,8 @@ def trellis_gemm_t2tc(
     if residual is not None:
         res_2d = residual if residual.ndim == 2 else residual.reshape(-1, int(out_features))
     code = dtype_to_code(torch.float32 if out_dtype is None else out_dtype)
+    eff_use_nvfp4 = bool(use_nvfp4_sm120a or split_e2m1)
+    eff_fp4_act_mode = 3 if (split_e2m1 and int(fp4_act_mode) == 0) else int(fp4_act_mode)
     if _use_direct_ext():
         y_2d = get_cuda_ext().mate_cuda_trellis_gemm_t2tc(
             x_2d,
@@ -1425,9 +1431,9 @@ def trellis_gemm_t2tc(
             int(a0),
             int(a1),
             int(code),
-            bool(use_nvfp4_sm120a),
+            eff_use_nvfp4,
             bool(deterministic),
-            int(fp4_act_mode),
+            eff_fp4_act_mode,
         )
     else:
         y_2d = torch.ops.mate.trellis_gemm_t2tc(
@@ -1445,9 +1451,9 @@ def trellis_gemm_t2tc(
             int(a0),
             int(a1),
             int(code),
-            bool(use_nvfp4_sm120a),
+            eff_use_nvfp4,
             bool(deterministic),
-            int(fp4_act_mode),
+            eff_fp4_act_mode,
         )
     if len(orig_shape) == 2:
         return y_2d
@@ -2211,6 +2217,306 @@ def screened_head_argmax_i8(
             s = int(seq_len_opt[0].item()) + 1
             seq_len_opt[0] = int(max_seq_len) if (int(max_seq_len) > 0 and s > int(max_seq_len)) else s
     return out_tok
+
+
+# ---------------------------------------------------------------------------
+# Sprint 5 S5-M3: SplitE2M1-T2TC, CurveTQ tile_meta, XOR-Trellis 2b & U16 Refs
+# ---------------------------------------------------------------------------
+
+TILE_FLAG_CURVETQ_START = 0x1
+TILE_FLAG_XOR_TRELLIS_2B = 0x2
+XOR_TRELLIS_DEFAULT_MASKS = (0x0D6B, 0x0B5D, 0x0E97, 0x07C3)
+SPLIT_E2M1_SFA_HI = 0x38383838
+SPLIT_E2M1_SFA_LO = 0x20202020
+
+
+def ue4m3_to_f32(code: int) -> float:
+    """Bit-exact CPU parity with v3_ue4m3_to_f32 in mate_gemv_v3.cuh."""
+    s = int(code) & 0xFF
+    e = (s >> 3) & 0xF
+    m = s & 7
+    if e == 0:
+        return float(m) * (1.0 / 512.0)
+    fbits = ((e + 120) << 23) | (m << 20)
+    return float(struct.unpack("<f", struct.pack("<I", fbits))[0])
+
+
+def f32_to_e2m1_nibble(v: float) -> int:
+    """Bit-exact CPU parity with v3_f32_to_e2m1_nibble in mate_gemv_v3.cuh."""
+    sign = 8 if v < 0.0 else 0
+    a = abs(float(v))
+    mag = (
+        int(a >= 0.25)
+        + int(a >= 0.75)
+        + int(a >= 1.25)
+        + int(a >= 1.75)
+        + int(a >= 2.50)
+        + int(a >= 3.50)
+        + int(a >= 5.00)
+    )
+    return sign | mag
+
+
+def e2m1_nibble_to_f32(nib: int) -> float:
+    """Bit-exact CPU parity with v3_e2m1_nibble_to_f32 in mate_gemv_v3.cuh."""
+    n = int(nib) & 0xF
+    mag = n & 7
+    twice = (0xC8643210 >> (mag << 2)) & 0xF
+    val = float(twice) * 0.5
+    return -val if (n & 8) else val
+
+
+def split_e2m1_bake_lut(
+    state_vals: torch.Tensor | np.ndarray,
+    max_abs: float | None = None,
+) -> tuple[np.ndarray, float]:
+    """Pre-bake SplitE2M1 dual-plane LUT state_e2m1_pair[q] = a_i | (b_i << 4).
+
+    Represents each codebook entry c_i ~= (a_i + 2^-3 * b_i) * w_fp4_scale,
+    matching trellis_gemm_t2tc_nvfp4_sm120a_kernel<..., SPLIT_E2M1=true>.
+    """
+    if isinstance(state_vals, torch.Tensor):
+        vals = state_vals.detach().to(dtype=torch.float32, device="cpu").numpy().reshape(-1)
+    else:
+        vals = np.asarray(state_vals, dtype=np.float32).reshape(-1)
+    if max_abs is None:
+        m = float(np.max(np.abs(vals))) if vals.size > 0 else 1.0
+        max_abs = max(m, 1e-6)
+    else:
+        max_abs = max(float(max_abs), 1e-6)
+    inv_w_e2m1 = 6.0 / max_abs
+    w_fp4_scale = max_abs / 6.0
+    out = np.empty(vals.shape[0], dtype=np.uint8)
+    for q in range(vals.shape[0]):
+        w_scaled = float(vals[q]) * inv_w_e2m1
+        a_nib = f32_to_e2m1_nibble(w_scaled)
+        rem = (w_scaled - e2m1_nibble_to_f32(a_nib)) * 8.0
+        b_nib = f32_to_e2m1_nibble(rem)
+        out[q] = np.uint8(a_nib | (b_nib << 4))
+    return out, w_fp4_scale
+
+
+def split_e2m1_dequant_lut(
+    state_e2m1_pair: np.ndarray,
+    w_fp4_scale: float,
+    *,
+    sfa_hi_byte: int = 0x38,
+    sfa_lo_byte: int = 0x20,
+) -> np.ndarray:
+    """Reconstruct float32 state values from dual-plane SplitE2M1 LUT and UE4M3 scales."""
+    pair = np.asarray(state_e2m1_pair, dtype=np.uint8).reshape(-1)
+    s_hi = ue4m3_to_f32(sfa_hi_byte)
+    s_lo = ue4m3_to_f32(sfa_lo_byte)
+    out = np.empty(pair.shape[0], dtype=np.float32)
+    for q in range(pair.shape[0]):
+        p = int(pair[q])
+        a_val = e2m1_nibble_to_f32(p & 0xF)
+        b_val = e2m1_nibble_to_f32((p >> 4) & 0xF)
+        out[q] = np.float32((a_val * s_hi + b_val * s_lo) * float(w_fp4_scale))
+    return out
+
+
+def pack_tile_meta(scale_f32: float, start_state: int = 0, flags: int = 0) -> int:
+    """Pack 4-byte CurveTQ tile_meta: [0..15] FP16 scale | [16..27] 12b start | [28..31] flags."""
+    hbits = int(np.float16(scale_f32).view(np.uint16))
+    return (hbits & 0xFFFF) | ((int(start_state) & 0xFFF) << 16) | ((int(flags) & 0xF) << 28)
+
+
+def unpack_tile_meta(meta: int) -> tuple[float, int, int]:
+    """Unpack 4-byte CurveTQ tile_meta matching v3_unpack_tile_meta in mate_gemv_v3.cuh."""
+    m = int(meta) & 0xFFFFFFFF
+    hbits = np.uint16(m & 0xFFFF)
+    scale = float(hbits.view(np.float16))
+    start_state = (m >> 16) & 0xFFF
+    flags = (m >> 28) & 0xF
+    return scale, start_state, flags
+
+
+def xor_trellis_2b_idx(
+    q: int,
+    masks: tuple[int, int, int, int] = XOR_TRELLIS_DEFAULT_MASKS,
+    trellis_depth: int = 10,
+) -> int:
+    """4x popcount GF(2) parity index matching v3_xor_trellis_2b_idx in mate_gemv_v3.cuh."""
+    u_mask = (1 << int(trellis_depth)) - 1
+    qv = int(q) & u_mask
+    m0 = int(masks[0]) & u_mask
+    m1 = int(masks[1]) & u_mask
+    m2 = int(masks[2]) & u_mask
+    m3 = int(masks[3]) & u_mask
+    return (
+        ((qv & m0).bit_count() & 1)
+        | (((qv & m1).bit_count() & 1) << 1)
+        | (((qv & m2).bit_count() & 1) << 2)
+        | (((qv & m3).bit_count() & 1) << 3)
+    )
+
+
+def decode_tile_curvetq_xor2b_ref(
+    packed_tile_u8: np.ndarray,
+    tile_meta_u32: int,
+    bits: int,
+    trellis_depth: int,
+    *,
+    state_vals: np.ndarray | None = None,
+    palette_16: np.ndarray | None = None,
+    masks: tuple[int, int, int, int] = XOR_TRELLIS_DEFAULT_MASKS,
+) -> np.ndarray:
+    """CPU reference decoder for CurveTQ explicit start-state + XOR-Trellis 2b tiles."""
+    buf = np.ascontiguousarray(packed_tile_u8, dtype=np.uint8).reshape(-1)
+    words = buf.view(np.uint32)
+    n_words = int(words.shape[0])
+    total_bits = 256 * int(bits)
+    m_bits = int(trellis_depth) - int(bits)
+    m_mask = (1 << m_bits) - 1
+    u_mask = (1 << int(trellis_depth)) - 1
+
+    scale, start_state, flags = unpack_tile_meta(tile_meta_u32)
+    use_curvetq = (flags & TILE_FLAG_CURVETQ_START) != 0
+    use_xor2b = (flags & TILE_FLAG_XOR_TRELLIS_2B) != 0
+
+    out = np.empty(256, dtype=np.float32)
+    for t in range(256):
+        bit_pos = t * int(bits) - m_bits
+        if bit_pos < 0:
+            if use_curvetq:
+                w0 = ((start_state & m_mask) << (32 - m_bits)) & 0xFFFFFFFF
+                w1 = int(words[0])
+                b_off = (32 - m_bits) + (t * int(bits))
+                if b_off < 32:
+                    win = ((w0 >> b_off) | ((w1 << (32 - b_off)) & 0xFFFFFFFF)) & 0xFFFFFFFF
+                else:
+                    win = (w1 >> (b_off - 32)) & 0xFFFFFFFF
+                q = win & u_mask
+            else:
+                wp = bit_pos + total_bits
+                w0_i = wp >> 5
+                w1_i = (w0_i + 1) % n_words
+                b_off = wp & 31
+                w0 = int(words[w0_i])
+                w1 = int(words[w1_i])
+                win = w0 if b_off == 0 else (((w0 >> b_off) | ((w1 << (32 - b_off)) & 0xFFFFFFFF)) & 0xFFFFFFFF)
+                q = win & u_mask
+        else:
+            w0_i = bit_pos >> 5
+            w1_i = (w0_i + 1) % n_words
+            b_off = bit_pos & 31
+            w0 = int(words[w0_i])
+            w1 = int(words[w1_i])
+            win = w0 if b_off == 0 else (((w0 >> b_off) | ((w1 << (32 - b_off)) & 0xFFFFFFFF)) & 0xFFFFFFFF)
+            q = win & u_mask
+
+        if use_xor2b:
+            if palette_16 is None:
+                raise ValueError("palette_16 is required when TILE_FLAG_XOR_TRELLIS_2B is set")
+            idx = xor_trellis_2b_idx(q, masks=masks, trellis_depth=trellis_depth)
+            out[t] = np.float32(scale * float(palette_16[idx]))
+        else:
+            if state_vals is None:
+                raise ValueError("state_vals is required for standard/CurveTQ decode")
+            out[t] = np.float32(scale * float(state_vals[q]))
+    return out
+
+
+def _fwht_last_dim_cpu(x: torch.Tensor) -> torch.Tensor:
+    """Normalized Sylvester FWHT along last dimension (power of 2)."""
+    n = int(x.shape[-1])
+    y = x.to(dtype=torch.float32).clone()
+    h = 1
+    while h < n:
+        y = y.reshape(*x.shape[:-1], n // (2 * h), 2, h)
+        a = y[..., 0, :]
+        b = y[..., 1, :]
+        y = torch.stack((a + b, a - b), dim=-2).reshape(*x.shape[:-1], n)
+        h <<= 1
+    return y * (1.0 / math.sqrt(float(n)))
+
+
+def u16_fwht_quant_prologue_ref(
+    x: torch.Tensor,
+    signs_in: torch.Tensor | None = None,
+    subspace_dim: int = 128,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """CPU reference for v3_itq3s_fwht_quant_prologue<SUBSPACE_DIM>.
+
+    Returns (x_i8 [B, padded_in], x_scales [B, n_groups], x_bias [B, padded_in // 64]).
+    """
+    if subspace_dim not in (64, 128):
+        raise ValueError("subspace_dim must be 64 or 128")
+    x_2d = x.to(dtype=torch.float32)
+    if x_2d.ndim == 1:
+        x_2d = x_2d.unsqueeze(0)
+    batch_m, in_features = int(x_2d.shape[0]), int(x_2d.shape[1])
+    padded_in = ((in_features + subspace_dim - 1) // subspace_dim) * subspace_dim
+    if padded_in > in_features:
+        pad = torch.zeros((batch_m, padded_in - in_features), dtype=torch.float32, device=x_2d.device)
+        x_pad = torch.cat((x_2d, pad), dim=-1)
+    else:
+        x_pad = x_2d
+    if signs_in is not None:
+        x_pad = x_pad * signs_in.to(dtype=torch.float32, device=x_2d.device).reshape(1, padded_in)
+    n_groups = padded_in // subspace_dim
+    x_rot = _fwht_last_dim_cpu(x_pad.reshape(batch_m, n_groups, subspace_dim))
+    amax = x_rot.abs().amax(dim=-1)
+    x_scales = torch.clamp(amax / 127.0, min=1e-8)
+    inv_scale = torch.where(amax > 0.0, 127.0 / torch.clamp(amax, min=1e-30), torch.zeros_like(amax))
+    x_q = torch.clamp(torch.round(x_rot * inv_scale.unsqueeze(-1)), -127.0, 127.0).to(torch.int8)
+    x_i8 = x_q.reshape(batch_m, padded_in)
+    x_bias = (-255 * x_i8.reshape(batch_m, padded_in // 64, 64).to(torch.int32).sum(dim=-1))
+    return x_i8, x_scales, x_bias
+
+
+def u16_coda_epilogue_ref(
+    acc: torch.Tensor,
+    *,
+    svh: torch.Tensor | None = None,
+    residual: torch.Tensor | None = None,
+    rmsnorm_w: torch.Tensor | None = None,
+    rmsnorm_eps: float = 1e-6,
+    rmsnorm_offset: float = 0.0,
+) -> torch.Tensor:
+    """CPU reference for v3_coda_epilogue_store (svh * acc + residual + optional RMSNorm)."""
+    y = acc.to(dtype=torch.float32)
+    if svh is not None:
+        y = y * svh.to(dtype=torch.float32, device=y.device)
+    if residual is not None:
+        y = y + residual.to(dtype=torch.float32, device=y.device)
+    if rmsnorm_w is not None:
+        inv_rms = torch.rsqrt(y.pow(2).mean(dim=-1, keepdim=True) + float(rmsnorm_eps))
+        w = rmsnorm_w.to(dtype=torch.float32, device=y.device) + float(rmsnorm_offset)
+        y = (y * inv_rms) * w
+    return y
+
+
+def u16_fused_gemv_coda_ref(
+    x: torch.Tensor,
+    weight_rot: torch.Tensor,
+    *,
+    signs_in: torch.Tensor | None = None,
+    subspace_dim: int = 128,
+    svh: torch.Tensor | None = None,
+    residual: torch.Tensor | None = None,
+    rmsnorm_w: torch.Tensor | None = None,
+    rmsnorm_eps: float = 1e-6,
+    rmsnorm_offset: float = 0.0,
+) -> torch.Tensor:
+    """End-to-end CPU reference for U16 fused FWHT prologue + INT8 GEMV + CODA epilogue."""
+    x_i8, x_scales, _ = u16_fwht_quant_prologue_ref(x, signs_in=signs_in, subspace_dim=subspace_dim)
+    batch_m = int(x_i8.shape[0])
+    padded_in = int(x_i8.shape[1])
+    n_groups = padded_in // subspace_dim
+    x_deq = (
+        x_i8.reshape(batch_m, n_groups, subspace_dim).to(torch.float32) * x_scales.unsqueeze(-1)
+    ).reshape(batch_m, padded_in)
+    acc = x_deq @ weight_rot.to(dtype=torch.float32, device=x_deq.device).t()
+    return u16_coda_epilogue_ref(
+        acc,
+        svh=svh,
+        residual=residual,
+        rmsnorm_w=rmsnorm_w,
+        rmsnorm_eps=rmsnorm_eps,
+        rmsnorm_offset=rmsnorm_offset,
+    )
 
 
 # Direct C++-name aliases for callers matching kernel names verbatim

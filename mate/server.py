@@ -979,6 +979,179 @@ class ScheduledRequest:
         }
 
 
+@dataclass(slots=True)
+class DRYPenaltyConfig:
+    """Opt-in DRY continuation-repetition penalty (arXiv:2608.22761).
+
+    Disabled by default (multiplier=0.0) so default decoding is strictly bit-identical.
+    """
+
+    multiplier: float = 0.0
+    base: float = 1.75
+    allowed_length: int = 2
+    penalty_last_n: int = 256
+    sequence_breakers: tuple[str, ...] = ("\n", ":", '"', "*")
+    sequence_breaker_ids: tuple[int, ...] = ()
+
+
+def resolve_dry_breaker_ids(
+    tokenizer: Any,
+    sequence_breakers: Sequence[str] = ("\n", ":", '"', "*"),
+    extra_ids: Sequence[int] = (),
+) -> frozenset[int]:
+    """Resolve sequence breaker strings and explicit IDs into a frozenset of token IDs."""
+    ids_out: set[int] = {int(t) for t in extra_ids if int(t) >= 0}
+    if tokenizer is None or not sequence_breakers:
+        return frozenset(ids_out)
+
+    encode_fn = getattr(tokenizer, "encode", None)
+    if not callable(encode_fn):
+        return frozenset(ids_out)
+
+    def _enc(text: str) -> list[int]:
+        try:
+            toks = encode_fn(text, add_special_tokens=False)
+        except TypeError:
+            toks = encode_fn(text)
+        if isinstance(toks, torch.Tensor):
+            toks = toks.reshape(-1).tolist()
+        return [int(t) for t in toks]
+
+    for brk in sequence_breakers:
+        if not brk:
+            continue
+        toks = _enc(brk)
+        if len(toks) == 1 and toks[0] >= 0:
+            ids_out.add(toks[0])
+        spaced = _enc(" " + brk)
+        if len(spaced) == 1 and spaced[0] >= 0:
+            ids_out.add(spaced[0])
+    return frozenset(ids_out)
+
+
+def apply_dry_repetition_penalty(
+    logits_1d: torch.Tensor,
+    history_ids: Sequence[int],
+    config: DRYPenaltyConfig | None,
+    breaker_ids: frozenset[int] | set[int] | Sequence[int] = frozenset(),
+    *,
+    in_place: bool = False,
+) -> torch.Tensor:
+    """Apply DRY continuation-repetition penalty to 1D (or [..., V]) logits.
+
+    Strict no-op returning ``logits_1d`` unchanged when ``config is None`` or
+    ``config.multiplier <= 0.0`` or when no suffix of length >= ``allowed_length``
+    matches without crossing a sequence breaker.
+    For each continuation token ``v`` following a prior suffix match of maximal
+    length ``L >= allowed_length``, subtracts ``multiplier * base^(L - allowed_length)``.
+    """
+    if config is None or float(config.multiplier) <= 0.0:
+        return logits_1d
+
+    mult = float(config.multiplier)
+    base = float(config.base)
+    allowed_len = int(config.allowed_length)
+    last_n = int(config.penalty_last_n)
+    if not math.isfinite(mult):
+        raise ValueError(f"DRY multiplier must be finite, got {config.multiplier}")
+    if not math.isfinite(base) or base <= 0.0:
+        raise ValueError(f"DRY base must be finite and positive, got {config.base}")
+    if allowed_len < 1:
+        raise ValueError(f"DRY allowed_length must be >= 1, got {config.allowed_length}")
+
+    hist_len = len(history_ids)
+    if hist_len < allowed_len:
+        return logits_1d
+
+    if last_n > 0 and hist_len > last_n:
+        window = [int(t) for t in history_ids[-last_n:]]
+    else:
+        window = [int(t) for t in history_ids]
+
+    n = len(window)
+    if n < allowed_len:
+        return logits_1d
+
+    breakers: set[int] = {int(b) for b in breaker_ids}
+    if config.sequence_breaker_ids:
+        breakers.update(int(b) for b in config.sequence_breaker_ids)
+
+    last_tok = window[n - 1]
+    if last_tok in breakers:
+        return logits_1d
+
+    max_match_by_tok: dict[int, int] = {}
+    for i in range(n - 1):
+        if window[i] != last_tok:
+            continue
+        cont_tok = window[i + 1]
+        if cont_tok in breakers:
+            continue
+        match_len = 1
+        while i - match_len >= 0 and (n - 1) - match_len >= 0:
+            prev_tok = window[(n - 1) - match_len]
+            if prev_tok in breakers:
+                break
+            if window[i - match_len] != prev_tok:
+                break
+            match_len += 1
+        if match_len >= allowed_len:
+            prev_best = max_match_by_tok.get(cont_tok, 0)
+            if match_len > prev_best:
+                max_match_by_tok[cont_tok] = match_len
+
+    if not max_match_by_tok:
+        return logits_1d
+
+    vocab_size = int(logits_1d.shape[-1])
+    max_penalty = 1e4
+    max_exp: int | None = None
+    if base > 1.0:
+        if mult >= max_penalty:
+            max_exp = 0
+        else:
+            max_exp = int(math.log(max_penalty / mult) / math.log(base)) + 1
+
+    valid_toks: list[int] = []
+    valid_pens: list[float] = []
+    for tok, match_len in max_match_by_tok.items():
+        if 0 <= tok < vocab_size:
+            valid_toks.append(tok)
+            raw_exp = match_len - allowed_len
+            if max_exp is not None and raw_exp >= max_exp:
+                pen = max_penalty
+            else:
+                pen = min(mult * (base ** raw_exp), max_penalty)
+            valid_pens.append(pen)
+
+    if not valid_toks:
+        return logits_1d
+
+    out = logits_1d if in_place else logits_1d.clone()
+    idx_t = torch.tensor(valid_toks, dtype=torch.long, device=out.device)
+    pen_t = torch.tensor(valid_pens, dtype=torch.float32, device=out.device)
+    out[..., idx_t] = (out[..., idx_t].to(torch.float32) - pen_t).to(out.dtype)
+    return out
+
+
+def _apply_slot_logit_processors(slot: _ActiveSlot, logits_1d: torch.Tensor) -> torch.Tensor:
+    """Apply composable logit processors in strict order: overthinking -> DRY -> FSM."""
+    l_use = logits_1d
+    if slot.overthinking_logit_bias:
+        from .scale_tune import apply_overthinking_penalty
+
+        l_use = apply_overthinking_penalty(l_use, slot.overthinking_logit_bias, in_place=False)
+    if slot.dry_config is not None and float(slot.dry_config.multiplier) > 0.0:
+        history = slot.prompt_ids + slot.generated_ids
+        l_use = apply_dry_repetition_penalty(
+            l_use, history, slot.dry_config, slot.dry_breaker_ids, in_place=False
+        )
+    if slot.fsm is not None and hasattr(slot.fsm, "allowed_bitset"):
+        bitset = slot.fsm.allowed_bitset(int(l_use.shape[-1]))
+        l_use = apply_fsm_logits_mask(l_use, bitset)
+    return l_use
+
+
 @dataclass
 class _ActiveSlot:
     req_id: str
@@ -1018,6 +1191,9 @@ class _ActiveSlot:
     t_sent: float = 0.0
     draft_k_scheduled: int = 0
     last_q_probs: Any = None
+    dry_config: DRYPenaltyConfig | None = None
+    dry_breaker_ids: frozenset[int] = frozenset()
+    overthinking_logit_bias: dict[int, float] | None = None
 
 
 class ContinuousBatchScheduler:
@@ -1116,6 +1292,8 @@ class ContinuousBatchScheduler:
         session_id: str | None = None,
         req_id: str | None = None,
         fsm: Any = None,
+        dry_config: DRYPenaltyConfig | None = None,
+        overthinking_logit_bias: dict[int, float] | None = None,
     ) -> ScheduledRequest:
         rid = req_id or f"req-{uuid.uuid4().hex[:16]}"
         sid = session_id or rid
@@ -1141,6 +1319,15 @@ class ContinuousBatchScheduler:
         detok = _IncrementalDetokenizer(self.tokenizer, skip_special_tokens=True)
         eos_id = getattr(self.tokenizer, "eos_token_id", None)
         holdback = max((len(s) - 1 for s in stops), default=0)
+        dry_breakers = (
+            resolve_dry_breaker_ids(
+                self.tokenizer,
+                dry_config.sequence_breakers,
+                dry_config.sequence_breaker_ids,
+            )
+            if (dry_config is not None and float(dry_config.multiplier) > 0.0)
+            else frozenset()
+        )
 
         slot = _ActiveSlot(
             req_id=rid,
@@ -1157,6 +1344,9 @@ class ContinuousBatchScheduler:
             holdback=holdback,
             fsm=fsm,
             t_sent=time.perf_counter(),
+            dry_config=dry_config,
+            dry_breaker_ids=dry_breakers,
+            overthinking_logit_bias=overthinking_logit_bias,
         )
         self._on_slot_submitted(slot)
 
@@ -1322,10 +1512,7 @@ class ContinuousBatchScheduler:
                 self._waiting.appendleft(cand)
 
     def _sample_for_slot(self, slot: _ActiveSlot, logits_1d: torch.Tensor) -> int:
-        l_use = logits_1d
-        if slot.fsm is not None and hasattr(slot.fsm, "allowed_bitset"):
-            bitset = slot.fsm.allowed_bitset(int(l_use.shape[-1]))
-            l_use = apply_fsm_logits_mask(l_use, bitset)
+        l_use = _apply_slot_logit_processors(slot, logits_1d)
         return _sample_next_token(l_use, slot.temperature, slot.top_p)
 
     def _prefill_slot(self, slot: _ActiveSlot) -> bool:
@@ -3766,10 +3953,7 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
             slot.slot_id = -1
 
     def _sample_with_fsm(self, slot: _ActiveSlot, logits_1d: torch.Tensor) -> int:
-        l_use = logits_1d
-        if slot.fsm is not None and hasattr(slot.fsm, "allowed_bitset"):
-            bitset = slot.fsm.allowed_bitset(int(l_use.shape[-1]))
-            l_use = apply_fsm_logits_mask(l_use, bitset)
+        l_use = _apply_slot_logit_processors(slot, logits_1d)
         return _sample_next_token(l_use, slot.temperature, slot.top_p)
 
     def _build_fsm_masks_for_slot(
@@ -4751,6 +4935,8 @@ class MateEngine:
         adapter_id: str = "",
         session_id: str | None = None,
         fsm: Any = None,
+        dry_config: DRYPenaltyConfig | None = None,
+        overthinking_logit_bias: dict[int, float] | None = None,
     ) -> Iterator[StreamChunk]:
         if isinstance(stop, str):
             stop_seqs = [stop] if stop else []
@@ -5309,6 +5495,8 @@ class MateEngine:
                 provenance=prov,
                 session_id=session_id,
                 fsm=fsm,
+                dry_config=dry_config,
+                overthinking_logit_bias=overthinking_logit_bias,
             )
             completed = False
             cancelled = False
@@ -5342,6 +5530,16 @@ class MateEngine:
         kv_cache = self._make_kv_cache()
         eos_id = getattr(self.tokenizer, "eos_token_id", None)
         holdback = max((len(s) - 1 for s in stop_seqs), default=0)
+        prompt_list_direct = [int(t) for t in input_ids[0].detach().cpu().tolist()]
+        dry_breakers_direct = (
+            resolve_dry_breaker_ids(
+                self.tokenizer,
+                dry_config.sequence_breakers,
+                dry_config.sequence_breaker_ids,
+            )
+            if (dry_config is not None and float(dry_config.multiplier) > 0.0)
+            else frozenset()
+        )
 
         t0 = time.perf_counter()
         with torch.no_grad():
@@ -5363,12 +5561,30 @@ class MateEngine:
         cur_ids = input_ids
 
         for step_idx in range(max_tokens):
-            next_id = _sample_next_token(out.logits[0, -1, :], temperature, top_p)
+            l_use = out.logits[0, -1, :]
+            if overthinking_logit_bias:
+                from .scale_tune import apply_overthinking_penalty
+
+                l_use = apply_overthinking_penalty(l_use, overthinking_logit_bias, in_place=False)
+            if dry_config is not None and float(dry_config.multiplier) > 0.0:
+                l_use = apply_dry_repetition_penalty(
+                    l_use,
+                    prompt_list_direct + generated_ids,
+                    dry_config,
+                    dry_breakers_direct,
+                    in_place=False,
+                )
+            if fsm is not None and hasattr(fsm, "allowed_bitset"):
+                bitset = fsm.allowed_bitset(int(l_use.shape[-1]))
+                l_use = apply_fsm_logits_mask(l_use, bitset)
+            next_id = _sample_next_token(l_use, temperature, top_p)
             if _is_eos(next_id, eos_id):
                 finish_reason = "stop"
                 break
 
             generated_ids.append(next_id)
+            if fsm is not None and hasattr(fsm, "advance"):
+                fsm.advance(next_id)
             piece = detok.step(next_id)
             if piece:
                 pending_text += piece
@@ -5445,6 +5661,8 @@ class MateEngine:
         adapter_id: str = "",
         session_id: str | None = None,
         fsm: Any = None,
+        dry_config: DRYPenaltyConfig | None = None,
+        overthinking_logit_bias: dict[int, float] | None = None,
     ) -> dict[str, Any]:
         parts: list[str] = []
         last: StreamChunk | None = None
@@ -5458,6 +5676,8 @@ class MateEngine:
             adapter_id=adapter_id,
             session_id=session_id,
             fsm=fsm,
+            dry_config=dry_config,
+            overthinking_logit_bias=overthinking_logit_bias,
         ):
             if chunk.text:
                 parts.append(chunk.text)

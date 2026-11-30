@@ -629,6 +629,12 @@ POLYGRAPH_SLOT_MAX_TILES = 5
 POLYGRAPH_SLOT_START_POS = 6
 POLYGRAPH_SLOT_SEQ_LEN = 7
 
+OSTINATO_PLAN_SIZE = 12
+OSTINATO_SLOT_ADAPTIVE_HORIZON = 8
+OSTINATO_SLOT_PREDICTED_COLD = 9
+OSTINATO_SLOT_COLD_BUDGET = 10
+OSTINATO_SLOT_STAGING_EPOCH = 11
+
 
 def has_polygraph_ops() -> bool:
     """Return True if the compiled CUDA extension exports PolyGraph / DA-MoE ops."""
@@ -812,8 +818,114 @@ def damoe_select_switch_bucket(
     return out_bucket
 
 
+def has_ostinato_spec_ops() -> bool:
+    """Return True if the compiled CUDA extension exports Ostinato-Spec budget horizon ops."""
+    if not is_available():
+        return False
+    try:
+        ext = get_cuda_ext()
+    except Exception:
+        return False
+    return hasattr(ext, "mate_cuda_ostinato_budget_horizon")
+
+
+def ostinato_budget_horizon(
+    plan_buf: torch.Tensor,
+    router_topk_ids: torch.Tensor,
+    hot_expert_mask: torch.Tensor,
+    *,
+    max_horizon: int | None = None,
+    cold_budget: int = 0,
+    min_horizon: int = 1,
+) -> torch.Tensor:
+    """Update PolyGraph/Ostinato PlanBuffer with router-budgeted adaptive speculative horizon.
+
+    Counts unique cold experts across candidate positions ``0 .. max_horizon - 1`` where
+    ``hot_expert_mask[e] == 0``, selects the largest horizon ``h`` in ``[min_horizon, max_horizon]``
+    whose cumulative unique cold experts ``<= cold_budget``, and writes ``plan_buf[2] = h``,
+    ``plan_buf[4] = h``, plus ``plan_buf[8..11]`` when ``plan_buf.numel() >= 12``.
+    """
+    if plan_buf.dtype != torch.int32:
+        raise ValueError(f"plan_buf must have dtype int32, got {plan_buf.dtype}")
+    if plan_buf.numel() < POLYGRAPH_PLAN_SIZE:
+        raise ValueError(
+            f"plan_buf must have at least {POLYGRAPH_PLAN_SIZE} elements, got {plan_buf.numel()}"
+        )
+    if router_topk_ids.ndim != 2:
+        raise ValueError(
+            f"router_topk_ids must be 2D [num_positions, top_k], got shape {tuple(router_topk_ids.shape)}"
+        )
+    if hot_expert_mask.ndim != 1:
+        raise ValueError(
+            f"hot_expert_mask must be 1D [num_experts], got shape {tuple(hot_expert_mask.shape)}"
+        )
+
+    num_positions = int(router_topk_ids.shape[0])
+    eff_max = num_positions if max_horizon is None else min(num_positions, int(max_horizon))
+    eff_max = max(0, eff_max)
+    eff_min = max(1, int(min_horizon))
+    if eff_min > eff_max:
+        eff_min = eff_max
+    eff_budget = max(0, int(cold_budget))
+
+    if (
+        plan_buf.is_cuda
+        and router_topk_ids.is_cuda
+        and hot_expert_mask.is_cuda
+        and plan_buf.is_contiguous()
+        and _use_direct_ext()
+        and has_ostinato_spec_ops()
+    ):
+        ext = get_cuda_ext()
+        ext.mate_cuda_ostinato_budget_horizon(
+            plan_buf,
+            router_topk_ids,
+            hot_expert_mask,
+            int(eff_max),
+            int(eff_budget),
+            int(eff_min),
+        )
+        return plan_buf
+
+    topk_cpu = router_topk_ids.detach().to(device="cpu", dtype=torch.int32).tolist()
+    hot_cpu = [bool(v) for v in hot_expert_mask.detach().to(device="cpu").tolist()]
+    num_experts = len(hot_cpu)
+
+    seen_cold: set[int] = set()
+    best_h = eff_min
+    cold_at_best = 0
+    for pos in range(eff_max):
+        for eid in topk_cpu[pos]:
+            if 0 <= eid < num_experts and not hot_cpu[eid]:
+                seen_cold.add(eid)
+        h = pos + 1
+        cum_cold = len(seen_cold)
+        if h == eff_min:
+            best_h = h
+            cold_at_best = cum_cold
+        if h >= eff_min and cum_cold <= eff_budget:
+            best_h = h
+            cold_at_best = cum_cold
+
+    flat = plan_buf.view(-1)
+    flat[POLYGRAPH_SLOT_ACTIVE_TOKENS] = int(best_h)
+    flat[POLYGRAPH_SLOT_ACTIVE_TILES] = int(best_h)
+    if flat.numel() >= OSTINATO_PLAN_SIZE:
+        prev_epoch = int(flat[OSTINATO_SLOT_STAGING_EPOCH].item())
+        flat[OSTINATO_SLOT_ADAPTIVE_HORIZON] = int(best_h)
+        flat[OSTINATO_SLOT_PREDICTED_COLD] = int(cold_at_best)
+        flat[OSTINATO_SLOT_COLD_BUDGET] = int(eff_budget)
+        flat[OSTINATO_SLOT_STAGING_EPOCH] = prev_epoch + 1
+    return plan_buf
+
+
 __all__ = [
     "CppSuffixTrie",
+    "OSTINATO_PLAN_SIZE",
+    "OSTINATO_SLOT_ADAPTIVE_HORIZON",
+    "OSTINATO_SLOT_COLD_BUDGET",
+    "OSTINATO_SLOT_PREDICTED_COLD",
+    "OSTINATO_SLOT_STAGING_EPOCH",
     "POLYGRAPH_PLAN_SIZE",
     "POLYGRAPH_SLOT_ACTIVE_BATCH",
     "POLYGRAPH_SLOT_ACTIVE_TILES",
@@ -826,8 +938,10 @@ __all__ = [
     "damoe_select_switch_bucket",
     "gpu_sample_top_p_min_p",
     "has_cpp_suffix_trie",
+    "has_ostinato_spec_ops",
     "has_polygraph_ops",
     "has_spec_gpu_ops",
+    "ostinato_budget_horizon",
     "polygraph_tile_guard_copy",
     "polygraph_update_plan",
     "spec_verify_greedy",

@@ -1709,6 +1709,7 @@ int64_t MateCppSuffixTrie::size() const {
 namespace {
 
 constexpr int kPolyGraphPlanElems = 8;
+constexpr int kOstinatoPlanElems = 12;
 
 __global__ void polygraph_update_plan_kernel(
     int32_t* __restrict__ plan_buf,
@@ -1795,6 +1796,99 @@ __global__ void damoe_set_conditional_switch_kernel(
     }
 }
 #endif
+
+__global__ void ostinato_budget_horizon_kernel(
+    int32_t* __restrict__ plan_buf,
+    int32_t plan_len,
+    const int32_t* __restrict__ router_topk_ids,
+    const uint8_t* __restrict__ hot_expert_mask,
+    int32_t num_positions,
+    int32_t top_k,
+    int32_t num_experts,
+    int32_t max_horizon,
+    int32_t cold_budget,
+    int32_t min_horizon) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) {
+        return;
+    }
+
+    int32_t eff_max = (max_horizon < num_positions) ? max_horizon : num_positions;
+    if (eff_max < 0) {
+        eff_max = 0;
+    }
+    int32_t eff_min = (min_horizon < 1) ? 1 : min_horizon;
+    if (eff_min > eff_max) {
+        eff_min = eff_max;
+    }
+    const int32_t eff_budget = (cold_budget < 0) ? 0 : cold_budget;
+
+    uint64_t seen_bits[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        seen_bits[i] = 0ull;
+    }
+    int32_t overflow_ids[64];
+    int32_t overflow_n = 0;
+
+    int32_t cum_cold = 0;
+    int32_t best_h = eff_min;
+    int32_t cold_at_best = 0;
+
+    for (int32_t pos = 0; pos < eff_max; ++pos) {
+        const int32_t base = pos * top_k;
+        for (int32_t k = 0; k < top_k; ++k) {
+            const int32_t eid = router_topk_ids[base + k];
+            if (eid < 0 || eid >= num_experts) {
+                continue;
+            }
+            if (hot_expert_mask[eid] != 0u) {
+                continue;
+            }
+            bool already_seen = false;
+            if (eid < 1024) {
+                const int32_t word = eid >> 6;
+                const uint64_t bit = 1ull << (eid & 63);
+                if ((seen_bits[word] & bit) != 0ull) {
+                    already_seen = true;
+                } else {
+                    seen_bits[word] |= bit;
+                }
+            } else {
+                for (int32_t j = 0; j < overflow_n; ++j) {
+                    if (overflow_ids[j] == eid) {
+                        already_seen = true;
+                        break;
+                    }
+                }
+                if (!already_seen && overflow_n < 64) {
+                    overflow_ids[overflow_n++] = eid;
+                }
+            }
+            if (!already_seen) {
+                ++cum_cold;
+            }
+        }
+
+        const int32_t h = pos + 1;
+        if (h == eff_min) {
+            best_h = h;
+            cold_at_best = cum_cold;
+        }
+        if (h >= eff_min && cum_cold <= eff_budget) {
+            best_h = h;
+            cold_at_best = cum_cold;
+        }
+    }
+
+    plan_buf[2] = best_h;
+    plan_buf[4] = best_h;
+    if (plan_len >= kOstinatoPlanElems) {
+        plan_buf[8] = best_h;
+        plan_buf[9] = cold_at_best;
+        plan_buf[10] = eff_budget;
+        plan_buf[11] = plan_buf[11] + 1;
+    }
+}
 
 }  // namespace
 
@@ -1919,6 +2013,42 @@ void mate_cuda_damoe_select_switch_bucket(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+void mate_cuda_ostinato_budget_horizon(
+    torch::Tensor plan_buf,
+    torch::Tensor router_topk_ids,
+    torch::Tensor hot_expert_mask,
+    int64_t max_horizon,
+    int64_t cold_budget,
+    int64_t min_horizon) {
+    TORCH_CHECK(plan_buf.is_cuda() && router_topk_ids.is_cuda() && hot_expert_mask.is_cuda(),
+        "plan_buf, router_topk_ids, and hot_expert_mask must be CUDA tensors");
+    TORCH_CHECK(plan_buf.scalar_type() == torch::kInt32, "plan_buf must have int32 dtype");
+    TORCH_CHECK(plan_buf.is_contiguous(), "plan_buf must be contiguous");
+    TORCH_CHECK(
+        plan_buf.numel() >= kPolyGraphPlanElems,
+        "plan_buf must have at least 8 int32 elements");
+    TORCH_CHECK(router_topk_ids.dim() == 2, "router_topk_ids must be 2D [num_positions, top_k]");
+    TORCH_CHECK(hot_expert_mask.dim() == 1, "hot_expert_mask must be 1D [num_experts]");
+
+    auto topk_c = router_topk_ids.to(torch::kInt32).contiguous();
+    auto mask_c = hot_expert_mask.to(torch::kUInt8).contiguous();
+
+    const c10::cuda::CUDAGuard device_guard(plan_buf.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    ostinato_budget_horizon_kernel<<<1, 1, 0, stream>>>(
+        plan_buf.data_ptr<int32_t>(),
+        static_cast<int32_t>(plan_buf.numel()),
+        topk_c.data_ptr<int32_t>(),
+        mask_c.data_ptr<uint8_t>(),
+        static_cast<int32_t>(topk_c.size(0)),
+        static_cast<int32_t>(topk_c.size(1)),
+        static_cast<int32_t>(mask_c.size(0)),
+        static_cast<int32_t>(max_horizon),
+        static_cast<int32_t>(cold_budget),
+        static_cast<int32_t>(min_horizon));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 void register_spec_gpu_ops(pybind11::module_& m) {
     m.def(
         "mate_cuda_spec_verify_greedy",
@@ -1994,6 +2124,16 @@ void register_spec_gpu_ops(pybind11::module_& m) {
         pybind11::arg("active_experts"),
         pybind11::arg("total_experts"),
         pybind11::arg("out_bucket"));
+    m.def(
+        "mate_cuda_ostinato_budget_horizon",
+        &mate_cuda_ostinato_budget_horizon,
+        "Zero-host-sync GPU router-budgeted adaptive speculative horizon update in PolyGraph/Ostinato PlanBuffer",
+        pybind11::arg("plan_buf"),
+        pybind11::arg("router_topk_ids"),
+        pybind11::arg("hot_expert_mask"),
+        pybind11::arg("max_horizon"),
+        pybind11::arg("cold_budget"),
+        pybind11::arg("min_horizon") = 1);
     pybind11::class_<MateCppSuffixTrie>(m, "MateCppSuffixTrie")
         .def(pybind11::init<>())
         .def("reset", &MateCppSuffixTrie::reset)

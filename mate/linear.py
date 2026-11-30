@@ -834,3 +834,275 @@ class HRQLinear(nn.Module):
         )
 
 
+class BandedTrellisLinear(nn.Module):
+    """AlignQuant 2-band CTA-aligned mixed-precision linear layer sharing one input FWHT.
+
+    Wraps ``high_band: TrellisLinear`` and ``low_band: TrellisLinear`` over contiguous
+    permuted output row bands that share a single ``signs_in`` rotation vector. During
+    inference, the input signed FWHT runs once per forward pass and feeds both bands
+    via ``forward_from_rotated``. Because both child bands are standard ``TrellisLinear``
+    modules, ``tune_quantized_scales`` automatically discovers and tunes both bands.
+    """
+
+    def __init__(
+        self,
+        high_band: TrellisLinear | None,
+        low_band: TrellisLinear | None,
+        perm: torch.Tensor,
+        inv_perm: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ):
+        super().__init__()
+        if high_band is None and low_band is None:
+            raise ValueError("At least one of high_band or low_band must be non-None")
+
+        ref_band = high_band if high_band is not None else low_band
+        assert ref_band is not None
+
+        if high_band is not None and low_band is not None:
+            if high_band.in_features != low_band.in_features:
+                raise ValueError(
+                    f"high_band.in_features ({high_band.in_features}) != "
+                    f"low_band.in_features ({low_band.in_features})"
+                )
+            if high_band.padded_in != low_band.padded_in:
+                raise ValueError(
+                    f"high_band.padded_in ({high_band.padded_in}) != "
+                    f"low_band.padded_in ({low_band.padded_in})"
+                )
+            if high_band.subspace_dim != low_band.subspace_dim:
+                raise ValueError(
+                    f"high_band.subspace_dim ({high_band.subspace_dim}) != "
+                    f"low_band.subspace_dim ({low_band.subspace_dim})"
+                )
+            if not torch.equal(high_band.signs_in, low_band.signs_in):
+                raise ValueError("high_band and low_band must share identical signs_in")
+
+        out_features = (
+            (high_band.out_features if high_band is not None else 0)
+            + (low_band.out_features if low_band is not None else 0)
+        )
+        if perm.ndim != 1 or int(perm.numel()) != out_features:
+            raise ValueError(
+                f"perm must have shape ({out_features},), got {tuple(perm.shape)}"
+            )
+        if inv_perm.ndim != 1 or int(inv_perm.numel()) != out_features:
+            raise ValueError(
+                f"inv_perm must have shape ({out_features},), got {tuple(inv_perm.shape)}"
+            )
+
+        self.out_features = out_features
+        self.in_features = ref_band.in_features
+        self.padded_in = ref_band.padded_in
+        self.subspace_dim = ref_band.subspace_dim
+        self.high_bits = high_band.bits if high_band is not None else 0
+        self.low_bits = low_band.bits if low_band is not None else 0
+
+        self.high_band = high_band
+        self.low_band = low_band
+
+        dev = ref_band.packed.device
+        self.register_buffer("signs_in", ref_band.signs_in.detach().clone().contiguous())
+        self.register_buffer(
+            "perm", perm.detach().to(device=dev, dtype=torch.long).contiguous()
+        )
+        self.register_buffer(
+            "inv_perm", inv_perm.detach().to(device=dev, dtype=torch.long).contiguous()
+        )
+        self._is_identity_perm: bool = bool(
+            torch.equal(self.inv_perm.detach().cpu(), torch.arange(out_features, dtype=torch.long))
+        )
+
+        if bias is not None:
+            if bias.ndim != 1 or int(bias.numel()) != out_features:
+                raise ValueError(
+                    f"bias must have shape ({out_features},), got {tuple(bias.shape)}"
+                )
+            self.bias = nn.Parameter(
+                bias.detach().to(device=dev).clone(), requires_grad=False
+            )
+        else:
+            self.register_parameter("bias", None)
+
+    @classmethod
+    def from_linear(
+        cls,
+        linear: nn.Linear,
+        plan,
+        *,
+        trellis_depth: int = 12,
+        mode: str = "mse",
+        hessian: torch.Tensor | None = None,
+        beam_width: int = 0,
+        seed: int = 0,
+        role: str = "dense",
+        compute_mode: str = "fp32",
+        svh: torch.Tensor | None = None,
+        subspace_dim: int | None = None,
+    ) -> BandedTrellisLinear:
+        """Quantize ``linear`` into 2 CTA-aligned bands specified by a ``RowBlockBitPlan``."""
+        if int(plan.out_features) != int(linear.out_features):
+            raise ValueError(
+                f"plan.out_features ({plan.out_features}) != linear.out_features ({linear.out_features})"
+            )
+
+        w = linear.weight.data
+        high_idx = plan.high_row_indices.to(device=w.device, dtype=torch.long)
+        low_idx = plan.low_row_indices.to(device=w.device, dtype=torch.long)
+
+        high_band: TrellisLinear | None = None
+        low_band: TrellisLinear | None = None
+        shared_signs: torch.Tensor | None = None
+        eff_subspace_dim = subspace_dim
+
+        if high_idx.numel() > 0:
+            w_high = w.index_select(0, high_idx).contiguous()
+            svh_high = svh.index_select(0, high_idx.to(device=svh.device)) if svh is not None else None
+            qm_high = quantize_matrix(
+                w_high,
+                bits=int(plan.high_bits),
+                trellis_depth=trellis_depth,
+                mode=mode,
+                hessian=hessian,
+                beam_width=beam_width,
+                seed=seed,
+                role=role,
+                subspace_dim=eff_subspace_dim,
+                svh=svh_high,
+            )
+            shared_signs = qm_high.signs_in
+            eff_subspace_dim = qm_high.subspace_dim
+            high_band = TrellisLinear(
+                qm_high,
+                bias=None,
+                compute_mode=compute_mode,
+                svh=qm_high.svh if qm_high.svh is not None else svh_high,
+            )
+
+        if low_idx.numel() > 0:
+            w_low = w.index_select(0, low_idx).contiguous()
+            svh_low = svh.index_select(0, low_idx.to(device=svh.device)) if svh is not None else None
+            qm_low = quantize_matrix(
+                w_low,
+                bits=int(plan.low_bits),
+                trellis_depth=trellis_depth,
+                mode=mode,
+                hessian=hessian,
+                beam_width=beam_width,
+                seed=seed,
+                role=role,
+                subspace_dim=eff_subspace_dim,
+                signs_in=shared_signs,
+                svh=svh_low,
+            )
+            low_band = TrellisLinear(
+                qm_low,
+                bias=None,
+                compute_mode=compute_mode,
+                svh=qm_low.svh if qm_low.svh is not None else svh_low,
+            )
+
+        return cls(
+            high_band=high_band,
+            low_band=low_band,
+            perm=plan.perm,
+            inv_perm=plan.inv_perm,
+            bias=linear.bias,
+        )
+
+    def _rotate_input(self, x: torch.Tensor) -> torch.Tensor:
+        orig_shape = x.shape
+        x2d = as_f32_contiguous(x.reshape(-1, self.in_features))
+        if self.padded_in > self.in_features:
+            x_in = F.pad(x2d, (0, self.padded_in - self.in_features)).contiguous()
+        else:
+            x_in = x2d
+
+        if (
+            x.device.type == "cuda"
+            and x_in.shape[0] <= 16
+            and self.subspace_dim in (64, 128)
+            and cuda_ext.is_available()
+        ):
+            x_rot2d = cuda_ext.signed_fwht(x_in, self.signs_in, self.subspace_dim, False)
+        else:
+            x_rot2d = _fwht_torch_subspace(
+                x_in, self.signs_in, self.subspace_dim, inverse=False
+            )
+        return x_rot2d.reshape(*orig_shape[:-1], self.padded_in)
+
+    def forward_from_rotated(
+        self,
+        x_rot: torch.Tensor,
+        out_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        """Execute both bands from a single pre-rotated activation tensor."""
+        parts: list[torch.Tensor] = []
+        if self.high_band is not None:
+            parts.append(self.high_band.forward_from_rotated(x_rot, out_dtype=out_dtype))
+        if self.low_band is not None:
+            parts.append(self.low_band.forward_from_rotated(x_rot, out_dtype=out_dtype))
+        out = parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1)
+        if not self._is_identity_perm:
+            out = out.index_select(-1, self.inv_perm)
+        if self.bias is not None:
+            out = out + self.bias.to(out.dtype)
+        return out
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        can_share_fwht = (
+            not torch.is_grad_enabled()
+            and (self.high_band is None or hasattr(self.high_band, "forward_from_rotated"))
+            and (self.low_band is None or hasattr(self.low_band, "forward_from_rotated"))
+        )
+        if can_share_fwht:
+            x_rot = self._rotate_input(x)
+            return self.forward_from_rotated(x_rot, out_dtype=x.dtype)
+
+        parts: list[torch.Tensor] = []
+        if self.high_band is not None:
+            parts.append(self.high_band(x))
+        if self.low_band is not None:
+            parts.append(self.low_band(x))
+        out = parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1)
+        if not self._is_identity_perm:
+            out = out.index_select(-1, self.inv_perm)
+        if self.bias is not None:
+            out = out + self.bias.to(out.dtype)
+        return out
+
+    def dequantize(self) -> torch.Tensor:
+        parts: list[torch.Tensor] = []
+        if self.high_band is not None:
+            parts.append(self.high_band.dequantize())
+        if self.low_band is not None:
+            parts.append(self.low_band.dequantize())
+        w = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+        if not self._is_identity_perm:
+            w = w.index_select(0, self.inv_perm.to(device=w.device))
+        return w
+
+    def weight_bytes(self) -> int:
+        total = 0
+        active_bands = 0
+        if self.high_band is not None:
+            total += self.high_band.weight_bytes()
+            active_bands += 1
+        if self.low_band is not None:
+            total += self.low_band.weight_bytes()
+            active_bands += 1
+        if active_bands == 2:
+            total -= int(self.signs_in.numel())
+        return total
+
+    def extra_repr(self) -> str:
+        n_high = self.high_band.out_features if self.high_band is not None else 0
+        n_low = self.low_band.out_features if self.low_band is not None else 0
+        return (
+            f"in_features={self.in_features}, out_features={self.out_features}, "
+            f"high_rows={n_high}@{self.high_bits}b, low_rows={n_low}@{self.low_bits}b, "
+            f"bias={self.bias is not None}"
+        )
+
+
+

@@ -630,6 +630,53 @@ def _fake_r4kv_multiq_tree_verify(
     return torch.empty(q_in.shape, dtype=torch.float32, device=q_in.device)
 
 
+@torch.library.custom_op("mate::r4kv_tensorspec_verify", mutates_args=())
+def _op_r4kv_tensorspec_verify(
+    q_in: torch.Tensor,
+    k_packed: torch.Tensor,
+    k_scales: torch.Tensor,
+    v_packed: torch.Tensor,
+    v_scales: torch.Tensor,
+    prefix_len: torch.Tensor,
+    k_bits: int,
+    v_bits: int,
+    attn_scale: float,
+    q_is_rotated: bool,
+    tree_mask: Optional[torch.Tensor],
+    k_tree: Optional[torch.Tensor],
+    v_tree: Optional[torch.Tensor],
+    block_table: Optional[torch.Tensor],
+    page_size: int,
+) -> torch.Tensor:
+    ext = get_cuda_ext()
+    return ext.mate_cuda_r4kv_tensorspec_verify(
+        q_in, k_packed, k_scales, v_packed, v_scales, prefix_len,
+        int(k_bits), int(v_bits), float(attn_scale), bool(q_is_rotated),
+        tree_mask, k_tree, v_tree, block_table, int(page_size),
+    )
+
+
+@_op_r4kv_tensorspec_verify.register_fake
+def _fake_r4kv_tensorspec_verify(
+    q_in: torch.Tensor,
+    k_packed: torch.Tensor,
+    k_scales: torch.Tensor,
+    v_packed: torch.Tensor,
+    v_scales: torch.Tensor,
+    prefix_len: torch.Tensor,
+    k_bits: int,
+    v_bits: int,
+    attn_scale: float,
+    q_is_rotated: bool,
+    tree_mask: Optional[torch.Tensor],
+    k_tree: Optional[torch.Tensor],
+    v_tree: Optional[torch.Tensor],
+    block_table: Optional[torch.Tensor],
+    page_size: int,
+) -> torch.Tensor:
+    return torch.empty(q_in.shape, dtype=torch.float32, device=q_in.device)
+
+
 @torch.library.custom_op("mate::r4kv_inkling_decode_attn", mutates_args=())
 def _op_r4kv_inkling_decode_attn(
     q_in: torch.Tensor,
@@ -1797,6 +1844,191 @@ def _r4kv_multiq_tree_verify_ref(
     return out
 
 
+_R4_TENSORSPEC_LOG2E: float = 1.44269504088896340736
+_R4_TENSORSPEC_VSKIP_LOG2: float = -16.591  # -11.5 * log2(e), matches R4_VSKIP_LOG2 in mate_r4kv.cu
+
+
+def _r4kv_tensorspec_verify_ref(
+    q_in: torch.Tensor,
+    k_packed: torch.Tensor,
+    k_scales: torch.Tensor,
+    v_packed: torch.Tensor,
+    v_scales: torch.Tensor,
+    prefix_len: torch.Tensor,
+    k_bits: int,
+    v_bits: int,
+    attn_scale: float,
+    q_is_rotated: bool = True,
+    tree_mask: torch.Tensor | None = None,
+    k_tree: torch.Tensor | None = None,
+    v_tree: torch.Tensor | None = None,
+    block_table: torch.Tensor | None = None,
+    page_size: int = 16,
+    *,
+    enable_block_blasst: bool = True,
+    vskip_log2: float = _R4_TENSORSPEC_VSKIP_LOG2,
+    return_stats: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, dict[str, int]]:
+    """Exact CPU reference for R4-TensorSpec verify with 16-token Block-BLASST V-tile skipping."""
+    b_sz, n_q_heads, m_tok, dim = q_in.shape
+    n_kv_heads = int(k_packed.shape[1])
+    gqa_ratio = n_q_heads // n_kv_heads
+    qf = q_in.to(torch.float32)
+    if q_is_rotated:
+        qf = _r4_fwht_ref(qf, dim)
+
+    pref_flat = prefix_len.reshape(-1)
+    out = torch.zeros((b_sz, n_q_heads, m_tok, dim), dtype=torch.float32, device=q_in.device)
+    total_tiles = 0
+    skipped_tiles = 0
+    scale_log2 = float(attn_scale) * _R4_TENSORSPEC_LOG2E
+
+    for b in range(b_sz):
+        p_idx = b if (pref_flat.numel() >= b_sz and b_sz > 1) else 0
+        pref_len = int(pref_flat[p_idx].item())
+        if block_table is not None:
+            max_logical = int(block_table.shape[1]) * int(page_size)
+            pref_len = max(0, min(pref_len, max_logical))
+            bt_row = block_table[b]
+            k_pref = _r4_gather_paged_ref(
+                k_packed, k_scales, bt_row, 0, pref_len, int(page_size), int(k_bits), dim
+            )
+            v_pref = _r4_gather_paged_ref(
+                v_packed, v_scales, bt_row, 0, pref_len, int(page_size), int(v_bits), dim
+            )
+            if k_tree is not None and v_tree is not None:
+                kt = k_tree[b].to(torch.float32)
+                vt = v_tree[b].to(torch.float32)
+                if int(kt.shape[-1]) < dim:
+                    kt = F.pad(kt, (0, dim - int(kt.shape[-1])))
+                    vt = F.pad(vt, (0, dim - int(vt.shape[-1])))
+            else:
+                kt = _r4_gather_paged_ref(
+                    k_packed, k_scales, bt_row, pref_len, pref_len + m_tok, int(page_size), int(k_bits), dim
+                )
+                vt = _r4_gather_paged_ref(
+                    v_packed, v_scales, bt_row, pref_len, pref_len + m_tok, int(page_size), int(v_bits), dim
+                )
+        else:
+            max_seq = int(k_packed.shape[2])
+            pref_len = max(0, min(pref_len, max_seq))
+            if pref_len > 0:
+                k_pref = _r4_unpack_tokens_ref(
+                    k_packed[b, :, :pref_len, :], k_scales[b, :, :pref_len, :], int(k_bits), dim
+                )
+                v_pref = _r4_unpack_tokens_ref(
+                    v_packed[b, :, :pref_len, :], v_scales[b, :, :pref_len, :], int(v_bits), dim
+                )
+            else:
+                k_pref = torch.empty((n_kv_heads, 0, dim), dtype=torch.float32, device=q_in.device)
+                v_pref = torch.empty((n_kv_heads, 0, dim), dtype=torch.float32, device=q_in.device)
+            if k_tree is not None and v_tree is not None:
+                kt = k_tree[b].to(torch.float32)
+                vt = v_tree[b].to(torch.float32)
+                if int(kt.shape[-1]) < dim:
+                    kt = F.pad(kt, (0, dim - int(kt.shape[-1])))
+                    vt = F.pad(vt, (0, dim - int(vt.shape[-1])))
+            else:
+                kt = _r4_unpack_tokens_ref(
+                    k_packed[b, :, pref_len : pref_len + m_tok, :],
+                    k_scales[b, :, pref_len : pref_len + m_tok, :],
+                    int(k_bits),
+                    dim,
+                )
+                vt = _r4_unpack_tokens_ref(
+                    v_packed[b, :, pref_len : pref_len + m_tok, :],
+                    v_scales[b, :, pref_len : pref_len + m_tok, :],
+                    int(v_bits),
+                    dim,
+                )
+
+        if tree_mask is not None:
+            m_row = tree_mask[b] if (tree_mask.dim() == 2 and tree_mask.size(0) == b_sz) else tree_mask.reshape(-1)
+            m_vals = [int(m_row[p].item()) & 0xFFFFFFFF for p in range(m_tok)]
+        else:
+            m_vals = [(1 << (p + 1)) - 1 for p in range(m_tok)]
+        tree_mask_bool = torch.zeros((m_tok, m_tok), dtype=torch.bool, device=q_in.device)
+        for p in range(m_tok):
+            bits_p = m_vals[p]
+            for j in range(m_tok):
+                if (bits_p >> j) & 1:
+                    tree_mask_bool[p, j] = True
+
+        # Process each KV head with packed (gqa_ratio * m_tok) rows in 16-row MMA groups.
+        for kvh in range(n_kv_heads):
+            q_grp = qf[b, kvh * gqa_ratio : (kvh + 1) * gqa_ratio].reshape(gqa_ratio * m_tok, dim)
+            n_total_rows = int(q_grp.shape[0])
+            row_m = torch.full((n_total_rows,), float("-inf"), dtype=torch.float32, device=q_in.device)
+            row_l = torch.zeros((n_total_rows,), dtype=torch.float32, device=q_in.device)
+            row_o = torch.zeros((n_total_rows, dim), dtype=torch.float32, device=q_in.device)
+
+            # Prefix 16-token KV tiles with warp-uniform Block-BLASST across 16-row MMA tiles.
+            for r0 in range(0, n_total_rows, 16):
+                r1 = min(n_total_rows, r0 + 16)
+                q_tile = q_grp[r0:r1]
+                m_cur = row_m[r0:r1]
+                l_cur = row_l[r0:r1]
+                o_cur = row_o[r0:r1]
+
+                for t0 in range(0, pref_len, 16):
+                    t1 = min(pref_len, t0 + 16)
+                    total_tiles += 1
+                    k_tile = k_pref[kvh, t0:t1, :]  # [tv, D]
+                    scores_log2 = torch.matmul(q_tile, k_tile.transpose(0, 1)) * scale_log2  # [nr, tv]
+                    tile_max = scores_log2.max(dim=-1).values
+
+                    if enable_block_blasst:
+                        lane_active = (l_cur <= 0.0) | ((tile_max - m_cur) > float(vskip_log2))
+                        if not bool(lane_active.any().item()):
+                            skipped_tiles += 1
+                            continue
+
+                    m_new = torch.maximum(m_cur, tile_max)
+                    alpha = torch.where(l_cur > 0.0, torch.exp2(m_cur - m_new), torch.zeros_like(m_new))
+                    probs = torch.exp2(torch.clamp(scores_log2 - m_new.unsqueeze(-1), min=-24.0))
+                    v_tile = v_pref[kvh, t0:t1, :]  # [tv, D]
+                    o_cur = o_cur * alpha.unsqueeze(-1) + torch.matmul(probs, v_tile)
+                    l_cur = l_cur * alpha + probs.sum(dim=-1)
+                    m_cur = m_new
+
+                # Candidate tree tokens for this 16-row group.
+                if m_tok > 0:
+                    k_cand = kt[kvh]  # [m_tok, D]
+                    v_cand = vt[kvh]  # [m_tok, D]
+                    tree_scores = torch.matmul(q_tile, k_cand.transpose(0, 1)) * scale_log2  # [nr, m_tok]
+                    m_indices = torch.arange(r0, r1, device=q_in.device) % m_tok
+                    cand_mask = tree_mask_bool[m_indices]  # [nr, m_tok]
+                    tree_scores = tree_scores.masked_fill(~cand_mask, float("-inf"))
+                    has_cand = cand_mask.any(dim=-1)
+                    cand_max = torch.where(has_cand, tree_scores.max(dim=-1).values, m_cur)
+                    m_new = torch.maximum(m_cur, cand_max)
+                    alpha = torch.where(l_cur > 0.0, torch.exp2(m_cur - m_new), torch.zeros_like(m_new))
+                    probs = torch.where(
+                        cand_mask,
+                        torch.exp2(torch.clamp(tree_scores - m_new.unsqueeze(-1), min=-126.0)),
+                        torch.zeros_like(tree_scores),
+                    )
+                    o_cur = o_cur * alpha.unsqueeze(-1) + torch.matmul(probs, v_cand)
+                    l_cur = l_cur * alpha + probs.sum(dim=-1)
+                    m_cur = m_new
+
+                row_m[r0:r1] = m_cur
+                row_l[r0:r1] = l_cur
+                row_o[r0:r1] = o_cur
+
+            inv_l = torch.where(row_l > 0.0, 1.0 / row_l, torch.zeros_like(row_l))
+            o_norm = (row_o * inv_l.unsqueeze(-1)).reshape(gqa_ratio, m_tok, dim)
+            out[b, kvh * gqa_ratio : (kvh + 1) * gqa_ratio] = o_norm
+
+    if return_stats:
+        return out, {
+            "total_tiles": int(total_tiles),
+            "skipped_tiles": int(skipped_tiles),
+            "skip_ratio": float(skipped_tiles) / float(max(1, total_tiles)),
+        }
+    return out
+
+
 def _r4kv_inkling_decode_attn_ref(
     q_in: torch.Tensor,
     k_cache: torch.Tensor,
@@ -2079,6 +2311,58 @@ def r4kv_multiq_tree_verify(
         int(k_bits), int(v_bits), float(attn_scale), bool(q_is_rotated),
         tree_mask, k_tree, v_tree, block_table, int(page_size),
         partial_out, partial_m, partial_l, int(prefix_len_hint), int(max_splits),
+    )
+
+
+def r4kv_tensorspec_verify(
+    q_in: torch.Tensor,
+    k_packed: torch.Tensor,
+    k_scales: torch.Tensor,
+    v_packed: torch.Tensor,
+    v_scales: torch.Tensor,
+    prefix_len: torch.Tensor | int,
+    k_bits: int,
+    v_bits: int,
+    attn_scale: float,
+    q_is_rotated: bool = True,
+    tree_mask: torch.Tensor | None = None,
+    k_tree: torch.Tensor | None = None,
+    v_tree: torch.Tensor | None = None,
+    block_table: torch.Tensor | None = None,
+    page_size: int = 16,
+) -> torch.Tensor:
+    """R4-TensorSpec fused GQA x SpecTree m16n8k16 MMA verify with warp-uniform Block-BLASST."""
+    if isinstance(prefix_len, torch.Tensor):
+        pref_t = prefix_len
+    else:
+        pref_t = torch.tensor([int(prefix_len)], dtype=torch.int64, device=q_in.device)
+    if not (q_in.is_cuda and _cuda_ext_available()):
+        out = _r4kv_tensorspec_verify_ref(
+            q_in, k_packed, k_scales, v_packed, v_scales, pref_t,
+            int(k_bits), int(v_bits), float(attn_scale), bool(q_is_rotated),
+            tree_mask=tree_mask, k_tree=k_tree, v_tree=v_tree,
+            block_table=block_table, page_size=int(page_size),
+        )
+        assert isinstance(out, torch.Tensor)
+        return out
+    if _use_direct_ext():
+        ext = get_cuda_ext()
+        if hasattr(ext, "mate_cuda_r4kv_tensorspec_verify"):
+            return ext.mate_cuda_r4kv_tensorspec_verify(
+                q_in, k_packed, k_scales, v_packed, v_scales, pref_t,
+                int(k_bits), int(v_bits), float(attn_scale), bool(q_is_rotated),
+                tree_mask, k_tree, v_tree, block_table, int(page_size),
+            )
+        return ext.mate_cuda_r4kv_multiq_tree_verify(
+            q_in, k_packed, k_scales, v_packed, v_scales, pref_t,
+            int(k_bits), int(v_bits), float(attn_scale), bool(q_is_rotated),
+            tree_mask, k_tree, v_tree, block_table, int(page_size),
+            None, None, None, -1, 32,
+        )
+    return torch.ops.mate.r4kv_tensorspec_verify(
+        q_in, k_packed, k_scales, v_packed, v_scales, pref_t,
+        int(k_bits), int(v_bits), float(attn_scale), bool(q_is_rotated),
+        tree_mask, k_tree, v_tree, block_table, int(page_size),
     )
 
 

@@ -1027,6 +1027,69 @@ class Inkling2ExactModel(nn.Module):
         return _softcap(logits, self.cfg.final_logit_softcapping)
 
 
+def _validate_loopcd_config(
+    loopcd_mode: str,
+    loopcd_alpha: float,
+    loopcd_early_pass: int,
+    loopcd_plausibility_beta: float,
+    loop_num_passes: int,
+) -> tuple[str, float, int, float]:
+    """Validate opt-in LoopCD (arXiv:2610.02185) parameters."""
+    mode = str(loopcd_mode).strip().lower()
+    if mode not in ("none", "hidden", "logits"):
+        raise ValueError(f"loopcd_mode must be 'none', 'hidden', or 'logits', got {loopcd_mode!r}")
+    alpha = float(loopcd_alpha)
+    early_pass = int(loopcd_early_pass)
+    beta = float(loopcd_plausibility_beta)
+    if beta < 0.0 or beta > 1.0:
+        raise ValueError(f"loopcd_plausibility_beta must be in [0.0, 1.0], got {beta}")
+    if mode != "none":
+        max_early = max(0, int(loop_num_passes) - 2)
+        if early_pass < 0 or early_pass > max_early:
+            raise ValueError(
+                f"loopcd_early_pass must be in [0, {max_early}] for loop_num_passes={loop_num_passes}, "
+                f"got {early_pass}"
+            )
+    return mode, alpha, early_pass, beta
+
+
+def apply_loopcd_hidden(
+    h_final: torch.Tensor,
+    h_early: torch.Tensor,
+    alpha: float = 0.25,
+) -> torch.Tensor:
+    """Apply LoopCD-Hidden contrastive steering: h_final + alpha * (h_final - h_early)."""
+    a = float(alpha)
+    if a == 0.0:
+        return h_final
+    hf = h_final.float()
+    he = h_early.float()
+    return (hf + a * (hf - he)).to(dtype=h_final.dtype)
+
+
+def apply_loopcd_logits(
+    logits_final: torch.Tensor,
+    logits_early: torch.Tensor,
+    alpha: float = 0.25,
+    plausibility_beta: float = 0.1,
+) -> torch.Tensor:
+    """Apply LoopCD-Logits contrastive decoding with adaptive plausibility threshold."""
+    a = float(alpha)
+    if a == 0.0:
+        return logits_final
+    lf = logits_final.float()
+    le = logits_early.float()
+    contrast = lf + a * (lf - le)
+    beta = float(plausibility_beta)
+    if beta > 0.0:
+        beta = min(1.0, beta)
+        probs = torch.softmax(lf, dim=-1)
+        thresh = beta * probs.max(dim=-1, keepdim=True).values
+        plausible = probs >= thresh
+        contrast = torch.where(plausible, contrast, torch.full_like(contrast, float("-inf")))
+    return contrast.to(dtype=logits_final.dtype)
+
+
 class Inkling2ExactRunner:
     """Exact prefill/decode/verify/crop runner for Inkling2ExactModel."""
 
@@ -1039,6 +1102,10 @@ class Inkling2ExactRunner:
         dtype: torch.dtype = torch.bfloat16,
         conv_history_cap: int = 64,
         loop_quant_scales: LoopQuantScaleTable | None = None,
+        loopcd_mode: str = "none",
+        loopcd_alpha: float = 0.25,
+        loopcd_early_pass: int = 0,
+        loopcd_plausibility_beta: float = 0.1,
     ) -> None:
         self.model = model
         self.cfg = model.cfg
@@ -1047,6 +1114,18 @@ class Inkling2ExactRunner:
         self.max_seq_len = int(max_seq_len)
         self.loop_quant_scales: LoopQuantScaleTable | None = (
             loop_quant_scales.to(self.device) if loop_quant_scales is not None else None
+        )
+        (
+            self.loopcd_mode,
+            self.loopcd_alpha,
+            self.loopcd_early_pass,
+            self.loopcd_plausibility_beta,
+        ) = _validate_loopcd_config(
+            loopcd_mode,
+            loopcd_alpha,
+            loopcd_early_pass,
+            loopcd_plausibility_beta,
+            self.cfg.loop_num_passes,
         )
         self._seq_len = 0
         self._tap_indices: tuple[int, ...] = ()
@@ -1163,6 +1242,10 @@ class Inkling2ExactRunner:
         num_pre_loop_blocks = int(pre_loop_blocks.shape[-2])
 
         # Pass 0 over loop layers (loop_start .. loop_end - 1)
+        early_hidden: torch.Tensor | None = None
+        early_blocks: torch.Tensor | None = None
+        want_loopcd = self.loopcd_mode != "none"
+
         for lid in range(loop_start, loop_end):
             lyr = m.layers[lid]
             ls = self.loop_quant_scales.get_layer(lid) if self.loop_quant_scales is not None else None
@@ -1184,6 +1267,10 @@ class Inkling2ExactRunner:
             if visit_idx in tap_set:
                 taps_out[visit_idx] = hidden.detach()
             visit_idx += 1
+
+        if want_loopcd and self.loopcd_early_pass == 0:
+            early_hidden = hidden
+            early_blocks = block_states
 
         # Passes 1 .. loop_num_passes - 1 restart from pre-loop state with cross-pass messages
         for _loop_idx in range(1, cfg.loop_num_passes):
@@ -1216,6 +1303,9 @@ class Inkling2ExactRunner:
                 if visit_idx in tap_set:
                     taps_out[visit_idx] = hidden.detach()
                 visit_idx += 1
+            if want_loopcd and _loop_idx == self.loopcd_early_pass:
+                early_hidden = hidden
+                early_blocks = block_states
 
         # Post-loop layers (loop_end .. num_hidden_layers - 1)
         for lid in range(loop_end, cfg.num_hidden_layers):
@@ -1240,6 +1330,30 @@ class Inkling2ExactRunner:
         h_final = _block_attn_res(m.final_res_query, block_states, hidden, eps=eps)[0]
         h_norm = _weighted_rms_norm(h_final, m.final_norm_w, eps).to(self.dtype)
         h_norm = self._norm(h_norm)
+
+        if want_loopcd and early_hidden is not None and early_blocks is not None:
+            h_early_res = _block_attn_res(m.final_res_query, early_blocks, early_hidden, eps=eps)[0]
+            h_early_norm = _weighted_rms_norm(h_early_res, m.final_norm_w, eps).to(self.dtype)
+            h_early_norm = self._norm(h_early_norm)
+            if self.loopcd_mode == "hidden":
+                h_norm = apply_loopcd_hidden(h_norm, h_early_norm, alpha=self.loopcd_alpha)
+                if capture_hidden:
+                    self._last_hidden_tap = h_norm.detach()
+                    self._last_layer_taps = taps_out if taps_out else None
+                if update_cache:
+                    self._seq_len = start_pos + int(token_ids.shape[1])
+                return m.project_logits(h_norm)
+            if capture_hidden:
+                self._last_hidden_tap = h_norm.detach()
+                self._last_layer_taps = taps_out if taps_out else None
+            if update_cache:
+                self._seq_len = start_pos + int(token_ids.shape[1])
+            return apply_loopcd_logits(
+                m.project_logits(h_norm),
+                m.project_logits(h_early_norm),
+                alpha=self.loopcd_alpha,
+                plausibility_beta=self.loopcd_plausibility_beta,
+            )
 
         if capture_hidden:
             self._last_hidden_tap = h_norm.detach()
@@ -1861,6 +1975,10 @@ class Inkling2FusedRunner:
         loop_quant_scales: LoopQuantScaleTable | None = None,
         loop_vq_subvec_dim: int = 16,
         loop_vq_codebook_bits: int = 8,
+        loopcd_mode: str = "none",
+        loopcd_alpha: float = 0.25,
+        loopcd_early_pass: int = 0,
+        loopcd_plausibility_beta: float = 0.1,
     ) -> None:
         from .cuda_ext._ops_inkling import (
             KV_MODE_FP8_E4M3,
@@ -1884,6 +2002,18 @@ class Inkling2FusedRunner:
         )
         self.loop_vq_subvec_dim = int(loop_vq_subvec_dim)
         self.loop_vq_codebook_bits = int(loop_vq_codebook_bits)
+        (
+            self.loopcd_mode,
+            self.loopcd_alpha,
+            self.loopcd_early_pass,
+            self.loopcd_plausibility_beta,
+        ) = _validate_loopcd_config(
+            loopcd_mode,
+            loopcd_alpha,
+            loopcd_early_pass,
+            loopcd_plausibility_beta,
+            self.cfg.loop_num_passes,
+        )
         self.conv_cap = max(int(conv_history_cap), self.cfg.conv_kernel_size + 8)
         full_ring_cap = int(self.cfg.sliding_window_size) + max(8, int(sliding_ring_pad))
         self._sliding_uses_ring = self.max_seq_len > int(self.cfg.sliding_window_size)
@@ -3033,6 +3163,11 @@ class Inkling2FusedRunner:
         pre_loop_n_blocks = n_blocks
         pre_loop_blocks = block_states[:, :pre_loop_n_blocks, :].clone()
 
+        early_hidden: torch.Tensor | None = None
+        early_blocks: torch.Tensor | None = None
+        early_n_blocks: int = 0
+        want_loopcd = self.loopcd_mode != "none"
+
         for lid in range(cfg.loop_start, cfg.loop_end):
             hidden, n_blocks = self._run_visit_fused(
                 visit_idx,
@@ -3055,6 +3190,11 @@ class Inkling2FusedRunner:
             if visit_idx in tap_pos_map and taps_out_buf is not None:
                 taps_out_buf[:, tap_pos_map[visit_idx], :].copy_(hidden)
             visit_idx += 1
+
+        if want_loopcd and self.loopcd_early_pass == 0:
+            early_hidden = hidden.clone()
+            early_blocks = block_states[:, :n_blocks, :].clone()
+            early_n_blocks = n_blocks
 
         for loop_iter in range(1, cfg.loop_num_passes):
             prev_blocks = block_states[:, pre_loop_n_blocks + 1 : n_blocks, :].clone()
@@ -3087,6 +3227,10 @@ class Inkling2FusedRunner:
                 if visit_idx in tap_pos_map and taps_out_buf is not None:
                     taps_out_buf[:, tap_pos_map[visit_idx], :].copy_(hidden)
                 visit_idx += 1
+            if want_loopcd and loop_iter == self.loopcd_early_pass:
+                early_hidden = hidden.clone()
+                early_blocks = block_states[:, :n_blocks, :].clone()
+                early_n_blocks = n_blocks
 
         for lid in range(cfg.loop_end, cfg.num_hidden_layers):
             hidden, n_blocks = self._run_visit_fused(
@@ -3121,33 +3265,61 @@ class Inkling2FusedRunner:
             out_dtype=self.dtype,
         )
         h_norm = self._norm(h_norm)
+
+        h_early_norm: torch.Tensor | None = None
+        if want_loopcd and early_hidden is not None and early_blocks is not None:
+            h_early_norm, _, _, _ = inkling_pre_attn_fused(
+                early_hidden,
+                early_blocks,
+                n_blocks=early_n_blocks,
+                attn_res_query=m_mod.final_res_query,
+                q_norm_w=m_mod.final_norm_w,
+                is_sliding=True,
+                rms_norm_eps=cfg.rms_norm_eps,
+                out_dtype=self.dtype,
+            )
+            h_early_norm = self._norm(h_early_norm)
+            if self.loopcd_mode == "hidden":
+                h_norm = apply_loopcd_hidden(h_norm, h_early_norm, alpha=self.loopcd_alpha)
+
         last_visit_idx = cfg.total_visits - 1
         if last_visit_idx in tap_pos_map and taps_out_buf is not None:
             taps_out_buf[:, tap_pos_map[last_visit_idx], :].copy_(h_norm)
+
+        def _project_fused_lm(h_in: torch.Tensor) -> torch.Tensor:
+            if self._lm_head_fp8_w_pad is not None and self._lm_head_fp8_scale_pad is not None:
+                logits_raw = inkling_fp8_gemv_fused(h_in, self._lm_head_fp8_w_pad, self._lm_head_fp8_scale_pad)
+                eff_vocab = min(self._lm_head_vocab_n, int(cfg.unpadded_vocab_size))
+                if int(logits_raw.shape[-1]) > eff_vocab:
+                    logits_raw = logits_raw[..., :eff_vocab]
+                if raw_logits:
+                    return logits_raw.contiguous()
+                return _softcap(logits_raw.float(), cfg.final_logit_softcapping)
+            if self._lm_head_bf16_w is not None:
+                logits_raw = inkling_bf16_gemv_fused(h_in, self._lm_head_bf16_w)
+                if int(logits_raw.shape[-1]) > cfg.unpadded_vocab_size:
+                    logits_raw = logits_raw[..., : cfg.unpadded_vocab_size]
+                if raw_logits:
+                    return logits_raw.contiguous()
+                return _softcap(logits_raw.float(), cfg.final_logit_softcapping)
+            return m_mod.project_logits(h_in)
 
         if skip_lm_head:
             logits = torch.empty((0, int(cfg.unpadded_vocab_size)), device=self.device, dtype=torch.float32)
         else:
             h_lm = h_norm.index_select(0, lm_head_rows) if lm_head_rows is not None else h_norm
-            if self._lm_head_fp8_w_pad is not None and self._lm_head_fp8_scale_pad is not None:
-                logits_raw = inkling_fp8_gemv_fused(h_lm, self._lm_head_fp8_w_pad, self._lm_head_fp8_scale_pad)
-                eff_vocab = min(self._lm_head_vocab_n, int(cfg.unpadded_vocab_size))
-                if int(logits_raw.shape[-1]) > eff_vocab:
-                    logits_raw = logits_raw[..., :eff_vocab]
-                if raw_logits:
-                    logits = logits_raw.contiguous()
-                else:
-                    logits = _softcap(logits_raw.float(), cfg.final_logit_softcapping)
-            elif self._lm_head_bf16_w is not None:
-                logits_raw = inkling_bf16_gemv_fused(h_lm, self._lm_head_bf16_w)
-                if int(logits_raw.shape[-1]) > cfg.unpadded_vocab_size:
-                    logits_raw = logits_raw[..., : cfg.unpadded_vocab_size]
-                if raw_logits:
-                    logits = logits_raw.contiguous()
-                else:
-                    logits = _softcap(logits_raw.float(), cfg.final_logit_softcapping)
-            else:
-                logits = m_mod.project_logits(h_lm)
+            logits = _project_fused_lm(h_lm)
+            if want_loopcd and self.loopcd_mode == "logits" and h_early_norm is not None:
+                h_early_lm = (
+                    h_early_norm.index_select(0, lm_head_rows) if lm_head_rows is not None else h_early_norm
+                )
+                logits_early = _project_fused_lm(h_early_lm)
+                logits = apply_loopcd_logits(
+                    logits,
+                    logits_early,
+                    alpha=self.loopcd_alpha,
+                    plausibility_beta=self.loopcd_plausibility_beta,
+                )
 
         return logits, (h_norm if capture_hidden else None), taps_out_buf
 

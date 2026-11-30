@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import inspect
+import math
 from pathlib import Path
 import time
 from typing import Any, Callable, Iterable, Sequence
@@ -335,6 +336,153 @@ def _collect_output_grad_cov(
         name: (s / float(max(1, grad_counts.get(name, 1)))).cpu()
         for name, s in grad_sums.items()
     }
+
+
+def collect_yaqa_kl_hessians(
+    model: nn.Module,
+    calibration_batches: Iterable[Any],
+    target_names: set[str],
+    *,
+    top_k_logits: int = 64,
+    fastkron_rank: int = 0,
+    block_size: int = 128,
+    n_probes: int = 1,
+    seed: int = 0,
+) -> dict[str, dict[str, torch.Tensor]]:
+    """Collect YAQA full-model KL-divergence Fisher output Hessians with FastKron O(m+n) sketches.
+
+    Uses unbiased softmax-Fisher Hutchinson probes g ~ N(0, diag(p) - p p^T) on top-k logits
+    (avoiding ground-truth label bias) and stores per-layer PSD sketches in O(m * B) block-diagonal
+    form (fastkron_rank == 0) or O(m * r) low-rank factor form (fastkron_rank > 0).
+    """
+    diag_sums: dict[str, torch.Tensor] = {}
+    block_sums: dict[str, torch.Tensor] = {}
+    lr_sums: dict[str, torch.Tensor] = {}
+    counts: dict[str, int] = {}
+    handles: list[Any] = []
+    use_low_rank = int(fastkron_rank) > 0
+    blk_sz_cfg = max(1, int(block_size))
+    rank_cfg = max(1, int(fastkron_rank)) if use_low_rank else 0
+    gen_cpu = torch.Generator(device="cpu")
+    gen_cpu.manual_seed(int(seed))
+
+    def make_bwd_hook(name: str):
+        def _hook(_mod: nn.Module, _grad_in: Any, grad_out: tuple[Any, ...]) -> None:
+            if not grad_out or not isinstance(grad_out[0], torch.Tensor):
+                return
+            g = grad_out[0].detach()
+            if g.ndim < 2:
+                return
+            g2d = g.reshape(-1, g.shape[-1]).to(dtype=torch.float32)
+            n_tok, out_dim = int(g2d.shape[0]), int(g2d.shape[1])
+            sq = (g2d * g2d).sum(dim=0)
+            if name not in diag_sums:
+                diag_sums[name] = sq
+                counts[name] = n_tok
+            else:
+                diag_sums[name].add_(sq)
+                counts[name] += n_tok
+
+            if use_low_rank:
+                r = min(rank_cfg, out_dim)
+                # Rademacher projection R in {-1/sqrt(r), +1/sqrt(r)} satisfies E[R R^T] = I.
+                r_mat = (
+                    torch.randint(0, 2, (n_tok, r), generator=gen_cpu, dtype=torch.int8)
+                    .to(device=g2d.device, dtype=torch.float32)
+                    .mul_(2.0)
+                    .sub_(1.0)
+                    .mul_(1.0 / math.sqrt(float(r)))
+                )
+                proj = g2d.T @ r_mat  # [out_dim, r]
+                if name not in lr_sums:
+                    lr_sums[name] = proj
+                else:
+                    lr_sums[name].add_(proj)
+            else:
+                b = min(blk_sz_cfg, out_dim)
+                n_blk = (out_dim + b - 1) // b
+                padded_dim = n_blk * b
+                if padded_dim > out_dim:
+                    g_pad = torch.cat(
+                        [g2d, torch.zeros((n_tok, padded_dim - out_dim), dtype=torch.float32, device=g2d.device)],
+                        dim=1,
+                    )
+                else:
+                    g_pad = g2d
+                g_blk = g_pad.view(n_tok, n_blk, b)
+                blk_gram = torch.einsum("nbi,nbj->bij", g_blk, g_blk)
+                if name not in block_sums:
+                    block_sums[name] = blk_gram
+                else:
+                    block_sums[name].add_(blk_gram)
+
+        return _hook
+
+    saved_req_grad: list[tuple[nn.Parameter, bool]] = []
+    for p in model.parameters():
+        saved_req_grad.append((p, p.requires_grad))
+        p.requires_grad_(False)
+
+    for name, mod in model.named_modules():
+        if name in target_names and isinstance(mod, nn.Linear):
+            mod.weight.requires_grad_(True)
+            handles.append(mod.register_full_backward_hook(make_bwd_hook(name)))
+
+    model_dev = next(model.parameters()).device if any(True for _ in model.parameters()) else torch.device("cpu")
+    was_training = model.training
+    model.eval()
+    probes = max(1, int(n_probes))
+    try:
+        for batch in calibration_batches:
+            b_dev = _move_nested(batch, model_dev)
+            for _ in range(probes):
+                model.zero_grad(set_to_none=True)
+                if isinstance(b_dev, dict):
+                    out = model(**b_dev)
+                else:
+                    out = model(b_dev)
+                logits = out.logits if hasattr(out, "logits") else (out[0] if isinstance(out, tuple) else out)
+                if not isinstance(logits, torch.Tensor) or not logits.requires_grad:
+                    continue
+                logits2d = logits.reshape(-1, logits.shape[-1]).float()
+                vocab = int(logits2d.shape[-1])
+                if top_k_logits > 0 and top_k_logits < vocab:
+                    probe_logits, _ = torch.topk(logits2d, k=int(top_k_logits), dim=-1)
+                else:
+                    probe_logits = logits2d
+                probs = torch.softmax(probe_logits.detach(), dim=-1)
+                z = (
+                    torch.randint(0, 2, probe_logits.shape, generator=gen_cpu, dtype=torch.int8)
+                    .to(device=probs.device, dtype=torch.float32)
+                    .mul_(2.0)
+                    .sub_(1.0)
+                )
+                v = torch.sqrt(probs.clamp_min(0.0)) * z
+                g_kl = v - probs * v.sum(dim=-1, keepdim=True)
+                loss = (probe_logits * g_kl.detach()).sum()
+                loss.backward()
+                del out, logits, logits2d, probe_logits, probs, z, v, g_kl, loss
+    finally:
+        model.zero_grad(set_to_none=True)
+        for h in handles:
+            h.remove()
+        for p, rg in saved_req_grad:
+            p.requires_grad_(rg)
+        model.train(was_training)
+
+    result: dict[str, dict[str, torch.Tensor]] = {}
+    for name, d_sum in diag_sums.items():
+        denom = float(max(1, counts.get(name, 1)))
+        entry: dict[str, torch.Tensor] = {
+            "diag": (d_sum / denom).cpu().clamp_min(0.0),
+        }
+        if use_low_rank and name in lr_sums:
+            entry["low_rank"] = (lr_sums[name] / math.sqrt(denom)).cpu()
+        elif name in block_sums:
+            blk = (block_sums[name] / denom).cpu()
+            entry["blocks"] = 0.5 * (blk + blk.transpose(-1, -2))
+        result[name] = entry
+    return result
 
 
 def _materialize_hessian(chunks: list[torch.Tensor], device: torch.device) -> torch.Tensor:
@@ -786,6 +934,8 @@ def quantize_model(
     kronq_h_out: bool = False,
     jarq_iters: int = 1,
     g2ptq_alpha: float = 0.0,
+    yaqa_kl_hessian: bool = False,
+    yaqa_fastkron_rank: int = 0,
 ) -> QuantReport:
     """Replace eligible nn.Linear layers in-place using CPTC-TQIR, HRQ, or INT8.
 
@@ -839,7 +989,7 @@ def quantize_model(
 
     need_batch_list = (
         calibration_batches is not None
-        and (lm_head_mode == "banded" or sequential or gptaq)
+        and (lm_head_mode == "banded" or sequential or gptaq or yaqa_kl_hessian)
     )
     cal_batches = list(calibration_batches) if need_batch_list else calibration_batches
     use_sequential = bool(sequential or gptaq) and cal_batches is not None and len(targets) > 0
@@ -878,7 +1028,31 @@ def quantize_model(
             )
 
     h_out_diags: dict[str, torch.Tensor] = {}
-    if kronq_h_out and cal_batches is not None and targets:
+    yaqa_h_g: dict[str, torch.Tensor] = {}
+    if yaqa_kl_hessian and cal_batches is not None and targets:
+        t_hg0 = time.perf_counter()
+        hg_batches = cal_batches[:8] if (isinstance(cal_batches, list) and len(cal_batches) > 8) else cal_batches
+        yaqa_map = collect_yaqa_kl_hessians(
+            model,
+            hg_batches,
+            {n for n, _ in targets},
+            fastkron_rank=yaqa_fastkron_rank,
+            block_size=subspace_dim if subspace_dim is not None else 128,
+            seed=seed,
+        )
+        for k_name, entry in yaqa_map.items():
+            h_out_diags[k_name] = entry["diag"]
+            if "blocks" in entry:
+                yaqa_h_g[k_name] = entry["blocks"]
+            else:
+                yaqa_h_g[k_name] = entry["diag"]
+        if verbose:
+            print(
+                f"  collected YAQA KL-Hessians + FastKron sketches for {len(h_out_diags)} layers "
+                f"in {time.perf_counter() - t_hg0:.1f}s",
+                flush=True,
+            )
+    elif kronq_h_out and cal_batches is not None and targets:
         t_hg0 = time.perf_counter()
         hg_batches = cal_batches[:8] if (isinstance(cal_batches, list) and len(cal_batches) > 8) else cal_batches
         h_out_diags = _collect_output_grad_cov(model, hg_batches, {n for n, _ in targets})
@@ -1041,6 +1215,7 @@ def quantize_model(
                     jarq_iters=jarq_iters,
                     grad_w=grad_w,
                     tr_alpha=g2ptq_alpha if g2ptq_alpha > 0.0 else 0.25,
+                    h_g=yaqa_h_g.get(name),
                 )
             else:
                 repl = _quantize_trellis_with_optional_gptaq(

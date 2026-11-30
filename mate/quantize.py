@@ -22,12 +22,81 @@ from ._hadamard import (
     _signed_fwht_np,
     _signed_fwht_torch,
 )
-from .cptc import CPTCCodebook, decode_state_table, is_ih4_dp4a_lut, make_codebook
+from .cptc import (
+    CPTCCodebook,
+    decode_state_table,
+    decode_xor_trellis_2b_state_table,
+    extract_xor_trellis_2b_masks,
+    is_ih4_dp4a_lut,
+    is_xor_trellis_2b_codebook,
+    make_codebook,
+    make_xor_trellis_2b_codebook,
+)
 
 SUBSPACE_DIM = 128
 TILE_LEN = 256  # Always 256 weights per CPTC tile: 2x128 for B=128, 4x64 for B=64.
+MATE_TILE_FLAG_CURVETQ_START = 0x1
+MATE_TILE_FLAG_XOR_TRELLIS_2B = 0x2
 _TILE_POOL: ThreadPoolExecutor | None = None
 _TILE_POOL_WORKERS = 0
+
+
+def pack_tile_meta(
+    scales: float | np.ndarray | torch.Tensor,
+    start_states: int | np.ndarray | torch.Tensor = 0,
+    flags: int | np.ndarray | torch.Tensor = 0,
+) -> int | np.ndarray:
+    """Pack per-tile FP16 scale (bits 0..15), 12b start_state (16..27), and 4b flags (28..31) into uint32."""
+    is_scalar = (
+        isinstance(scales, (int, float, np.floating, np.integer))
+        and isinstance(start_states, (int, np.integer))
+        and isinstance(flags, (int, np.integer))
+    )
+    if isinstance(scales, torch.Tensor):
+        sc_np = scales.detach().cpu().numpy()
+    else:
+        sc_np = np.asarray(scales)
+    if isinstance(start_states, torch.Tensor):
+        st_np = start_states.detach().cpu().numpy()
+    else:
+        st_np = np.asarray(start_states)
+    if isinstance(flags, torch.Tensor):
+        fl_np = flags.detach().cpu().numpy()
+    else:
+        fl_np = np.asarray(flags)
+
+    sc_f16 = np.ascontiguousarray(sc_np, dtype=np.float16)
+    sc_u16 = sc_f16.view(np.uint16).astype(np.uint32)
+    st_u32 = (np.asarray(st_np, dtype=np.uint32) & np.uint32(0xFFF)) << np.uint32(16)
+    fl_u32 = (np.asarray(fl_np, dtype=np.uint32) & np.uint32(0xF)) << np.uint32(28)
+    packed = (sc_u16 | st_u32 | fl_u32).astype(np.uint32)
+    if is_scalar:
+        return int(packed.item())
+    return np.ascontiguousarray(packed, dtype=np.uint32)
+
+
+def unpack_tile_meta(
+    tile_meta: int | np.ndarray | torch.Tensor,
+) -> tuple[float | np.ndarray, int | np.ndarray, int | np.ndarray]:
+    """Unpack uint32/int32 tile_meta into (scales_f32, start_states_u32, flags_u32)."""
+    if isinstance(tile_meta, (int, np.integer)):
+        val = int(tile_meta) & 0xFFFFFFFF
+        hbits = np.uint16(val & 0xFFFF)
+        scale_f32 = float(np.array([hbits], dtype=np.uint16).view(np.float16)[0])
+        start_s = (val >> 16) & 0xFFF
+        fl = (val >> 28) & 0xF
+        return scale_f32, start_s, fl
+
+    if isinstance(tile_meta, torch.Tensor):
+        raw = tile_meta.detach().cpu().numpy()
+    else:
+        raw = np.asarray(tile_meta)
+    u32 = np.ascontiguousarray(raw).view(np.uint32)
+    hbits = np.ascontiguousarray((u32 & np.uint32(0xFFFF)).astype(np.uint16))
+    scales_f32 = hbits.view(np.float16).astype(np.float32)
+    start_states = ((u32 >> np.uint32(16)) & np.uint32(0xFFF)).astype(np.uint32)
+    flags = ((u32 >> np.uint32(28)) & np.uint32(0xF)).astype(np.uint32)
+    return scales_f32, start_states, flags
 
 
 def _num_encode_workers() -> int:
@@ -71,13 +140,19 @@ class CPTCTQIRCodec:
         beam_width: int = 0,
         quantize_lut_to_i8: bool = False,
         poly_alu: bool = False,
+        xor_trellis_2b: bool = False,
     ):
-        self.codebook: CPTCCodebook = make_codebook(
-            bits=bits,
-            trellis_depth=trellis_depth,
-            quantize_lut_to_i8=quantize_lut_to_i8,
-            poly_alu=poly_alu,
-        )
+        if xor_trellis_2b:
+            if int(bits) != 2:
+                raise ValueError(f"xor_trellis_2b requires bits=2, got bits={bits}")
+            self.codebook = make_xor_trellis_2b_codebook(trellis_depth=trellis_depth)
+        else:
+            self.codebook = make_codebook(
+                bits=bits,
+                trellis_depth=trellis_depth,
+                quantize_lut_to_i8=quantize_lut_to_i8,
+                poly_alu=poly_alu,
+            )
         self.beam_width = beam_width
         self._gpu_sv_cache: dict[str, torch.Tensor] = {}
         self._gpu_cfg_cache: dict[str, torch.Tensor] = {}
@@ -220,6 +295,12 @@ class CPTCTQIRCodec:
             except Exception:
                 pass
 
+        if is_xor_trellis_2b_codebook(self.codebook):
+            ones = np.ones((TILE_LEN,), dtype=np.float32)
+            return diagonal_curvature_viterbi_encode(
+                w, ones, self.codebook, scale_iters=2, init_scale_grid=(0.92, 0.96, 1.0, 1.04, 1.08)
+            )
+
         bpt = (TILE_LEN * self.codebook.bits) // 8
         packed = np.zeros((num_tiles, bpt), dtype=np.uint8)
         scales = np.zeros((num_tiles,), dtype=np.float32)
@@ -264,6 +345,11 @@ class CPTCTQIRCodec:
     def decode_tiles(self, packed: np.ndarray, scales: np.ndarray) -> np.ndarray:
         p = np.ascontiguousarray(packed, dtype=np.uint8)
         sc = np.ascontiguousarray(scales, dtype=np.float32)
+        if is_xor_trellis_2b_codebook(self.codebook):
+            sv = decode_state_table(self.codebook)
+            return _decode_tiles_state_table_np(
+                p, sc, sv, self.codebook.bits, self.codebook.trellis_depth
+            )
         if is_ih4_dp4a_lut(self.codebook.lut_f32):
             return _decode_tiles_ih4_np(
                 p, sc, self.codebook.bits, self.codebook.trellis_depth,
@@ -330,6 +416,7 @@ def _get_cached_cptc_codec(
     beam_width: int = 0,
     quantize_lut_to_i8: bool = False,
     poly_alu: bool = False,
+    xor_trellis_2b: bool = False,
 ) -> CPTCTQIRCodec:
     """Return a shared CPTCTQIRCodec instance to preserve _gpu_sv_cache across calls."""
     return CPTCTQIRCodec(
@@ -338,6 +425,105 @@ def _get_cached_cptc_codec(
         beam_width=int(beam_width),
         quantize_lut_to_i8=bool(quantize_lut_to_i8),
         poly_alu=bool(poly_alu),
+        xor_trellis_2b=bool(xor_trellis_2b),
+    )
+
+
+def _decode_tiles_state_table_np(
+    packed: np.ndarray,
+    scales: np.ndarray,
+    state_vals: np.ndarray,
+    bits: int,
+    trellis_depth: int,
+    *,
+    start_states: np.ndarray | None = None,
+) -> np.ndarray:
+    """Vectorized NumPy tile decoder using a precomputed 2^L state_vals table.
+
+    When start_states is None, uses circular tail-biting bit extraction.
+    When start_states is provided (shape [n_tiles], uint32), uses CurveTQ linear
+    non-wrapping extraction where bit positions < 0 read from start_states.
+    """
+    p = np.ascontiguousarray(packed, dtype=np.uint8)
+    sc = np.ascontiguousarray(scales, dtype=np.float32)
+    sv = np.ascontiguousarray(state_vals, dtype=np.float32)
+    n_tiles = p.shape[0]
+    if n_tiles == 0:
+        return np.zeros((0, TILE_LEN), dtype=np.float32)
+
+    total_bits = TILE_LEN * bits
+    m_bits = trellis_depth - bits
+    mask = np.uint32((1 << trellis_depth) - 1)
+
+    if start_states is None:
+        ext = np.concatenate([p, p[:, :3]], axis=1).astype(np.uint32)
+        bit_starts = (np.arange(TILE_LEN, dtype=np.int64) * bits - m_bits) % total_bits
+        byte_idx = bit_starts >> 3
+        bit_off = (bit_starts & 7).astype(np.uint32)
+        q = (
+            (
+                ext[:, byte_idx]
+                | (ext[:, byte_idx + 1] << np.uint32(8))
+                | (ext[:, byte_idx + 2] << np.uint32(16))
+            )
+            >> bit_off
+        ) & mask
+    else:
+        st = np.ascontiguousarray(start_states, dtype=np.uint32).reshape(n_tiles)
+        m_mask = np.uint32((1 << m_bits) - 1) if m_bits > 0 else np.uint32(0)
+        st = st & m_mask
+        # Pad 3 zero bytes at the tail so 24-bit reads never go out of bounds.
+        ext = np.concatenate([p, np.zeros((n_tiles, 3), dtype=np.uint8)], axis=1).astype(np.uint32)
+        q = np.empty((n_tiles, TILE_LEN), dtype=np.uint32)
+        t_idx = np.arange(TILE_LEN, dtype=np.int64)
+        bit_pos = t_idx * bits - m_bits
+        neg_mask = bit_pos < 0
+        pos_cols = t_idx[~neg_mask]
+        if pos_cols.size > 0:
+            bp_pos = bit_pos[pos_cols]
+            bi = bp_pos >> 3
+            bo = (bp_pos & 7).astype(np.uint32)
+            q[:, pos_cols] = (
+                (
+                    ext[:, bi]
+                    | (ext[:, bi + 1] << np.uint32(8))
+                    | (ext[:, bi + 2] << np.uint32(16))
+                )
+                >> bo
+            ) & mask
+        for col in t_idx[neg_mask]:
+            pre_bits = int(-bit_pos[col])
+            rem_bits = trellis_depth - pre_bits
+            lo = (st >> np.uint32(m_bits - pre_bits)) & np.uint32((1 << pre_bits) - 1)
+            hi = (
+                ext[:, 0]
+                | (ext[:, 1] << np.uint32(8))
+                | (ext[:, 2] << np.uint32(16))
+            ) & np.uint32((1 << rem_bits) - 1)
+            q[:, int(col)] = (lo | (hi << np.uint32(pre_bits))) & mask
+
+    return (sv[q] * sc[:, None]).astype(np.float32)
+
+
+def decode_tiles_curvetq_np(
+    packed: np.ndarray,
+    tile_meta: np.ndarray | torch.Tensor,
+    codebook: CPTCCodebook,
+) -> np.ndarray:
+    """Decode CurveTQ tiles using packed 4-byte tile_meta (FP16 scale | 12b start_state | 4b flags)."""
+    scales_f32, start_states, flags = unpack_tile_meta(tile_meta)
+    assert isinstance(scales_f32, np.ndarray)
+    assert isinstance(start_states, np.ndarray)
+    assert isinstance(flags, np.ndarray)
+    sv = decode_state_table(codebook)
+    use_linear = bool(np.any((flags & np.uint32(MATE_TILE_FLAG_CURVETQ_START)) != 0))
+    return _decode_tiles_state_table_np(
+        packed,
+        scales_f32,
+        sv,
+        codebook.bits,
+        codebook.trellis_depth,
+        start_states=start_states if use_linear else None,
     )
 
 
@@ -391,7 +577,8 @@ class QuantizedMatrix:
     role: str = "dense"
     codec: str = CPTCTQIRCodec.name
     subspace_dim: int = SUBSPACE_DIM
-    svh: torch.Tensor | None = None  # optional float32, shape [out_features]
+    svh: torch.Tensor | None = None        # optional float32, shape [out_features]
+    tile_meta: torch.Tensor | None = None  # optional int32 (bit-reinterpreted uint32), shape [n_tiles]
 
     @property
     def compressed_bytes(self) -> int:
@@ -1371,6 +1558,674 @@ def schur_replay_block_scales(
     return np.ascontiguousarray(opt, dtype=np.float32)
 
 
+def _viterbi_curvetq_1pass_traceback(
+    w_norm: np.ndarray,
+    dc: np.ndarray,
+    prev_table: np.ndarray,
+    sv_table: np.ndarray,
+    state_vals: np.ndarray,
+    bits: int,
+    m_bits: int,
+    surv_mask: int,
+    bp: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Single-pass unconstrained CurveTQ Viterbi + traceback returning (syms, u_path, start_states)."""
+    bsz = w_norm.shape[0]
+    n_surv = sv_table.shape[0]
+    batch_arange = np.arange(bsz, dtype=np.int32)
+    costs = np.zeros((bsz, n_surv), dtype=np.float32)
+    for t in range(TILE_LEN):
+        diff = w_norm[:, t : t + 1, None] - sv_table[None, :, :]
+        branch = dc[:, t : t + 1, None] * (diff * diff)
+        cand = costs[:, prev_table] + branch
+        best_d = np.argmin(cand, axis=2)
+        bp[t] = best_d.astype(np.uint8)
+        costs = np.take_along_axis(cand, best_d[:, :, None], axis=2).squeeze(2)
+
+    syms = np.empty((bsz, TILE_LEN), dtype=np.uint8)
+    u_path = np.empty((bsz, TILE_LEN), dtype=np.float32)
+    cur_s = np.argmin(costs, axis=1).astype(np.int32)
+    for t in range(TILE_LEN - 1, -1, -1):
+        d_t = bp[t, batch_arange, cur_s].astype(np.int32)
+        q_t = (cur_s << bits) | d_t
+        syms[:, t] = (q_t >> m_bits).astype(np.uint8)
+        u_path[:, t] = state_vals[q_t]
+        cur_s = q_t & surv_mask
+    return syms, u_path, cur_s.astype(np.uint32)
+
+
+def curvetq_viterbi_encode(
+    tiles: np.ndarray,
+    codebook: CPTCCodebook,
+    *,
+    col_weights: np.ndarray | None = None,
+    h_out: np.ndarray | None = None,
+    scale_iters: int = 2,
+    subspace_dim: int = SUBSPACE_DIM,
+    tile_chunk: int = 128,
+    init_scale_grid: tuple[float, ...] = (0.92, 0.96, 1.0, 1.04, 1.08),
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Single-pass unconstrained CurveTQ Viterbi encoder emitting packed bits, scales, and uint32 tile_meta."""
+    w = np.ascontiguousarray(tiles, dtype=np.float32)
+    if w.ndim != 2 or w.shape[1] != TILE_LEN:
+        raise ValueError(f"expected tiles shape [N, {TILE_LEN}], got {w.shape}")
+    if subspace_dim not in (64, 128):
+        raise ValueError(f"subspace_dim must be 64 or 128, got {subspace_dim}")
+
+    n_tiles = w.shape[0]
+    tile_rows = TILE_LEN // subspace_dim
+    bits = int(codebook.bits)
+    depth = int(codebook.trellis_depth)
+    m_bits = depth - bits
+    if m_bits > 12:
+        raise ValueError(f"CurveTQ explicit start_state supports m_bits <= 12, got {m_bits}")
+    n_surv = 1 << m_bits
+    n_sym = 1 << bits
+    surv_mask = n_surv - 1
+    bpt = (TILE_LEN * bits) // 8
+
+    if n_tiles == 0:
+        return (
+            np.zeros((0, bpt), dtype=np.uint8),
+            np.zeros((0,), dtype=np.float32),
+            np.zeros((0,), dtype=np.uint32),
+        )
+
+    if col_weights is None:
+        cw_mat = np.ones((n_tiles, TILE_LEN), dtype=np.float32)
+    else:
+        cw = np.asarray(col_weights, dtype=np.float32)
+        if cw.ndim == 1 and cw.shape[0] == subspace_dim:
+            cw_mat = np.broadcast_to(np.tile(cw, tile_rows)[None, :], (n_tiles, TILE_LEN))
+        elif cw.ndim == 1 and cw.shape[0] == TILE_LEN:
+            cw_mat = np.broadcast_to(cw[None, :], (n_tiles, TILE_LEN))
+        elif cw.shape == (n_tiles, TILE_LEN):
+            cw_mat = cw
+        else:
+            raise ValueError(f"col_weights shape {cw.shape} incompatible with tiles {w.shape}")
+
+    row_w_all = _resolve_tile_row_weights(h_out, n_tiles, tile_rows)
+    if row_w_all is not None:
+        cw_mat = cw_mat * np.repeat(row_w_all, subspace_dim, axis=1)
+
+    cw_pos = np.maximum(cw_mat, np.float32(1e-12))
+    cw_norm = (cw_pos / np.maximum(np.mean(cw_pos, axis=1, keepdims=True), np.float32(1e-12))).astype(
+        np.float32
+    )
+
+    state_vals = decode_state_table(codebook).astype(np.float32, copy=False)
+    next_s_idx = np.arange(n_surv, dtype=np.int32)[:, None]
+    d_idx = np.arange(n_sym, dtype=np.int32)[None, :]
+    q_table = (next_s_idx << bits) | d_idx
+    prev_table = q_table & surv_mask
+    sv_table = state_vals[q_table]
+
+    packed_out = np.empty((n_tiles, bpt), dtype=np.uint8)
+    scales_out = np.empty((n_tiles,), dtype=np.float32)
+    starts_out = np.empty((n_tiles,), dtype=np.uint32)
+    n_iters = max(1, int(scale_iters))
+    grid_mults = tuple(float(m) for m in init_scale_grid) if len(init_scale_grid) > 0 else (1.0,)
+
+    for lo in range(0, n_tiles, tile_chunk):
+        hi = min(n_tiles, lo + tile_chunk)
+        bsz = hi - lo
+        wc = w[lo:hi]
+        dc = cw_norm[lo:hi]
+
+        rms = np.sqrt(
+            np.sum(dc * wc * wc, axis=1) / np.maximum(np.sum(dc, axis=1), np.float32(1e-12))
+        ).astype(np.float32)
+        rms = np.where(rms > np.float32(1e-8), rms, np.float32(1.0))
+
+        if len(grid_mults) > 1:
+            best_init_cost = np.full((bsz,), np.float32(1e30), dtype=np.float32)
+            sc = rms.copy()
+            for mult in grid_mults:
+                cand_s = (rms * np.float32(mult)).astype(np.float32)
+                min_c, _ = _viterbi_pass1(wc / cand_s[:, None], dc, prev_table, sv_table)
+                unnorm_c = (cand_s * cand_s) * min_c
+                better = unnorm_c < best_init_cost
+                best_init_cost = np.where(better, unnorm_c, best_init_cost)
+                sc = np.where(better, cand_s, sc)
+        else:
+            sc = (rms * np.float32(grid_mults[0])).astype(np.float32)
+
+        bp = np.empty((TILE_LEN, bsz, n_surv), dtype=np.uint8)
+        best_syms = np.zeros((bsz, TILE_LEN), dtype=np.uint8)
+        best_starts = np.zeros((bsz,), dtype=np.uint32)
+        best_sc = sc.copy()
+        best_err = np.full((bsz,), np.float32(1e30), dtype=np.float32)
+
+        for it in range(n_iters):
+            w_norm = wc / sc[:, None]
+            syms, u_path, st_it = _viterbi_curvetq_1pass_traceback(
+                w_norm, dc, prev_table, sv_table, state_vals, bits, m_bits, surv_mask, bp
+            )
+            num = np.sum(dc * wc * u_path, axis=1)
+            den = np.sum(dc * u_path * u_path, axis=1)
+            new_sc = np.where(
+                den > np.float32(1e-12),
+                num / np.maximum(den, np.float32(1e-12)),
+                sc,
+            ).astype(np.float32)
+            eval_sc = np.where(np.abs(new_sc) > np.float32(1e-8), new_sc, sc)
+            eval_sc_f16 = eval_sc.astype(np.float16).astype(np.float32)
+            err_it = np.sum(dc * (wc - eval_sc_f16[:, None] * u_path) ** 2, axis=1)
+            improved = (it == 0) | (err_it < best_err)
+            best_err = np.where(improved, err_it, best_err)
+            best_sc = np.where(improved, eval_sc_f16, best_sc)
+            best_syms = np.where(improved[:, None], syms, best_syms)
+            best_starts = np.where(improved, st_it, best_starts)
+            sc = eval_sc
+
+        packed_out[lo:hi] = _pack_cptc_symbols(best_syms, bits)
+        scales_out[lo:hi] = best_sc
+        starts_out[lo:hi] = best_starts
+
+    flags = MATE_TILE_FLAG_CURVETQ_START | (
+        MATE_TILE_FLAG_XOR_TRELLIS_2B if is_xor_trellis_2b_codebook(codebook) else 0
+    )
+    tile_meta = pack_tile_meta(scales_out, starts_out, np.full((n_tiles,), flags, dtype=np.uint32))
+    assert isinstance(tile_meta, np.ndarray)
+    return packed_out, scales_out, tile_meta
+
+
+def reversed_cholesky_schur(s_gg: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Compute exact reversed Cholesky S_gg = M^T D_rev M.
+
+    Returns (M_lower, d_rev) where M_lower is unit lower-triangular (M[t, t] == 1,
+    M[t, j] == 0 for j > t) and d_rev > 0 is the 1D positive diagonal of D_rev.
+    """
+    s64 = np.asarray(s_gg, dtype=np.float64)
+    if s64.ndim != 2 or s64.shape[0] != s64.shape[1]:
+        raise ValueError(f"s_gg must be square 2D, got shape {s64.shape}")
+    b = s64.shape[0]
+    s_sym = 0.5 * (s64 + s64.T)
+    s_rev = np.ascontiguousarray(s_sym[::-1, ::-1], dtype=np.float64)
+    try:
+        l_rev = np.linalg.cholesky(s_rev)
+    except np.linalg.LinAlgError:
+        d_mean = float(np.mean(np.diag(s_sym)))
+        if d_mean <= 0.0:
+            d_mean = 1.0
+        idx = np.arange(b)
+        s_reg = s_rev.copy()
+        s_reg[idx, idx] += 1e-6 * d_mean
+        try:
+            l_rev = np.linalg.cholesky(s_reg)
+        except np.linalg.LinAlgError:
+            s_reg[idx, idx] += 1e-2 * d_mean
+            l_rev = np.linalg.cholesky(s_reg)
+
+    u_r = l_rev[::-1, ::-1]
+    d_diag = np.diag(u_r).copy()
+    d_diag = np.maximum(d_diag, 1e-12)
+    d_rev = (d_diag * d_diag).astype(np.float64)
+    m_lower = np.tril(u_r.T / d_diag[:, None])
+    np.fill_diagonal(m_lower, 1.0)
+    return np.ascontiguousarray(m_lower, dtype=np.float64), np.ascontiguousarray(d_rev, dtype=np.float64)
+
+
+def _df_viterbi_forward_traceback(
+    w_norm: np.ndarray,
+    d_wt: np.ndarray,
+    m_lower_f32: np.ndarray,
+    prev_table: np.ndarray,
+    sv_table: np.ndarray,
+    state_vals: np.ndarray,
+    bits: int,
+    m_bits: int,
+    surv_mask: int,
+    subspace_dim: int,
+    bp: np.ndarray,
+    *,
+    start_s: np.ndarray | None = None,
+    feedback_window: int | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Per-Survivor Decision-Feedback Viterbi pass tracking causal survivor residuals r_t^(s)."""
+    bsz = w_norm.shape[0]
+    n_surv = sv_table.shape[0]
+    batch_arange = np.arange(bsz, dtype=np.int32)
+    surv_arange = np.arange(n_surv, dtype=np.int32)
+
+    if start_s is None:
+        costs = np.zeros((bsz, n_surv), dtype=np.float32)
+    else:
+        costs = np.full((bsz, n_surv), np.float32(1e30), dtype=np.float32)
+        costs[batch_arange, start_s] = np.float32(0.0)
+
+    surv_err = np.zeros((bsz, n_surv, subspace_dim), dtype=np.float32)
+    win = int(feedback_window) if (feedback_window is not None and feedback_window > 0) else subspace_dim
+
+    for t in range(TILE_LEN):
+        lc = t % subspace_dim
+        if lc == 0:
+            surv_err.fill(np.float32(0.0))
+            diff = w_norm[:, t : t + 1, None] - sv_table[None, :, :]
+        else:
+            j0 = max(0, lc - win)
+            r_prev = np.einsum("bsj,j->bs", surv_err[:, :, j0:lc], m_lower_f32[lc, j0:lc])
+            r_cand = r_prev[:, prev_table]
+            diff = (w_norm[:, t : t + 1, None] + r_cand) - sv_table[None, :, :]
+
+        branch = d_wt[:, t : t + 1, None] * (diff * diff)
+        cand = costs[:, prev_table] + branch
+        best_d = np.argmin(cand, axis=2)
+        bp[t] = best_d.astype(np.uint8)
+        costs = np.take_along_axis(cand, best_d[:, :, None], axis=2).squeeze(2)
+
+        best_prev = prev_table[surv_arange[None, :], best_d]
+        if lc > 0:
+            # Propagate winning predecessor's causal error history for this row.
+            j_lo = max(0, lc - win)
+            surv_err[:, :, j_lo:lc] = surv_err[batch_arange[:, None], best_prev, j_lo:lc]
+        # Store raw normalized quantization error e_t = w_norm_t - c(q_t).
+        chosen_sv = sv_table[surv_arange[None, :], best_d]
+        surv_err[:, :, lc] = w_norm[:, t : t + 1] - chosen_sv
+
+    syms = np.empty((bsz, TILE_LEN), dtype=np.uint8)
+    u_path = np.empty((bsz, TILE_LEN), dtype=np.float32)
+    cur_s = start_s.copy() if start_s is not None else np.argmin(costs, axis=1).astype(np.int32)
+    for t in range(TILE_LEN - 1, -1, -1):
+        d_t = bp[t, batch_arange, cur_s].astype(np.int32)
+        q_t = (cur_s << bits) | d_t
+        syms[:, t] = (q_t >> m_bits).astype(np.uint8)
+        u_path[:, t] = state_vals[q_t]
+        cur_s = q_t & surv_mask
+    return syms, u_path, cur_s.astype(np.uint32)
+
+
+def df_viterbi_encode(
+    tiles: np.ndarray,
+    s_gg: np.ndarray,
+    codebook: CPTCCodebook,
+    *,
+    h_out: np.ndarray | None = None,
+    scale_iters: int = 2,
+    subspace_dim: int = SUBSPACE_DIM,
+    curvetq_start: bool = False,
+    feedback_window: int | None = None,
+    tile_chunk: int = 64,
+    init_scale_grid: tuple[float, ...] = (0.92, 0.96, 1.0, 1.04, 1.08),
+) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Per-Survivor Decision-Feedback Viterbi encoder using exact reversed Cholesky S_gg = M^T D_rev M.
+
+    Returns (packed, scales) when curvetq_start=False, or (packed, scales, tile_meta)
+    when curvetq_start=True.
+    """
+    w = np.ascontiguousarray(tiles, dtype=np.float32)
+    if w.ndim != 2 or w.shape[1] != TILE_LEN:
+        raise ValueError(f"expected tiles shape [N, {TILE_LEN}], got {w.shape}")
+    if subspace_dim not in (64, 128):
+        raise ValueError(f"subspace_dim must be 64 or 128, got {subspace_dim}")
+    s_gg_64 = np.asarray(s_gg, dtype=np.float64)
+    if s_gg_64.shape != (subspace_dim, subspace_dim):
+        raise ValueError(f"s_gg must have shape ({subspace_dim}, {subspace_dim}), got {s_gg_64.shape}")
+
+    n_tiles = w.shape[0]
+    tile_rows = TILE_LEN // subspace_dim
+    bits = int(codebook.bits)
+    depth = int(codebook.trellis_depth)
+    m_bits = depth - bits
+    n_surv = 1 << m_bits
+    n_sym = 1 << bits
+    surv_mask = n_surv - 1
+    bpt = (TILE_LEN * bits) // 8
+
+    if n_tiles == 0:
+        empty_p = np.zeros((0, bpt), dtype=np.uint8)
+        empty_s = np.zeros((0,), dtype=np.float32)
+        if curvetq_start:
+            return empty_p, empty_s, np.zeros((0,), dtype=np.uint32)
+        return empty_p, empty_s
+
+    m_lower, d_rev = reversed_cholesky_schur(s_gg_64)
+    m_lower_f32 = m_lower.astype(np.float32)
+    d_rev_tile = np.tile(np.maximum(d_rev.astype(np.float32), np.float32(1e-12)), tile_rows)
+    d_mat = np.broadcast_to(d_rev_tile[None, :], (n_tiles, TILE_LEN)).copy()
+
+    row_w_all = _resolve_tile_row_weights(h_out, n_tiles, tile_rows)
+    if row_w_all is not None:
+        d_mat = d_mat * np.repeat(row_w_all, subspace_dim, axis=1)
+    d_norm = (d_mat / np.maximum(np.mean(d_mat, axis=1, keepdims=True), np.float32(1e-12))).astype(
+        np.float32
+    )
+
+    state_vals = decode_state_table(codebook).astype(np.float32, copy=False)
+    next_s_idx = np.arange(n_surv, dtype=np.int32)[:, None]
+    d_idx = np.arange(n_sym, dtype=np.int32)[None, :]
+    q_table = (next_s_idx << bits) | d_idx
+    prev_table = q_table & surv_mask
+    sv_table = state_vals[q_table]
+
+    packed_out = np.empty((n_tiles, bpt), dtype=np.uint8)
+    scales_out = np.empty((n_tiles,), dtype=np.float32)
+    starts_out = np.zeros((n_tiles,), dtype=np.uint32)
+    n_iters = max(1, int(scale_iters))
+    grid_mults = tuple(float(m) for m in init_scale_grid) if len(init_scale_grid) > 0 else (1.0,)
+
+    for lo in range(0, n_tiles, tile_chunk):
+        hi = min(n_tiles, lo + tile_chunk)
+        bsz = hi - lo
+        wc = w[lo:hi]
+        dc = d_norm[lo:hi]
+        w_3d = wc.reshape(bsz, tile_rows, subspace_dim).astype(np.float64)
+        rw_c = (
+            row_w_all[lo:hi].astype(np.float64)
+            if row_w_all is not None
+            else np.ones((bsz, tile_rows), dtype=np.float64)
+        )
+
+        rms = np.sqrt(
+            np.sum(dc * wc * wc, axis=1) / np.maximum(np.sum(dc, axis=1), np.float32(1e-12))
+        ).astype(np.float32)
+        rms = np.where(rms > np.float32(1e-8), rms, np.float32(1.0))
+
+        if len(grid_mults) > 1:
+            best_init_cost = np.full((bsz,), np.float32(1e30), dtype=np.float32)
+            sc = rms.copy()
+            for mult in grid_mults:
+                cand_s = (rms * np.float32(mult)).astype(np.float32)
+                min_c, _ = _viterbi_pass1(wc / cand_s[:, None], dc, prev_table, sv_table)
+                unnorm_c = (cand_s * cand_s) * min_c
+                better = unnorm_c < best_init_cost
+                best_init_cost = np.where(better, unnorm_c, best_init_cost)
+                sc = np.where(better, cand_s, sc)
+        else:
+            sc = (rms * np.float32(grid_mults[0])).astype(np.float32)
+
+        bp = np.empty((TILE_LEN, bsz, n_surv), dtype=np.uint8)
+        best_syms = np.zeros((bsz, TILE_LEN), dtype=np.uint8)
+        best_starts = np.zeros((bsz,), dtype=np.uint32)
+        best_sc = sc.copy()
+        best_hloss = np.full((bsz,), np.float64(1e30), dtype=np.float64)
+
+        def _exact_schur_refit(u_2d: np.ndarray, fb_sc: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            u_3d = u_2d.reshape(bsz, tile_rows, subspace_dim).astype(np.float64)
+            us = np.einsum("nrk,kj->nrj", u_3d, s_gg_64)
+            num_s = np.sum(rw_c[:, :, None] * w_3d * us, axis=(1, 2))
+            den_s = np.sum(rw_c[:, :, None] * u_3d * us, axis=(1, 2))
+            s_opt = np.where(den_s > 1e-12, num_s / np.maximum(den_s, 1e-12), fb_sc.astype(np.float64))
+            s_opt = np.where((np.abs(s_opt) > 1e-8) & np.isfinite(s_opt), s_opt, fb_sc.astype(np.float64))
+            s_eval = s_opt.astype(np.float16).astype(np.float64) if curvetq_start else s_opt
+            err_3d = w_3d - s_eval[:, None, None] * u_3d
+            es = np.einsum("nrk,kj->nrj", err_3d, s_gg_64)
+            hloss = np.sum(rw_c[:, :, None] * err_3d * es, axis=(1, 2))
+            return s_eval.astype(np.float32), hloss
+
+        for it in range(n_iters):
+            w_norm = wc / sc[:, None]
+            if curvetq_start:
+                syms, u_path, st_it = _df_viterbi_forward_traceback(
+                    w_norm,
+                    dc,
+                    m_lower_f32,
+                    prev_table,
+                    sv_table,
+                    state_vals,
+                    bits,
+                    m_bits,
+                    surv_mask,
+                    subspace_dim,
+                    bp,
+                    start_s=None,
+                    feedback_window=feedback_window,
+                )
+            else:
+                _, start_s = _viterbi_pass1(w_norm, dc, prev_table, sv_table)
+                syms, u_path, st_it = _df_viterbi_forward_traceback(
+                    w_norm,
+                    dc,
+                    m_lower_f32,
+                    prev_table,
+                    sv_table,
+                    state_vals,
+                    bits,
+                    m_bits,
+                    surv_mask,
+                    subspace_dim,
+                    bp,
+                    start_s=start_s,
+                    feedback_window=feedback_window,
+                )
+            s_ref, hloss = _exact_schur_refit(u_path, sc)
+            improved = (it == 0) | (hloss < best_hloss)
+            best_hloss = np.where(improved, hloss, best_hloss)
+            best_sc = np.where(improved, s_ref, best_sc)
+            best_syms = np.where(improved[:, None], syms, best_syms)
+            best_starts = np.where(improved, st_it, best_starts)
+            sc = np.where(np.abs(s_ref) > np.float32(1e-8), s_ref, sc)
+
+        packed_out[lo:hi] = _pack_cptc_symbols(best_syms, bits)
+        scales_out[lo:hi] = best_sc
+        starts_out[lo:hi] = best_starts
+
+    if curvetq_start:
+        flags = MATE_TILE_FLAG_CURVETQ_START | (
+            MATE_TILE_FLAG_XOR_TRELLIS_2B if is_xor_trellis_2b_codebook(codebook) else 0
+        )
+        tile_meta = pack_tile_meta(
+            scales_out, starts_out, np.full((n_tiles,), flags, dtype=np.uint32)
+        )
+        assert isinstance(tile_meta, np.ndarray)
+        return packed_out, scales_out, tile_meta
+    return packed_out, scales_out
+
+
+def _factor_cholesky_damped(mat: np.ndarray, damp: float = 0.01) -> np.ndarray:
+    """Factor symmetric PSD matrix + damp * mean_diag * I = L L^T in float64."""
+    m64 = np.array(mat, dtype=np.float64, copy=True)
+    m64 = 0.5 * (m64 + m64.T)
+    n = m64.shape[0]
+    d_mean = float(np.mean(np.diag(m64)))
+    if d_mean <= 0.0:
+        d_mean = 1.0
+    idx = np.arange(n)
+    m64[idx, idx] += damp * d_mean
+    try:
+        return np.linalg.cholesky(m64)
+    except np.linalg.LinAlgError:
+        m64[idx, idx] += 0.1 * d_mean
+        return np.linalg.cholesky(m64)
+
+
+def _bi_ldlq_2d_quantize(
+    w_rot: np.ndarray,
+    h_x_rot: np.ndarray,
+    h_g_rot: np.ndarray,
+    codec: CPTCTQIRCodec,
+    subspace_dim_in: int,
+    subspace_dim_out: int | None = None,
+    *,
+    damp: float = 0.01,
+    energy_ordering: bool = True,
+    df_viterbi: bool = False,
+    curvetq_start: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """2D Kronecker Bi-LDLQ quantizer factoring both rotated H_G = L_G L_G^T and H_X = L_X L_X^T.
+
+    Sweeps (row_tile r, col_group g) in reverse order with exact 2D L-space error replay
+    and exact Kronecker scale refit s* = tr(S_rr_G W S_gg_X U^T) / tr(S_rr_G U S_gg_X U^T),
+    fixing the diag(U H_G U^T) ~= const blind spot of 1D LDLQ under double Hadamard rotation.
+    """
+    out_n, padded_in = w_rot.shape
+    tile_rows = TILE_LEN // subspace_dim_in
+    n_blocks = (out_n + tile_rows - 1) // tile_rows
+    padded_out = n_blocks * tile_rows
+    n_groups = padded_in // subspace_dim_in
+    pad_rows = padded_out - out_n
+
+    if pad_rows > 0:
+        w_work = np.vstack([w_rot.astype(np.float64), np.zeros((pad_rows, padded_in), dtype=np.float64)])
+    else:
+        w_work = np.array(w_rot, dtype=np.float64, copy=True)
+
+    # Materialize padded H_G_rot [padded_out, padded_out] (handles 1D diag, 2D dense, or 3D block-diag).
+    hg_arr = np.asarray(h_g_rot, dtype=np.float64)
+    if hg_arr.ndim == 1:
+        hg_full = np.eye(padded_out, dtype=np.float64)
+        n_copy = min(padded_out, hg_arr.shape[0])
+        hg_full[np.arange(n_copy), np.arange(n_copy)] = np.maximum(hg_arr[:n_copy], 1e-12)
+    elif hg_arr.ndim == 3:
+        # Block-diagonal [n_out_blocks, b_out, b_out] from FastKron / DoubleHadamard.
+        hg_full = np.eye(padded_out, dtype=np.float64)
+        b_out = hg_arr.shape[1]
+        for bi in range(hg_arr.shape[0]):
+            r0 = bi * b_out
+            r1 = min(padded_out, r0 + b_out)
+            sz = r1 - r0
+            if sz > 0:
+                hg_full[r0:r1, r0:r1] = hg_arr[bi, :sz, :sz]
+    elif hg_arr.ndim == 2:
+        hg_full = np.eye(padded_out, dtype=np.float64)
+        n_copy = min(padded_out, hg_arr.shape[0])
+        hg_full[:n_copy, :n_copy] = hg_arr[:n_copy, :n_copy]
+    else:
+        raise ValueError(f"h_g_rot must be 1D, 2D, or 3D, got shape {hg_arr.shape}")
+
+    if energy_ordering and n_groups > 1:
+        group_energy = (
+            np.diag(h_x_rot).astype(np.float64).reshape(n_groups, subspace_dim_in).sum(axis=1)
+        )
+        desc_order = np.argsort(-group_energy, kind="stable")
+        perm = desc_order[::-1].copy()
+        if not np.array_equal(perm, np.arange(n_groups)):
+            col_perm = (
+                perm[:, None] * subspace_dim_in + np.arange(subspace_dim_in, dtype=np.int64)[None, :]
+            ).reshape(-1)
+            w_work = np.ascontiguousarray(w_work[:, col_perm])
+            hx_work = np.ascontiguousarray(h_x_rot[np.ix_(col_perm, col_perm)], dtype=np.float64)
+        else:
+            hx_work = np.array(h_x_rot, dtype=np.float64, copy=True)
+    else:
+        perm = np.arange(n_groups, dtype=np.int64)
+        hx_work = np.array(h_x_rot, dtype=np.float64, copy=True)
+
+    l_g = _factor_cholesky_damped(hg_full, damp=damp)
+    l_x = _factor_cholesky_damped(hx_work, damp=damp)
+
+    bpt = (TILE_LEN * codec.codebook.bits) // 8
+    packed_grid = np.zeros((n_blocks, n_groups, bpt), dtype=np.uint8)
+    scales_grid = np.zeros((n_blocks, n_groups), dtype=np.float32)
+    want_meta = bool(curvetq_start or is_xor_trellis_2b_codebook(codec.codebook))
+    meta_grid = np.zeros((n_blocks, n_groups), dtype=np.uint32) if want_meta else None
+    sv_table = decode_state_table(codec.codebook).astype(np.float32, copy=False)
+
+    # 2D L-space accumulator Z[r, g] = sum_{(r',g') > (r,g)} L_G[r',r]^T E[r',g'] L_X[g',g].
+    z_acc = np.zeros((padded_out, padded_in), dtype=np.float64)
+
+    for r in range(n_blocks - 1, -1, -1):
+        r0 = r * tile_rows
+        r1 = r0 + tile_rows
+        l_g_rr = l_g[r0:r1, r0:r1]
+        s_rr_g = l_g_rr @ l_g_rr.T
+        row_diag = np.maximum(np.diag(s_rr_g).astype(np.float32), np.float32(1e-12))
+
+        for g in range(n_groups - 1, -1, -1):
+            c0 = g * subspace_dim_in
+            c1 = c0 + subspace_dim_in
+            l_x_gg = l_x[c0:c1, c0:c1]
+            s_gg_x = l_x_gg @ l_x_gg.T
+
+            if r < n_blocks - 1 or g < n_groups - 1:
+                tmp = np.linalg.solve(l_g_rr.T, z_acc[r0:r1, c0:c1])
+                delta_w = np.linalg.solve(l_x_gg.T, tmp.T).T
+                block64 = w_work[r0:r1, c0:c1] + delta_w
+            else:
+                block64 = w_work[r0:r1, c0:c1]
+
+            tile_in = np.ascontiguousarray(block64.reshape(1, TILE_LEN), dtype=np.float32)
+            st_tile: np.ndarray | None = None
+            if df_viterbi:
+                res = df_viterbi_encode(
+                    tile_in,
+                    s_gg_x,
+                    codec.codebook,
+                    h_out=row_diag,
+                    scale_iters=2,
+                    subspace_dim=subspace_dim_in,
+                    curvetq_start=curvetq_start,
+                )
+                if curvetq_start:
+                    p_t, s_t, m_t = res  # type: ignore[misc]
+                    _, st_tile, _ = unpack_tile_meta(m_t)
+                else:
+                    p_t, s_t = res  # type: ignore[misc]
+            elif curvetq_start:
+                d_blk = np.maximum(np.diag(s_gg_x).astype(np.float32), np.float32(1e-12))
+                p_t, s_t, m_t = curvetq_viterbi_encode(
+                    tile_in,
+                    codec.codebook,
+                    col_weights=d_blk,
+                    h_out=row_diag,
+                    scale_iters=2,
+                    subspace_dim=subspace_dim_in,
+                )
+                _, st_tile, _ = unpack_tile_meta(m_t)
+            else:
+                d_blk = np.maximum(np.diag(s_gg_x).astype(np.float32), np.float32(1e-12))
+                p_t, s_t = diagonal_curvature_viterbi_encode(
+                    tile_in,
+                    d_blk,
+                    codec.codebook,
+                    h_out=row_diag,
+                    scale_iters=2,
+                    subspace_dim=subspace_dim_in,
+                )
+
+            # Decode unit-scale codewords U [tile_rows, subspace_dim_in].
+            dec_raw = _decode_tiles_state_table_np(
+                p_t,
+                s_t,
+                sv_table,
+                codec.codebook.bits,
+                codec.codebook.trellis_depth,
+                start_states=st_tile if curvetq_start else None,
+            ).reshape(tile_rows, subspace_dim_in)
+            sc_raw = float(s_t[0])
+            safe_s = sc_raw if abs(sc_raw) > 1e-12 else 1.0
+            u_rg = (dec_raw / safe_s).astype(np.float64)
+
+            # Exact 2D Kronecker optimal scale: tr(S_rr_G block S_gg_X U^T) / tr(S_rr_G U S_gg_X U^T).
+            su = s_rr_g @ u_rg @ s_gg_x
+            num_k = float(np.sum(block64 * su))
+            den_k = float(np.sum(u_rg * su))
+            if abs(sc_raw) > 1e-12 and den_k > 1e-12:
+                s_opt = num_k / den_k
+                s_ref = float(s_opt) if (np.isfinite(s_opt) and s_opt > 0.0) else sc_raw
+            else:
+                s_ref = sc_raw
+            if curvetq_start:
+                s_ref = float(np.float16(s_ref))
+
+            dec_rg = s_ref * u_rg
+            orig_g = int(perm[g])
+            packed_grid[r, orig_g, :] = p_t[0]
+            scales_grid[r, orig_g] = np.float32(s_ref)
+            if meta_grid is not None:
+                flags_t = (MATE_TILE_FLAG_CURVETQ_START if curvetq_start else 0) | (
+                    MATE_TILE_FLAG_XOR_TRELLIS_2B if is_xor_trellis_2b_codebook(codec.codebook) else 0
+                )
+                st_val = int(st_tile[0]) if st_tile is not None else 0
+                meta_grid[r, orig_g] = np.uint32(pack_tile_meta(s_ref, st_val, flags_t))
+
+            # Replay TRUE quantization error E_{r,g} = W_{r,g} - W_hat_{r,g} into Z[:r1, :c1].
+            if r > 0 or g > 0:
+                err_rg = w_work[r0:r1, c0:c1] - dec_rg
+                # (L_G[r0:r1, :r1].T @ err_rg) @ L_X[c0:c1, :c1] updates (<r, g), (r, <g), and (<r, <g).
+                left_e = l_g[r0:r1, :r1].T @ err_rg
+                z_acc[:r1, :c1] += left_e @ l_x[c0:c1, :c1]
+
+    packed_flat = np.ascontiguousarray(packed_grid.reshape(n_blocks * n_groups, bpt))
+    scales_flat = np.ascontiguousarray(scales_grid.reshape(n_blocks * n_groups))
+    meta_flat = (
+        np.ascontiguousarray(meta_grid.reshape(n_blocks * n_groups))
+        if meta_grid is not None
+        else None
+    )
+    return packed_flat, scales_flat, meta_flat
+
+
 def _schur_replay_ldlq_quantize(
     w_rot: np.ndarray,
     hessian_rot: np.ndarray,
@@ -1386,6 +2241,7 @@ def _schur_replay_ldlq_quantize(
     grad_w_rot: np.ndarray | None = None,
     tr_alpha: float = 0.25,
     jarq_iters: int = 1,
+    df_viterbi: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Schur Replay block-Hessian LDLQ avoiding full KxK triangular inversion.
 
@@ -1487,6 +2343,16 @@ def _schur_replay_ldlq_quantize(
         d_blk = np.maximum(np.diag(s_gg).astype(np.float32), np.float32(1e-12)) if curvature_weight else None
 
         def _encode_block(t_in: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            if df_viterbi:
+                res = df_viterbi_encode(
+                    t_in,
+                    s_gg,
+                    codec.codebook,
+                    h_out=h_out_pad,
+                    subspace_dim=subspace_dim,
+                    curvetq_start=False,
+                )
+                return res[0], res[1]
             if curvature_weight:
                 assert d_blk is not None
                 return curvature_schur_viterbi_encode(
@@ -1584,6 +2450,7 @@ def _ldlq_group_quantize_gpu(
     jarq_iters: int = 1,
     grad_w: torch.Tensor | None = None,
     tr_alpha: float = 0.25,
+    df_viterbi: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """GPU-resident Hessian-aware LDLQ error feedback + MAX Mojo/CUDA GPU Viterbi."""
     dev = w_rot.device
@@ -1795,14 +2662,33 @@ def _ldlq_group_quantize_gpu(
             loss = (row_w * loss_3d).sum(dim=(1, 2)) if row_w is not None else loss_3d.sum(dim=(1, 2))
             return s_ref, dec_ref, loss
 
-        p_g, s_g = codec.encode_tiles_gpu(
-            tiles_g,
-            d_col=d_col_g,
-            h_out=h_out,
-            subspace_dim=subspace_dim,
-            n_groups=1,
-            scale_iters=3,
-        )
+        def _encode_tiles_group(t_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            if df_viterbi:
+                s_gg_np = s_gg.detach().cpu().numpy()
+                h_out_np_g = h_out.detach().cpu().numpy() if h_out is not None else None
+                res_df = df_viterbi_encode(
+                    t_in.detach().cpu().numpy(),
+                    s_gg_np,
+                    codec.codebook,
+                    h_out=h_out_np_g,
+                    scale_iters=2,
+                    subspace_dim=subspace_dim,
+                    curvetq_start=False,
+                )
+                return (
+                    torch.from_numpy(res_df[0]).to(device=dev, dtype=torch.uint8),
+                    torch.from_numpy(res_df[1]).to(device=dev, dtype=torch.float32),
+                )
+            return codec.encode_tiles_gpu(
+                t_in,
+                d_col=d_col_g,
+                h_out=h_out,
+                subspace_dim=subspace_dim,
+                n_groups=1,
+                scale_iters=3,
+            )
+
+        p_g, s_g = _encode_tiles_group(tiles_g)
         # Closed-form optimal tile scale under the exact Kronecker Schur Hessian H_G x S_gg.
         best_p = p_g
         best_s, best_dec, best_loss = _refit_scale_and_loss(p_g, s_g, compute_loss=(n_jarq > 1))
@@ -1823,14 +2709,7 @@ def _ldlq_group_quantize_gpu(
                 tiles_cand = (
                     blk_3d + (eta * cap)[:, None, None] * dw_3d
                 ).reshape(n_blocks, TILE_LEN).contiguous()
-                p_cand, s_cand_raw = codec.encode_tiles_gpu(
-                    tiles_cand,
-                    d_col=d_col_g,
-                    h_out=h_out,
-                    subspace_dim=subspace_dim,
-                    n_groups=1,
-                    scale_iters=3,
-                )
+                p_cand, s_cand_raw = _encode_tiles_group(tiles_cand)
                 s_cand, dec_cand, cand_loss = _refit_scale_and_loss(
                     p_cand, s_cand_raw, compute_loss=True
                 )
@@ -1929,6 +2808,11 @@ def quantize_matrix(
     jarq_iters: int = 1,
     grad_w: torch.Tensor | None = None,
     tr_alpha: float = 0.25,
+    df_viterbi: bool = False,
+    curvetq_start: bool = False,
+    xor_trellis_2b: bool = False,
+    h_g: torch.Tensor | np.ndarray | None = None,
+    subspace_dim_out: int | None = None,
 ) -> QuantizedMatrix:
     """Quantize a 2D [out_features, in_features] matrix into CPTC-TQIR format."""
     if weight.ndim != 2:
@@ -1943,12 +2827,16 @@ def quantize_matrix(
     padded_in = pad_in_features(in_features, subspace_dim=b)
 
     use_poly = (
-        (
-            os.environ.get("MATE_CPTC_IH4", "").strip() == "1"
-            or os.environ.get("MATE_CPTC_POLY_ALU", "").strip() == "1"
+        False
+        if xor_trellis_2b
+        else (
+            (
+                os.environ.get("MATE_CPTC_IH4", "").strip() == "1"
+                or os.environ.get("MATE_CPTC_POLY_ALU", "").strip() == "1"
+            )
+            if poly_alu is None
+            else bool(poly_alu)
         )
-        if poly_alu is None
-        else bool(poly_alu)
     )
     signs_np = _resolve_signs_in(signs_in, in_features, padded_in, seed)
     svh_np = _resolve_svh(svh, out_features)
@@ -1976,11 +2864,21 @@ def quantize_matrix(
             h_out_np = h_out_np * (svh_np * svh_np)
 
     codec = _get_cached_cptc_codec(
-        bits=bits, trellis_depth=trellis_depth, beam_width=beam_width, poly_alu=use_poly
+        bits=bits,
+        trellis_depth=trellis_depth,
+        beam_width=beam_width,
+        poly_alu=use_poly,
+        xor_trellis_2b=bool(xor_trellis_2b),
     )
 
-    use_cpu_only_hess_metric = (hessian is not None) and (
-        bool(schur_replay) or (bool(curvature_weight) and not cuda_ext.is_available())
+    use_cpu_only_hess_metric = (
+        bool(curvetq_start)
+        or bool(xor_trellis_2b)
+        or (h_g is not None)
+        or (
+            (hessian is not None)
+            and (bool(schur_replay) or (bool(curvature_weight) and not cuda_ext.is_available()))
+        )
     )
     if codec.can_use_gpu_op() and not use_cpu_only_hess_metric:
         try:
@@ -2069,6 +2967,7 @@ def quantize_matrix(
                     jarq_iters=jarq_iters,
                     grad_w=g_rot_t,
                     tr_alpha=tr_alpha,
+                    df_viterbi=bool(df_viterbi),
                 )
                 del h_rot_t, w_rot_t, dx_rot_t, g_rot_t
                 packed_cpu = packed_t.reshape(-1).cpu()
@@ -2221,7 +3120,31 @@ def quantize_matrix(
                 g_np = np.pad(g_np, ((0, 0), (0, padded_in - in_features)), mode="constant")
             g_rot = g_np if skip_input_rotation else _signed_fwht_np(g_np, signs_np, b, inverse=False)
 
-        if schur_replay or curvature_weight:
+        tile_meta_1d: np.ndarray | None = None
+        if h_g is not None or curvetq_start:
+            if h_g is not None:
+                hg_np = (
+                    h_g.detach().cpu().to(dtype=torch.float32).numpy()
+                    if isinstance(h_g, torch.Tensor)
+                    else np.asarray(h_g, dtype=np.float32)
+                )
+            elif h_out_np is not None:
+                hg_np = h_out_np
+            else:
+                hg_np = np.ones((out_features,), dtype=np.float32)
+            packed_2d, scales_1d, tile_meta_1d = _bi_ldlq_2d_quantize(
+                w_rot,
+                h_rot,
+                hg_np,
+                codec,
+                b,
+                subspace_dim_out=subspace_dim_out,
+                damp=damp,
+                energy_ordering=energy_ordering,
+                df_viterbi=bool(df_viterbi),
+                curvetq_start=bool(curvetq_start),
+            )
+        elif df_viterbi or schur_replay or curvature_weight:
             packed_2d, scales_1d = _schur_replay_ldlq_quantize(
                 w_rot,
                 h_rot,
@@ -2237,6 +3160,7 @@ def quantize_matrix(
                 grad_w_rot=g_rot,
                 tr_alpha=tr_alpha,
                 jarq_iters=jarq_iters,
+                df_viterbi=bool(df_viterbi),
             )
         else:
             packed_2d, scales_1d = _ldlq_group_quantize(
@@ -2254,6 +3178,7 @@ def quantize_matrix(
                 jarq_iters=jarq_iters,
             )
     elif curvature_weight and hessian is not None:
+        tile_meta_1d = None
         h_np = hessian.detach().cpu().to(torch.float32).numpy()
         if padded_in > in_features:
             h_pad = np.eye(padded_in, dtype=np.float32)
@@ -2275,16 +3200,58 @@ def quantize_matrix(
             tile_h_out = np.broadcast_to(
                 pad_r.reshape(n_blocks, 1, tile_rows), (n_blocks, n_groups, tile_rows)
             ).reshape(n_blocks * n_groups, tile_rows)
-        packed_2d, scales_1d = diagonal_curvature_viterbi_encode(
+        if curvetq_start:
+            packed_2d, scales_1d, tile_meta_1d = curvetq_viterbi_encode(
+                tiles,
+                codec.codebook,
+                col_weights=tile_w,
+                h_out=tile_h_out,
+                subspace_dim=b,
+            )
+        else:
+            packed_2d, scales_1d = diagonal_curvature_viterbi_encode(
+                tiles,
+                tile_w,
+                codec.codebook,
+                h_out=tile_h_out,
+                subspace_dim=b,
+            )
+    elif curvetq_start:
+        tiles, n_blocks, n_groups = _pack_to_tiles(w_rot, b)
+        tile_rows = TILE_LEN // b
+        tile_h_out = None
+        if h_out_np is not None:
+            pad_r = np.ones((n_blocks * tile_rows,), dtype=np.float32)
+            pad_r[:out_features] = np.maximum(h_out_np, np.float32(1e-12))
+            tile_h_out = np.broadcast_to(
+                pad_r.reshape(n_blocks, 1, tile_rows), (n_blocks, n_groups, tile_rows)
+            ).reshape(n_blocks * n_groups, tile_rows)
+        packed_2d, scales_1d, tile_meta_1d = curvetq_viterbi_encode(
             tiles,
-            tile_w,
             codec.codebook,
             h_out=tile_h_out,
             subspace_dim=b,
         )
     else:
+        tile_meta_1d = None
         tiles, _, _ = _pack_to_tiles(w_rot, b)
         packed_2d, scales_1d = codec.encode_tiles(tiles)
+
+    if xor_trellis_2b and tile_meta_1d is None:
+        meta_u32 = pack_tile_meta(
+            scales_1d,
+            np.zeros((scales_1d.shape[0],), dtype=np.uint32),
+            np.full((scales_1d.shape[0],), MATE_TILE_FLAG_XOR_TRELLIS_2B, dtype=np.uint32),
+        )
+        assert isinstance(meta_u32, np.ndarray)
+        tile_meta_1d = meta_u32
+        scales_1d = scales_1d.astype(np.float16).astype(np.float32)
+
+    tile_meta_cpu = (
+        torch.from_numpy(tile_meta_1d.view(np.int32).copy())
+        if tile_meta_1d is not None
+        else None
+    )
 
     cb = codec.codebook
     return QuantizedMatrix(
@@ -2305,6 +3272,7 @@ def quantize_matrix(
         role=role,
         subspace_dim=b,
         svh=svh_cpu,
+        tile_meta=tile_meta_cpu,
     )
 
 
@@ -2333,6 +3301,11 @@ def quantize_matrix_ldlq(
     jarq_iters: int = 1,
     grad_w: torch.Tensor | None = None,
     tr_alpha: float = 0.25,
+    df_viterbi: bool = False,
+    curvetq_start: bool = False,
+    xor_trellis_2b: bool = False,
+    h_g: torch.Tensor | np.ndarray | None = None,
+    subspace_dim_out: int | None = None,
 ) -> QuantizedMatrix:
     """Hessian-aware LDLQ (and optional GPTAQ asymmetric) matrix quantizer."""
     return quantize_matrix(
@@ -2360,6 +3333,11 @@ def quantize_matrix_ldlq(
         jarq_iters=jarq_iters,
         grad_w=grad_w,
         tr_alpha=tr_alpha,
+        df_viterbi=df_viterbi,
+        curvetq_start=curvetq_start,
+        xor_trellis_2b=xor_trellis_2b,
+        h_g=h_g,
+        subspace_dim_out=subspace_dim_out,
     )
 
 
@@ -2370,8 +3348,42 @@ def dequantize_matrix(qm: QuantizedMatrix) -> torch.Tensor:
     packed = np.ascontiguousarray(qm.packed.cpu().numpy().reshape(n_tiles, bpt), dtype=np.uint8)
     scales = np.ascontiguousarray(qm.tile_scales.cpu().numpy(), dtype=np.float32)
     lut = np.ascontiguousarray(qm.lut_f32.cpu().numpy(), dtype=np.float32)
+    lut_i8 = np.ascontiguousarray(qm.lut_i8.cpu().numpy(), dtype=np.int8)
+    lut_e2m5 = np.ascontiguousarray(qm.lut_e2m5.cpu().numpy(), dtype=np.uint8)
 
-    if is_ih4_dp4a_lut(lut):
+    cb = CPTCCodebook(
+        bits=qm.bits,
+        trellis_depth=qm.trellis_depth,
+        a0=qm.a0,
+        a1=qm.a1,
+        lut_f32=lut,
+        lut_i8=lut_i8,
+        lut_e2m5=lut_e2m5,
+        i8_scale=qm.i8_scale,
+    )
+
+    if qm.tile_meta is not None:
+        meta_scales, start_states, flags = unpack_tile_meta(qm.tile_meta)
+        assert isinstance(meta_scales, np.ndarray)
+        assert isinstance(start_states, np.ndarray)
+        assert isinstance(flags, np.ndarray)
+        use_linear = bool(np.any((flags & np.uint32(MATE_TILE_FLAG_CURVETQ_START)) != 0))
+        use_xor = bool(np.any((flags & np.uint32(MATE_TILE_FLAG_XOR_TRELLIS_2B)) != 0)) or is_xor_trellis_2b_codebook(cb)
+        sv = decode_xor_trellis_2b_state_table(cb) if use_xor else decode_state_table(cb)
+        out_tiles = _decode_tiles_state_table_np(
+            packed,
+            meta_scales,
+            sv,
+            qm.bits,
+            qm.trellis_depth,
+            start_states=start_states if use_linear else None,
+        )
+    elif is_xor_trellis_2b_codebook(cb):
+        sv = decode_xor_trellis_2b_state_table(cb)
+        out_tiles = _decode_tiles_state_table_np(
+            packed, scales, sv, qm.bits, qm.trellis_depth
+        )
+    elif is_ih4_dp4a_lut(lut):
         out_tiles = _decode_tiles_ih4_np(
             packed, scales, qm.bits, qm.trellis_depth, qm.a0, qm.a1, float(lut[0])
         )
@@ -2410,6 +3422,8 @@ def save_checkpoint(
         tensors[f"{name}.signs_in"] = qm.signs_in.contiguous().cpu()
         if qm.svh is not None:
             tensors[f"{name}.svh"] = qm.svh.contiguous().cpu()
+        if qm.tile_meta is not None:
+            tensors[f"{name}.tile_meta"] = qm.tile_meta.contiguous().cpu().to(torch.int32)
         layers_meta[name] = {
             "out_features": qm.out_features,
             "in_features": qm.in_features,
@@ -2469,6 +3483,7 @@ def load_checkpoint(
             codec=str(info.get("codec", CPTCTQIRCodec.name)),
             subspace_dim=int(info.get("subspace_dim", SUBSPACE_DIM)),
             svh=tensors.get(f"{name}.svh"),
+            tile_meta=tensors.get(f"{name}.tile_meta"),
         )
 
     extra: dict[str, torch.Tensor] = {}

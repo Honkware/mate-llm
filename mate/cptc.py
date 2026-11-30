@@ -280,8 +280,173 @@ def make_codebook(
     )
 
 
+XOR_TRELLIS_DEFAULT_MASKS: tuple[int, int, int, int] = (0x0D6B, 0x0B5D, 0x0E97, 0x07C3)
+XOR_TRELLIS_PALETTE_LEN = 16
+
+
+def _gaussian_lloyd_max_16() -> np.ndarray:
+    """Compute sorted 16-level symmetric Lloyd-Max centroids for N(0, 1), unit-RMS normalized."""
+    # Initialize at equal-mass Gaussian quantiles, then run exact Lloyd-Max updates.
+    n = XOR_TRELLIS_PALETTE_LEN
+    centroids = np.array(
+        [_norm_ppf((i + 0.5) / float(n)) for i in range(n)],
+        dtype=np.float64,
+    )
+    for _ in range(40):
+        edges = np.empty((n + 1,), dtype=np.float64)
+        edges[0] = -12.0
+        edges[1:n] = 0.5 * (centroids[:-1] + centroids[1:])
+        edges[n] = 12.0
+        new_c = np.empty_like(centroids)
+        for i in range(n):
+            lo = float(edges[i])
+            hi = float(edges[i + 1])
+            cdf_lo = 0.5 * math.erfc(-lo / math.sqrt(2.0))
+            cdf_hi = 0.5 * math.erfc(-hi / math.sqrt(2.0))
+            mass = max(cdf_hi - cdf_lo, 1e-15)
+            new_c[i] = (_norm_pdf(lo) - _norm_pdf(hi)) / mass
+        # Enforce exact odd symmetry.
+        centroids = 0.5 * (new_c - new_c[::-1])
+    rms = float(np.sqrt(np.mean(centroids * centroids)))
+    if rms > 1e-12:
+        centroids = centroids / rms
+    return centroids.astype(np.float32)
+
+
+def extract_xor_trellis_2b_masks(lut_e2m5: np.ndarray) -> tuple[int, int, int, int]:
+    """Read optional 4x uint16 little-endian GF(2) parity masks from lut_e2m5[16..23]."""
+    arr = np.asarray(lut_e2m5, dtype=np.uint8).reshape(-1)
+    if arr.size < 24:
+        return XOR_TRELLIS_DEFAULT_MASKS
+    raw = arr[16:24].view(np.dtype("<u2"))
+    if int(raw[0]) == 0 and int(raw[1]) == 0 and int(raw[2]) == 0 and int(raw[3]) == 0:
+        return XOR_TRELLIS_DEFAULT_MASKS
+    return (int(raw[0]), int(raw[1]), int(raw[2]), int(raw[3]))
+
+
+def is_xor_trellis_2b_codebook(cb: CPTCCodebook) -> bool:
+    """Return True when a CPTCCodebook encodes an XOR-Trellis 2-bit conditional palette."""
+    return (
+        int(cb.bits) == 2
+        and int(cb.a0) == 0
+        and int(cb.a1) == 0
+        and not is_ih4_dp4a_lut(cb.lut_f32)
+        and float(cb.lut_f32[0]) < 0.0
+    )
+
+
+def xor_trellis_2b_index(
+    q: np.ndarray | int,
+    masks: tuple[int, int, int, int] = XOR_TRELLIS_DEFAULT_MASKS,
+    trellis_depth: int = 10,
+) -> np.ndarray | int:
+    """Compute 4-bit conditional local palette index via 4x GF(2) popcount parities."""
+    if not (8 <= int(trellis_depth) <= 12):
+        raise ValueError(f"trellis_depth must be in [8, 12] for XOR-Trellis 2b, got {trellis_depth}")
+    state_mask = (1 << int(trellis_depth)) - 1
+    m0 = int(masks[0]) & state_mask
+    m1 = int(masks[1]) & state_mask
+    m2 = int(masks[2]) & state_mask
+    m3 = int(masks[3]) & state_mask
+
+    if isinstance(q, (int, np.integer)):
+        qi = int(q) & state_mask
+        return (
+            ((qi & m0).bit_count() & 1)
+            | (((qi & m1).bit_count() & 1) << 1)
+            | (((qi & m2).bit_count() & 1) << 2)
+            | (((qi & m3).bit_count() & 1) << 3)
+        )
+
+    arr = (np.asarray(q, dtype=np.uint32) & np.uint32(state_mask))
+    # Vectorized popcount parity over 12-bit integers via XOR folding.
+    def _parity_u32(v: np.ndarray) -> np.ndarray:
+        x = v ^ (v >> np.uint32(8))
+        x = x ^ (x >> np.uint32(4))
+        x = x ^ (x >> np.uint32(2))
+        x = x ^ (x >> np.uint32(1))
+        return x & np.uint32(1)
+
+    p0 = _parity_u32(arr & np.uint32(m0))
+    p1 = _parity_u32(arr & np.uint32(m1))
+    p2 = _parity_u32(arr & np.uint32(m2))
+    p3 = _parity_u32(arr & np.uint32(m3))
+    return (p0 | (p1 << np.uint32(1)) | (p2 << np.uint32(2)) | (p3 << np.uint32(3))).astype(np.int32)
+
+
+def make_xor_trellis_2b_codebook(
+    trellis_depth: int = 10,
+    masks: tuple[int, int, int, int] = XOR_TRELLIS_DEFAULT_MASKS,
+    palette_f32: np.ndarray | None = None,
+) -> CPTCCodebook:
+    """Construct an XOR-Trellis 2-bit conditional local palette codebook (L in [8, 12])."""
+    depth = int(trellis_depth)
+    if not (8 <= depth <= 12):
+        raise ValueError(f"trellis_depth must be in [8, 12], got {depth}")
+    if len(masks) != 4:
+        raise ValueError(f"masks must have length 4, got {len(masks)}")
+    eff_masks = tuple(int(m) & 0xFFFF for m in masks)
+
+    if palette_f32 is None:
+        pal = _gaussian_lloyd_max_16()
+    else:
+        pal = np.asarray(palette_f32, dtype=np.float32).reshape(-1)
+        if pal.size != XOR_TRELLIS_PALETTE_LEN:
+            raise ValueError(f"palette_f32 must have 16 entries, got {pal.size}")
+        pal = pal.copy()
+    # Keep lut_f32[0] < 0 so is_ih4_dp4a_lut(lut_f32) stays False.
+    if float(pal[0]) >= 0.0:
+        pal = np.sort(pal)
+        if float(pal[0]) >= 0.0:
+            pal[0] = np.float32(-1e-4)
+
+    lut_f32 = np.zeros(HALF_TABLE_LEN, dtype=np.float32)
+    lut_f32[:XOR_TRELLIS_PALETTE_LEN] = pal
+
+    max_abs = float(np.max(np.abs(pal)))
+    i8_scale = max_abs / 127.0 if max_abs > 0.0 else 1.0
+    lut_i8 = np.zeros(HALF_TABLE_LEN, dtype=np.int8)
+    lut_i8[:XOR_TRELLIS_PALETTE_LEN] = np.clip(
+        np.rint(pal / i8_scale), -127, 127
+    ).astype(np.int8)
+
+    lut_e2m5 = np.zeros(HALF_TABLE_LEN, dtype=np.uint8)
+    lut_e2m5[:XOR_TRELLIS_PALETTE_LEN] = encode_e2m5_unsigned(np.abs(pal))
+    if eff_masks != XOR_TRELLIS_DEFAULT_MASKS:
+        mask_bytes = np.array(eff_masks, dtype=np.dtype("<u2")).view(np.uint8)
+        lut_e2m5[16:24] = mask_bytes
+
+    lut_f32.setflags(write=False)
+    lut_i8.setflags(write=False)
+    lut_e2m5.setflags(write=False)
+    return CPTCCodebook(
+        bits=2,
+        trellis_depth=depth,
+        a0=0,
+        a1=0,
+        lut_f32=lut_f32,
+        lut_i8=lut_i8,
+        lut_e2m5=lut_e2m5,
+        i8_scale=i8_scale,
+    )
+
+
+def decode_xor_trellis_2b_state_table(
+    cb: CPTCCodebook,
+    masks: tuple[int, int, int, int] | None = None,
+) -> np.ndarray:
+    """Materialize the 2^L state -> float32 table for an XOR-Trellis 2-bit codebook."""
+    eff_masks = extract_xor_trellis_2b_masks(cb.lut_e2m5) if masks is None else masks
+    n_states = 1 << int(cb.trellis_depth)
+    q = np.arange(n_states, dtype=np.uint32)
+    idx = xor_trellis_2b_index(q, masks=eff_masks, trellis_depth=int(cb.trellis_depth))
+    return cb.lut_f32[idx].astype(np.float32)
+
+
 def decode_state_table(cb: CPTCCodebook) -> np.ndarray:
     """Materialize the 2^L state -> float32 output table for fast vectorized Viterbi / checks."""
+    if is_xor_trellis_2b_codebook(cb):
+        return decode_xor_trellis_2b_state_table(cb)
     n_states = 1 << cb.trellis_depth
     q = np.arange(n_states, dtype=np.uint32)
     if is_ih4_dp4a_lut(cb.lut_f32):

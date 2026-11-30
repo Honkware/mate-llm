@@ -3622,6 +3622,363 @@ class S2MoELosslessSpecHelper:
         }
 
 
+# TrellisSweep: Layer-Major Weight-Once experts.mate Prefill with Pareto GPU/CPU Split
+
+
+@dataclass(slots=True, frozen=True)
+class TrellisSweepLayerPlan:
+    """Pareto split plan for one MoE layer during layer-major prefill."""
+
+    layer_id: int
+    heavy_gpu_experts: tuple[int, ...]
+    tail_cpu_experts: tuple[int, ...]
+    vram_hot_experts: tuple[int, ...]
+    cold_reads_needed: tuple[int, ...]
+    token_counts: dict[int, int]
+    heavy_token_fraction_actual: float
+
+
+@dataclass(slots=True, frozen=True)
+class TrellisSweepStats:
+    """Aggregate execution statistics for TrellisSweepPrefillExecutor."""
+
+    layers_swept: int
+    total_tokens: int
+    total_routes: int
+    unique_experts_evaluated: int
+    cold_blob_reads: int
+    gpu_heavy_routes: int
+    cpu_tail_routes: int
+    weight_once_violations: int
+
+
+class TrellisSweepPrefillExecutor:
+    """Layer-major weight-once MoE prefill executor with Pareto GPU heavy / CPU tail split.
+
+    For each layer:
+      1. Computes exact per-expert token multiplicity across [T, K].
+      2. Assigns VRAM-hot experts plus top-multiplicity cold experts (up to
+         ``heavy_token_fraction`` with count >= ``min_heavy_tokens``) to the GPU
+         heavy tier, and all remaining low-multiplicity cold experts to the CPU
+         tail tier (zero PCIe weight transfer).
+      3. Batch-reads each unique NVMe-cold expert at most once per layer via
+         ``ExpertsMateReader.read_experts_batch``.
+      4. Accumulates weighted expert outputs in FP32 in deterministic ascending
+         ``expert_id`` order so numerical output matches resident MoE evaluation.
+    """
+
+    def __init__(
+        self,
+        store: ThreeTierExpertStore,
+        *,
+        heavy_token_fraction: float = 0.80,
+        min_heavy_tokens: int = 4,
+        device: str | torch.device | None = None,
+        cache_cold_in_victim: bool = False,
+    ) -> None:
+        frac = float(heavy_token_fraction)
+        if not math.isfinite(frac) or not (0.0 <= frac <= 1.0):
+            raise ValueError(
+                f"heavy_token_fraction must be finite in [0.0, 1.0], got {heavy_token_fraction}"
+            )
+        min_tok = int(min_heavy_tokens)
+        if min_tok < 1:
+            raise ValueError(f"min_heavy_tokens must be >= 1, got {min_heavy_tokens}")
+
+        self.store = store
+        self.device = torch.device(device) if device is not None else store.device
+        self.heavy_token_fraction = frac
+        self.min_heavy_tokens = min_tok
+        self.cache_cold_in_victim = bool(cache_cold_in_victim)
+
+        self._layers_swept = 0
+        self._total_tokens = 0
+        self._total_routes = 0
+        self._unique_experts_evaluated = 0
+        self._cold_blob_reads = 0
+        self._gpu_heavy_routes = 0
+        self._cpu_tail_routes = 0
+        self._weight_once_violations = 0
+
+    def reset_stats(self) -> None:
+        self._layers_swept = 0
+        self._total_tokens = 0
+        self._total_routes = 0
+        self._unique_experts_evaluated = 0
+        self._cold_blob_reads = 0
+        self._gpu_heavy_routes = 0
+        self._cpu_tail_routes = 0
+        self._weight_once_violations = 0
+
+    def stats(self) -> TrellisSweepStats:
+        return TrellisSweepStats(
+            layers_swept=self._layers_swept,
+            total_tokens=self._total_tokens,
+            total_routes=self._total_routes,
+            unique_experts_evaluated=self._unique_experts_evaluated,
+            cold_blob_reads=self._cold_blob_reads,
+            gpu_heavy_routes=self._gpu_heavy_routes,
+            cpu_tail_routes=self._cpu_tail_routes,
+            weight_once_violations=self._weight_once_violations,
+        )
+
+    def plan_layer(self, layer_id: int, topk_ids: torch.Tensor) -> TrellisSweepLayerPlan:
+        """Build a Pareto GPU-heavy / CPU-tail execution plan for one layer."""
+        lid = int(layer_id)
+        if not (0 <= lid < self.store.num_layers):
+            raise ValueError(f"layer_id {lid} out of range [0, {self.store.num_layers})")
+
+        ids_2d = topk_ids.detach().cpu().reshape(-1, topk_ids.shape[-1])
+        ids_list = ids_2d.tolist()
+        num_exp = self.store.num_experts_per_layer
+
+        token_counts: dict[int, int] = {}
+        total_routes = 0
+        for row in ids_list:
+            for raw_eid in row:
+                eid = int(raw_eid)
+                if 0 <= eid < num_exp:
+                    token_counts[eid] = token_counts.get(eid, 0) + 1
+                    total_routes += 1
+
+        if not token_counts:
+            return TrellisSweepLayerPlan(
+                layer_id=lid,
+                heavy_gpu_experts=(),
+                tail_cpu_experts=(),
+                vram_hot_experts=(),
+                cold_reads_needed=(),
+                token_counts={},
+                heavy_token_fraction_actual=0.0,
+            )
+
+        vram_hot: list[int] = []
+        cold_active: list[int] = []
+        for eid in sorted(token_counts.keys()):
+            if self.store.is_vram_hot(lid, eid):
+                vram_hot.append(eid)
+            else:
+                cold_active.append(eid)
+
+        heavy_set: set[int] = set(vram_hot)
+        heavy_routes = sum(token_counts[eid] for eid in vram_hot)
+        target_heavy_routes = self.heavy_token_fraction * float(total_routes)
+
+        # Sort cold experts by descending token multiplicity, tie-break ascending expert_id.
+        cold_sorted = sorted(cold_active, key=lambda e: (-token_counts[e], e))
+        tail_cpu: list[int] = []
+        for eid in cold_sorted:
+            cnt = token_counts[eid]
+            if float(heavy_routes) < target_heavy_routes and cnt >= self.min_heavy_tokens:
+                heavy_set.add(eid)
+                heavy_routes += cnt
+            else:
+                tail_cpu.append(eid)
+
+        heavy_gpu_sorted = tuple(sorted(heavy_set))
+        tail_cpu_sorted = tuple(sorted(tail_cpu))
+        vram_hot_sorted = tuple(sorted(vram_hot))
+        cold_reads_sorted = tuple(sorted(cold_active))
+        actual_frac = float(heavy_routes) / float(total_routes) if total_routes > 0 else 0.0
+
+        return TrellisSweepLayerPlan(
+            layer_id=lid,
+            heavy_gpu_experts=heavy_gpu_sorted,
+            tail_cpu_experts=tail_cpu_sorted,
+            vram_hot_experts=vram_hot_sorted,
+            cold_reads_needed=cold_reads_sorted,
+            token_counts=token_counts,
+            heavy_token_fraction_actual=actual_frac,
+        )
+
+    def sweep_layer(
+        self,
+        layer_id: int,
+        x_tokens: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        *,
+        shared_expert: nn.Module | None = None,
+    ) -> tuple[torch.Tensor, TrellisSweepLayerPlan]:
+        """Execute one MoE layer weight-once across all tokens with Pareto GPU/CPU split."""
+        lid = int(layer_id)
+        plan = self.plan_layer(lid, topk_ids)
+
+        orig_shape = x_tokens.shape
+        orig_dtype = x_tokens.dtype
+        out_device = x_tokens.device
+        x2d = x_tokens.reshape(-1, x_tokens.shape[-1])
+        num_tokens, hidden_dim = int(x2d.shape[0]), int(x2d.shape[1])
+
+        if num_tokens == 0:
+            self._layers_swept += 1
+            return torch.empty(orig_shape, dtype=orig_dtype, device=out_device), plan
+
+        ids_2d = topk_ids.detach().cpu().reshape(num_tokens, -1)
+        w_2d = topk_weights.detach().cpu().to(torch.float32).reshape(num_tokens, -1)
+        ids_list = ids_2d.tolist()
+        w_list = w_2d.tolist()
+        num_exp = self.store.num_experts_per_layer
+
+        # Group token indices and routing weights per unique expert_id.
+        expert_tok_indices: dict[int, list[int]] = {}
+        expert_tok_weights: dict[int, list[float]] = {}
+        total_routes = 0
+        for tok_idx in range(num_tokens):
+            row_ids = ids_list[tok_idx]
+            row_ws = w_list[tok_idx]
+            for eid_raw, w_raw in zip(row_ids, row_ws):
+                eid = int(eid_raw)
+                if 0 <= eid < num_exp:
+                    expert_tok_indices.setdefault(eid, []).append(tok_idx)
+                    expert_tok_weights.setdefault(eid, []).append(float(w_raw))
+                    total_routes += 1
+
+        heavy_set = set(plan.heavy_gpu_experts)
+        tail_set = set(plan.tail_cpu_experts)
+
+        # Resolve all active experts for this layer: VRAM hot -> RAM victim -> single batch NVMe read.
+        resolved: dict[int, QuantizedExpertFFN] = {}
+        nvme_needed: list[int] = []
+        cold_read_counts: dict[int, int] = {}
+
+        for eid in plan.vram_hot_experts:
+            exp_mod = self.store.get_vram_expert(lid, eid)
+            if exp_mod is not None:
+                resolved[eid] = exp_mod
+            else:
+                nvme_needed.append(eid)
+
+        for eid in plan.cold_reads_needed:
+            if eid in resolved:
+                continue
+            target_dev = self.device if eid in heavy_set else torch.device("cpu")
+            ram_exp = self.store.victim_cache.get_expert((lid, eid), device=target_dev)
+            if ram_exp is not None:
+                self.store.ram_victim_hits += 1
+                resolved[eid] = ram_exp
+            else:
+                nvme_needed.append(eid)
+
+        nvme_unique = sorted(set(nvme_needed))
+        cold_reads_this_layer = 0
+        if nvme_unique:
+            batch_keys = [(lid, eid) for eid in nvme_unique]
+            raw_map = self.store.reader.read_experts_batch(batch_keys)
+            self.store.nvme_misses += len(nvme_unique)
+            for eid in nvme_unique:
+                cold_read_counts[eid] = cold_read_counts.get(eid, 0) + 1
+                cold_reads_this_layer += 1
+                raw = raw_map[(lid, eid)]
+                target_dev = self.device if eid in heavy_set else torch.device("cpu")
+                exp_mod = deserialize_expert_blob(raw, device=target_dev)
+                if self.cache_cold_in_victim and not self.store.is_vram_hot(lid, eid):
+                    cpu_mod = (
+                        exp_mod
+                        if target_dev.type == "cpu"
+                        else deserialize_expert_blob(raw, device="cpu")
+                    )
+                    self.store.victim_cache.put((lid, eid), raw, expert_mod=cpu_mod)
+                resolved[eid] = exp_mod
+
+        violations = sum(1 for c in cold_read_counts.values() if c > 1)
+
+        x_f32_gpu = x2d.detach().to(device=self.device, dtype=torch.float32)
+        x_f32_cpu = x2d.detach().to(device="cpu", dtype=torch.float32)
+
+        with torch.no_grad():
+            if shared_expert is not None:
+                out_acc = shared_expert(x2d).to(device=out_device, dtype=torch.float32)
+            else:
+                out_acc = torch.zeros((num_tokens, hidden_dim), dtype=torch.float32, device=out_device)
+
+            gpu_routes = 0
+            cpu_routes = 0
+
+            # Deterministic ascending expert_id accumulation matching resident evaluation.
+            for eid in sorted(expert_tok_indices.keys()):
+                tok_idxs = expert_tok_indices[eid]
+                tok_ws = expert_tok_weights[eid]
+                exp_mod = resolved[eid]
+                idx_t_cpu = torch.tensor(tok_idxs, dtype=torch.long, device="cpu")
+                w_col = torch.tensor(tok_ws, dtype=torch.float32, device=out_device).unsqueeze(1)
+
+                if eid in heavy_set:
+                    idx_t_dev = idx_t_cpu.to(device=self.device)
+                    x_sub = x_f32_gpu.index_select(0, idx_t_dev)
+                    y_sub = exp_mod(x_sub).to(device=out_device, dtype=torch.float32)
+                    gpu_routes += len(tok_idxs)
+                else:
+                    # Tail expert evaluated on CPU without transferring weights to GPU.
+                    x_sub = x_f32_cpu.index_select(0, idx_t_cpu)
+                    y_sub = exp_mod(x_sub).to(device=out_device, dtype=torch.float32)
+                    if eid in tail_set:
+                        cpu_routes += len(tok_idxs)
+
+                idx_t_out = idx_t_cpu.to(device=out_device)
+                out_acc.index_add_(0, idx_t_out, y_sub * w_col)
+
+        self._layers_swept += 1
+        self._total_tokens += num_tokens
+        self._total_routes += total_routes
+        self._unique_experts_evaluated += len(expert_tok_indices)
+        self._cold_blob_reads += cold_reads_this_layer
+        self._gpu_heavy_routes += gpu_routes
+        self._cpu_tail_routes += cpu_routes
+        self._weight_once_violations += violations
+
+        return out_acc.to(dtype=orig_dtype).reshape(orig_shape), plan
+
+    def sweep_layers(
+        self,
+        layer_inputs: torch.Tensor | Sequence[torch.Tensor],
+        layer_topk_ids: Sequence[torch.Tensor],
+        layer_topk_weights: Sequence[torch.Tensor],
+        *,
+        layer_ids: Sequence[int] | None = None,
+        shared_experts: Sequence[nn.Module | None] | None = None,
+        residual: bool = False,
+    ) -> tuple[list[torch.Tensor], list[TrellisSweepLayerPlan], TrellisSweepStats]:
+        """Run layer-major weight-once prefill across multiple MoE layers."""
+        n_layers = len(layer_topk_ids)
+        if len(layer_topk_weights) != n_layers:
+            raise ValueError("layer_topk_ids and layer_topk_weights must have equal length")
+        if layer_ids is None:
+            lids = list(range(n_layers))
+        else:
+            if len(layer_ids) != n_layers:
+                raise ValueError("layer_ids length mismatch")
+            lids = [int(lid) for lid in layer_ids]
+        if shared_experts is not None and len(shared_experts) != n_layers:
+            raise ValueError("shared_experts length mismatch")
+
+        outputs: list[torch.Tensor] = []
+        plans: list[TrellisSweepLayerPlan] = []
+        cur_x: torch.Tensor | None = (
+            layer_inputs if isinstance(layer_inputs, torch.Tensor) else None
+        )
+        if cur_x is None and len(layer_inputs) != n_layers:
+            raise ValueError("layer_inputs sequence length must match layer_topk_ids")
+
+        for i in range(n_layers):
+            x_in = cur_x if cur_x is not None else layer_inputs[i]
+            assert isinstance(x_in, torch.Tensor)
+            sh = shared_experts[i] if shared_experts is not None else None
+            y_out, plan = self.sweep_layer(
+                lids[i],
+                x_in,
+                layer_topk_ids[i],
+                layer_topk_weights[i],
+                shared_expert=sh,
+            )
+            outputs.append(y_out)
+            plans.append(plan)
+            if cur_x is not None and residual:
+                cur_x = cur_x + y_out
+
+        return outputs, plans, self.stats()
+
+
 __all__ = [
     "EXPERTS_MATE_ALIGNMENT",
     "EXPERTS_MATE_MAGIC",
@@ -3644,6 +4001,9 @@ __all__ = [
     "S2MoELosslessSpecHelper",
     "SpecterSpeculativePrefetcher",
     "ThreeTierExpertStore",
+    "TrellisSweepLayerPlan",
+    "TrellisSweepPrefillExecutor",
+    "TrellisSweepStats",
     "align_up_4k",
     "allocate_nonuniform_vram_slots",
     "create_async_offload_manager",

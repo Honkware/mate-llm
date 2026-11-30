@@ -220,6 +220,10 @@ class DoubleHadamardTrellisLinear(nn.Module):
         jarq_iters: int = 1,
         grad_w: torch.Tensor | None = None,
         tr_alpha: float = 0.25,
+        h_g: torch.Tensor | None = None,
+        df_viterbi: bool = False,
+        curvetq_start: bool = False,
+        xor_trellis_2b: bool = False,
     ) -> DoubleHadamardTrellisLinear:
         if weight.ndim != 2:
             raise ValueError(f"expected 2D weight tensor, got shape {tuple(weight.shape)}")
@@ -265,12 +269,65 @@ class DoubleHadamardTrellisLinear(nn.Module):
             g_left = _apply_left_hadamard(g_rowpad, signs_out_dev, b_out, inverse=False)
             del g_rowpad, g_f32
 
+        # Rotate output Hessian H_G -> U H_G U^T for 2D Kronecker Bi-LDLQ (fixing the
+        # diag(U H_G U^T) ~= const blind spot of 1D diagonal weighting).
+        h_g_rot: torch.Tensor | None = None
+        eff_mode = mode
+        eff_hessian = hessian
+        if h_g is not None:
+            hg_t = h_g.detach().to(device=dev, dtype=torch.float32)
+            n_out_blocks = padded_out // b_out
+            if hg_t.ndim == 1:
+                if hg_t.numel() != out_features:
+                    raise ValueError(
+                        f"1D h_g must have length {out_features}, got {hg_t.numel()}"
+                    )
+                d_pad = torch.ones((padded_out,), dtype=torch.float32, device=dev)
+                d_pad[:out_features] = hg_t.clamp_min(1e-12)
+                h_mat = _get_hadamard_mat(b_out, dev, torch.float32)
+                u_blocks = h_mat.unsqueeze(0) * signs_out_dev.to(torch.float32).view(n_out_blocks, 1, b_out)
+                h_g_rot = (u_blocks * d_pad.view(n_out_blocks, 1, b_out)) @ u_blocks.transpose(1, 2)
+            elif hg_t.ndim == 2:
+                if tuple(hg_t.shape) != (out_features, out_features):
+                    raise ValueError(
+                        f"2D h_g must have shape ({out_features}, {out_features}), got {tuple(hg_t.shape)}"
+                    )
+                if padded_out > out_features:
+                    hg_pad = torch.eye(padded_out, dtype=torch.float32, device=dev)
+                    hg_pad[:out_features, :out_features] = hg_t
+                else:
+                    hg_pad = hg_t
+                tmp_hg = _apply_left_hadamard(hg_pad, signs_out_dev, b_out, inverse=False)
+                h_g_rot = _apply_left_hadamard(tmp_hg.T.contiguous(), signs_out_dev, b_out, inverse=False).T.contiguous()
+            elif hg_t.ndim == 3:
+                # Block-diagonal [n_blocks, blk, blk] (e.g. FastKron output Hessian sketch).
+                if hg_t.shape[1] == b_out and hg_t.shape[2] == b_out and hg_t.shape[0] == n_out_blocks:
+                    h_mat = _get_hadamard_mat(b_out, dev, torch.float32)
+                    u_blocks = h_mat.unsqueeze(0) * signs_out_dev.to(torch.float32).view(n_out_blocks, 1, b_out)
+                    h_g_rot = u_blocks @ hg_t @ u_blocks.transpose(1, 2)
+                else:
+                    blk = hg_t.shape[1]
+                    hg_pad = torch.eye(padded_out, dtype=torch.float32, device=dev)
+                    for bi in range(hg_t.shape[0]):
+                        r0 = bi * blk
+                        r1 = min(padded_out, r0 + blk)
+                        sz = r1 - r0
+                        if sz > 0:
+                            hg_pad[r0:r1, r0:r1] = hg_t[bi, :sz, :sz]
+                    tmp_hg = _apply_left_hadamard(hg_pad, signs_out_dev, b_out, inverse=False)
+                    h_g_rot = _apply_left_hadamard(tmp_hg.T.contiguous(), signs_out_dev, b_out, inverse=False).T.contiguous()
+            else:
+                raise ValueError(f"h_g must be 1D, 2D, or 3D, got shape {tuple(hg_t.shape)}")
+            eff_mode = "ldlq"
+            if eff_hessian is None:
+                eff_hessian = torch.eye(in_features, dtype=torch.float32, device=dev)
+
         qm = quantize_matrix(
             w_left,
             bits=bits,
             trellis_depth=trellis_depth,
-            mode=mode,
-            hessian=hessian,
+            mode=eff_mode,
+            hessian=eff_hessian,
             beam_width=beam_width,
             seed=seed,
             role=role,
@@ -282,6 +339,11 @@ class DoubleHadamardTrellisLinear(nn.Module):
             jarq_iters=jarq_iters,
             grad_w=g_left,
             tr_alpha=tr_alpha,
+            df_viterbi=df_viterbi,
+            curvetq_start=curvetq_start,
+            xor_trellis_2b=xor_trellis_2b,
+            h_g=h_g_rot,
+            subspace_dim_out=b_out,
         )
         return cls(
             qm=qm,
@@ -313,6 +375,10 @@ class DoubleHadamardTrellisLinear(nn.Module):
         jarq_iters: int = 1,
         grad_w: torch.Tensor | None = None,
         tr_alpha: float = 0.25,
+        h_g: torch.Tensor | None = None,
+        df_viterbi: bool = False,
+        curvetq_start: bool = False,
+        xor_trellis_2b: bool = False,
     ) -> DoubleHadamardTrellisLinear:
         return cls.from_weight(
             linear.weight.data,
@@ -334,6 +400,10 @@ class DoubleHadamardTrellisLinear(nn.Module):
             jarq_iters=jarq_iters,
             grad_w=grad_w,
             tr_alpha=tr_alpha,
+            h_g=h_g,
+            df_viterbi=df_viterbi,
+            curvetq_start=curvetq_start,
+            xor_trellis_2b=xor_trellis_2b,
         )
 
     @property

@@ -650,11 +650,22 @@ class FastDecodeRunner:
         gemma4_kv_storage: str = "fp8",
         use_polygraph: bool = False,
         polygraph_max_m: int | None = None,
+        ostinato_spec_cold_budget: int | None = None,
+        ostinato_spec_min_horizon: int = 1,
+        ostinato_prefetch_cb: Callable[[int, Sequence[int]], Any] | None = None,
     ) -> None:
         if max_seq_len < 1:
             raise ValueError(f"max_seq_len must be positive, got {max_seq_len}")
         if polygraph_max_m is not None and int(polygraph_max_m) < 1:
             raise ValueError(f"polygraph_max_m must be >= 1, got {polygraph_max_m}")
+        if ostinato_spec_cold_budget is not None and int(ostinato_spec_cold_budget) < 0:
+            raise ValueError(
+                f"ostinato_spec_cold_budget must be >= 0, got {ostinato_spec_cold_budget}"
+            )
+        if int(ostinato_spec_min_horizon) < 1:
+            raise ValueError(
+                f"ostinato_spec_min_horizon must be >= 1, got {ostinato_spec_min_horizon}"
+            )
         if kv_mode == "r4":
             kv_mode = "r4kv"
         if kv_mode not in ("e8", "fp16", "kvarn", "r4kv", "gemma4_compact"):
@@ -689,6 +700,12 @@ class FastDecodeRunner:
         self.gemma4_kv_storage = str(gemma4_kv_storage)
         self.use_polygraph = bool(use_polygraph)
         self._polygraph_max_m_arg = int(polygraph_max_m) if polygraph_max_m is not None else None
+        self.ostinato_spec_cold_budget: int | None = (
+            int(ostinato_spec_cold_budget) if ostinato_spec_cold_budget is not None else None
+        )
+        self.ostinato_spec_min_horizon: int = int(ostinato_spec_min_horizon)
+        self.ostinato_prefetch_cb: Callable[[int, Sequence[int]], Any] | None = ostinato_prefetch_cb
+        self._ostinato_staged_count: int = 0
         self.seed = int(seed)
         self.pin_embed_tokens = bool(pin_embed_tokens)
         self._screened_head_mode = use_screened_head
@@ -1069,8 +1086,15 @@ class FastDecodeRunner:
             if self._polygraph_max_m_arg is not None
             else default_poly_max_m
         )
+        from .cuda_ext._ops_spec import OSTINATO_PLAN_SIZE
+
+        plan_elems = (
+            OSTINATO_PLAN_SIZE
+            if self.ostinato_spec_cold_budget is not None
+            else cuda_ext.POLYGRAPH_PLAN_SIZE
+        )
         self._polygraph_plan_buf: torch.Tensor = torch.zeros(
-            (cuda_ext.POLYGRAPH_PLAN_SIZE,), dtype=torch.int32, device=self.device
+            (plan_elems,), dtype=torch.int32, device=self.device
         )
         self._polygraph_verify_graph: Any = None
         self._polygraph_capture_count: int = 0
@@ -2526,6 +2550,99 @@ class FastDecodeRunner:
             "last_plan": dict(self._polygraph_last_plan),
             "plan_buf": plan_vals,
         }
+
+    def compute_ostinato_spec_horizon(
+        self,
+        router_topk_ids: torch.Tensor,
+        hot_expert_mask: torch.Tensor,
+        *,
+        max_horizon: int | None = None,
+        cold_budget: int | None = None,
+        min_horizon: int | None = None,
+    ) -> int:
+        """Compute router-budgeted adaptive speculative horizon inside _polygraph_plan_buf.
+
+        Updates plan_buf[2] (active_tokens), plan_buf[4] (active_tiles), and extended
+        slots plan_buf[8..11] (when len(plan_buf) >= 12) via zero-host-sync CUDA kernel
+        when on GPU or exact CPU fallback.
+        """
+        from .cuda_ext._ops_spec import (
+            OSTINATO_PLAN_SIZE,
+            OSTINATO_SLOT_ADAPTIVE_HORIZON,
+            OSTINATO_SLOT_COLD_BUDGET,
+            OSTINATO_SLOT_PREDICTED_COLD,
+            OSTINATO_SLOT_STAGING_EPOCH,
+            POLYGRAPH_SLOT_ACTIVE_TOKENS,
+            ostinato_budget_horizon,
+        )
+
+        eff_max = self._polygraph_max_m if max_horizon is None else min(self._polygraph_max_m, int(max_horizon))
+        eff_budget = (
+            int(cold_budget)
+            if cold_budget is not None
+            else (int(self.ostinato_spec_cold_budget) if self.ostinato_spec_cold_budget is not None else 0)
+        )
+        eff_min = int(min_horizon) if min_horizon is not None else int(self.ostinato_spec_min_horizon)
+        ostinato_budget_horizon(
+            self._polygraph_plan_buf,
+            router_topk_ids,
+            hot_expert_mask,
+            max_horizon=eff_max,
+            cold_budget=eff_budget,
+            min_horizon=eff_min,
+        )
+        horizon = int(self._polygraph_plan_buf[POLYGRAPH_SLOT_ACTIVE_TOKENS].item())
+        self._polygraph_last_plan["active_tokens"] = horizon
+        self._polygraph_last_plan["active_tiles"] = horizon
+        if self._polygraph_plan_buf.numel() >= OSTINATO_PLAN_SIZE:
+            self._polygraph_last_plan["adaptive_horizon"] = int(
+                self._polygraph_plan_buf[OSTINATO_SLOT_ADAPTIVE_HORIZON].item()
+            )
+            self._polygraph_last_plan["predicted_cold_experts"] = int(
+                self._polygraph_plan_buf[OSTINATO_SLOT_PREDICTED_COLD].item()
+            )
+            self._polygraph_last_plan["cold_expert_budget"] = int(
+                self._polygraph_plan_buf[OSTINATO_SLOT_COLD_BUDGET].item()
+            )
+            self._polygraph_last_plan["staging_epoch"] = int(
+                self._polygraph_plan_buf[OSTINATO_SLOT_STAGING_EPOCH].item()
+            )
+        return horizon
+
+    def stage_draft_window_cold_experts(
+        self,
+        predicted_experts_by_layer: dict[int, Sequence[int]],
+        *,
+        hot_experts_by_layer: dict[int, set[int] | Sequence[int]] | None = None,
+        prefetch_cb: Callable[[int, Sequence[int]], Any] | None = None,
+    ) -> dict[int, list[int]]:
+        """Stage cold experts predicted across the speculative draft window asynchronously.
+
+        Filters out experts already resident in ``hot_experts_by_layer``, deduplicates
+        preserving order, and invokes ``prefetch_cb(layer_id, cold_ids)`` (or
+        ``self.ostinato_prefetch_cb``) to overlap cold-expert staging with drafting.
+        """
+        cb = prefetch_cb if prefetch_cb is not None else self.ostinato_prefetch_cb
+        staged: dict[int, list[int]] = {}
+        for lid, raw_ids in predicted_experts_by_layer.items():
+            layer_id = int(lid)
+            hot_set: set[int] = set()
+            if hot_experts_by_layer is not None and layer_id in hot_experts_by_layer:
+                hot_set = {int(e) for e in hot_experts_by_layer[layer_id]}
+            seen: set[int] = set()
+            cold_ids: list[int] = []
+            for raw_e in raw_ids:
+                eid = int(raw_e)
+                if eid in hot_set or eid in seen:
+                    continue
+                seen.add(eid)
+                cold_ids.append(eid)
+            if cold_ids:
+                staged[layer_id] = cold_ids
+                self._ostinato_staged_count += len(cold_ids)
+                if cb is not None:
+                    cb(layer_id, cold_ids)
+        return staged
 
     def _capture_polygraph_verify(self, pos: int) -> None:
         max_m = self._polygraph_max_m

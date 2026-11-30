@@ -6580,6 +6580,608 @@ r4kv_multiq16_tree_verify_kernel(
 }
 
 // ---------------------------------------------------------------------------
+// Kernel 7b: R4-TensorSpec Verify Attention
+//   Fuses GQA heads x SpecTree candidate tokens into 16-row MMA tiles using
+//   direct-register mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+//   (__CUDA_ARCH__ >= 800; portable across Ampere/Hopper/Blackwell sm_120a),
+//   warp-uniform Block-BLASST (__ballot_sync) skipping full 16-token V HBM
+//   loads when all packed rows fall below R4_VSKIP_LOG2, and Sprint 2 FA-4
+//   r4_fast_exp2f.
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ void r4_mma_m16n8k16_f32_f16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    float c0, float c1, float c2, float c3) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, "
+        "{%8, %9}, "
+        "{%10, %11, %12, %13};\n"
+        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "f"(c0), "f"(c1), "f"(c2), "f"(c3));
+#else
+    d0 = c0;
+    d1 = c1;
+    d2 = c2;
+    d3 = c3;
+#endif
+}
+
+__device__ __forceinline__ uint32_t r4_pack_h2_u32(__half h0, __half h1) {
+    __half2 hh = __halves2half2(h0, h1);
+    return *reinterpret_cast<const uint32_t*>(&hh);
+}
+
+template <int K_BITS, int V_BITS, int GQA_TILE, int M_TILE, int IS_PAGED>
+__global__ void __launch_bounds__(32, 8)
+r4kv_tensorspec_verify_kernel(
+    const float* __restrict__ q_in,
+    const uint8_t* __restrict__ k_packed,
+    const __half* __restrict__ k_scales,
+    const uint8_t* __restrict__ v_packed,
+    const __half* __restrict__ v_scales,
+    const void* __restrict__ prefix_len_ptr,
+    const uint32_t* __restrict__ tree_mask,
+    const void* __restrict__ k_tree,
+    const void* __restrict__ v_tree,
+    const int32_t* __restrict__ block_table,
+    float* __restrict__ out_final,
+    int n_q_heads,
+    int n_kv_heads,
+    int gqa_ratio,
+    int m_tok,
+    int max_seq_len,
+    int max_blocks,
+    int page_size,
+    int num_blocks,
+    int dim,
+    int head_dim,
+    int k_bpt,
+    int v_bpt,
+    int n_groups,
+    int pref_is_i64,
+    int pref_per_batch,
+    int mask_per_batch,
+    int tree_kv_dtype,
+    int q_is_rotated,
+    float scale_log2) {
+    static_assert(GQA_TILE >= 1 && GQA_TILE <= 16, "GQA_TILE must be in [1, 16]");
+    static_assert(M_TILE >= 1 && M_TILE <= 16, "M_TILE must be in [1, 16]");
+
+    // Grid: (n_kv_heads, num_row_tiles, batch)
+    // Each CTA is a single 32-thread warp computing up to 16 packed (gqa_head, tree_node)
+    // query rows sharing one KV head so every K/V HBM load is amortized across GQA x SpecTree.
+    const int kvh = static_cast<int>(blockIdx.x);
+    const int row_tile = static_cast<int>(blockIdx.y);
+    const int b = static_cast<int>(blockIdx.z);
+    const int lane = static_cast<int>(threadIdx.x);
+    const int group_id = lane >> 2;
+    const int tid_in_grp = lane & 3;
+
+    const int total_rows = gqa_ratio * m_tok;
+    const int row_base = row_tile * 16;
+    if (row_base >= total_rows) {
+        return;
+    }
+    const int n_rows = (total_rows - row_base < 16) ? (total_rows - row_base) : 16;
+
+    int pref_len = 0;
+    if (pref_is_i64) {
+        const auto* pl = reinterpret_cast<const int64_t*>(prefix_len_ptr);
+        pref_len = static_cast<int>(pl[pref_per_batch ? b : 0]);
+    } else {
+        const auto* pl = reinterpret_cast<const int32_t*>(prefix_len_ptr);
+        pref_len = static_cast<int>(pl[pref_per_batch ? b : 0]);
+    }
+    if (pref_len < 0) pref_len = 0;
+    if (pref_len > max_seq_len) pref_len = max_seq_len;
+
+    const int32_t* bt_row = IS_PAGED ? (block_table + static_cast<int64_t>(b) * max_blocks) : nullptr;
+    const uint32_t* mask_row = nullptr;
+    if (tree_mask != nullptr) {
+        mask_row = tree_mask + (mask_per_batch ? static_cast<int64_t>(b) * m_tok : 0);
+    }
+
+    // Shared memory staging for 16 packed Q rows [16, dim], 16-token KV tile [16, 16],
+    // scores/probs [16, 16], and FP32 output accumulator [16, dim].
+    extern __shared__ float smem_raw[];
+    __half* sh_q_h = reinterpret_cast<__half*>(smem_raw);
+    __half* sh_kv_h = sh_q_h + 16 * dim;              // [16, 16] FP16 tile
+    __half* sh_p_h = sh_kv_h + 16 * 16;               // [16, 16] FP16 probs
+    float* sh_scores = reinterpret_cast<float*>(sh_p_h + 16 * 16);  // [16, 16] FP32 scores
+    float* sh_o = sh_scores + 16 * 16;                // [16, dim] FP32 output
+    float* sh_tmp = sh_o + 16 * dim;                  // [dim] FP32 scratch for FWHT
+
+    // 1. Load up to 16 packed (gqa_head, tree_node) Q rows; rotate via FWHT if unrotated.
+    for (int r = 0; r < 16; ++r) {
+        if (r < n_rows) {
+            const int packed_idx = row_base + r;
+            const int g_idx = packed_idx / m_tok;
+            const int m_idx = packed_idx - g_idx * m_tok;
+            const int qh = kvh * gqa_ratio + g_idx;
+            const int64_t q_off = (((static_cast<int64_t>(b) * n_q_heads + qh) * m_tok) + m_idx) * dim;
+            for (int d = lane; d < dim; d += 32) {
+                sh_tmp[d] = q_in[q_off + d];
+            }
+            __syncwarp();
+            if (!q_is_rotated) {
+                r4_warp_fwht_smem(sh_tmp, dim, lane);
+                __syncwarp();
+            }
+            for (int d = lane; d < dim; d += 32) {
+                sh_q_h[r * dim + d] = __float2half_rn(sh_tmp[d]);
+                sh_o[r * dim + d] = 0.0f;
+            }
+        } else {
+            for (int d = lane; d < dim; d += 32) {
+                sh_q_h[r * dim + d] = __float2half_rn(0.0f);
+                sh_o[r * dim + d] = 0.0f;
+            }
+        }
+    }
+    __syncwarp();
+
+    // Per-row online softmax state (stored in shared memory for 16 rows).
+    __shared__ float sh_row_m[16];
+    __shared__ float sh_row_l[16];
+    __shared__ float sh_row_alpha[16];
+    if (lane < 16) {
+        sh_row_m[lane] = -1e30f;
+        sh_row_l[lane] = 0.0f;
+        sh_row_alpha[lane] = 0.0f;
+    }
+    __syncwarp();
+
+    const int64_t kv_base_contig = (static_cast<int64_t>(b) * n_kv_heads + kvh) * max_seq_len;
+    const int n_blk16 = dim >> 4;
+
+    // 2. Stream prefix KV in 16-token tiles with direct-register m16n8k16 MMA + Block-BLASST.
+    for (int t0 = 0; t0 < pref_len; t0 += 16) {
+        const int t_valid = (pref_len - t0 < 16) ? (pref_len - t0) : 16;
+
+        // Compute Q [16, dim] @ K_tile^T [dim, 16] in two 8-column m16n8k16 subtiles.
+        #pragma unroll
+        for (int n_sub = 0; n_sub < 2; ++n_sub) {
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            const int tok_sub_base = t0 + n_sub * 8;
+
+            for (int blk16 = 0; blk16 < n_blk16; ++blk16) {
+                const int d_base = blk16 << 4;
+                const int g_idx = blk16 >> 1;
+
+                // Lanes 0..7 each unpack 16 K elements for 1 token into sh_kv_h[8][16].
+                if (lane < 8) {
+                    const int tok = tok_sub_base + lane;
+                    if (tok < pref_len) {
+                        const uint8_t* kp_tok = nullptr;
+                        const __half* ks_tok = nullptr;
+                        if constexpr (IS_PAGED) {
+                            const int l_blk = tok / page_size;
+                            const int p_off = tok - l_blk * page_size;
+                            const int p_blk = bt_row[l_blk];
+                            if (p_blk >= 0 && p_blk < num_blocks) {
+                                const int64_t slot = ((static_cast<int64_t>(p_blk) * n_kv_heads + kvh) * page_size) + p_off;
+                                kp_tok = k_packed + slot * k_bpt;
+                                ks_tok = k_scales + slot * n_groups;
+                            }
+                        } else {
+                            const int64_t slot = kv_base_contig + tok;
+                            kp_tok = k_packed + slot * k_bpt;
+                            ks_tok = k_scales + slot * n_groups;
+                        }
+                        if (kp_tok != nullptr) {
+                            __half2 kh[8];
+                            r4_unpack_16_h2<K_BITS>(kp_tok, blk16, kh);
+                            const __half2 sc2 = __half2half2(ks_tok[g_idx]);
+                            __half2* dst_h2 = reinterpret_cast<__half2*>(sh_kv_h + lane * 16);
+                            #pragma unroll
+                            for (int u = 0; u < 8; ++u) {
+                                dst_h2[u] = __hmul2(kh[u], sc2);
+                            }
+                        } else {
+                            #pragma unroll
+                            for (int u = 0; u < 16; ++u) {
+                                sh_kv_h[lane * 16 + u] = __float2half_rn(0.0f);
+                            }
+                        }
+                    } else {
+                        #pragma unroll
+                        for (int u = 0; u < 16; ++u) {
+                            sh_kv_h[lane * 16 + u] = __float2half_rn(0.0f);
+                        }
+                    }
+                }
+                __syncwarp();
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                const int r0 = group_id;
+                const int r1 = group_id + 8;
+                const int c0 = tid_in_grp * 2;
+                const int c1 = c0 + 8;
+                const uint32_t a0 = r4_pack_h2_u32(sh_q_h[r0 * dim + d_base + c0], sh_q_h[r0 * dim + d_base + c0 + 1]);
+                const uint32_t a1 = r4_pack_h2_u32(sh_q_h[r1 * dim + d_base + c0], sh_q_h[r1 * dim + d_base + c0 + 1]);
+                const uint32_t a2 = r4_pack_h2_u32(sh_q_h[r0 * dim + d_base + c1], sh_q_h[r0 * dim + d_base + c1 + 1]);
+                const uint32_t a3 = r4_pack_h2_u32(sh_q_h[r1 * dim + d_base + c1], sh_q_h[r1 * dim + d_base + c1 + 1]);
+                const uint32_t b0 = r4_pack_h2_u32(sh_kv_h[group_id * 16 + c0], sh_kv_h[group_id * 16 + c0 + 1]);
+                const uint32_t b1 = r4_pack_h2_u32(sh_kv_h[group_id * 16 + c1], sh_kv_h[group_id * 16 + c1 + 1]);
+                r4_mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, d0, d1, d2, d3);
+#else
+                const int r0 = group_id;
+                const int r1 = group_id + 8;
+                const int col0 = tid_in_grp * 2;
+                const int col1 = col0 + 1;
+                #pragma unroll
+                for (int kk = 0; kk < 16; ++kk) {
+                    const float q0 = __half2float(sh_q_h[r0 * dim + d_base + kk]);
+                    const float q1 = __half2float(sh_q_h[r1 * dim + d_base + kk]);
+                    const float k0 = __half2float(sh_kv_h[col0 * 16 + kk]);
+                    const float k1 = __half2float(sh_kv_h[col1 * 16 + kk]);
+                    d0 = fmaf(q0, k0, d0);
+                    d1 = fmaf(q0, k1, d1);
+                    d2 = fmaf(q1, k0, d2);
+                    d3 = fmaf(q1, k1, d3);
+                }
+#endif
+                __syncwarp();
+            }
+
+            // Store [16, 8] FP32 scores into sh_scores[16, 16].
+            const int c_off = n_sub * 8 + tid_in_grp * 2;
+            sh_scores[group_id * 16 + c_off] = d0 * scale_log2;
+            sh_scores[group_id * 16 + c_off + 1] = d1 * scale_log2;
+            sh_scores[(group_id + 8) * 16 + c_off] = d2 * scale_log2;
+            sh_scores[(group_id + 8) * 16 + c_off + 1] = d3 * scale_log2;
+        }
+        __syncwarp();
+
+        // Warp-uniform Block-BLASST check across all 16 packed rows BEFORE any V HBM load.
+        bool lane_active = false;
+        if (lane < n_rows) {
+            float tile_max = -1e30f;
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                if (j < t_valid) {
+                    tile_max = fmaxf(tile_max, sh_scores[lane * 16 + j]);
+                }
+            }
+            const float cur_m = sh_row_m[lane];
+            const float cur_l = sh_row_l[lane];
+            const float tile_max_diff = tile_max - cur_m;
+            if (cur_l <= 0.0f || tile_max_diff > R4_VSKIP_LOG2) {
+                lane_active = true;
+            }
+        }
+        const unsigned active_mask = __ballot_sync(0xFFFFFFFFu, lane_active);
+        if (active_mask == 0u) {
+            // Entire 16-token KV tile is below R4_VSKIP_LOG2 for every packed GQA x SpecTree row:
+            // skip V HBM loads, V unpack, and PV MMA completely.
+            continue;
+        }
+
+        // Update online softmax per packed row using Sprint 2 FA-4 r4_fast_exp2f.
+        if (lane < n_rows) {
+            float tile_max = -1e30f;
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                if (j < t_valid) {
+                    tile_max = fmaxf(tile_max, sh_scores[lane * 16 + j]);
+                }
+            }
+            const float prev_m = sh_row_m[lane];
+            const float prev_l = sh_row_l[lane];
+            const float m_new = fmaxf(prev_m, tile_max);
+            const float alpha = (prev_l > 0.0f) ? r4_fast_exp2f(prev_m - m_new) : 0.0f;
+            float l_tile = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                float p_val = 0.0f;
+                if (j < t_valid) {
+                    const float diff = sh_scores[lane * 16 + j] - m_new;
+                    if (diff > R4_EXP_CLAMP_LOG2) {
+                        p_val = r4_fast_exp2f(diff);
+                    }
+                }
+                sh_p_h[lane * 16 + j] = __float2half_rn(p_val);
+                l_tile += p_val;
+            }
+            sh_row_m[lane] = m_new;
+            sh_row_l[lane] = fmaf(prev_l, alpha, l_tile);
+            sh_row_alpha[lane] = alpha;
+        } else if (lane < 16) {
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                sh_p_h[lane * 16 + j] = __float2half_rn(0.0f);
+            }
+            sh_row_alpha[lane] = 1.0f;
+        }
+        __syncwarp();
+
+        // Rescale running O accumulator by per-row alpha.
+        for (int r = 0; r < n_rows; ++r) {
+            const float alpha = sh_row_alpha[r];
+            for (int d = lane; d < dim; d += 32) {
+                sh_o[r * dim + d] *= alpha;
+            }
+        }
+        __syncwarp();
+
+        // Unpack V tile [16, dim] in 16-dim chunks and accumulate P [16, 16] @ V [16, dim] via m16n8k16.
+        for (int blk16 = 0; blk16 < n_blk16; ++blk16) {
+            const int d_base = blk16 << 4;
+            const int g_idx = blk16 >> 1;
+
+            // Lanes 0..15 each unpack 16 V elements for 1 token into sh_kv_h[16][16].
+            if (lane < 16) {
+                const int tok = t0 + lane;
+                if (tok < pref_len) {
+                    const uint8_t* vp_tok = nullptr;
+                    const __half* vs_tok = nullptr;
+                    if constexpr (IS_PAGED) {
+                        const int l_blk = tok / page_size;
+                        const int p_off = tok - l_blk * page_size;
+                        const int p_blk = bt_row[l_blk];
+                        if (p_blk >= 0 && p_blk < num_blocks) {
+                            const int64_t slot = ((static_cast<int64_t>(p_blk) * n_kv_heads + kvh) * page_size) + p_off;
+                            vp_tok = v_packed + slot * v_bpt;
+                            vs_tok = v_scales + slot * n_groups;
+                        }
+                    } else {
+                        const int64_t slot = kv_base_contig + tok;
+                        vp_tok = v_packed + slot * v_bpt;
+                        vs_tok = v_scales + slot * n_groups;
+                    }
+                    if (vp_tok != nullptr) {
+                        __half2 vh[8];
+                        r4_unpack_16_h2<V_BITS>(vp_tok, blk16, vh);
+                        const __half2 sc2 = __half2half2(vs_tok[g_idx]);
+                        __half2* dst_h2 = reinterpret_cast<__half2*>(sh_kv_h + lane * 16);
+                        #pragma unroll
+                        for (int u = 0; u < 8; ++u) {
+                            dst_h2[u] = __hmul2(vh[u], sc2);
+                        }
+                    } else {
+                        #pragma unroll
+                        for (int u = 0; u < 16; ++u) {
+                            sh_kv_h[lane * 16 + u] = __float2half_rn(0.0f);
+                        }
+                    }
+                } else {
+                    #pragma unroll
+                    for (int u = 0; u < 16; ++u) {
+                        sh_kv_h[lane * 16 + u] = __float2half_rn(0.0f);
+                    }
+                }
+            }
+            __syncwarp();
+
+            // Two 8-column MMA subtiles cover the 16 output dims [d_base .. d_base + 15].
+            #pragma unroll
+            for (int n_sub = 0; n_sub < 2; ++n_sub) {
+                const int d_col = d_base + n_sub * 8;
+                const int r0 = group_id;
+                const int r1 = group_id + 8;
+                const int oc0 = d_col + tid_in_grp * 2;
+                const int oc1 = oc0 + 1;
+                float d0 = sh_o[r0 * dim + oc0];
+                float d1 = sh_o[r0 * dim + oc1];
+                float d2 = sh_o[r1 * dim + oc0];
+                float d3 = sh_o[r1 * dim + oc1];
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                const int c0 = tid_in_grp * 2;
+                const int c1 = c0 + 8;
+                const uint32_t a0 = r4_pack_h2_u32(sh_p_h[r0 * 16 + c0], sh_p_h[r0 * 16 + c0 + 1]);
+                const uint32_t a1 = r4_pack_h2_u32(sh_p_h[r1 * 16 + c0], sh_p_h[r1 * 16 + c0 + 1]);
+                const uint32_t a2 = r4_pack_h2_u32(sh_p_h[r0 * 16 + c1], sh_p_h[r0 * 16 + c1 + 1]);
+                const uint32_t a3 = r4_pack_h2_u32(sh_p_h[r1 * 16 + c1], sh_p_h[r1 * 16 + c1 + 1]);
+                // B is [16, 8] col-major: col = group_id (dim n_sub*8 + group_id), k-rows = c0..c0+1, c1..c1+1.
+                const int v_col = n_sub * 8 + group_id;
+                const uint32_t b0 = r4_pack_h2_u32(sh_kv_h[c0 * 16 + v_col], sh_kv_h[(c0 + 1) * 16 + v_col]);
+                const uint32_t b1 = r4_pack_h2_u32(sh_kv_h[c1 * 16 + v_col], sh_kv_h[(c1 + 1) * 16 + v_col]);
+                r4_mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, d0, d1, d2, d3);
+#else
+                const int v_c0 = n_sub * 8 + tid_in_grp * 2;
+                const int v_c1 = v_c0 + 1;
+                #pragma unroll
+                for (int kk = 0; kk < 16; ++kk) {
+                    const float p0 = __half2float(sh_p_h[r0 * 16 + kk]);
+                    const float p1 = __half2float(sh_p_h[r1 * 16 + kk]);
+                    const float v0 = __half2float(sh_kv_h[kk * 16 + v_c0]);
+                    const float v1 = __half2float(sh_kv_h[kk * 16 + v_c1]);
+                    d0 = fmaf(p0, v0, d0);
+                    d1 = fmaf(p0, v1, d1);
+                    d2 = fmaf(p1, v0, d2);
+                    d3 = fmaf(p1, v1, d3);
+                }
+#endif
+                sh_o[r0 * dim + oc0] = d0;
+                sh_o[r0 * dim + oc1] = d1;
+                sh_o[r1 * dim + oc0] = d2;
+                sh_o[r1 * dim + oc1] = d3;
+            }
+            __syncwarp();
+        }
+    }
+
+    // 3. Process SpecTree candidate tokens (m_tok <= 16) with ancestor bitmask.
+    for (int j = 0; j < m_tok; ++j) {
+        // Load rotated K_j into sh_tmp[0..dim-1].
+        if (k_tree != nullptr) {
+            const int64_t t_off = (((static_cast<int64_t>(b) * n_kv_heads + kvh) * m_tok) + j) * head_dim;
+            for (int d = lane; d < dim; d += 32) {
+                sh_tmp[d] = (d < head_dim) ? r4_load_typed(k_tree, t_off + d, tree_kv_dtype) : 0.0f;
+            }
+            __syncwarp();
+            r4_warp_fwht_smem(sh_tmp, dim, lane);
+            __syncwarp();
+        } else {
+            const int tok = pref_len + j;
+            const uint8_t* kp_tok = nullptr;
+            const __half* ks_tok = nullptr;
+            if constexpr (IS_PAGED) {
+                if (tok < max_seq_len) {
+                    const int l_blk = tok / page_size;
+                    const int p_off = tok - l_blk * page_size;
+                    const int p_blk = bt_row[l_blk];
+                    if (p_blk >= 0 && p_blk < num_blocks) {
+                        const int64_t slot = ((static_cast<int64_t>(p_blk) * n_kv_heads + kvh) * page_size) + p_off;
+                        kp_tok = k_packed + slot * k_bpt;
+                        ks_tok = k_scales + slot * n_groups;
+                    }
+                }
+            } else if (tok < max_seq_len) {
+                const int64_t slot = kv_base_contig + tok;
+                kp_tok = k_packed + slot * k_bpt;
+                ks_tok = k_scales + slot * n_groups;
+            }
+            for (int blk16 = lane; blk16 < n_blk16; blk16 += 32) {
+                if (kp_tok != nullptr) {
+                    __half2 kh[8];
+                    r4_unpack_16_h2<K_BITS>(kp_tok, blk16, kh);
+                    const float sc = __half2float(ks_tok[blk16 >> 1]);
+                    #pragma unroll
+                    for (int u = 0; u < 8; ++u) {
+                        const float2 f2 = __half22float2(kh[u]);
+                        sh_tmp[(blk16 << 4) + u * 2] = f2.x * sc;
+                        sh_tmp[(blk16 << 4) + u * 2 + 1] = f2.y * sc;
+                    }
+                } else {
+                    #pragma unroll
+                    for (int u = 0; u < 16; ++u) {
+                        sh_tmp[(blk16 << 4) + u] = 0.0f;
+                    }
+                }
+            }
+            __syncwarp();
+        }
+
+        // Compute dot product Q_r . K_j for each packed row r.
+        for (int r = 0; r < n_rows; ++r) {
+            const int packed_idx = row_base + r;
+            const int m_idx = packed_idx % m_tok;
+            const uint32_t m_bits = (mask_row != nullptr)
+                ? mask_row[m_idx]
+                : ((1u << (m_idx + 1)) - 1u);
+            if (((m_bits >> j) & 1u) == 0u) {
+                if (lane == 0) sh_scores[r * 16 + j] = -1e30f;
+                continue;
+            }
+            float acc = 0.0f;
+            for (int d = lane; d < dim; d += 32) {
+                acc = fmaf(__half2float(sh_q_h[r * dim + d]), sh_tmp[d], acc);
+            }
+            #pragma unroll
+            for (int delta = 16; delta > 0; delta >>= 1) {
+                acc += __shfl_xor_sync(0xFFFFFFFFu, acc, delta);
+            }
+            if (lane == 0) {
+                sh_scores[r * 16 + j] = acc * scale_log2;
+            }
+        }
+        __syncwarp();
+
+        // Load rotated V_j into sh_tmp[0..dim-1] and accumulate masked rows.
+        if (v_tree != nullptr) {
+            const int64_t t_off = (((static_cast<int64_t>(b) * n_kv_heads + kvh) * m_tok) + j) * head_dim;
+            for (int d = lane; d < dim; d += 32) {
+                sh_tmp[d] = (d < head_dim) ? r4_load_typed(v_tree, t_off + d, tree_kv_dtype) : 0.0f;
+            }
+            __syncwarp();
+            r4_warp_fwht_smem(sh_tmp, dim, lane);
+            __syncwarp();
+        } else {
+            const int tok = pref_len + j;
+            const uint8_t* vp_tok = nullptr;
+            const __half* vs_tok = nullptr;
+            if constexpr (IS_PAGED) {
+                if (tok < max_seq_len) {
+                    const int l_blk = tok / page_size;
+                    const int p_off = tok - l_blk * page_size;
+                    const int p_blk = bt_row[l_blk];
+                    if (p_blk >= 0 && p_blk < num_blocks) {
+                        const int64_t slot = ((static_cast<int64_t>(p_blk) * n_kv_heads + kvh) * page_size) + p_off;
+                        vp_tok = v_packed + slot * v_bpt;
+                        vs_tok = v_scales + slot * n_groups;
+                    }
+                }
+            } else if (tok < max_seq_len) {
+                const int64_t slot = kv_base_contig + tok;
+                vp_tok = v_packed + slot * v_bpt;
+                vs_tok = v_scales + slot * n_groups;
+            }
+            for (int blk16 = lane; blk16 < n_blk16; blk16 += 32) {
+                if (vp_tok != nullptr) {
+                    __half2 vh[8];
+                    r4_unpack_16_h2<V_BITS>(vp_tok, blk16, vh);
+                    const float sc = __half2float(vs_tok[blk16 >> 1]);
+                    #pragma unroll
+                    for (int u = 0; u < 8; ++u) {
+                        const float2 f2 = __half22float2(vh[u]);
+                        sh_tmp[(blk16 << 4) + u * 2] = f2.x * sc;
+                        sh_tmp[(blk16 << 4) + u * 2 + 1] = f2.y * sc;
+                    }
+                } else {
+                    #pragma unroll
+                    for (int u = 0; u < 16; ++u) {
+                        sh_tmp[(blk16 << 4) + u] = 0.0f;
+                    }
+                }
+            }
+            __syncwarp();
+        }
+
+        for (int r = 0; r < n_rows; ++r) {
+            const float sc = sh_scores[r * 16 + j];
+            if (sc <= -1e29f) {
+                continue;
+            }
+            const float prev_m = sh_row_m[r];
+            const float prev_l = sh_row_l[r];
+            const float m_new = fmaxf(prev_m, sc);
+            const float alpha = (prev_l > 0.0f) ? r4_fast_exp2f(prev_m - m_new) : 0.0f;
+            const float p = r4_fast_exp2f(sc - m_new);
+            for (int d = lane; d < dim; d += 32) {
+                sh_o[r * dim + d] = fmaf(sh_o[r * dim + d], alpha, p * sh_tmp[d]);
+            }
+            __syncwarp();
+            if (lane == 0) {
+                sh_row_m[r] = m_new;
+                sh_row_l[r] = fmaf(prev_l, alpha, p);
+            }
+            __syncwarp();
+        }
+    }
+
+    // 4. Normalize, apply inverse FWHT, and write out_final[b, qh, m_idx, d].
+    for (int r = 0; r < n_rows; ++r) {
+        const float inv_l = (sh_row_l[r] > 0.0f) ? (1.0f / sh_row_l[r]) : 0.0f;
+        for (int d = lane; d < dim; d += 32) {
+            sh_tmp[d] = sh_o[r * dim + d] * inv_l;
+        }
+        __syncwarp();
+        r4_warp_fwht_smem(sh_tmp, dim, lane);
+        __syncwarp();
+
+        const int packed_idx = row_base + r;
+        const int g_idx = packed_idx / m_tok;
+        const int m_idx = packed_idx - g_idx * m_tok;
+        const int qh = kvh * gqa_ratio + g_idx;
+        const int64_t out_off = (((static_cast<int64_t>(b) * n_q_heads + qh) * m_tok) + m_idx) * dim;
+        for (int d = lane; d < dim; d += 32) {
+            out_final[out_off + d] = sh_tmp[d];
+        }
+        __syncwarp();
+    }
+    r4_trigger_pdl();
+}
+
+// ---------------------------------------------------------------------------
 // Kernel 8: Inkling-2-Mini Attention Mode (FP32/BF16 dense & R4KV quantized)
 //   No-RoPE d_rel=16 relative bias (rel_extent, rel_l2_clip), qk_l2_clip,
 //   scale-less RMSNorm on V (v_norm_eps), learned sink logit in softmax denom,
@@ -10094,6 +10696,216 @@ torch::Tensor mate_cuda_inkling_dyn_conv4(
     return squeeze_m ? y_4d.squeeze(2) : y_4d;
 }
 
+template <int K_BITS, int V_BITS, int IS_PAGED>
+static void dispatch_r4_tensorspec_verify(
+    dim3 grid,
+    size_t smem_bytes,
+    cudaStream_t stream,
+    const float* q_ptr,
+    const uint8_t* kp_ptr,
+    const __half* ks_ptr,
+    const uint8_t* vp_ptr,
+    const __half* vs_ptr,
+    const void* pref_ptr,
+    const uint32_t* mask_ptr,
+    const void* kt_ptr,
+    const void* vt_ptr,
+    const int32_t* bt_ptr,
+    float* out_ptr,
+    int n_q_heads,
+    int n_kv_heads,
+    int gqa_ratio,
+    int m_tok,
+    int max_seq_len,
+    int max_blocks,
+    int page_size,
+    int num_blocks,
+    int dim,
+    int head_dim,
+    int k_bpt,
+    int v_bpt,
+    int n_groups,
+    int pref_is_i64,
+    int pref_per_batch,
+    int mask_per_batch,
+    int tree_kv_dtype,
+    int q_is_rotated,
+    float scale_log2) {
+    auto launch_kernel = [&](auto kernel_fn) {
+        if (smem_bytes > 48 * 1024) {
+            C10_CUDA_CHECK(cudaFuncSetAttribute(
+                kernel_fn,
+                cudaFuncAttributeMaxDynamicSharedMemorySize,
+                static_cast<int>(smem_bytes)));
+        }
+        kernel_fn<<<grid, 32, smem_bytes, stream>>>(
+            q_ptr, kp_ptr, ks_ptr, vp_ptr, vs_ptr, pref_ptr, mask_ptr, kt_ptr, vt_ptr, bt_ptr,
+            out_ptr, n_q_heads, n_kv_heads, gqa_ratio, m_tok, max_seq_len, max_blocks, page_size,
+            num_blocks, dim, head_dim, k_bpt, v_bpt, n_groups, pref_is_i64, pref_per_batch,
+            mask_per_batch, tree_kv_dtype, q_is_rotated, scale_log2);
+    };
+    if (gqa_ratio <= 4 && m_tok <= 4) {
+        launch_kernel(r4kv_tensorspec_verify_kernel<K_BITS, V_BITS, 4, 4, IS_PAGED>);
+    } else if (gqa_ratio <= 8 && m_tok <= 8) {
+        launch_kernel(r4kv_tensorspec_verify_kernel<K_BITS, V_BITS, 8, 8, IS_PAGED>);
+    } else {
+        launch_kernel(r4kv_tensorspec_verify_kernel<K_BITS, V_BITS, 8, 16, IS_PAGED>);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+torch::Tensor mate_cuda_r4kv_tensorspec_verify(
+    torch::Tensor q_in,
+    torch::Tensor k_packed,
+    torch::Tensor k_scales,
+    torch::Tensor v_packed,
+    torch::Tensor v_scales,
+    torch::Tensor prefix_len_tensor,
+    int64_t k_bits,
+    int64_t v_bits,
+    double attn_scale,
+    bool q_is_rotated,
+    c10::optional<torch::Tensor> tree_mask_opt,
+    c10::optional<torch::Tensor> k_tree_opt,
+    c10::optional<torch::Tensor> v_tree_opt,
+    c10::optional<torch::Tensor> block_table_opt,
+    int64_t page_size) {
+    TORCH_CHECK(q_in.is_cuda() && k_packed.is_cuda() && v_packed.is_cuda(), "inputs must be CUDA");
+    TORCH_CHECK(q_in.dim() == 4, "q_in must have shape [B, H_q, M_q, D]");
+    TORCH_CHECK(k_bits == 4 || k_bits == 2, "k_bits must be 4 or 2");
+    TORCH_CHECK(v_bits == 4 || v_bits == 2, "v_bits must be 4 or 2");
+
+    const int64_t b_sz = q_in.size(0);
+    const int64_t n_q_heads = q_in.size(1);
+    const int64_t m_tok = q_in.size(2);
+    const int64_t dim = q_in.size(3);
+    const int64_t n_kv_heads = k_packed.size(1);
+    const int64_t k_bpt = k_packed.size(3);
+    const int64_t v_bpt = v_packed.size(3);
+    const int64_t n_groups = k_scales.size(3);
+    TORCH_CHECK(m_tok >= 1 && m_tok <= 16, "tensorspec verify supports M_q in [1, 16]");
+    TORCH_CHECK(dim == 64 || dim == 128 || dim == 256 || dim == 512, "D must be 64, 128, 256, or 512");
+    TORCH_CHECK(n_q_heads % n_kv_heads == 0, "n_q_heads must be divisible by n_kv_heads");
+
+    c10::cuda::CUDAGuard device_guard(q_in.device());
+    auto q_c = q_in.to(torch::kFloat32).contiguous();
+    auto kp_c = k_packed.contiguous();
+    auto ks_c = k_scales.contiguous();
+    auto vp_c = v_packed.contiguous();
+    auto vs_c = v_scales.contiguous();
+    auto pref_c = prefix_len_tensor.contiguous();
+    auto out = torch::empty_like(q_c);
+
+    bool is_paged = false;
+    int64_t max_seq_len = k_packed.size(2);
+    int64_t max_blocks = 0;
+    int64_t num_blocks = 0;
+    torch::Tensor bt_c;
+    const int32_t* bt_ptr = nullptr;
+    if (block_table_opt.has_value() && block_table_opt.value().defined() && block_table_opt.value().numel() > 0) {
+        is_paged = true;
+        TORCH_CHECK(page_size > 0, "page_size must be positive for paged layout");
+        bt_c = block_table_opt.value().to(torch::kInt32).contiguous();
+        TORCH_CHECK(bt_c.is_cuda() && bt_c.dim() == 2 && bt_c.size(0) == b_sz,
+                    "block_table must be CUDA [B, max_blocks]");
+        bt_ptr = bt_c.data_ptr<int32_t>();
+        max_blocks = bt_c.size(1);
+        num_blocks = k_packed.size(0);
+        max_seq_len = max_blocks * page_size;
+    }
+
+    torch::Tensor mask_c, kt_c, vt_c;
+    const uint32_t* mask_ptr = nullptr;
+    int mask_per_batch = 0;
+    if (tree_mask_opt.has_value() && tree_mask_opt.value().defined() && tree_mask_opt.value().numel() > 0) {
+        mask_c = tree_mask_opt.value().to(torch::kInt32).contiguous();
+        TORCH_CHECK(mask_c.is_cuda(), "tree_mask must be CUDA");
+        if (mask_c.dim() == 2 && mask_c.size(0) == b_sz && mask_c.size(1) >= m_tok) {
+            mask_per_batch = 1;
+        } else {
+            TORCH_CHECK(mask_c.numel() >= m_tok, "tree_mask must have >= M_q elements");
+        }
+        mask_ptr = reinterpret_cast<const uint32_t*>(mask_c.data_ptr<int32_t>());
+    }
+
+    const void* kt_ptr = nullptr;
+    const void* vt_ptr = nullptr;
+    int head_dim = static_cast<int>(dim);
+    int tree_kv_dtype = 0;
+    if (k_tree_opt.has_value() && k_tree_opt.value().defined() && k_tree_opt.value().numel() > 0) {
+        TORCH_CHECK(v_tree_opt.has_value() && v_tree_opt.value().defined(),
+                    "v_tree must be provided with k_tree");
+        kt_c = k_tree_opt.value().contiguous();
+        vt_c = v_tree_opt.value().contiguous();
+        TORCH_CHECK(kt_c.is_cuda() && vt_c.is_cuda(), "k_tree/v_tree must be CUDA");
+        TORCH_CHECK(kt_c.scalar_type() == vt_c.scalar_type(), "k_tree/v_tree dtypes must match");
+        head_dim = static_cast<int>(kt_c.size(3));
+        tree_kv_dtype = r4_dtype_to_code(kt_c.scalar_type());
+        kt_ptr = kt_c.data_ptr();
+        vt_ptr = vt_c.data_ptr();
+    }
+
+    const int gqa_ratio = static_cast<int>(n_q_heads / n_kv_heads);
+    const int num_row_tiles = static_cast<int>((gqa_ratio * m_tok + 15) / 16);
+    const dim3 grid(
+        static_cast<unsigned int>(n_kv_heads),
+        static_cast<unsigned int>(num_row_tiles),
+        static_cast<unsigned int>(b_sz));
+    // Shared memory: sh_q_h [16, D] (half) + sh_kv_h [16, 16] (half) + sh_p_h [16, 16] (half)
+    //              + sh_scores [16, 16] (float) + sh_o [16, D] (float) + sh_tmp [D] (float)
+    const size_t smem_bytes =
+        static_cast<size_t>(16 * dim + 16 * 16 + 16 * 16) * sizeof(__half) +
+        static_cast<size_t>(16 * 16 + 16 * dim + dim) * sizeof(float);
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const float scale_log2 = static_cast<float>(attn_scale) * R4_LOG2E;
+    const int pref_is_i64 = (pref_c.scalar_type() == torch::kInt64) ? 1 : 0;
+    const int pref_per_batch = (pref_c.numel() >= b_sz && b_sz > 1) ? 1 : 0;
+
+    auto launch_bits = [&](auto kb_tag, auto vb_tag) {
+        constexpr int KB = decltype(kb_tag)::value;
+        constexpr int VB = decltype(vb_tag)::value;
+        if (is_paged) {
+            dispatch_r4_tensorspec_verify<KB, VB, 1>(
+                grid, smem_bytes, stream,
+                q_c.data_ptr<float>(), kp_c.data_ptr<uint8_t>(),
+                reinterpret_cast<const __half*>(ks_c.data_ptr<at::Half>()),
+                vp_c.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(vs_c.data_ptr<at::Half>()),
+                pref_c.data_ptr(), mask_ptr, kt_ptr, vt_ptr, bt_ptr, out.data_ptr<float>(),
+                static_cast<int>(n_q_heads), static_cast<int>(n_kv_heads), gqa_ratio,
+                static_cast<int>(m_tok), static_cast<int>(max_seq_len), static_cast<int>(max_blocks),
+                static_cast<int>(page_size), static_cast<int>(num_blocks), static_cast<int>(dim),
+                head_dim, static_cast<int>(k_bpt), static_cast<int>(v_bpt), static_cast<int>(n_groups),
+                pref_is_i64, pref_per_batch, mask_per_batch, tree_kv_dtype,
+                q_is_rotated ? 1 : 0, scale_log2);
+        } else {
+            dispatch_r4_tensorspec_verify<KB, VB, 0>(
+                grid, smem_bytes, stream,
+                q_c.data_ptr<float>(), kp_c.data_ptr<uint8_t>(),
+                reinterpret_cast<const __half*>(ks_c.data_ptr<at::Half>()),
+                vp_c.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(vs_c.data_ptr<at::Half>()),
+                pref_c.data_ptr(), mask_ptr, kt_ptr, vt_ptr, bt_ptr, out.data_ptr<float>(),
+                static_cast<int>(n_q_heads), static_cast<int>(n_kv_heads), gqa_ratio,
+                static_cast<int>(m_tok), static_cast<int>(max_seq_len), static_cast<int>(max_blocks),
+                static_cast<int>(page_size), static_cast<int>(num_blocks), static_cast<int>(dim),
+                head_dim, static_cast<int>(k_bpt), static_cast<int>(v_bpt), static_cast<int>(n_groups),
+                pref_is_i64, pref_per_batch, mask_per_batch, tree_kv_dtype,
+                q_is_rotated ? 1 : 0, scale_log2);
+        }
+    };
+
+    if (k_bits == 4 && v_bits == 4) {
+        launch_bits(std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{});
+    } else if (k_bits == 4 && v_bits == 2) {
+        launch_bits(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
+    } else if (k_bits == 2 && v_bits == 4) {
+        launch_bits(std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{});
+    } else {
+        launch_bits(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
+    }
+    return out;
+}
+
 void register_r4kv_ops(pybind11::module_& m) {
     m.def("mate_cuda_qk_norm_rope_r4_pack", &mate_cuda_qk_norm_rope_r4_pack_ext,
           "Fused QK-RMSNorm + Carrier-R4KV pre-RoPE b_K strip + RoPE + FWHT + R4KV pack",
@@ -10215,6 +11027,17 @@ void register_r4kv_ops(pybind11::module_& m) {
           py::arg("page_size") = 16,
           py::arg("partial_out") = py::none(), py::arg("partial_m") = py::none(), py::arg("partial_l") = py::none(),
           py::arg("prefix_len_hint") = -1, py::arg("max_splits") = 32);
+
+    m.def("mate_cuda_r4kv_tensorspec_verify", &mate_cuda_r4kv_tensorspec_verify,
+          "R4-TensorSpec fused GQA x SpecTree m16n8k16 MMA verify with warp-uniform Block-BLASST",
+          py::arg("q_in"), py::arg("k_packed"), py::arg("k_scales"),
+          py::arg("v_packed"), py::arg("v_scales"), py::arg("prefix_len_tensor"),
+          py::arg("k_bits"), py::arg("v_bits"), py::arg("attn_scale"),
+          py::arg("q_is_rotated") = true,
+          py::arg("tree_mask") = py::none(),
+          py::arg("k_tree") = py::none(), py::arg("v_tree") = py::none(),
+          py::arg("block_table") = py::none(),
+          py::arg("page_size") = 16);
 
     m.def("mate_cuda_r4kv_inkling_decode_attn", &mate_cuda_r4kv_inkling_decode_attn,
           "Inkling-2-Mini decode attention (no-RoPE d_rel bias, qk_l2_clip, v_norm, sink logit, gate, log scaling)",

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -15,7 +16,10 @@
 #endif
 
 #ifdef __linux__
+#include <cerrno>
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
@@ -470,6 +474,574 @@ private:
     std::vector<int32_t> free_stack_;
     std::vector<uint8_t> allocated_;
     uint32_t free_top_ = 0;
+};
+
+// U30: FlatCake flat peer DRAM / NVMe layer-major 4 KiB-aligned KV pool with
+// a ping-pong HBM/compute staging window.
+constexpr size_t kFlatCakePageAlign = 4096;
+
+enum class FlatCakeTier : uint8_t {
+    kNone = 0,
+    kDram = 1,
+    kNvme = 2,
+};
+
+struct FlatCakeConfig {
+    uint32_t num_layers = 0;
+    uint32_t slots_per_layer = 0;
+    size_t page_bytes = kFlatCakePageAlign;
+    uint32_t dram_slots_per_layer = 0;
+    uint32_t ping_pong_slots = 2;
+    uint32_t window_pages = 16;
+    NumaAllocOptions numa_opts = {};
+    std::string nvme_backing_path = {};
+    bool use_direct_io = false;
+};
+
+class FlatCakeKvPool {
+public:
+    FlatCakeKvPool() = default;
+
+    explicit FlatCakeKvPool(const FlatCakeConfig& cfg) {
+        init(cfg);
+    }
+
+    ~FlatCakeKvPool() {
+        release();
+    }
+
+    FlatCakeKvPool(const FlatCakeKvPool&) = delete;
+    FlatCakeKvPool& operator=(const FlatCakeKvPool&) = delete;
+
+    FlatCakeKvPool(FlatCakeKvPool&& other) noexcept
+        : dram_arena_(std::move(other.dram_arena_)),
+          window_arena_(std::move(other.window_arena_)),
+          io_bounce_arena_(std::move(other.io_bounce_arena_)),
+          dram_base_(other.dram_base_),
+          window_base_(other.window_base_),
+          io_bounce_(other.io_bounce_),
+          num_layers_(other.num_layers_),
+          slots_per_layer_(other.slots_per_layer_),
+          dram_slots_per_layer_(other.dram_slots_per_layer_),
+          nvme_slots_per_layer_(other.nvme_slots_per_layer_),
+          ping_pong_slots_(other.ping_pong_slots_),
+          window_pages_(other.window_pages_),
+          page_bytes_(other.page_bytes_),
+          page_stride_(other.page_stride_),
+          nvme_fd_(other.nvme_fd_),
+          nvme_direct_fd_(other.nvme_direct_fd_),
+          direct_io_active_(other.direct_io_active_),
+          dram_hits_(other.dram_hits_),
+          nvme_reads_(other.nvme_reads_),
+          nvme_writes_(other.nvme_writes_),
+          ping_pong_stages_(other.ping_pong_stages_) {
+        other.dram_base_ = nullptr;
+        other.window_base_ = nullptr;
+        other.io_bounce_ = nullptr;
+        other.num_layers_ = 0;
+        other.slots_per_layer_ = 0;
+        other.dram_slots_per_layer_ = 0;
+        other.nvme_slots_per_layer_ = 0;
+        other.ping_pong_slots_ = 0;
+        other.window_pages_ = 0;
+        other.page_bytes_ = 0;
+        other.page_stride_ = 0;
+        other.nvme_fd_ = -1;
+        other.nvme_direct_fd_ = -1;
+        other.direct_io_active_ = false;
+        other.dram_hits_ = 0;
+        other.nvme_reads_ = 0;
+        other.nvme_writes_ = 0;
+        other.ping_pong_stages_ = 0;
+    }
+
+    FlatCakeKvPool& operator=(FlatCakeKvPool&& other) noexcept {
+        if (this != &other) {
+            release();
+            dram_arena_ = std::move(other.dram_arena_);
+            window_arena_ = std::move(other.window_arena_);
+            io_bounce_arena_ = std::move(other.io_bounce_arena_);
+            dram_base_ = other.dram_base_;
+            window_base_ = other.window_base_;
+            io_bounce_ = other.io_bounce_;
+            num_layers_ = other.num_layers_;
+            slots_per_layer_ = other.slots_per_layer_;
+            dram_slots_per_layer_ = other.dram_slots_per_layer_;
+            nvme_slots_per_layer_ = other.nvme_slots_per_layer_;
+            ping_pong_slots_ = other.ping_pong_slots_;
+            window_pages_ = other.window_pages_;
+            page_bytes_ = other.page_bytes_;
+            page_stride_ = other.page_stride_;
+            nvme_fd_ = other.nvme_fd_;
+            nvme_direct_fd_ = other.nvme_direct_fd_;
+            direct_io_active_ = other.direct_io_active_;
+            dram_hits_ = other.dram_hits_;
+            nvme_reads_ = other.nvme_reads_;
+            nvme_writes_ = other.nvme_writes_;
+            ping_pong_stages_ = other.ping_pong_stages_;
+
+            other.dram_base_ = nullptr;
+            other.window_base_ = nullptr;
+            other.io_bounce_ = nullptr;
+            other.num_layers_ = 0;
+            other.slots_per_layer_ = 0;
+            other.dram_slots_per_layer_ = 0;
+            other.nvme_slots_per_layer_ = 0;
+            other.ping_pong_slots_ = 0;
+            other.window_pages_ = 0;
+            other.page_bytes_ = 0;
+            other.page_stride_ = 0;
+            other.nvme_fd_ = -1;
+            other.nvme_direct_fd_ = -1;
+            other.direct_io_active_ = false;
+            other.dram_hits_ = 0;
+            other.nvme_reads_ = 0;
+            other.nvme_writes_ = 0;
+            other.ping_pong_stages_ = 0;
+        }
+        return *this;
+    }
+
+    void init(const FlatCakeConfig& cfg) {
+        release();
+        if (cfg.num_layers == 0 || cfg.slots_per_layer == 0 || cfg.page_bytes == 0) {
+            throw std::invalid_argument(
+                "FlatCakeKvPool requires num_layers > 0, slots_per_layer > 0, and page_bytes > 0");
+        }
+        if (cfg.ping_pong_slots < 2) {
+            throw std::invalid_argument("FlatCakeKvPool requires ping_pong_slots >= 2");
+        }
+
+        num_layers_ = cfg.num_layers;
+        slots_per_layer_ = cfg.slots_per_layer;
+        dram_slots_per_layer_ = std::min(cfg.dram_slots_per_layer, cfg.slots_per_layer);
+        nvme_slots_per_layer_ = slots_per_layer_ - dram_slots_per_layer_;
+        ping_pong_slots_ = cfg.ping_pong_slots;
+        window_pages_ = cfg.window_pages > 0 ? cfg.window_pages : 1U;
+        page_bytes_ = cfg.page_bytes;
+        page_stride_ = align_up(cfg.page_bytes, kFlatCakePageAlign);
+
+        // Layer-major flat peer DRAM slab via NUMA + 2 MiB THP mmap.
+        if (dram_slots_per_layer_ > 0) {
+            const size_t total_dram_bytes =
+                static_cast<size_t>(num_layers_) *
+                static_cast<size_t>(dram_slots_per_layer_) *
+                page_stride_;
+            dram_arena_.init_numa(total_dram_bytes + kFlatCakePageAlign, cfg.numa_opts);
+            dram_base_ = static_cast<uint8_t*>(
+                dram_arena_.alloc(total_dram_bytes, kFlatCakePageAlign));
+            std::memset(dram_base_, 0, total_dram_bytes);
+        }
+
+        // Ping-pong HBM/compute staging window (4 KiB aligned).
+        {
+            const size_t total_window_bytes =
+                static_cast<size_t>(ping_pong_slots_) *
+                static_cast<size_t>(window_pages_) *
+                page_stride_;
+            window_arena_.init(total_window_bytes + kFlatCakePageAlign);
+            window_base_ = static_cast<uint8_t*>(
+                window_arena_.alloc(total_window_bytes, kFlatCakePageAlign));
+            std::memset(window_base_, 0, total_window_bytes);
+        }
+
+        // Optional 4 KiB-aligned peer NVMe backing file for overflow/cold slots.
+        if (nvme_slots_per_layer_ > 0 && !cfg.nvme_backing_path.empty()) {
+#ifdef __linux__
+            io_bounce_arena_.init(page_stride_ + kFlatCakePageAlign);
+            io_bounce_ = static_cast<uint8_t*>(
+                io_bounce_arena_.alloc(page_stride_, kFlatCakePageAlign));
+            std::memset(io_bounce_, 0, page_stride_);
+
+            const int fd = ::open(cfg.nvme_backing_path.c_str(), O_RDWR | O_CREAT, 0600);
+            if (fd < 0) {
+                release();
+                throw std::runtime_error(
+                    "FlatCakeKvPool failed to open NVMe backing file: " + cfg.nvme_backing_path);
+            }
+            nvme_fd_ = fd;
+
+            const uint64_t total_nvme_bytes =
+                static_cast<uint64_t>(num_layers_) *
+                static_cast<uint64_t>(nvme_slots_per_layer_) *
+                static_cast<uint64_t>(page_stride_);
+            if (::ftruncate(nvme_fd_, static_cast<off_t>(total_nvme_bytes)) != 0) {
+                release();
+                throw std::runtime_error(
+                    "FlatCakeKvPool ftruncate failed for NVMe backing file: " +
+                    cfg.nvme_backing_path);
+            }
+
+            if (cfg.use_direct_io) {
+#ifdef O_DIRECT
+                const int dfd = ::open(cfg.nvme_backing_path.c_str(), O_RDWR | O_DIRECT, 0600);
+                if (dfd >= 0) {
+                    nvme_direct_fd_ = dfd;
+                    direct_io_active_ = true;
+                } else {
+                    nvme_direct_fd_ = -1;
+                    direct_io_active_ = false;
+                }
+#else
+                nvme_direct_fd_ = -1;
+                direct_io_active_ = false;
+#endif
+            }
+#else
+            (void)cfg;
+#endif
+        }
+    }
+
+    void release() noexcept {
+#ifdef __linux__
+        if (nvme_direct_fd_ >= 0) {
+            ::close(nvme_direct_fd_);
+            nvme_direct_fd_ = -1;
+        }
+        if (nvme_fd_ >= 0) {
+            ::close(nvme_fd_);
+            nvme_fd_ = -1;
+        }
+#endif
+        direct_io_active_ = false;
+        dram_arena_.release();
+        window_arena_.release();
+        io_bounce_arena_.release();
+        dram_base_ = nullptr;
+        window_base_ = nullptr;
+        io_bounce_ = nullptr;
+        num_layers_ = 0;
+        slots_per_layer_ = 0;
+        dram_slots_per_layer_ = 0;
+        nvme_slots_per_layer_ = 0;
+        ping_pong_slots_ = 0;
+        window_pages_ = 0;
+        page_bytes_ = 0;
+        page_stride_ = 0;
+        dram_hits_ = 0;
+        nvme_reads_ = 0;
+        nvme_writes_ = 0;
+        ping_pong_stages_ = 0;
+    }
+
+    FlatCakeTier tier_of(uint32_t layer_id, uint32_t slot_id) const noexcept {
+        if (layer_id >= num_layers_ || slot_id >= slots_per_layer_) {
+            return FlatCakeTier::kNone;
+        }
+        if (slot_id < dram_slots_per_layer_ && dram_base_ != nullptr) {
+            return FlatCakeTier::kDram;
+        }
+        if (slot_id >= dram_slots_per_layer_ && nvme_fd_ >= 0) {
+            return FlatCakeTier::kNvme;
+        }
+        return FlatCakeTier::kNone;
+    }
+
+    void* dram_page_ptr(uint32_t layer_id, uint32_t slot_id) noexcept {
+        if (tier_of(layer_id, slot_id) != FlatCakeTier::kDram) {
+            return nullptr;
+        }
+        const size_t flat_idx =
+            static_cast<size_t>(layer_id) * static_cast<size_t>(dram_slots_per_layer_) +
+            static_cast<size_t>(slot_id);
+        return dram_base_ + flat_idx * page_stride_;
+    }
+
+    const void* dram_page_ptr(uint32_t layer_id, uint32_t slot_id) const noexcept {
+        if (tier_of(layer_id, slot_id) != FlatCakeTier::kDram) {
+            return nullptr;
+        }
+        const size_t flat_idx =
+            static_cast<size_t>(layer_id) * static_cast<size_t>(dram_slots_per_layer_) +
+            static_cast<size_t>(slot_id);
+        return dram_base_ + flat_idx * page_stride_;
+    }
+
+    uint64_t nvme_page_offset(uint32_t layer_id, uint32_t slot_id) const noexcept {
+        if (layer_id >= num_layers_ || slot_id < dram_slots_per_layer_ ||
+            slot_id >= slots_per_layer_) {
+            return 0;
+        }
+        const uint64_t nvme_slot = static_cast<uint64_t>(slot_id - dram_slots_per_layer_);
+        const uint64_t flat_idx =
+            static_cast<uint64_t>(layer_id) * static_cast<uint64_t>(nvme_slots_per_layer_) +
+            nvme_slot;
+        return flat_idx * static_cast<uint64_t>(page_stride_);
+    }
+
+    bool write_page(uint32_t layer_id, uint32_t slot_id, const void* src, size_t nbytes) noexcept {
+        if (src == nullptr || nbytes > page_stride_) {
+            return false;
+        }
+        const FlatCakeTier tier = tier_of(layer_id, slot_id);
+        if (tier == FlatCakeTier::kDram) {
+            uint8_t* dst = static_cast<uint8_t*>(dram_page_ptr(layer_id, slot_id));
+            if (dst == nullptr) {
+                return false;
+            }
+            if (nbytes > 0) {
+                std::memcpy(dst, src, nbytes);
+            }
+            if (nbytes < page_stride_) {
+                std::memset(dst + nbytes, 0, page_stride_ - nbytes);
+            }
+            ++dram_hits_;
+            return true;
+        }
+        if (tier == FlatCakeTier::kNvme) {
+#ifdef __linux__
+            if (io_bounce_ == nullptr) {
+                return false;
+            }
+            if (nbytes > 0) {
+                std::memcpy(io_bounce_, src, nbytes);
+            }
+            if (nbytes < page_stride_) {
+                std::memset(io_bounce_ + nbytes, 0, page_stride_ - nbytes);
+            }
+            const off_t file_off = static_cast<off_t>(nvme_page_offset(layer_id, slot_id));
+            if (!pwrite_aligned_page(io_bounce_, page_stride_, file_off)) {
+                return false;
+            }
+            ++nvme_writes_;
+            return true;
+#else
+            return false;
+#endif
+        }
+        return false;
+    }
+
+    bool read_page(uint32_t layer_id, uint32_t slot_id, void* dst, size_t nbytes) noexcept {
+        if (dst == nullptr || nbytes > page_stride_) {
+            return false;
+        }
+        const FlatCakeTier tier = tier_of(layer_id, slot_id);
+        if (tier == FlatCakeTier::kDram) {
+            const uint8_t* src = static_cast<const uint8_t*>(dram_page_ptr(layer_id, slot_id));
+            if (src == nullptr) {
+                return false;
+            }
+            if (nbytes > 0) {
+                std::memcpy(dst, src, nbytes);
+            }
+            ++dram_hits_;
+            return true;
+        }
+        if (tier == FlatCakeTier::kNvme) {
+#ifdef __linux__
+            if (io_bounce_ == nullptr) {
+                return false;
+            }
+            const off_t file_off = static_cast<off_t>(nvme_page_offset(layer_id, slot_id));
+            if (!pread_aligned_page(io_bounce_, page_stride_, file_off)) {
+                return false;
+            }
+            if (nbytes > 0) {
+                std::memcpy(dst, io_bounce_, nbytes);
+            }
+            ++nvme_reads_;
+            return true;
+#else
+            return false;
+#endif
+        }
+        return false;
+    }
+
+    uint32_t window_slot(uint32_t layer_id) const noexcept {
+        return ping_pong_slots_ > 0 ? (layer_id % ping_pong_slots_) : 0U;
+    }
+
+    void* window_ptr(uint32_t win_slot, size_t page_idx = 0) noexcept {
+        if (window_base_ == nullptr || win_slot >= ping_pong_slots_ || page_idx >= window_pages_) {
+            return nullptr;
+        }
+        const size_t flat_idx =
+            static_cast<size_t>(win_slot) * static_cast<size_t>(window_pages_) + page_idx;
+        return window_base_ + flat_idx * page_stride_;
+    }
+
+    const void* window_ptr(uint32_t win_slot, size_t page_idx = 0) const noexcept {
+        if (window_base_ == nullptr || win_slot >= ping_pong_slots_ || page_idx >= window_pages_) {
+            return nullptr;
+        }
+        const size_t flat_idx =
+            static_cast<size_t>(win_slot) * static_cast<size_t>(window_pages_) + page_idx;
+        return window_base_ + flat_idx * page_stride_;
+    }
+
+    void* stage_to_ping_pong(
+        uint32_t layer_id,
+        uint32_t slot_id,
+        uint32_t win_slot,
+        size_t page_idx = 0) noexcept {
+        void* dst = window_ptr(win_slot, page_idx);
+        if (dst == nullptr) {
+            return nullptr;
+        }
+        if (!read_page(layer_id, slot_id, dst, page_stride_)) {
+            return nullptr;
+        }
+        ++ping_pong_stages_;
+        return dst;
+    }
+
+    size_t stage_layer_to_window(
+        uint32_t layer_id,
+        const int32_t* slot_ids,
+        size_t count) noexcept {
+        if (slot_ids == nullptr || count == 0 || window_base_ == nullptr) {
+            return 0;
+        }
+        const uint32_t wslot = window_slot(layer_id);
+        const size_t limit = std::min(count, static_cast<size_t>(window_pages_));
+        size_t staged = 0;
+        for (size_t i = 0; i < limit; ++i) {
+            if (slot_ids[i] < 0) {
+                continue;
+            }
+            const uint32_t sid = static_cast<uint32_t>(slot_ids[i]);
+            if (stage_to_ping_pong(layer_id, sid, wslot, staged) != nullptr) {
+                ++staged;
+            }
+        }
+        return staged;
+    }
+
+    uint32_t num_layers() const noexcept { return num_layers_; }
+    uint32_t slots_per_layer() const noexcept { return slots_per_layer_; }
+    uint32_t dram_slots_per_layer() const noexcept { return dram_slots_per_layer_; }
+    uint32_t nvme_slots_per_layer() const noexcept { return nvme_slots_per_layer_; }
+    uint32_t ping_pong_slots() const noexcept { return ping_pong_slots_; }
+    uint32_t window_pages() const noexcept { return window_pages_; }
+    size_t page_bytes() const noexcept { return page_bytes_; }
+    size_t page_stride() const noexcept { return page_stride_; }
+    uint64_t dram_hits() const noexcept { return dram_hits_; }
+    uint64_t nvme_reads() const noexcept { return nvme_reads_; }
+    uint64_t nvme_writes() const noexcept { return nvme_writes_; }
+    uint64_t ping_pong_stages() const noexcept { return ping_pong_stages_; }
+    bool is_direct_io_active() const noexcept { return direct_io_active_; }
+    bool dram_thp_advised() const noexcept { return dram_arena_.thp_advised(); }
+    int dram_numa_node() const noexcept { return dram_arena_.numa_node(); }
+
+private:
+#ifdef __linux__
+    static bool pwrite_all(int fd, const uint8_t* buf, size_t nbytes, off_t off, int* err_out) noexcept {
+        size_t written = 0;
+        while (written < nbytes) {
+            const ssize_t rc = ::pwrite(
+                fd,
+                buf + written,
+                nbytes - written,
+                off + static_cast<off_t>(written));
+            if (rc < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                if (err_out != nullptr) {
+                    *err_out = errno;
+                }
+                return false;
+            }
+            if (rc == 0) {
+                if (err_out != nullptr) {
+                    *err_out = EIO;
+                }
+                return false;
+            }
+            written += static_cast<size_t>(rc);
+        }
+        return true;
+    }
+
+    static bool pread_all(int fd, uint8_t* buf, size_t nbytes, off_t off, int* err_out) noexcept {
+        size_t total_read = 0;
+        while (total_read < nbytes) {
+            const ssize_t rc = ::pread(
+                fd,
+                buf + total_read,
+                nbytes - total_read,
+                off + static_cast<off_t>(total_read));
+            if (rc < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                if (err_out != nullptr) {
+                    *err_out = errno;
+                }
+                return false;
+            }
+            if (rc == 0) {
+                if (err_out != nullptr) {
+                    *err_out = EIO;
+                }
+                return false;
+            }
+            total_read += static_cast<size_t>(rc);
+        }
+        return true;
+    }
+
+    bool pwrite_aligned_page(const uint8_t* buf, size_t nbytes, off_t off) noexcept {
+        if (direct_io_active_ && nvme_direct_fd_ >= 0) {
+            int err = 0;
+            if (pwrite_all(nvme_direct_fd_, buf, nbytes, off, &err)) {
+                return true;
+            }
+            if (err == EINVAL) {
+                // Clean buffered fallback if filesystem rejects O_DIRECT at runtime.
+                ::close(nvme_direct_fd_);
+                nvme_direct_fd_ = -1;
+                direct_io_active_ = false;
+            } else {
+                return false;
+            }
+        }
+        return pwrite_all(nvme_fd_, buf, nbytes, off, nullptr);
+    }
+
+    bool pread_aligned_page(uint8_t* buf, size_t nbytes, off_t off) noexcept {
+        if (direct_io_active_ && nvme_direct_fd_ >= 0) {
+            int err = 0;
+            if (pread_all(nvme_direct_fd_, buf, nbytes, off, &err)) {
+                return true;
+            }
+            if (err == EINVAL) {
+                // Clean buffered fallback if filesystem rejects O_DIRECT at runtime.
+                ::close(nvme_direct_fd_);
+                nvme_direct_fd_ = -1;
+                direct_io_active_ = false;
+            } else {
+                return false;
+            }
+        }
+        return pread_all(nvme_fd_, buf, nbytes, off, nullptr);
+    }
+#endif
+
+    VramArena dram_arena_;
+    VramArena window_arena_;
+    VramArena io_bounce_arena_;
+    uint8_t* dram_base_ = nullptr;
+    uint8_t* window_base_ = nullptr;
+    uint8_t* io_bounce_ = nullptr;
+    uint32_t num_layers_ = 0;
+    uint32_t slots_per_layer_ = 0;
+    uint32_t dram_slots_per_layer_ = 0;
+    uint32_t nvme_slots_per_layer_ = 0;
+    uint32_t ping_pong_slots_ = 0;
+    uint32_t window_pages_ = 0;
+    size_t page_bytes_ = 0;
+    size_t page_stride_ = 0;
+    int nvme_fd_ = -1;
+    int nvme_direct_fd_ = -1;
+    bool direct_io_active_ = false;
+    uint64_t dram_hits_ = 0;
+    uint64_t nvme_reads_ = 0;
+    uint64_t nvme_writes_ = 0;
+    uint64_t ping_pong_stages_ = 0;
 };
 
 }  // namespace mate::runtime

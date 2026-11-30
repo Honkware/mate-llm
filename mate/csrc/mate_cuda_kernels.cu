@@ -3693,6 +3693,581 @@ torch::Tensor mate_cuda_cptc_decode_tiles(
     return out;
 }
 
+constexpr uint32_t MATE_TILE_FLAG_CURVETQ_START = 0x1u;
+constexpr uint32_t MATE_TILE_FLAG_XOR_TRELLIS_2B = 0x2u;
+
+__device__ __forceinline__ uint32_t cptc_pack_tile_meta(
+    float scale,
+    uint32_t start_state,
+    uint32_t flags) {
+    const __half h = __float2half(scale);
+    const uint16_t hbits = *reinterpret_cast<const uint16_t*>(&h);
+    return static_cast<uint32_t>(hbits)
+         | ((start_state & 0xFFFu) << 16)
+         | ((flags & 0xFu) << 28);
+}
+
+__device__ __forceinline__ float cptc_unpack_tile_meta(
+    uint32_t meta,
+    uint32_t& start_state,
+    uint32_t& flags) {
+    const uint16_t hbits = static_cast<uint16_t>(meta & 0xFFFFu);
+    start_state = (meta >> 16) & 0xFFFu;
+    flags = (meta >> 28) & 0xFu;
+    return __half2float(*reinterpret_cast<const __half*>(&hbits));
+}
+
+__device__ __forceinline__ int cptc_read_bits_linear(
+    const uint8_t* __restrict__ stream,
+    int bit_pos,
+    int width,
+    int m_bits,
+    uint32_t start_state) {
+    if (bit_pos >= 0) {
+        return cptc_read_bits_le(stream, bit_pos, width);
+    }
+    const int pre_bits = -bit_pos;
+    const int rem_bits = width - pre_bits;
+    const uint32_t lo = (start_state >> (m_bits - pre_bits)) & ((1u << pre_bits) - 1u);
+    const uint32_t hi = static_cast<uint32_t>(cptc_read_bits_le(stream, 0, rem_bits));
+    return static_cast<int>((lo | (hi << pre_bits)) & ((1u << width) - 1u));
+}
+
+template <int BITS>
+__global__ void __launch_bounds__(256, 1) cptc_df_viterbi_encode_tiles_kernel(
+    const float* __restrict__ tiles,
+    const float* __restrict__ state_vals,
+    const float* __restrict__ m_lower,
+    const float* __restrict__ d_rev,
+    uint8_t* __restrict__ packed_out,
+    float* __restrict__ scales_out,
+    int32_t* __restrict__ tile_meta_out,
+    int64_t num_tiles,
+    int trellis_depth,
+    const float* __restrict__ h_out,
+    int h_out_mode,
+    int64_t h_out_len,
+    int subspace_dim,
+    int n_groups,
+    int scale_iters,
+    int curvetq_start,
+    int feedback_window,
+    uint32_t extra_flags) {
+    constexpr int N_SYM = 1 << BITS;
+    const int64_t tile_idx = static_cast<int64_t>(blockIdx.x);
+    if (tile_idx >= num_tiles) {
+        return;
+    }
+    const int tid = threadIdx.x;
+    const int m_bits = trellis_depth - BITS;
+    const int n_surv = 1 << m_bits;
+    const int surv_mask = n_surv - 1;
+    const int bytes_per_tile = (256 * BITS) >> 3;
+    const int tile_rows = 256 / subspace_dim;
+    const int local_row = tid / subspace_dim;
+    const int local_col = tid % subspace_dim;
+    const int bp_stride = (BITS <= 4) ? 128 : 256;
+    const int win = feedback_window;
+
+    extern __shared__ uint8_t dyn_smem[];
+    uint8_t* sh_bp = dyn_smem;
+    const size_t bp_bytes = ((static_cast<size_t>(n_surv) * static_cast<size_t>(bp_stride) + 15u) & ~static_cast<size_t>(15u));
+    __half* sh_err_a = reinterpret_cast<__half*>(dyn_smem + bp_bytes);
+    __half* sh_err_b = sh_err_a + static_cast<size_t>(n_surv) * static_cast<size_t>(win);
+
+    __shared__ float sh_norm[256];
+    __shared__ float sh_w[256];
+    __shared__ float sh_ca[256];
+    __shared__ float sh_cb[256];
+    __shared__ float sh_r_prev[256];
+    __shared__ uint8_t sh_syms[256];
+    __shared__ uint8_t sh_best_syms[256];
+    __shared__ int sh_best_s;
+    __shared__ uint32_t sh_iter_start;
+    __shared__ uint32_t sh_best_start;
+    __shared__ float sh_scale;
+    __shared__ float sh_best_err;
+    __shared__ float sh_best_scale;
+    __shared__ int sh_accept;
+
+    float reg_sv[N_SYM];
+    if (tid < n_surv) {
+        const int q_base = tid << BITS;
+        #pragma unroll
+        for (int d = 0; d < N_SYM; ++d) {
+            reg_sv[d] = __ldg(&state_vals[q_base | d]);
+        }
+    }
+
+    const float d_val = fmaxf(__ldg(&d_rev[local_col]), 1e-12f);
+    float h_val = 1.0f;
+    if (h_out_mode == 1) {
+        h_val = __ldg(&h_out[local_row]);
+    } else if (h_out_mode == 2) {
+        const int64_t row_idx = (tile_idx / static_cast<int64_t>(n_groups)) * tile_rows + local_row;
+        if (row_idx < h_out_len) {
+            h_val = __ldg(&h_out[row_idx]);
+        }
+    }
+
+    const float raw_wt = fmaxf(d_val * h_val, 1e-12f);
+    sh_ca[tid] = raw_wt;
+    __syncthreads();
+
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            sh_ca[tid] += sh_ca[tid + stride];
+        }
+        __syncthreads();
+    }
+    const float mean_wt = fmaxf(sh_ca[0] / 256.0f, 1e-12f);
+    const float wt_tid = raw_wt / mean_wt;
+    sh_w[tid] = wt_tid;
+    __syncthreads();
+
+    const float w_val = tiles[tile_idx * 256 + tid];
+    sh_ca[tid] = wt_tid * w_val * w_val;
+    __syncthreads();
+
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            sh_ca[tid] += sh_ca[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    float rms = sqrtf(sh_ca[0] / 256.0f);
+    if (rms < 1e-8f) {
+        rms = 1.0f;
+    }
+
+    if (tid == 0) {
+        sh_scale = rms;
+        sh_best_scale = rms;
+        sh_best_err = 1e30f;
+        sh_best_s = 0;
+        sh_best_start = 0u;
+        sh_iter_start = 0u;
+    }
+    __syncthreads();
+
+    const int n_iters = (scale_iters > 0) ? scale_iters : 1;
+    const int bp_row_off = tid * bp_stride;
+
+    for (int iter = 0; iter < n_iters; ++iter) {
+        const float cur_s = sh_scale;
+        sh_norm[tid] = w_val / cur_s;
+        __syncthreads();
+
+        // For tail-biting mode, pick cycle start state via fast unconstrained Pass 1.
+        if (curvetq_start == 0) {
+            if (tid < n_surv) {
+                sh_ca[tid] = 0.0f;
+            }
+            __syncthreads();
+            for (int t = 0; t < 256; ++t) {
+                const float tgt = sh_norm[t];
+                const float wt = sh_w[t];
+                if (tid < n_surv) {
+                    const int q_base = tid << BITS;
+                    float best_c = 1e30f;
+                    const float* c_in = ((t & 1) == 0) ? sh_ca : sh_cb;
+                    float* c_out = ((t & 1) == 0) ? sh_cb : sh_ca;
+                    #pragma unroll
+                    for (int d = 0; d < N_SYM; ++d) {
+                        const int q = q_base | d;
+                        const float diff = tgt - reg_sv[d];
+                        const float c = c_in[q & surv_mask] + wt * diff * diff;
+                        if (c < best_c) {
+                            best_c = c;
+                        }
+                    }
+                    c_out[tid] = best_c;
+                }
+                __syncthreads();
+            }
+            if (tid == 0) {
+                int best_s = 0;
+                float best_c = sh_ca[0];
+                for (int s = 1; s < n_surv; ++s) {
+                    if (sh_ca[s] < best_c) {
+                        best_c = sh_ca[s];
+                        best_s = s;
+                    }
+                }
+                sh_best_s = best_s;
+            }
+            __syncthreads();
+        }
+
+        // Decision-Feedback Viterbi pass tracking causal survivor residuals r_t^(s).
+        const int start_s = sh_best_s;
+        if (tid < n_surv) {
+            if (curvetq_start != 0) {
+                sh_ca[tid] = 0.0f;
+            } else {
+                sh_ca[tid] = (tid == start_s) ? 0.0f : 1e30f;
+            }
+        }
+        __syncthreads();
+
+        int saved_lo = 0;
+        for (int t = 0; t < 256; ++t) {
+            const int lc = t % subspace_dim;
+            const float tgt = sh_norm[t];
+            const float wt = sh_w[t];
+            __half* err_src = ((t & 1) == 0) ? sh_err_a : sh_err_b;
+            __half* err_dst = ((t & 1) == 0) ? sh_err_b : sh_err_a;
+
+            if (tid < n_surv) {
+                float r_p = 0.0f;
+                if (lc > 0) {
+                    const int j0 = (lc > win) ? (lc - win) : 0;
+                    const float* m_row = m_lower + lc * subspace_dim;
+                    const __half* e_row = err_src + tid * win;
+                    for (int j = j0; j < lc; ++j) {
+                        r_p += __ldg(&m_row[j]) * __half2float(e_row[j % win]);
+                    }
+                }
+                sh_r_prev[tid] = r_p;
+            }
+            __syncthreads();
+
+            if (tid < n_surv) {
+                const int q_base = tid << BITS;
+                const float* c_in = ((t & 1) == 0) ? sh_ca : sh_cb;
+                float* c_out = ((t & 1) == 0) ? sh_cb : sh_ca;
+                float best_c = 1e30f;
+                int best_d = 0;
+                #pragma unroll
+                for (int d = 0; d < N_SYM; ++d) {
+                    const int q = q_base | d;
+                    const int ps = q & surv_mask;
+                    const float diff = (tgt + sh_r_prev[ps]) - reg_sv[d];
+                    const float c = c_in[ps] + wt * diff * diff;
+                    if (c < best_c) {
+                        best_c = c;
+                        best_d = d;
+                    }
+                }
+                c_out[tid] = best_c;
+                if constexpr (BITS <= 4) {
+                    if ((t & 1) == 0) {
+                        saved_lo = best_d;
+                    } else {
+                        sh_bp[bp_row_off + (t >> 1)] = static_cast<uint8_t>(saved_lo | (best_d << 4));
+                    }
+                } else {
+                    sh_bp[bp_row_off + t] = static_cast<uint8_t>(best_d);
+                }
+
+                // Propagate winning predecessor's causal error window and record raw error e_t.
+                const int best_prev = ((q_base | best_d) & surv_mask);
+                __half* dst_row = err_dst + tid * win;
+                if (lc > 0) {
+                    const int j0 = (lc > win) ? (lc - win) : 0;
+                    const __half* src_row = err_src + best_prev * win;
+                    for (int j = j0; j < lc; ++j) {
+                        dst_row[j % win] = src_row[j % win];
+                    }
+                }
+                dst_row[lc % win] = __float2half(tgt - reg_sv[best_d]);
+            }
+            __syncthreads();
+        }
+
+        if (tid == 0) {
+            int cur_s = start_s;
+            if (curvetq_start != 0) {
+                cur_s = 0;
+                float best_c = sh_ca[0];
+                for (int s = 1; s < n_surv; ++s) {
+                    if (sh_ca[s] < best_c) {
+                        best_c = sh_ca[s];
+                        cur_s = s;
+                    }
+                }
+            }
+            for (int rev = 0; rev < 256; ++rev) {
+                const int t = 255 - rev;
+                int d;
+                if constexpr (BITS <= 4) {
+                    const int packed_bp = static_cast<int>(sh_bp[cur_s * 128 + (t >> 1)]);
+                    d = ((t & 1) == 0) ? (packed_bp & 0xF) : (packed_bp >> 4);
+                } else {
+                    d = static_cast<int>(sh_bp[cur_s * 256 + t]);
+                }
+                const int q = (cur_s << BITS) | d;
+                sh_syms[t] = static_cast<uint8_t>(q >> m_bits);
+                sh_norm[t] = __ldg(&state_vals[q]);
+                cur_s = q & surv_mask;
+            }
+            sh_iter_start = static_cast<uint32_t>(cur_s);
+        }
+        __syncthreads();
+
+        // Refit tile scale and evaluate weighted residual error.
+        const float u_val = sh_norm[tid];
+        sh_ca[tid] = wt_tid * w_val * u_val;
+        sh_cb[tid] = wt_tid * u_val * u_val;
+        __syncthreads();
+
+        for (int stride = 128; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                sh_ca[tid] += sh_ca[tid + stride];
+                sh_cb[tid] += sh_cb[tid + stride];
+            }
+            __syncthreads();
+        }
+
+        if (tid == 0) {
+            const float dot_wu = sh_ca[0];
+            const float dot_uu = sh_cb[0];
+            float s_opt = cur_s;
+            if (dot_uu > 1e-12f) {
+                const float cand = dot_wu / dot_uu;
+                if (isfinite(cand) && cand >= 0.0f) {
+                    s_opt = cand;
+                }
+            }
+            if (curvetq_start != 0) {
+                s_opt = __half2float(__float2half(s_opt));
+            }
+            sh_scale = s_opt;
+        }
+        __syncthreads();
+
+        const float s_eval = sh_scale;
+        const float err_t = w_val - s_eval * u_val;
+        sh_ca[tid] = wt_tid * err_t * err_t;
+        __syncthreads();
+
+        for (int stride = 128; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                sh_ca[tid] += sh_ca[tid + stride];
+            }
+            __syncthreads();
+        }
+
+        if (tid == 0) {
+            if (iter == 0 || sh_ca[0] < sh_best_err) {
+                sh_best_err = sh_ca[0];
+                sh_best_scale = s_eval;
+                sh_best_start = sh_iter_start;
+                sh_accept = 1;
+            } else {
+                sh_accept = 0;
+            }
+            if (sh_scale <= 1e-8f) {
+                sh_scale = cur_s;
+            }
+        }
+        __syncthreads();
+
+        if (sh_accept) {
+            sh_best_syms[tid] = sh_syms[tid];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        uint8_t* out_ptr = packed_out + tile_idx * static_cast<int64_t>(bytes_per_tile);
+        for (int i = 0; i < bytes_per_tile; ++i) {
+            out_ptr[i] = 0;
+        }
+        for (int t = 0; t < 256; ++t) {
+            cptc_write_bits_le(out_ptr, t * BITS, BITS, static_cast<int>(sh_best_syms[t]));
+        }
+        scales_out[tile_idx] = sh_best_scale;
+        if (tile_meta_out != nullptr) {
+            const uint32_t fl = extra_flags | ((curvetq_start != 0) ? MATE_TILE_FLAG_CURVETQ_START : 0u);
+            tile_meta_out[tile_idx] = static_cast<int32_t>(
+                cptc_pack_tile_meta(sh_best_scale, sh_best_start, fl));
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) cptc_decode_tiles_curvetq_kernel(
+    const uint8_t* __restrict__ packed,
+    const int32_t* __restrict__ tile_meta,
+    const float* __restrict__ state_vals,
+    float* __restrict__ out_tiles,
+    int64_t num_tiles,
+    int bits,
+    int trellis_depth) {
+    const int64_t tile_idx = static_cast<int64_t>(blockIdx.x);
+    if (tile_idx >= num_tiles) {
+        return;
+    }
+    const int tid = threadIdx.x;
+    const int m_bits = trellis_depth - bits;
+    const int total_bits = 256 * bits;
+    const int bytes_per_tile = total_bits >> 3;
+
+    const uint8_t* tptr = packed + tile_idx * static_cast<int64_t>(bytes_per_tile);
+    const uint32_t meta = static_cast<uint32_t>(__ldg(&tile_meta[tile_idx]));
+    uint32_t start_state = 0u;
+    uint32_t flags = 0u;
+    const float scale = cptc_unpack_tile_meta(meta, start_state, flags);
+    const int q = ((flags & MATE_TILE_FLAG_CURVETQ_START) != 0u)
+        ? cptc_read_bits_linear(tptr, tid * bits - m_bits, trellis_depth, m_bits, start_state)
+        : cptc_read_bits_wrap(tptr, tid * bits - m_bits, trellis_depth, total_bits);
+    out_tiles[tile_idx * 256 + tid] = __ldg(&state_vals[q]) * scale;
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> mate_cuda_cptc_df_viterbi_encode_tiles(
+    torch::Tensor tiles,
+    torch::Tensor state_vals,
+    torch::Tensor m_lower,
+    torch::Tensor d_rev,
+    int64_t bits,
+    int64_t trellis_depth,
+    c10::optional<torch::Tensor> h_out = c10::nullopt,
+    int64_t subspace_dim = 128,
+    int64_t n_groups = 1,
+    int64_t scale_iters = 2,
+    bool curvetq_start = false,
+    int64_t feedback_window = 0,
+    int64_t extra_flags = 0) {
+    TORCH_CHECK(tiles.is_cuda() && state_vals.is_cuda() && m_lower.is_cuda() && d_rev.is_cuda(),
+                "cptc_df_viterbi_encode_tiles tensors must be CUDA tensors");
+    TORCH_CHECK(tiles.dim() == 2 && tiles.size(1) == 256,
+                "tiles must have shape [num_tiles, 256]");
+    TORCH_CHECK(bits >= 1 && bits <= 6, "cptc_df_viterbi_encode_tiles supports 1 <= bits <= 6");
+    TORCH_CHECK(trellis_depth >= bits && trellis_depth <= 12,
+                "cptc_df_viterbi_encode_tiles supports bits <= trellis_depth <= 12");
+    TORCH_CHECK(subspace_dim == 64 || subspace_dim == 128,
+                "cptc_df_viterbi_encode_tiles requires subspace_dim in {64, 128}");
+    TORCH_CHECK(m_lower.dim() == 2 && m_lower.size(0) == subspace_dim && m_lower.size(1) == subspace_dim,
+                "m_lower must have shape [subspace_dim, subspace_dim]");
+    TORCH_CHECK(d_rev.numel() == subspace_dim, "d_rev must have length subspace_dim");
+    const int64_t n_surv = 1LL << (trellis_depth - bits);
+    const int64_t max_surv = (bits <= 4) ? 256 : 128;
+    TORCH_CHECK(n_surv <= max_surv,
+                "cptc_df_viterbi_encode_tiles exceeds survivor limit");
+
+    auto t_c = tiles.to(torch::kFloat32).contiguous();
+    auto sv_c = state_vals.to(torch::kFloat32).contiguous();
+    auto m_c = m_lower.to(torch::kFloat32).contiguous();
+    auto d_c = d_rev.to(torch::kFloat32).contiguous();
+    const int64_t num_tiles = t_c.size(0);
+    const int64_t bpt = (256 * bits) >> 3;
+    auto packed = torch::empty({num_tiles, bpt}, t_c.options().dtype(torch::kUInt8));
+    auto scales = torch::empty({num_tiles}, t_c.options().dtype(torch::kFloat32));
+    auto tile_meta = torch::empty({num_tiles}, t_c.options().dtype(torch::kInt32));
+
+    torch::Tensor h_c;
+    const float* h_ptr = nullptr;
+    int h_mode = 0;
+    int64_t h_len = 0;
+    const int64_t tile_rows = 256 / subspace_dim;
+    if (h_out.has_value() && h_out.value().defined() && h_out.value().numel() > 0) {
+        h_c = h_out.value().to(t_c.device(), torch::kFloat32).contiguous();
+        h_len = h_c.numel();
+        h_mode = (h_len == tile_rows) ? 1 : 2;
+        h_ptr = h_c.data_ptr<float>();
+    }
+
+    int win = static_cast<int>(feedback_window > 0 ? feedback_window : subspace_dim);
+    if (win > static_cast<int>(subspace_dim)) {
+        win = static_cast<int>(subspace_dim);
+    }
+    const size_t bp_stride = (bits <= 4) ? 128u : 256u;
+    const size_t bp_bytes = ((static_cast<size_t>(n_surv) * bp_stride + 15u) & ~static_cast<size_t>(15u));
+    // Keep default SMEM within 32 KB at L=10 when feedback_window == 0, or request dynamic SMEM fallback.
+    size_t dyn_smem = bp_bytes + 2u * static_cast<size_t>(n_surv) * static_cast<size_t>(win) * sizeof(__half);
+
+    if (num_tiles > 0) {
+        c10::cuda::CUDAGuard device_guard(t_c.device());
+        cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+        const unsigned int grid = static_cast<unsigned int>(num_tiles);
+        const int depth_i = static_cast<int>(trellis_depth);
+        const int sub_i = static_cast<int>(subspace_dim);
+        const int ng_i = static_cast<int>(n_groups);
+        const int iters_i = static_cast<int>(scale_iters > 0 ? scale_iters : 1);
+        const int cq_i = curvetq_start ? 1 : 0;
+        const uint32_t fl_u = static_cast<uint32_t>(extra_flags & 0xF);
+
+        auto launch_df = [&](auto kernel_fn) {
+            if (dyn_smem > 48u * 1024u) {
+                cudaFuncSetAttribute(
+                    kernel_fn,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize,
+                    static_cast<int>(dyn_smem));
+            }
+            kernel_fn<<<grid, 256, dyn_smem, stream>>>(
+                t_c.data_ptr<float>(),
+                sv_c.data_ptr<float>(),
+                m_c.data_ptr<float>(),
+                d_c.data_ptr<float>(),
+                packed.data_ptr<uint8_t>(),
+                scales.data_ptr<float>(),
+                tile_meta.data_ptr<int32_t>(),
+                num_tiles,
+                depth_i,
+                h_ptr,
+                h_mode,
+                h_len,
+                sub_i,
+                ng_i,
+                iters_i,
+                cq_i,
+                win,
+                fl_u);
+        };
+
+        switch (static_cast<int>(bits)) {
+            case 1: launch_df(cptc_df_viterbi_encode_tiles_kernel<1>); break;
+            case 2: launch_df(cptc_df_viterbi_encode_tiles_kernel<2>); break;
+            case 3: launch_df(cptc_df_viterbi_encode_tiles_kernel<3>); break;
+            case 4: launch_df(cptc_df_viterbi_encode_tiles_kernel<4>); break;
+            case 5: launch_df(cptc_df_viterbi_encode_tiles_kernel<5>); break;
+            case 6: launch_df(cptc_df_viterbi_encode_tiles_kernel<6>); break;
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return std::make_tuple(packed, scales, tile_meta);
+}
+
+torch::Tensor mate_cuda_cptc_decode_tiles_curvetq(
+    torch::Tensor packed,
+    torch::Tensor tile_meta,
+    torch::Tensor state_vals,
+    int64_t bits,
+    int64_t trellis_depth) {
+    TORCH_CHECK(packed.is_cuda() && tile_meta.is_cuda() && state_vals.is_cuda(),
+                "cptc_decode_tiles_curvetq tensors must be CUDA tensors");
+    TORCH_CHECK(bits >= 1 && bits <= 6, "cptc_decode_tiles_curvetq supports 1 <= bits <= 6");
+    TORCH_CHECK(trellis_depth >= bits && trellis_depth <= 16,
+                "cptc_decode_tiles_curvetq supports bits <= trellis_depth <= 16");
+    TORCH_CHECK(state_vals.numel() >= (1LL << trellis_depth),
+                "state_vals must have at least 2^trellis_depth entries");
+
+    auto p_c = packed.to(torch::kUInt8).contiguous();
+    auto m_c = tile_meta.to(torch::kInt32).contiguous();
+    auto sv_c = state_vals.to(torch::kFloat32).contiguous();
+    const int64_t num_tiles = m_c.numel();
+    const int64_t bpt = (256 * bits) >> 3;
+    TORCH_CHECK(p_c.numel() >= num_tiles * bpt,
+                "packed buffer smaller than num_tiles * bytes_per_tile");
+
+    auto out = torch::empty({num_tiles, 256}, sv_c.options().dtype(torch::kFloat32));
+    if (num_tiles > 0) {
+        c10::cuda::CUDAGuard device_guard(p_c.device());
+        cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+        cptc_decode_tiles_curvetq_kernel<<<static_cast<unsigned int>(num_tiles), 256, 0, stream>>>(
+            p_c.data_ptr<uint8_t>(),
+            m_c.data_ptr<int32_t>(),
+            sv_c.data_ptr<float>(),
+            out.data_ptr<float>(),
+            num_tiles,
+            static_cast<int>(bits),
+            static_cast<int>(trellis_depth));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return out;
+}
+
 }  // namespace mate_cuda
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -3730,6 +4305,28 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Native CUDA sliding-window CPTC tail-biting tile decoder (L<=16, K<=6)",
           py::arg("packed"),
           py::arg("scales"),
+          py::arg("state_vals"),
+          py::arg("bits"),
+          py::arg("trellis_depth"));
+    m.def("mate_cuda_cptc_df_viterbi_encode_tiles", &mate_cuda::mate_cuda_cptc_df_viterbi_encode_tiles,
+          "Native CUDA Per-Survivor Decision-Feedback Viterbi + optional CurveTQ 1-pass encoder",
+          py::arg("tiles"),
+          py::arg("state_vals"),
+          py::arg("m_lower"),
+          py::arg("d_rev"),
+          py::arg("bits"),
+          py::arg("trellis_depth"),
+          py::arg("h_out") = c10::nullopt,
+          py::arg("subspace_dim") = 128,
+          py::arg("n_groups") = 1,
+          py::arg("scale_iters") = 2,
+          py::arg("curvetq_start") = false,
+          py::arg("feedback_window") = 0,
+          py::arg("extra_flags") = 0);
+    m.def("mate_cuda_cptc_decode_tiles_curvetq", &mate_cuda::mate_cuda_cptc_decode_tiles_curvetq,
+          "Native CUDA CurveTQ linear non-wrapping tile decoder using packed uint32 tile_meta",
+          py::arg("packed"),
+          py::arg("tile_meta"),
           py::arg("state_vals"),
           py::arg("bits"),
           py::arg("trellis_depth"));

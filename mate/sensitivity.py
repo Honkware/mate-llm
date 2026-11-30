@@ -95,6 +95,23 @@ class LMHeadBandPlan:
     expected_bpw: float
 
 
+@dataclass(slots=True)
+class RowBlockBitPlan:
+    """CTA-aligned 2-band row-block mixed-precision plan for a linear layer (AlignQuant)."""
+
+    out_features: int
+    cta_block_rows: int
+    high_bits: int
+    low_bits: int
+    high_row_indices: torch.Tensor
+    low_row_indices: torch.Tensor
+    perm: torch.Tensor
+    inv_perm: torch.Tensor
+    expected_bpw: float
+    block_scores: torch.Tensor | None = None
+
+
+
 def estimate_layer_bytes(out_features: int, in_features: int, bits: int) -> int:
     """Compute exact CPTC-TQIR storage bytes (packed tiles, scales, 64B LUT, input signs)."""
     subspace_dim = choose_subspace_dim(in_features)
@@ -1327,6 +1344,129 @@ def build_probability_banded_lm_head_plan(
         band_ranges=band_ranges,
         band_prob_mass=band_mass,
         expected_bpw=expected_bpw,
+    )
+
+
+def build_row_block_bit_plan(
+    row_scores: torch.Tensor,
+    target_bpw: float,
+    high_bits: int = 4,
+    low_bits: int = 2,
+    cta_block_rows: int = 64,
+    *,
+    min_high_blocks: int = 0,
+    max_high_blocks: int | None = None,
+) -> RowBlockBitPlan:
+    """Build an AlignQuant CTA-aligned 2-band row-block mixed-precision plan.
+
+    Partitions output rows into contiguous CTA-aligned blocks of ``cta_block_rows``
+    (default 64, matching the CTA N-tile of GEMV kernels), ranks blocks by mean
+    row sensitivity (invariant to positive RMSNorm rescaling), assigns the top-k
+    blocks to ``high_bits`` within ``target_bpw``, and emits contiguous ``perm``
+    and ``inv_perm`` index tensors for branch-free 2-band execution.
+    """
+    if row_scores.ndim != 1:
+        raise ValueError(f"row_scores must be 1D, got shape {tuple(row_scores.shape)}")
+    out_features = int(row_scores.numel())
+    if out_features <= 0:
+        raise ValueError("row_scores must be non-empty")
+
+    blk_rows = int(cta_block_rows)
+    if blk_rows <= 0:
+        raise ValueError(f"cta_block_rows must be positive, got {cta_block_rows}")
+
+    hi_b = int(high_bits)
+    lo_b = int(low_bits)
+    if not (1 <= lo_b <= hi_b <= 8):
+        raise ValueError(
+            f"Require 1 <= low_bits <= high_bits <= 8, got low_bits={lo_b}, high_bits={hi_b}"
+        )
+    if not math.isfinite(float(target_bpw)):
+        raise ValueError(f"target_bpw must be finite, got {target_bpw}")
+    min_hb = int(min_high_blocks)
+    if min_hb < 0:
+        raise ValueError(f"min_high_blocks must be non-negative, got {min_high_blocks}")
+    if max_high_blocks is not None and int(max_high_blocks) < min_hb:
+        raise ValueError(
+            f"max_high_blocks ({max_high_blocks}) must be >= min_high_blocks ({min_hb})"
+        )
+
+    device = row_scores.device
+    scores = row_scores.detach().to(dtype=torch.float64).clamp(min=0.0)
+
+    n_full_blocks = out_features // blk_rows
+    if n_full_blocks > 0:
+        eff_block_rows = blk_rows
+        n_selectable = n_full_blocks
+        block_scores = scores[: n_full_blocks * blk_rows].reshape(n_full_blocks, blk_rows).mean(dim=1)
+        tail_start = n_full_blocks * blk_rows
+    else:
+        eff_block_rows = out_features
+        n_selectable = 1
+        block_scores = scores.mean().unsqueeze(0)
+        tail_start = out_features
+
+    max_hb_eff = n_selectable if max_high_blocks is None else min(n_selectable, int(max_high_blocks))
+    min_hb_eff = min(min_hb, max_hb_eff)
+
+    if hi_b == lo_b:
+        n_high_blocks = min_hb_eff
+    elif float(target_bpw) <= float(lo_b):
+        n_high_blocks = min_hb_eff
+    elif float(target_bpw) >= float(hi_b):
+        n_high_blocks = max_hb_eff
+    else:
+        extra_bit_rows = (float(target_bpw) - float(lo_b)) * float(out_features)
+        cost_per_block = float((hi_b - lo_b) * eff_block_rows)
+        n_high_blocks = int(math.floor((extra_bit_rows + 1e-9) / cost_per_block))
+        n_high_blocks = max(min_hb_eff, min(max_hb_eff, n_high_blocks))
+
+    ranked_blocks = torch.argsort(block_scores, descending=True, stable=True)
+    selected_mask = torch.zeros((n_selectable,), dtype=torch.bool, device=device)
+    if n_high_blocks > 0:
+        selected_mask[ranked_blocks[:n_high_blocks]] = True
+
+    high_chunks: list[torch.Tensor] = []
+    low_chunks: list[torch.Tensor] = []
+    for b_idx in range(n_selectable):
+        lo = b_idx * eff_block_rows
+        hi = lo + eff_block_rows
+        span = torch.arange(lo, hi, dtype=torch.long, device=device)
+        if bool(selected_mask[b_idx].item()):
+            high_chunks.append(span)
+        else:
+            low_chunks.append(span)
+    if tail_start < out_features:
+        low_chunks.append(torch.arange(tail_start, out_features, dtype=torch.long, device=device))
+
+    if high_chunks:
+        high_row_indices = torch.cat(high_chunks, dim=0).contiguous()
+    else:
+        high_row_indices = torch.empty((0,), dtype=torch.long, device=device)
+    if low_chunks:
+        low_row_indices = torch.cat(low_chunks, dim=0).contiguous()
+    else:
+        low_row_indices = torch.empty((0,), dtype=torch.long, device=device)
+
+    perm = torch.cat([high_row_indices, low_row_indices], dim=0).contiguous()
+    inv_perm = torch.empty((out_features,), dtype=torch.long, device=device)
+    inv_perm[perm] = torch.arange(out_features, dtype=torch.long, device=device)
+
+    expected_bpw = (
+        float(high_row_indices.numel() * hi_b + low_row_indices.numel() * lo_b)
+        / float(out_features)
+    )
+    return RowBlockBitPlan(
+        out_features=out_features,
+        cta_block_rows=blk_rows,
+        high_bits=hi_b,
+        low_bits=lo_b,
+        high_row_indices=high_row_indices,
+        low_row_indices=low_row_indices,
+        perm=perm,
+        inv_perm=inv_perm,
+        expected_bpw=expected_bpw,
+        block_scores=block_scores.to(dtype=torch.float32),
     )
 
 

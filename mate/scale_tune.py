@@ -912,6 +912,94 @@ def _kl_sum_and_count(
     return kl_per_tok.sum(), float(kl_per_tok.numel())
 
 
+def _reverse_kl_sum_and_count(
+    student_logits: torch.Tensor,
+    ref_log_p: torch.Tensor,
+    temperature: float,
+    mask: torch.Tensor | None,
+) -> tuple[torch.Tensor, float]:
+    """Compute reverse KL D_KL(p_S || p_T) sum over active tokens and active token count."""
+    scaled_logits = student_logits.to(torch.float32) / float(temperature)
+    log_p = ref_log_p.to(device=scaled_logits.device, dtype=torch.float32)
+    if log_p.shape != scaled_logits.shape:
+        raise ValueError(
+            f"ref_log_probs shape {tuple(log_p.shape)} does not match student logits shape {tuple(scaled_logits.shape)}"
+        )
+
+    finite = torch.isfinite(log_p)
+    if bool(finite.all().item()):
+        log_q = F.log_softmax(scaled_logits, dim=-1)
+        q = torch.exp(log_q)
+        kl_per_tok = (q * (log_q - log_p)).sum(dim=-1)
+    else:
+        masked_logits = torch.where(
+            finite, scaled_logits, torch.full_like(scaled_logits, float("-inf"))
+        )
+        log_q = F.log_softmax(masked_logits, dim=-1)
+        q = torch.where(finite, torch.exp(log_q), torch.zeros_like(log_q))
+        safe_diff = torch.where(finite, log_q - log_p, torch.zeros_like(log_p))
+        kl_per_tok = (q * safe_diff).sum(dim=-1)
+
+    if mask is not None:
+        m = mask.to(device=kl_per_tok.device, dtype=torch.float32)
+        if m.shape != kl_per_tok.shape:
+            raise ValueError(
+                f"assistant_mask shape {tuple(m.shape)} does not match token shape {tuple(kl_per_tok.shape)}"
+            )
+        count = float(m.sum().item())
+        return (kl_per_tok * m).sum(), count
+
+    return kl_per_tok.sum(), float(kl_per_tok.numel())
+
+
+def _jsd_sum_and_count(
+    student_logits: torch.Tensor,
+    ref_log_p: torch.Tensor,
+    temperature: float,
+    mask: torch.Tensor | None,
+) -> tuple[torch.Tensor, float]:
+    """Compute symmetric Jensen-Shannon divergence JSD(p_T || p_S) sum and active count."""
+    scaled_logits = student_logits.to(torch.float32) / float(temperature)
+    log_p = ref_log_p.to(device=scaled_logits.device, dtype=torch.float32)
+    if log_p.shape != scaled_logits.shape:
+        raise ValueError(
+            f"ref_log_probs shape {tuple(log_p.shape)} does not match student logits shape {tuple(scaled_logits.shape)}"
+        )
+
+    log2 = math.log(2.0)
+    finite = torch.isfinite(log_p)
+    if bool(finite.all().item()):
+        log_q = F.log_softmax(scaled_logits, dim=-1)
+        p = torch.exp(log_p)
+        q = torch.exp(log_q)
+        log_m = torch.logaddexp(log_p, log_q) - log2
+        jsd_per_tok = 0.5 * ((p * (log_p - log_m)).sum(dim=-1) + (q * (log_q - log_m)).sum(dim=-1))
+    else:
+        masked_logits = torch.where(
+            finite, scaled_logits, torch.full_like(scaled_logits, float("-inf"))
+        )
+        log_q = F.log_softmax(masked_logits, dim=-1)
+        p = torch.where(finite, torch.exp(log_p), torch.zeros_like(log_p))
+        q = torch.where(finite, torch.exp(log_q), torch.zeros_like(log_q))
+        safe_log_p = torch.where(finite, log_p, torch.zeros_like(log_p))
+        safe_log_q = torch.where(finite, log_q, torch.zeros_like(log_q))
+        log_m = torch.logaddexp(safe_log_p, safe_log_q) - log2
+        term_p = torch.where(finite, p * (safe_log_p - log_m), torch.zeros_like(log_p))
+        term_q = torch.where(finite, q * (safe_log_q - log_m), torch.zeros_like(log_q))
+        jsd_per_tok = 0.5 * (term_p.sum(dim=-1) + term_q.sum(dim=-1))
+
+    if mask is not None:
+        m = mask.to(device=jsd_per_tok.device, dtype=torch.float32)
+        if m.shape != jsd_per_tok.shape:
+            raise ValueError(
+                f"assistant_mask shape {tuple(m.shape)} does not match token shape {tuple(jsd_per_tok.shape)}"
+            )
+        count = float(m.sum().item())
+        return (jsd_per_tok * m).sum(), count
+
+    return jsd_per_tok.sum(), float(jsd_per_tok.numel())
+
+
 def _ce_sum_and_count(
     student_logits: torch.Tensor,
     input_ids: torch.Tensor,
@@ -1108,6 +1196,7 @@ def tune_quantized_scales(
     top_k: int | None = 64,
     loss_masks: Sequence[torch.Tensor | None] | None = None,
     ce_weight: float = 0.0,
+    kl_direction: str = "forward",
 ) -> ScaleTuneReport:
     """Tune TrellisLinear tile_scales, 1D norm weights, and Gemma-4 layer_scalar via KL/CE distillation.
 
@@ -1123,6 +1212,8 @@ def tune_quantized_scales(
     ``assistant_masks``) and/or a per-batch ``"loss_mask"`` key in dict batches, as well
     as LFQ final-block FP32 cross-entropy grounding via ``ce_weight`` in ``[0.0, 1.0]``
     combining ``(1 - ce_weight) * kl + ce_weight * ce`` against ``input_ids[..., 1:]``.
+    ``kl_direction`` selects ``"forward"`` (default, bit-identical), ``"reverse"``
+    (U34 OPD/OnQ mode-seeking), or ``"jsd"`` (symmetric Jensen-Shannon divergence).
     """
     if steps < 0:
         raise ValueError(f"steps must be non-negative, got {steps}")
@@ -1136,6 +1227,16 @@ def tune_quantized_scales(
         raise ValueError(f"temperature must be positive, got {temperature}")
     if top_k is not None and top_k <= 0:
         raise ValueError(f"top_k must be positive or None, got {top_k}")
+    if kl_direction not in ("forward", "reverse", "jsd"):
+        raise ValueError(
+            f"kl_direction must be 'forward', 'reverse', or 'jsd', got {kl_direction!r}"
+        )
+    if kl_direction == "forward":
+        _kl_fn = _kl_sum_and_count
+    elif kl_direction == "reverse":
+        _kl_fn = _reverse_kl_sum_and_count
+    else:
+        _kl_fn = _jsd_sum_and_count
     ce_w = float(ce_weight)
     if not math.isfinite(ce_w) or not (0.0 <= ce_w <= 1.0):
         raise ValueError(f"ce_weight must be in [0.0, 1.0], got {ce_weight}")
@@ -1373,7 +1474,7 @@ def tune_quantized_scales(
                 logits = _forward_model(exec_model, mb)
                 if use_kl:
                     assert ref_lp is not None
-                    kl_sum, _ = _kl_sum_and_count(logits, ref_lp, temperature, mask)
+                    kl_sum, _ = _kl_fn(logits, ref_lp, temperature, mask)
                     kl_acc += float(kl_sum.item())
                 if ce_w > 0.0:
                     assert ids is not None
@@ -1408,7 +1509,7 @@ def tune_quantized_scales(
                     kl_contrib: torch.Tensor | None = None
                     if use_kl:
                         assert ref_lp is not None
-                        kl_sum, kl_count = _kl_sum_and_count(logits, ref_lp, temperature, mask)
+                        kl_sum, kl_count = _kl_fn(logits, ref_lp, temperature, mask)
                         if kl_count > 0.0:
                             kl_contrib = kl_sum / total_active_tokens
                             step_kl += float(kl_contrib.detach().item())
@@ -1643,4 +1744,195 @@ def apply_overthinking_penalty(
     out = logits if in_place else logits.clone()
     out[..., idx_t] = out[..., idx_t] + pen
     return out
+
+
+@dataclass(slots=True)
+class OnPolicyDistillConfig:
+    """Configuration for U34 OnQ / OPD on-policy reasoning distillation scale recovery."""
+
+    mode: str = "off"
+    reverse_kl_weight: float = 1.0
+    kl_direction: str = "reverse"
+    rollout_max_new_tokens: int = 64
+    rollout_temperature: float = 1.0
+    on_policy_ratio: float = 1.0
+    qad_ema_decay: float = 0.0
+    eos_token_id: int | None = None
+    pad_token_id: int = 0
+
+
+@torch.no_grad()
+def collect_on_policy_rollouts(
+    student_model: nn.Module,
+    prompt_batches: Iterable[dict[str, torch.Tensor] | torch.Tensor],
+    *,
+    max_new_tokens: int = 64,
+    temperature: float = 1.0,
+    eos_token_id: int | None = None,
+    pad_token_id: int = 0,
+    device: torch.device | str | None = None,
+) -> list[dict[str, torch.Tensor]]:
+    """Generate on-policy student continuations with loss_mask strictly on generated tokens.
+
+    Each returned batch is ``{"input_ids": [B, L_p + L_gen], "loss_mask": [B, L_p + L_gen]}``
+    where ``loss_mask[:, :L_p] == 0.0`` (prompt tokens masked out) and
+    ``loss_mask[:, L_p:] == 1.0`` strictly on active student-generated continuation tokens
+    (and ``0.0`` on any trailing pad tokens emitted after ``eos_token_id``).
+    """
+    n_new = int(max_new_tokens)
+    if n_new <= 0:
+        raise ValueError(f"max_new_tokens must be positive, got {max_new_tokens}")
+    temp = float(temperature)
+    if not math.isfinite(temp) or temp < 0.0:
+        raise ValueError(f"temperature must be finite and >= 0.0, got {temperature}")
+
+    dev = torch.device(device) if device is not None else _infer_model_device(student_model)
+    was_training = student_model.training
+    has_use_cache = hasattr(student_model, "config") and hasattr(student_model.config, "use_cache")
+    prev_use_cache = getattr(student_model.config, "use_cache", None) if has_use_cache else None
+
+    student_model.eval()
+    if has_use_cache:
+        student_model.config.use_cache = False
+
+    rollouts: list[dict[str, torch.Tensor]] = []
+    try:
+        for batch in prompt_batches:
+            prompt_ids = _extract_batch_input_ids(batch)
+            if prompt_ids is None:
+                raise ValueError(
+                    "collect_on_policy_rollouts requires integer input_ids in prompt_batches"
+                )
+            if prompt_ids.ndim == 1:
+                cur_ids = prompt_ids.unsqueeze(0).to(device=dev, dtype=torch.long)
+            elif prompt_ids.ndim == 2:
+                cur_ids = prompt_ids.to(device=dev, dtype=torch.long)
+            else:
+                raise ValueError(
+                    f"prompt input_ids must be 1D or 2D, got shape {tuple(prompt_ids.shape)}"
+                )
+
+            bsz, prompt_len = int(cur_ids.shape[0]), int(cur_ids.shape[1])
+            finished = torch.zeros((bsz,), dtype=torch.bool, device=dev)
+            gen_masks: list[torch.Tensor] = []
+
+            for _ in range(n_new):
+                logits = _forward_model(student_model, {"input_ids": cur_ids})
+                next_logits = logits[:, -1, :].to(torch.float32)
+                if temp <= 0.0:
+                    next_tok = torch.argmax(next_logits, dim=-1)
+                else:
+                    probs = F.softmax(next_logits / temp, dim=-1)
+                    next_tok = torch.multinomial(probs, num_samples=1).squeeze(-1)
+
+                if eos_token_id is not None:
+                    active = ~finished
+                    tok_append = torch.where(
+                        active,
+                        next_tok,
+                        torch.full_like(next_tok, int(pad_token_id)),
+                    )
+                    step_mask = active.to(torch.float32)
+                    finished = finished | (next_tok == int(eos_token_id))
+                else:
+                    tok_append = next_tok
+                    step_mask = torch.ones((bsz,), dtype=torch.float32, device=dev)
+
+                cur_ids = torch.cat([cur_ids, tok_append.unsqueeze(1)], dim=1)
+                gen_masks.append(step_mask.unsqueeze(1))
+
+                if eos_token_id is not None and bool(finished.all().item()):
+                    break
+
+            prompt_mask = torch.zeros((bsz, prompt_len), dtype=torch.float32, device=dev)
+            gen_mask_cat = torch.cat(gen_masks, dim=1)
+            full_mask = torch.cat([prompt_mask, gen_mask_cat], dim=1)
+            rollouts.append(
+                {
+                    "input_ids": cur_ids.detach().cpu().contiguous(),
+                    "loss_mask": full_mask.detach().cpu().contiguous(),
+                }
+            )
+    finally:
+        if has_use_cache:
+            student_model.config.use_cache = prev_use_cache
+        student_model.train(was_training)
+
+    return rollouts
+
+
+def run_on_policy_scale_recovery(
+    student_model: nn.Module,
+    ref_model: nn.Module,
+    prompt_batches: Iterable[dict[str, torch.Tensor] | torch.Tensor],
+    config: OnPolicyDistillConfig | None = None,
+    **tune_kwargs: Any,
+) -> ScaleTuneReport:
+    """Run U34 OnQ / OPD on-policy reasoning distillation scale recovery.
+
+    Collects student on-policy continuations masked strictly to generated tokens,
+    caches teacher reference log-probs on those trajectories, and optimizes quantized
+    scales via ``tune_quantized_scales`` using reverse KL (or JSD / forward KL).
+    When ``config.mode == "off"``, falls back directly to standard off-policy forward KL.
+    """
+    cfg = config if config is not None else OnPolicyDistillConfig(mode="opd", kl_direction="reverse")
+    if cfg.mode not in ("off", "onq", "opd", "qad"):
+        raise ValueError(
+            f"OnPolicyDistillConfig.mode must be 'off', 'onq', 'opd', or 'qad', got {cfg.mode!r}"
+        )
+    if cfg.kl_direction not in ("forward", "reverse", "jsd"):
+        raise ValueError(
+            f"OnPolicyDistillConfig.kl_direction must be 'forward', 'reverse', or 'jsd', "
+            f"got {cfg.kl_direction!r}"
+        )
+    if not math.isfinite(float(cfg.on_policy_ratio)) or not (0.0 <= float(cfg.on_policy_ratio) <= 1.0):
+        raise ValueError(
+            f"on_policy_ratio must be in [0.0, 1.0], got {cfg.on_policy_ratio}"
+        )
+
+    prompt_list = list(prompt_batches)
+    if not prompt_list:
+        raise ValueError("prompt_batches must be non-empty")
+
+    kwargs = dict(tune_kwargs)
+    if cfg.mode == "off":
+        kl_dir = kwargs.pop("kl_direction", "forward")
+        return tune_quantized_scales(
+            student_model,
+            prompt_list,
+            ref_model=ref_model,
+            kl_direction=kl_dir,
+            **kwargs,
+        )
+
+    rollout_batches = collect_on_policy_rollouts(
+        student_model,
+        prompt_list,
+        max_new_tokens=cfg.rollout_max_new_tokens,
+        temperature=cfg.rollout_temperature,
+        eos_token_id=cfg.eos_token_id,
+        pad_token_id=cfg.pad_token_id,
+    )
+
+    if float(cfg.on_policy_ratio) < 1.0:
+        n_total = len(rollout_batches)
+        n_on = max(1, int(round(n_total * float(cfg.on_policy_ratio))))
+        if float(cfg.on_policy_ratio) == 0.0:
+            n_on = 0
+        train_batches: list[Any] = list(rollout_batches[:n_on])
+        for b in prompt_list[n_on:]:
+            train_batches.append(b)
+    else:
+        train_batches = rollout_batches
+
+    default_dir = "jsd" if (cfg.mode == "qad" and cfg.kl_direction == "forward") else cfg.kl_direction
+    kl_dir = kwargs.pop("kl_direction", default_dir)
+    return tune_quantized_scales(
+        student_model,
+        train_batches,
+        ref_model=ref_model,
+        kl_direction=kl_dir,
+        **kwargs,
+    )
+
 
