@@ -3076,6 +3076,499 @@ class ResidualQuantLoopKVCache:
         }
 
 
+def loopvq_init_codebook(
+    num_codes: int,
+    subvec_dim: int,
+    *,
+    seed: int = 2026,
+    device: str | torch.device = "cpu",
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Create a deterministic unit-norm codebook ``[num_codes, subvec_dim]`` with orthogonal blocks."""
+    k_codes = int(num_codes)
+    d_sub = int(subvec_dim)
+    if k_codes < 1:
+        raise ValueError(f"num_codes must be >= 1, got {k_codes}")
+    if d_sub < 1:
+        raise ValueError(f"subvec_dim must be >= 1, got {d_sub}")
+
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(int(seed))
+    blocks: list[torch.Tensor] = []
+    remaining = k_codes
+    while remaining > 0:
+        mat = torch.randn((d_sub, d_sub), generator=gen, dtype=torch.float32)
+        q_orth, _ = torch.linalg.qr(mat)
+        take = min(remaining, d_sub)
+        blocks.append(q_orth[:take])
+        remaining -= take
+        if remaining > 0:
+            take_neg = min(remaining, d_sub)
+            blocks.append(-q_orth[:take_neg])
+            remaining -= take_neg
+    cb = torch.cat(blocks, dim=0)[:k_codes]
+    norms = torch.linalg.vector_norm(cb, dim=-1, keepdim=True).clamp(min=1e-8)
+    cb = (cb / norms).to(device=device, dtype=dtype).contiguous()
+    return cb
+
+
+def loopvq_fit_codebook(
+    samples: torch.Tensor,
+    num_codes: int,
+    subvec_dim: int,
+    *,
+    n_iters: int = 12,
+    seed: int = 2026,
+) -> torch.Tensor:
+    """Fit a LoopVQ codebook ``[num_codes, subvec_dim]`` via deterministic Lloyd K-means."""
+    k_codes = int(num_codes)
+    d_sub = int(subvec_dim)
+    if k_codes < 1:
+        raise ValueError(f"num_codes must be >= 1, got {k_codes}")
+    if d_sub < 1:
+        raise ValueError(f"subvec_dim must be >= 1, got {d_sub}")
+    if samples.ndim < 1 or int(samples.shape[-1]) % d_sub != 0:
+        raise ValueError(
+            f"samples last dim {int(samples.shape[-1]) if samples.ndim >= 1 else 0} "
+            f"must be divisible by subvec_dim={d_sub}"
+        )
+
+    dev = samples.device
+    n_subvecs = int(samples.shape[-1]) // d_sub
+    xf = samples.detach().to(torch.float32)
+    norm_sq = (xf * xf).sum(dim=-1)
+    scale = torch.sqrt(norm_sq / float(n_subvecs)).clamp(min=1e-6)
+    x_sub = (xf / scale.unsqueeze(-1)).reshape(-1, d_sub).contiguous()
+    n_pts = int(x_sub.shape[0])
+
+    if n_pts == 0:
+        return loopvq_init_codebook(k_codes, d_sub, seed=seed, device=dev, dtype=torch.float32)
+
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(int(seed))
+    if n_pts >= k_codes:
+        perm = torch.randperm(n_pts, generator=gen)[:k_codes].to(device=dev)
+        centroids = x_sub.index_select(0, perm).clone()
+    else:
+        base = loopvq_init_codebook(k_codes, d_sub, seed=seed, device=dev, dtype=torch.float32)
+        base[:n_pts].copy_(x_sub)
+        centroids = base
+
+    x_sq = (x_sub * x_sub).sum(dim=-1, keepdim=True)
+    for _ in range(max(1, int(n_iters))):
+        c_sq = (centroids * centroids).sum(dim=-1).unsqueeze(0)
+        dists = (x_sq + c_sq - 2.0 * torch.matmul(x_sub, centroids.t())).clamp(min=0.0)
+        min_d, assign = torch.min(dists, dim=-1)
+
+        counts = torch.bincount(assign, minlength=k_codes)
+        sums = torch.zeros_like(centroids)
+        sums.index_add_(0, assign, x_sub)
+        non_empty = counts > 0
+        if bool(non_empty.any()):
+            centroids[non_empty] = sums[non_empty] / counts[non_empty].to(torch.float32).unsqueeze(-1)
+
+        empty_idx = torch.nonzero(~non_empty, as_tuple=False).flatten()
+        if int(empty_idx.numel()) > 0:
+            n_empty = int(empty_idx.numel())
+            top_k = min(n_empty, n_pts)
+            worst_pts = torch.topk(min_d, k=top_k, largest=True).indices
+            centroids[empty_idx[:top_k]] = x_sub.index_select(0, worst_pts)
+
+    return centroids.contiguous()
+
+
+def loopvq_encode_torch(
+    x: torch.Tensor,
+    codebook: torch.Tensor,
+    *,
+    codebook_bits: int = 8,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Encode ``[..., D]`` tensor to LoopVQ packed ``uint8`` codes and FP16 scales."""
+    from .cuda_ext._ops_inkling import inkling_loopvq_encode_ref
+
+    return inkling_loopvq_encode_ref(x, codebook, codebook_bits=codebook_bits)
+
+
+def loopvq_decode_torch(
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    codebook: torch.Tensor,
+    *,
+    codebook_bits: int = 8,
+) -> torch.Tensor:
+    """Decode LoopVQ packed ``uint8`` codes and FP16 scales to FP32 ``[..., D]``."""
+    from .cuda_ext._ops_inkling import inkling_loopvq_decode_ref
+
+    return inkling_loopvq_decode_ref(codes, scales, codebook, codebook_bits=codebook_bits)
+
+
+class LoopVQLoopKVCache:
+    """Sub-1-bit (0.25-0.50 bpe) vector-quantized KV cache for looped transformers.
+
+    Stores per-subvector codebook indices (4-bit or 8-bit) plus 1 FP16 vector scale
+    per ``(head, token, loop)`` using shared per-layer K and V codebooks. Cleanly
+    coexists with ``ResidualQuantLoopKVCache`` and implements ``KVCacheProtocol``.
+    """
+
+    supports_paged: bool = False
+    supports_cuda_graph: bool = False
+
+    def __init__(
+        self,
+        num_layers: int,
+        num_loops: int,
+        n_kv_heads: int,
+        head_dim: int,
+        max_seq_len: int,
+        *,
+        subvec_dim: int = 16,
+        codebook_bits: int = 8,
+        use_loop_residual: bool = False,
+        ref_loop_idx: int = 0,
+        device: str | torch.device = "cpu",
+        dtype: torch.dtype = torch.bfloat16,
+        seed: int = 2026,
+    ) -> None:
+        if int(num_loops) < 1:
+            raise ValueError(f"num_loops must be >= 1, got {num_loops}")
+        if int(codebook_bits) not in (4, 8):
+            raise ValueError(f"codebook_bits must be 4 or 8, got {codebook_bits}")
+        if int(subvec_dim) < 1 or int(head_dim) % int(subvec_dim) != 0:
+            raise ValueError(f"head_dim={head_dim} must be divisible by subvec_dim={subvec_dim}")
+        n_subvecs = int(head_dim) // int(subvec_dim)
+        if int(codebook_bits) == 4 and (n_subvecs % 2) != 0:
+            raise ValueError(f"n_subvecs={n_subvecs} must be even when codebook_bits=4")
+        if not (0 <= int(ref_loop_idx) < int(num_loops)):
+            raise ValueError(f"ref_loop_idx={ref_loop_idx} out of range for num_loops={num_loops}")
+
+        self.num_layers = int(num_layers)
+        self.num_loops = int(num_loops)
+        self.n_kv_heads = int(n_kv_heads)
+        self.head_dim = int(head_dim)
+        self.max_seq_len = int(max_seq_len)
+        self.subvec_dim = int(subvec_dim)
+        self.codebook_bits = int(codebook_bits)
+        self.num_codes = 1 << self.codebook_bits
+        self.n_subvecs = n_subvecs
+        self.bytes_per_vec = n_subvecs if self.codebook_bits == 8 else (n_subvecs // 2)
+        self.use_loop_residual = bool(use_loop_residual)
+        self.ref_loop_idx = int(ref_loop_idx)
+        self.device = torch.device(device)
+        self.dtype = dtype
+        self.seed = int(seed)
+        self.seq_len = 0
+
+        self.k_codebooks: list[torch.Tensor] = [
+            loopvq_init_codebook(
+                self.num_codes,
+                self.subvec_dim,
+                seed=self.seed + 2 * lid,
+                device=self.device,
+                dtype=torch.float32,
+            )
+            for lid in range(self.num_layers)
+        ]
+        self.v_codebooks: list[torch.Tensor] = [
+            loopvq_init_codebook(
+                self.num_codes,
+                self.subvec_dim,
+                seed=self.seed + 2 * lid + 1,
+                device=self.device,
+                dtype=torch.float32,
+            )
+            for lid in range(self.num_layers)
+        ]
+
+        self.k_codes: list[list[torch.Tensor]] = []
+        self.v_codes: list[list[torch.Tensor]] = []
+        self.k_scales: list[list[torch.Tensor]] = []
+        self.v_scales: list[list[torch.Tensor]] = []
+        self.alpha_k: list[dict[int, torch.Tensor]] = []
+        self.alpha_v: list[dict[int, torch.Tensor]] = []
+
+        for _ in range(self.num_layers):
+            lk_c: list[torch.Tensor] = []
+            lv_c: list[torch.Tensor] = []
+            lk_s: list[torch.Tensor] = []
+            lv_s: list[torch.Tensor] = []
+            ak_map: dict[int, torch.Tensor] = {}
+            av_map: dict[int, torch.Tensor] = {}
+            for lp in range(self.num_loops):
+                lk_c.append(
+                    torch.zeros(
+                        (1, self.n_kv_heads, self.max_seq_len, self.bytes_per_vec),
+                        device=self.device,
+                        dtype=torch.uint8,
+                    )
+                )
+                lv_c.append(
+                    torch.zeros(
+                        (1, self.n_kv_heads, self.max_seq_len, self.bytes_per_vec),
+                        device=self.device,
+                        dtype=torch.uint8,
+                    )
+                )
+                lk_s.append(
+                    torch.ones(
+                        (1, self.n_kv_heads, self.max_seq_len),
+                        device=self.device,
+                        dtype=torch.float16,
+                    )
+                )
+                lv_s.append(
+                    torch.ones(
+                        (1, self.n_kv_heads, self.max_seq_len),
+                        device=self.device,
+                        dtype=torch.float16,
+                    )
+                )
+                if self.use_loop_residual and lp != self.ref_loop_idx:
+                    ak_map[lp] = torch.ones(
+                        (1, self.n_kv_heads, self.max_seq_len),
+                        device=self.device,
+                        dtype=torch.float16,
+                    )
+                    av_map[lp] = torch.ones(
+                        (1, self.n_kv_heads, self.max_seq_len),
+                        device=self.device,
+                        dtype=torch.float16,
+                    )
+            self.k_codes.append(lk_c)
+            self.v_codes.append(lv_c)
+            self.k_scales.append(lk_s)
+            self.v_scales.append(lv_s)
+            self.alpha_k.append(ak_map)
+            self.alpha_v.append(av_map)
+
+    @property
+    def index_bits_per_elem(self) -> float:
+        """Index payload bits per KV element (e.g., 0.25 or 0.50 bpe)."""
+        return float(self.codebook_bits) / float(self.subvec_dim)
+
+    def fit_codebooks(
+        self,
+        layer_idx: int,
+        k_samples: torch.Tensor,
+        v_samples: torch.Tensor,
+        *,
+        n_iters: int = 12,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fit shared K and V codebooks for ``layer_idx`` using Lloyd K-means."""
+        lid = int(layer_idx)
+        cb_k = loopvq_fit_codebook(
+            k_samples.to(device=self.device),
+            self.num_codes,
+            self.subvec_dim,
+            n_iters=n_iters,
+            seed=self.seed + 2 * lid,
+        )
+        cb_v = loopvq_fit_codebook(
+            v_samples.to(device=self.device),
+            self.num_codes,
+            self.subvec_dim,
+            n_iters=n_iters,
+            seed=self.seed + 2 * lid + 1,
+        )
+        self.k_codebooks[lid] = cb_k
+        self.v_codebooks[lid] = cb_v
+        return cb_k, cb_v
+
+    def reset(self) -> None:
+        self.seq_len = 0
+
+    def crop(self, new_len: int) -> None:
+        self.seq_len = max(0, min(int(new_len), self.seq_len))
+
+    def _encode_tensor(self, x: torch.Tensor, codebook: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if x.is_cuda:
+            from .cuda_ext._ops_inkling import inkling_loopvq_encode
+
+            return inkling_loopvq_encode(x, codebook, codebook_bits=self.codebook_bits)
+        return loopvq_encode_torch(x, codebook, codebook_bits=self.codebook_bits)
+
+    def _decode_tensor(
+        self,
+        codes: torch.Tensor,
+        scales: torch.Tensor,
+        codebook: torch.Tensor,
+    ) -> torch.Tensor:
+        if codes.is_cuda:
+            from .cuda_ext._ops_inkling import inkling_loopvq_decode
+
+            return inkling_loopvq_decode(codes, scales, codebook, codebook_bits=self.codebook_bits)
+        return loopvq_decode_torch(codes, scales, codebook, codebook_bits=self.codebook_bits)
+
+    def _reconstruct_slice_raw(
+        self,
+        layer_idx: int,
+        loop_idx: int,
+        start_pos: int,
+        end_pos: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        k_hat = self._decode_tensor(
+            self.k_codes[layer_idx][loop_idx][:, :, start_pos:end_pos, :],
+            self.k_scales[layer_idx][loop_idx][:, :, start_pos:end_pos],
+            self.k_codebooks[layer_idx],
+        )
+        v_hat = self._decode_tensor(
+            self.v_codes[layer_idx][loop_idx][:, :, start_pos:end_pos, :],
+            self.v_scales[layer_idx][loop_idx][:, :, start_pos:end_pos],
+            self.v_codebooks[layer_idx],
+        )
+        return k_hat, v_hat
+
+    def write_loop_range(
+        self,
+        layer_idx: int,
+        loop_idx: int,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        start_pos: int,
+    ) -> None:
+        """Encode and store ``[1, H_kv, S, D]`` K and V for ``(layer_idx, loop_idx)``."""
+        lid = int(layer_idx)
+        lp = int(loop_idx)
+        s_len = int(k.shape[2])
+        end_pos = int(start_pos) + s_len
+        if end_pos > self.max_seq_len:
+            raise ValueError(f"end_pos={end_pos} exceeds max_seq_len={self.max_seq_len}")
+
+        k_in = k.to(device=self.device, dtype=torch.float32)
+        v_in = v.to(device=self.device, dtype=torch.float32)
+
+        if self.use_loop_residual and lp != self.ref_loop_idx:
+            k_ref, v_ref = self._reconstruct_slice_raw(lid, self.ref_loop_idx, int(start_pos), end_pos)
+            k_ref_sq = (k_ref * k_ref).sum(dim=-1).clamp(min=1e-8)
+            v_ref_sq = (v_ref * v_ref).sum(dim=-1).clamp(min=1e-8)
+            ak = ((k_in * k_ref).sum(dim=-1) / k_ref_sq).clamp(-4.0, 4.0).to(torch.float16)
+            av = ((v_in * v_ref).sum(dim=-1) / v_ref_sq).clamp(-4.0, 4.0).to(torch.float16)
+            self.alpha_k[lid][lp][:, :, start_pos:end_pos] = ak
+            self.alpha_v[lid][lp][:, :, start_pos:end_pos] = av
+            k_target = k_in - ak.to(torch.float32).unsqueeze(-1) * k_ref
+            v_target = v_in - av.to(torch.float32).unsqueeze(-1) * v_ref
+        else:
+            k_target = k_in
+            v_target = v_in
+
+        kc, ks = self._encode_tensor(k_target, self.k_codebooks[lid])
+        vc, vs = self._encode_tensor(v_target, self.v_codebooks[lid])
+        self.k_codes[lid][lp][:, :, start_pos:end_pos, :] = kc
+        self.k_scales[lid][lp][:, :, start_pos:end_pos] = ks
+        self.v_codes[lid][lp][:, :, start_pos:end_pos, :] = vc
+        self.v_scales[lid][lp][:, :, start_pos:end_pos] = vs
+
+        if end_pos > self.seq_len:
+            self.seq_len = end_pos
+
+    def reconstruct_loop_kv(
+        self,
+        layer_idx: int,
+        loop_idx: int,
+        length: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Reconstruct ``[1, H_kv, S, D]`` FP32 K and V for ``(layer_idx, loop_idx)``."""
+        lid = int(layer_idx)
+        lp = int(loop_idx)
+        s_len = self.seq_len if length is None else int(length)
+        k_hat, v_hat = self._reconstruct_slice_raw(lid, lp, 0, s_len)
+        if self.use_loop_residual and lp != self.ref_loop_idx:
+            k_ref, v_ref = self._reconstruct_slice_raw(lid, self.ref_loop_idx, 0, s_len)
+            ak = self.alpha_k[lid][lp][:, :, :s_len].to(torch.float32).unsqueeze(-1)
+            av = self.alpha_v[lid][lp][:, :, :s_len].to(torch.float32).unsqueeze(-1)
+            return ak * k_ref + k_hat, av * v_ref + v_hat
+        return k_hat, v_hat
+
+    def attend_loop_range(
+        self,
+        layer_idx: int,
+        loop_idx: int,
+        q: torch.Tensor,
+        start_pos: int,
+        scaling: float,
+        sliding_window: int | None = None,
+        softcap: float | None = None,
+    ) -> torch.Tensor:
+        end_pos = int(start_pos) + int(q.shape[2])
+        k_rec, v_rec = self.reconstruct_loop_kv(layer_idx, loop_idx, length=end_pos)
+        return _sdpa_attend_range(
+            q,
+            k_rec.to(dtype=q.dtype),
+            v_rec.to(dtype=q.dtype),
+            start_pos=start_pos,
+            scaling=scaling,
+            sliding_window=sliding_window,
+            softcap=softcap,
+        )
+
+    def write_and_attend_prefill(
+        self,
+        layer_idx: int,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        start_pos: int = 0,
+        scaling: float | None = None,
+        loop_idx: int = 0,
+    ) -> torch.Tensor:
+        """KVCacheProtocol prefill entry for looped transformers."""
+        eff_scale = (1.0 / math.sqrt(self.head_dim)) if scaling is None else float(scaling)
+        self.write_loop_range(layer_idx, loop_idx, k, v, start_pos)
+        return self.attend_loop_range(layer_idx, loop_idx, q, start_pos=start_pos, scaling=eff_scale)
+
+    def decode_step_graph(
+        self,
+        layer_idx: int,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        pos_t: torch.Tensor,
+        seq_len_t: torch.Tensor,
+        scaling: float,
+        loop_idx: int = 0,
+    ) -> torch.Tensor:
+        """KVCacheProtocol decode step entry for looped transformers."""
+        del seq_len_t
+        pos_int = int(pos_t.item()) if isinstance(pos_t, torch.Tensor) else int(pos_t)
+        self.write_loop_range(layer_idx, loop_idx, k, v, pos_int)
+        return self.attend_loop_range(layer_idx, loop_idx, q, start_pos=pos_int, scaling=scaling)
+
+    def memory_stats(self) -> dict[str, Any]:
+        total_elems = (
+            self.num_layers * self.num_loops * 2 * self.n_kv_heads * self.seq_len * self.head_dim
+        )
+        fp16_bytes = total_elems * 2
+        per_vec_bytes = self.bytes_per_vec + 2  # packed codes + FP16 vector scale
+        ref_per_tok = 2 * per_vec_bytes
+        alpha_per_tok = 2 if self.use_loop_residual else 0
+        other_per_tok = 2 * (per_vec_bytes + alpha_per_tok)
+        comp_bytes = (
+            self.num_layers
+            * self.n_kv_heads
+            * self.seq_len
+            * (ref_per_tok + (self.num_loops - 1) * other_per_tok)
+        )
+        codebook_bytes = self.num_layers * 2 * self.num_codes * self.subvec_dim * 4
+        ratio = (fp16_bytes / comp_bytes) if comp_bytes > 0 else 0.0
+        reduction_pct = ((1.0 - comp_bytes / fp16_bytes) * 100.0) if fp16_bytes > 0 else 0.0
+        eff_bpe = (
+            (comp_bytes * 8.0 / total_elems)
+            if total_elems > 0
+            else (self.index_bits_per_elem + 16.0 / float(self.head_dim))
+        )
+        return {
+            "fp16_bytes": fp16_bytes,
+            "compressed_bytes": comp_bytes,
+            "codebook_bytes": codebook_bytes,
+            "compression_ratio": ratio,
+            "memory_reduction_pct": reduction_pct,
+            "index_bpe": self.index_bits_per_elem,
+            "effective_bpe": eff_bpe,
+            "num_layers": self.num_layers,
+            "num_loops": self.num_loops,
+            "seq_len": self.seq_len,
+        }
+
+
 def should_allow_key_centering(attn_softcap: float | None) -> bool:
     """Return True iff key mean-offset centering is mathematically safe.
 
@@ -3533,6 +4026,7 @@ class StaticGemma4CompactKVCache:
 
 __all__ = [
     "KVCacheProtocol",
+    "LoopVQLoopKVCache",
     "PagePoolProtocol",
     "PagedR4KVCache",
     "ResidualQuantLoopKVCache",
@@ -3547,6 +4041,10 @@ __all__ = [
     "dual_residual_quantize_q",
     "fp8_e4m3_dynamic_row_dequantize",
     "fp8_e4m3_dynamic_row_quantize",
+    "loopvq_decode_torch",
+    "loopvq_encode_torch",
+    "loopvq_fit_codebook",
+    "loopvq_init_codebook",
     "resolve_kv_shared_layer_owners",
     "should_allow_key_centering",
 ]

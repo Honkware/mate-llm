@@ -13,11 +13,64 @@ from max.gpu.host.info import is_cpu, is_gpu
 from max.gpu.memory import AddressSpace
 from std.math import exp, sqrt
 from std.memory import Pointer, stack_allocation
+from max.gpu.intrinsics import byte_permute, lop
+from max.gpu.primitives.grid_controls import (
+    PDL,
+    PDLLevel,
+    launch_dependent_grids,
+    wait_on_dependent_grids,
+)
 
 
+comptime MATE_MAX_OP_ABI_VERSION = 2
 comptime CPTC_HALF_LEN = 64
 comptime CPTC_FULL_LEN = 127
 comptime ISOQUANT_CB_LEN = 8
+
+
+@fieldwise_init
+struct SplitKPartition(Copyable, Movable, TrivialRegisterPassable):
+    """CUDA-graph-safe static-grid split-K partition descriptor."""
+    var max_num_partitions: Int32
+    var active_partitions: Int32
+    var groups_per_partition: Int32
+
+    @staticmethod
+    def compute(n_groups: Int, max_partitions: Int) -> SplitKPartition:
+        var mp = max_partitions if max_partitions > 0 else 1
+        if n_groups <= 0:
+            return SplitKPartition(Int32(mp), Int32(0), Int32(0))
+        var ap = n_groups if n_groups < mp else mp
+        var gpp = (n_groups + ap - 1) // ap
+        var actual_ap = (n_groups + gpp - 1) // gpp
+        return SplitKPartition(Int32(mp), Int32(actual_ap), Int32(gpp))
+
+    @always_inline
+    def is_active(self, part_idx: Int) -> Bool:
+        return part_idx >= 0 and part_idx < Int(self.active_partitions)
+
+    @always_inline
+    def group_range(self, part_idx: Int, n_groups: Int) -> Tuple[Int, Int]:
+        if not self.is_active(part_idx):
+            return (n_groups, n_groups)
+        var start = part_idx * Int(self.groups_per_partition)
+        var end = start + Int(self.groups_per_partition)
+        if end > n_groups:
+            end = n_groups
+        return (start, end)
+
+
+@fieldwise_init
+struct TrellisWorkspaceView(Copyable, Movable, TrivialRegisterPassable):
+    """Non-owning CUDA-graph-safe view over pre-allocated Trellis split-K partial outputs."""
+    var partial_out: Pointer[Float32, MutUntrackedOrigin]
+    var max_rows: Int32
+    var max_partitions: Int32
+    var batch_m: Int32
+
+    @always_inline
+    def slot_offset(self, part_idx: Int, m: Int, row: Int) -> Int:
+        return (part_idx * Int(self.batch_m) + m) * Int(self.max_rows) + row
 
 
 @always_inline
@@ -46,6 +99,33 @@ def _read_bits_le(stream: Pointer[UInt8, ImmutAnyOrigin], bit_pos: Int, width: I
     if bit_off + width > 16:
         word |= Int(stream.unsafe_load(byte_idx + 2)) << 16
     return (word >> bit_off) & ((1 << width) - 1)
+
+
+@always_inline
+def _read_bits_le_prmt_lop(
+    stream: Pointer[UInt8, ImmutAnyOrigin], bit_pos: Int, width: Int
+) -> Int:
+    """Extract width <= 16 bits using 32-bit loads + PTX byte_permute (prmt) and lop3 AND-mask."""
+    var byte_idx = bit_pos >> 3
+    var bit_off = UInt32(bit_pos & 7)
+    var word_idx = byte_idx >> 2
+    var byte_rem = UInt32(byte_idx & 3)
+    var w_ptr = stream.unsafe_bitcast[UInt32]()
+    var w_lo = w_ptr.unsafe_load(word_idx)
+    var w_hi = (
+        w_ptr.unsafe_load(word_idx + 1)
+        if Int(byte_rem) * 8 + Int(bit_off) + width > 32
+        else UInt32(0)
+    )
+    var sel = (
+        byte_rem
+        | ((byte_rem + UInt32(1)) << UInt32(4))
+        | ((byte_rem + UInt32(2)) << UInt32(8))
+        | ((byte_rem + UInt32(3)) << UInt32(12))
+    )
+    var aligned = byte_permute(w_lo, w_hi, sel)
+    var mask = UInt32((1 << width) - 1)
+    return Int(lop[0xC0](aligned >> bit_off, mask, UInt32(0)))
 
 
 @always_inline
@@ -92,6 +172,7 @@ def trellis_linear_fwd_gpu_kernel[subspace_dim: Int](
     if m >= batch_m or row_base >= out_n:
         return
 
+    # Prefetch static LUT and config BEFORE PDL wait.
     var shared_lut = stack_allocation[CPTC_HALF_LEN, Float32, address_space=AddressSpace.SHARED]()
     var tid = Int(thread_idx.x)
     if tid < CPTC_HALF_LEN:
@@ -108,6 +189,10 @@ def trellis_linear_fwd_gpu_kernel[subspace_dim: Int](
     var bytes_per_tile = total_bits >> 3
     var m_bits = trellis_depth - bits
 
+    # PDL wait + mutable-origin cast prevents LLVM from hoisting ld.global.nc of x_rot.
+    wait_on_dependent_grids()
+    var x_mut = x_rot.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]()
+
     var parts = SIMD[DType.float32, TILE_ROWS](0.0)
     var g = tid
     while g < n_groups:
@@ -115,7 +200,7 @@ def trellis_linear_fwd_gpu_kernel[subspace_dim: Int](
         var scale = tile_scales.unsafe_load(tile_idx)
         var tptr = packed_w.unsafe_offset(tile_idx * bytes_per_tile)
         var state = _read_bits_le(tptr, total_bits - m_bits, m_bits) if m_bits > 0 else 0
-        var xm = x_rot.unsafe_offset(m * in_k + g * subspace_dim)
+        var xm = x_mut.unsafe_offset(m * in_k + g * subspace_dim)
 
         comptime for rr in range(TILE_ROWS):
             if row_base + rr < out_n:
@@ -143,6 +228,7 @@ def trellis_linear_fwd_gpu_kernel[subspace_dim: Int](
         barrier()
         stride >>= 1
 
+    launch_dependent_grids()
     if tid == 0:
         var final_v = red.unsafe_load[width=TILE_ROWS](0)
         comptime for rr in range(TILE_ROWS):
@@ -244,6 +330,10 @@ def trellis_linear_bwd_dx_gpu_kernel[subspace_dim: Int](
     var m_bits = trellis_depth - bits
     var acc = Float32(0.0)
 
+    # PDL wait + mutable-origin cast prevents LLVM from hoisting ld.global.nc of dy.
+    wait_on_dependent_grids()
+    var dy_mut = dy.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]()
+
     for p in range(n_blocks):
         var row_base = p * TILE_ROWS
         var tile_idx = p * n_groups + g
@@ -256,11 +346,12 @@ def trellis_linear_bwd_dx_gpu_kernel[subspace_dim: Int](
             if row < out_n:
                 var bit_pos = (rr * subspace_dim + tid) * bits
                 var w_q = _read_bits_wrap(tptr, bit_pos - m_bits, trellis_depth, total_bits)
-                var g_val = dy.unsafe_load(m * out_n + row)
+                var g_val = dy_mut.unsafe_load(m * out_n + row)
                 tile_acc += g_val * _cptc_decode_f32(UInt16(w_q), a0, a1, shared_lut)
 
         acc += tile_acc * scale
 
+    launch_dependent_grids()
     dx_rot_out.unsafe_store(m * in_k + g * subspace_dim + tid, acc)
 
 
@@ -655,9 +746,13 @@ def isoquant_decode_attn_gpu_kernel(
 
     if tid < ISOQUANT_CB_LEN:
         shared_cb.unsafe_store(tid, codebook.unsafe_load(tid))
+
+    # PDL wait + mutable-origin cast prevents LLVM from hoisting ld.global.nc of q.
+    wait_on_dependent_grids()
+    var q_mut = q_ptr.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]()
     var d = tid
     while d < dim:
-        shared_q.unsafe_store(d, q_ptr.unsafe_load(d))
+        shared_q.unsafe_store(d, q_mut.unsafe_load(d))
         shared_out.unsafe_store(d, Float32(0.0))
         d += bdim
     barrier()
@@ -667,19 +762,18 @@ def isoquant_decode_attn_gpu_kernel(
 
     var m_max = Float32(-1e30)
     var l_sum = Float32(0.0)
+    var use_prmt_lop = (bytes_per_vec & 3) == 0
 
     for t in range(seq_len):
         var kp = kp_head.unsafe_offset(t * bytes_per_vec)
         var part_dot = Float32(0.0)
         d = tid
         while d < dim:
-            var b_off = (d >> 3) * 3
-            var bits24 = (
-                Int(kp.unsafe_load(b_off))
-                | (Int(kp.unsafe_load(b_off + 1)) << 8)
-                | (Int(kp.unsafe_load(b_off + 2)) << 16)
+            var code_k = (
+                _read_bits_le_prmt_lop(kp, d * 3, 3)
+                if use_prmt_lop
+                else _read_bits_le(kp, d * 3, 3)
             )
-            var code_k = (bits24 >> ((d & 7) * 3)) & 7
             part_dot += shared_q.unsafe_load(d) * shared_cb.unsafe_load(code_k)
             d += bdim
 
@@ -710,13 +804,11 @@ def isoquant_decode_attn_gpu_kernel(
         var vp = vp_head.unsafe_offset(t * bytes_per_vec)
         d = tid
         while d < dim:
-            var b_off = (d >> 3) * 3
-            var bits24 = (
-                Int(vp.unsafe_load(b_off))
-                | (Int(vp.unsafe_load(b_off + 1)) << 8)
-                | (Int(vp.unsafe_load(b_off + 2)) << 16)
+            var code_v = (
+                _read_bits_le_prmt_lop(vp, d * 3, 3)
+                if use_prmt_lop
+                else _read_bits_le(vp, d * 3, 3)
             )
-            var code_v = (bits24 >> ((d & 7) * 3)) & 7
             var cur = shared_out.unsafe_load(d) * alpha
             shared_out.unsafe_store(d, cur + v_w * shared_cb.unsafe_load(code_v))
             d += bdim
@@ -732,6 +824,7 @@ def isoquant_decode_attn_gpu_kernel(
     _gpu_so4_shared(shared_out, qv_head, tid, bdim, dim, True)
     _gpu_fwht_shared(shared_out, tid, bdim, dim)
 
+    launch_dependent_grids()
     d = tid
     while d < dim:
         out_ptr.unsafe_store(d, shared_out.unsafe_load(d))
@@ -896,6 +989,110 @@ struct MateIsoQuantDecodeAttnOp:
                 qv_ptr,
                 cb_ptr,
                 sc_ptr,
+                out_ptr,
+                Int64(batch_sz),
+                Int64(n_q_heads),
+                Int64(n_kv_heads),
+                Int64(seq_len),
+                Int64(dim),
+                grid_dim=(n_q_heads, batch_sz),
+                block_dim=(128,),
+            )
+
+
+def isoquant_decode_attn_v2_gpu_kernel(
+    q: Pointer[Float32, ImmutAnyOrigin],
+    k_packed: Pointer[UInt8, ImmutAnyOrigin],
+    k_scales: Pointer[Float32, ImmutAnyOrigin],
+    v_packed: Pointer[UInt8, ImmutAnyOrigin],
+    v_scales: Pointer[Float32, ImmutAnyOrigin],
+    quats_k: Pointer[Float32, ImmutAnyOrigin],
+    quats_v: Pointer[Float32, ImmutAnyOrigin],
+    codebook: Pointer[Float32, ImmutAnyOrigin],
+    attn_scale: Float32,
+    out_y: Pointer[Float32, MutAnyOrigin],
+    batch_sz_i64: Int64,
+    n_q_heads_i64: Int64,
+    n_kv_heads_i64: Int64,
+    seq_len_i64: Int64,
+    dim_i64: Int64,
+):
+    """MAX 26.7 custom.declare() v2 IsoQuant decode attention accepting native Float32 attn_scale."""
+    var scale_slot = stack_allocation[1, Float32]()
+    scale_slot.unsafe_store(0, attn_scale)
+    var sc_immut = scale_slot.unsafe_mut_cast[False]().unsafe_origin_cast[ImmutAnyOrigin]()
+    isoquant_decode_attn_gpu_kernel(
+        q, k_packed, k_scales, v_packed, v_scales, quats_k, quats_v, codebook,
+        sc_immut, out_y, batch_sz_i64, n_q_heads_i64, n_kv_heads_i64, seq_len_i64, dim_i64,
+    )
+
+
+@extensibility.register("mate_isoquant_decode_attn_v2")
+struct MateIsoQuantDecodeAttnV2Op:
+    """MAX 26.7 custom.declare() op with native Float32 attn_scale attribute (no 1-element tensor)."""
+    @staticmethod
+    def execute[
+        target: StaticString,
+        attn_scale: Float32 = Float32(0.0883883476),
+    ](
+        out_y: Some[Output & Tensor & TileTensorable],
+        q: Some[Input & Tensor & TileTensorable],
+        k_packed: Some[Input & Tensor & TileTensorable],
+        k_scales: Some[Input & Tensor & TileTensorable],
+        v_packed: Some[Input & Tensor & TileTensorable],
+        v_scales: Some[Input & Tensor & TileTensorable],
+        quats_k: Some[Input & Tensor & TileTensorable],
+        quats_v: Some[Input & Tensor & TileTensorable],
+        codebook: Some[Input & Tensor & TileTensorable],
+        ctx: DeviceContext,
+    ) raises:
+        var out_t = out_y.to_tile_tensor()
+        var q_t = q.to_tile_tensor()
+        var kp_t = k_packed.to_tile_tensor()
+        var ks_t = k_scales.to_tile_tensor()
+        var vp_t = v_packed.to_tile_tensor()
+        var vs_t = v_scales.to_tile_tensor()
+        var qk_t = quats_k.to_tile_tensor()
+        var qv_t = quats_v.to_tile_tensor()
+        var cb_t = codebook.to_tile_tensor()
+
+        var batch_sz = Int(out_t.dim[0]())
+        var n_q_heads = Int(out_t.dim[1]())
+        var dim = Int(out_t.dim[2]())
+        var n_kv_heads = Int(ks_t.dim[1]())
+        var seq_len = Int(ks_t.dim[2]())
+        if batch_sz == 0 or n_q_heads == 0 or n_kv_heads == 0 or seq_len == 0 or dim == 0 or dim > 256:
+            return
+
+        var out_ptr = out_t.ptr.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]().unsafe_bitcast[Float32]()
+        var q_ptr = q_t.ptr.unsafe_mut_cast[False]().unsafe_origin_cast[ImmutAnyOrigin]().unsafe_bitcast[Float32]()
+        var kp_ptr = kp_t.ptr.unsafe_mut_cast[False]().unsafe_origin_cast[ImmutAnyOrigin]().unsafe_bitcast[UInt8]()
+        var ks_ptr = ks_t.ptr.unsafe_mut_cast[False]().unsafe_origin_cast[ImmutAnyOrigin]().unsafe_bitcast[Float32]()
+        var vp_ptr = vp_t.ptr.unsafe_mut_cast[False]().unsafe_origin_cast[ImmutAnyOrigin]().unsafe_bitcast[UInt8]()
+        var vs_ptr = vs_t.ptr.unsafe_mut_cast[False]().unsafe_origin_cast[ImmutAnyOrigin]().unsafe_bitcast[Float32]()
+        var qk_ptr = qk_t.ptr.unsafe_mut_cast[False]().unsafe_origin_cast[ImmutAnyOrigin]().unsafe_bitcast[Float32]()
+        var qv_ptr = qv_t.ptr.unsafe_mut_cast[False]().unsafe_origin_cast[ImmutAnyOrigin]().unsafe_bitcast[Float32]()
+        var cb_ptr = cb_t.ptr.unsafe_mut_cast[False]().unsafe_origin_cast[ImmutAnyOrigin]().unsafe_bitcast[Float32]()
+
+        comptime if is_cpu[target]():
+            var sc_buf = stack_allocation[1, Float32]()
+            sc_buf.unsafe_store(0, attn_scale)
+            var sc_ptr = sc_buf.unsafe_mut_cast[False]().unsafe_origin_cast[ImmutAnyOrigin]()
+            _isoquant_decode_attn_cpu(
+                q_ptr, kp_ptr, ks_ptr, vp_ptr, vs_ptr, qk_ptr, qv_ptr, cb_ptr, sc_ptr, out_ptr,
+                batch_sz, n_q_heads, n_kv_heads, seq_len, dim,
+            )
+        elif is_gpu[target]():
+            ctx.enqueue_function[isoquant_decode_attn_v2_gpu_kernel](
+                q_ptr,
+                kp_ptr,
+                ks_ptr,
+                vp_ptr,
+                vs_ptr,
+                qk_ptr,
+                qv_ptr,
+                cb_ptr,
+                attn_scale,
                 out_ptr,
                 Int64(batch_sz),
                 Int64(n_q_heads),

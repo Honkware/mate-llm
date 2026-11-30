@@ -10,6 +10,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -26,6 +27,10 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <dlfcn.h>
+#endif
 
 #ifdef MATE_HAS_CUDA
 #include <cuda_runtime_api.h>
@@ -994,16 +999,626 @@ inline void apply_rope_inplace(float* vec, int32_t num_heads, int32_t head_dim, 
 
 }  // namespace detail
 
+enum class ExecutionBackendKind : uint8_t {
+    Auto = 0,
+    ScalarCpu = 1,
+    MojoCpu = 2,
+    CudaGpu = 3,
+};
+
+inline const char* execution_backend_name(ExecutionBackendKind kind) noexcept {
+    switch (kind) {
+        case ExecutionBackendKind::Auto: return "auto";
+        case ExecutionBackendKind::ScalarCpu: return "scalar_cpu";
+        case ExecutionBackendKind::MojoCpu: return "mojo_cpu";
+        case ExecutionBackendKind::CudaGpu: return "cuda_gpu";
+    }
+    return "unknown";
+}
+
+// RAII dynamic loader for the compiled Mojo CPU kernel library (libmate.so).
+// Resolves exact C ABI symbols via dlopen/dlsym + std::memcpy (zero -Wpedantic warnings)
+// and falls back cleanly when libmate.so is unavailable.
+class MojoCpuLibrary {
+public:
+    using FwhtRowsFn = void (*)(float*, int64_t, int64_t, int64_t);
+    using SignedFwhtRowsFn = void (*)(const float*, const int8_t*, float*, int64_t, int64_t, int64_t, int64_t);
+    using RmsNormF32Fn = void (*)(const float*, const float*, float*, int64_t, int64_t, float, float);
+    using RopeApplyFn = void (*)(float*, const int32_t*, int64_t, int64_t, int64_t, int64_t, float, int64_t);
+    using SwigluFwdFn = void (*)(const float*, const float*, float*, int64_t);
+    using ArgmaxF32Fn = int64_t (*)(const float*, int64_t);
+    using CptcTqirGemvSimdFn = void (*)(
+        const int8_t*, const float*, const uint8_t*, const float*, const int8_t*,
+        float, float*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t
+    );
+    using CptcTqirDecodeTileI8SimdFn = void (*)(
+        const uint8_t*, const int8_t*, int8_t*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t
+    );
+    using TrellisLinearFwdF32Fn = void (*)(
+        const float*, const uint8_t*, const float*, const float*, const int8_t*,
+        float*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t
+    );
+    using HrqGemvPoolFn = int32_t (*)(
+        int32_t, const uint8_t*, const uint16_t*, int64_t, const float*, float*,
+        int32_t, int32_t, int32_t, int32_t, int32_t
+    );
+    using CpuPoolCreateFn = int64_t (*)(int64_t);
+    using CpuPoolDestroyFn = void (*)(int64_t);
+
+    MojoCpuLibrary() = default;
+    ~MojoCpuLibrary() { unload(); }
+
+    MojoCpuLibrary(const MojoCpuLibrary&) = delete;
+    MojoCpuLibrary& operator=(const MojoCpuLibrary&) = delete;
+
+    MojoCpuLibrary(MojoCpuLibrary&& other) noexcept { *this = std::move(other); }
+    MojoCpuLibrary& operator=(MojoCpuLibrary&& other) noexcept {
+        if (this == &other) {
+            return *this;
+        }
+        unload();
+        handle_ = other.handle_;
+        other.handle_ = nullptr;
+        loaded_path_ = std::move(other.loaded_path_);
+        fn_fwht_rows_ = other.fn_fwht_rows_;
+        fn_signed_fwht_rows_ = other.fn_signed_fwht_rows_;
+        fn_rmsnorm_f32_ = other.fn_rmsnorm_f32_;
+        fn_rope_apply_ = other.fn_rope_apply_;
+        fn_swiglu_fwd_ = other.fn_swiglu_fwd_;
+        fn_argmax_f32_ = other.fn_argmax_f32_;
+        fn_cptc_tqir_gemv_simd_ = other.fn_cptc_tqir_gemv_simd_;
+        fn_cptc_tqir_decode_tile_i8_simd_ = other.fn_cptc_tqir_decode_tile_i8_simd_;
+        fn_trellis_linear_fwd_f32_ = other.fn_trellis_linear_fwd_f32_;
+        fn_hrq_gemv_pool_ = other.fn_hrq_gemv_pool_;
+        fn_cpu_pool_create_ = other.fn_cpu_pool_create_;
+        fn_cpu_pool_destroy_ = other.fn_cpu_pool_destroy_;
+        other.clear_ptrs();
+        return *this;
+    }
+
+    bool load(const std::string& explicit_path = "") {
+        unload();
+#if defined(__unix__) || defined(__APPLE__)
+        std::vector<std::string> candidates;
+        if (!explicit_path.empty()) {
+            candidates.push_back(explicit_path);
+        } else {
+            if (const char* env_path = std::getenv("MATE_LIBMATE_PATH"); env_path && env_path[0] != '\0') {
+                candidates.emplace_back(env_path);
+            }
+#ifdef MATE_DEFAULT_MOJO_LIB_PATH
+            candidates.emplace_back(MATE_DEFAULT_MOJO_LIB_PATH);
+#endif
+            candidates.emplace_back("mate/libmate.so");
+            candidates.emplace_back("./libmate.so");
+            candidates.emplace_back("../lib/libmate.so");
+            candidates.emplace_back("../../mate/libmate.so");
+        }
+
+        for (const auto& path : candidates) {
+            if (path.empty()) {
+                continue;
+            }
+            void* h = ::dlopen(path.c_str(), RTLD_LAZY | RTLD_LOCAL);
+            if (!h) {
+                continue;
+            }
+            handle_ = h;
+            loaded_path_ = path;
+            resolve_symbols();
+            if (has_any_core_symbol()) {
+                return true;
+            }
+            unload();
+        }
+#else
+        (void)explicit_path;
+#endif
+        return false;
+    }
+
+    void unload() noexcept {
+#if defined(__unix__) || defined(__APPLE__)
+        if (handle_) {
+            ::dlclose(handle_);
+            handle_ = nullptr;
+        }
+#endif
+        loaded_path_.clear();
+        clear_ptrs();
+    }
+
+    bool is_loaded() const noexcept { return handle_ != nullptr; }
+    const std::string& loaded_path() const noexcept { return loaded_path_; }
+
+    bool has_fwht() const noexcept { return fn_fwht_rows_ != nullptr; }
+    bool has_signed_fwht() const noexcept { return fn_signed_fwht_rows_ != nullptr; }
+    bool has_rmsnorm() const noexcept { return fn_rmsnorm_f32_ != nullptr; }
+    bool has_rope() const noexcept { return fn_rope_apply_ != nullptr; }
+    bool has_swiglu() const noexcept { return fn_swiglu_fwd_ != nullptr; }
+    bool has_argmax() const noexcept { return fn_argmax_f32_ != nullptr; }
+    bool has_cptc_tqir_gemv() const noexcept { return fn_cptc_tqir_gemv_simd_ != nullptr; }
+    bool has_cptc_tqir_decode() const noexcept { return fn_cptc_tqir_decode_tile_i8_simd_ != nullptr; }
+    bool has_trellis_linear() const noexcept { return fn_trellis_linear_fwd_f32_ != nullptr; }
+    bool has_hrq_gemv_pool() const noexcept { return fn_hrq_gemv_pool_ != nullptr; }
+    bool has_cpu_pool() const noexcept {
+        return fn_cpu_pool_create_ != nullptr && fn_cpu_pool_destroy_ != nullptr;
+    }
+
+    bool fwht_rows(float* data, int64_t rows, int64_t cols, int64_t block_size) const {
+        if (!fn_fwht_rows_ || !data || rows <= 0 || cols <= 0 || block_size <= 0) {
+            return false;
+        }
+        fn_fwht_rows_(data, rows, cols, block_size);
+        fwht_calls_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    bool signed_fwht_rows(
+        const float* src,
+        const int8_t* signs,
+        float* dst,
+        int64_t rows,
+        int64_t cols,
+        int64_t block_size,
+        int64_t inverse
+    ) const {
+        if (!fn_signed_fwht_rows_ || !src || !signs || !dst || rows <= 0 || cols <= 0 || block_size <= 0) {
+            return false;
+        }
+        fn_signed_fwht_rows_(src, signs, dst, rows, cols, block_size, inverse);
+        fwht_calls_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    bool rmsnorm_f32(
+        const float* x,
+        const float* weight,
+        float* out_y,
+        int64_t rows,
+        int64_t cols,
+        float eps,
+        float weight_offset = 0.0f
+    ) const {
+        if (!fn_rmsnorm_f32_ || !x || !weight || !out_y || rows <= 0 || cols <= 0) {
+            return false;
+        }
+        fn_rmsnorm_f32_(x, weight, out_y, rows, cols, eps, weight_offset);
+        rmsnorm_calls_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    bool rope_apply(
+        float* x,
+        const int32_t* positions,
+        int64_t batch,
+        int64_t seq_len,
+        int64_t n_heads,
+        int64_t head_dim,
+        float theta,
+        int64_t inverse = 0
+    ) const {
+        if (!fn_rope_apply_ || !x || !positions || batch <= 0 || seq_len <= 0 || n_heads <= 0 || head_dim <= 0) {
+            return false;
+        }
+        fn_rope_apply_(x, positions, batch, seq_len, n_heads, head_dim, theta, inverse);
+        rope_calls_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    bool swiglu_fwd(const float* gate, const float* up, float* out_y, int64_t n) const {
+        if (!fn_swiglu_fwd_ || !gate || !up || !out_y || n <= 0) {
+            return false;
+        }
+        fn_swiglu_fwd_(gate, up, out_y, n);
+        swiglu_calls_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    bool argmax_f32(const float* logits, int64_t vocab_size, int64_t& out_idx) const {
+        if (!fn_argmax_f32_ || !logits || vocab_size <= 0) {
+            return false;
+        }
+        out_idx = fn_argmax_f32_(logits, vocab_size);
+        argmax_calls_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    bool cptc_tqir_gemv_simd(
+        const int8_t* x_i8,
+        const float* x_scales,
+        const uint8_t* packed_w,
+        const float* tile_scales,
+        const int8_t* lut_i8,
+        float lut_i8_scale,
+        float* y_out,
+        int64_t batch_m,
+        int64_t out_n,
+        int64_t in_k,
+        int64_t bits,
+        int64_t trellis_depth,
+        int64_t a0,
+        int64_t a1,
+        int64_t subspace_dim
+    ) const {
+        if (!fn_cptc_tqir_gemv_simd_ || !x_i8 || !x_scales || !packed_w || !tile_scales || !lut_i8 || !y_out) {
+            return false;
+        }
+        fn_cptc_tqir_gemv_simd_(
+            x_i8, x_scales, packed_w, tile_scales, lut_i8, lut_i8_scale, y_out,
+            batch_m, out_n, in_k, bits, trellis_depth, a0, a1, subspace_dim
+        );
+        cptc_gemv_calls_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    bool cptc_tqir_decode_tile_i8_simd(
+        const uint8_t* packed,
+        const int8_t* lut_i8,
+        int8_t* out_buf,
+        int64_t num_tiles,
+        int64_t tile_len,
+        int64_t bits,
+        int64_t trellis_depth,
+        int64_t a0,
+        int64_t a1
+    ) const {
+        if (!fn_cptc_tqir_decode_tile_i8_simd_ || !packed || !lut_i8 || !out_buf) {
+            return false;
+        }
+        fn_cptc_tqir_decode_tile_i8_simd_(
+            packed, lut_i8, out_buf, num_tiles, tile_len, bits, trellis_depth, a0, a1
+        );
+        cptc_gemv_calls_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    bool trellis_linear_fwd_f32(
+        const float* x,
+        const uint8_t* packed_w,
+        const float* tile_scales,
+        const float* lut_f32,
+        const int8_t* signs_in,
+        float* y_out,
+        int64_t batch_m,
+        int64_t out_n,
+        int64_t in_k,
+        int64_t bits,
+        int64_t trellis_depth,
+        int64_t a0,
+        int64_t a1,
+        int64_t subspace_dim
+    ) const {
+        if (!fn_trellis_linear_fwd_f32_ || !x || !packed_w || !tile_scales || !lut_f32 || !y_out) {
+            return false;
+        }
+        fn_trellis_linear_fwd_f32_(
+            x, packed_w, tile_scales, lut_f32, signs_in, y_out,
+            batch_m, out_n, in_k, bits, trellis_depth, a0, a1, subspace_dim
+        );
+        cptc_gemv_calls_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    bool hrq_gemv_pool(
+        int32_t fmt,
+        const uint8_t* packed_ptr,
+        const uint16_t* scales_f16_ptr,
+        int64_t signs_in_ptr,
+        const float* x_f32_ptr,
+        float* y_f32_ptr,
+        int32_t n_out,
+        int32_t k_in,
+        int32_t m_batch,
+        int32_t apply_fwht,
+        int32_t n_threads,
+        int32_t& out_rc
+    ) const {
+        if (!fn_hrq_gemv_pool_ || !packed_ptr || !scales_f16_ptr || !x_f32_ptr || !y_f32_ptr) {
+            return false;
+        }
+        out_rc = fn_hrq_gemv_pool_(
+            fmt, packed_ptr, scales_f16_ptr, signs_in_ptr, x_f32_ptr, y_f32_ptr,
+            n_out, k_in, m_batch, apply_fwht, n_threads
+        );
+        hrq_gemv_calls_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    int64_t create_cpu_pool(int64_t num_threads) const {
+        if (!fn_cpu_pool_create_) {
+            return 0;
+        }
+        return fn_cpu_pool_create_(num_threads);
+    }
+
+    void destroy_cpu_pool(int64_t pool_ptr) const {
+        if (fn_cpu_pool_destroy_ && pool_ptr != 0) {
+            fn_cpu_pool_destroy_(pool_ptr);
+        }
+    }
+
+    uint64_t fwht_calls() const noexcept { return fwht_calls_.load(std::memory_order_relaxed); }
+    uint64_t rmsnorm_calls() const noexcept { return rmsnorm_calls_.load(std::memory_order_relaxed); }
+    uint64_t rope_calls() const noexcept { return rope_calls_.load(std::memory_order_relaxed); }
+    uint64_t swiglu_calls() const noexcept { return swiglu_calls_.load(std::memory_order_relaxed); }
+    uint64_t argmax_calls() const noexcept { return argmax_calls_.load(std::memory_order_relaxed); }
+    uint64_t cptc_gemv_calls() const noexcept { return cptc_gemv_calls_.load(std::memory_order_relaxed); }
+    uint64_t hrq_gemv_calls() const noexcept { return hrq_gemv_calls_.load(std::memory_order_relaxed); }
+
+private:
+    template <typename Fn>
+    static void load_sym(void* handle, const char* name, Fn& out) noexcept {
+        out = nullptr;
+#if defined(__unix__) || defined(__APPLE__)
+        if (!handle) {
+            return;
+        }
+        void* raw = ::dlsym(handle, name);
+        if (raw) {
+            std::memcpy(&out, &raw, sizeof(out));
+        }
+#else
+        (void)handle;
+        (void)name;
+#endif
+    }
+
+    void resolve_symbols() noexcept {
+        load_sym(handle_, "mate_fwht_rows", fn_fwht_rows_);
+        load_sym(handle_, "mate_signed_fwht_rows", fn_signed_fwht_rows_);
+        load_sym(handle_, "mate_cpu_rmsnorm_f32", fn_rmsnorm_f32_);
+        load_sym(handle_, "mate_rope_apply", fn_rope_apply_);
+        load_sym(handle_, "mate_swiglu_fwd", fn_swiglu_fwd_);
+        load_sym(handle_, "mate_cpu_argmax_f32", fn_argmax_f32_);
+        load_sym(handle_, "mate_cptc_tqir_gemv_simd", fn_cptc_tqir_gemv_simd_);
+        load_sym(handle_, "mate_cptc_tqir_decode_tile_i8_simd", fn_cptc_tqir_decode_tile_i8_simd_);
+        load_sym(handle_, "mate_trellis_linear_fwd_f32", fn_trellis_linear_fwd_f32_);
+        load_sym(handle_, "mate_hrq_gemv_pool", fn_hrq_gemv_pool_);
+        load_sym(handle_, "mate_cpu_pool_create", fn_cpu_pool_create_);
+        load_sym(handle_, "mate_cpu_pool_destroy", fn_cpu_pool_destroy_);
+    }
+
+    bool has_any_core_symbol() const noexcept {
+        return fn_fwht_rows_ != nullptr ||
+               fn_rmsnorm_f32_ != nullptr ||
+               fn_rope_apply_ != nullptr ||
+               fn_swiglu_fwd_ != nullptr ||
+               fn_argmax_f32_ != nullptr ||
+               fn_cptc_tqir_gemv_simd_ != nullptr;
+    }
+
+    void clear_ptrs() noexcept {
+        fn_fwht_rows_ = nullptr;
+        fn_signed_fwht_rows_ = nullptr;
+        fn_rmsnorm_f32_ = nullptr;
+        fn_rope_apply_ = nullptr;
+        fn_swiglu_fwd_ = nullptr;
+        fn_argmax_f32_ = nullptr;
+        fn_cptc_tqir_gemv_simd_ = nullptr;
+        fn_cptc_tqir_decode_tile_i8_simd_ = nullptr;
+        fn_trellis_linear_fwd_f32_ = nullptr;
+        fn_hrq_gemv_pool_ = nullptr;
+        fn_cpu_pool_create_ = nullptr;
+        fn_cpu_pool_destroy_ = nullptr;
+    }
+
+    void* handle_ = nullptr;
+    std::string loaded_path_;
+    FwhtRowsFn fn_fwht_rows_ = nullptr;
+    SignedFwhtRowsFn fn_signed_fwht_rows_ = nullptr;
+    RmsNormF32Fn fn_rmsnorm_f32_ = nullptr;
+    RopeApplyFn fn_rope_apply_ = nullptr;
+    SwigluFwdFn fn_swiglu_fwd_ = nullptr;
+    ArgmaxF32Fn fn_argmax_f32_ = nullptr;
+    CptcTqirGemvSimdFn fn_cptc_tqir_gemv_simd_ = nullptr;
+    CptcTqirDecodeTileI8SimdFn fn_cptc_tqir_decode_tile_i8_simd_ = nullptr;
+    TrellisLinearFwdF32Fn fn_trellis_linear_fwd_f32_ = nullptr;
+    HrqGemvPoolFn fn_hrq_gemv_pool_ = nullptr;
+    CpuPoolCreateFn fn_cpu_pool_create_ = nullptr;
+    CpuPoolDestroyFn fn_cpu_pool_destroy_ = nullptr;
+
+    mutable std::atomic<uint64_t> fwht_calls_{0};
+    mutable std::atomic<uint64_t> rmsnorm_calls_{0};
+    mutable std::atomic<uint64_t> rope_calls_{0};
+    mutable std::atomic<uint64_t> swiglu_calls_{0};
+    mutable std::atomic<uint64_t> argmax_calls_{0};
+    mutable std::atomic<uint64_t> cptc_gemv_calls_{0};
+    mutable std::atomic<uint64_t> hrq_gemv_calls_{0};
+};
+
+#ifdef MATE_HAS_CUDA
+extern "C" {
+int32_t mate_cuda_rt_device_available();
+int32_t mate_cuda_rt_rmsnorm_f32(
+    const float* x, const float* w, float* out,
+    int32_t rows, int32_t cols, float eps, float weight_offset, void* stream
+);
+int32_t mate_cuda_rt_swiglu_f32(
+    const float* gate, const float* up, float* out, int32_t n, void* stream
+);
+int32_t mate_cuda_rt_rope_f32(
+    float* x, int32_t n_heads, int32_t head_dim, int32_t pos, float theta, void* stream
+);
+int32_t mate_cuda_rt_linear_f32(
+    const float* x, const float* w, const float* svh, float* out,
+    int32_t out_dim, int32_t in_dim, void* stream
+);
+int32_t mate_cuda_rt_argmax_f32(
+    const float* logits, int32_t vocab_size, int32_t* out_idx, void* stream
+);
+}
+#endif
+
+// Optional pure-CUDA kernel dispatcher for bare-metal mate-serve.
+// When built without MATE_HAS_CUDA, all checks return false with zero CUDA headers.
+struct CudaKernelDispatcher {
+    static constexpr bool compiled_with_cuda() noexcept {
+#ifdef MATE_HAS_CUDA
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    bool is_available() const noexcept {
+#ifdef MATE_HAS_CUDA
+        return mate_cuda_rt_device_available() != 0;
+#else
+        return false;
+#endif
+    }
+
+    bool rmsnorm_f32(
+        const float* x,
+        const float* w,
+        float* out,
+        int32_t rows,
+        int32_t cols,
+        float eps,
+        float weight_offset = 0.0f,
+        void* stream = nullptr
+    ) const {
+#ifdef MATE_HAS_CUDA
+        if (mate_cuda_rt_rmsnorm_f32(x, w, out, rows, cols, eps, weight_offset, stream) == 0) {
+            cuda_dispatches_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+#else
+        (void)x;
+        (void)w;
+        (void)out;
+        (void)rows;
+        (void)cols;
+        (void)eps;
+        (void)weight_offset;
+        (void)stream;
+        return false;
+#endif
+    }
+
+    bool swiglu_f32(
+        const float* gate,
+        const float* up,
+        float* out,
+        int32_t n,
+        void* stream = nullptr
+    ) const {
+#ifdef MATE_HAS_CUDA
+        if (mate_cuda_rt_swiglu_f32(gate, up, out, n, stream) == 0) {
+            cuda_dispatches_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+#else
+        (void)gate;
+        (void)up;
+        (void)out;
+        (void)n;
+        (void)stream;
+        return false;
+#endif
+    }
+
+    bool rope_f32(
+        float* x,
+        int32_t n_heads,
+        int32_t head_dim,
+        int32_t pos,
+        float theta,
+        void* stream = nullptr
+    ) const {
+#ifdef MATE_HAS_CUDA
+        if (mate_cuda_rt_rope_f32(x, n_heads, head_dim, pos, theta, stream) == 0) {
+            cuda_dispatches_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+#else
+        (void)x;
+        (void)n_heads;
+        (void)head_dim;
+        (void)pos;
+        (void)theta;
+        (void)stream;
+        return false;
+#endif
+    }
+
+    bool linear_f32(
+        const float* x,
+        const float* w,
+        const float* svh,
+        float* out,
+        int32_t out_dim,
+        int32_t in_dim,
+        void* stream = nullptr
+    ) const {
+#ifdef MATE_HAS_CUDA
+        if (mate_cuda_rt_linear_f32(x, w, svh, out, out_dim, in_dim, stream) == 0) {
+            cuda_dispatches_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+#else
+        (void)x;
+        (void)w;
+        (void)svh;
+        (void)out;
+        (void)out_dim;
+        (void)in_dim;
+        (void)stream;
+        return false;
+#endif
+    }
+
+    bool argmax_f32(
+        const float* logits,
+        int32_t vocab_size,
+        int32_t* out_idx,
+        void* stream = nullptr
+    ) const {
+#ifdef MATE_HAS_CUDA
+        if (mate_cuda_rt_argmax_f32(logits, vocab_size, out_idx, stream) == 0) {
+            cuda_dispatches_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+#else
+        (void)logits;
+        (void)vocab_size;
+        (void)out_idx;
+        (void)stream;
+        return false;
+#endif
+    }
+
+    uint64_t dispatch_count() const noexcept {
+        return cuda_dispatches_.load(std::memory_order_relaxed);
+    }
+
+private:
+    mutable std::atomic<uint64_t> cuda_dispatches_{0};
+};
+
 struct Wave1BackendOptions {
     std::string model_dir;
     std::string model_alias;
     int32_t max_kv_pages = 256;
     int32_t page_size = 32;
     bool require_64b_aligned = false;
+
+    // Sprint 4 U27: Mojo CPU libmate.so & optional CUDA dispatch options.
+    std::string mojo_lib_path;
+    bool enable_mojo_cpu = true;
+    bool enable_cuda = true;
+    ExecutionBackendKind preferred_backend = ExecutionBackendKind::Auto;
 };
 
 // Wave 1 C++20 StepBackend integrating SafetensorsMmap, VramArena, KvPagePool,
-// HfTokenizer, JinjaTemplate, CudaGraphRunner, and an exact CPU reference forward.
+// HfTokenizer, JinjaTemplate, CudaGraphRunner, MojoCpuLibrary, CudaKernelDispatcher,
+// and an exact CPU reference forward.
 class Wave1Backend final : public StepBackend {
 public:
     explicit Wave1Backend(const Wave1BackendOptions& opts)
@@ -1036,6 +1651,7 @@ public:
                      kDefaultArenaAlignment);
         scratch_arena_.init(scratch_bytes);
 
+        init_execution_backend();
         load_tokenizer_and_template(opts_.model_dir);
     }
 
@@ -1050,6 +1666,37 @@ public:
     bool has_tokenizer() const noexcept { return tokenizer_ != nullptr; }
     bool has_chat_template() const noexcept { return chat_template_ != nullptr; }
     uint64_t chat_template_renders() const noexcept { return chat_template_renders_.load(); }
+
+    ExecutionBackendKind active_backend() const noexcept { return active_backend_; }
+    const MojoCpuLibrary& mojo_lib() const noexcept { return mojo_lib_; }
+    const CudaKernelDispatcher& cuda_dispatcher() const noexcept { return cuda_dispatcher_; }
+
+    bool dispatch_fwht_rows(float* data, int64_t rows, int64_t cols, int64_t block_size) const {
+        return mojo_lib_.fwht_rows(data, rows, cols, block_size);
+    }
+
+    bool dispatch_cptc_tqir_gemv_simd(
+        const int8_t* x_i8,
+        const float* x_scales,
+        const uint8_t* packed_w,
+        const float* tile_scales,
+        const int8_t* lut_i8,
+        float lut_i8_scale,
+        float* y_out,
+        int64_t batch_m,
+        int64_t out_n,
+        int64_t in_k,
+        int64_t bits,
+        int64_t trellis_depth,
+        int64_t a0,
+        int64_t a1,
+        int64_t subspace_dim
+    ) const {
+        return mojo_lib_.cptc_tqir_gemv_simd(
+            x_i8, x_scales, packed_w, tile_scales, lut_i8, lut_i8_scale, y_out,
+            batch_m, out_n, in_k, bits, trellis_depth, a0, a1, subspace_dim
+        );
+    }
 
     std::string render_chat_messages(
         const std::vector<std::pair<std::string, std::string>>& messages,
@@ -1123,8 +1770,18 @@ public:
 
         const int32_t batch_size = static_cast<int32_t>(step.size());
         graph_runner_.run_or_replay(batch_size, [&](void* /*stream*/) {
-            for (const auto& req : step.prefill_reqs) {
-                out.push_back(run_prefill_for(*req));
+            for (size_t i = 0; i < step.prefill_reqs.size(); ++i) {
+                const auto& req = step.prefill_reqs[i];
+                if (i < step.prefill_chunk_lens.size() && step.prefill_chunk_lens[i] > 0) {
+                    const int32_t offset =
+                        (i < step.prefill_chunk_offsets.size()) ? step.prefill_chunk_offsets[i] : 0;
+                    const int32_t len = step.prefill_chunk_lens[i];
+                    const bool is_final =
+                        (i < step.prefill_is_final_chunk.size()) ? step.prefill_is_final_chunk[i] : true;
+                    out.push_back(run_prefill_chunk_for(*req, offset, len, is_final));
+                } else {
+                    out.push_back(run_prefill_for(*req));
+                }
             }
             for (const auto& req : step.decode_reqs) {
                 out.push_back(run_decode_for(*req));
@@ -1244,6 +1901,94 @@ private:
         return base + layer_off + kv_off + in_page * kv_dim;
     }
 
+    void init_execution_backend() {
+        active_backend_ = ExecutionBackendKind::ScalarCpu;
+        if (opts_.preferred_backend == ExecutionBackendKind::ScalarCpu) {
+            return;
+        }
+        if ((opts_.preferred_backend == ExecutionBackendKind::Auto ||
+             opts_.preferred_backend == ExecutionBackendKind::CudaGpu) &&
+            opts_.enable_cuda && cuda_dispatcher_.is_available()) {
+            active_backend_ = ExecutionBackendKind::CudaGpu;
+            return;
+        }
+        if ((opts_.preferred_backend == ExecutionBackendKind::Auto ||
+             opts_.preferred_backend == ExecutionBackendKind::MojoCpu) &&
+            opts_.enable_mojo_cpu && mojo_lib_.load(opts_.mojo_lib_path)) {
+            active_backend_ = ExecutionBackendKind::MojoCpu;
+        }
+    }
+
+    void apply_rms_norm(
+        const float* x,
+        const StagedTensor* weight,
+        float* out,
+        int32_t dim,
+        float eps,
+        bool add_one_offset
+    ) const {
+        if (active_backend_ == ExecutionBackendKind::MojoCpu && mojo_lib_.has_rmsnorm()) {
+            const float offset = add_one_offset ? 1.0f : 0.0f;
+            if (detail::is_float_tensor(weight) && weight->dtype == "F32") {
+                if (mojo_lib_.rmsnorm_f32(
+                        x,
+                        static_cast<const float*>(weight->device_ptr),
+                        out,
+                        1,
+                        static_cast<int64_t>(dim),
+                        eps,
+                        offset)) {
+                    return;
+                }
+            } else {
+                std::vector<float> w_tmp(static_cast<size_t>(dim), 1.0f);
+                float eff_offset = 0.0f;
+                if (detail::is_float_tensor(weight)) {
+                    for (int32_t i = 0; i < dim; ++i) {
+                        w_tmp[static_cast<size_t>(i)] =
+                            detail::read_staged_elem(*weight, static_cast<size_t>(i));
+                    }
+                    eff_offset = offset;
+                }
+                if (mojo_lib_.rmsnorm_f32(
+                        x,
+                        w_tmp.data(),
+                        out,
+                        1,
+                        static_cast<int64_t>(dim),
+                        eps,
+                        eff_offset)) {
+                    return;
+                }
+            }
+        }
+        detail::rms_norm(x, weight, out, dim, eps, add_one_offset);
+    }
+
+    void apply_rope(
+        float* vec,
+        int32_t num_heads,
+        int32_t head_dim,
+        int32_t pos,
+        float theta
+    ) const {
+        if (active_backend_ == ExecutionBackendKind::MojoCpu && mojo_lib_.has_rope()) {
+            const int32_t pos_arr[1] = {pos};
+            if (mojo_lib_.rope_apply(
+                    vec,
+                    pos_arr,
+                    1,
+                    1,
+                    static_cast<int64_t>(num_heads),
+                    static_cast<int64_t>(head_dim),
+                    theta,
+                    0)) {
+                return;
+            }
+        }
+        detail::apply_rope_inplace(vec, num_heads, head_dim, pos, theta);
+    }
+
     void forward_token_cpu(SeqKvState& st, int32_t token_id, std::vector<float>& logits_out) {
         const int32_t hidden = std::max<int32_t>(1, config_.hidden_size);
         const int32_t vocab = std::max<int32_t>(1, config_.vocab_size);
@@ -1280,6 +2025,7 @@ private:
         std::vector<float> proj_out(static_cast<size_t>(hidden), 0.0f);
         std::vector<float> gate(static_cast<size_t>(inter), 0.0f);
         std::vector<float> up(static_cast<size_t>(inter), 0.0f);
+        std::vector<float> swiglu_out(static_cast<size_t>(inter), 0.0f);
 
         const bool gemma_norm_offset = (config_.arch == ArchKind::Gemma4);
         const int32_t repeats = (config_.arch == ArchKind::LoopedMoe)
@@ -1297,7 +2043,7 @@ private:
 
                 if (detail::is_float_tensor(w_q) && detail::is_float_tensor(w_k) &&
                     detail::is_float_tensor(w_o)) {
-                    detail::rms_norm(h.data(), in_ln, norm_buf.data(), hidden, config_.rms_norm_eps, gemma_norm_offset);
+                    apply_rms_norm(h.data(), in_ln, norm_buf.data(), hidden, config_.rms_norm_eps, gemma_norm_offset);
                     detail::linear_matvec(norm_buf.data(), *w_q, q.data(), q_dim, hidden,
                                           loader_.find_tensor(pfx + "self_attn.q_proj.svh"));
                     detail::linear_matvec(norm_buf.data(), *w_k, k.data(), kv_dim, hidden,
@@ -1311,8 +2057,8 @@ private:
                         v = k;
                     }
 
-                    detail::apply_rope_inplace(q.data(), n_heads, head_dim, pos, config_.rope_theta);
-                    detail::apply_rope_inplace(k.data(), n_kv_heads, head_dim, pos, config_.rope_theta);
+                    apply_rope(q.data(), n_heads, head_dim, pos, config_.rope_theta);
+                    apply_rope(k.data(), n_kv_heads, head_dim, pos, config_.rope_theta);
 
                     float* k_dst = kv_slot_ptr(st, layer, pos, false);
                     float* v_dst = kv_slot_ptr(st, layer, pos, true);
@@ -1376,17 +2122,23 @@ private:
 
                 if (detail::is_float_tensor(w_gate) && detail::is_float_tensor(w_up) &&
                     detail::is_float_tensor(w_down)) {
-                    detail::rms_norm(h.data(), post_ln, norm_buf.data(), hidden, config_.rms_norm_eps, gemma_norm_offset);
+                    apply_rms_norm(h.data(), post_ln, norm_buf.data(), hidden, config_.rms_norm_eps, gemma_norm_offset);
                     detail::linear_matvec(norm_buf.data(), *w_gate, gate.data(), inter, hidden,
                                           loader_.find_tensor(pfx + "mlp.gate_proj.svh"));
                     detail::linear_matvec(norm_buf.data(), *w_up, up.data(), inter, hidden,
                                           loader_.find_tensor(pfx + "mlp.up_proj.svh"));
-                    for (int32_t i = 0; i < inter; ++i) {
-                        const float g = gate[static_cast<size_t>(i)];
-                        const float silu = g / (1.0f + std::exp(-g));
-                        gate[static_cast<size_t>(i)] = silu * up[static_cast<size_t>(i)];
+                    const float* down_in = gate.data();
+                    if (active_backend_ == ExecutionBackendKind::MojoCpu &&
+                        mojo_lib_.swiglu_fwd(gate.data(), up.data(), swiglu_out.data(), static_cast<int64_t>(inter))) {
+                        down_in = swiglu_out.data();
+                    } else {
+                        for (int32_t i = 0; i < inter; ++i) {
+                            const float g = gate[static_cast<size_t>(i)];
+                            const float silu = g / (1.0f + std::exp(-g));
+                            gate[static_cast<size_t>(i)] = silu * up[static_cast<size_t>(i)];
+                        }
                     }
-                    detail::linear_matvec(gate.data(), *w_down, proj_out.data(), hidden, inter,
+                    detail::linear_matvec(down_in, *w_down, proj_out.data(), hidden, inter,
                                           loader_.find_tensor(pfx + "mlp.down_proj.svh"));
                     for (int32_t i = 0; i < hidden; ++i) {
                         h[static_cast<size_t>(i)] += proj_out[static_cast<size_t>(i)];
@@ -1406,7 +2158,7 @@ private:
         }
 
         const StagedTensor* final_ln = loader_.find_tensor("model.norm.weight");
-        detail::rms_norm(h.data(), final_ln, norm_buf.data(), hidden, config_.rms_norm_eps, gemma_norm_offset);
+        apply_rms_norm(h.data(), final_ln, norm_buf.data(), hidden, config_.rms_norm_eps, gemma_norm_offset);
 
         logits_out.assign(static_cast<size_t>(vocab), 0.0f);
         const StagedTensor* lm_head = loader_.find_tensor("lm_head.weight");
@@ -1444,10 +2196,22 @@ private:
 
         float max_l = logits[0];
         int32_t argmax = 0;
-        for (size_t i = 1; i < logits.size(); ++i) {
-            if (logits[i] > max_l) {
-                max_l = logits[i];
-                argmax = static_cast<int32_t>(i);
+        bool used_mojo_argmax = false;
+        if (active_backend_ == ExecutionBackendKind::MojoCpu && mojo_lib_.has_argmax()) {
+            int64_t idx = 0;
+            if (mojo_lib_.argmax_f32(logits.data(), static_cast<int64_t>(logits.size()), idx) &&
+                idx >= 0 && static_cast<size_t>(idx) < logits.size()) {
+                argmax = static_cast<int32_t>(idx);
+                max_l = logits[static_cast<size_t>(argmax)];
+                used_mojo_argmax = true;
+            }
+        }
+        if (!used_mojo_argmax) {
+            for (size_t i = 1; i < logits.size(); ++i) {
+                if (logits[i] > max_l) {
+                    max_l = logits[i];
+                    argmax = static_cast<int32_t>(i);
+                }
             }
         }
 
@@ -1508,24 +2272,44 @@ private:
         return {sorted.back().second, top1_prob};
     }
 
-    StepTokenResult run_prefill_for(const RequestState& req) {
-        release_seq(req.req_id);
-        auto& st = seq_states_[req.req_id];
-        st.seq_len = 0;
-        st.rng.seed(0x9E3779B97F4A7C15ULL ^ req.req_id);
+    StepTokenResult run_prefill_chunk_for(
+        const RequestState& req,
+        int32_t chunk_offset,
+        int32_t chunk_len,
+        bool is_final_chunk
+    ) {
+        if (chunk_offset <= 0 || seq_states_.find(req.req_id) == seq_states_.end()) {
+            release_seq(req.req_id);
+            auto& init_st = seq_states_[req.req_id];
+            init_st.seq_len = 0;
+            init_st.rng.seed(0x9E3779B97F4A7C15ULL ^ req.req_id);
+        }
+        SeqKvState& st = seq_states_[req.req_id];
 
         std::vector<float> logits;
+        int32_t processed = 0;
         if (req.prompt_tokens.empty()) {
             forward_token_cpu(st, config_.bos_token_id, logits);
+            processed = 1;
         } else {
-            for (int32_t tok : req.prompt_tokens) {
-                forward_token_cpu(st, tok, logits);
+            const int32_t total = static_cast<int32_t>(req.prompt_tokens.size());
+            const int32_t start = std::clamp<int32_t>(chunk_offset, 0, total);
+            const int32_t end = std::clamp<int32_t>(start + std::max<int32_t>(1, chunk_len), start, total);
+            for (int32_t idx = start; idx < end; ++idx) {
+                forward_token_cpu(st, req.prompt_tokens[static_cast<size_t>(idx)], logits);
+                processed += 1;
             }
         }
 
-        const auto [next_tok, top1_prob] = sample_token(logits, req, st.rng);
         StepTokenResult res;
         res.req_id = req.req_id;
+        res.prefill_tokens_processed = processed;
+        res.prefill_complete = is_final_chunk;
+        if (!is_final_chunk) {
+            return res;
+        }
+
+        const auto [next_tok, top1_prob] = sample_token(logits, req, st.rng);
         res.tokens.push_back(next_tok);
         res.hit_eos = config_.is_eos(next_tok);
         res.draft_probs = {top1_prob};
@@ -1533,6 +2317,11 @@ private:
             release_seq(req.req_id);
         }
         return res;
+    }
+
+    StepTokenResult run_prefill_for(const RequestState& req) {
+        const int32_t total = std::max<int32_t>(1, static_cast<int32_t>(req.prompt_tokens.size()));
+        return run_prefill_chunk_for(req, 0, total, true);
     }
 
     StepTokenResult run_decode_for(const RequestState& req) {
@@ -1568,6 +2357,9 @@ private:
     KvPagePool kv_pool_;
     Wave1CheckpointLoader loader_;
     CudaGraphRunner graph_runner_;
+    MojoCpuLibrary mojo_lib_;
+    CudaKernelDispatcher cuda_dispatcher_;
+    ExecutionBackendKind active_backend_ = ExecutionBackendKind::ScalarCpu;
     std::unique_ptr<HfTokenizer> tokenizer_;
     std::unique_ptr<JinjaTemplate> chat_template_;
     std::string bos_token_str_;

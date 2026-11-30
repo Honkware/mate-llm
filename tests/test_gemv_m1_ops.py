@@ -45,6 +45,8 @@ def _write_max_typecheck_stubs(stub_root: Path) -> None:
     (stub_root / "max" / "gpu" / "host").mkdir(parents=True, exist_ok=True)
     (stub_root / "max" / "gpu" / "memory").mkdir(parents=True, exist_ok=True)
     (stub_root / "max" / "gpu" / "primitives" / "warp").mkdir(parents=True, exist_ok=True)
+    (stub_root / "max" / "gpu" / "primitives" / "grid_controls").mkdir(parents=True, exist_ok=True)
+    (stub_root / "max" / "gpu" / "intrinsics").mkdir(parents=True, exist_ok=True)
     (stub_root / "extensibility").mkdir(parents=True, exist_ok=True)
 
     (stub_root / "max" / "__init__.mojo").write_text("", encoding="ascii")
@@ -65,6 +67,73 @@ def shuffle_idx(val: SIMD, offset: UInt32) -> type_of(val):
 
 def shuffle_xor(val: SIMD, offset: UInt32) -> type_of(val):
     return val
+""",
+        encoding="ascii",
+    )
+    (stub_root / "max" / "gpu" / "primitives" / "grid_controls" / "__init__.mojo").write_text(
+        """
+@fieldwise_init
+struct PDLLevel(Copyable, Movable, TrivialRegisterPassable):
+    var _val: Int32
+    comptime OVERLAP_AT_BEGINNING = PDLLevel(1)
+    comptime OVERLAP_AT_END = PDLLevel(2)
+
+
+def wait_on_dependent_grids():
+    pass
+
+
+def launch_dependent_grids():
+    pass
+
+
+def pdl_launch_attributes(level: PDLLevel = PDLLevel.OVERLAP_AT_BEGINNING) -> Int32:
+    return level._val
+
+
+struct PDL:
+    def __init__(out self):
+        pass
+
+    def __enter__(self):
+        wait_on_dependent_grids()
+
+    def __exit__(self):
+        launch_dependent_grids()
+""",
+        encoding="ascii",
+    )
+    (stub_root / "max" / "gpu" / "intrinsics" / "__init__.mojo").write_text(
+        """
+def byte_permute(a: UInt32, b: UInt32, c: UInt32) -> UInt32:
+    var combined = UInt64(a) | (UInt64(b) << UInt64(32))
+    var out = UInt32(0)
+    comptime for i in range(4):
+        var sel = (c >> UInt32(i * 4)) & UInt32(0x7)
+        var byte_val = UInt32((combined >> UInt64(sel * UInt32(8))) & UInt64(0xFF))
+        out |= byte_val << UInt32(i * 8)
+    return out
+
+
+def lop[lut: Int32](a: UInt32, b: UInt32, c: UInt32) -> UInt32:
+    var out = UInt32(0)
+    comptime if (lut & 0x01) != 0:
+        out |= (~a) & (~b) & (~c)
+    comptime if (lut & 0x02) != 0:
+        out |= (~a) & (~b) & c
+    comptime if (lut & 0x04) != 0:
+        out |= (~a) & b & (~c)
+    comptime if (lut & 0x08) != 0:
+        out |= (~a) & b & c
+    comptime if (lut & 0x10) != 0:
+        out |= a & (~b) & (~c)
+    comptime if (lut & 0x20) != 0:
+        out |= a & (~b) & c
+    comptime if (lut & 0x40) != 0:
+        out |= a & b & (~c)
+    comptime if (lut & 0x80) != 0:
+        out |= a & b & c
+    return out
 """,
         encoding="ascii",
     )

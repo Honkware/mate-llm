@@ -12,6 +12,8 @@ from ._build import _use_direct_ext, code_to_dtype, dtype_to_code, get_cuda_ext,
 KV_MODE_UNCOMPRESSED: int = 0
 KV_MODE_FP8_E4M3: int = 1
 KV_MODE_R4KV_4BIT: int = 2
+KV_MODE_R4K_R2V: int = 3
+KV_MODE_LOOPVQ: int = 4
 
 _INKLING_OP_NAMES: tuple[str, ...] = (
     "mate_cuda_inkling_pre_attn_fused",
@@ -1433,10 +1435,252 @@ def inkling_reset_l2_persistence() -> bool:
     return False
 
 
+def inkling_loopquant_svh_clip_ref(
+    x: torch.Tensor,
+    svh_table: torch.Tensor,
+    loop_pass: int,
+    clip_thresh_table: torch.Tensor | None = None,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Exact PyTorch reference for per-loop svh scaling and symmetric activation clipping."""
+    lp = int(loop_pass)
+    if svh_table.ndim != 2:
+        raise ValueError(f"svh_table must be 2D [num_loops, N], got shape {tuple(svh_table.shape)}")
+    if lp < 0 or lp >= int(svh_table.shape[0]):
+        raise ValueError(f"loop_pass={lp} out of range for num_loops={int(svh_table.shape[0])}")
+    if int(x.shape[-1]) != int(svh_table.shape[1]):
+        raise ValueError(
+            f"x last dim {int(x.shape[-1])} does not match svh_table width {int(svh_table.shape[1])}"
+        )
+
+    svh = svh_table[lp].to(device=x.device, dtype=torch.float32)
+    y = x.to(torch.float32) * svh
+    if clip_thresh_table is not None:
+        clip_t = clip_thresh_table.to(device=x.device, dtype=torch.float32)
+        if clip_t.ndim != 1 or int(clip_t.shape[0]) < int(svh_table.shape[0]):
+            raise ValueError(
+                f"clip_thresh_table must have shape [num_loops], got {tuple(clip_t.shape)}"
+            )
+        clip_val = float(clip_t[lp].item())
+        if clip_val > 0.0:
+            y = y.clamp(min=-clip_val, max=clip_val)
+    res = y.to(dtype=x.dtype)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
+
+
+def inkling_loopquant_svh_clip(
+    x: torch.Tensor,
+    svh_table: torch.Tensor,
+    loop_pass: int,
+    clip_thresh_table: torch.Tensor | None = None,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Apply per-loop svh scaling and optional ILPA symmetric clipping (CUDA with PyTorch fallback)."""
+    if x.is_cuda and svh_table.is_cuda and _use_direct_ext() and is_available():
+        try:
+            ext = get_cuda_ext()
+        except Exception:
+            ext = None
+        fn = getattr(ext, "mate_cuda_inkling_loopquant_svh_clip", None) if ext is not None else None
+        if fn is not None:
+            clip_arg = (
+                clip_thresh_table.to(device=x.device, dtype=torch.float32).contiguous()
+                if clip_thresh_table is not None
+                else None
+            )
+            return fn(
+                x.contiguous(),
+                svh_table.to(device=x.device, dtype=torch.float32).contiguous(),
+                int(loop_pass),
+                clip_arg,
+                out,
+            )
+    return inkling_loopquant_svh_clip_ref(
+        x,
+        svh_table,
+        loop_pass,
+        clip_thresh_table=clip_thresh_table,
+        out=out,
+    )
+
+
+def inkling_loopvq_encode_ref(
+    x: torch.Tensor,
+    codebook: torch.Tensor,
+    *,
+    codebook_bits: int = 8,
+    out_codes: torch.Tensor | None = None,
+    out_scales: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact PyTorch reference for LoopVQ sub-vector quantization (0.25-0.50 bpe)."""
+    bits = int(codebook_bits)
+    if bits not in (4, 8):
+        raise ValueError(f"codebook_bits must be 4 or 8, got {bits}")
+    if codebook.ndim != 2:
+        raise ValueError(f"codebook must be 2D [K, subvec_dim], got {tuple(codebook.shape)}")
+    num_codes, subvec_dim = int(codebook.shape[0]), int(codebook.shape[1])
+    if num_codes < 1 or num_codes > (1 << bits):
+        raise ValueError(f"num_codes={num_codes} exceeds 2^{bits}")
+    dim = int(x.shape[-1])
+    if dim % subvec_dim != 0:
+        raise ValueError(f"last dim {dim} must be divisible by subvec_dim={subvec_dim}")
+    n_subvecs = dim // subvec_dim
+    if bits == 4 and (n_subvecs % 2) != 0:
+        raise ValueError(f"n_subvecs={n_subvecs} must be even for 4-bit packing")
+
+    lead_shape = tuple(x.shape[:-1])
+    xf = x.to(torch.float32)
+    cb = codebook.to(device=x.device, dtype=torch.float32)
+
+    norm_sq = (xf * xf).sum(dim=-1)
+    scale_f32 = torch.sqrt(norm_sq / float(n_subvecs))
+    scale_f32 = torch.nan_to_num(
+        scale_f32,
+        nan=1e-6,
+        posinf=65504.0,
+        neginf=1e-6,
+    ).clamp(min=1e-6, max=65504.0)
+    scales_fp16 = scale_f32.to(torch.float16)
+    inv_scale = 1.0 / scales_fp16.to(torch.float32).clamp(min=1e-6)
+
+    x_norm = (xf * inv_scale.unsqueeze(-1)).reshape(-1, subvec_dim)
+    # Squared L2 distances: ||x||^2 + ||c||^2 - 2 x.c
+    x_sq = (x_norm * x_norm).sum(dim=-1, keepdim=True)
+    c_sq = (cb * cb).sum(dim=-1).unsqueeze(0)
+    dists = x_sq + c_sq - 2.0 * torch.matmul(x_norm, cb.t())
+    idx = torch.argmin(dists, dim=-1).reshape(*lead_shape, n_subvecs)
+
+    if bits == 8:
+        codes_u8 = idx.to(torch.uint8).contiguous()
+    else:
+        idx_pairs = idx.reshape(*lead_shape, n_subvecs // 2, 2).to(torch.uint8)
+        codes_u8 = ((idx_pairs[..., 0] & 0x0F) | ((idx_pairs[..., 1] & 0x0F) << 4)).contiguous()
+
+    if out_codes is not None:
+        out_codes.copy_(codes_u8)
+        codes_u8 = out_codes
+    if out_scales is not None:
+        out_scales.copy_(scales_fp16)
+        scales_fp16 = out_scales
+    return codes_u8, scales_fp16
+
+
+def inkling_loopvq_encode(
+    x: torch.Tensor,
+    codebook: torch.Tensor,
+    *,
+    codebook_bits: int = 8,
+    out_codes: torch.Tensor | None = None,
+    out_scales: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Encode vectors into LoopVQ packed uint8 codes and FP16 scales (CUDA with PyTorch fallback)."""
+    if x.is_cuda and codebook.is_cuda and _use_direct_ext() and is_available():
+        try:
+            ext = get_cuda_ext()
+        except Exception:
+            ext = None
+        fn = getattr(ext, "mate_cuda_inkling_loopvq_encode", None) if ext is not None else None
+        if fn is not None:
+            return fn(
+                x.contiguous(),
+                codebook.to(device=x.device, dtype=torch.float32).contiguous(),
+                int(codebook_bits),
+                out_codes,
+                out_scales,
+            )
+    return inkling_loopvq_encode_ref(
+        x,
+        codebook,
+        codebook_bits=codebook_bits,
+        out_codes=out_codes,
+        out_scales=out_scales,
+    )
+
+
+def inkling_loopvq_decode_ref(
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    codebook: torch.Tensor,
+    *,
+    codebook_bits: int = 8,
+    out_dtype: torch.dtype | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Exact PyTorch reference for LoopVQ sub-vector decoding."""
+    bits = int(codebook_bits)
+    if bits not in (4, 8):
+        raise ValueError(f"codebook_bits must be 4 or 8, got {bits}")
+    if codebook.ndim != 2:
+        raise ValueError(f"codebook must be 2D [K, subvec_dim], got {tuple(codebook.shape)}")
+    subvec_dim = int(codebook.shape[1])
+    lead_shape = tuple(scales.shape)
+    cb = codebook.to(device=codes.device, dtype=torch.float32)
+
+    if bits == 8:
+        idx = codes.to(torch.long)
+    else:
+        lo = (codes & 0x0F).to(torch.long)
+        hi = ((codes >> 4) & 0x0F).to(torch.long)
+        idx = torch.stack((lo, hi), dim=-1).reshape(*lead_shape, int(codes.shape[-1]) * 2)
+
+    n_subvecs = int(idx.shape[-1])
+    gathered = cb.index_select(0, idx.reshape(-1)).reshape(*lead_shape, n_subvecs * subvec_dim)
+    res = gathered * scales.to(device=codes.device, dtype=torch.float32).unsqueeze(-1)
+    if out_dtype is not None:
+        res = res.to(dtype=out_dtype)
+    if out is not None:
+        out.copy_(res.to(dtype=out.dtype))
+        return out
+    return res
+
+
+def inkling_loopvq_decode(
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    codebook: torch.Tensor,
+    *,
+    codebook_bits: int = 8,
+    out_dtype: torch.dtype | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Decode LoopVQ packed uint8 codes and FP16 scales (CUDA with PyTorch fallback)."""
+    if codes.is_cuda and scales.is_cuda and codebook.is_cuda and _use_direct_ext() and is_available():
+        try:
+            ext = get_cuda_ext()
+        except Exception:
+            ext = None
+        fn = getattr(ext, "mate_cuda_inkling_loopvq_decode", None) if ext is not None else None
+        if fn is not None:
+            dt_code = -1 if out_dtype is None else dtype_to_code(out_dtype)
+            return fn(
+                codes.contiguous(),
+                scales.to(device=codes.device, dtype=torch.float16).contiguous(),
+                codebook.to(device=codes.device, dtype=torch.float32).contiguous(),
+                int(codebook_bits),
+                int(dt_code),
+                out,
+            )
+    return inkling_loopvq_decode_ref(
+        codes,
+        scales,
+        codebook,
+        codebook_bits=codebook_bits,
+        out_dtype=out_dtype,
+        out=out,
+    )
+
+
 __all__ = [
     "KV_MODE_UNCOMPRESSED",
     "KV_MODE_FP8_E4M3",
     "KV_MODE_R4KV_4BIT",
+    "KV_MODE_R4K_R2V",
+    "KV_MODE_LOOPVQ",
     "has_inkling_engine_ops",
     "inkling_pre_attn_fused",
     "inkling_pre_attn_fused_ref",
@@ -1460,4 +1704,10 @@ __all__ = [
     "inkling_router_topk_ref",
     "inkling_set_l2_persistence",
     "inkling_reset_l2_persistence",
+    "inkling_loopquant_svh_clip",
+    "inkling_loopquant_svh_clip_ref",
+    "inkling_loopvq_encode",
+    "inkling_loopvq_encode_ref",
+    "inkling_loopvq_decode",
+    "inkling_loopvq_decode_ref",
 ]

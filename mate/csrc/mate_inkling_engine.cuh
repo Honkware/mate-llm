@@ -15,9 +15,13 @@ namespace mate_inkling {
 //   0 = BF16 / FP16 / FP32 uncompressed (sliding window sw=1024 ring or global)
 //   1 = FP8 E4M3FN (optional per-head or per-group32 scale)
 //   2 = R4KV 4-bit symmetric mid-tread packed nibbles + FP16 group-32 scales
+//   3 = R4K/R2V 4-bit keys + 2-bit values with FP16 group-32 scales
+//   4 = LoopVQ 0.25-0.50 bpe sub-vector VQ codes + FP16 vector scales
 constexpr int64_t KV_MODE_UNCOMPRESSED = 0;
 constexpr int64_t KV_MODE_FP8_E4M3 = 1;
 constexpr int64_t KV_MODE_R4KV_4BIT = 2;
+constexpr int64_t KV_MODE_R4K_R2V = 3;
+constexpr int64_t KV_MODE_LOOPVQ = 4;
 
 // 1. Fused per-visit pre-attention stage (1 CTA per token m in [0..M)):
 //    - Optional BlockAttentionResidual (1 query for sliding, 3 queries [q,k,v] for full)
@@ -228,6 +232,31 @@ void mate_cuda_inkling_set_l2_persistence(
     double hit_ratio = 1.0);
 
 void mate_cuda_inkling_reset_l2_persistence();
+
+// 9. LoopQuant LCTC/ILPA per-loop conditioned svh scaling and symmetric activation clipping.
+torch::Tensor mate_cuda_inkling_loopquant_svh_clip(
+    torch::Tensor x,
+    torch::Tensor svh_table,
+    int64_t loop_pass,
+    c10::optional<torch::Tensor> clip_thresh_table_opt = c10::nullopt,
+    c10::optional<torch::Tensor> out_opt = c10::nullopt);
+
+// 10a. LoopVQ sub-vector VQ encoder (0.25-0.50 bpe packed uint8 codes + FP16 vector scales).
+std::tuple<torch::Tensor, torch::Tensor> mate_cuda_inkling_loopvq_encode(
+    torch::Tensor x,
+    torch::Tensor codebook,
+    int64_t codebook_bits = 8,
+    c10::optional<torch::Tensor> out_codes_opt = c10::nullopt,
+    c10::optional<torch::Tensor> out_scales_opt = c10::nullopt);
+
+// 10b. LoopVQ sub-vector VQ decoder (unpacks 4-bit/8-bit codes and rescales by FP16 vector scales).
+torch::Tensor mate_cuda_inkling_loopvq_decode(
+    torch::Tensor codes,
+    torch::Tensor scales,
+    torch::Tensor codebook,
+    int64_t codebook_bits = 8,
+    int64_t out_dtype_code = -1,
+    c10::optional<torch::Tensor> out_opt = c10::nullopt);
 
 void register_inkling_engine_ops(pybind11::module_& m);
 

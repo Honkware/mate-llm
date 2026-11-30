@@ -16,6 +16,8 @@ _LIB: ctypes.CDLL | None = None
 _MAX_OPS: object | None = None
 _MAX_PROBED = False
 _MAX_LAST_ERROR: Exception | None = None
+_MAX_DECLARED_OPS: dict[str, Any] | None = None
+_MAX_DECLARED_PROBED = False
 
 _PKG_DIR = Path(__file__).resolve().parent
 _REPO_DIR = _PKG_DIR.parent
@@ -348,6 +350,196 @@ def get_max_gpu_ops() -> object | None:
         _MAX_LAST_ERROR = exc
         _MAX_OPS = None
     return _MAX_OPS
+
+
+MAX_DECLARED_OP_SPECS: dict[str, dict[str, Any]] = {
+    "mate_trellis_linear_fwd": {
+        "module": "mate_ops.mojo",
+        "input_ranks": (2, 1, 1, 1, 1),
+        "output_ranks": (2,),
+        "attrs": {},
+        "rank_polymorphic": True,
+    },
+    "mate_trellis_linear_bwd_dx": {
+        "module": "mate_ops.mojo",
+        "input_ranks": (2, 1, 1, 1, 1),
+        "output_ranks": (2,),
+        "attrs": {},
+        "rank_polymorphic": True,
+    },
+    "mate_trellis_gemv_m1": {
+        "module": "gemv_m1_ops.mojo",
+        "input_ranks": (2, 1, 1, 1, 1),
+        "output_ranks": (2,),
+        "attrs": {},
+        "rank_polymorphic": True,
+    },
+    "mate_trellis_gemv_m1_swiglu": {
+        "module": "gemv_m1_ops.mojo",
+        "input_ranks": (2, 1, 1, 1, 1),
+        "output_ranks": (2,),
+        "attrs": {},
+        "rank_polymorphic": True,
+    },
+    "mate_isoquant_decode_attn": {
+        "module": "mate_ops.mojo",
+        "input_ranks": (3, 4, 3, 4, 3, 2, 2, 1, 1),
+        "output_ranks": (3,),
+        "attrs": {},
+        "rank_polymorphic": True,
+    },
+    "mate_isoquant_decode_attn_v2": {
+        "module": "mate_ops.mojo",
+        "input_ranks": (3, 4, 3, 4, 3, 2, 2, 1),
+        "output_ranks": (3,),
+        "attrs": {"attn_scale": "float32"},
+        "rank_polymorphic": True,
+    },
+    "mate_cptc_encode_tiles": {
+        "module": "mate_ops.mojo",
+        "input_ranks": (2, 1, 1),
+        "output_ranks": (1, 1),
+        "attrs": {},
+        "rank_polymorphic": True,
+    },
+    "mate_cptc_decode_tiles": {
+        "module": "mate_ops.mojo",
+        "input_ranks": (1, 1, 1, 1),
+        "output_ranks": (2,),
+        "attrs": {},
+        "rank_polymorphic": True,
+    },
+    "mate_e8_decode_attn": {
+        "module": "e8_ops.mojo",
+        "input_ranks": (3, 4, 3, 4, 3, 1, 1, 1),
+        "output_ranks": (3,),
+        "attrs": {},
+        "rank_polymorphic": True,
+    },
+    "mate_e8_decode_attn_splitk": {
+        "module": "e8_ops.mojo",
+        "input_ranks": (3, 4, 3, 4, 3, 1, 1, 1),
+        "output_ranks": (3, 4, 3, 3),
+        "attrs": {},
+        "rank_polymorphic": True,
+    },
+    "mate_gdn_decode_step": {
+        "module": "gdn_ops.mojo",
+        "input_ranks": (2, 3, 2, 2, 1, 1, 1, 1),
+        "output_ranks": (2, 4),
+        "attrs": {"norm_eps": "float32"},
+        "rank_polymorphic": True,
+    },
+    "mate_gdn_prefill_chunk": {
+        "module": "gdn_ops.mojo",
+        "input_ranks": (3, 4, 3, 3, 1, 1, 1, 1),
+        "output_ranks": (3, 4),
+        "attrs": {"norm_eps": "float32"},
+        "rank_polymorphic": True,
+    },
+    "mate_gdn_state_fold": {
+        "module": "gdn_ops.mojo",
+        "input_ranks": (4, 4, 3, 3, 1, 1),
+        "output_ranks": (4,),
+        "attrs": {},
+        "rank_polymorphic": True,
+    },
+}
+
+
+def declare_max_custom_ops(ops_dir: Path | None = None) -> dict[str, Any] | None:
+    """Register MATE custom ops via MAX 26.7 custom.declare() with clean non-MAX fallback."""
+    global _MAX_DECLARED_OPS, _MAX_DECLARED_PROBED, _MAX_LAST_ERROR
+    if os.environ.get("MATE_DISABLE_MAX_OPS") == "1":
+        return None
+    use_cache = ops_dir is None
+    if use_cache and _MAX_DECLARED_PROBED:
+        return _MAX_DECLARED_OPS
+
+    target_dir = ops_dir if ops_dir is not None else (_REPO_DIR / "max_ops")
+    if not target_dir.is_dir():
+        if use_cache:
+            _MAX_DECLARED_PROBED = True
+            _MAX_DECLARED_OPS = None
+        return None
+
+    declared: dict[str, Any] | None = None
+    try:
+        from max.experimental.custom import declare  # type: ignore[import-not-found]
+    except ImportError as exc:
+        _MAX_LAST_ERROR = exc
+        lib = get_max_gpu_ops() if use_cache else None
+        if lib is not None:
+            fallback: dict[str, Any] = {}
+            for op_name in MAX_DECLARED_OP_SPECS:
+                if hasattr(lib, op_name):
+                    fallback[op_name] = getattr(lib, op_name)
+            declared = fallback if fallback else None
+    else:
+        ops_map: dict[str, Any] = {}
+        try:
+            for op_name, spec in MAX_DECLARED_OP_SPECS.items():
+                try:
+                    ops_map[op_name] = declare(
+                        op_name,
+                        custom_extensions=[target_dir],
+                        input_ranks=spec["input_ranks"],
+                        output_ranks=spec["output_ranks"],
+                        attrs=spec["attrs"],
+                    )
+                except TypeError:
+                    ops_map[op_name] = declare(
+                        op_name,
+                        custom_extensions=[target_dir],
+                    )
+            declared = ops_map
+        except Exception as exc:
+            _MAX_LAST_ERROR = exc
+            declared = None
+
+    if use_cache:
+        _MAX_DECLARED_PROBED = True
+        _MAX_DECLARED_OPS = declared
+    return declared
+
+
+def get_max_declared_op(name: str) -> Any | None:
+    """Return a single MAX 26.7 declared custom op, falling back to CustomOpLibrary."""
+    if os.environ.get("MATE_DISABLE_MAX_OPS") == "1":
+        return None
+    declared = declare_max_custom_ops()
+    if declared is not None and declared.get(name) is not None:
+        return declared[name]
+    lib = get_max_gpu_ops()
+    if lib is not None and hasattr(lib, name):
+        return getattr(lib, name)
+    return None
+
+
+def get_max_gdn_ops() -> dict[str, Any] | None:
+    """Return the 3 MAX 26.7 GDN custom ops if all are available, else None."""
+    if os.environ.get("MATE_DISABLE_MAX_OPS") == "1":
+        return None
+    decode_step = get_max_declared_op("mate_gdn_decode_step")
+    prefill_chunk = get_max_declared_op("mate_gdn_prefill_chunk")
+    state_fold = get_max_declared_op("mate_gdn_state_fold")
+    if decode_step is None or prefill_chunk is None or state_fold is None:
+        return None
+    return {
+        "decode_step": decode_step,
+        "prefill_chunk": prefill_chunk,
+        "state_fold": state_fold,
+    }
+
+
+def reset_max_ops_cache() -> None:
+    """Reset cached MAX CustomOpLibrary and custom.declare() probe state (for tests)."""
+    global _MAX_OPS, _MAX_PROBED, _MAX_LAST_ERROR, _MAX_DECLARED_OPS, _MAX_DECLARED_PROBED
+    _MAX_OPS = None
+    _MAX_PROBED = False
+    _MAX_LAST_ERROR = None
+    _MAX_DECLARED_OPS = None
+    _MAX_DECLARED_PROBED = False
 
 
 def as_f32_contiguous(x: torch.Tensor) -> torch.Tensor:

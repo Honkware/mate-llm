@@ -8,7 +8,7 @@ and visit-level hidden tap capture for Inkling MTP speculative decoding.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Sequence
 
 import torch
@@ -151,6 +151,245 @@ def _softcap(x: torch.Tensor, cap: float) -> torch.Tensor:
     if cap <= 0.0:
         return x
     return torch.tanh(x / cap) * cap
+
+
+DEFAULT_LOOPQUANT_PASS0_SENSITIVITY: float = 5.0
+
+
+@dataclass
+class LoopQuantLayerScales:
+    """Per-loop conditioned svh and clipping scales for a single shared physical loop layer.
+
+    Keeps one shared quantized weight matrix in HBM and attaches tiny FP32 per-pass
+    scale vectors (LCTC) and per-pass symmetric activation clip thresholds (ILPA).
+    """
+
+    num_loops: int = 3
+    svh_by_loop: dict[str, torch.Tensor] = field(default_factory=dict)
+    q_clip_scale_by_loop: torch.Tensor | None = None
+    rel_clip_scale_by_loop: torch.Tensor | None = None
+    act_clip_by_loop: dict[str, torch.Tensor] = field(default_factory=dict)
+
+    def get_svh_table(self, proj_name: str) -> torch.Tensor | None:
+        return self.svh_by_loop.get(proj_name)
+
+    def get_svh(self, proj_name: str, loop_pass: int) -> torch.Tensor | None:
+        tbl = self.svh_by_loop.get(proj_name)
+        if tbl is None:
+            return None
+        lp = int(loop_pass)
+        if lp < 0 or lp >= int(tbl.shape[0]):
+            raise IndexError(f"loop_pass={lp} out of range for svh table with {int(tbl.shape[0])} loops")
+        return tbl[lp]
+
+    def get_act_clip_table(self, proj_name: str) -> torch.Tensor | None:
+        return self.act_clip_by_loop.get(proj_name)
+
+    def get_act_clip(self, proj_name: str, loop_pass: int) -> float:
+        tbl = self.act_clip_by_loop.get(proj_name)
+        if tbl is None:
+            return 0.0
+        lp = int(loop_pass)
+        if lp < 0 or lp >= int(tbl.shape[0]):
+            raise IndexError(f"loop_pass={lp} out of range for clip table with {int(tbl.shape[0])} loops")
+        return float(tbl[lp].item())
+
+    def resolve_q_clip_scale(self, base_scale: torch.Tensor, loop_pass: int) -> torch.Tensor:
+        if self.q_clip_scale_by_loop is None:
+            return base_scale
+        lp = int(loop_pass)
+        return self.q_clip_scale_by_loop[lp]
+
+    def resolve_rel_clip_scale(self, base_scale: torch.Tensor, loop_pass: int) -> torch.Tensor:
+        if self.rel_clip_scale_by_loop is None:
+            return base_scale
+        lp = int(loop_pass)
+        return self.rel_clip_scale_by_loop[lp]
+
+    def scale_bytes(self) -> int:
+        total = 0
+        for t in self.svh_by_loop.values():
+            total += int(t.numel()) * int(t.element_size())
+        for t in self.act_clip_by_loop.values():
+            total += int(t.numel()) * int(t.element_size())
+        if self.q_clip_scale_by_loop is not None:
+            total += int(self.q_clip_scale_by_loop.numel()) * int(self.q_clip_scale_by_loop.element_size())
+        if self.rel_clip_scale_by_loop is not None:
+            total += int(self.rel_clip_scale_by_loop.numel()) * int(self.rel_clip_scale_by_loop.element_size())
+        return total
+
+    def to(self, device: str | torch.device) -> LoopQuantLayerScales:
+        dev = torch.device(device)
+        return LoopQuantLayerScales(
+            num_loops=self.num_loops,
+            svh_by_loop={
+                k: v.detach().to(device=dev, dtype=torch.float32).contiguous()
+                for k, v in self.svh_by_loop.items()
+            },
+            q_clip_scale_by_loop=(
+                self.q_clip_scale_by_loop.detach().to(device=dev, dtype=torch.float32).contiguous()
+                if self.q_clip_scale_by_loop is not None
+                else None
+            ),
+            rel_clip_scale_by_loop=(
+                self.rel_clip_scale_by_loop.detach().to(device=dev, dtype=torch.float32).contiguous()
+                if self.rel_clip_scale_by_loop is not None
+                else None
+            ),
+            act_clip_by_loop={
+                k: v.detach().to(device=dev, dtype=torch.float32).contiguous()
+                for k, v in self.act_clip_by_loop.items()
+            },
+        )
+
+
+class LoopQuantScaleTable:
+    """Layer-indexed container of per-loop LoopQuant scales for Inkling runners."""
+
+    def __init__(
+        self,
+        layers: dict[int, LoopQuantLayerScales] | None = None,
+        *,
+        num_loops: int = 3,
+        pass0_sensitivity: float = DEFAULT_LOOPQUANT_PASS0_SENSITIVITY,
+    ) -> None:
+        self.layers: dict[int, LoopQuantLayerScales] = dict(layers) if layers is not None else {}
+        self.num_loops = int(num_loops)
+        self.pass0_sensitivity = float(pass0_sensitivity)
+
+    def get_layer(self, layer_idx: int) -> LoopQuantLayerScales | None:
+        return self.layers.get(int(layer_idx))
+
+    def total_scale_bytes(self) -> int:
+        return sum(ls.scale_bytes() for ls in self.layers.values())
+
+    def to(self, device: str | torch.device) -> LoopQuantScaleTable:
+        dev = torch.device(device)
+        return LoopQuantScaleTable(
+            layers={lid: ls.to(dev) for lid, ls in self.layers.items()},
+            num_loops=self.num_loops,
+            pass0_sensitivity=self.pass0_sensitivity,
+        )
+
+
+def apply_loopquant_svh_clip(
+    x: torch.Tensor,
+    svh_table: torch.Tensor,
+    loop_pass: int,
+    clip_table: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Apply per-loop svh scaling and optional ILPA symmetric clipping."""
+    from .cuda_ext._ops_inkling import inkling_loopquant_svh_clip
+
+    return inkling_loopquant_svh_clip(
+        x,
+        svh_table,
+        int(loop_pass),
+        clip_thresh_table=clip_table,
+    )
+
+
+def calibrate_loopquant_svh(
+    y_ref_by_loop: Sequence[torch.Tensor],
+    y_q_by_loop: Sequence[torch.Tensor],
+    *,
+    pass0_sensitivity: float = DEFAULT_LOOPQUANT_PASS0_SENSITIVITY,
+    sensitivity_weights: Sequence[float] | None = None,
+    clamp_min: float = 0.25,
+    clamp_max: float = 4.0,
+    eps: float = 1e-8,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Calibrate per-loop LCTC FP32 svh vectors for 1 shared quantized weight matrix.
+
+    Solves closed-form channelwise least squares per loop pass and evaluates ILPA
+    sensitivity-weighted MSE with pass 0 weighted by ``pass0_sensitivity`` (default 5.0).
+    """
+    num_loops = len(y_ref_by_loop)
+    if num_loops == 0 or len(y_q_by_loop) != num_loops:
+        raise ValueError(
+            f"y_ref_by_loop ({num_loops}) and y_q_by_loop ({len(y_q_by_loop)}) must be non-empty and equal length"
+        )
+
+    if sensitivity_weights is not None:
+        if len(sensitivity_weights) != num_loops:
+            raise ValueError(
+                f"sensitivity_weights length {len(sensitivity_weights)} != num_loops {num_loops}"
+            )
+        weights = [float(w) for w in sensitivity_weights]
+    else:
+        weights = [float(pass0_sensitivity)] + [1.0] * (num_loops - 1)
+
+    out_features = int(y_ref_by_loop[0].shape[-1])
+    dev = y_ref_by_loop[0].device
+    svh_rows: list[torch.Tensor] = []
+    mse_before_by_loop: list[float] = []
+    mse_after_by_loop: list[float] = []
+
+    for lp in range(num_loops):
+        yr = y_ref_by_loop[lp].detach().to(device=dev, dtype=torch.float32).reshape(-1, out_features)
+        yq = y_q_by_loop[lp].detach().to(device=dev, dtype=torch.float32).reshape(-1, out_features)
+        if yr.shape != yq.shape:
+            raise ValueError(f"loop {lp}: y_ref shape {tuple(yr.shape)} != y_q shape {tuple(yq.shape)}")
+
+        num = (yr * yq).sum(dim=0)
+        den = (yq * yq).sum(dim=0)
+        svh_lp = torch.where(den > eps, num / (den + eps), torch.ones_like(den))
+        svh_lp = svh_lp.clamp(min=float(clamp_min), max=float(clamp_max))
+        svh_rows.append(svh_lp)
+
+        mse_b = float(((yr - yq) ** 2).mean().item())
+        mse_a = float(((yr - yq * svh_lp.unsqueeze(0)) ** 2).mean().item())
+        mse_before_by_loop.append(mse_b)
+        mse_after_by_loop.append(mse_a)
+
+    svh_table = torch.stack(svh_rows, dim=0).contiguous()
+    w_sum = max(sum(weights), 1e-12)
+    weighted_before = sum(w * m for w, m in zip(weights, mse_before_by_loop)) / w_sum
+    weighted_after = sum(w * m for w, m in zip(weights, mse_after_by_loop)) / w_sum
+    metrics: dict[str, Any] = {
+        "mse_before_by_loop": mse_before_by_loop,
+        "mse_after_by_loop": mse_after_by_loop,
+        "weighted_mse_before": weighted_before,
+        "weighted_mse_after": weighted_after,
+        "sensitivity_weights": weights,
+        "pass0_sensitivity_weight": weights[0],
+        "scale_bytes": int(svh_table.numel()) * int(svh_table.element_size()),
+    }
+    return svh_table, metrics
+
+
+def calibrate_loopquant_act_clips(
+    x_by_loop: Sequence[torch.Tensor],
+    *,
+    pass0_protect: bool = True,
+    pass0_quantile: float = 1.0,
+    later_quantile: float = 0.995,
+) -> torch.Tensor:
+    """Calibrate ILPA per-loop symmetric activation clipping thresholds ``[num_loops]`` FP32.
+
+    When ``pass0_protect=True`` and ``pass0_quantile >= 1.0``, pass 0 is left unclipped
+    (threshold ``0.0``) to protect loop 1's 5x quantization sensitivity, while later
+    passes use ``quantile(|x_lp|, later_quantile)``.
+    """
+    num_loops = len(x_by_loop)
+    if num_loops == 0:
+        raise ValueError("x_by_loop must be non-empty")
+    dev = x_by_loop[0].device
+    thresholds: list[float] = []
+    for lp, x_t in enumerate(x_by_loop):
+        abs_x = x_t.detach().to(torch.float32).abs().reshape(-1)
+        if abs_x.numel() == 0:
+            thresholds.append(0.0)
+            continue
+        if lp == 0 and pass0_protect:
+            if float(pass0_quantile) >= 1.0:
+                thresholds.append(0.0)
+            else:
+                thresholds.append(float(torch.quantile(abs_x, float(pass0_quantile)).item()))
+        else:
+            q = min(1.0, max(0.0, float(later_quantile)))
+            thresholds.append(float(torch.quantile(abs_x, q).item()))
+    return torch.tensor(thresholds, device=dev, dtype=torch.float32)
 
 
 class Inkling2ConvHistory:
@@ -398,6 +637,8 @@ class Inkling2ExactAttention(nn.Module):
         k_hist: Inkling2ConvHistory,
         v_hist: Inkling2ConvHistory,
         update_cache: bool = True,
+        loop_pass: int = 0,
+        loop_scales: LoopQuantLayerScales | None = None,
     ) -> torch.Tensor:
         bsz, seq_len, _ = q_hidden.shape
         dev = q_hidden.device
@@ -406,10 +647,22 @@ class Inkling2ExactAttention(nn.Module):
         use_log = not self.is_sliding
 
         # Query projection + scaled L2 clip (+ log scale on full layers)
-        q = self.q_proj(q_hidden).view(bsz, seq_len, self.num_heads, self.head_dim)
+        q_lin = self.q_proj(q_hidden)
+        if loop_scales is not None:
+            svh_q = loop_scales.get_svh_table("q_proj")
+            if svh_q is not None:
+                q_lin = apply_loopquant_svh_clip(
+                    q_lin, svh_q, loop_pass, loop_scales.get_act_clip_table("q_proj")
+                )
+        q = q_lin.view(bsz, seq_len, self.num_heads, self.head_dim)
+        eff_q_clip_scale = (
+            loop_scales.resolve_q_clip_scale(self.q_clip_scale, loop_pass)
+            if loop_scales is not None
+            else self.q_clip_scale
+        )
         q = _scaled_l2_clip(
             q,
-            self.q_clip_scale,
+            eff_q_clip_scale,
             self.cfg.qk_l2_clip_threshold,
             pos_ids,
             log_scaling=use_log,
@@ -419,6 +672,12 @@ class Inkling2ExactAttention(nn.Module):
 
         # Key projection + short conv + L2 clip
         k_lin = self.k_proj(k_hidden)
+        if loop_scales is not None:
+            svh_k = loop_scales.get_svh_table("k_proj")
+            if svh_k is not None:
+                k_lin = apply_loopquant_svh_clip(
+                    k_lin, svh_k, loop_pass, loop_scales.get_act_clip_table("k_proj")
+                )
         if isinstance(self.k_sconv, Inkling2ExactDynamicShortConv):
             k_conv = self.k_sconv(k_lin, k_hidden, k_hist, start_pos, update=update_cache)
         else:
@@ -430,6 +689,12 @@ class Inkling2ExactAttention(nn.Module):
 
         # Value projection + short conv + unweighted RMS norm
         v_lin = self.v_proj(v_hidden)
+        if loop_scales is not None:
+            svh_v = loop_scales.get_svh_table("v_proj")
+            if svh_v is not None:
+                v_lin = apply_loopquant_svh_clip(
+                    v_lin, svh_v, loop_pass, loop_scales.get_act_clip_table("v_proj")
+                )
         if isinstance(self.v_sconv, Inkling2ExactDynamicShortConv):
             v_conv = self.v_sconv(v_lin, v_hidden, v_hist, start_pos, update=update_cache)
         else:
@@ -452,10 +717,22 @@ class Inkling2ExactAttention(nn.Module):
         kv_len = int(k_span.shape[2])
 
         # Relative position bias
-        rel_states = self.rel_proj_linear(q_hidden).view(bsz, seq_len, self.num_heads, self.d_rel)
+        rel_lin = self.rel_proj_linear(q_hidden)
+        if loop_scales is not None:
+            svh_rel = loop_scales.get_svh_table("rel_proj")
+            if svh_rel is not None:
+                rel_lin = apply_loopquant_svh_clip(
+                    rel_lin, svh_rel, loop_pass, loop_scales.get_act_clip_table("rel_proj")
+                )
+        rel_states = rel_lin.view(bsz, seq_len, self.num_heads, self.d_rel)
+        eff_rel_clip_scale = (
+            loop_scales.resolve_rel_clip_scale(self.rel_clip_scale, loop_pass)
+            if loop_scales is not None
+            else self.rel_clip_scale
+        )
         rel_states = _scaled_l2_clip(
             rel_states,
-            self.rel_clip_scale,
+            eff_rel_clip_scale,
             self.cfg.rel_l2_clip_threshold,
             pos_ids,
             log_scaling=use_log,
@@ -469,7 +746,14 @@ class Inkling2ExactAttention(nn.Module):
         rel_dist = q_pos_col - kv_pos_row  # [T, KV]
 
         # Per-token sink logit
-        sinks = self.sink_proj(q_hidden).float().transpose(1, 2).unsqueeze(-1)  # [1, H, T, 1]
+        sink_lin = self.sink_proj(q_hidden)
+        if loop_scales is not None:
+            svh_sink = loop_scales.get_svh_table("sink_proj")
+            if svh_sink is not None:
+                sink_lin = apply_loopquant_svh_clip(
+                    sink_lin, svh_sink, loop_pass, loop_scales.get_act_clip_table("sink_proj")
+                )
+        sinks = sink_lin.float().transpose(1, 2).unsqueeze(-1)  # [1, H, T, 1]
 
         # Chunked exact attention over KV span to keep VRAM bounded at long context
         block_k = 2048
@@ -524,9 +808,23 @@ class Inkling2ExactAttention(nn.Module):
                 m_i = m_new
             attn_out = (acc / l_i.clamp(min=1e-12)).to(dtype).transpose(1, 2).reshape(bsz, seq_len, -1)
 
-        gate = torch.sigmoid(self.gate_proj(q_hidden).float())
+        gate_lin = self.gate_proj(q_hidden)
+        if loop_scales is not None:
+            svh_gate = loop_scales.get_svh_table("gate_proj")
+            if svh_gate is not None:
+                gate_lin = apply_loopquant_svh_clip(
+                    gate_lin, svh_gate, loop_pass, loop_scales.get_act_clip_table("gate_proj")
+                )
+        gate = torch.sigmoid(gate_lin.float())
         gated = (attn_out.float() * gate).to(dtype)
-        return self.o_proj(gated)
+        out = self.o_proj(gated)
+        if loop_scales is not None:
+            svh_o = loop_scales.get_svh_table("o_proj")
+            if svh_o is not None:
+                out = apply_loopquant_svh_clip(
+                    out, svh_o, loop_pass, loop_scales.get_act_clip_table("o_proj")
+                )
+        return out
 
 
 class Inkling2ExactDecoderLayer(nn.Module):
@@ -597,6 +895,8 @@ class Inkling2ExactDecoderLayer(nn.Module):
         v_cache: torch.Tensor,
         convs: tuple[Inkling2ConvHistory, Inkling2ConvHistory, Inkling2ConvHistory, Inkling2ConvHistory],
         update_cache: bool = True,
+        loop_pass: int = 0,
+        loop_scales: LoopQuantLayerScales | None = None,
     ) -> torch.Tensor:
         dtype = hidden_states.dtype
         eps = self.cfg.rms_norm_eps
@@ -643,6 +943,8 @@ class Inkling2ExactDecoderLayer(nn.Module):
             k_hist=k_hist,
             v_hist=v_hist,
             update_cache=update_cache,
+            loop_pass=loop_pass,
+            loop_scales=loop_scales,
         )
         attn_out = self.post_attn_sconv(attn_out, attn_hist, start_pos, update=update_cache)
 
@@ -658,6 +960,12 @@ class Inkling2ExactDecoderLayer(nn.Module):
             h_mlp = self.mlp_msg_gate(h_mlp, mlp_msg)
         h_mlp_in = _weighted_rms_norm(h_mlp, self.post_attn_norm_w, eps).to(dtype)
         mlp_out = self.mlp(h_mlp_in)
+        if loop_scales is not None:
+            svh_mlp = loop_scales.get_svh_table("mlp_out")
+            if svh_mlp is not None:
+                mlp_out = apply_loopquant_svh_clip(
+                    mlp_out, svh_mlp, loop_pass, loop_scales.get_act_clip_table("mlp_out")
+                )
         mlp_out = self.post_mlp_sconv(mlp_out, mlp_hist, start_pos, update=update_cache)
         return (residual + mlp_out.float()).to(dtype)
 
@@ -730,12 +1038,16 @@ class Inkling2ExactRunner:
         device: torch.device | None = None,
         dtype: torch.dtype = torch.bfloat16,
         conv_history_cap: int = 64,
+        loop_quant_scales: LoopQuantScaleTable | None = None,
     ) -> None:
         self.model = model
         self.cfg = model.cfg
         self.device = device or next(model.parameters()).device
         self.dtype = dtype
         self.max_seq_len = int(max_seq_len)
+        self.loop_quant_scales: LoopQuantScaleTable | None = (
+            loop_quant_scales.to(self.device) if loop_quant_scales is not None else None
+        )
         self._seq_len = 0
         self._tap_indices: tuple[int, ...] = ()
         self._last_hidden_tap: torch.Tensor | None = None
@@ -853,6 +1165,7 @@ class Inkling2ExactRunner:
         # Pass 0 over loop layers (loop_start .. loop_end - 1)
         for lid in range(loop_start, loop_end):
             lyr = m.layers[lid]
+            ls = self.loop_quant_scales.get_layer(lid) if self.loop_quant_scales is not None else None
             new_h = lyr(
                 hidden,
                 block_states,
@@ -862,6 +1175,8 @@ class Inkling2ExactRunner:
                 v_cache=self._v_caches[visit_idx],
                 convs=self._convs[visit_idx],
                 update_cache=update_cache,
+                loop_pass=0,
+                loop_scales=ls,
             )
             if lyr.is_block_boundary:
                 block_states = torch.cat([block_states, hidden.unsqueeze(-2)], dim=-2)
@@ -878,6 +1193,7 @@ class Inkling2ExactRunner:
             block_states = pre_loop_blocks
             for loop_layer_idx, lid in enumerate(range(loop_start, loop_end)):
                 lyr = m.layers[lid]
+                ls = self.loop_quant_scales.get_layer(lid) if self.loop_quant_scales is not None else None
                 msg_q = m.message_queries[loop_layer_idx]  # [4, H]
                 msgs = torch.stack(
                     _block_attn_res(msg_q, prev_blocks, prev_hidden, eps=eps), dim=-2
@@ -891,6 +1207,8 @@ class Inkling2ExactRunner:
                     v_cache=self._v_caches[visit_idx],
                     convs=self._convs[visit_idx],
                     update_cache=update_cache,
+                    loop_pass=_loop_idx,
+                    loop_scales=ls,
                 )
                 if lyr.is_block_boundary:
                     block_states = torch.cat([block_states, hidden.unsqueeze(-2)], dim=-2)
@@ -1012,6 +1330,7 @@ def merge_inkling_message_queries(
 
 
 KV_MODE_R4K_R2V: int = 3
+KV_MODE_LOOPVQ: int = 4
 
 
 def _parse_kv_mode(mode: str) -> int:
@@ -1030,7 +1349,11 @@ def _parse_kv_mode(mode: str) -> int:
         return KV_MODE_R4KV_4BIT
     if key in ("r4k_r2v", "r4r2", "r4k2v", "r4_r2"):
         return KV_MODE_R4K_R2V
-    raise ValueError(f"unsupported kv_mode {mode!r}; expected 'bf16', 'fp8', 'r4kv', or 'r4k_r2v'")
+    if key in ("loopvq", "loopvq_025", "loopvq_050"):
+        return KV_MODE_LOOPVQ
+    raise ValueError(
+        f"unsupported kv_mode {mode!r}; expected 'bf16', 'fp8', 'r4kv', 'r4k_r2v', or 'loopvq'"
+    )
 
 
 def _r2_pack_vec(x_f32: torch.Tensor, scale_dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1263,6 +1586,214 @@ def _r4k_r2v_splitk_attn_gate_ref(
     return res.reshape(bsz_m, h_q * d_head).to(eff_dtype)
 
 
+def _loopvq_qkv_sconv_clip_write_ref(
+    q_raw: torch.Tensor,
+    k_raw: torch.Tensor,
+    v_raw: torch.Tensor,
+    rel_raw: torch.Tensor,
+    q_clip_scale: torch.Tensor,
+    rel_clip_scale: torch.Tensor,
+    k_sconv_w_lag: torch.Tensor,
+    v_sconv_w_lag: torch.Tensor,
+    k_conv_buf: torch.Tensor,
+    v_conv_buf: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    k_codebook: torch.Tensor,
+    v_codebook: torch.Tensor,
+    slot_ids: torch.Tensor,
+    pos_ids: torch.Tensor,
+    *,
+    codebook_bits: int = 8,
+    k_dyn_w: torch.Tensor | None = None,
+    v_dyn_w: torch.Tensor | None = None,
+    k_scales: torch.Tensor | None = None,
+    v_scales: torch.Tensor | None = None,
+    is_sliding: bool = False,
+    is_ring_cache: bool = False,
+    update_cache: bool = True,
+    qk_clip_threshold: float = 22.627416997969522,
+    rel_clip_threshold: float = 8.0,
+    log_n_floor: int = 8192,
+    log_alpha: float = 0.1,
+    rms_norm_eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """QKV sconv/clip/write helper for KV_MODE_LOOPVQ using inkling_loopvq_encode."""
+    from .cuda_ext._ops_inkling import (
+        _sconv_batch_ref,
+        _unweighted_rms_norm_f32,
+        inkling_loopvq_encode,
+    )
+
+    bsz_m = int(q_raw.shape[0])
+    h_q = int(q_clip_scale.shape[0])
+    d_head = int(q_clip_scale.shape[1])
+    d_rel = int(rel_clip_scale.shape[1])
+    h_kv = int(k_cache.shape[1])
+    cache_len = int(k_cache.shape[2])
+
+    q_3d = q_raw.reshape(bsz_m, h_q, d_head)
+    rel_3d = rel_raw.reshape(bsz_m, h_q, d_rel)
+    k_2d = k_raw.reshape(bsz_m, h_kv * d_head)
+    v_2d = v_raw.reshape(bsz_m, h_kv * d_head)
+
+    qf = q_3d.float() * q_clip_scale.float().unsqueeze(0)
+    q_norm = torch.linalg.vector_norm(qf, dim=-1, keepdim=True)
+    q_clipped = (qf * (float(qk_clip_threshold) / (q_norm + 1e-6)).clamp(max=1.0)).to(q_raw.dtype)
+
+    rf = rel_3d.float() * rel_clip_scale.float().unsqueeze(0)
+    r_norm = torch.linalg.vector_norm(rf, dim=-1, keepdim=True)
+    r_clipped = (rf * (float(rel_clip_threshold) / (r_norm + 1e-6)).clamp(max=1.0)).to(rel_raw.dtype)
+
+    if not is_sliding:
+        tau = 1.0 + float(log_alpha) * torch.log(
+            ((pos_ids.float() + 1.0) / float(log_n_floor)).clamp(min=1.0)
+        )
+        q_res = (q_clipped.float() * tau[:, None, None]).to(q_raw.dtype)
+        rel_res = (r_clipped.float() * tau[:, None, None]).to(rel_raw.dtype)
+    else:
+        q_res = q_clipped
+        rel_res = r_clipped
+
+    k_conv = _sconv_batch_ref(
+        k_2d,
+        k_sconv_w_lag,
+        k_conv_buf,
+        slot_ids,
+        pos_ids,
+        dyn_w=k_dyn_w,
+        num_kv_heads=h_kv,
+        update_cache=update_cache,
+    ).reshape(bsz_m, h_kv, d_head)
+    kf = k_conv.float()
+    k_norm = torch.linalg.vector_norm(kf, dim=-1, keepdim=True)
+    k_ready = (kf * (float(qk_clip_threshold) / (k_norm + 1e-6)).clamp(max=1.0)).to(k_raw.dtype)
+
+    v_conv = _sconv_batch_ref(
+        v_2d,
+        v_sconv_w_lag,
+        v_conv_buf,
+        slot_ids,
+        pos_ids,
+        dyn_w=v_dyn_w,
+        num_kv_heads=h_kv,
+        update_cache=update_cache,
+    ).reshape(bsz_m, h_kv, d_head)
+    v_ready = _unweighted_rms_norm_f32(v_conv, rms_norm_eps).to(v_raw.dtype)
+
+    if update_cache:
+        assert k_scales is not None and v_scales is not None
+        slots = [int(s) for s in slot_ids.detach().cpu().tolist()]
+        poss = [int(p) for p in pos_ids.detach().cpu().tolist()]
+        for m in range(bsz_m):
+            pm = poss[m]
+            if pm < 0:
+                continue
+            sm = slots[m]
+            wpos = (pm % cache_len) if is_ring_cache else pm
+            kc, ks = inkling_loopvq_encode(k_ready[m], k_codebook, codebook_bits=codebook_bits)
+            vc, vs = inkling_loopvq_encode(v_ready[m], v_codebook, codebook_bits=codebook_bits)
+            k_cache[sm, :, wpos, :].copy_(kc)
+            v_cache[sm, :, wpos, :].copy_(vc)
+            k_scales[sm, :, wpos].copy_(ks)
+            v_scales[sm, :, wpos].copy_(vs)
+
+    return q_res, rel_res
+
+
+def _loopvq_splitk_attn_gate_ref(
+    q: torch.Tensor,
+    rel_states: torch.Tensor,
+    rel_table: torch.Tensor,
+    sinks: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    k_codebook: torch.Tensor,
+    v_codebook: torch.Tensor,
+    slot_ids: torch.Tensor,
+    pos_ids: torch.Tensor,
+    *,
+    codebook_bits: int = 8,
+    gate_attn: torch.Tensor | None = None,
+    k_scales: torch.Tensor | None = None,
+    v_scales: torch.Tensor | None = None,
+    sliding_window: int = 0,
+    is_ring_cache: bool = False,
+    rel_table_transposed: bool = True,
+    attn_scale: float = -1.0,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Split-K attention with rel bias, sink, and sigmoid gate for KV_MODE_LOOPVQ."""
+    from .cuda_ext._ops_inkling import inkling_loopvq_decode
+
+    assert k_scales is not None and v_scales is not None
+    bsz_m, h_q, d_head = q.shape
+    h_kv = int(k_cache.shape[1])
+    cache_len = int(k_cache.shape[2])
+    num_kv_groups = h_q // h_kv
+    eff_scale = float(attn_scale) if attn_scale > 0.0 else (d_head ** -0.5)
+    eff_dtype = out_dtype if out_dtype is not None else q.dtype
+
+    rtab = rel_table.float().transpose(0, 1).contiguous() if rel_table_transposed else rel_table.float()
+    rel_extent = int(rtab.shape[1])
+
+    slots = [int(s) for s in slot_ids.detach().cpu().tolist()]
+    poss = [int(p) for p in pos_ids.detach().cpu().tolist()]
+    qf = q.float()
+    rel_f = rel_states.float()
+    sinks_f = sinks.float()
+
+    res = torch.zeros((bsz_m, h_q, d_head), device=q.device, dtype=torch.float32)
+    for m in range(bsz_m):
+        sm = slots[m]
+        q_pos = poss[m]
+        p_start = max(0, q_pos - int(sliding_window) + 1) if sliding_window > 0 else 0
+        p_end = q_pos + 1 if q_pos >= 0 else 0
+        if p_end <= p_start:
+            continue
+        p_positions = list(range(p_start, p_end))
+        cache_indices = [(p % cache_len) if is_ring_cache else p for p in p_positions]
+        idx_t = torch.tensor(cache_indices, device=k_cache.device, dtype=torch.long)
+        dists = [q_pos - p for p in p_positions]
+        dist_t = torch.tensor(dists, device=q.device, dtype=torch.long)
+        valid_rel = (dist_t >= 0) & (dist_t < rel_extent)
+        clamped_dist = dist_t.clamp(0, rel_extent - 1)
+
+        k_by_kv: list[torch.Tensor] = []
+        v_by_kv: list[torch.Tensor] = []
+        for hkv in range(h_kv):
+            k_by_kv.append(
+                inkling_loopvq_decode(
+                    k_cache[sm, hkv, idx_t, :],
+                    k_scales[sm, hkv, idx_t],
+                    k_codebook,
+                    codebook_bits=codebook_bits,
+                )
+            )
+            v_by_kv.append(
+                inkling_loopvq_decode(
+                    v_cache[sm, hkv, idx_t, :],
+                    v_scales[sm, hkv, idx_t],
+                    v_codebook,
+                    codebook_bits=codebook_bits,
+                )
+            )
+
+        for h in range(h_q):
+            hkv = h // num_kv_groups
+            scores = torch.matmul(k_by_kv[hkv], qf[m, h]) * eff_scale
+            rel_bias = torch.matmul(rel_f[m, h], rtab[:, clamped_dist])
+            rel_bias = rel_bias.masked_fill(~valid_rel, 0.0)
+            scores = scores + rel_bias
+            combined = torch.cat([scores, sinks_f[m, h].reshape(1)], dim=0)
+            probs = F.softmax(combined, dim=-1)[:-1]
+            res[m, h] = torch.matmul(probs, v_by_kv[hkv])
+
+    if gate_attn is not None:
+        res = res * torch.sigmoid(gate_attn.float().reshape(bsz_m, h_q, d_head))
+    return res.reshape(bsz_m, h_q * d_head).to(eff_dtype)
+
+
 def _is_fused_bf16_linear(mod: nn.Module) -> bool:
     return (
         isinstance(mod, nn.Linear)
@@ -1327,6 +1858,9 @@ class Inkling2FusedRunner:
         dense_fp8: bool = False,
         release_bf16_dense: bool = False,
         embed_offload_cpu: bool = False,
+        loop_quant_scales: LoopQuantScaleTable | None = None,
+        loop_vq_subvec_dim: int = 16,
+        loop_vq_codebook_bits: int = 8,
     ) -> None:
         from .cuda_ext._ops_inkling import (
             KV_MODE_FP8_E4M3,
@@ -1345,6 +1879,11 @@ class Inkling2FusedRunner:
         self.dense_fp8 = bool(dense_fp8)
         self.release_bf16_dense = bool(release_bf16_dense)
         self.embed_offload_cpu = bool(embed_offload_cpu)
+        self.loop_quant_scales: LoopQuantScaleTable | None = (
+            loop_quant_scales.to(self.device) if loop_quant_scales is not None else None
+        )
+        self.loop_vq_subvec_dim = int(loop_vq_subvec_dim)
+        self.loop_vq_codebook_bits = int(loop_vq_codebook_bits)
         self.conv_cap = max(int(conv_history_cap), self.cfg.conv_kernel_size + 8)
         full_ring_cap = int(self.cfg.sliding_window_size) + max(8, int(sliding_ring_pad))
         self._sliding_uses_ring = self.max_seq_len > int(self.cfg.sliding_window_size)
@@ -1359,6 +1898,10 @@ class Inkling2FusedRunner:
         self.sliding_kv_mode_str = str(eff_sliding_str).strip().lower()
         self.global_kv_mode = _parse_kv_mode(self.global_kv_mode_str)
         self.sliding_kv_mode = _parse_kv_mode(self.sliding_kv_mode_str)
+        if self.global_kv_mode_str == "loopvq_025" or self.sliding_kv_mode_str == "loopvq_025":
+            self.loop_vq_subvec_dim = 32 if self.loop_vq_codebook_bits == 8 else 16
+        elif self.global_kv_mode_str == "loopvq_050" or self.sliding_kv_mode_str == "loopvq_050":
+            self.loop_vq_subvec_dim = 16 if self.loop_vq_codebook_bits == 8 else 8
 
         self._seq_len = 0
         self._tap_indices: tuple[int, ...] = ()
@@ -1549,6 +2092,41 @@ class Inkling2FusedRunner:
                         lyr.mlp_msg_gate.forget_w = mlp_msg_forget_w
                         lyr.mlp_msg_gate.gain_w = mlp_msg_gain_w
 
+            o_proj_fp8_scales_by_loop: list[torch.Tensor] | None = None
+            k_proj_fp8_scales_by_loop: list[torch.Tensor] | None = None
+            v_proj_fp8_scales_by_loop: list[torch.Tensor] | None = None
+            if self.dense_fp8 and self.loop_quant_scales is not None:
+                ls_init = self.loop_quant_scales.get_layer(len(self._layer_cache))
+                if ls_init is not None:
+                    n_lp = self.cfg.loop_num_passes
+                    svh_o = ls_init.get_svh_table("o_proj")
+                    if o_proj_fp8 is not None and svh_o is not None and int(svh_o.shape[0]) >= n_lp:
+                        base_s = o_proj_fp8[1]
+                        svh_w = int(svh_o.shape[1])
+                        o_proj_fp8_scales_by_loop = []
+                        for lp_i in range(n_lp):
+                            eff_s = base_s.clone()
+                            eff_s[:svh_w].mul_(svh_o[lp_i].to(device=base_s.device, dtype=torch.float32))
+                            o_proj_fp8_scales_by_loop.append(eff_s.contiguous())
+                    svh_k = ls_init.get_svh_table("k_proj")
+                    if k_proj_fp8 is not None and svh_k is not None and int(svh_k.shape[0]) >= n_lp:
+                        base_s = k_proj_fp8[1]
+                        svh_w = int(svh_k.shape[1])
+                        k_proj_fp8_scales_by_loop = []
+                        for lp_i in range(n_lp):
+                            eff_s = base_s.clone()
+                            eff_s[:svh_w].mul_(svh_k[lp_i].to(device=base_s.device, dtype=torch.float32))
+                            k_proj_fp8_scales_by_loop.append(eff_s.contiguous())
+                    svh_v = ls_init.get_svh_table("v_proj")
+                    if v_proj_fp8 is not None and svh_v is not None and int(svh_v.shape[0]) >= n_lp:
+                        base_s = v_proj_fp8[1]
+                        svh_w = int(svh_v.shape[1])
+                        v_proj_fp8_scales_by_loop = []
+                        for lp_i in range(n_lp):
+                            eff_s = base_s.clone()
+                            eff_s[:svh_w].mul_(svh_v[lp_i].to(device=base_s.device, dtype=torch.float32))
+                            v_proj_fp8_scales_by_loop.append(eff_s.contiguous())
+
             self._layer_cache.append(
                 {
                     "fused_all_w": fused_all_w,
@@ -1563,6 +2141,9 @@ class Inkling2FusedRunner:
                     "k_proj_fp8": k_proj_fp8,
                     "v_proj_fp8": v_proj_fp8,
                     "o_proj_fp8": o_proj_fp8,
+                    "o_proj_fp8_scales_by_loop": o_proj_fp8_scales_by_loop,
+                    "k_proj_fp8_scales_by_loop": k_proj_fp8_scales_by_loop,
+                    "v_proj_fp8_scales_by_loop": v_proj_fp8_scales_by_loop,
                     "rel_table_t": rel_table_t,
                     "k_w_lag": k_w_lag,
                     "v_w_lag": v_w_lag,
@@ -1651,6 +2232,8 @@ class Inkling2FusedRunner:
         self._v_convs: list[torch.Tensor] = []
         self._attn_convs: list[torch.Tensor] = []
         self._mlp_convs: list[torch.Tensor] = []
+        self._loopvq_k_codebooks: dict[int, torch.Tensor] = {}
+        self._loopvq_v_codebooks: dict[int, torch.Tensor] = {}
 
         for _, lid, _, _ in self._visit_schedule:
             is_sl = self.cfg.is_sliding(lid)
@@ -1703,6 +2286,37 @@ class Inkling2FusedRunner:
                 self._v_scales.append(
                     torch.ones((max_b, h_kv, cap, n_groups), device=self.device, dtype=torch.float16)
                 )
+            elif kv_mode == KV_MODE_LOOPVQ:
+                from .static_kv import loopvq_init_codebook
+
+                d_sub = self.loop_vq_subvec_dim
+                cb_bits = self.loop_vq_codebook_bits
+                if d_head % d_sub != 0:
+                    raise ValueError(f"head_dim={d_head} must be divisible by loop_vq_subvec_dim={d_sub}")
+                n_subvecs = d_head // d_sub
+                if cb_bits == 4 and (n_subvecs % 2) != 0:
+                    raise ValueError(f"n_subvecs={n_subvecs} must be even for 4-bit LoopVQ")
+                bytes_per_vec = n_subvecs if cb_bits == 8 else (n_subvecs // 2)
+                self._k_caches.append(
+                    torch.zeros((max_b, h_kv, cap, bytes_per_vec), device=self.device, dtype=torch.uint8)
+                )
+                self._v_caches.append(
+                    torch.zeros((max_b, h_kv, cap, bytes_per_vec), device=self.device, dtype=torch.uint8)
+                )
+                self._k_scales.append(
+                    torch.ones((max_b, h_kv, cap), device=self.device, dtype=torch.float16)
+                )
+                self._v_scales.append(
+                    torch.ones((max_b, h_kv, cap), device=self.device, dtype=torch.float16)
+                )
+                if lid not in self._loopvq_k_codebooks:
+                    num_codes = 1 << cb_bits
+                    self._loopvq_k_codebooks[lid] = loopvq_init_codebook(
+                        num_codes, d_sub, seed=2026 + 2 * lid, device=self.device, dtype=torch.float32
+                    )
+                    self._loopvq_v_codebooks[lid] = loopvq_init_codebook(
+                        num_codes, d_sub, seed=2026 + 2 * lid + 1, device=self.device, dtype=torch.float32
+                    )
 
             self._k_convs.append(
                 torch.zeros((max_b, self.conv_cap, h_kv * d_head), device=self.device, dtype=self.dtype)
@@ -1876,6 +2490,7 @@ class Inkling2FusedRunner:
         update_cache: bool = True,
         slots_grouped: bool = True,
         max_tokens_per_slot: int = 0,
+        loop_pass: int = 0,
     ) -> tuple[torch.Tensor, int]:
         from .cuda_ext._build import _use_direct_ext
         from .cuda_ext._ops_inkling import (
@@ -1896,6 +2511,7 @@ class Inkling2FusedRunner:
         lyr = self.model.layers[lid]
         attn = lyr.self_attn
         lc = self._layer_cache[lid]
+        ls = self.loop_quant_scales.get_layer(lid) if self.loop_quant_scales is not None else None
         is_sl = lyr.is_sliding
         kv_mode = self._visit_kv_modes[visit_idx]
         use_fwht = (kv_mode in (KV_MODE_R4KV_4BIT, KV_MODE_R4K_R2V)) and self.use_r4_fwht
@@ -2046,19 +2662,94 @@ class Inkling2FusedRunner:
                 else attn.v_sconv.weight_proj(v_in)
             )
 
+        if ls is not None:
+            svh_q = ls.get_svh_table("q_proj")
+            if svh_q is not None:
+                q_raw = apply_loopquant_svh_clip(
+                    q_raw, svh_q, loop_pass, ls.get_act_clip_table("q_proj")
+                )
+            svh_k = ls.get_svh_table("k_proj")
+            if svh_k is not None:
+                k_raw = apply_loopquant_svh_clip(
+                    k_raw, svh_k, loop_pass, ls.get_act_clip_table("k_proj")
+                )
+            svh_v = ls.get_svh_table("v_proj")
+            if svh_v is not None:
+                v_raw = apply_loopquant_svh_clip(
+                    v_raw, svh_v, loop_pass, ls.get_act_clip_table("v_proj")
+                )
+            svh_rel = ls.get_svh_table("rel_proj")
+            if svh_rel is not None:
+                rel_raw = apply_loopquant_svh_clip(
+                    rel_raw, svh_rel, loop_pass, ls.get_act_clip_table("rel_proj")
+                )
+            svh_gate = ls.get_svh_table("gate_proj")
+            if svh_gate is not None:
+                gate_raw = apply_loopquant_svh_clip(
+                    gate_raw, svh_gate, loop_pass, ls.get_act_clip_table("gate_proj")
+                )
+            svh_sink = ls.get_svh_table("sink_proj")
+            if svh_sink is not None:
+                sinks = apply_loopquant_svh_clip(
+                    sinks, svh_sink, loop_pass, ls.get_act_clip_table("sink_proj")
+                )
+
+        eff_q_clip_scale = (
+            ls.resolve_q_clip_scale(attn.q_clip_scale, loop_pass)
+            if ls is not None
+            else attn.q_clip_scale
+        )
+        eff_rel_clip_scale = (
+            ls.resolve_rel_clip_scale(attn.rel_clip_scale, loop_pass)
+            if ls is not None
+            else attn.rel_clip_scale
+        )
+
         # Fused Q/Rel ScaledL2Clip + LogScale + K/V ShortConv + Clip/Norm + KV Pack/Write
         use_r4k_r2v_cpu_ref = kv_mode == KV_MODE_R4K_R2V and not (
             q_raw.is_cuda and _use_direct_ext() and has_inkling_engine_ops()
         )
         is_ring = bool(is_sl and self._sliding_uses_ring)
-        if use_r4k_r2v_cpu_ref:
+        if kv_mode == KV_MODE_LOOPVQ:
+            q_ready, rel_ready = _loopvq_qkv_sconv_clip_write_ref(
+                q_raw,
+                k_raw,
+                v_raw,
+                rel_raw,
+                eff_q_clip_scale,
+                eff_rel_clip_scale,
+                lc["k_w_lag"],
+                lc["v_w_lag"],
+                self._k_convs[visit_idx],
+                self._v_convs[visit_idx],
+                self._k_caches[visit_idx],
+                self._v_caches[visit_idx],
+                self._loopvq_k_codebooks[lid],
+                self._loopvq_v_codebooks[lid],
+                slot_ids,
+                pos_ids,
+                codebook_bits=self.loop_vq_codebook_bits,
+                k_dyn_w=k_dyn_w,
+                v_dyn_w=v_dyn_w,
+                k_scales=self._k_scales[visit_idx],
+                v_scales=self._v_scales[visit_idx],
+                is_sliding=is_sl,
+                is_ring_cache=is_ring,
+                update_cache=update_cache,
+                qk_clip_threshold=cfg.qk_l2_clip_threshold,
+                rel_clip_threshold=cfg.rel_l2_clip_threshold,
+                log_n_floor=cfg.log_scaling_n_floor,
+                log_alpha=cfg.log_scaling_alpha,
+                rms_norm_eps=cfg.rms_norm_eps,
+            )
+        elif use_r4k_r2v_cpu_ref:
             q_ready, rel_ready = _r4k_r2v_qkv_sconv_clip_write_ref(
                 q_raw,
                 k_raw,
                 v_raw,
                 rel_raw,
-                attn.q_clip_scale,
-                attn.rel_clip_scale,
+                eff_q_clip_scale,
+                eff_rel_clip_scale,
                 lc["k_w_lag"],
                 lc["v_w_lag"],
                 self._k_convs[visit_idx],
@@ -2087,8 +2778,8 @@ class Inkling2FusedRunner:
                 k_raw,
                 v_raw,
                 rel_raw,
-                attn.q_clip_scale,
-                attn.rel_clip_scale,
+                eff_q_clip_scale,
+                eff_rel_clip_scale,
                 lc["k_w_lag"],
                 lc["v_w_lag"],
                 self._k_convs[visit_idx],
@@ -2117,7 +2808,28 @@ class Inkling2FusedRunner:
 
         # Fused Split-K Attention + On-the-fly Rel Bias + Sink + Sigmoid Gate
         n_sp = sliding_num_splits if is_sl else global_num_splits
-        if use_r4k_r2v_cpu_ref:
+        if kv_mode == KV_MODE_LOOPVQ:
+            gated_attn = _loopvq_splitk_attn_gate_ref(
+                q_ready,
+                rel_ready,
+                lc["rel_table_t"],
+                sinks,
+                self._k_caches[visit_idx],
+                self._v_caches[visit_idx],
+                self._loopvq_k_codebooks[lid],
+                self._loopvq_v_codebooks[lid],
+                slot_ids,
+                pos_ids,
+                codebook_bits=self.loop_vq_codebook_bits,
+                gate_attn=gate_raw,
+                k_scales=self._k_scales[visit_idx],
+                v_scales=self._v_scales[visit_idx],
+                sliding_window=cfg.sliding_window_size if is_sl else 0,
+                is_ring_cache=is_ring,
+                rel_table_transposed=True,
+                out_dtype=self.dtype,
+            )
+        elif use_r4k_r2v_cpu_ref:
             gated_attn = _r4k_r2v_splitk_attn_gate_ref(
                 q_ready,
                 rel_ready,
@@ -2163,8 +2875,13 @@ class Inkling2FusedRunner:
                 slots_grouped=slots_grouped,
                 max_tokens_per_slot=max_tokens_per_slot,
             )
+        o_svh_folded = False
         if lc["o_proj_fp8"] is not None:
             ow_f, os_f = lc["o_proj_fp8"]
+            o_lp_scales = lc.get("o_proj_fp8_scales_by_loop")
+            if o_lp_scales is not None and loop_pass < len(o_lp_scales):
+                os_f = o_lp_scales[loop_pass]
+                o_svh_folded = True
             attn_out = inkling_fp8_gemv_fused(gated_attn, ow_f, os_f)
             if int(attn_out.shape[-1]) > cfg.hidden_size:
                 attn_out = attn_out[:, : cfg.hidden_size].contiguous()
@@ -2172,6 +2889,21 @@ class Inkling2FusedRunner:
             attn_out = inkling_bf16_gemv_fused(gated_attn, lc["o_proj_w"])
         else:
             attn_out = attn.o_proj(gated_attn)
+        if ls is not None and not o_svh_folded:
+            svh_o = ls.get_svh_table("o_proj")
+            if svh_o is not None:
+                attn_out = apply_loopquant_svh_clip(
+                    attn_out, svh_o, loop_pass, ls.get_act_clip_table("o_proj")
+                )
+        elif ls is not None and o_svh_folded:
+            clip_o = ls.get_act_clip_table("o_proj")
+            if clip_o is not None:
+                ones_svh = torch.ones(
+                    (int(clip_o.shape[0]), int(attn_out.shape[-1])),
+                    device=attn_out.device,
+                    dtype=torch.float32,
+                )
+                attn_out = apply_loopquant_svh_clip(attn_out, ones_svh, loop_pass, clip_o)
 
         # 5. Fused Post-Attn SConv + Block Boundary + MLP BlockAttnRes + MsgGate + RMSNorm
         mlp_in, residual = inkling_post_attn_mlp_pre(
@@ -2200,6 +2932,12 @@ class Inkling2FusedRunner:
 
         # Native NVFP4 / MXFP8 / CPTC MoE FFN
         mlp_out = lyr.mlp(mlp_in)
+        if ls is not None:
+            svh_mlp = ls.get_svh_table("mlp_out")
+            if svh_mlp is not None:
+                mlp_out = apply_loopquant_svh_clip(
+                    mlp_out, svh_mlp, loop_pass, ls.get_act_clip_table("mlp_out")
+                )
 
         # 6. Fused Post-MLP SConv + Residual
         new_h = inkling_post_mlp_res(
@@ -2312,6 +3050,7 @@ class Inkling2FusedRunner:
                 update_cache=update_cache,
                 slots_grouped=slots_grouped,
                 max_tokens_per_slot=max_tokens_per_slot,
+                loop_pass=0,
             )
             if visit_idx in tap_pos_map and taps_out_buf is not None:
                 taps_out_buf[:, tap_pos_map[visit_idx], :].copy_(hidden)
@@ -2343,6 +3082,7 @@ class Inkling2FusedRunner:
                     update_cache=update_cache,
                     slots_grouped=slots_grouped,
                     max_tokens_per_slot=max_tokens_per_slot,
+                    loop_pass=loop_iter,
                 )
                 if visit_idx in tap_pos_map and taps_out_buf is not None:
                     taps_out_buf[:, tap_pos_map[visit_idx], :].copy_(hidden)

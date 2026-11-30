@@ -36,8 +36,6 @@
 namespace mate_inkling {
 namespace {
 
-constexpr int64_t KV_MODE_R4K_R2V = 3;
-
 __device__ __forceinline__ void ink_pdl_wait_dependents() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
     cudaGridDependencySynchronize();
@@ -11602,6 +11600,485 @@ void mate_cuda_inkling_reset_l2_persistence() {
     C10_CUDA_CHECK(err);
 }
 
+// ---------------------------------------------------------------------------
+// Kernel 9: LoopQuant LCTC/ILPA per-loop svh scaling + symmetric clipping
+// ---------------------------------------------------------------------------
+
+__global__ void inkling_loopquant_svh_clip_kernel(
+    const void* __restrict__ x_ptr,
+    const float* __restrict__ svh_table,
+    const float* __restrict__ clip_thresh_table,
+    void* __restrict__ out_ptr,
+    int64_t M,
+    int64_t N,
+    int64_t loop_pass,
+    int in_dtype_code,
+    int out_dtype_code,
+    bool vec4_bf16) {
+    ink_pdl_wait_dependents();
+
+    const int64_t m = static_cast<int64_t>(blockIdx.y);
+    if (m >= M) {
+        ink_pdl_trigger_launch_completion();
+        return;
+    }
+
+    const float clip_val =
+        (clip_thresh_table != nullptr) ? clip_thresh_table[loop_pass] : 0.0f;
+    const bool do_clip = (clip_val > 0.0f);
+    const float* __restrict__ svh_row = svh_table + loop_pass * N;
+
+    if (vec4_bf16) {
+        const int64_t col4 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        const int64_t n4 = N >> 2;
+        if (col4 < n4) {
+            const int64_t idx4 = m * n4 + col4;
+            const uint2 raw = reinterpret_cast<const uint2*>(x_ptr)[idx4];
+            const float4 sv = reinterpret_cast<const float4*>(svh_row)[col4];
+
+            __nv_bfloat162 b01 = *reinterpret_cast<const __nv_bfloat162*>(&raw.x);
+            __nv_bfloat162 b23 = *reinterpret_cast<const __nv_bfloat162*>(&raw.y);
+            float2 f01 = __bfloat1622float2(b01);
+            float2 f23 = __bfloat1622float2(b23);
+
+            f01.x *= sv.x;
+            f01.y *= sv.y;
+            f23.x *= sv.z;
+            f23.y *= sv.w;
+
+            if (do_clip) {
+                f01.x = fminf(fmaxf(f01.x, -clip_val), clip_val);
+                f01.y = fminf(fmaxf(f01.y, -clip_val), clip_val);
+                f23.x = fminf(fmaxf(f23.x, -clip_val), clip_val);
+                f23.y = fminf(fmaxf(f23.y, -clip_val), clip_val);
+            }
+
+            __nv_bfloat162 o01 = __float22bfloat162_rn(f01);
+            __nv_bfloat162 o23 = __float22bfloat162_rn(f23);
+            uint2 packed;
+            packed.x = *reinterpret_cast<const unsigned int*>(&o01);
+            packed.y = *reinterpret_cast<const unsigned int*>(&o23);
+            reinterpret_cast<uint2*>(out_ptr)[idx4] = packed;
+        }
+        ink_pdl_trigger_launch_completion();
+        return;
+    }
+
+    const int64_t col = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (col < N) {
+        const int64_t idx = m * N + col;
+        float val = ink_load_f32(x_ptr, idx, in_dtype_code) * svh_row[col];
+        if (do_clip) {
+            val = fminf(fmaxf(val, -clip_val), clip_val);
+        }
+        ink_store_f32(out_ptr, idx, val, out_dtype_code);
+    }
+    ink_pdl_trigger_launch_completion();
+}
+
+torch::Tensor mate_cuda_inkling_loopquant_svh_clip(
+    torch::Tensor x,
+    torch::Tensor svh_table,
+    int64_t loop_pass,
+    c10::optional<torch::Tensor> clip_thresh_table_opt,
+    c10::optional<torch::Tensor> out_opt) {
+    TORCH_CHECK(x.is_cuda(), "x must be a CUDA tensor");
+    TORCH_CHECK(svh_table.is_cuda(), "svh_table must be a CUDA tensor");
+    TORCH_CHECK(x.dim() >= 1, "x must have at least 1 dimension");
+    TORCH_CHECK(svh_table.dim() == 2, "svh_table must be 2D [num_loops, N]");
+    TORCH_CHECK(svh_table.scalar_type() == torch::kFloat32, "svh_table must be float32");
+
+    const int64_t num_loops = svh_table.size(0);
+    const int64_t N = svh_table.size(1);
+    TORCH_CHECK(loop_pass >= 0 && loop_pass < num_loops, "loop_pass out of range");
+    TORCH_CHECK(x.size(-1) == N, "x last dim must match svh_table.size(1)");
+
+    const c10::cuda::CUDAGuard device_guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    auto x_c = x.contiguous();
+    auto svh_c = svh_table.contiguous();
+    torch::Tensor out;
+    if (out_opt.has_value() && out_opt.value().defined()) {
+        out = out_opt.value();
+        TORCH_CHECK(out.is_cuda() && out.is_contiguous(), "out must be contiguous CUDA tensor");
+        TORCH_CHECK(out.sizes() == x_c.sizes(), "out shape must match x");
+    } else {
+        out = torch::empty_like(x_c);
+    }
+
+    const float* clip_ptr = nullptr;
+    torch::Tensor clip_c;
+    if (clip_thresh_table_opt.has_value() && clip_thresh_table_opt.value().defined()) {
+        clip_c = clip_thresh_table_opt.value().contiguous();
+        TORCH_CHECK(clip_c.is_cuda() && clip_c.scalar_type() == torch::kFloat32,
+                    "clip_thresh_table must be a float32 CUDA tensor");
+        TORCH_CHECK(clip_c.dim() == 1 && clip_c.size(0) >= num_loops,
+                    "clip_thresh_table must have shape [num_loops]");
+        clip_ptr = clip_c.data_ptr<float>();
+    }
+
+    const int64_t total_elems = x_c.numel();
+    if (total_elems == 0) {
+        return out;
+    }
+    const int64_t M = total_elems / N;
+    const int in_dt = ink_scalar_type_to_code(x_c.scalar_type());
+    const int out_dt = ink_scalar_type_to_code(out.scalar_type());
+
+    const uintptr_t x_addr = reinterpret_cast<uintptr_t>(x_c.data_ptr());
+    const uintptr_t o_addr = reinterpret_cast<uintptr_t>(out.data_ptr());
+    const uintptr_t s_addr = reinterpret_cast<uintptr_t>(svh_c.data_ptr<float>() + loop_pass * N);
+    const bool vec4_bf16 =
+        (in_dt == 2) && (out_dt == 2) && ((N & 3) == 0) &&
+        ((x_addr & 7) == 0) && ((o_addr & 7) == 0) && ((s_addr & 15) == 0);
+
+    constexpr int kThreads = 256;
+    const int64_t cols_work = vec4_bf16 ? (N >> 2) : N;
+    const dim3 block(kThreads);
+    const dim3 grid(
+        static_cast<unsigned int>((cols_work + kThreads - 1) / kThreads),
+        static_cast<unsigned int>(M));
+    const bool use_pdl = ink_device_supports_pdl(x_c.get_device());
+
+    ink_launch_pdl(
+        inkling_loopquant_svh_clip_kernel,
+        grid,
+        block,
+        0,
+        stream,
+        use_pdl,
+        x_c.data_ptr(),
+        svh_c.data_ptr<float>(),
+        clip_ptr,
+        out.data_ptr(),
+        M,
+        N,
+        loop_pass,
+        in_dt,
+        out_dt,
+        vec4_bf16);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 10a/10b: LoopVQ 0.25-0.50 bpe sub-vector VQ encode and decode
+// ---------------------------------------------------------------------------
+
+constexpr int kLoopVqEncThreads = 128;
+constexpr int kLoopVqEncWarps = kLoopVqEncThreads / kWarpSize;
+constexpr int kLoopVqMaxSubvecDim = 64;
+
+__global__ void inkling_loopvq_encode_kernel(
+    const void* __restrict__ x_ptr,
+    const float* __restrict__ codebook,
+    uint8_t* __restrict__ out_codes,
+    __half* __restrict__ out_scales,
+    int64_t num_vecs,
+    int64_t D,
+    int64_t num_codes,
+    int64_t subvec_dim,
+    int64_t n_subvecs,
+    int64_t bytes_per_vec,
+    int codebook_bits,
+    int in_dtype_code) {
+    ink_pdl_wait_dependents();
+
+    __shared__ float sh_sub[kLoopVqEncWarps][kLoopVqMaxSubvecDim];
+
+    const int warp_id = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int64_t vec_idx = static_cast<int64_t>(blockIdx.x) * kLoopVqEncWarps + warp_id;
+    if (vec_idx >= num_vecs) {
+        ink_pdl_trigger_launch_completion();
+        return;
+    }
+
+    const int64_t vec_base = vec_idx * D;
+    float local_sq = 0.0f;
+    for (int64_t d = lane; d < D; d += kWarpSize) {
+        const float v = ink_load_f32(x_ptr, vec_base + d, in_dtype_code);
+        local_sq = fmaf(v, v, local_sq);
+    }
+    const float norm_sq = ink_warp_sum(local_sq);
+    float scale_f32 = isnan(norm_sq)
+        ? 1e-6f
+        : (!isfinite(norm_sq)
+               ? 65504.0f
+               : sqrtf(fmaxf(norm_sq, 0.0f) / static_cast<float>(n_subvecs)));
+    scale_f32 = fminf(fmaxf(scale_f32, 1e-6f), 65504.0f);
+    const __half scale_h = __float2half(scale_f32);
+    if (lane == 0) {
+        out_scales[vec_idx] = scale_h;
+    }
+    const float inv_scale = 1.0f / fmaxf(__half2float(scale_h), 1e-6f);
+
+    uint8_t* __restrict__ dst_codes = out_codes + vec_idx * bytes_per_vec;
+    uint8_t lo_nibble = 0;
+
+    for (int64_t sv = 0; sv < n_subvecs; ++sv) {
+        const int64_t sv_base = vec_base + sv * subvec_dim;
+        for (int64_t j = lane; j < subvec_dim; j += kWarpSize) {
+            sh_sub[warp_id][j] = ink_load_f32(x_ptr, sv_base + j, in_dtype_code) * inv_scale;
+        }
+        __syncwarp();
+
+        float best_dist = FLT_MAX;
+        int best_k = 0;
+        for (int k = lane; k < static_cast<int>(num_codes); k += kWarpSize) {
+            const float* __restrict__ cb_k = codebook + static_cast<int64_t>(k) * subvec_dim;
+            float dist = 0.0f;
+            for (int64_t j = 0; j < subvec_dim; ++j) {
+                const float diff = sh_sub[warp_id][j] - cb_k[j];
+                dist = fmaf(diff, diff, dist);
+            }
+            if (dist < best_dist || (dist == best_dist && k < best_k)) {
+                best_dist = dist;
+                best_k = k;
+            }
+        }
+
+        #pragma unroll
+        for (int delta = 16; delta > 0; delta >>= 1) {
+            const float other_d = __shfl_xor_sync(0xFFFFFFFFu, best_dist, delta);
+            const int other_k = __shfl_xor_sync(0xFFFFFFFFu, best_k, delta);
+            if (other_d < best_dist || (other_d == best_dist && other_k < best_k)) {
+                best_dist = other_d;
+                best_k = other_k;
+            }
+        }
+
+        if (lane == 0) {
+            if (codebook_bits == 8) {
+                dst_codes[sv] = static_cast<uint8_t>(best_k & 0xFF);
+            } else {
+                if ((sv & 1) == 0) {
+                    lo_nibble = static_cast<uint8_t>(best_k & 0x0F);
+                } else {
+                    dst_codes[sv >> 1] =
+                        static_cast<uint8_t>(lo_nibble | ((best_k & 0x0F) << 4));
+                }
+            }
+        }
+        __syncwarp();
+    }
+
+    ink_pdl_trigger_launch_completion();
+}
+
+__global__ void inkling_loopvq_decode_kernel(
+    const uint8_t* __restrict__ codes,
+    const __half* __restrict__ scales,
+    const float* __restrict__ codebook,
+    void* __restrict__ out_ptr,
+    int64_t num_vecs,
+    int64_t D,
+    int64_t subvec_dim,
+    int64_t bytes_per_vec,
+    int codebook_bits,
+    int out_dtype_code) {
+    ink_pdl_wait_dependents();
+
+    const int64_t total_elems = num_vecs * D;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < total_elems) {
+        const int64_t vec_idx = idx / D;
+        const int64_t d = idx - vec_idx * D;
+        const int64_t sv = d / subvec_dim;
+        const int64_t d_sub = d - sv * subvec_dim;
+
+        const uint8_t* __restrict__ src_codes = codes + vec_idx * bytes_per_vec;
+        int code_idx = 0;
+        if (codebook_bits == 8) {
+            code_idx = static_cast<int>(src_codes[sv]);
+        } else {
+            const uint8_t packed = src_codes[sv >> 1];
+            code_idx = static_cast<int>(((sv & 1) == 0) ? (packed & 0x0F) : ((packed >> 4) & 0x0F));
+        }
+
+        const float scale = __half2float(scales[vec_idx]);
+        const float val = codebook[static_cast<int64_t>(code_idx) * subvec_dim + d_sub] * scale;
+        ink_store_f32(out_ptr, idx, val, out_dtype_code);
+    }
+
+    ink_pdl_trigger_launch_completion();
+}
+
+std::tuple<torch::Tensor, torch::Tensor> mate_cuda_inkling_loopvq_encode(
+    torch::Tensor x,
+    torch::Tensor codebook,
+    int64_t codebook_bits,
+    c10::optional<torch::Tensor> out_codes_opt,
+    c10::optional<torch::Tensor> out_scales_opt) {
+    TORCH_CHECK(x.is_cuda(), "x must be a CUDA tensor");
+    TORCH_CHECK(codebook.is_cuda(), "codebook must be a CUDA tensor");
+    TORCH_CHECK(x.dim() >= 1, "x must have at least 1 dimension");
+    TORCH_CHECK(codebook.dim() == 2, "codebook must be 2D [K, subvec_dim]");
+    TORCH_CHECK(codebook.scalar_type() == torch::kFloat32, "codebook must be float32");
+    TORCH_CHECK(codebook_bits == 4 || codebook_bits == 8, "codebook_bits must be 4 or 8");
+
+    const int64_t num_codes = codebook.size(0);
+    const int64_t subvec_dim = codebook.size(1);
+    const int64_t D = x.size(-1);
+    TORCH_CHECK(num_codes >= 1 && num_codes <= (1LL << codebook_bits),
+                "codebook.size(0) exceeds 2^codebook_bits");
+    TORCH_CHECK(subvec_dim >= 1 && subvec_dim <= kLoopVqMaxSubvecDim,
+                "subvec_dim must be in [1, 64]");
+    TORCH_CHECK(D % subvec_dim == 0, "x.size(-1) must be divisible by subvec_dim");
+
+    const int64_t n_subvecs = D / subvec_dim;
+    if (codebook_bits == 4) {
+        TORCH_CHECK((n_subvecs & 1) == 0, "n_subvecs must be even for 4-bit packing");
+    }
+    const int64_t bytes_per_vec = (codebook_bits == 8) ? n_subvecs : (n_subvecs / 2);
+
+    const c10::cuda::CUDAGuard device_guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    auto x_c = x.contiguous();
+    auto cb_c = codebook.contiguous();
+
+    std::vector<int64_t> scale_shape(x_c.sizes().begin(), x_c.sizes().end() - 1);
+    std::vector<int64_t> code_shape = scale_shape;
+    code_shape.push_back(bytes_per_vec);
+
+    torch::Tensor out_codes;
+    if (out_codes_opt.has_value() && out_codes_opt.value().defined()) {
+        out_codes = out_codes_opt.value();
+        TORCH_CHECK(out_codes.is_cuda() && out_codes.is_contiguous() &&
+                    out_codes.scalar_type() == torch::kUInt8,
+                    "out_codes must be a contiguous uint8 CUDA tensor");
+        TORCH_CHECK(out_codes.sizes() == c10::IntArrayRef(code_shape),
+                    "out_codes shape mismatch");
+    } else {
+        out_codes = torch::empty(
+            code_shape, torch::TensorOptions().device(x_c.device()).dtype(torch::kUInt8));
+    }
+
+    torch::Tensor out_scales;
+    if (out_scales_opt.has_value() && out_scales_opt.value().defined()) {
+        out_scales = out_scales_opt.value();
+        TORCH_CHECK(out_scales.is_cuda() && out_scales.is_contiguous() &&
+                    out_scales.scalar_type() == torch::kFloat16,
+                    "out_scales must be a contiguous float16 CUDA tensor");
+        TORCH_CHECK(out_scales.sizes() == c10::IntArrayRef(scale_shape),
+                    "out_scales shape mismatch");
+    } else {
+        out_scales = torch::empty(
+            scale_shape, torch::TensorOptions().device(x_c.device()).dtype(torch::kFloat16));
+    }
+
+    const int64_t num_vecs = out_scales.numel();
+    if (num_vecs == 0) {
+        return std::make_tuple(out_codes, out_scales);
+    }
+
+    const int in_dt = ink_scalar_type_to_code(x_c.scalar_type());
+    const dim3 block(kLoopVqEncThreads);
+    const dim3 grid(
+        static_cast<unsigned int>((num_vecs + kLoopVqEncWarps - 1) / kLoopVqEncWarps));
+    const bool use_pdl = ink_device_supports_pdl(x_c.get_device());
+
+    ink_launch_pdl(
+        inkling_loopvq_encode_kernel,
+        grid,
+        block,
+        0,
+        stream,
+        use_pdl,
+        x_c.data_ptr(),
+        cb_c.data_ptr<float>(),
+        out_codes.data_ptr<uint8_t>(),
+        reinterpret_cast<__half*>(out_scales.data_ptr<at::Half>()),
+        num_vecs,
+        D,
+        num_codes,
+        subvec_dim,
+        n_subvecs,
+        bytes_per_vec,
+        static_cast<int>(codebook_bits),
+        in_dt);
+
+    return std::make_tuple(out_codes, out_scales);
+}
+
+torch::Tensor mate_cuda_inkling_loopvq_decode(
+    torch::Tensor codes,
+    torch::Tensor scales,
+    torch::Tensor codebook,
+    int64_t codebook_bits,
+    int64_t out_dtype_code,
+    c10::optional<torch::Tensor> out_opt) {
+    TORCH_CHECK(codes.is_cuda(), "codes must be a CUDA tensor");
+    TORCH_CHECK(scales.is_cuda(), "scales must be a CUDA tensor");
+    TORCH_CHECK(codebook.is_cuda(), "codebook must be a CUDA tensor");
+    TORCH_CHECK(codes.scalar_type() == torch::kUInt8, "codes must be uint8");
+    TORCH_CHECK(scales.scalar_type() == torch::kFloat16, "scales must be float16");
+    TORCH_CHECK(codebook.dim() == 2 && codebook.scalar_type() == torch::kFloat32,
+                "codebook must be float32 [K, subvec_dim]");
+    TORCH_CHECK(codebook_bits == 4 || codebook_bits == 8, "codebook_bits must be 4 or 8");
+    TORCH_CHECK(codes.dim() == scales.dim() + 1, "codes must have 1 more dim than scales");
+
+    const int64_t bytes_per_vec = codes.size(-1);
+    const int64_t subvec_dim = codebook.size(1);
+    const int64_t n_subvecs = (codebook_bits == 8) ? bytes_per_vec : (bytes_per_vec * 2);
+    const int64_t D = n_subvecs * subvec_dim;
+
+    const c10::cuda::CUDAGuard device_guard(codes.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    auto codes_c = codes.contiguous();
+    auto scales_c = scales.contiguous();
+    auto cb_c = codebook.contiguous();
+
+    std::vector<int64_t> out_shape(scales_c.sizes().begin(), scales_c.sizes().end());
+    out_shape.push_back(D);
+
+    const c10::ScalarType out_st =
+        (out_dtype_code < 0) ? torch::kFloat32 : ink_code_to_scalar_type(out_dtype_code);
+    torch::Tensor out;
+    if (out_opt.has_value() && out_opt.value().defined()) {
+        out = out_opt.value();
+        TORCH_CHECK(out.is_cuda() && out.is_contiguous(), "out must be a contiguous CUDA tensor");
+        TORCH_CHECK(out.sizes() == c10::IntArrayRef(out_shape), "out shape mismatch");
+    } else {
+        out = torch::empty(
+            out_shape, torch::TensorOptions().device(codes_c.device()).dtype(out_st));
+    }
+
+    const int64_t num_vecs = scales_c.numel();
+    const int64_t total_elems = num_vecs * D;
+    if (total_elems == 0) {
+        return out;
+    }
+
+    const int out_dt = ink_scalar_type_to_code(out.scalar_type());
+    constexpr int kThreads = 256;
+    const dim3 block(kThreads);
+    const dim3 grid(static_cast<unsigned int>((total_elems + kThreads - 1) / kThreads));
+    const bool use_pdl = ink_device_supports_pdl(codes_c.get_device());
+
+    ink_launch_pdl(
+        inkling_loopvq_decode_kernel,
+        grid,
+        block,
+        0,
+        stream,
+        use_pdl,
+        codes_c.data_ptr<uint8_t>(),
+        reinterpret_cast<const __half*>(scales_c.data_ptr<at::Half>()),
+        cb_c.data_ptr<float>(),
+        out.data_ptr(),
+        num_vecs,
+        D,
+        subvec_dim,
+        bytes_per_vec,
+        static_cast<int>(codebook_bits),
+        out_dt);
+
+    return out;
+}
+
 void register_inkling_engine_ops(pybind11::module_& m) {
     namespace py = pybind11;
 
@@ -11809,6 +12286,37 @@ void register_inkling_engine_ops(pybind11::module_& m) {
         "mate_cuda_inkling_reset_l2_persistence",
         &mate_cuda_inkling_reset_l2_persistence,
         "Reset Inkling persisting L2 cache access policy window on the active CUDA stream");
+
+    m.def(
+        "mate_cuda_inkling_loopquant_svh_clip",
+        &mate_cuda_inkling_loopquant_svh_clip,
+        "LoopQuant LCTC/ILPA per-loop conditioned svh scaling and symmetric activation clipping",
+        py::arg("x"),
+        py::arg("svh_table"),
+        py::arg("loop_pass"),
+        py::arg("clip_thresh_table") = py::none(),
+        py::arg("out") = py::none());
+
+    m.def(
+        "mate_cuda_inkling_loopvq_encode",
+        &mate_cuda_inkling_loopvq_encode,
+        "LoopVQ 0.25-0.50 bpe sub-vector VQ encoder returning packed uint8 codes and FP16 scales",
+        py::arg("x"),
+        py::arg("codebook"),
+        py::arg("codebook_bits") = 8,
+        py::arg("out_codes") = py::none(),
+        py::arg("out_scales") = py::none());
+
+    m.def(
+        "mate_cuda_inkling_loopvq_decode",
+        &mate_cuda_inkling_loopvq_decode,
+        "LoopVQ 0.25-0.50 bpe sub-vector VQ decoder unpacking 4-bit/8-bit codes and FP16 scales",
+        py::arg("codes"),
+        py::arg("scales"),
+        py::arg("codebook"),
+        py::arg("codebook_bits") = 8,
+        py::arg("out_dtype_code") = -1,
+        py::arg("out") = py::none());
 }
 
 }  // namespace mate_inkling
