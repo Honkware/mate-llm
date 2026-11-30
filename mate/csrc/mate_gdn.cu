@@ -6254,8 +6254,8 @@ torch::Tensor mate_cuda_conv1d_ring_verify_rollback(
     c10::optional<torch::Tensor> accept_path_opt,
     int64_t dilation,
     bool apply_silu,
-    c10::optional<torch::Tensor> tape_raw_opt = c10::nullopt,
-    c10::optional<torch::Tensor> tape_len_opt = c10::nullopt) {
+    c10::optional<torch::Tensor> tape_raw_opt,
+    c10::optional<torch::Tensor> tape_len_opt) {
     TORCH_CHECK(x_spec.is_cuda() && ring_state.is_cuda() &&
                 ring_pos_t.is_cuda() && weight.is_cuda(),
                 "conv1d_ring_verify_rollback inputs must be CUDA tensors");

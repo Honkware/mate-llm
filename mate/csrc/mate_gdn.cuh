@@ -201,7 +201,9 @@ torch::Tensor mate_cuda_conv1d_ring_verify_rollback(
     c10::optional<torch::Tensor> accept_len_opt = c10::nullopt,
     c10::optional<torch::Tensor> accept_path_opt = c10::nullopt,
     int64_t dilation = 1,
-    bool apply_silu = true);
+    bool apply_silu = true,
+    c10::optional<torch::Tensor> tape_raw_opt = c10::nullopt,
+    c10::optional<torch::Tensor> tape_len_opt = c10::nullopt);
 
 void mate_cuda_conv1d_ring_commit(
     torch::Tensor x_spec,
