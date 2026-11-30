@@ -6344,6 +6344,7 @@ def _load_model_and_tokenizer(
     checkpoint: str | None = None,
     device: str | None = None,
     dtype: str = "auto",
+    offline: bool = False,
 ) -> tuple[Any, Any]:
     try:
         from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -6352,16 +6353,25 @@ def _load_model_and_tokenizer(
             "transformers is required to load Hugging Face models (install mate-llm[hf])"
         ) from exc
 
+    from .model_resolver import is_offline_mode, normalize_model_spec
+
+    local_candidate = Path(str(model_id_or_path)).expanduser()
+    resolved_id = str(local_candidate) if local_candidate.exists() else normalize_model_spec(model_id_or_path)
+    local_only = is_offline_mode(offline)
+
     target_dev = torch.device(device) if device else torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch_dtype = _resolve_dtype(dtype, target_dev)
     if checkpoint is None and quantize_bits is None:
         from .hf import is_mate_repo, load_quantized_model
 
-        if is_mate_repo(model_id_or_path):
-            return load_quantized_model(model_id_or_path, device=target_dev, dtype=torch_dtype)
+        if is_mate_repo(resolved_id):
+            return load_quantized_model(resolved_id, device=target_dev, dtype=torch_dtype)
 
-    tokenizer = AutoTokenizer.from_pretrained(model_id_or_path)
-    model = AutoModelForCausalLM.from_pretrained(model_id_or_path, dtype=torch_dtype)
+    load_kwargs: dict[str, Any] = {}
+    if local_only:
+        load_kwargs["local_files_only"] = True
+    tokenizer = AutoTokenizer.from_pretrained(resolved_id, **load_kwargs)
+    model = AutoModelForCausalLM.from_pretrained(resolved_id, dtype=torch_dtype, **load_kwargs)
     if checkpoint is not None:
         from ._policy import _set_submodule
         from .linear import TrellisLinear
@@ -6401,6 +6411,7 @@ def serve_model(
     draft_bits: int | None = None,
     batch_spec_threshold: float = 0.0,
     batch_spec_min: int = 1,
+    offline: bool = False,
 ) -> None:
     """Load a Hugging Face model (or MATE checkpoint) and serve OpenAI-compatible HTTP endpoints."""
     model, tokenizer = _load_model_and_tokenizer(
@@ -6409,6 +6420,7 @@ def serve_model(
         checkpoint=checkpoint,
         device=device,
         dtype=dtype,
+        offline=offline,
     )
     engine = MateEngine(
         model=model,

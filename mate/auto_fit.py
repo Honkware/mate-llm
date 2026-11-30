@@ -19,6 +19,8 @@ from typing import Any
 
 
 VALID_WEIGHT_MODES = (
+    "prequantized_mate",
+    "prequantized_native",
     "native_nvfp4",
     "cptc_4b",
     "cptc_3b",
@@ -402,6 +404,14 @@ class ModelInfo:
     dflash_draft_repo: str = ""
     tie_word_embeddings: bool = False
     source_hint: str = ""
+    is_prequantized: bool = False
+    checkpoint_format: str = "bf16"
+    baked_weight_bytes: int | None = None
+    baked_experts_bytes: int = 0
+    baked_engram_bytes: int = 0
+    baked_avg_bpw: float | None = None
+    baked_quant_profile: str = ""
+    canonical_target: str = ""
 
     @property
     def logical_attn_layers(self) -> int:
@@ -454,7 +464,7 @@ def estimate_model_from_hf_config(
     tie_word_embeddings = bool(cfg.get("tie_word_embeddings", config_dict.get("tie_word_embeddings", False)))
 
     loop_cfg = cfg.get("loop_config") if isinstance(cfg.get("loop_config"), dict) else {}
-    num_loops = int(
+    raw_loops = int(
         cfg.get("num_loops")
         or cfg.get("num_passes")
         or cfg.get("num_recurrent_steps")
@@ -462,7 +472,17 @@ def estimate_model_from_hf_config(
         or loop_cfg.get("num_passes")
         or 1
     )
-    num_loops = max(1, num_loops)
+    if (
+        raw_loops > 1
+        and "core_start" in loop_cfg
+        and "core_end" in loop_cfg
+        and num_layers > 0
+    ):
+        core_layers = max(0, int(loop_cfg["core_end"]) - int(loop_cfg["core_start"]))
+        logical_total = (num_layers - core_layers) + core_layers * raw_loops
+        num_loops = max(1, int(round(logical_total / float(num_layers))))
+    else:
+        num_loops = max(1, raw_loops)
 
     # Split full-attention vs GDN/Mamba/linear-attention layers.
     layer_types = cfg.get("layer_types")
@@ -529,6 +549,7 @@ def estimate_model_from_hf_config(
     expert_in_dim = int(
         cfg.get("moe_latent_size")
         or cfg.get("expert_in_dim")
+        or cfg.get("routed_expert_hidden_size")
         or hidden_size
     ) if is_moe else 0
     shared_experts = int(
@@ -540,7 +561,11 @@ def estimate_model_from_hf_config(
 
     first_dense = int(cfg.get("first_k_dense_replace", 0) or 0)
     sparse_step = max(1, int(cfg.get("decoder_sparse_step", 1) or 1))
-    num_moe_layers = max(0, num_layers - first_dense) // sparse_step if is_moe else 0
+    mlp_types = cfg.get("mlp_layer_types")
+    if is_moe and isinstance(mlp_types, (list, tuple)) and mlp_types:
+        num_moe_layers = sum(1 for t in mlp_types if str(t).lower() != "dense")
+    else:
+        num_moe_layers = max(0, num_layers - first_dense) // sparse_step if is_moe else 0
     num_dense_mlp_layers = max(0, num_layers - num_moe_layers)
 
     # Attention + GDN projection parameters.
@@ -581,10 +606,14 @@ def estimate_model_from_hf_config(
 
     engram_params = int(cfg.get("engram_params", 0) or 0)
     if engram_params <= 0:
-        eng_vocab = int(cfg.get("engram_vocab_size") or cfg.get("ple_vocab_size") or 0)
-        eng_dim = int(cfg.get("engram_dim") or cfg.get("ple_dim") or 0)
+        raw_eng_vocab = cfg.get("engram_vocab_size") or cfg.get("ple_vocab_size") or 0
+        eng_vocab = sum(int(x) for x in raw_eng_vocab) if isinstance(raw_eng_vocab, (list, tuple)) else int(raw_eng_vocab)
+        raw_eng_dim = cfg.get("engram_dim") or cfg.get("ple_dim") or cfg.get("engram_n_embed_per_ngram") or 0
+        eng_dim = int(raw_eng_dim[0]) if isinstance(raw_eng_dim, (list, tuple)) and raw_eng_dim else int(raw_eng_dim or 0)
+        eng_layers = cfg.get("engram_layer_ids")
+        eng_mult = len(eng_layers) if isinstance(eng_layers, (list, tuple)) and eng_layers else 1
         if eng_vocab > 0 and eng_dim > 0:
-            engram_params = eng_vocab * eng_dim
+            engram_params = eng_vocab * eng_dim * eng_mult
 
     qcfg = config_dict.get("quantization_config") or cfg.get("quantization_config") or {}
     qstr = json.dumps(qcfg, sort_keys=True).lower() if isinstance(qcfg, dict) and qcfg else ""
@@ -906,9 +935,63 @@ def _build_builtin_catalog() -> dict[str, ModelInfo]:
         source_hint="catalog",
     )
 
+    qwen3_14b = ModelInfo(
+        name="Qwen3-14B",
+        arch_family="dense",
+        model_type="qwen3",
+        num_layers=40,
+        num_attn_layers=40,
+        num_gdn_layers=0,
+        num_loops=1,
+        hidden_size=5120,
+        intermediate_size=17408,
+        num_attention_heads=40,
+        num_kv_heads=8,
+        head_dim=128,
+        vocab_size=151936,
+        max_position_embeddings=40960,
+        dense_params=13_210_000_000,
+        routed_expert_params=0,
+        embed_head_params=1_555_824_640,
+        total_params=14_765_824_640,
+        active_params=14_765_824_640,
+        native_format="bf16",
+        has_native_mtp=False,
+        has_dflash_drafter=False,
+        source_hint="catalog",
+    )
+
+    gemma4_12b = ModelInfo(
+        name="gemma-4-12B-it",
+        arch_family="dense",
+        model_type="gemma4",
+        num_layers=48,
+        num_attn_layers=10,
+        num_gdn_layers=0,
+        num_loops=1,
+        hidden_size=3840,
+        intermediate_size=15360,
+        num_attention_heads=16,
+        num_kv_heads=8,
+        head_dim=256,
+        vocab_size=262144,
+        max_position_embeddings=131072,
+        dense_params=11_180_000_000,
+        routed_expert_params=0,
+        embed_head_params=1_006_632_960,
+        total_params=12_186_632_960,
+        active_params=12_186_632_960,
+        native_format="bf16",
+        has_native_mtp=False,
+        has_dflash_drafter=False,
+        source_hint="catalog",
+    )
+
     return {
         "qwen3-8b": qwen3_8b,
         "qwen3-4b": qwen3_4b,
+        "qwen3-14b": qwen3_14b,
+        "gemma-4-12b-it": gemma4_12b,
         "qwen3.8-27b": qwen38_27b,
         "inkling-2-mini": inkling_2_mini,
         "qwen3.8-flash-next": qwen38_flash_next,
@@ -926,6 +1009,13 @@ _MODEL_ALIASES: dict[str, str] = {
     "qwen3-4b": "qwen3-4b",
     "qwen3:4b": "qwen3-4b",
     "qwen3_4b": "qwen3-4b",
+    "qwen3-14b": "qwen3-14b",
+    "qwen3:14b": "qwen3-14b",
+    "qwen3_14b": "qwen3-14b",
+    "gemma-4-12b-it": "gemma-4-12b-it",
+    "gemma-4-12b": "gemma-4-12b-it",
+    "gemma4-12b": "gemma-4-12b-it",
+    "gemma4:12b": "gemma-4-12b-it",
     "qwen3.8-27b": "qwen3.8-27b",
     "qwen3.8:27b": "qwen3.8-27b",
     "qwen38-27b": "qwen3.8-27b",
@@ -944,6 +1034,8 @@ _MODEL_ALIASES: dict[str, str] = {
     "hy4_flash": "hy4-flash",
     "llama-3.1-8b": "llama-3.1-8b",
     "llama-3.1-8b-instruct": "llama-3.1-8b",
+    "meta-llama-3.1-8b": "llama-3.1-8b",
+    "meta-llama-3.1-8b-instruct": "llama-3.1-8b",
     "llama3.1:8b": "llama-3.1-8b",
 }
 
@@ -957,42 +1049,115 @@ def _normalize_model_key(raw: str) -> str:
     return s.replace("_", "-")
 
 
-def resolve_model_info(model_or_path: ModelInfo | dict[str, Any] | str | Path) -> ModelInfo:
-    """Resolve a ModelInfo from a dict, local config.json/dir, or built-in catalog."""
+def _catalog_lookup(raw_str: str) -> ModelInfo | None:
+    norm = _normalize_model_key(raw_str)
+    canonical = _MODEL_ALIASES.get(norm)
+    if canonical is not None:
+        return MODEL_CATALOG[canonical]
+    stripped = re.sub(r"-(?:instruct|chat|it|bf16)$", "", norm)
+    canonical = _MODEL_ALIASES.get(stripped)
+    if canonical is not None:
+        return MODEL_CATALOG[canonical]
+    return None
+
+
+def _model_info_from_resolved(resolved: Any) -> ModelInfo:
+    from dataclasses import replace
+
+    ckpt = resolved.checkpoint
+    if resolved.source_kind in ("hf_cache", "hf_online"):
+        label = resolved.canonical_target.rsplit("/", 1)[-1]
+    elif resolved.local_path is not None:
+        label = resolved.local_path.name if resolved.local_path.is_dir() else resolved.local_path.parent.name
+        if not label or label in (".", "/"):
+            label = resolved.local_path.name
+    else:
+        label = resolved.canonical_target
+
+    if resolved.config_dict is not None:
+        base = estimate_model_from_hf_config(resolved.config_dict, name=label or resolved.raw_spec)
+    else:
+        est_params = int(ckpt.total_params or 0)
+        if est_params <= 0 and ckpt.total_weight_bytes:
+            bpw = ckpt.avg_bpw or (3.5 if ckpt.is_prequantized else 16.0)
+            est_params = int(round((ckpt.total_weight_bytes * 8.0) / max(1.0, bpw)))
+        est_layers = max(1, ckpt.quantized_layers // 7) if ckpt.quantized_layers >= 7 else max(1, ckpt.quantized_layers or 32)
+        base = ModelInfo(
+            name=label or resolved.raw_spec,
+            arch_family="dense",
+            num_layers=est_layers,
+            num_attn_layers=est_layers,
+            dense_params=est_params,
+            total_params=max(1, est_params),
+            active_params=max(1, est_params),
+            native_format=ckpt.checkpoint_format,
+        )
+
+    return replace(
+        base,
+        is_prequantized=bool(ckpt.is_prequantized),
+        checkpoint_format=str(ckpt.checkpoint_format),
+        baked_weight_bytes=ckpt.total_weight_bytes,
+        baked_experts_bytes=int(ckpt.experts_mate_bytes),
+        baked_engram_bytes=int(ckpt.engram_ngq2_bytes),
+        baked_avg_bpw=ckpt.avg_bpw,
+        baked_quant_profile=str(ckpt.quant_profile),
+        canonical_target=str(resolved.canonical_target),
+        source_hint=str(resolved.source_kind),
+    )
+
+
+def resolve_model_info(
+    model_or_path: ModelInfo | dict[str, Any] | str | Path,
+    *,
+    offline: bool = False,
+) -> ModelInfo:
+    """Resolve a ModelInfo using 4-stage local-first resolution with offline alias fallback."""
     if isinstance(model_or_path, ModelInfo):
         return model_or_path
     if isinstance(model_or_path, dict):
         return estimate_model_from_hf_config(model_or_path)
 
-    raw_str = str(model_or_path).strip()
-    path = Path(raw_str)
-    if path.exists():
-        cfg_file = path / "config.json" if path.is_dir() else path
-        if cfg_file.is_file() and cfg_file.suffix.lower() == ".json":
-            cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
-            label = path.name if path.is_dir() else path.parent.name
-            return estimate_model_from_hf_config(cfg, name=label or raw_str)
-        raise FileNotFoundError(f"no config.json found at {path}")
-
-    norm = _normalize_model_key(raw_str)
-    canonical = _MODEL_ALIASES.get(norm)
-    if canonical is not None:
-        return MODEL_CATALOG[canonical]
-
-    # Try stripping common suffixes like -instruct, -it, -fp8, -nvfp4, -bf16.
-    stripped = re.sub(r"-(?:instruct|chat|it|fp8|nvfp4|mxfp4|bf16|gguf)$", "", norm)
-    canonical = _MODEL_ALIASES.get(stripped)
-    if canonical is not None:
-        return MODEL_CATALOG[canonical]
-
-    # Explicit filesystem path that does not exist should raise immediately.
-    if raw_str.startswith(("/", "./", "../", "~")):
-        raise FileNotFoundError(f"model path does not exist: {raw_str}")
-
-    raise ValueError(
-        f"unknown model {raw_str!r}; pass a local directory containing config.json "
-        f"or one of the catalog models: {', '.join(sorted(MODEL_CATALOG))}"
+    from dataclasses import replace
+    from .model_resolver import (
+        GatedRepoError,
+        ModelNotFoundError,
+        ModelResolutionError,
+        OfflineCacheMissError,
+        SHORT_ALIASES,
+        is_offline_mode,
+        normalize_model_spec,
+        resolve_model_target,
     )
+
+    raw_str = str(model_or_path).strip()
+    norm_spec = normalize_model_spec(raw_str)
+    is_bare_alias = "/" not in norm_spec and not raw_str.startswith(("/", "./", "../", "~"))
+
+    try:
+        resolved = resolve_model_target(raw_str, offline=offline)
+        return _model_info_from_resolved(resolved)
+    except (FileNotFoundError, GatedRepoError):
+        raise
+    except OfflineCacheMissError:
+        if is_bare_alias:
+            cat = _catalog_lookup(raw_str)
+            if cat is not None:
+                alias_repo = SHORT_ALIASES.get(norm_spec.lower().replace("_", "-")) or norm_spec
+                return replace(cat, canonical_target=alias_repo, source_hint="catalog_fallback")
+        raise
+    except (ModelNotFoundError, ModelResolutionError):
+        # Never mask a pre-quantized MATE repo with a BF16 catalog entry.
+        if not is_offline_mode(offline) and "-mate" not in raw_str.lower():
+            cat = _catalog_lookup(raw_str)
+            if cat is not None:
+                canonical = (
+                    norm_spec
+                    if "/" in norm_spec
+                    else (SHORT_ALIASES.get(norm_spec.lower().replace("_", "-")) or norm_spec)
+                )
+                return replace(cat, canonical_target=canonical, source_hint="catalog_fallback")
+        raise
 
 
 def estimate_kv_bytes_per_token(model: ModelInfo, kv_mode: str) -> float:
@@ -1024,6 +1189,49 @@ def estimate_weight_bytes(model: ModelInfo, weight_mode: str) -> dict[str, int]:
     """Break down compressed weight bytes by component for a given weight mode."""
     if weight_mode not in VALID_WEIGHT_MODES:
         raise ValueError(f"unsupported weight_mode {weight_mode!r}")
+
+    if weight_mode in ("prequantized_mate", "prequantized_native"):
+        if model.baked_weight_bytes is not None and model.baked_weight_bytes > 0:
+            total_bytes = int(model.baked_weight_bytes)
+            engram_bytes = int(model.baked_engram_bytes)
+            routed_bytes = int(model.baked_experts_bytes)
+            if routed_bytes == 0 and model.is_moe and model.total_params > 0 and model.routed_expert_params > 0:
+                routed_share = model.routed_expert_params / float(model.total_params)
+                routed_bytes = int(round((total_bytes - engram_bytes) * routed_share))
+            resident_backbone_bytes = max(0, total_bytes - routed_bytes - engram_bytes)
+            return {
+                "dense_bytes": resident_backbone_bytes,
+                "routed_bytes": routed_bytes,
+                "head_bytes": 0,
+                "embed_bytes": 0,
+                "drafter_bytes": 0,
+                "engram_bytes": engram_bytes,
+                "resident_backbone_bytes": resident_backbone_bytes,
+                "total_bytes": total_bytes,
+            }
+        default_bpw = model.baked_avg_bpw or (
+            4.15
+            if weight_mode == "prequantized_mate"
+            else (8.25 if model.checkpoint_format == "native_fp8" else 4.50)
+        )
+        total_bytes = int(round(max(1, model.total_params) * (default_bpw / 8.0)))
+        routed_bytes = (
+            int(round(model.routed_expert_params * (default_bpw / 8.0)))
+            if model.is_moe and model.routed_expert_params > 0
+            else 0
+        )
+        engram_bytes = int(round(model.engram_params * (_NGQ2_ENGRAM_BPW / 8.0))) if model.engram_params > 0 else 0
+        resident_backbone_bytes = max(0, total_bytes - routed_bytes - engram_bytes)
+        return {
+            "dense_bytes": resident_backbone_bytes,
+            "routed_bytes": routed_bytes,
+            "head_bytes": 0,
+            "embed_bytes": 0,
+            "drafter_bytes": 0,
+            "engram_bytes": engram_bytes,
+            "resident_backbone_bytes": resident_backbone_bytes,
+            "total_bytes": total_bytes,
+        }
 
     embed_params = model.embed_head_params if model.tie_word_embeddings else (model.embed_head_params // 2)
     head_params = 0 if model.tie_word_embeddings else (model.embed_head_params - embed_params)
@@ -1103,6 +1311,8 @@ def _estimate_activations_gb(model: ModelInfo, *, has_cuda: bool, batch_size: in
 
 
 def _select_quant_profile(model: ModelInfo, weight_mode: str) -> str:
+    if model.is_prequantized:
+        return model.baked_quant_profile or weight_mode
     low = model.name.lower()
     if "inkling" in low or model.arch_family == "inkling_loop_moe":
         if weight_mode == "native_nvfp4":
@@ -1168,6 +1378,8 @@ class FitPlan:
     draft_model: str | None
     hardware: HardwareInfo
     notes: tuple[str, ...] = ()
+    is_prequantized: bool = False
+    canonical_target: str = ""
 
     def budget_dict(self) -> dict[str, Any]:
         return {
@@ -1180,7 +1392,11 @@ class FitPlan:
 
     def to_cli_flags(self) -> dict[str, Any]:
         quantize_bits: int | None
-        if self.weight_mode == "native_nvfp4":
+        if self.is_prequantized or self.weight_mode in (
+            "native_nvfp4",
+            "prequantized_mate",
+            "prequantized_native",
+        ):
             quantize_bits = None
         elif self.weight_mode == "cptc_4b":
             quantize_bits = 4
@@ -1217,12 +1433,15 @@ class FitPlan:
             "spec_mode": self.spec_mode,
             "offload_tier": self.offload_tier,
             "quant_profile": self.quant_profile,
+            "is_prequantized": self.is_prequantized,
         }
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "model_name": self.model_name,
+            "canonical_target": self.canonical_target or self.model_name,
             "arch_family": self.arch_family,
+            "is_prequantized": self.is_prequantized,
             "weight_mode": self.weight_mode,
             "kv_mode": self.kv_mode,
             "max_ctx": self.max_ctx,
@@ -1237,7 +1456,7 @@ class FitPlan:
                 "weights_gb": round(self.weights_gb, 3),
                 "total_weight_gb": round(self.total_weight_gb, 3),
                 "kv_cache_gb": round(self.kv_cache_gb, 3),
-                "gdn_state_gb": round(self.gdn_state_gb, 3),
+                "gdn_state_gb": round(self.gdn_state_gb, 4),
                 "activations_gb": round(self.activations_gb, 3),
                 "free_margin_gb": round(self.free_margin_gb, 3),
                 "offload_tier": self.offload_tier,
@@ -1328,15 +1547,22 @@ def _compute_max_fitting_ctx(
     return min(max(512, snapped), model.max_position_embeddings)
 
 
+def _resolved_avg_bpw(model: ModelInfo, total_bytes: int) -> float:
+    if model.is_prequantized and model.baked_avg_bpw is not None and model.baked_avg_bpw > 0.0:
+        return float(model.baked_avg_bpw)
+    return (total_bytes * 8.0) / max(1, model.total_params)
+
+
 def plan_model_fit(
     model_info: ModelInfo | dict[str, Any] | str | Path,
     hw_info: HardwareInfo | None = None,
     *,
     target_ctx: int = 8192,
     prefer_quality: bool = False,
+    offline: bool = False,
 ) -> FitPlan:
     """Select an OOM-safe weight mode, KV mode, context ceiling, and backend."""
-    model = resolve_model_info(model_info)
+    model = resolve_model_info(model_info, offline=offline)
     hw = hw_info if hw_info is not None else detect_hardware()
     req_ctx = max(256, min(int(target_ctx), model.max_position_embeddings))
 
@@ -1347,6 +1573,14 @@ def plan_model_fit(
     activations_gb = _estimate_activations_gb(model, has_cuda=hw.has_cuda)
     gdn_state_gb = estimate_gdn_state_bytes(model, fp8_state=hw.has_cuda) / _GIB
 
+    preq_mode = (
+        "prequantized_mate"
+        if model.checkpoint_format.startswith("mate")
+        else "prequantized_native"
+    )
+    if model.is_prequantized:
+        notes.append(f"pre-quantized checkpoint ({model.checkpoint_format}); weights loaded as-is")
+
     if not hw.has_cuda:
         return _plan_cpu_fit(
             model,
@@ -1356,6 +1590,7 @@ def plan_model_fit(
             activations_gb=activations_gb,
             gdn_state_gb=gdn_state_gb,
             notes=notes,
+            preq_mode=preq_mode,
         )
 
     avail_vram = hw.effective_vram_gb
@@ -1365,9 +1600,12 @@ def plan_model_fit(
     kv_candidates = ("fp16", "r4kv_4b", "r4kv_2b") if prefer_quality else ("r4kv_4b", "r4kv_2b")
 
     weight_candidates: list[str] = []
-    if hw.supports_native_nvfp4 and model.native_format in ("nvfp4", "nvfp4_mxfp8", "mxfp4"):
-        weight_candidates.append("native_nvfp4")
-    weight_candidates.extend(["cptc_4b", "cptc_3b", "cptc_2b"])
+    if model.is_prequantized:
+        weight_candidates.append(preq_mode)
+    else:
+        if hw.supports_native_nvfp4 and model.native_format in ("nvfp4", "nvfp4_mxfp8", "mxfp4"):
+            weight_candidates.append("native_nvfp4")
+        weight_candidates.extend(["cptc_4b", "cptc_3b", "cptc_2b"])
 
     # Phase 1: Try fully VRAM-resident modes at full target_ctx.
     for w_mode in weight_candidates:
@@ -1379,7 +1617,7 @@ def plan_model_fit(
             used_gb = w_gb + kv_gb + activations_gb
             margin_gb = avail_vram - used_gb
             if margin_gb >= min_margin_gb:
-                avg_bpw = (w_parts["total_bytes"] * 8.0) / max(1, model.total_params)
+                avg_bpw = _resolved_avg_bpw(model, w_parts["total_bytes"])
                 spec_mode, draft_repo = _select_spec_mode(
                     model,
                     backend="fast",
@@ -1410,6 +1648,8 @@ def plan_model_fit(
                     draft_model=draft_repo,
                     hardware=hw,
                     notes=tuple(notes),
+                    is_prequantized=model.is_prequantized,
+                    canonical_target=model.canonical_target,
                 )
 
     # Phase 2: Try fully VRAM-resident mode with reduced max_ctx if weights themselves fit.
@@ -1430,7 +1670,7 @@ def plan_model_fit(
             if fitted_ctx >= 1024:
                 kv_gb = (kv_bpt * fitted_ctx) / _GIB + gdn_state_gb
                 margin_gb = max(0.0, avail_vram - (w_gb + kv_gb + activations_gb))
-                avg_bpw = (w_parts["total_bytes"] * 8.0) / max(1, model.total_params)
+                avg_bpw = _resolved_avg_bpw(model, w_parts["total_bytes"])
                 notes.append(f"reduced max_ctx to {fitted_ctx} to keep weights resident in VRAM")
                 spec_mode, draft_repo = _select_spec_mode(
                     model,
@@ -1462,10 +1702,12 @@ def plan_model_fit(
                     draft_model=draft_repo,
                     hardware=hw,
                     notes=tuple(notes),
+                    is_prequantized=model.is_prequantized,
+                    canonical_target=model.canonical_target,
                 )
 
     # Phase 3: 3-tier offload (Tier-1 VRAM hot pool + Tier-2 pinned RAM + Tier-3 NVMe).
-    w_mode = "cptc_offload_3tier"
+    w_mode = preq_mode if model.is_prequantized else "cptc_offload_3tier"
     w_parts = estimate_weight_bytes(model, w_mode)
     total_w_gb = w_parts["total_bytes"] / _GIB
     resident_base_gb = w_parts["resident_backbone_bytes"] / _GIB
@@ -1522,11 +1764,11 @@ def plan_model_fit(
         )
 
     free_margin_gb = max(0.0, avail_vram - (vram_weights_gb + kv_gb + activations_gb))
-    avg_bpw = (w_parts["total_bytes"] * 8.0) / max(1, model.total_params)
+    avg_bpw = _resolved_avg_bpw(model, w_parts["total_bytes"])
     spec_mode, draft_repo = _select_spec_mode(
         model,
         backend="fast",
-        weight_mode=w_mode,
+        weight_mode="cptc_offload_3tier" if not model.is_prequantized else w_mode,
         free_margin_gb=free_margin_gb,
     )
 
@@ -1554,6 +1796,8 @@ def plan_model_fit(
         draft_model=draft_repo,
         hardware=hw,
         notes=tuple(notes),
+        is_prequantized=model.is_prequantized,
+        canonical_target=model.canonical_target,
     )
 
 
@@ -1566,6 +1810,7 @@ def _plan_cpu_fit(
     activations_gb: float,
     gdn_state_gb: float,
     notes: list[str],
+    preq_mode: str = "prequantized_mate",
 ) -> FitPlan:
     avail_ram = hw.ram_avail_gb
     min_margin_gb = round(max(1.0, min(4.0, avail_ram * 0.10)), 3)
@@ -1578,7 +1823,8 @@ def _plan_cpu_fit(
     else:
         notes.append(f"Mojo CPU path ({hw.cpu_isa}, {hw.cpu_cores} cores)")
 
-    for w_mode in ("cptc_4b", "cptc_3b", "cptc_2b"):
+    weight_modes = (preq_mode,) if model.is_prequantized else ("cptc_4b", "cptc_3b", "cptc_2b")
+    for w_mode in weight_modes:
         w_parts = estimate_weight_bytes(model, w_mode)
         w_gb = w_parts["total_bytes"] / _GIB
         for kv_mode in kv_candidates:
@@ -1586,7 +1832,7 @@ def _plan_cpu_fit(
             kv_gb = (kv_bpt * req_ctx) / _GIB + gdn_state_gb
             margin_gb = avail_ram - (w_gb + kv_gb + activations_gb)
             if margin_gb >= min_margin_gb:
-                avg_bpw = (w_parts["total_bytes"] * 8.0) / max(1, model.total_params)
+                avg_bpw = _resolved_avg_bpw(model, w_parts["total_bytes"])
                 spec_mode, draft_repo = _select_spec_mode(
                     model,
                     backend="cpu_mojo",
@@ -1617,10 +1863,12 @@ def _plan_cpu_fit(
                     draft_model=draft_repo,
                     hardware=hw,
                     notes=tuple(notes),
+                    is_prequantized=model.is_prequantized,
+                    canonical_target=model.canonical_target,
                 )
 
     # Host RAM cannot hold full model: spill cold experts/layers to NVMe mmap.
-    w_mode = "cptc_offload_3tier"
+    w_mode = preq_mode if model.is_prequantized else "cptc_offload_3tier"
     w_parts = estimate_weight_bytes(model, w_mode)
     total_w_gb = w_parts["total_bytes"] / _GIB
     kv_mode = "r4kv_4b"
@@ -1636,7 +1884,7 @@ def _plan_cpu_fit(
     in_ram_gb = min(total_w_gb, ram_weight_budget)
     nvme_offload_gb = max(0.0, total_w_gb - in_ram_gb)
     free_margin_gb = max(0.0, avail_ram - (in_ram_gb + kv_gb + activations_gb))
-    avg_bpw = (w_parts["total_bytes"] * 8.0) / max(1, model.total_params)
+    avg_bpw = _resolved_avg_bpw(model, w_parts["total_bytes"])
     notes.append("streaming cold weights from NVMe experts.mate mmap")
 
     return FitPlan(
@@ -1663,6 +1911,8 @@ def _plan_cpu_fit(
         draft_model=None,
         hardware=hw,
         notes=tuple(notes),
+        is_prequantized=model.is_prequantized,
+        canonical_target=model.canonical_target,
     )
 
 

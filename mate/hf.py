@@ -1808,13 +1808,17 @@ def is_mate_repo(
     checkpoint_file: str = "model.mate.safetensors",
 ) -> bool:
     """Return True if repo_or_dir is a local directory or HF Hub repo holding a MATE checkpoint."""
-    local = Path(repo_or_dir)
+    from .model_resolver import is_offline_mode, normalize_model_spec
+
+    local = Path(repo_or_dir).expanduser()
     if local.is_dir():
+        if (local / "mate_index.json").is_file():
+            return True
         return _find_mate_checkpoint_in_dir(local, checkpoint_file=checkpoint_file) is not None
     if local.exists():
-        return False
+        return local.name.endswith(".mate.safetensors")
 
-    repo_id = str(repo_or_dir)
+    repo_id = normalize_model_spec(str(repo_or_dir))
     if "/" not in repo_id:
         return False
     try:
@@ -1826,17 +1830,26 @@ def is_mate_repo(
         cached = Path(
             snapshot_download(
                 repo_id=repo_id,
-                allow_patterns=[checkpoint_file, "*.mate.safetensors"],
+                allow_patterns=[checkpoint_file, "*.mate.safetensors", "mate_index.json"],
                 local_files_only=True,
             )
         )
+        if (cached / "mate_index.json").is_file():
+            return True
         if _find_mate_checkpoint_in_dir(cached, checkpoint_file=checkpoint_file) is not None:
             return True
     except Exception:
         pass
 
+    if is_offline_mode():
+        return False
+
     try:
-        return bool(HfApi().file_exists(repo_id=repo_id, filename=checkpoint_file, repo_type="model"))
+        api = HfApi()
+        return bool(
+            api.file_exists(repo_id=repo_id, filename=checkpoint_file, repo_type="model")
+            or api.file_exists(repo_id=repo_id, filename="mate_index.json", repo_type="model")
+        )
     except Exception:
         return False
 
