@@ -1150,6 +1150,29 @@ def quantize_model(
                 max_idx = idx_l
         total_layers = (max_idx + 1) if max_idx >= 0 else None
 
+        plan_h_out_diags: dict[str, torch.Tensor] = {}
+        if h_out_diags:
+            layer_means: list[float] = []
+            for hg in h_out_diags.values():
+                if hg.ndim >= 2:
+                    m = float(hg.diagonal().float().clamp(min=0.0).mean().item())
+                else:
+                    m = float(hg.reshape(-1).float().clamp(min=0.0).mean().item())
+                if m > 0.0:
+                    layer_means.append(m)
+            if layer_means:
+                layer_means.sort()
+                med_mean = layer_means[len(layer_means) // 2]
+                for name_k, hg in h_out_diags.items():
+                    hg_1d = hg.diagonal() if hg.ndim >= 2 else hg.reshape(-1)
+                    hg_pos = hg_1d.float().clamp(min=0.0)
+                    m = float(hg_pos.mean().item())
+                    if m > 0.0 and med_mean > 0.0:
+                        damped_mean = max(0.4, min(3.0, (m / med_mean) ** 0.35))
+                        plan_h_out_diags[name_k] = hg_pos * (damped_mean / m)
+                    else:
+                        plan_h_out_diags[name_k] = hg_pos
+
         specs: list[LayerSpec] = []
         for name, role in targets:
             if role == "shared_expert" and pol.shared_expert_bits >= 8:
@@ -1167,7 +1190,7 @@ def quantize_model(
                 role=role,
                 hessian_diag=h_diag,
                 total_layers=total_layers,
-                h_out_diag=h_out_diags.get(name),
+                h_out_diag=plan_h_out_diags.get(name),
             )
             specs.append(
                 LayerSpec(
@@ -1179,6 +1202,7 @@ def quantize_model(
                 )
             )
         del group_diags
+        del plan_h_out_diags
         seq_hess_diags = None
         cand_bits = tuple(range(max(2, int(min_bits)), max(int(min_bits), int(max_bits)) + 1))
         plan = allocate_mixed_precision(
