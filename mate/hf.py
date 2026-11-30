@@ -271,15 +271,12 @@ def _collect_output_grad_cov(
     grad_counts: dict[str, int] = {}
     handles: list[Any] = []
 
-    def make_bwd_hook(name: str):
-        def _hook(_mod: nn.Module, _grad_in: Any, grad_out: tuple[Any, ...]) -> None:
-            if not grad_out or not isinstance(grad_out[0], torch.Tensor):
+    def make_tensor_hook(name: str):
+        def _hook(grad_out: torch.Tensor) -> None:
+            if not isinstance(grad_out, torch.Tensor) or grad_out.ndim < 2:
                 return
-            g = grad_out[0].detach()
-            if g.ndim < 2:
-                return
-            g2d = g.reshape(-1, g.shape[-1]).to(dtype=torch.float32)
-            sq = (g2d * g2d).sum(dim=0)
+            g2d = grad_out.detach().reshape(-1, grad_out.shape[-1]).to(dtype=torch.float32)
+            sq = (g2d * g2d).sum(dim=0).cpu()
             if name not in grad_sums:
                 grad_sums[name] = sq
                 grad_counts[name] = int(g2d.shape[0])
@@ -289,27 +286,61 @@ def _collect_output_grad_cov(
 
         return _hook
 
+    def make_fwd_hook(name: str):
+        bwd_fn = make_tensor_hook(name)
+
+        def _fwd(_mod: nn.Module, _inp: Any, out: Any) -> Any:
+            if isinstance(out, torch.Tensor) and out.is_floating_point():
+                if not out.requires_grad:
+                    out = out.requires_grad_(True)
+                out.register_hook(bwd_fn)
+                return out
+            return out
+
+        return _fwd
+
+    def _embed_fwd_hook(_mod: nn.Module, _inp: Any, out: Any) -> Any:
+        if isinstance(out, torch.Tensor) and out.is_floating_point() and not out.requires_grad:
+            return out.requires_grad_(True)
+        return out
+
     saved_req_grad: list[tuple[nn.Parameter, bool]] = []
     for p in model.parameters():
         saved_req_grad.append((p, p.requires_grad))
         p.requires_grad_(False)
 
-    # Enable grad on first target weight or input embeddings so autograd builds the graph.
     for name, mod in model.named_modules():
-        if name in target_names and isinstance(mod, nn.Linear):
-            mod.weight.requires_grad_(True)
-            handles.append(mod.register_full_backward_hook(make_bwd_hook(name)))
+        if isinstance(mod, nn.Embedding):
+            handles.append(mod.register_forward_hook(_embed_fwd_hook))
+        elif name in target_names and isinstance(mod, nn.Linear):
+            handles.append(mod.register_forward_hook(make_fwd_hook(name)))
 
     model_dev = next(model.parameters()).device if any(True for _ in model.parameters()) else torch.device("cpu")
     was_training = model.training
+    was_gc = bool(getattr(model, "is_gradient_checkpointing", False))
+    enabled_gc = False
+    if not was_gc and hasattr(model, "gradient_checkpointing_enable"):
+        try:
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            enabled_gc = True
+        except Exception:
+            try:
+                model.gradient_checkpointing_enable()
+                enabled_gc = True
+            except Exception:
+                pass
     model.eval()
     try:
         for batch in calibration_batches:
-            model.zero_grad(set_to_none=True)
             b_dev = _move_nested(batch, model_dev)
             if isinstance(b_dev, dict):
                 input_ids = b_dev.get("input_ids")
-                out = model(**b_dev)
+                kw = dict(b_dev)
+                kw.setdefault("use_cache", False)
+                try:
+                    out = model(**kw)
+                except TypeError:
+                    out = model(**b_dev)
             else:
                 input_ids = b_dev if isinstance(b_dev, torch.Tensor) else None
                 out = model(b_dev)
@@ -325,7 +356,11 @@ def _collect_output_grad_cov(
             loss.backward()
             del out, logits, loss
     finally:
-        model.zero_grad(set_to_none=True)
+        if enabled_gc and hasattr(model, "gradient_checkpointing_disable"):
+            try:
+                model.gradient_checkpointing_disable()
+            except Exception:
+                pass
         for h in handles:
             h.remove()
         for p, rg in saved_req_grad:
@@ -366,16 +401,13 @@ def collect_yaqa_kl_hessians(
     gen_cpu = torch.Generator(device="cpu")
     gen_cpu.manual_seed(int(seed))
 
-    def make_bwd_hook(name: str):
-        def _hook(_mod: nn.Module, _grad_in: Any, grad_out: tuple[Any, ...]) -> None:
-            if not grad_out or not isinstance(grad_out[0], torch.Tensor):
+    def make_tensor_hook(name: str):
+        def _hook(grad_out: torch.Tensor) -> None:
+            if not isinstance(grad_out, torch.Tensor) or grad_out.ndim < 2:
                 return
-            g = grad_out[0].detach()
-            if g.ndim < 2:
-                return
-            g2d = g.reshape(-1, g.shape[-1]).to(dtype=torch.float32)
+            g2d = grad_out.detach().reshape(-1, grad_out.shape[-1]).to(dtype=torch.float32)
             n_tok, out_dim = int(g2d.shape[0]), int(g2d.shape[1])
-            sq = (g2d * g2d).sum(dim=0)
+            sq = (g2d * g2d).sum(dim=0).cpu()
             if name not in diag_sums:
                 diag_sums[name] = sq
                 counts[name] = n_tok
@@ -393,7 +425,7 @@ def collect_yaqa_kl_hessians(
                     .sub_(1.0)
                     .mul_(1.0 / math.sqrt(float(r)))
                 )
-                proj = g2d.T @ r_mat  # [out_dim, r]
+                proj = (g2d.T @ r_mat).cpu()  # [out_dim, r]
                 if name not in lr_sums:
                     lr_sums[name] = proj
                 else:
@@ -410,7 +442,7 @@ def collect_yaqa_kl_hessians(
                 else:
                     g_pad = g2d
                 g_blk = g_pad.view(n_tok, n_blk, b)
-                blk_gram = torch.einsum("nbi,nbj->bij", g_blk, g_blk)
+                blk_gram = torch.einsum("nbi,nbj->bij", g_blk, g_blk).cpu()
                 if name not in block_sums:
                     block_sums[name] = blk_gram
                 else:
@@ -418,27 +450,62 @@ def collect_yaqa_kl_hessians(
 
         return _hook
 
+    def make_fwd_hook(name: str):
+        bwd_fn = make_tensor_hook(name)
+
+        def _fwd(_mod: nn.Module, _inp: Any, out: Any) -> Any:
+            if isinstance(out, torch.Tensor) and out.is_floating_point():
+                if not out.requires_grad:
+                    out = out.requires_grad_(True)
+                out.register_hook(bwd_fn)
+                return out
+            return out
+
+        return _fwd
+
+    def _embed_fwd_hook(_mod: nn.Module, _inp: Any, out: Any) -> Any:
+        if isinstance(out, torch.Tensor) and out.is_floating_point() and not out.requires_grad:
+            return out.requires_grad_(True)
+        return out
+
     saved_req_grad: list[tuple[nn.Parameter, bool]] = []
     for p in model.parameters():
         saved_req_grad.append((p, p.requires_grad))
         p.requires_grad_(False)
 
     for name, mod in model.named_modules():
-        if name in target_names and isinstance(mod, nn.Linear):
-            mod.weight.requires_grad_(True)
-            handles.append(mod.register_full_backward_hook(make_bwd_hook(name)))
+        if isinstance(mod, nn.Embedding):
+            handles.append(mod.register_forward_hook(_embed_fwd_hook))
+        elif name in target_names and isinstance(mod, nn.Linear):
+            handles.append(mod.register_forward_hook(make_fwd_hook(name)))
 
     model_dev = next(model.parameters()).device if any(True for _ in model.parameters()) else torch.device("cpu")
     was_training = model.training
+    was_gc = bool(getattr(model, "is_gradient_checkpointing", False))
+    enabled_gc = False
+    if not was_gc and hasattr(model, "gradient_checkpointing_enable"):
+        try:
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            enabled_gc = True
+        except Exception:
+            try:
+                model.gradient_checkpointing_enable()
+                enabled_gc = True
+            except Exception:
+                pass
     model.eval()
     probes = max(1, int(n_probes))
     try:
         for batch in calibration_batches:
             b_dev = _move_nested(batch, model_dev)
             for _ in range(probes):
-                model.zero_grad(set_to_none=True)
                 if isinstance(b_dev, dict):
-                    out = model(**b_dev)
+                    kw = dict(b_dev)
+                    kw.setdefault("use_cache", False)
+                    try:
+                        out = model(**kw)
+                    except TypeError:
+                        out = model(**b_dev)
                 else:
                     out = model(b_dev)
                 logits = out.logits if hasattr(out, "logits") else (out[0] if isinstance(out, tuple) else out)
@@ -463,7 +530,11 @@ def collect_yaqa_kl_hessians(
                 loss.backward()
                 del out, logits, logits2d, probe_logits, probs, z, v, g_kl, loss
     finally:
-        model.zero_grad(set_to_none=True)
+        if enabled_gc and hasattr(model, "gradient_checkpointing_disable"):
+            try:
+                model.gradient_checkpointing_disable()
+            except Exception:
+                pass
         for h in handles:
             h.remove()
         for p, rg in saved_req_grad:
