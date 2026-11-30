@@ -105,6 +105,334 @@ from .static_kv import StaticE8KVCache, StaticFP16KVCache, StaticR4KVCache
 _CAPTURE_M_WIDTHS: tuple[int, ...] = (1, 2, 4, 6, 8)
 _INKLING_DEFAULT_QK_L2_CLIP: float = 22.627416997969522
 
+GDN_STATE_DUAL_FP8_FP32: int = 3
+GDN_STATE_DAMP: int = 4
+GDN_STATE_LEAPQUANT: int = 5
+
+
+def gdn_conv1d_tree_corrx0_ref(
+    x_spec: torch.Tensor,
+    ring_state: torch.Tensor,
+    ring_pos: torch.Tensor | int,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    parent_idx: torch.Tensor | Sequence[int] | None = None,
+    *,
+    tape_raw: torch.Tensor | None = None,
+    tape_len: int | torch.Tensor = 0,
+    dilation: int = 1,
+    apply_silu: bool = True,
+) -> torch.Tensor:
+    """Exact CPU/GPU reference for dilated causal conv1d over chains/trees with corrx0.
+
+    When ``tape_raw`` (``[B, W, C]``) and ``tape_len > 0`` are provided, any convolution tap
+    that walks ``steps_past_root`` positions before the tree root (or token 0 in chain mode)
+    reads ``tape_raw[b, tape_len - steps_past_root, c]`` for ``steps_past_root <= tape_len``
+    before falling back to ``ring_state`` at ``tau = t0 - (steps_past_root - tape_len)``.
+    Matches ``conv1d_ring_verify_kernel`` in ``mate/csrc/mate_gdn.cu``.
+    """
+    if x_spec.ndim != 3:
+        raise ValueError(f"x_spec must be [B, M, C], got {tuple(x_spec.shape)}")
+    bsz, m_tok, channels = x_spec.shape
+    ring_len = int(ring_state.shape[2])
+    w_2d = weight.reshape(channels, -1).to(torch.float32)
+    kernel_size = int(w_2d.shape[1])
+    dil = int(dilation)
+    if dil < 1 or kernel_size < 1:
+        raise ValueError(f"invalid dilation={dil} or kernel_size={kernel_size}")
+
+    if isinstance(ring_pos, torch.Tensor):
+        pos_list = [int(ring_pos.reshape(-1)[b if ring_pos.numel() > 1 else 0].item()) for b in range(bsz)]
+    else:
+        pos_list = [int(ring_pos)] * bsz
+
+    if isinstance(tape_len, torch.Tensor):
+        tlen_list = [
+            max(0, int(tape_len.reshape(-1)[b if tape_len.numel() > 1 else 0].item()))
+            for b in range(bsz)
+        ]
+    else:
+        tlen_list = [max(0, int(tape_len))] * bsz
+
+    if tape_raw is not None:
+        tape_f = tape_raw.to(torch.float32)
+        tape_cap = int(tape_f.shape[1])
+        tlen_list = [min(tl, tape_cap) for tl in tlen_list]
+    else:
+        tape_f = None
+        tlen_list = [0] * bsz
+
+    parents: list[int] | None = None
+    if parent_idx is not None:
+        if isinstance(parent_idx, torch.Tensor):
+            parents = [int(v) for v in parent_idx.reshape(-1)[:m_tok].tolist()]
+        else:
+            parents = [int(v) for v in list(parent_idx)[:m_tok]]
+
+    x_f = x_spec.to(torch.float32)
+    rs_f = ring_state.to(torch.float32)
+    b_f = bias.reshape(channels).to(torch.float32) if bias is not None else None
+    out = torch.zeros((bsz, m_tok, channels), dtype=torch.float32, device=x_spec.device)
+
+    for b in range(bsz):
+        t0 = pos_list[b]
+        tl = tlen_list[b]
+        for m in range(m_tok):
+            acc = b_f.clone() if b_f is not None else torch.zeros((channels,), dtype=torch.float32, device=x_spec.device)
+            if parents is None:
+                for k in range(kernel_size):
+                    delta = (kernel_size - 1 - k) * dil
+                    if delta <= m:
+                        xv = x_f[b, m - delta]
+                    else:
+                        steps_past_root = delta - m
+                        if tape_f is not None and tl > 0 and steps_past_root <= tl:
+                            xv = tape_f[b, tl - steps_past_root]
+                        else:
+                            tau = t0 - (steps_past_root - tl)
+                            if tau >= 0:
+                                xv = rs_f[b, :, tau % ring_len]
+                            else:
+                                xv = torch.zeros((channels,), dtype=torch.float32, device=x_spec.device)
+                    acc = acc + xv * w_2d[:, k]
+            else:
+                cur = m
+                steps_past_root = 0
+                for k in range(kernel_size - 1, -1, -1):
+                    if cur >= 0:
+                        xv = x_f[b, cur]
+                    elif tape_f is not None and tl > 0 and steps_past_root <= tl:
+                        xv = tape_f[b, tl - steps_past_root]
+                    else:
+                        tau = t0 - (steps_past_root - tl)
+                        if tau >= 0:
+                            xv = rs_f[b, :, tau % ring_len]
+                        else:
+                            xv = torch.zeros((channels,), dtype=torch.float32, device=x_spec.device)
+                    acc = acc + xv * w_2d[:, k]
+                    if k > 0:
+                        for _ in range(dil):
+                            if cur >= 0:
+                                cur = parents[cur]
+                                if cur < 0:
+                                    steps_past_root = 1
+                            else:
+                                steps_past_root += 1
+            if apply_silu:
+                acc = F.silu(acc)
+            out[b, m] = acc
+
+    return out.to(x_spec.dtype)
+
+
+def gdn_damp_compress_state(
+    state_fp32: torch.Tensor,
+    *,
+    high_row_ratio: float = 0.25,
+) -> dict[str, Any]:
+    """DAMP mixed-precision dynamic GDN state compression (~9.9-10.0 bpe at 25% BF16 / 75% FP8).
+
+    Selects the top ``high_row_ratio`` highest-energy rows per head for BF16 storage and
+    quantizes the remaining rows to H2-FP8 E4M3 with per-row scales.
+    """
+    if not (0.0 <= float(high_row_ratio) <= 1.0):
+        raise ValueError(f"high_row_ratio must be in [0, 1], got {high_row_ratio}")
+    st = state_fp32.detach().to(torch.float32)
+    orig_shape = tuple(st.shape)
+    d_v = int(st.shape[-1])
+    rows_2d = st.reshape(-1, d_v)
+    num_rows = int(rows_2d.shape[0])
+    n_high = int(round(num_rows * float(high_row_ratio)))
+    n_high = max(0, min(num_rows, n_high))
+
+    row_energy = torch.mean(rows_2d * rows_2d, dim=-1)
+    high_mask = torch.zeros((num_rows,), dtype=torch.bool, device=st.device)
+    if n_high > 0:
+        top_idx = torch.topk(row_energy, k=n_high, largest=True).indices
+        high_mask[top_idx] = True
+
+    high_bf16 = rows_2d[high_mask].to(torch.bfloat16) if n_high > 0 else torch.empty((0, d_v), dtype=torch.bfloat16, device=st.device)
+    low_rows = rows_2d[~high_mask]
+    if low_rows.numel() > 0:
+        low_fp8, low_scales = gdn_state_to_h2_fp8(low_rows.unsqueeze(0).unsqueeze(0))
+        low_fp8 = low_fp8.squeeze(0).squeeze(0)
+        low_scales = low_scales.squeeze(0).squeeze(0)
+    else:
+        low_fp8 = torch.empty((0, d_v), dtype=torch.uint8, device=st.device)
+        low_scales = torch.empty((0,), dtype=torch.float32, device=st.device)
+
+    eff_bits = (16.0 * n_high + 8.0 * (num_rows - n_high)) / float(max(1, num_rows))
+    return {
+        "orig_shape": orig_shape,
+        "high_mask": high_mask,
+        "high_bf16": high_bf16,
+        "low_fp8": low_fp8,
+        "low_scales": low_scales,
+        "effective_bpe": float(eff_bits),
+    }
+
+
+def gdn_damp_decompress_state(payload: dict[str, Any]) -> torch.Tensor:
+    """Reconstruct FP32 GDN state from :func:`gdn_damp_compress_state` payload."""
+    orig_shape = payload["orig_shape"]
+    high_mask: torch.Tensor = payload["high_mask"]
+    high_bf16: torch.Tensor = payload["high_bf16"]
+    low_fp8: torch.Tensor = payload["low_fp8"]
+    low_scales: torch.Tensor = payload["low_scales"]
+    d_v = int(orig_shape[-1])
+    num_rows = int(high_mask.numel())
+
+    out = torch.zeros((num_rows, d_v), dtype=torch.float32, device=high_mask.device)
+    if high_bf16.numel() > 0:
+        out[high_mask] = high_bf16.to(torch.float32)
+    if low_fp8.numel() > 0:
+        low_dec = gdn_state_from_h2_fp8(
+            low_fp8.unsqueeze(0).unsqueeze(0),
+            low_scales.unsqueeze(0).unsqueeze(0),
+        ).squeeze(0).squeeze(0)
+        out[~high_mask] = low_dec
+    return out.reshape(orig_shape)
+
+
+def gdn_leapquant_compress_state(
+    state_fp32: torch.Tensor,
+    *,
+    outlier_threshold: float = 4.0,
+) -> dict[str, Any]:
+    """LeapQuant outlier-split 4-bit / 8-bit GDN state compression.
+
+    Elements within ``outlier_threshold * row_rms`` are packed into signed 4-bit
+    symmetric codes ``[-7, 7]``; sparse outliers exceeding the threshold are stored
+    at FP8 E4M3 precision with per-row outlier scales.
+    """
+    if float(outlier_threshold) <= 0.0:
+        raise ValueError(f"outlier_threshold must be > 0, got {outlier_threshold}")
+    st = state_fp32.detach().to(torch.float32)
+    orig_shape = tuple(st.shape)
+    d_v = int(st.shape[-1])
+    if d_v % 2 != 0:
+        raise ValueError(f"LeapQuant requires even last dim D_v, got {d_v}")
+    rows = st.reshape(-1, d_v)
+    rms = torch.sqrt(torch.mean(rows * rows, dim=-1, keepdim=True) + 1e-12)
+    clip_v = torch.clamp(rms * float(outlier_threshold), min=1e-8)
+    base_scales = (clip_v / 7.0).squeeze(-1)
+
+    outlier_mask = torch.abs(rows) > clip_v
+    q4_signed = torch.round(torch.clamp(rows / base_scales.unsqueeze(-1), -7.0, 7.0)).to(torch.int32)
+    q4_signed = torch.where(outlier_mask, torch.zeros_like(q4_signed), q4_signed)
+    q4_u = (q4_signed + 8).to(torch.uint8)
+    base_q4_packed = q4_u[:, 0::2] | (q4_u[:, 1::2] << 4)
+
+    outlier_vals = torch.where(outlier_mask, rows, torch.zeros_like(rows))
+    outlier_fp8, outlier_scales = gdn_state_to_h2_fp8(outlier_vals.unsqueeze(0).unsqueeze(0))
+    outlier_fp8 = outlier_fp8.squeeze(0).squeeze(0)
+    outlier_scales = outlier_scales.squeeze(0).squeeze(0)
+
+    outlier_frac = float(outlier_mask.float().mean().item()) if outlier_mask.numel() > 0 else 0.0
+    return {
+        "orig_shape": orig_shape,
+        "base_q4_packed": base_q4_packed,
+        "base_scales": base_scales,
+        "outlier_mask": outlier_mask,
+        "outlier_fp8": outlier_fp8,
+        "outlier_scales": outlier_scales,
+        "outlier_fraction": outlier_frac,
+        "effective_bpe": 4.0 + 8.0 * outlier_frac,
+    }
+
+
+def gdn_leapquant_decompress_state(payload: dict[str, Any]) -> torch.Tensor:
+    """Reconstruct FP32 GDN state from :func:`gdn_leapquant_compress_state` payload."""
+    orig_shape = payload["orig_shape"]
+    q4_packed: torch.Tensor = payload["base_q4_packed"]
+    base_scales: torch.Tensor = payload["base_scales"]
+    outlier_mask: torch.Tensor = payload["outlier_mask"]
+    outlier_fp8: torch.Tensor = payload["outlier_fp8"]
+    outlier_scales: torch.Tensor = payload["outlier_scales"]
+
+    lo = (q4_packed & 0x0F).to(torch.int32) - 8
+    hi = ((q4_packed >> 4) & 0x0F).to(torch.int32) - 8
+    q4_full = torch.stack([lo, hi], dim=-1).reshape(outlier_mask.shape).to(torch.float32)
+    base_rec = q4_full * base_scales.unsqueeze(-1)
+
+    out_rec = gdn_state_from_h2_fp8(
+        outlier_fp8.unsqueeze(0).unsqueeze(0),
+        outlier_scales.unsqueeze(0).unsqueeze(0),
+    ).squeeze(0).squeeze(0)
+    rec = torch.where(outlier_mask, out_rec, base_rec)
+    return rec.reshape(orig_shape)
+
+
+def gdn_flashqla_prefill_chunk_ref(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    state: torch.Tensor,
+    *,
+    chunk_size: int = 64,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Chunked FlashQLA prefill reference matching sequential FP32 GDN recurrence.
+
+    Args:
+        q, k: ``[B, H, S, D_k]`` (already L2-normalized / scaled).
+        v: ``[B, H, S, D_v]``.
+        g: ``[B, H, S]`` log-decay (negative).
+        beta: ``[B, H, S]`` update gate in ``(0, 1)``.
+        state: ``[B, H, D_k, D_v]`` initial recurrent state.
+        chunk_size: Chunk length (default 64).
+
+    Returns:
+        Tuple ``(out, final_state_fp32)`` where ``out`` has shape ``[B, H, S, D_v]``.
+    """
+    if int(chunk_size) < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+    if q.is_cuda and state.is_cuda and cuda_ext.is_available():
+        fn = getattr(cuda_ext.get_cuda_ext(), "mate_cuda_gdn_flashqla_prefill_chunk", None)
+        if fn is not None and int(v.shape[-1]) <= 128:
+            st = state.to(torch.float32).contiguous().clone()
+            outs = []
+            seq_len = int(q.shape[2])
+            for start in range(0, seq_len, int(chunk_size)):
+                end = min(seq_len, start + int(chunk_size))
+                outs.append(
+                    fn(
+                        q[:, :, start:end, :],
+                        k[:, :, start:end, :],
+                        v[:, :, start:end, :],
+                        g[:, :, start:end],
+                        beta[:, :, start:end],
+                        st,
+                    )
+                )
+            return torch.cat(outs, dim=2).to(q.dtype), st
+
+    q_f = q.to(torch.float32)
+    k_f = k.to(torch.float32)
+    v_f = v.to(torch.float32)
+    g_f = g.to(torch.float32)
+    b_f = beta.to(torch.float32)
+    st = state.to(torch.float32).clone()
+    bsz, n_h, seq_len, d_v = v_f.shape
+    out = torch.empty((bsz, n_h, seq_len, d_v), dtype=torch.float32, device=q.device)
+
+    for start in range(0, seq_len, int(chunk_size)):
+        end = min(seq_len, start + int(chunk_size))
+        for t in range(start, end):
+            decay = torch.exp(g_f[:, :, t]).unsqueeze(-1).unsqueeze(-1)
+            st = st * decay
+            kt = k_f[:, :, t, :]  # [B, H, D_k]
+            qt = q_f[:, :, t, :]
+            vt = v_f[:, :, t, :]
+            bt = b_f[:, :, t].unsqueeze(-1)  # [B, H, 1]
+            kv_mem = torch.einsum("bhkv,bhk->bhv", st, kt)
+            delta = (vt - kv_mem) * bt
+            st = st + torch.einsum("bhk,bhv->bhkv", kt, delta)
+            out[:, :, t, :] = torch.einsum("bhkv,bhk->bhv", st, qt)
+
+    return out.to(q.dtype), st
+
 
 @dataclass
 class LoopExecutionConfig:
@@ -1464,6 +1792,12 @@ class HybridFastDecodeRunner:
         sparse_n_local_blocks: int = 32,
         draft_model: str | Any | None = None,
         draft_bits: int | None = None,
+        mla_kv_mode: str = "fp4",
+        mla_raq_high_ratio: float = 0.25,
+        mla_mli_concurrent_indexer: bool = False,
+        mla_indexcache_reuse_interval: int = 1,
+        gdn_corrx0_enabled: bool = False,
+        gdn_flashqla_prefill: bool = False,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -1477,6 +1811,12 @@ class HybridFastDecodeRunner:
         self.replay_window = max(1, int(replay_window))
         self.pace_clip_alpha = float(pace_clip_alpha)
         self.pin_embed_tokens = bool(pin_embed_tokens)
+        self.mla_kv_mode = str(mla_kv_mode).strip().lower()
+        self.mla_raq_high_ratio = float(mla_raq_high_ratio)
+        self.mla_mli_concurrent_indexer = bool(mla_mli_concurrent_indexer)
+        self.mla_indexcache_reuse_interval = max(1, int(mla_indexcache_reuse_interval))
+        self.gdn_corrx0_enabled = bool(gdn_corrx0_enabled)
+        self.gdn_flashqla_prefill = bool(gdn_flashqla_prefill)
 
         backbone, lm_head, config = _unwrap_text_backbone(model)
         self._backbone = backbone
@@ -1501,7 +1841,21 @@ class HybridFastDecodeRunner:
             if gdn_st_env:
                 gdn_st_arg = gdn_st_env
 
-        if bool(gdn_state_fp8) or mode_arg in ("h2_fp8", "fp8", "2") or (
+        self._gdn_dual_fp8_fp32: bool = False
+        if mode_arg in ("dual_fp8_fp32", "replayssm_dual", "3"):
+            self._gdn_dual_fp8_fp32 = True
+            self.gdn_state_fp8 = True
+            self._gdn_state_mode = GDN_STATE_DUAL_FP8_FP32
+            self._gdn_state_dtype = torch.float32
+        elif mode_arg in ("damp", "4"):
+            self.gdn_state_fp8 = False
+            self._gdn_state_mode = GDN_STATE_DAMP
+            self._gdn_state_dtype = torch.float32
+        elif mode_arg in ("leapquant", "5"):
+            self.gdn_state_fp8 = False
+            self._gdn_state_mode = GDN_STATE_LEAPQUANT
+            self._gdn_state_dtype = torch.float32
+        elif bool(gdn_state_fp8) or mode_arg in ("h2_fp8", "fp8", "2") or (
             mode_arg == "auto" and self.max_batch_size >= 16
         ):
             self.gdn_state_fp8 = True
@@ -2339,6 +2693,10 @@ class HybridFastDecodeRunner:
                 kv_tier=self.kv_tier,
                 device=self.device,
                 layer_csa2_modes=[sp.csa2_mode for sp in mla_specs],
+                quant_mode=self.mla_kv_mode,
+                raq_high_ratio=self.mla_raq_high_ratio,
+                mli_concurrent_indexer=self.mla_mli_concurrent_indexer,
+                indexcache_reuse_interval=self.mla_indexcache_reuse_interval,
             )
 
         # Allocate dense/R4KV/E8 KV cache for standard & looped attention layers.
@@ -2729,7 +3087,50 @@ class HybridFastDecodeRunner:
             tqkv = self._gdn_tape_qkv[idx][:, :w_valid, :]
             ta = self._gdn_tape_a[idx][:, :w_valid, :]
             tb = self._gdn_tape_b[idx][:, :w_valid, :]
-            if self.gdn_state_fp8:
+            if self._gdn_dual_fp8_fp32:
+                dual_fn = (
+                    getattr(cuda_ext.get_cuda_ext(), "mate_cuda_gdn_dual_commit_fp32_to_fp8", None)
+                    if (self.device.type == "cuda" and cuda_ext.is_available())
+                    else None
+                )
+                if dual_fn is not None:
+                    dual_fn(
+                        tqkv,
+                        ta,
+                        tb,
+                        spec.A_log,
+                        spec.dt_bias,
+                        self._gdn_rec_states[idx],
+                        self._gdn_rec_states_fp8[idx],
+                        self._gdn_rec_scales[idx],
+                        accept_path_t,
+                        spec.num_k_heads,
+                        spec.num_v_heads,
+                        spec.head_k_dim,
+                        spec.head_v_dim,
+                        float(self.pace_clip_alpha),
+                        pos_base,
+                    )
+                else:
+                    gdn_treewy_commit(
+                        tqkv,
+                        ta,
+                        tb,
+                        spec.A_log,
+                        spec.dt_bias,
+                        self._gdn_rec_states[idx],
+                        accept_path_t,
+                        spec.num_k_heads,
+                        spec.num_v_heads,
+                        spec.head_k_dim,
+                        spec.head_v_dim,
+                        state_mode=GDN_STATE_FP32,
+                        pace_clip_alpha=self.pace_clip_alpha,
+                    )
+                    fp8_s, fp8_sc = gdn_state_to_h2_fp8(self._gdn_rec_states[idx])
+                    self._gdn_rec_states_fp8[idx].copy_(fp8_s)
+                    self._gdn_rec_scales[idx].copy_(fp8_sc)
+            elif self.gdn_state_fp8:
                 committed = False
                 if cuda_commit_fn is not None:
                     try:
@@ -4196,54 +4597,113 @@ class HybridFastDecodeRunner:
         assert spec.c_kv_proj is not None and spec.k_pe_proj is not None
         m = int(h_norm.shape[1])
 
-        q_nope = spec.q_nope_proj(h_norm).view(1, m, spec.num_heads, spec.mla_d_c).transpose(1, 2)
-        q_pe = spec.q_pe_proj(h_norm).view(1, m, spec.num_heads, spec.mla_d_rope).transpose(1, 2)
-        c_kv = spec.c_kv_proj(h_norm)
-        if spec.kv_a_norm is not None:
-            c_kv = spec.kv_a_norm(c_kv)
-        k_pe = spec.k_pe_proj(h_norm)
-
-        if spec.cos_cache is not None and spec.sin_cache is not None:
-            cos = spec.cos_cache.index_select(0, pos_vec).view(1, 1, m, -1)
-            sin = spec.sin_cache.index_select(0, pos_vec).view(1, 1, m, -1)
-            k_pe_4d = k_pe.view(1, 1, m, spec.mla_d_rope)
-            q_pe, k_pe_4d = _apply_partial_rope(q_pe, k_pe_4d, cos, sin)
-            k_pe = k_pe_4d[:, 0, :, :]
-
         graph_mode = start_pos is None and m == 1 and self._mla_fp4_kv.kv_tier == "vram"
-        if update_cache:
-            if graph_mode:
-                self._mla_fp4_kv.write_one_gpu(spec.mla_slot_idx, pos_vec, c_kv, k_pe)
-            else:
-                cur_p = int(start_pos) if start_pos is not None else int(pos_vec[0].item())
-                self._mla_fp4_kv.write_range(spec.mla_slot_idx, c_kv, k_pe, start_pos=cur_p)
+        use_mli = bool(self._mla_fp4_kv.mli_concurrent_indexer and spec.mla_q_idx_proj is not None)
 
-        if spec.mla_q_idx_proj is not None:
+        if use_mli:
+            # Compute c_kv / k_pe and update cache first, then launch MLI concurrent DSA
+            # indexer on the side CUDA stream so it overlaps with q_nope_proj / q_pe_proj.
+            c_kv = spec.c_kv_proj(h_norm)
+            if spec.kv_a_norm is not None:
+                c_kv = spec.kv_a_norm(c_kv)
+            k_pe = spec.k_pe_proj(h_norm)
+            q_pe = spec.q_pe_proj(h_norm).view(1, m, spec.num_heads, spec.mla_d_rope).transpose(1, 2)
+            if spec.cos_cache is not None and spec.sin_cache is not None:
+                cos = spec.cos_cache.index_select(0, pos_vec).view(1, 1, m, -1)
+                sin = spec.sin_cache.index_select(0, pos_vec).view(1, 1, m, -1)
+                k_pe_4d = k_pe.view(1, 1, m, spec.mla_d_rope)
+                q_pe, k_pe_4d = _apply_partial_rope(q_pe, k_pe_4d, cos, sin)
+                k_pe = k_pe_4d[:, 0, :, :]
+            if update_cache:
+                if graph_mode:
+                    self._mla_fp4_kv.write_one_gpu(spec.mla_slot_idx, pos_vec, c_kv, k_pe)
+                else:
+                    cur_p = int(start_pos) if start_pos is not None else int(pos_vec[0].item())
+                    self._mla_fp4_kv.write_range(spec.mla_slot_idx, c_kv, k_pe, start_pos=cur_p)
+
+            assert spec.mla_q_idx_proj is not None
             q_idx = spec.mla_q_idx_proj(h_norm).view(1, m, -1, self._mla_fp4_kv.d_pool)
+            q_pe_idx = (
+                spec.mla_q_pe_idx_proj(h_norm).view(1, m, -1, spec.mla_d_rope)
+                if spec.mla_q_pe_idx_proj is not None
+                else None
+            )
+            q_pos_t = pos_vec.to(dtype=torch.int32).unsqueeze(0)
+            self._mla_fp4_kv.launch_mli_indexer_async(
+                layer_idx=spec.mla_slot_idx,
+                q_idx=q_idx,
+                q_pe_idx=q_pe_idx,
+                q_pos=q_pos_t,
+                graph_mode=graph_mode,
+            )
+            # Overlapped on main stream while side stream runs DSA block selection:
+            q_nope = spec.q_nope_proj(h_norm).view(1, m, spec.num_heads, spec.mla_d_c).transpose(1, 2)
+            attn_gate = (
+                spec.attn_gate_proj(h_norm).view(1, m, spec.num_heads, spec.mla_d_c).transpose(1, 2)
+                if spec.attn_gate_proj is not None
+                else None
+            )
+            mli_selected = self._mla_fp4_kv.wait_mli_indexer(spec.mla_slot_idx)
+            attn_out = self._mla_fp4_kv.attend(
+                layer_idx=spec.mla_slot_idx,
+                q_nope=q_nope,
+                q_pe=q_pe,
+                scaling=spec.scaling,
+                q_idx=q_idx,
+                q_pe_idx=q_pe_idx,
+                selected_blocks=mli_selected,
+                q_pos=q_pos_t,
+                attn_gate=attn_gate,
+                graph_mode=graph_mode,
+            ).to(h_norm.dtype)
         else:
-            q_idx = q_nope.transpose(1, 2)
-        q_pe_idx = (
-            spec.mla_q_pe_idx_proj(h_norm).view(1, m, -1, spec.mla_d_rope)
-            if spec.mla_q_pe_idx_proj is not None
-            else None
-        )
-        attn_gate = (
-            spec.attn_gate_proj(h_norm).view(1, m, spec.num_heads, spec.mla_d_c).transpose(1, 2)
-            if spec.attn_gate_proj is not None
-            else None
-        )
-        q_pos_t = pos_vec.to(dtype=torch.int32).unsqueeze(0)
-        attn_out = self._mla_fp4_kv.attend(
-            layer_idx=spec.mla_slot_idx,
-            q_nope=q_nope,
-            q_pe=q_pe,
-            scaling=spec.scaling,
-            q_idx=q_idx,
-            q_pe_idx=q_pe_idx,
-            q_pos=q_pos_t,
-            attn_gate=attn_gate,
-            graph_mode=graph_mode,
-        ).to(h_norm.dtype)
+            q_nope = spec.q_nope_proj(h_norm).view(1, m, spec.num_heads, spec.mla_d_c).transpose(1, 2)
+            q_pe = spec.q_pe_proj(h_norm).view(1, m, spec.num_heads, spec.mla_d_rope).transpose(1, 2)
+            c_kv = spec.c_kv_proj(h_norm)
+            if spec.kv_a_norm is not None:
+                c_kv = spec.kv_a_norm(c_kv)
+            k_pe = spec.k_pe_proj(h_norm)
+
+            if spec.cos_cache is not None and spec.sin_cache is not None:
+                cos = spec.cos_cache.index_select(0, pos_vec).view(1, 1, m, -1)
+                sin = spec.sin_cache.index_select(0, pos_vec).view(1, 1, m, -1)
+                k_pe_4d = k_pe.view(1, 1, m, spec.mla_d_rope)
+                q_pe, k_pe_4d = _apply_partial_rope(q_pe, k_pe_4d, cos, sin)
+                k_pe = k_pe_4d[:, 0, :, :]
+
+            if update_cache:
+                if graph_mode:
+                    self._mla_fp4_kv.write_one_gpu(spec.mla_slot_idx, pos_vec, c_kv, k_pe)
+                else:
+                    cur_p = int(start_pos) if start_pos is not None else int(pos_vec[0].item())
+                    self._mla_fp4_kv.write_range(spec.mla_slot_idx, c_kv, k_pe, start_pos=cur_p)
+
+            if spec.mla_q_idx_proj is not None:
+                q_idx = spec.mla_q_idx_proj(h_norm).view(1, m, -1, self._mla_fp4_kv.d_pool)
+            else:
+                q_idx = q_nope.transpose(1, 2)
+            q_pe_idx = (
+                spec.mla_q_pe_idx_proj(h_norm).view(1, m, -1, spec.mla_d_rope)
+                if spec.mla_q_pe_idx_proj is not None
+                else None
+            )
+            attn_gate = (
+                spec.attn_gate_proj(h_norm).view(1, m, spec.num_heads, spec.mla_d_c).transpose(1, 2)
+                if spec.attn_gate_proj is not None
+                else None
+            )
+            q_pos_t = pos_vec.to(dtype=torch.int32).unsqueeze(0)
+            attn_out = self._mla_fp4_kv.attend(
+                layer_idx=spec.mla_slot_idx,
+                q_nope=q_nope,
+                q_pe=q_pe,
+                scaling=spec.scaling,
+                q_idx=q_idx,
+                q_pe_idx=q_pe_idx,
+                q_pos=q_pos_t,
+                attn_gate=attn_gate,
+                graph_mode=graph_mode,
+            ).to(h_norm.dtype)
         # attn_out: [1, H_q, M, D_c] -> optional v_up_proj -> o_proj
         attn_flat = attn_out.transpose(1, 2)  # [1, M, H_q, D_c]
         if spec.v_up_proj is not None:
@@ -7188,16 +7648,30 @@ class HybridFastDecodeRunner:
 
                     if ksz >= 2:
                         ring_pos_t = self._get_static_i32_scalar(ksz - 1)
-                        qkv_conv = conv1d_ring_verify_rollback(
-                            qkv_lin.contiguous(),
-                            hist_tail.contiguous(),
-                            ring_pos_t,
-                            spec.conv_weight,
-                            bias=spec.conv_bias,
-                            parent_idx_opt=parent_idx_t if ancestor_mask is not None else None,
-                            dilation=1,
-                            apply_silu=True,
-                        )
+                        if self.gdn_corrx0_enabled and tape_prefix > 0:
+                            qkv_conv = gdn_conv1d_tree_corrx0_ref(
+                                qkv_lin.contiguous(),
+                                self._gdn_ckpt_conv_states[idx][:, :, 1:].contiguous(),
+                                ring_pos_t,
+                                spec.conv_weight,
+                                bias=spec.conv_bias,
+                                parent_idx=parent_idx_t if ancestor_mask is not None else None,
+                                tape_raw=self._gdn_tape_qkv_raw[idx],
+                                tape_len=int(tape_prefix),
+                                dilation=1,
+                                apply_silu=True,
+                            )
+                        else:
+                            qkv_conv = conv1d_ring_verify_rollback(
+                                qkv_lin.contiguous(),
+                                hist_tail.contiguous(),
+                                ring_pos_t,
+                                spec.conv_weight,
+                                bias=spec.conv_bias,
+                                parent_idx_opt=parent_idx_t if ancestor_mask is not None else None,
+                                dilation=1,
+                                apply_silu=True,
+                            )
                     else:
                         cv = qkv_lin.float() * spec.conv_weight.float().reshape(1, 1, -1)
                         if spec.conv_bias is not None:
@@ -8253,16 +8727,60 @@ class HybridFastDecodeRunner:
                     if self._spec_uses_fused_conv_gdn(spec)
                     else self._get_static_i32_scalar(spec.conv_kernel_size)
                 )
-                qkv_conv = conv1d_ring_verify_rollback(
-                    qkv_lin.contiguous(),
-                    self._gdn_conv_states[idx],
-                    ring_pos_arg,
-                    spec.conv_weight,
-                    bias=spec.conv_bias,
-                    parent_idx_opt=parent_idx_t,
-                    dilation=1,
-                    apply_silu=True,
-                )
+                if self.gdn_corrx0_enabled and self.device.type == "cuda" and cuda_ext.is_available():
+                    _corrx0_fn = getattr(
+                        cuda_ext.get_cuda_ext(), "mate_cuda_conv1d_ring_verify_rollback", None
+                    )
+                    if _corrx0_fn is not None:
+                        qkv_conv = _corrx0_fn(
+                            qkv_lin.contiguous(),
+                            self._gdn_ckpt_conv_states[idx],
+                            self._get_static_i32_scalar(spec.conv_kernel_size),
+                            spec.conv_weight,
+                            spec.conv_bias,
+                            parent_idx_t,
+                            None,
+                            None,
+                            1,
+                            True,
+                            self._gdn_tape_qkv_raw[idx],
+                            tape_len_t,
+                        )
+                    else:
+                        qkv_conv = conv1d_ring_verify_rollback(
+                            qkv_lin.contiguous(),
+                            self._gdn_conv_states[idx],
+                            ring_pos_arg,
+                            spec.conv_weight,
+                            bias=spec.conv_bias,
+                            parent_idx_opt=parent_idx_t,
+                            dilation=1,
+                            apply_silu=True,
+                        )
+                elif self.gdn_corrx0_enabled:
+                    qkv_conv = gdn_conv1d_tree_corrx0_ref(
+                        qkv_lin.contiguous(),
+                        self._gdn_ckpt_conv_states[idx],
+                        self._get_static_i32_scalar(spec.conv_kernel_size),
+                        spec.conv_weight,
+                        bias=spec.conv_bias,
+                        parent_idx=parent_idx_t,
+                        tape_raw=self._gdn_tape_qkv_raw[idx],
+                        tape_len=tape_len_t,
+                        dilation=1,
+                        apply_silu=True,
+                    )
+                else:
+                    qkv_conv = conv1d_ring_verify_rollback(
+                        qkv_lin.contiguous(),
+                        self._gdn_conv_states[idx],
+                        ring_pos_arg,
+                        spec.conv_weight,
+                        bias=spec.conv_bias,
+                        parent_idx_opt=parent_idx_t,
+                        dilation=1,
+                        apply_silu=True,
+                    )
 
                 state_ckpt = (
                     self._gdn_rec_states_fp8[idx]

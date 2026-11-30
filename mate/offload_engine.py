@@ -21,10 +21,13 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+import ctypes
 import heapq
 import math
+import mmap
 import os
 from pathlib import Path
+import platform
 import struct
 import threading
 import time
@@ -40,6 +43,7 @@ from .cuda_ext._ops_doorbell import (
     DOORBELL_OFF_DONE_SEQ,
     DOORBELL_OFF_KICK_SEQ,
     alloc_doorbell_mailbox,
+    build_graph_slot_ids,
     complete_mailbox_seq,
     doorbell_kick,
     doorbell_wait,
@@ -432,15 +436,314 @@ class ExpertsMateWriter:
         return dict(self._descriptors)
 
 
-class ExpertsMateReader:
-    """Random-access 4 KiB-aligned single-pread reader for ``experts.mate`` containers."""
+# Linux io_uring + O_DIRECT helpers for variable-length 4 KiB-aligned experts.mate blobs.
+_SYS_IO_URING_SETUP = 425
+_SYS_IO_URING_ENTER = 426
+_IORING_OFF_SQ_RING = 0
+_IORING_OFF_CQ_RING = 0x8000000
+_IORING_OFF_SQES = 0x10000000
+_IORING_ENTER_GETEVENTS = 1
+_IORING_OP_READ = 22
 
-    def __init__(self, path: str | Path) -> None:
+_LIBC_CACHE: Any = None
+
+
+def _get_libc() -> Any:
+    global _LIBC_CACHE
+    if _LIBC_CACHE is None:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.syscall.restype = ctypes.c_long
+        libc.pread.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_long]
+        libc.pread.restype = ctypes.c_ssize_t
+        _LIBC_CACHE = libc
+    return _LIBC_CACHE
+
+
+def _pread_direct_aligned(fd: int, nbytes: int, offset: int) -> bytes | None:
+    """Read nbytes from fd at offset into a 4 KiB-aligned mmap buffer via libc pread."""
+    if fd < 0 or nbytes <= 0 or (offset & 4095) != 0 or (nbytes & 4095) != 0:
+        return None
+    try:
+        libc = _get_libc()
+    except Exception:
+        return None
+    mm = mmap.mmap(-1, nbytes, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+    buf: Any = None
+    try:
+        buf = (ctypes.c_char * nbytes).from_buffer(mm)
+        base_addr = ctypes.addressof(buf)
+        done = 0
+        while done < nbytes:
+            rc = int(libc.pread(fd, ctypes.c_void_p(base_addr + done), nbytes - done, offset + done))
+            if rc < 0:
+                err = ctypes.get_errno()
+                if err == 4:  # EINTR
+                    continue
+                return None
+            if rc == 0:
+                return None
+            done += rc
+        return bytes(mm[:nbytes])
+    except Exception:
+        return None
+    finally:
+        if buf is not None:
+            del buf
+        mm.close()
+
+
+class _IoUringBatchReader:
+    """Self-contained Linux io_uring batch reader for variable-length 4 KiB-aligned blobs."""
+
+    def __init__(self, entries: int = 64) -> None:
+        if platform.system() != "Linux":
+            raise OSError("io_uring is only supported on Linux")
+        self._libc = _get_libc()
+        self._lock = threading.Lock()
+        self._closed = False
+        self._ring_fd = -1
+        self._sq_ring: mmap.mmap | None = None
+        self._cq_ring: mmap.mmap | None = None
+        self._sqes: mmap.mmap | None = None
+
+        q_entries = 4
+        while q_entries < int(entries):
+            q_entries <<= 1
+        params = (ctypes.c_ubyte * 120)()
+        ring_fd = int(
+            self._libc.syscall(
+                ctypes.c_long(_SYS_IO_URING_SETUP),
+                ctypes.c_uint(q_entries),
+                ctypes.byref(params),
+            )
+        )
+        if ring_fd < 0:
+            raise OSError(ctypes.get_errno(), "io_uring_setup failed")
+        self._ring_fd = ring_fd
+
+        try:
+            raw_p = bytes(params)
+            sq_entries, cq_entries = struct.unpack_from("<II", raw_p, 0)
+            # struct io_sqring_offsets starts at byte 40 (8x u32)
+            (
+                self._sq_off_head,
+                self._sq_off_tail,
+                self._sq_off_ring_mask,
+                _sq_ring_entries,
+                _sq_flags,
+                _sq_dropped,
+                self._sq_off_array,
+                _sq_resv1,
+            ) = struct.unpack_from("<8I", raw_p, 40)
+            # struct io_cqring_offsets starts at byte 80 (8x u32)
+            (
+                self._cq_off_head,
+                self._cq_off_tail,
+                self._cq_off_ring_mask,
+                _cq_ring_entries,
+                _cq_overflow,
+                self._cq_off_cqes,
+                _cq_flags,
+                _cq_resv1,
+            ) = struct.unpack_from("<8I", raw_p, 80)
+
+            self._sq_entries = int(sq_entries)
+            self._cq_entries = int(cq_entries)
+            sq_ring_sz = self._sq_off_array + self._sq_entries * 4
+            cq_ring_sz = self._cq_off_cqes + self._cq_entries * 16
+            sqes_sz = self._sq_entries * 64
+
+            self._sq_ring = mmap.mmap(
+                ring_fd,
+                sq_ring_sz,
+                flags=mmap.MAP_SHARED,
+                prot=mmap.PROT_READ | mmap.PROT_WRITE,
+                offset=_IORING_OFF_SQ_RING,
+            )
+            self._cq_ring = mmap.mmap(
+                ring_fd,
+                cq_ring_sz,
+                flags=mmap.MAP_SHARED,
+                prot=mmap.PROT_READ | mmap.PROT_WRITE,
+                offset=_IORING_OFF_CQ_RING,
+            )
+            self._sqes = mmap.mmap(
+                ring_fd,
+                sqes_sz,
+                flags=mmap.MAP_SHARED,
+                prot=mmap.PROT_READ | mmap.PROT_WRITE,
+                offset=_IORING_OFF_SQES,
+            )
+            self._sq_mask = struct.unpack_from("<I", self._sq_ring, self._sq_off_ring_mask)[0]
+            self._cq_mask = struct.unpack_from("<I", self._cq_ring, self._cq_off_ring_mask)[0]
+        except Exception:
+            self.close()
+            raise
+
+    def read_batch(
+        self,
+        fd: int,
+        specs: Sequence[tuple[int, int, int]],
+    ) -> list[bytes] | None:
+        """Submit batched IORING_OP_READ SQEs for (file_offset, aligned_bytes, payload_bytes)."""
+        n = len(specs)
+        if n == 0:
+            return []
+        if fd < 0 or self._closed or n > self._sq_entries:
+            return None
+
+        total_aligned = sum(int(s[1]) for s in specs)
+        if total_aligned <= 0:
+            return None
+
+        with self._lock:
+            if self._closed or self._sq_ring is None or self._cq_ring is None or self._sqes is None:
+                return None
+            staging = mmap.mmap(-1, total_aligned, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+            buf_view: Any = None
+            try:
+                buf_view = (ctypes.c_char * total_aligned).from_buffer(staging)
+                base_addr = ctypes.addressof(buf_view)
+
+                sq_tail = struct.unpack_from("<I", self._sq_ring, self._sq_off_tail)[0]
+                offsets_in_staging: list[int] = []
+                cursor = 0
+                for idx, (file_off, aligned_bytes, _payload_bytes) in enumerate(specs):
+                    slot = (sq_tail + idx) & self._sq_mask
+                    sqe_off = slot * 64
+                    # Zero SQE (64 bytes) and populate IORING_OP_READ fields:
+                    # opcode(u8)=0, flags(u8)=1, ioprio(u16)=2, fd(i32)=4,
+                    # off(u64)=8, addr(u64)=16, len(u32)=24, rw_flags(u32)=28, user_data(u64)=32
+                    sqe_bytes = struct.pack(
+                        "<BBHiQQIIQ24x",
+                        _IORING_OP_READ,
+                        0,
+                        0,
+                        int(fd),
+                        int(file_off),
+                        int(base_addr + cursor),
+                        int(aligned_bytes),
+                        0,
+                        int(idx),
+                    )
+                    self._sqes[sqe_off : sqe_off + 64] = sqe_bytes
+                    struct.pack_into(
+                        "<I",
+                        self._sq_ring,
+                        self._sq_off_array + slot * 4,
+                        slot,
+                    )
+                    offsets_in_staging.append(cursor)
+                    cursor += int(aligned_bytes)
+
+                new_tail = (sq_tail + n) & 0xFFFFFFFF
+                struct.pack_into("<I", self._sq_ring, self._sq_off_tail, new_tail)
+
+                completed = 0
+                submitted = 0
+                had_error = False
+                results: list[bytes | None] = [None] * n
+                while completed < n:
+                    to_submit = n - submitted
+                    min_complete = n - completed
+                    rc = int(
+                        self._libc.syscall(
+                            ctypes.c_long(_SYS_IO_URING_ENTER),
+                            ctypes.c_uint(self._ring_fd),
+                            ctypes.c_uint(to_submit),
+                            ctypes.c_uint(min_complete),
+                            ctypes.c_uint(_IORING_ENTER_GETEVENTS),
+                            ctypes.c_void_p(0),
+                            ctypes.c_size_t(0),
+                        )
+                    )
+                    if rc < 0:
+                        err = ctypes.get_errno()
+                        if err == 4:  # EINTR
+                            continue
+                        # Unrecoverable io_uring_enter failure: close/invalidate ring
+                        # so subsequent calls cannot observe stale or in-flight CQEs.
+                        self._close_locked()
+                        return None
+                    submitted += rc
+
+                    cq_head = struct.unpack_from("<I", self._cq_ring, self._cq_off_head)[0]
+                    cq_tail = struct.unpack_from("<I", self._cq_ring, self._cq_off_tail)[0]
+                    while cq_head != cq_tail:
+                        cqe_slot = cq_head & self._cq_mask
+                        cqe_off = self._cq_off_cqes + cqe_slot * 16
+                        user_data, res, _flags = struct.unpack_from("<QiI", self._cq_ring, cqe_off)
+                        cq_head = (cq_head + 1) & 0xFFFFFFFF
+                        completed += 1
+                        if user_data < 0 or user_data >= n:
+                            had_error = True
+                            continue
+                        payload_len = int(specs[user_data][2])
+                        if res < payload_len:
+                            had_error = True
+                            continue
+                        if not had_error:
+                            st_off = offsets_in_staging[user_data]
+                            results[user_data] = bytes(staging[st_off : st_off + payload_len])
+                    struct.pack_into("<I", self._cq_ring, self._cq_off_head, cq_head)
+
+                if had_error or any(r is None for r in results):
+                    return None
+                return [r for r in results if r is not None]
+            except Exception:
+                self._close_locked()
+                return None
+            finally:
+                if buf_view is not None:
+                    del buf_view
+                staging.close()
+
+    def _close_locked(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for mm in (self._sqes, self._cq_ring, self._sq_ring):
+            if mm is not None:
+                try:
+                    mm.close()
+                except Exception:
+                    pass
+        self._sqes = None
+        self._cq_ring = None
+        self._sq_ring = None
+        if self._ring_fd >= 0:
+            try:
+                os.close(self._ring_fd)
+            except OSError:
+                pass
+            self._ring_fd = -1
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+
+
+class ExpertsMateReader:
+    """Random-access 4 KiB-aligned pread / io_uring / O_DIRECT reader for ``experts.mate`` containers."""
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        use_direct_io: bool = False,
+        use_io_uring: bool = False,
+    ) -> None:
         self.path = Path(path)
         self._fd = os.open(str(self.path), os.O_RDONLY)
+        self._fd_direct: int = -1
+        self.direct_io_active: bool = False
+        self._io_uring_reader: _IoUringBatchReader | None = None
+        self.io_uring_active: bool = False
         self._lock = threading.Lock()
         self.pread_count = 0
         self.bytes_read = 0
+        self.direct_io_reads = 0
+        self.io_uring_batches = 0
 
         try:
             hdr_raw = os.pread(self._fd, _HEADER_STRUCT.size, 0)
@@ -501,6 +804,22 @@ class ExpertsMateReader:
             self._fd = -1
             raise
 
+        if use_direct_io and hasattr(os, "O_DIRECT"):
+            try:
+                self._fd_direct = os.open(str(self.path), os.O_RDONLY | os.O_DIRECT)
+                self.direct_io_active = True
+            except OSError:
+                self._fd_direct = -1
+                self.direct_io_active = False
+
+        if use_io_uring:
+            try:
+                self._io_uring_reader = _IoUringBatchReader(entries=64)
+                self.io_uring_active = True
+            except Exception:
+                self._io_uring_reader = None
+                self.io_uring_active = False
+
     def __enter__(self) -> ExpertsMateReader:
         return self
 
@@ -508,6 +827,14 @@ class ExpertsMateReader:
         self.close()
 
     def close(self) -> None:
+        if self._io_uring_reader is not None:
+            self._io_uring_reader.close()
+            self._io_uring_reader = None
+            self.io_uring_active = False
+        if self._fd_direct >= 0:
+            os.close(self._fd_direct)
+            self._fd_direct = -1
+            self.direct_io_active = False
         if self._fd >= 0:
             os.close(self._fd)
             self._fd = -1
@@ -528,12 +855,21 @@ class ExpertsMateReader:
         *,
         verify_checksum: bool = False,
     ) -> bytes:
-        """Read one 4 KiB-aligned expert blob in a single positional pread syscall."""
+        """Read one 4 KiB-aligned expert blob in a single positional pread (or O_DIRECT) syscall."""
         if self._fd < 0:
             raise RuntimeError("ExpertsMateReader is closed")
         desc = self.descriptor(layer_id, expert_id)
-        # Exactly one single positional pread syscall for the entire [gate | up | down] blob.
-        raw = os.pread(self._fd, desc.aligned_bytes, desc.file_offset)
+        used_direct = False
+        raw: bytes | None = None
+        if self.direct_io_active and self._fd_direct >= 0:
+            raw = _pread_direct_aligned(self._fd_direct, desc.aligned_bytes, desc.file_offset)
+            if raw is not None and len(raw) >= desc.payload_bytes:
+                used_direct = True
+            else:
+                raw = None
+        if raw is None:
+            # Exactly one single positional pread syscall for the entire [gate | up | down] blob.
+            raw = os.pread(self._fd, desc.aligned_bytes, desc.file_offset)
         if len(raw) < desc.payload_bytes:
             raise IOError(
                 f"short pread for expert ({layer_id}, {expert_id}): got {len(raw)}, expected >= {desc.payload_bytes}"
@@ -549,6 +885,8 @@ class ExpertsMateReader:
         with self._lock:
             self.pread_count += 1
             self.bytes_read += len(raw)
+            if used_direct:
+                self.direct_io_reads += 1
         return payload
 
     def read_expert(
@@ -569,11 +907,53 @@ class ExpertsMateReader:
         *,
         verify_checksum: bool = False,
     ) -> dict[tuple[int, int], bytes]:
-        """Read a batch of experts, issuing one aligned pread per unique key."""
-        out: dict[tuple[int, int], bytes] = {}
-        for lid, eid in sorted({(int(l), int(e)) for l, e in keys}):
-            out[(lid, eid)] = self.read_expert_raw(lid, eid, verify_checksum=verify_checksum)
-        return out
+        """Read a batch of experts via batched io_uring (when active) or aligned pread fallback."""
+        unique_keys = sorted({(int(l), int(e)) for l, e in keys})
+        if not unique_keys:
+            return {}
+
+        if (
+            self.io_uring_active
+            and self._io_uring_reader is not None
+            and len(unique_keys) >= 2
+            and self._fd >= 0
+        ):
+            descs = [self.descriptor(lid, eid) for lid, eid in unique_keys]
+            specs = [(d.file_offset, d.aligned_bytes, d.payload_bytes) for d in descs]
+            use_direct = self.direct_io_active and self._fd_direct >= 0
+            fd_use = self._fd_direct if use_direct else self._fd
+            payloads = self._io_uring_reader.read_batch(fd_use, specs)
+            if payloads is None and use_direct:
+                # Retry io_uring on buffered fd if O_DIRECT rejected on filesystem.
+                use_direct = False
+                payloads = self._io_uring_reader.read_batch(self._fd, specs)
+            if payloads is not None and len(payloads) == len(unique_keys):
+                out: dict[tuple[int, int], bytes] = {}
+                total_aligned = 0
+                for (lid, eid), desc, payload in zip(unique_keys, descs, payloads):
+                    if verify_checksum:
+                        actual_crc = zlib.crc32(payload) & 0xFFFFFFFF
+                        if actual_crc != desc.checksum_crc32:
+                            raise IOError(
+                                f"CRC32 mismatch for expert ({lid}, {eid}): "
+                                f"got 0x{actual_crc:08x}, expected 0x{desc.checksum_crc32:08x}"
+                            )
+                    out[(lid, eid)] = payload
+                    total_aligned += desc.aligned_bytes
+                with self._lock:
+                    self.io_uring_batches += 1
+                    self.pread_count += len(unique_keys)
+                    self.bytes_read += total_aligned
+                    if use_direct:
+                        self.direct_io_reads += len(unique_keys)
+                return out
+
+        out_fallback: dict[tuple[int, int], bytes] = {}
+        for lid, eid in unique_keys:
+            out_fallback[(lid, eid)] = self.read_expert_raw(
+                lid, eid, verify_checksum=verify_checksum
+            )
+        return out_fallback
 
 
 # Arrival-Slack + loop_count Non-Uniform VRAM Slot Allocation
@@ -871,6 +1251,7 @@ class ThreeTierExpertStore:
         device: str | torch.device = "cpu",
         mixed_bit_slot_table: bool = False,
         preload_initial_hot: bool = True,
+        reserve_zero_slot: bool = False,
     ) -> None:
         self.reader = reader
         self.num_layers = reader.num_layers
@@ -882,6 +1263,7 @@ class ThreeTierExpertStore:
             [1] * self.num_layers if loop_counts is None else [max(1, int(c)) for c in loop_counts]
         )
         self.mixed_bit_slot_table = bool(mixed_bit_slot_table)
+        self.reserve_zero_slot = bool(reserve_zero_slot)
         self._lock = threading.RLock()
 
         self.base_vram_slots = allocate_nonuniform_vram_slots(
@@ -951,6 +1333,23 @@ class ThreeTierExpertStore:
                 table[eid] = phys_slot
         self.slot_tables[layer_id].copy_(table)
         self._vram_hot_sets[layer_id] = frozenset(hot_map.keys())
+
+    def zero_slot_id_for_layer(self, layer_id: int) -> int:
+        """Return reserved all-zero dummy VRAM slot index for layer_id, or -1 if disabled."""
+        lid = int(layer_id)
+        if not self.reserve_zero_slot or not (0 <= lid < self.num_layers):
+            return -1
+        return int(self.vram_slot_capacities[lid])
+
+    def build_graph_slot_table(self, layer_id: int) -> torch.Tensor:
+        """Return int32 slot table mapping hot experts to physical slots and cold to zero_slot_id."""
+        lid = int(layer_id)
+        with self._lock:
+            base = self.slot_tables[lid].clone()
+            z_id = self.zero_slot_id_for_layer(lid)
+            if z_id >= 0:
+                base = torch.where(base < 0, torch.full_like(base, z_id), base)
+            return base
 
     def update_expert_utilities(
         self,
@@ -1282,6 +1681,7 @@ class ThreeTierExpertStore:
                 "prefetch_hits": self.prefetch_hits,
                 "nvme_pread_count": self.reader.pread_count,
                 "nvme_bytes_read": self.reader.bytes_read,
+                "zero_slot_reserved": self.reserve_zero_slot,
                 "victim_cache": self.victim_cache.stats(),
             }
 
@@ -1891,6 +2291,7 @@ class DoorbellOffloadEngine:
         cascade_min_observations: int = 4,
         cascade_min_hot_coverage: float = 0.05,
         prefetcher: DualHorizonOraclePrefetcher | None = None,
+        ostinato_zero_pcie_copy: bool = False,
     ) -> None:
         self.store = store
         self.co_executor = co_executor or FreeTokenCoExecutor()
@@ -1907,6 +2308,7 @@ class DoorbellOffloadEngine:
         self.cascade_min_observations = max(1, int(cascade_min_observations))
         self.cascade_min_hot_coverage = float(cascade_min_hot_coverage)
         self.prefetcher = prefetcher
+        self.ostinato_zero_pcie_copy = bool(ostinato_zero_pcie_copy)
         self._specter = (
             prefetcher.specter if prefetcher is not None else SpecterSpeculativePrefetcher()
         )
@@ -1940,6 +2342,7 @@ class DoorbellOffloadEngine:
         self.total_prefetch_scheduled = 0
         self.total_prefetch_slack_skipped = 0
         self.total_draft_resident_only_steps = 0
+        self.total_ostinato_zero_pcie_steps = 0
         self.last_unique_experts = 0
         self._last_draft_predicted_experts: dict[int, list[int]] = {}
         self._last_cold_partition: dict[str, list[int]] = {"pcie": [], "cpu": []}
@@ -2187,6 +2590,11 @@ class DoorbellOffloadEngine:
         """
         batch_m = len(ids_cpu)
         miss_set = set(int(e) for e in miss_eids)
+        if self.ostinato_zero_pcie_copy:
+            self.total_ostinato_zero_pcie_steps += 1
+            cpu_eids_list = sorted(miss_set)
+            return [], cpu_eids_list, [], len(cpu_eids_list)
+
         mult: dict[int, int] = {eid: 0 for eid in miss_set}
         for row in ids_cpu:
             for eid_raw in row:
@@ -2670,6 +3078,23 @@ class DoorbellOffloadEngine:
 
         return out.reshape(orig_shape)
 
+    def build_ostinato_graph_dispatch(
+        self,
+        layer_id: int,
+        topk_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build fixed-shape CUDA Graph slot IDs and cold mask using the layer's all-zero slot."""
+        lid = int(layer_id)
+        z_id = self.store.zero_slot_id_for_layer(lid)
+        if z_id < 0:
+            raise RuntimeError(
+                "ThreeTierExpertStore must be constructed with reserve_zero_slot=True "
+                "for Ostinato graph dispatch"
+            )
+        graph_slot_ids = build_graph_slot_ids(topk_ids, self.store.slot_tables[lid], z_id)
+        cold_mask = graph_slot_ids == z_id
+        return graph_slot_ids, cold_mask
+
     def stats(self) -> dict[str, Any]:
         store_st = self.store.stats()
         pf_completed = (
@@ -2689,6 +3114,8 @@ class DoorbellOffloadEngine:
             "prefetch_hits": int(store_st.get("prefetch_hits", 0)),
             "prefetch_slack_skipped": self.total_prefetch_slack_skipped,
             "draft_resident_only_steps": self.total_draft_resident_only_steps,
+            "ostinato_zero_pcie_copy": self.ostinato_zero_pcie_copy,
+            "ostinato_zero_pcie_steps": self.total_ostinato_zero_pcie_steps,
             "last_unique_experts": self.last_unique_experts,
             "cascade_gate_open": self.cascade_draft_gate_open(),
             "cascade_ema_accept": self._cascade_ema_accept,
@@ -2939,6 +3366,262 @@ class ResidentExpertSelfDrafter:
         }
 
 
+# S2-MoE Strictly-Lossless Adaptive Speculative Expansion & Shared-KV Candidate Aggregation
+
+
+@dataclass(slots=True, frozen=True)
+class S2MoEExpansionPlan:
+    draft_width: int
+    expected_unique_cold: float
+    estimated_verify_ms: float
+    estimated_tps_gain: float
+    reason: str
+
+
+@dataclass(slots=True, frozen=True)
+class S2MoECandidateAggregate:
+    unique_experts_by_layer: dict[int, list[int]]
+    cold_experts_by_layer: dict[int, list[int]]
+    multiplicity_by_layer: dict[int, dict[int, int]]
+    shared_prefix_groups: dict[int, list[int]]
+    dedup_savings_ratio: float
+
+
+class S2MoELosslessSpecHelper:
+    """Strictly-lossless routing-aware speculative expansion and shared-KV candidate aggregator.
+
+    Never drops any routed expert during target verification. Instead, it:
+      1. Selects the verify draft width ``k`` maximizing expected accepted tokens per
+         millisecond given draft confidences, Tier 1 VRAM hot coverage, and cold-expert
+         loading budget per layer.
+      2. Deduplicates and aggregates routed cold experts across speculative candidates
+         sharing a KV prefix so each cold expert is loaded once per verify step.
+    """
+
+    def __init__(
+        self,
+        offload_engine: DoorbellOffloadEngine | None = None,
+        *,
+        min_draft_width: int = 1,
+        max_draft_width: int = 8,
+        cold_budget_per_layer: int = 16,
+        ema_alpha: float = 0.25,
+    ) -> None:
+        if int(min_draft_width) < 1:
+            raise ValueError(f"min_draft_width must be >= 1, got {min_draft_width}")
+        if int(max_draft_width) < int(min_draft_width):
+            raise ValueError("max_draft_width must be >= min_draft_width")
+        if int(cold_budget_per_layer) < 1:
+            raise ValueError("cold_budget_per_layer must be >= 1")
+        if not (0.0 < float(ema_alpha) <= 1.0):
+            raise ValueError("ema_alpha must be in (0, 1]")
+
+        self.offload_engine = offload_engine
+        self.min_draft_width = int(min_draft_width)
+        self.max_draft_width = int(max_draft_width)
+        self.cold_budget_per_layer = int(cold_budget_per_layer)
+        self.ema_alpha = float(ema_alpha)
+
+        self._ema_accept_rate: float = 0.65
+        self._ema_cold_per_draft: float = 2.0
+        self.total_plans: int = 0
+        self.total_observations: int = 0
+        self.total_drafted: int = 0
+        self.total_accepted: int = 0
+
+    def _is_vram_hot(self, layer_id: int, expert_id: int) -> bool:
+        if self.offload_engine is None:
+            return False
+        return self.offload_engine.store.is_vram_hot_fast(layer_id, expert_id)
+
+    def _estimate_layer_costs_ms(self) -> tuple[float, float]:
+        base_ms = 1.0
+        cold_ms_per_exp = 0.35
+        if self.offload_engine is not None:
+            summary = self.offload_engine.tier_cost_summary()
+            hot_ms = float(summary.get("hot_ms", 0.0))
+            cold_ms = float(summary.get("cold_miss_ms", 0.0))
+            if hot_ms > 0.0:
+                base_ms = max(0.1, hot_ms)
+            if cold_ms > 0.0:
+                cold_ms_per_exp = max(0.05, cold_ms)
+        return base_ms, cold_ms_per_exp
+
+    def plan_adaptive_expansion(
+        self,
+        draft_confidences: Sequence[float],
+        *,
+        predicted_experts_by_layer: Mapping[int, Sequence[Sequence[int]]] | None = None,
+        base_verify_width: int | None = None,
+        active_slots: int = 1,
+    ) -> S2MoEExpansionPlan:
+        """Choose strictly-lossless draft width maximizing expected accepted tokens/ms."""
+        self.total_plans += 1
+        confs = [max(0.0, min(1.0, float(c))) for c in draft_confidences]
+        upper = min(self.max_draft_width, len(confs)) if confs else self.min_draft_width
+        if base_verify_width is not None:
+            upper = min(upper, max(1, int(base_verify_width)))
+        upper = max(self.min_draft_width, upper)
+
+        base_ms, cold_ms_per_exp = self._estimate_layer_costs_ms()
+        hot_cov = (
+            self.offload_engine.store.vram_hot_coverage()
+            if self.offload_engine is not None
+            else 0.0
+        )
+        slot_scale = max(1, int(active_slots))
+        baseline_tps = 1.0 / max(1e-6, base_ms + cold_ms_per_exp * (1.0 - hot_cov))
+
+        best_k = self.min_draft_width
+        best_cold = 0.0
+        best_ms = base_ms
+        best_gain = 1.0
+        best_reason = "min_draft_width"
+
+        cum_accept_prob = 1.0
+        expected_tokens = 1.0  # Bonus token from target verify is always produced.
+
+        for k in range(1, upper + 1):
+            p_k = confs[k - 1] if k <= len(confs) else self._ema_accept_rate
+            cum_accept_prob *= p_k
+            expected_tokens += cum_accept_prob
+
+            if predicted_experts_by_layer:
+                layer_cold_counts: list[int] = []
+                for lid, cand_lists in predicted_experts_by_layer.items():
+                    cold_union: set[int] = set()
+                    for cand_idx in range(min(k, len(cand_lists))):
+                        for eid in cand_lists[cand_idx]:
+                            ei = int(eid)
+                            if not self._is_vram_hot(int(lid), ei):
+                                cold_union.add(ei)
+                    layer_cold_counts.append(len(cold_union))
+                exp_cold = (
+                    float(sum(layer_cold_counts)) / float(len(layer_cold_counts))
+                    if layer_cold_counts
+                    else 0.0
+                )
+                max_layer_cold = max(layer_cold_counts) if layer_cold_counts else 0
+            else:
+                # Sublinear union growth across k speculative tokens sharing context.
+                exp_cold = self._ema_cold_per_draft * (1.0 - hot_cov) * math.sqrt(float(k))
+                max_layer_cold = int(math.ceil(exp_cold))
+
+            if k > self.min_draft_width and max_layer_cold > self.cold_budget_per_layer:
+                if best_reason == "min_draft_width":
+                    best_reason = "cold_budget_cap"
+                break
+
+            est_ms = base_ms * (1.0 + 0.08 * float(k - 1) * math.sqrt(float(slot_scale))) + (
+                cold_ms_per_exp * exp_cold
+            )
+            tps = expected_tokens / max(1e-6, est_ms)
+            gain = tps / max(1e-6, baseline_tps)
+
+            if k == self.min_draft_width or gain > best_gain:
+                best_k = k
+                best_cold = exp_cold
+                best_ms = est_ms
+                best_gain = gain
+                best_reason = "optimal_lossless_tps"
+
+        return S2MoEExpansionPlan(
+            draft_width=int(best_k),
+            expected_unique_cold=float(best_cold),
+            estimated_verify_ms=float(best_ms),
+            estimated_tps_gain=float(best_gain),
+            reason=best_reason,
+        )
+
+    def aggregate_shared_kv_candidates(
+        self,
+        candidate_experts_by_layer: Mapping[int, Sequence[Sequence[int]]],
+        *,
+        prefix_keys: Sequence[int] | None = None,
+    ) -> S2MoECandidateAggregate:
+        """Deduplicate and count routed experts across shared-KV speculative candidates."""
+        unique_by_layer: dict[int, list[int]] = {}
+        cold_by_layer: dict[int, list[int]] = {}
+        mult_by_layer: dict[int, dict[int, int]] = {}
+        total_raw_routes = 0
+        total_unique_routes = 0
+        num_cands = 0
+
+        for lid_raw, cand_lists in sorted(candidate_experts_by_layer.items()):
+            lid = int(lid_raw)
+            num_cands = max(num_cands, len(cand_lists))
+            counts: dict[int, int] = {}
+            for cand_eids in cand_lists:
+                for eid_raw in cand_eids:
+                    ei = int(eid_raw)
+                    counts[ei] = counts.get(ei, 0) + 1
+                    total_raw_routes += 1
+            uniq = sorted(counts.keys())
+            cold = [ei for ei in uniq if not self._is_vram_hot(lid, ei)]
+            unique_by_layer[lid] = uniq
+            cold_by_layer[lid] = cold
+            mult_by_layer[lid] = {ei: counts[ei] for ei in uniq}
+            total_unique_routes += len(uniq)
+
+        prefix_groups: dict[int, list[int]] = {}
+        if prefix_keys is not None:
+            for idx, pkey in enumerate(prefix_keys):
+                pk = int(pkey)
+                prefix_groups.setdefault(pk, []).append(idx)
+        elif num_cands > 0:
+            prefix_groups[0] = list(range(num_cands))
+
+        dedup_savings = (
+            float(total_raw_routes - total_unique_routes) / float(total_raw_routes)
+            if total_raw_routes > 0
+            else 0.0
+        )
+        return S2MoECandidateAggregate(
+            unique_experts_by_layer=unique_by_layer,
+            cold_experts_by_layer=cold_by_layer,
+            multiplicity_by_layer=mult_by_layer,
+            shared_prefix_groups=prefix_groups,
+            dedup_savings_ratio=dedup_savings,
+        )
+
+    def observe_verify_outcome(
+        self,
+        k_drafted: int,
+        n_accepted: int,
+        unique_cold_experts: int = 0,
+    ) -> None:
+        """Update online acceptance and cold-expert EWMA statistics after verify."""
+        k = max(1, int(k_drafted))
+        acc = max(0, min(k, int(n_accepted)))
+        rate = float(acc) / float(k)
+        cold_per_tok = float(max(0, int(unique_cold_experts))) / math.sqrt(float(k))
+        a = self.ema_alpha
+        if self.total_observations == 0:
+            self._ema_accept_rate = rate
+            if unique_cold_experts > 0:
+                self._ema_cold_per_draft = cold_per_tok
+        else:
+            self._ema_accept_rate = (1.0 - a) * self._ema_accept_rate + a * rate
+            if unique_cold_experts > 0:
+                self._ema_cold_per_draft = (1.0 - a) * self._ema_cold_per_draft + a * cold_per_tok
+        self.total_observations += 1
+        self.total_drafted += k
+        self.total_accepted += acc
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "min_draft_width": self.min_draft_width,
+            "max_draft_width": self.max_draft_width,
+            "cold_budget_per_layer": self.cold_budget_per_layer,
+            "ema_accept_rate": self._ema_accept_rate,
+            "ema_cold_per_draft": self._ema_cold_per_draft,
+            "total_plans": self.total_plans,
+            "total_observations": self.total_observations,
+            "total_drafted": self.total_drafted,
+            "total_accepted": self.total_accepted,
+        }
+
+
 __all__ = [
     "EXPERTS_MATE_ALIGNMENT",
     "EXPERTS_MATE_MAGIC",
@@ -2956,6 +3639,9 @@ __all__ = [
     "LearnedResidualLookaheadPredictor",
     "MateAsyncOffloadManager",
     "ResidentExpertSelfDrafter",
+    "S2MoECandidateAggregate",
+    "S2MoEExpansionPlan",
+    "S2MoELosslessSpecHelper",
     "SpecterSpeculativePrefetcher",
     "ThreeTierExpertStore",
     "align_up_4k",

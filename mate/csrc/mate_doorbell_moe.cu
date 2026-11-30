@@ -121,7 +121,8 @@ __global__ __launch_bounds__(1, 1) void doorbell_kick_kernel(
     int32_t max_misses,
     int32_t layer_id,
     int32_t expected_seq,
-    int32_t skip_if_no_miss) {
+    int32_t skip_if_no_miss,
+    int32_t zero_slot_id) {
     __shared__ int32_t sh_misses[DOORBELL_SH_MAX_MISSES];
 
     int32_t cap = max_misses;
@@ -138,7 +139,10 @@ __global__ __launch_bounds__(1, 1) void doorbell_kick_kernel(
         if (eid < 0 || eid >= num_experts) {
             continue;
         }
-        if (slot_table[eid] >= 0) {
+        const int32_t slot_val = slot_table[eid];
+        const bool is_zero_dummy =
+            (zero_slot_id >= 0) && ((slot_val & 0x1FFFFFFF) == zero_slot_id);
+        if (slot_val >= 0 && !is_zero_dummy) {
             continue;
         }
         // Check duplicate and find sorted insertion position in SMEM (ascending logical eid).
@@ -354,6 +358,31 @@ __global__ __launch_bounds__(PSR_THREADS, 2) void psr_merge_partials_kernel(
     }
 }
 
+__global__ void build_graph_slot_ids_kernel(
+    const int32_t* __restrict__ topk_ids,
+    const int32_t* __restrict__ slot_table,
+    int32_t* __restrict__ out_slot_ids,
+    int32_t total_routes,
+    int32_t num_experts,
+    int32_t zero_slot_id) {
+    const int32_t idx = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx >= total_routes) {
+        return;
+    }
+    const int32_t eid = topk_ids[idx];
+    if (eid < 0 || eid >= num_experts) {
+        out_slot_ids[idx] = zero_slot_id;
+        return;
+    }
+    const int32_t slot_val = slot_table[eid];
+    if (slot_val < 0) {
+        out_slot_ids[idx] = zero_slot_id;
+        return;
+    }
+    const int32_t phys_slot = slot_val & 0x1FFFFFFF;
+    out_slot_ids[idx] = (phys_slot == zero_slot_id) ? zero_slot_id : phys_slot;
+}
+
 }  // namespace
 
 void mate_cuda_doorbell_kick(
@@ -362,7 +391,8 @@ void mate_cuda_doorbell_kick(
     torch::Tensor slot_table,
     int64_t layer_id,
     int64_t expected_seq,
-    bool skip_if_no_miss) {
+    bool skip_if_no_miss,
+    int64_t zero_slot_id) {
     TORCH_CHECK(mailbox.scalar_type() == torch::kInt32, "mailbox must be int32");
     TORCH_CHECK(mailbox.is_contiguous(), "mailbox must be contiguous");
     TORCH_CHECK(
@@ -396,8 +426,43 @@ void mate_cuda_doorbell_kick(
         max_misses,
         static_cast<int32_t>(layer_id),
         static_cast<int32_t>(expected_seq),
-        skip_if_no_miss ? 1 : 0);
+        skip_if_no_miss ? 1 : 0,
+        static_cast<int32_t>(zero_slot_id));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+torch::Tensor mate_cuda_build_graph_slot_ids(
+    torch::Tensor topk_ids,
+    torch::Tensor slot_table,
+    int64_t zero_slot_id) {
+    TORCH_CHECK(topk_ids.is_cuda(), "topk_ids must be a CUDA tensor");
+    TORCH_CHECK(slot_table.is_cuda(), "slot_table must be a CUDA tensor");
+    TORCH_CHECK(topk_ids.scalar_type() == torch::kInt32, "topk_ids must be int32");
+    TORCH_CHECK(slot_table.scalar_type() == torch::kInt32, "slot_table must be int32");
+    TORCH_CHECK(zero_slot_id >= 0, "zero_slot_id must be >= 0");
+
+    c10::cuda::CUDAGuard device_guard(topk_ids.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(topk_ids.get_device()).stream();
+
+    auto topk_c = topk_ids.contiguous();
+    auto slot_c = slot_table.contiguous();
+    auto out = torch::empty_like(topk_c);
+
+    const int32_t total_routes = static_cast<int32_t>(topk_c.numel());
+    if (total_routes > 0) {
+        const int32_t num_experts = static_cast<int32_t>(slot_c.numel());
+        constexpr int32_t kThreads = 256;
+        const int32_t blocks = (total_routes + kThreads - 1) / kThreads;
+        build_graph_slot_ids_kernel<<<blocks, kThreads, 0, stream>>>(
+            topk_c.data_ptr<int32_t>(),
+            slot_c.data_ptr<int32_t>(),
+            out.data_ptr<int32_t>(),
+            total_routes,
+            num_experts,
+            static_cast<int32_t>(zero_slot_id));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return out;
 }
 
 void mate_cuda_doorbell_wait(
@@ -637,7 +702,14 @@ void register_doorbell_ops(pybind11::module_& m) {
           py::arg("slot_table"),
           py::arg("layer_id") = 0,
           py::arg("expected_seq") = -1,
-          py::arg("skip_if_no_miss") = false);
+          py::arg("skip_if_no_miss") = false,
+          py::arg("zero_slot_id") = -1);
+
+    m.def("mate_cuda_build_graph_slot_ids", &mate_cuda_build_graph_slot_ids,
+          "CUDA-Graph-safe mapping from logical topk_ids to VRAM slot indices with zero-slot fallback",
+          py::arg("topk_ids"),
+          py::arg("slot_table"),
+          py::arg("zero_slot_id"));
 
     m.def("mate_cuda_doorbell_wait", &mate_cuda_doorbell_wait,
           "1-thread CUDA-Graph-safe GPU doorbell WAIT polling done_seq via ld.acquire.sys",

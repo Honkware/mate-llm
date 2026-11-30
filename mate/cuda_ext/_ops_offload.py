@@ -113,6 +113,7 @@ class _CpuAsyncOffloadManager:
         device_index: int = 0,
         nvme_path: str = "",
         io_threads: int = 2,
+        reserve_zero_slot: bool = False,
     ) -> None:
         if int(vram_slots) <= 0:
             raise ValueError("vram_slots must be >= 1")
@@ -128,21 +129,28 @@ class _CpuAsyncOffloadManager:
         self._expert_bytes = int(expert_bytes)
         self._device_index = int(device_index)
         self._io_threads = int(io_threads)
+        self._reserve_zero_slot = bool(reserve_zero_slot)
+        self._zero_slot_idx = self._vram_slots if self._reserve_zero_slot else -1
 
+        alloc_vram_slots = self._vram_slots + (1 if self._reserve_zero_slot else 0)
         self._vram_slab = torch.zeros(
-            (self._vram_slots, self._expert_bytes), dtype=torch.uint8, device="cpu"
+            (alloc_vram_slots, self._expert_bytes), dtype=torch.uint8, device="cpu"
         )
         self._ram_slab = torch.zeros(
             (self._ram_slots, self._expert_bytes), dtype=torch.uint8, device="cpu"
         )
 
         self._nvme_fd: int = -1
+        self._direct_io_active: bool = False
         self._closed: bool = False
 
         self._mu = threading.Lock()
         self._state_cv = threading.Condition(self._mu)
 
-        self._vram_meta: list[_VramSlotMeta] = [_VramSlotMeta() for _ in range(self._vram_slots)]
+        self._vram_meta: list[_VramSlotMeta] = [_VramSlotMeta() for _ in range(alloc_vram_slots)]
+        if self._reserve_zero_slot:
+            self._vram_meta[self._zero_slot_idx].pinned = True
+            self._vram_meta[self._zero_slot_idx].state = _STATE_READY
         self._vram_free: list[int] = list(range(self._vram_slots - 1, -1, -1))
         # OrderedDict preserves O(1) LRU: oldest (LRU) at start, newest (MRU) at end.
         self._vram_lru: OrderedDict[int, None] = OrderedDict()
@@ -181,7 +189,7 @@ class _CpuAsyncOffloadManager:
             self._workers.append(t)
 
         if nvme_path:
-            self.open_nvme_file(nvme_path, parse_experts_mate=True)
+            self.open_nvme_file(nvme_path, parse_experts_mate=True, use_direct_io=False)
 
     @property
     def vram_capacity(self) -> int:
@@ -198,6 +206,19 @@ class _CpuAsyncOffloadManager:
     @property
     def device_index(self) -> int:
         return self._device_index
+
+    @property
+    def has_zero_slot(self) -> bool:
+        return self._reserve_zero_slot
+
+    @property
+    def zero_slot_index(self) -> int:
+        return self._zero_slot_idx
+
+    @property
+    def direct_io_active(self) -> bool:
+        with self._mu:
+            return self._direct_io_active
 
     def _enqueue_job(self, job: _NvmeJob) -> None:
         with self._io_cv:
@@ -364,7 +385,12 @@ class _CpuAsyncOffloadManager:
                     self._pending_nvme_jobs -= 1
                 self._state_cv.notify_all()
 
-    def open_nvme_file(self, path: str | Path, parse_experts_mate: bool = True) -> int:
+    def open_nvme_file(
+        self,
+        path: str | Path,
+        parse_experts_mate: bool = True,
+        use_direct_io: bool = False,
+    ) -> int:
         path_str = str(path)
         if not path_str:
             raise ValueError("nvme path must be non-empty")
@@ -417,6 +443,9 @@ class _CpuAsyncOffloadManager:
             os.close(new_fd)
             raise
 
+        # CPU fallback uses Python os.pread (unaligned bytes buffer), so keep buffered fd
+        # and report direct_io_active=False cleanly.
+        _ = use_direct_io
         old_fd = -1
         with self._mu:
             if self._closed:
@@ -854,7 +883,8 @@ class _CpuAsyncOffloadManager:
 
     def get_vram_slot_tensor(self, slot_idx: int) -> torch.Tensor:
         s = int(slot_idx)
-        if s < 0 or s >= self._vram_slots:
+        max_slots = self._vram_slots + (1 if self._reserve_zero_slot else 0)
+        if s < 0 or s >= max_slots:
             raise ValueError("vram slot_idx out of range")
         return self._vram_slab[s]
 
@@ -863,6 +893,11 @@ class _CpuAsyncOffloadManager:
         if s < 0 or s >= self._ram_slots:
             raise ValueError("ram slot_idx out of range")
         return self._ram_slab[s]
+
+    def get_zero_slot_tensor(self) -> torch.Tensor:
+        if not self._reserve_zero_slot or self._zero_slot_idx < 0:
+            raise RuntimeError("zero_slot is not reserved on this MateAsyncOffloadManager")
+        return self._vram_slab[self._zero_slot_idx]
 
     def stats(self) -> dict[str, int]:
         with self._mu:
@@ -933,6 +968,7 @@ class MateAsyncOffloadManager:
         device_index: int = 0,
         nvme_path: str | Path = "",
         io_threads: int = 2,
+        reserve_zero_slot: bool = False,
         force_fallback: bool = False,
     ) -> None:
         nvme_str = str(nvme_path) if nvme_path else ""
@@ -951,6 +987,7 @@ class MateAsyncOffloadManager:
                 int(device_index),
                 nvme_str,
                 int(io_threads),
+                bool(reserve_zero_slot),
             )
             self._backend = "cuda_cpp"
         else:
@@ -961,6 +998,7 @@ class MateAsyncOffloadManager:
                 int(device_index),
                 nvme_str,
                 int(io_threads),
+                bool(reserve_zero_slot),
             )
             self._backend = "cpu_fallback"
 
@@ -984,14 +1022,34 @@ class MateAsyncOffloadManager:
     def device_index(self) -> int:
         return int(self._impl.device_index)
 
+    @property
+    def has_zero_slot(self) -> bool:
+        return bool(self._impl.has_zero_slot)
+
+    @property
+    def zero_slot_index(self) -> int:
+        return int(self._impl.zero_slot_index)
+
+    @property
+    def direct_io_active(self) -> bool:
+        return bool(self._impl.direct_io_active)
+
     def __enter__(self) -> MateAsyncOffloadManager:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
 
-    def open_nvme_file(self, path: str | Path, *, parse_experts_mate: bool = True) -> int:
-        return int(self._impl.open_nvme_file(str(path), bool(parse_experts_mate)))
+    def open_nvme_file(
+        self,
+        path: str | Path,
+        *,
+        parse_experts_mate: bool = True,
+        use_direct_io: bool = False,
+    ) -> int:
+        return int(
+            self._impl.open_nvme_file(str(path), bool(parse_experts_mate), bool(use_direct_io))
+        )
 
     def register_nvme_expert(
         self, layer_id: int, expert_id: int, file_offset: int, payload_bytes: int
@@ -1065,6 +1123,9 @@ class MateAsyncOffloadManager:
     def get_ram_slot_tensor(self, slot_idx: int) -> torch.Tensor:
         return self._impl.get_ram_slot_tensor(int(slot_idx))
 
+    def get_zero_slot_tensor(self) -> torch.Tensor:
+        return self._impl.get_zero_slot_tensor()
+
     def stats(self) -> dict[str, int]:
         raw = self._impl.stats()
         return {str(k): int(v) for k, v in raw.items()}
@@ -1087,6 +1148,7 @@ def create_async_offload_manager(
     device_index: int = 0,
     nvme_path: str | Path = "",
     io_threads: int = 2,
+    reserve_zero_slot: bool = False,
     force_fallback: bool = False,
 ) -> MateAsyncOffloadManager:
     """Create a MateAsyncOffloadManager backed by CUDA C++ or CPU fallback."""
@@ -1097,6 +1159,7 @@ def create_async_offload_manager(
         device_index=device_index,
         nvme_path=nvme_path,
         io_threads=io_threads,
+        reserve_zero_slot=reserve_zero_slot,
         force_fallback=force_fallback,
     )
 

@@ -1830,12 +1830,489 @@ class SparseR4KVCache:
         }
 
 
-class MLALatentFP4Cache:
-    """DeepSeek-V4.1 CSA2 (Full/Reindex/Reuse) + FP4 MLA latent KV cache & Hy4 IndexPool.
+_VALID_MLA_QUANT_MODES = frozenset({"fp4", "raq_2p5b"})
+_DUAL2P5_FP4_LUT = (
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+)
+_DUAL2P5_2B_LUT = (-1.5, -0.5, 0.5, 1.5)
 
-    Packs 512-dim compressed latent ``c_kv`` in 4-bit E2M1 + FP16 block scales + 64-dim
-    ``k_pe`` (<= 890 B/tok including amortized block summaries) with cross-layer CSA2
-    block-index sharing and adaptive ``kv_tier in {"vram", "pinned_ram"}``.
+
+def _align_high_channels(d_c: int, high_ratio: float, group_size: int) -> int:
+    if not math.isfinite(high_ratio) or high_ratio < 0.0 or high_ratio > 1.0:
+        raise ValueError(f"high_ratio must be in [0.0, 1.0], got {high_ratio}")
+    if d_c % group_size != 0:
+        raise ValueError(f"d_c={d_c} must be divisible by group_size={group_size}")
+    raw = int(round(d_c * float(high_ratio)))
+    aligned = (raw // group_size) * group_size
+    if aligned == 0 and high_ratio > 0.0 and d_c >= group_size:
+        aligned = group_size
+    return max(0, min(d_c, aligned))
+
+
+def compute_raq_mla_dual_role_transform(
+    c_kv_calib: torch.Tensor,
+    *,
+    high_ratio: float = 0.25,
+    group_size: int = 16,
+    eps: float = 1e-6,
+) -> dict[str, Any]:
+    """Compute offline-fusible RAQ-MLA / QuantMLA dual-role latent transform A_c and A_c^-1.
+
+    Ranks latent channels by calibration outlier/RMS energy, permutes the top
+    ``high_channels`` (default 25%, quantized at 4-bit E2M1) ahead of the remaining
+    low-precision channels (quantized at 2-bit symmetric, yielding 2.50 bpe), and
+    applies invertible per-channel RMS whitening ``A_c = P @ diag(s)`` with exact
+    inverse ``A_c_inv = diag(1/s) @ P^T`` so ``W_UK`` and ``W_UV`` absorb ``A_c_inv``
+    offline with zero online rotation overhead.
+
+    Args:
+        c_kv_calib: Calibration latent activations of shape ``[..., D_c]``.
+        high_ratio: Fraction of channels assigned to 4-bit E2M1 (default 0.25 -> 2.50 bpe).
+        group_size: Quantization group size (16 or 32) for channel-count alignment.
+        eps: Numerical floor for RMS whitening scales.
+
+    Returns:
+        Dict with ``A_c`` (``[D_c, D_c]``), ``A_c_inv`` (``[D_c, D_c]``),
+        ``perm`` (``[D_c]``), ``channel_scales`` (``[D_c]``),
+        ``high_channels`` (int), and ``effective_bpe`` (float).
+    """
+    if c_kv_calib.ndim < 2:
+        raise ValueError(f"c_kv_calib must be at least 2D [..., D_c], got {tuple(c_kv_calib.shape)}")
+    if group_size not in (16, 32):
+        raise ValueError(f"group_size must be 16 or 32, got {group_size}")
+    x = c_kv_calib.detach().reshape(-1, c_kv_calib.shape[-1]).to(torch.float32)
+    d_c = int(x.shape[-1])
+    high_channels = _align_high_channels(d_c, high_ratio, group_size)
+
+    # Channel importance: RMS energy + peak outlier weighting.
+    rms = torch.sqrt(torch.mean(x * x, dim=0) + float(eps))
+    peak = torch.amax(torch.abs(x), dim=0)
+    importance = rms + 0.25 * peak
+    perm = torch.argsort(importance, descending=True)
+
+    # Per-channel whitening scale on original channels so transformed channels have ~unit RMS.
+    # For row-vector latent c_kv: c_tilde = c_kv @ A_c, where A_c[:, j] = e_{perm[j]} * inv_rms[perm[j]].
+    inv_rms = (1.0 / torch.clamp(rms, min=float(eps))).to(torch.float32)
+    eye = torch.eye(d_c, dtype=torch.float32, device=x.device)
+    a_c = eye.index_select(1, perm) * inv_rms.index_select(0, perm).unsqueeze(0)
+    # Exact inverse: A_c @ A_c_inv = I.
+    a_c_inv = eye.index_select(0, perm) * rms.index_select(0, perm).unsqueeze(1)
+    effective_bpe = (4.0 * high_channels + 2.0 * (d_c - high_channels)) / float(d_c)
+
+    return {
+        "A_c": a_c,
+        "A_c_inv": a_c_inv,
+        "perm": perm,
+        "channel_scales": inv_rms,
+        "high_channels": int(high_channels),
+        "effective_bpe": float(effective_bpe),
+    }
+
+
+def fuse_raq_mla_weights(
+    w_uk: torch.Tensor,
+    w_uv: torch.Tensor,
+    a_c_inv: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Offline-fold A_c^-1 into MLA absorbed projection weights W_UK and W_UV.
+
+    Given ``c_tilde = c_kv @ A_c`` (row vectors):
+      - Absorbed key score: ``q_nope @ c_kv^T = (q_nope @ A_c_inv^T) @ c_tilde^T``.
+        Since ``q_nope = h_q @ W_UK`` with ``W_UK`` having last dim ``D_c`` (e.g.
+        ``[..., D_c]``), folding ``W_UK_fused = W_UK @ A_c_inv^T`` produces
+        ``q_nope_fused = h_q @ W_UK_fused = q_nope @ A_c_inv^T`` with zero online rotation.
+      - Absorbed value projection: ``(p @ c_kv) @ W_UV = (p @ c_tilde) @ (A_c_inv @ W_UV)``
+        when ``W_UV`` has input dim ``D_c`` on axis ``-2`` (``[..., D_c, D_out]``),
+        or ``W_UV @ A_c_inv^T`` when ``W_UV`` is stored in ``nn.Linear`` layout
+        ``[D_out, D_c]`` (last dim == ``D_c`` and ``D_out != D_c``).
+
+    Args:
+        w_uk: Key up-projection weight with last dimension ``D_c`` (``[..., D_c]``).
+        w_uv: Value up-projection weight with either axis ``-2`` or axis ``-1`` equal to ``D_c``.
+        a_c_inv: Inverse latent transform ``[D_c, D_c]`` from
+            :func:`compute_raq_mla_dual_role_transform`.
+
+    Returns:
+        Tuple ``(w_uk_fused, w_uv_fused)`` preserving input dtypes and shapes.
+    """
+    d_c = int(a_c_inv.shape[0])
+    if a_c_inv.ndim != 2 or a_c_inv.shape != (d_c, d_c):
+        raise ValueError(f"a_c_inv must be square [D_c, D_c], got {tuple(a_c_inv.shape)}")
+    if int(w_uk.shape[-1]) != d_c:
+        raise ValueError(f"w_uk last dim {w_uk.shape[-1]} must match D_c={d_c}")
+
+    inv_f32 = a_c_inv.to(device=w_uk.device, dtype=torch.float32)
+    w_uk_fused = torch.matmul(w_uk.to(torch.float32), inv_f32.transpose(0, 1)).to(w_uk.dtype)
+
+    inv_uv = a_c_inv.to(device=w_uv.device, dtype=torch.float32)
+    if w_uv.ndim >= 2 and int(w_uv.shape[-2]) == d_c:
+        w_uv_fused = torch.matmul(inv_uv, w_uv.to(torch.float32)).to(w_uv.dtype)
+    elif int(w_uv.shape[-1]) == d_c:
+        w_uv_fused = torch.matmul(w_uv.to(torch.float32), inv_uv.transpose(0, 1)).to(w_uv.dtype)
+    else:
+        raise ValueError(
+            f"w_uv shape {tuple(w_uv.shape)} must have D_c={d_c} on axis -2 or -1"
+        )
+    return w_uk_fused, w_uv_fused
+
+
+def _fp4_e2m1_quantize_tensor(x: torch.Tensor) -> torch.Tensor:
+    ax = torch.abs(x)
+    mag = torch.zeros_like(ax, dtype=torch.uint8)
+    mag = torch.where(ax >= 0.25, torch.full_like(mag, 1), mag)
+    mag = torch.where(ax >= 0.75, torch.full_like(mag, 2), mag)
+    mag = torch.where(ax >= 1.25, torch.full_like(mag, 3), mag)
+    mag = torch.where(ax >= 1.75, torch.full_like(mag, 4), mag)
+    mag = torch.where(ax >= 2.50, torch.full_like(mag, 5), mag)
+    mag = torch.where(ax >= 3.50, torch.full_like(mag, 6), mag)
+    mag = torch.where(ax >= 5.00, torch.full_like(mag, 7), mag)
+    sign = torch.where((x < 0.0) & (mag > 0), torch.full_like(mag, 8), torch.zeros_like(mag))
+    return (sign | mag).to(torch.uint8)
+
+
+def mla_dual2p5_pack_ref(
+    c_kv: torch.Tensor,
+    k_pe: torch.Tensor,
+    *,
+    high_channels: int,
+    group_size: int = 16,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact CPU/GPU reference packer for RAQ-MLA / QuantMLA 2.5-bit dual-role latents.
+
+    Matches ``mla_dual2p5_pack_kernel`` bit-for-bit:
+      - First ``high_channels``: 4-bit E2M1 nibbles (2 values per byte).
+      - Remaining ``d_c - high_channels``: 2-bit symmetric codes ``{-1.5, -0.5, +0.5, +1.5}``
+        (4 values per byte).
+      - Per-group FP16 scales of shape ``[..., d_c // group_size]``.
+    """
+    if group_size not in (16, 32):
+        raise ValueError(f"group_size must be 16 or 32, got {group_size}")
+    orig_prefix = c_kv.shape[:-1]
+    d_c = int(c_kv.shape[-1])
+    if d_c % group_size != 0:
+        raise ValueError(f"d_c={d_c} must be divisible by group_size={group_size}")
+    if high_channels < 0 or high_channels > d_c or (high_channels % group_size) != 0:
+        raise ValueError(
+            f"high_channels={high_channels} must be in [0, {d_c}] and divisible by {group_size}"
+        )
+
+    c_flat = c_kv.reshape(-1, d_c).to(torch.float32)
+    n_tok = int(c_flat.shape[0])
+    n_groups = d_c // group_size
+    high_groups = high_channels // group_size
+    low_channels = d_c - high_channels
+    low_groups = low_channels // group_size
+    c_bpt = (high_channels // 2) + (low_channels // 4)
+
+    packed = torch.zeros((n_tok, c_bpt), dtype=torch.uint8, device=c_kv.device)
+    scales = torch.zeros((n_tok, n_groups), dtype=torch.float16, device=c_kv.device)
+
+    if high_channels > 0:
+        c_hi = c_flat[:, :high_channels].reshape(n_tok, high_groups, group_size)
+        amax_hi = torch.amax(torch.abs(c_hi), dim=-1)
+        sc_hi = torch.where(amax_hi > 1e-8, amax_hi / 6.0, torch.zeros_like(amax_hi))
+        sc_hi_f16 = sc_hi.to(torch.float16)
+        scales[:, :high_groups] = sc_hi_f16
+        sc_hi_eff = sc_hi_f16.to(torch.float32)
+        inv_hi = torch.where(sc_hi_eff > 1e-8, 1.0 / sc_hi_eff, torch.zeros_like(sc_hi_eff))
+        q_hi = _fp4_e2m1_quantize_tensor(c_hi * inv_hi.unsqueeze(-1)).reshape(n_tok, high_channels)
+        packed[:, : high_channels // 2] = q_hi[:, 0::2] | (q_hi[:, 1::2] << 4)
+
+    if low_channels > 0:
+        c_lo = c_flat[:, high_channels:].reshape(n_tok, low_groups, group_size)
+        amax_lo = torch.amax(torch.abs(c_lo), dim=-1)
+        sc_lo = torch.where(amax_lo > 1e-8, amax_lo / 1.5, torch.zeros_like(amax_lo))
+        sc_lo_f16 = sc_lo.to(torch.float16)
+        scales[:, high_groups:] = sc_lo_f16
+        sc_lo_eff = sc_lo_f16.to(torch.float32)
+        inv_lo = torch.where(sc_lo_eff > 1e-8, 1.0 / sc_lo_eff, torch.zeros_like(sc_lo_eff))
+        xn = (c_lo * inv_lo.unsqueeze(-1)).reshape(n_tok, low_channels)
+        q_lo = torch.zeros_like(xn, dtype=torch.uint8)
+        q_lo = torch.where(xn >= -1.0, torch.full_like(q_lo, 1), q_lo)
+        q_lo = torch.where(xn >= 0.0, torch.full_like(q_lo, 2), q_lo)
+        q_lo = torch.where(xn >= 1.0, torch.full_like(q_lo, 3), q_lo)
+        packed[:, high_channels // 2 :] = (
+            q_lo[:, 0::4] | (q_lo[:, 1::4] << 2) | (q_lo[:, 2::4] << 4) | (q_lo[:, 3::4] << 6)
+        )
+
+    return (
+        packed.reshape(*orig_prefix, c_bpt),
+        scales.reshape(*orig_prefix, n_groups),
+        k_pe,
+    )
+
+
+def mla_dual2p5_unpack_ref(
+    c_packed: torch.Tensor,
+    c_scales: torch.Tensor,
+    *,
+    d_c: int,
+    high_channels: int,
+    group_size: int = 16,
+) -> torch.Tensor:
+    """Exact CPU/GPU reference unpacker for RAQ-MLA / QuantMLA 2.5-bit dual-role latents."""
+    if group_size not in (16, 32):
+        raise ValueError(f"group_size must be 16 or 32, got {group_size}")
+    orig_prefix = c_packed.shape[:-1]
+    n_groups = d_c // group_size
+    high_groups = high_channels // group_size
+    low_channels = d_c - high_channels
+    low_groups = low_channels // group_size
+    c_bpt = (high_channels // 2) + (low_channels // 4)
+
+    p_flat = c_packed.reshape(-1, c_bpt)
+    s_flat = c_scales.reshape(-1, n_groups).to(torch.float32)
+    n_tok = int(p_flat.shape[0])
+    out = torch.zeros((n_tok, d_c), dtype=torch.float32, device=c_packed.device)
+
+    if high_channels > 0:
+        lut4 = torch.tensor(_DUAL2P5_FP4_LUT, dtype=torch.float32, device=c_packed.device)
+        p_hi = p_flat[:, : high_channels // 2]
+        lo_n = (p_hi & 0x0F).to(torch.long)
+        hi_n = ((p_hi >> 4) & 0x0F).to(torch.long)
+        nibs = torch.stack([lo_n, hi_n], dim=-1).reshape(n_tok, high_groups, group_size)
+        out[:, :high_channels] = (lut4[nibs] * s_flat[:, :high_groups].unsqueeze(-1)).reshape(
+            n_tok, high_channels
+        )
+
+    if low_channels > 0:
+        lut2 = torch.tensor(_DUAL2P5_2B_LUT, dtype=torch.float32, device=c_packed.device)
+        p_lo = p_flat[:, high_channels // 2 :]
+        c0 = (p_lo & 0x03).to(torch.long)
+        c1 = ((p_lo >> 2) & 0x03).to(torch.long)
+        c2 = ((p_lo >> 4) & 0x03).to(torch.long)
+        c3 = ((p_lo >> 6) & 0x03).to(torch.long)
+        codes = torch.stack([c0, c1, c2, c3], dim=-1).reshape(n_tok, low_groups, group_size)
+        out[:, high_channels:] = (lut2[codes] * s_flat[:, high_groups:].unsqueeze(-1)).reshape(
+            n_tok, low_channels
+        )
+
+    return out.reshape(*orig_prefix, d_c)
+
+
+def mla_dual2p5_pack(
+    c_kv_in: torch.Tensor,
+    k_pe_in: torch.Tensor,
+    c_pool_packed: torch.Tensor,
+    c_pool_scales: torch.Tensor,
+    k_pe_pool: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    *,
+    high_channels: int,
+    page_size: int = 4,
+    group_size: int = 16,
+) -> None:
+    """Pack c_kv into dual-role 2.5-bit pool using CUDA kernel if available, else PyTorch ref."""
+    if c_kv_in.is_cuda and c_pool_packed.is_cuda and cuda_ext.is_available():
+        fn = getattr(cuda_ext.get_cuda_ext(), "mate_cuda_mla_dual2p5_pack", None)
+        if fn is not None:
+            fn(
+                c_kv_in,
+                k_pe_in,
+                c_pool_packed,
+                c_pool_scales,
+                k_pe_pool,
+                slot_mapping,
+                int(high_channels),
+                int(page_size),
+                int(group_size),
+            )
+            return
+
+    packed, scales, _ = mla_dual2p5_pack_ref(
+        c_kv_in, k_pe_in, high_channels=int(high_channels), group_size=int(group_size)
+    )
+    slots = slot_mapping.reshape(-1).to(torch.long)
+    p_flat = packed.reshape(-1, packed.shape[-1]).to(c_pool_packed.device)
+    s_flat = scales.reshape(-1, scales.shape[-1]).to(c_pool_scales.device)
+    k_flat = k_pe_in.reshape(-1, k_pe_in.shape[-1]).to(device=k_pe_pool.device, dtype=k_pe_pool.dtype)
+
+    cp_view = c_pool_packed.reshape(-1, c_pool_packed.shape[-1])
+    cs_view = c_pool_scales.reshape(-1, c_pool_scales.shape[-1])
+    kp_view = k_pe_pool.reshape(-1, k_pe_pool.shape[-1])
+    cp_view.index_copy_(0, slots.to(cp_view.device), p_flat)
+    cs_view.index_copy_(0, slots.to(cs_view.device), s_flat)
+    kp_view.index_copy_(0, slots.to(kp_view.device), k_flat)
+
+
+def mla_dual2p5_decode(
+    q_nope: torch.Tensor,
+    q_pe: torch.Tensor,
+    c_pool_packed: torch.Tensor,
+    c_pool_scales: torch.Tensor,
+    k_pe_pool: torch.Tensor,
+    seq_len_tensor: torch.Tensor,
+    attn_scale: float,
+    *,
+    high_channels: int,
+    csa2_mode: int = CSA2_FULL,
+    page_size: int = 4,
+    group_size: int = 16,
+    top_k_blocks: int = 512,
+    n_sink_blocks: int = 4,
+    n_local_blocks: int = 32,
+    block_table: torch.Tensor | None = None,
+    logical_blocks: torch.Tensor | None = None,
+    cached_block_indices: torch.Tensor | None = None,
+    q_idx: torch.Tensor | None = None,
+    k_pool_summary: torch.Tensor | None = None,
+    q_pe_idx: torch.Tensor | None = None,
+    k_pe_summary: torch.Tensor | None = None,
+    idx_weights: torch.Tensor | None = None,
+    idx_scale: float = -1.0,
+    relu_scores: bool = True,
+    q_pos: torch.Tensor | None = None,
+    attn_gate: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Absorbed MLA attention over dual-role 2.5-bit packed pool (CUDA op or PyTorch ref)."""
+    if q_nope.is_cuda and c_pool_packed.is_cuda and cuda_ext.is_available():
+        fn = getattr(cuda_ext.get_cuda_ext(), "mate_cuda_mla_dual2p5_decode", None)
+        if fn is not None:
+            return fn(
+                q_nope,
+                q_pe,
+                c_pool_packed,
+                c_pool_scales,
+                k_pe_pool,
+                seq_len_tensor,
+                float(attn_scale),
+                int(high_channels),
+                int(csa2_mode),
+                int(page_size),
+                int(group_size),
+                int(top_k_blocks),
+                int(n_sink_blocks),
+                int(n_local_blocks),
+                block_table,
+                logical_blocks,
+                cached_block_indices,
+                q_idx,
+                k_pool_summary,
+                q_pe_idx,
+                k_pe_summary,
+                idx_weights,
+                float(idx_scale),
+                bool(relu_scores),
+                None,
+                q_pos,
+                attn_gate,
+                None,
+            )
+
+    squeezed_m = q_nope.ndim == 3
+    qn = q_nope.unsqueeze(2) if squeezed_m else q_nope
+    qp = q_pe.unsqueeze(2) if squeezed_m else q_pe
+    bsz, n_q_heads, m_q, d_c = qn.shape
+
+    active_idx = cached_block_indices
+    if int(csa2_mode) == CSA2_REINDEX:
+        if q_idx is None or k_pool_summary is None:
+            raise ValueError("CSA2_REINDEX requires q_idx and k_pool_summary")
+        sel_idx, _ = mla_indexpool_select(
+            q_idx=q_idx,
+            k_pool_summary=k_pool_summary,
+            seq_len_tensor=seq_len_tensor,
+            page_size=page_size,
+            top_k_blocks=top_k_blocks,
+            n_sink_blocks=n_sink_blocks,
+            n_local_blocks=n_local_blocks,
+            q_pe_idx=q_pe_idx,
+            k_pe_summary=k_pe_summary,
+            idx_weights=idx_weights,
+            idx_scale=idx_scale,
+            relu_scores=relu_scores,
+            out_indices=cached_block_indices,
+        )
+        active_idx = sel_idx
+
+    c_all = mla_dual2p5_unpack_ref(
+        c_pool_packed,
+        c_pool_scales,
+        d_c=int(d_c),
+        high_channels=int(high_channels),
+        group_size=int(group_size),
+    )
+    kpe_all = k_pe_pool.to(torch.float32)
+    out = torch.zeros((bsz, n_q_heads, m_q, d_c), dtype=torch.float32, device=qn.device)
+    seq_lens_flat = seq_len_tensor.reshape(-1)
+    num_blocks = int(c_pool_packed.shape[0])
+
+    for b in range(bsz):
+        s_len = int(seq_lens_flat[b if seq_lens_flat.numel() > 1 else 0].item())
+        if s_len <= 0:
+            continue
+        n_valid_blk = (s_len + page_size - 1) // page_size
+        bt_b = block_table[b] if block_table is not None else None
+        for m in range(m_q):
+            qp_m = (
+                int(q_pos.reshape(bsz, m_q)[b, m].item())
+                if q_pos is not None
+                else ((s_len - 1) if m_q == 1 else (s_len - m_q + m))
+            )
+            if int(csa2_mode) == CSA2_FULL:
+                blk_pairs = [
+                    (lb, int(bt_b[lb].item()) if bt_b is not None else lb)
+                    for lb in range(n_valid_blk)
+                ]
+            else:
+                assert active_idx is not None
+                sel_row = active_idx[b, m].tolist()
+                blk_pairs = []
+                for ki, sid in enumerate(sel_row):
+                    if sid < 0:
+                        continue
+                    if bt_b is not None:
+                        if sid < bt_b.shape[-1]:
+                            blk_pairs.append((sid, int(bt_b[sid].item())))
+                    else:
+                        lb = int(logical_blocks[b, m, ki].item()) if logical_blocks is not None else sid
+                        blk_pairs.append((lb, sid))
+
+            tok_c: list[torch.Tensor] = []
+            tok_kpe: list[torch.Tensor] = []
+            for lb, pb in blk_pairs:
+                if pb < 0 or pb >= num_blocks or lb < 0:
+                    continue
+                for off in range(page_size):
+                    t = lb * page_size + off
+                    if t >= s_len or t > qp_m:
+                        continue
+                    tok_c.append(c_all[pb, off])
+                    tok_kpe.append(kpe_all[pb, off])
+            if not tok_c:
+                continue
+            c_mat = torch.stack(tok_c, dim=0)  # [T, D_c]
+            kpe_mat = torch.stack(tok_kpe, dim=0)  # [T, D_rope]
+            q_n_m = qn[b, :, m, :].to(torch.float32)  # [H, D_c]
+            q_p_m = qp[b, :, m, :].to(torch.float32)  # [H, D_rope]
+            logits = (torch.matmul(q_n_m, c_mat.T) + torch.matmul(q_p_m, kpe_mat.T)) * float(attn_scale)
+            probs = torch.softmax(logits, dim=-1)
+            o_m = torch.matmul(probs, c_mat)
+            if attn_gate is not None:
+                g = attn_gate.to(torch.float32)
+                if g.ndim == 3 and not squeezed_m:
+                    g = g.unsqueeze(2)
+                elif g.ndim == 3 and squeezed_m:
+                    g = g.unsqueeze(2)
+                if g.numel() == bsz * n_q_heads * m_q:
+                    o_m = o_m * torch.sigmoid(g.reshape(bsz, n_q_heads, m_q)[b, :, m]).unsqueeze(-1)
+                else:
+                    o_m = o_m * torch.sigmoid(g.reshape(bsz, n_q_heads, m_q, d_c)[b, :, m, :])
+            out[b, :, m, :] = o_m
+
+    out = out.to(q_nope.dtype)
+    return out.squeeze(2) if squeezed_m else out
+
+
+class MLALatentFP4Cache:
+    """DeepSeek-V4.1 CSA2 (Full/Reindex/Reuse) + FP4 / RAQ-MLA 2.5b MLA latent KV cache.
+
+    Packs 512-dim compressed latent ``c_kv`` in 4-bit E2M1 (default ``quant_mode="fp4"``)
+    or offline-fusible dual-role 2.5-bit (``quant_mode="raq_2p5b"``: 25% 4-bit E2M1 +
+    75% 2-bit symmetric = 160 B/tok for ``d_c=512``) + FP16 block scales + 64-dim
+    ``k_pe``, with cross-layer CSA2 block-index sharing, optional MLI concurrent DSA
+    indexing inside CUDA Graphs, and adaptive ``kv_tier in {"vram", "pinned_ram"}``.
     """
 
     supports_paged: bool = True
@@ -1862,6 +2339,10 @@ class MLALatentFP4Cache:
         summary_dtype: torch.dtype = torch.float16,
         layer_csa2_modes: Sequence[int] | None = None,
         layer_reuse_source: Sequence[int] | None = None,
+        quant_mode: str = "fp4",
+        raq_high_ratio: float = 0.25,
+        mli_concurrent_indexer: bool = False,
+        indexcache_reuse_interval: int = 1,
     ) -> None:
         if kv_tier not in _VALID_TIERS:
             raise ValueError(f"kv_tier must be one of {sorted(_VALID_TIERS)}, got {kv_tier!r}")
@@ -1871,6 +2352,15 @@ class MLALatentFP4Cache:
             raise ValueError(f"d_c={d_c} must be divisible by group_size={group_size}")
         if num_layers < 1 or max_seq_len < 1 or page_size < 1 or top_k_blocks < 1:
             raise ValueError("invalid MLALatentFP4Cache geometry")
+        qmode = str(quant_mode).strip().lower()
+        if qmode not in _VALID_MLA_QUANT_MODES:
+            raise ValueError(
+                f"quant_mode must be one of {sorted(_VALID_MLA_QUANT_MODES)}, got {quant_mode!r}"
+            )
+        if int(indexcache_reuse_interval) < 1:
+            raise ValueError(
+                f"indexcache_reuse_interval must be >= 1, got {indexcache_reuse_interval}"
+            )
 
         self.num_layers = int(num_layers)
         self.d_c = int(d_c)
@@ -1879,7 +2369,18 @@ class MLALatentFP4Cache:
         self.page_size = int(page_size)
         self.group_size = int(group_size)
         self.n_groups = self.d_c // self.group_size
-        self.c_bpt = self.d_c // 2
+        self.quant_mode = qmode
+        self.raq_high_ratio = float(raq_high_ratio)
+        if self.quant_mode == "raq_2p5b":
+            self.raq_high_channels = _align_high_channels(
+                self.d_c, self.raq_high_ratio, self.group_size
+            )
+            self.c_bpt = (self.raq_high_channels // 2) + ((self.d_c - self.raq_high_channels) // 4)
+        else:
+            self.raq_high_channels = self.d_c
+            self.c_bpt = self.d_c // 2
+        self.mli_concurrent_indexer = bool(mli_concurrent_indexer)
+        self.indexcache_reuse_interval = int(indexcache_reuse_interval)
         self.top_k_blocks = int(top_k_blocks)
         self.n_sink_blocks = int(n_sink_blocks)
         self.n_local_blocks = int(n_local_blocks)
@@ -1909,7 +2410,7 @@ class MLALatentFP4Cache:
             self.num_layers, self.layer_csa2_modes, layer_reuse_source
         )
 
-        # Physical FP4 MLA page pools (VRAM or pinned Host-RAM)
+        # Physical FP4 / RAQ-2.5b MLA page pools (VRAM or pinned Host-RAM)
         self.c_pool_packed: list[torch.Tensor] = [
             _alloc_pool_tensor(
                 (self.num_blocks, self.page_size, self.c_bpt),
@@ -1988,6 +2489,17 @@ class MLALatentFP4Cache:
             torch.full((1, 1, self.top_k_blocks), -1, dtype=torch.int32, device=self.device)
             for _ in range(self.num_layers)
         ]
+        self._mli_stream: Any = None
+        self._mli_fork_ev: Any = None
+        self._mli_join_ev: Any = None
+        self._mli_pending_indices: list[torch.Tensor | None] = [None] * self.num_layers
+        self._mli_step_counters: list[int] = [0] * self.num_layers
+        self.mli_indexer_reuses: int = 0
+        self.mli_indexer_launches: int = 0
+        if self.mli_concurrent_indexer and self.device.type == "cuda" and torch.cuda.is_available():
+            self._mli_stream = torch.cuda.Stream(device=self.device)
+            self._mli_fork_ev = torch.cuda.Event()
+            self._mli_join_ev = torch.cuda.Event()
 
         # Staging slab + async CUDA DMA stream for kv_tier="pinned_ram"
         self.max_staging_blocks = int(
@@ -2307,32 +2819,58 @@ class MLALatentFP4Cache:
             if m_tok == 1:
                 p_blk = blocks[start_pos // self.page_size]
                 p_off = start_pos % self.page_size
-                mla_fp4_pack(
-                    c_kv[bi].to(pool_dev),
-                    k_pe[bi].to(pool_dev),
-                    cp_pool[p_blk : p_blk + 1, p_off : p_off + 1, :],
-                    cs_pool[p_blk : p_blk + 1, p_off : p_off + 1, :],
-                    kpe_pool[p_blk : p_blk + 1, p_off : p_off + 1, :],
-                    self._zero_slot_t,
-                    page_size=1,
-                    group_size=self.group_size,
-                )
+                if self.quant_mode == "raq_2p5b":
+                    mla_dual2p5_pack(
+                        c_kv[bi].to(pool_dev),
+                        k_pe[bi].to(pool_dev),
+                        cp_pool[p_blk : p_blk + 1, p_off : p_off + 1, :],
+                        cs_pool[p_blk : p_blk + 1, p_off : p_off + 1, :],
+                        kpe_pool[p_blk : p_blk + 1, p_off : p_off + 1, :],
+                        self._zero_slot_t,
+                        high_channels=self.raq_high_channels,
+                        page_size=1,
+                        group_size=self.group_size,
+                    )
+                else:
+                    mla_fp4_pack(
+                        c_kv[bi].to(pool_dev),
+                        k_pe[bi].to(pool_dev),
+                        cp_pool[p_blk : p_blk + 1, p_off : p_off + 1, :],
+                        cs_pool[p_blk : p_blk + 1, p_off : p_off + 1, :],
+                        kpe_pool[p_blk : p_blk + 1, p_off : p_off + 1, :],
+                        self._zero_slot_t,
+                        page_size=1,
+                        group_size=self.group_size,
+                    )
             else:
                 slots = [
                     blocks[p // self.page_size] * self.page_size + (p % self.page_size)
                     for p in range(start_pos, end_pos)
                 ]
                 slot_t = torch.tensor(slots, dtype=torch.int32, device=pool_dev)
-                mla_fp4_pack(
-                    c_kv[bi].to(pool_dev),
-                    k_pe[bi].to(pool_dev),
-                    cp_pool,
-                    cs_pool,
-                    kpe_pool,
-                    slot_t,
-                    page_size=self.page_size,
-                    group_size=self.group_size,
-                )
+                if self.quant_mode == "raq_2p5b":
+                    mla_dual2p5_pack(
+                        c_kv[bi].to(pool_dev),
+                        k_pe[bi].to(pool_dev),
+                        cp_pool,
+                        cs_pool,
+                        kpe_pool,
+                        slot_t,
+                        high_channels=self.raq_high_channels,
+                        page_size=self.page_size,
+                        group_size=self.group_size,
+                    )
+                else:
+                    mla_fp4_pack(
+                        c_kv[bi].to(pool_dev),
+                        k_pe[bi].to(pool_dev),
+                        cp_pool,
+                        cs_pool,
+                        kpe_pool,
+                        slot_t,
+                        page_size=self.page_size,
+                        group_size=self.group_size,
+                    )
 
             if k_summary_tokens is not None:
                 sum_tok = k_summary_tokens[bi] if k_summary_tokens.ndim == 3 else k_summary_tokens
@@ -2359,7 +2897,7 @@ class MLALatentFP4Cache:
         seq_id: int = 0,
         k_summary_tokens: torch.Tensor | None = None,
     ) -> None:
-        """CUDA-Graph-safe single-token FP4 MLA write using static GPU scalar pos_t ([1], int32/int64).
+        """CUDA-Graph-safe single-token FP4 / RAQ-2.5b MLA write using static GPU scalar pos_t.
 
         Performs zero .item() calls, zero host syncs, and zero Python branching on pos_t.
         Caller must ensure block_table[seq_id, pos // page_size] is allocated beforehand.
@@ -2381,16 +2919,29 @@ class MLALatentFP4Cache:
         p_blk_i32 = self.block_table[seq_id].index_select(0, blk_i64)
         flat_slot_i32 = p_blk_i32 * self.page_size + slot_in_blk.to(dtype=torch.int32)
 
-        mla_fp4_pack(
-            c_1.to(self.device),
-            k_pe_1.to(self.device),
-            self.c_pool_packed[layer_idx],
-            self.c_pool_scales[layer_idx],
-            self.k_pe_pool[layer_idx],
-            flat_slot_i32,
-            page_size=self.page_size,
-            group_size=self.group_size,
-        )
+        if self.quant_mode == "raq_2p5b":
+            mla_dual2p5_pack(
+                c_1.to(self.device),
+                k_pe_1.to(self.device),
+                self.c_pool_packed[layer_idx],
+                self.c_pool_scales[layer_idx],
+                self.k_pe_pool[layer_idx],
+                flat_slot_i32,
+                high_channels=self.raq_high_channels,
+                page_size=self.page_size,
+                group_size=self.group_size,
+            )
+        else:
+            mla_fp4_pack(
+                c_1.to(self.device),
+                k_pe_1.to(self.device),
+                self.c_pool_packed[layer_idx],
+                self.c_pool_scales[layer_idx],
+                self.k_pe_pool[layer_idx],
+                flat_slot_i32,
+                page_size=self.page_size,
+                group_size=self.group_size,
+            )
 
         new_len_i32 = pos_i32 + 1
         cur_len_i32 = self.seq_lens[seq_id : seq_id + 1]
@@ -2424,6 +2975,129 @@ class MLALatentFP4Cache:
         self._blk_tok_counts[layer_idx][seq_id].index_copy_(
             0, blk_i64, (slot_in_blk + 1).to(dtype=torch.int32)
         )
+
+    def launch_mli_indexer_async(
+        self,
+        layer_idx: int,
+        q_idx: torch.Tensor,
+        q_pe_idx: torch.Tensor | None = None,
+        *,
+        seq_id: int = 0,
+        idx_weights: torch.Tensor | None = None,
+        idx_scale: float = -1.0,
+        relu_scores: bool = True,
+        q_pos: torch.Tensor | None = None,
+        graph_mode: bool = False,
+    ) -> torch.Tensor | None:
+        """Launch MLI concurrent DSA block indexer on side CUDA stream (or CPU fallback).
+
+        Overlaps DSA block selection with ``q_nope`` / ``q_pe`` / RoPE projections inside
+        a CUDA Graph using static event fork/join (zero host syncs, zero ``.item()`` calls).
+        When ``indexcache_reuse_interval > 1`` and valid cached indices already exist for
+        ``layer_idx``, reuses them on intermediate steps without re-running the indexer.
+        """
+        mode = self.layer_csa2_modes[layer_idx]
+        if mode == CSA2_FULL:
+            self._mli_pending_indices[layer_idx] = None
+            return None
+        if mode == CSA2_REUSE:
+            src_layer = self.layer_reuse_source[layer_idx]
+            idx = (
+                self._m1_cached_block_indices[src_layer]
+                if graph_mode
+                else self.cached_block_indices[src_layer]
+            )
+            self._mli_pending_indices[layer_idx] = idx
+            return idx
+
+        step = self._mli_step_counters[layer_idx]
+        self._mli_step_counters[layer_idx] = step + 1
+        prev_idx = (
+            self._m1_cached_block_indices[layer_idx]
+            if graph_mode
+            else self.cached_block_indices[layer_idx]
+        )
+        if (
+            self.indexcache_reuse_interval > 1
+            and step % self.indexcache_reuse_interval != 0
+            and prev_idx is not None
+            and self.cached_block_indices[layer_idx] is not None
+        ):
+            self.mli_indexer_reuses += 1
+            self._mli_pending_indices[layer_idx] = prev_idx
+            return prev_idx
+
+        self.mli_indexer_launches += 1
+        out_buf = self._m1_cached_block_indices[layer_idx] if graph_mode else None
+        q_dev = q_idx.to(self.device)
+        q_pe_dev = q_pe_idx.to(self.device) if q_pe_idx is not None else None
+        bsz = int(q_dev.shape[0])
+        k_sum = (
+            self.k_pool_summary[layer_idx][seq_id : seq_id + 1]
+            if bsz == 1
+            else self.k_pool_summary[layer_idx][:bsz]
+        )
+        k_pe_sum = (
+            (
+                self.k_pe_summary[layer_idx][seq_id : seq_id + 1]
+                if bsz == 1
+                else self.k_pe_summary[layer_idx][:bsz]
+            )
+            if self.store_k_pe_summary
+            else None
+        )
+        seq_t = self.seq_lens[seq_id : seq_id + 1] if bsz == 1 else self.seq_lens[:bsz]
+
+        if self._mli_stream is not None and self.device.type == "cuda":
+            cur_stream = torch.cuda.current_stream(self.device)
+            self._mli_fork_ev.record(cur_stream)
+            with torch.cuda.stream(self._mli_stream):
+                self._mli_stream.wait_event(self._mli_fork_ev)
+                idx, _ = mla_indexpool_select(
+                    q_idx=q_dev,
+                    k_pool_summary=k_sum,
+                    seq_len_tensor=seq_t,
+                    page_size=self.page_size,
+                    top_k_blocks=self.top_k_blocks,
+                    n_sink_blocks=self.n_sink_blocks,
+                    n_local_blocks=self.n_local_blocks,
+                    q_pe_idx=q_pe_dev,
+                    k_pe_summary=k_pe_sum,
+                    idx_weights=idx_weights,
+                    idx_scale=idx_scale,
+                    relu_scores=relu_scores,
+                    out_indices=out_buf,
+                )
+                self._mli_join_ev.record(self._mli_stream)
+        else:
+            idx, _ = mla_indexpool_select(
+                q_idx=q_dev,
+                k_pool_summary=k_sum,
+                seq_len_tensor=seq_t,
+                page_size=self.page_size,
+                top_k_blocks=self.top_k_blocks,
+                n_sink_blocks=self.n_sink_blocks,
+                n_local_blocks=self.n_local_blocks,
+                q_pe_idx=q_pe_dev,
+                k_pe_summary=k_pe_sum,
+                idx_weights=idx_weights,
+                idx_scale=idx_scale,
+                relu_scores=relu_scores,
+                out_indices=out_buf,
+            )
+
+        self.cached_block_indices[layer_idx] = idx
+        self._mli_pending_indices[layer_idx] = idx
+        return idx
+
+    def wait_mli_indexer(self, layer_idx: int) -> torch.Tensor | None:
+        """Join the MLI concurrent DSA indexer stream onto the current stream and return indices."""
+        if self._mli_stream is not None and self.device.type == "cuda":
+            cur_stream = torch.cuda.current_stream(self.device)
+            cur_stream.wait_event(self._mli_join_ev)
+        idx = self._mli_pending_indices[layer_idx]
+        self._mli_pending_indices[layer_idx] = None
+        return idx
 
     def select_blocks(
         self,
@@ -2752,6 +3426,35 @@ class MLALatentFP4Cache:
                         f"CSA2_REUSE on layer {layer_idx} has no cached indices from layer {src_layer}"
                     )
 
+            if self.quant_mode == "raq_2p5b":
+                return mla_dual2p5_decode(
+                    q_nope=q_nope.to(self.device),
+                    q_pe=q_pe.to(self.device),
+                    c_pool_packed=self.c_pool_packed[layer_idx],
+                    c_pool_scales=self.c_pool_scales[layer_idx],
+                    k_pe_pool=self.k_pe_pool[layer_idx],
+                    seq_len_tensor=seq_t,
+                    attn_scale=eff_scale,
+                    high_channels=self.raq_high_channels,
+                    csa2_mode=eff_mode,
+                    page_size=self.page_size,
+                    group_size=self.group_size,
+                    top_k_blocks=self.top_k_blocks,
+                    n_sink_blocks=self.n_sink_blocks,
+                    n_local_blocks=self.n_local_blocks,
+                    block_table=bt,
+                    cached_block_indices=cached_idx,
+                    q_idx=q_idx.to(self.device) if q_idx is not None else None,
+                    k_pool_summary=k_sum,
+                    q_pe_idx=q_pe_idx.to(self.device) if q_pe_idx is not None else None,
+                    k_pe_summary=k_pe_sum,
+                    idx_weights=idx_weights,
+                    idx_scale=idx_scale,
+                    relu_scores=relu_scores,
+                    q_pos=q_pos,
+                    attn_gate=attn_gate,
+                )
+
             return mla_fp4_decode(
                 q_nope=q_nope.to(self.device),
                 q_pe=q_pe.to(self.device),
@@ -2820,6 +3523,26 @@ class MLALatentFP4Cache:
         staged_sel, bt_kern, lblk_kern, cp, cs, kpe = self.stage_selected_blocks(
             layer_idx, logical_sel, seq_id=seq_id
         )
+        if self.quant_mode == "raq_2p5b":
+            return mla_dual2p5_decode(
+                q_nope=q_nope.to(self.device),
+                q_pe=q_pe.to(self.device),
+                c_pool_packed=cp,
+                c_pool_scales=cs,
+                k_pe_pool=kpe,
+                seq_len_tensor=seq_t,
+                attn_scale=eff_scale,
+                high_channels=self.raq_high_channels,
+                csa2_mode=CSA2_REUSE,
+                page_size=self.page_size,
+                group_size=self.group_size,
+                top_k_blocks=int(staged_sel.shape[-1]),
+                block_table=bt_kern,
+                logical_blocks=lblk_kern,
+                cached_block_indices=staged_sel,
+                q_pos=q_pos,
+                attn_gate=attn_gate,
+            )
         return mla_fp4_decode(
             q_nope=q_nope.to(self.device),
             q_pe=q_pe.to(self.device),
@@ -2840,7 +3563,7 @@ class MLALatentFP4Cache:
         )
 
     def unpack_sequence(self, layer_idx: int, seq_id: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
-        """Unpack stored FP4 c_kv [S, D_c] and k_pe [S, D_rope] for verification."""
+        """Unpack stored FP4 or RAQ-2.5b c_kv [S, D_c] and k_pe [S, D_rope] for verification."""
         s_len = self._host_seq_lens[seq_id]
         if s_len <= 0:
             return (
@@ -2854,7 +3577,18 @@ class MLALatentFP4Cache:
         cp = self.c_pool_packed[layer_idx].index_select(0, idx_t).to(self.device)
         cs = self.c_pool_scales[layer_idx].index_select(0, idx_t).to(self.device)
         kpe = self.k_pe_pool[layer_idx].index_select(0, idx_t).to(self.device).to(torch.float32)
-        c_dec = mla_fp4_unpack_ref(cp, cs, group_size=self.group_size).reshape(n_blk * self.page_size, self.d_c)
+        if self.quant_mode == "raq_2p5b":
+            c_dec = mla_dual2p5_unpack_ref(
+                cp,
+                cs,
+                d_c=self.d_c,
+                high_channels=self.raq_high_channels,
+                group_size=self.group_size,
+            ).reshape(n_blk * self.page_size, self.d_c)
+        else:
+            c_dec = mla_fp4_unpack_ref(cp, cs, group_size=self.group_size).reshape(
+                n_blk * self.page_size, self.d_c
+            )
         kpe_flat = kpe.reshape(n_blk * self.page_size, self.d_rope)
         return c_dec[:s_len], kpe_flat[:s_len]
 
@@ -2915,7 +3649,7 @@ class MLALatentFP4Cache:
         )
 
     def raw_latent_bytes_per_token(self) -> int:
-        """Exact per-token bytes for FP4 c_kv + FP16 block scales + k_pe."""
+        """Exact per-token bytes for packed c_kv + FP16 block scales + k_pe."""
         return int(self.c_bpt + self.n_groups * 2 + self.d_rope * self.k_pe_dtype.itemsize)
 
     def summary_bytes_per_token(self) -> float:
@@ -2926,7 +3660,7 @@ class MLALatentFP4Cache:
         return float(sum_b) / float(self.page_size)
 
     def bytes_per_token(self) -> float:
-        """Total per-token FP4 MLA footprint (latent KV + amortized block summaries)."""
+        """Total per-token MLA footprint (latent KV + amortized block summaries)."""
         return float(self.raw_latent_bytes_per_token()) + self.summary_bytes_per_token()
 
     def memory_stats(self) -> dict[str, Any]:
@@ -2958,6 +3692,12 @@ class MLALatentFP4Cache:
         host_ram_bytes = pool_bytes if self.kv_tier == "pinned_ram" else 0
         return {
             "kv_tier": self.kv_tier,
+            "quant_mode": self.quant_mode,
+            "raq_high_channels": self.raq_high_channels,
+            "mli_concurrent_indexer": self.mli_concurrent_indexer,
+            "indexcache_reuse_interval": self.indexcache_reuse_interval,
+            "mli_indexer_launches": self.mli_indexer_launches,
+            "mli_indexer_reuses": self.mli_indexer_reuses,
             "num_layers": self.num_layers,
             "seq_len": self.seq_len,
             "page_size": self.page_size,
@@ -2980,7 +3720,13 @@ __all__ = [
     "CSA2_REUSE",
     "MLALatentFP4Cache",
     "SparseR4KVCache",
+    "compute_raq_mla_dual_role_transform",
+    "fuse_raq_mla_weights",
     "has_sparse_kv_ops",
+    "mla_dual2p5_decode",
+    "mla_dual2p5_pack",
+    "mla_dual2p5_pack_ref",
+    "mla_dual2p5_unpack_ref",
     "mla_fp4_decode",
     "mla_fp4_pack",
     "mla_indexpool_select",

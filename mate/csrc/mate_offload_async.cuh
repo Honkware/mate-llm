@@ -44,17 +44,21 @@ public:
         int64_t expert_bytes,
         int64_t device_index = 0,
         const std::string& nvme_path = "",
-        int64_t io_threads = 2);
+        int64_t io_threads = 2,
+        bool reserve_zero_slot = false);
 
     ~MateAsyncOffloadManager();
 
     MateAsyncOffloadManager(const MateAsyncOffloadManager&) = delete;
     MateAsyncOffloadManager& operator=(const MateAsyncOffloadManager&) = delete;
 
-    // Open a read-only NVMe backing file (O_RDONLY). If parse_experts_mate is true
-    // and the file starts with "MATEEXP1", automatically indexes all expert descriptors.
-    // Returns the number of indexed entries (0 for raw binary files).
-    int64_t open_nvme_file(const std::string& path, bool parse_experts_mate = true);
+    // Open a read-only NVMe backing file (O_RDONLY, or O_RDONLY | O_DIRECT when requested).
+    // If parse_experts_mate is true and the file starts with "MATEEXP1", automatically
+    // indexes all expert descriptors. Returns the number of indexed entries (0 for raw files).
+    int64_t open_nvme_file(
+        const std::string& path,
+        bool parse_experts_mate = true,
+        bool use_direct_io = false);
 
     // Register an explicit (layer_id, expert_id) -> (file_offset, payload_bytes) mapping.
     void register_nvme_expert(
@@ -107,6 +111,7 @@ public:
     torch::Tensor ram_slab() const;
     torch::Tensor get_vram_slot_tensor(int64_t slot_idx) const;
     torch::Tensor get_ram_slot_tensor(int64_t slot_idx) const;
+    torch::Tensor get_zero_slot_tensor() const;
 
     // Telemetry and lifecycle controls.
     OffloadStats stats() const;
@@ -118,6 +123,9 @@ public:
     int64_t ram_capacity() const;
     int64_t expert_bytes() const;
     int64_t device_index() const;
+    bool has_zero_slot() const;
+    int64_t zero_slot_index() const;
+    bool direct_io_active() const;
 
 private:
     struct Impl;

@@ -40,6 +40,8 @@ from runtime import (
 from cptc_ih4_cpu import (
     build_ih4_pair_u7_lut,
     build_ih4_quad_u7_lut,
+    cptc_tqir_decode_tile_i8_simd,
+    cptc_tqir_gemv_simd,
     fwht_quant_i16_xsum,
     ih4_cpu_gemv_direct,
     ih4_cpu_gemv_r8_parallel,
@@ -2905,4 +2907,68 @@ def mate_cpu_decode_step_fused(
         out_n_emitted,
         out_last_logits_addr,
     )
+
+
+@export("mate_cptc_tqir_decode_tile_i8_simd")
+def mate_cptc_tqir_decode_tile_i8_simd(
+    packed: Pointer[UInt8, ImmutAnyOrigin],
+    lut_i8: Pointer[Int8, ImmutAnyOrigin],
+    out_buf: Pointer[Int8, MutAnyOrigin],
+    num_tiles: Int,
+    tile_len: Int,
+    bits: Int,
+    trellis_depth: Int,
+    a0: Int,
+    a1: Int,
+) abi("C"):
+    var bytes_per_tile = (tile_len * bits + 7) >> 3
+    for t in range(num_tiles):
+        cptc_tqir_decode_tile_i8_simd(
+            packed.unsafe_offset(t * bytes_per_tile),
+            lut_i8,
+            out_buf.unsafe_offset(t * tile_len),
+            tile_len,
+            bits,
+            trellis_depth,
+            UInt16(a0),
+            UInt16(a1),
+        )
+
+
+@export("mate_cptc_tqir_gemv_simd")
+def mate_cptc_tqir_gemv_simd(
+    x_i8: Pointer[Int8, ImmutAnyOrigin],
+    x_scales: Pointer[Float32, ImmutAnyOrigin],
+    packed_w: Pointer[UInt8, ImmutAnyOrigin],
+    tile_scales: Pointer[Float32, ImmutAnyOrigin],
+    lut_i8: Pointer[Int8, ImmutAnyOrigin],
+    lut_i8_scale: Float32,
+    y_out: Pointer[Float32, MutAnyOrigin],
+    batch_m: Int,
+    out_n: Int,
+    in_k: Int,
+    bits: Int,
+    trellis_depth: Int,
+    a0: Int,
+    a1: Int,
+    subspace_dim: Int,
+) abi("C"):
+    cptc_tqir_gemv_simd(
+        x_i8,
+        x_scales,
+        packed_w,
+        tile_scales,
+        lut_i8,
+        lut_i8_scale,
+        y_out,
+        batch_m,
+        out_n,
+        in_k,
+        bits,
+        trellis_depth,
+        UInt16(a0),
+        UInt16(a1),
+        subspace_dim,
+    )
+
 

@@ -11,6 +11,7 @@ comptime ENGRAM_FMT_Q8_0: Int32 = 2
 comptime ENGRAM_FMT_Q4_0: Int32 = 3
 comptime ENGRAM_FMT_Q5_K: Int32 = 4
 comptime ENGRAM_FMT_BF16: Int32 = 5
+comptime ENGRAM_FMT_GATERQ1: Int32 = 6
 
 comptime HASH_M_ORD = UInt64(0x9E3779B97F4A7C15)
 comptime HASH_M_TOK = UInt64(0xBF58476D1CE4E5B9)
@@ -82,6 +83,17 @@ def engram_ngq2_row_stride(row_dim: Int32, tile_len: Int32) -> Int64:
     return Int64(n_tiles * (code_bytes + 2))
 
 
+def engram_gaterq1_row_stride(row_dim: Int32, tile_len: Int32) -> Int64:
+    """Return exact bytes per row for GateRQ 1-bit format (1-bit signs + 1 FP16 scale per tile)."""
+    var d = Int(row_dim)
+    var tl = Int(tile_len)
+    if d <= 0 or (tl != 128 and tl != 256) or (d % tl) != 0:
+        return Int64(-1)
+    var n_tiles = d // tl
+    var code_bytes = tl >> 3
+    return Int64(n_tiles * (code_bytes + 2))
+
+
 def engram_format_row_stride(fmt: Int32, row_dim: Int32, tile_len: Int32) -> Int64:
     """Return exact bytes per row for any supported Engram table format."""
     var d = Int(row_dim)
@@ -103,6 +115,8 @@ def engram_format_row_stride(fmt: Int32, row_dim: Int32, tile_len: Int32) -> Int
         return Int64((d >> 8) * 176)
     if fmt == ENGRAM_FMT_BF16:
         return Int64(d * 2)
+    if fmt == ENGRAM_FMT_GATERQ1:
+        return engram_gaterq1_row_stride(row_dim, tile_len)
     return Int64(-1)
 
 
@@ -603,6 +617,60 @@ def _decode_row_ngq2_bf16[o_r: Origin, o_s: Origin, m_out: MutOrigin](
 
 
 @always_inline
+def _decode_row_gaterq1_f32[o_r: Origin, m_out: MutOrigin](
+    row_ptr: Pointer[UInt8, o_r],
+    out_row: Pointer[Float32, m_out],
+    row_dim: Int,
+    tile_len: Int,
+):
+    var n_tiles = row_dim // tile_len
+    var code_bytes = tile_len >> 3
+    var scales_base = row_ptr.unsafe_offset(n_tiles * code_bytes)
+    var shifts = SIMD[DType.uint8, 8](0, 1, 2, 3, 4, 5, 6, 7)
+    var one = SIMD[DType.uint8, 8](1)
+    var zero_u8 = SIMD[DType.uint8, 8](0)
+    for t in range(n_tiles):
+        var sc = _load_f16_le(scales_base, t * 2)
+        var neg_sc = Float32(0.0) if sc == Float32(0.0) else -sc
+        var v_pos = SIMD[DType.float32, 8](sc)
+        var v_neg = SIMD[DType.float32, 8](neg_sc)
+        var tile_codes = row_ptr.unsafe_offset(t * code_bytes)
+        var dst = out_row.unsafe_offset(t * tile_len)
+        for b in range(code_bytes):
+            var byte_val = tile_codes.unsafe_load(b)
+            var bits = (SIMD[DType.uint8, 8](byte_val) >> shifts) & one
+            var is_pos = bits.ne(zero_u8)
+            dst.unsafe_store[width=8](b * 8, is_pos.select(v_pos, v_neg))
+
+
+@always_inline
+def _decode_row_gaterq1_bf16[o_r: Origin, m_out: MutOrigin](
+    row_ptr: Pointer[UInt8, o_r],
+    out_row: Pointer[UInt16, m_out],
+    row_dim: Int,
+    tile_len: Int,
+):
+    var n_tiles = row_dim // tile_len
+    var code_bytes = tile_len >> 3
+    var scales_base = row_ptr.unsafe_offset(n_tiles * code_bytes)
+    var shifts = SIMD[DType.uint8, 8](0, 1, 2, 3, 4, 5, 6, 7)
+    var one = SIMD[DType.uint8, 8](1)
+    var zero_u8 = SIMD[DType.uint8, 8](0)
+    for t in range(n_tiles):
+        var sc = _load_f16_le(scales_base, t * 2)
+        var neg_sc = Float32(0.0) if sc == Float32(0.0) else -sc
+        var v_pos = SIMD[DType.float32, 8](sc)
+        var v_neg = SIMD[DType.float32, 8](neg_sc)
+        var tile_codes = row_ptr.unsafe_offset(t * code_bytes)
+        var dst = out_row.unsafe_offset(t * tile_len)
+        for b in range(code_bytes):
+            var byte_val = tile_codes.unsafe_load(b)
+            var bits = (SIMD[DType.uint8, 8](byte_val) >> shifts) & one
+            var is_pos = bits.ne(zero_u8)
+            dst.unsafe_store[width=8](b * 8, _f32_to_bf16_rne[8](is_pos.select(v_pos, v_neg)))
+
+
+@always_inline
 def _decode_row_q8_0_f32[o_r: Origin, m_out: MutOrigin](
     row_ptr: Pointer[UInt8, o_r],
     out_row: Pointer[Float32, m_out],
@@ -1002,6 +1070,8 @@ def _decode_one_row_f32[o_r: Origin, o_s: Origin, m_out: MutOrigin](
         _decode_row_q4_0_f32(row_ptr, out_row, row_dim)
     elif fmt == ENGRAM_FMT_Q5_K:
         _decode_row_q5_k_f32(row_ptr, out_row, row_dim)
+    elif fmt == ENGRAM_FMT_GATERQ1:
+        _decode_row_gaterq1_f32(row_ptr, out_row, row_dim, tile_len)
     else:
         _decode_row_bf16_to_f32(row_ptr, out_row, row_dim)
 
@@ -1026,6 +1096,8 @@ def _decode_one_row_bf16[o_r: Origin, o_s: Origin, m_out: MutOrigin](
         _decode_row_q4_0_bf16(row_ptr, out_row, row_dim)
     elif fmt == ENGRAM_FMT_Q5_K:
         _decode_row_q5_k_bf16(row_ptr, out_row, row_dim)
+    elif fmt == ENGRAM_FMT_GATERQ1:
+        _decode_row_gaterq1_bf16(row_ptr, out_row, row_dim, tile_len)
     else:
         _copy_row_bf16(row_ptr, out_row, row_dim)
 

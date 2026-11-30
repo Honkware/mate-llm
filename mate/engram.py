@@ -33,6 +33,7 @@ ENGRAM_FMT_Q8_0 = 2
 ENGRAM_FMT_Q4_0 = 3
 ENGRAM_FMT_Q5_K = 4
 ENGRAM_FMT_BF16 = 5
+ENGRAM_FMT_GATERQ1 = 6
 
 DEFAULT_HASH_SEED = 0x243F6A8885A308D3
 DEFAULT_TRELLIS_DEPTH = 12
@@ -63,12 +64,10 @@ _HASH_HEAD_ADD = np.uint64(0xA0761D6478BD642F)
 _HEADER_STRUCT = struct.Struct("<8sIIQIIQIIIQII")
 
 _CUSTOM_ENGRAM_LIB: ctypes.CDLL | None = None
-_CONFIGURED_LIBS: set[int] = set()
 
 
 def _configure_engram_symbols(lib: ctypes.CDLL) -> None:
-    lib_id = id(lib)
-    if lib_id in _CONFIGURED_LIBS:
+    if getattr(lib, "_mate_engram_configured", False):
         return
     vp = ctypes.c_void_p
     i32 = ctypes.c_int32
@@ -103,7 +102,7 @@ def _configure_engram_symbols(lib: ctypes.CDLL) -> None:
             ]
             fn.restype = i32
 
-    _CONFIGURED_LIBS.add(lib_id)
+    setattr(lib, "_mate_engram_configured", True)
 
 
 def set_engram_lib(lib: ctypes.CDLL | None) -> None:
@@ -180,6 +179,11 @@ def format_row_stride(fmt: int, row_dim: int, tile_len: int = 256) -> int:
         return (row_dim // 256) * 176
     if fmt == ENGRAM_FMT_BF16:
         return row_dim * 2
+    if fmt == ENGRAM_FMT_GATERQ1:
+        if tile_len not in (128, 256) or row_dim % tile_len != 0:
+            raise ValueError(f"invalid GATERQ1 (row_dim={row_dim}, tile_len={tile_len})")
+        n_tiles = row_dim // tile_len
+        return n_tiles * (tile_len // 8 + 2)
     raise ValueError(f"unsupported Engram format code: {fmt}")
 
 
@@ -195,6 +199,8 @@ def format_bits_per_param(fmt: int, tile_len: int = 256) -> float:
         return 5.5
     if fmt == ENGRAM_FMT_BF16:
         return 16.0
+    if fmt == ENGRAM_FMT_GATERQ1:
+        return float((tile_len // 8 + 2) * 8) / float(tile_len)
     raise ValueError(f"unsupported Engram format code: {fmt}")
 
 
@@ -637,6 +643,46 @@ def encode_ngq2_rows(
     return rows_out, meta
 
 
+def encode_gaterq1_rows(
+    weights: np.ndarray | torch.Tensor,
+    tile_len: int | None = None,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Encode 2D float32 weights into GateRQ 1-bit contiguous row bytes ([packed_1b][scales_f16])."""
+    if isinstance(weights, torch.Tensor):
+        w = np.ascontiguousarray(weights.detach().cpu().float().numpy(), dtype=np.float32)
+    else:
+        w = np.ascontiguousarray(weights, dtype=np.float32)
+    if w.ndim != 2:
+        raise ValueError(f"weights must be 2D [num_rows, row_dim], got shape {w.shape}")
+
+    num_rows, row_dim = int(w.shape[0]), int(w.shape[1])
+    tl = default_tile_len(row_dim) if tile_len is None else int(tile_len)
+    row_stride = format_row_stride(ENGRAM_FMT_GATERQ1, row_dim, tl)
+    n_tiles = row_dim // tl
+    code_bytes = tl // 8
+    row_code_bytes = n_tiles * code_bytes
+
+    w_tiles = w.reshape(num_rows, n_tiles, tl)
+    # L2-optimal symmetric 1-bit scale per tile is mean(|w|).
+    scales_f32 = np.mean(np.abs(w_tiles), axis=2, dtype=np.float32)
+    scales_f16 = np.clip(scales_f32, 0.0, 65504.0).astype("<f2")
+    bits = (w_tiles >= np.float32(0.0)).astype(np.uint8)
+    packed = np.packbits(bits, axis=2, bitorder="little")
+
+    rows_out = np.empty((num_rows, row_stride), dtype=np.uint8)
+    rows_out[:, :row_code_bytes] = packed.reshape(num_rows, row_code_bytes)
+    rows_out[:, row_code_bytes:] = scales_f16.reshape(num_rows, n_tiles).view(np.uint8)
+
+    meta = {
+        "fmt": ENGRAM_FMT_GATERQ1,
+        "num_rows": num_rows,
+        "row_dim": row_dim,
+        "tile_len": tl,
+        "row_stride": row_stride,
+    }
+    return rows_out, meta
+
+
 def encode_q8_0_rows(weights: np.ndarray | torch.Tensor) -> np.ndarray:
     """Encode 2D float32 weights into GGML Q8_0 row bytes (34 bytes per 32 elements)."""
     w = np.ascontiguousarray(
@@ -862,6 +908,22 @@ def _decode_rows_numpy_f32(
         u16 = np.ascontiguousarray(raw_rows[:, : row_dim * 2]).view(np.uint16).reshape(ng, row_dim)
         return bf16_u16_to_f32(u16)
 
+    if fmt == ENGRAM_FMT_GATERQ1:
+        n_tiles = row_dim // tile_len
+        code_bytes = tile_len // 8
+        row_code_bytes = n_tiles * code_bytes
+        packed = np.ascontiguousarray(raw_rows[:, :row_code_bytes]).reshape(ng, n_tiles, code_bytes)
+        scales = (
+            np.ascontiguousarray(raw_rows[:, row_code_bytes : row_code_bytes + n_tiles * 2])
+            .view("<f2")
+            .reshape(ng, n_tiles, 1)
+            .astype(np.float32)
+        )
+        bits = np.unpackbits(packed, axis=2, bitorder="little")
+        signs = np.where(bits != 0, np.float32(1.0), np.float32(-1.0))
+        out = np.where(scales == np.float32(0.0), np.float32(0.0), signs * scales)
+        return out.reshape(ng, row_dim)
+
     raise ValueError(f"unsupported format: {fmt}")
 
 
@@ -969,6 +1031,22 @@ class NGQ2Table:
 
         lut = default_ngq2_lut() if lut_f32 is None else np.ascontiguousarray(lut_f32, dtype=np.float32)
         sa0, sa1 = shifted_multipliers(trellis_depth, DEFAULT_A0, DEFAULT_A1)
+        if fmt == ENGRAM_FMT_GATERQ1:
+            rows_u8, meta = encode_gaterq1_rows(w, tile_len=tile_len)
+            return cls(
+                fmt=ENGRAM_FMT_GATERQ1,
+                num_rows=meta["num_rows"],
+                row_dim=meta["row_dim"],
+                tile_len=meta["tile_len"],
+                row_stride=meta["row_stride"],
+                trellis_depth=trellis_depth,
+                a0=sa0,
+                a1=sa1,
+                lut_f32=lut,
+                data=np.ascontiguousarray(rows_u8, dtype=np.uint8),
+                mode="ram",
+            )
+
         tl = 256 if tile_len is None else int(tile_len)
         if fmt == ENGRAM_FMT_Q8_0:
             rows_u8 = encode_q8_0_rows(w)
@@ -1239,9 +1317,10 @@ class NGQ2Table:
                     _ptr_i64(dst),
                 )
             )
-            if rc != 0:
+            if rc == 0:
+                return dst
+            if not (rc == -3 and self.fmt == ENGRAM_FMT_GATERQ1):
                 raise RuntimeError(f"mate_engram_gather_decode_f32 failed with rc={rc}")
-            return dst
 
         raw = self._read_raw_rows(idx)
         dec = _decode_rows_numpy_f32(
@@ -1302,9 +1381,10 @@ class NGQ2Table:
                     _ptr_i64(dst),
                 )
             )
-            if rc != 0:
+            if rc == 0:
+                return dst
+            if not (rc == -3 and self.fmt == ENGRAM_FMT_GATERQ1):
                 raise RuntimeError(f"mate_engram_gather_decode_bf16 failed with rc={rc}")
-            return dst
 
         raw = self._read_raw_rows(idx)
         if self.fmt == ENGRAM_FMT_BF16:
@@ -1602,6 +1682,366 @@ class EngramHotRowCache:
         return out
 
 
+# GateRQ 1-Bit HBM Gate Ladder and SlackTier Per-Layer Deadline Placement
+
+
+class GateRQHBMGateLadder:
+    """Two-stage Engram ladder: HBM/RAM 1-bit gate table + full-precision backing refine table.
+
+    When gate_threshold <= 0.0 (the strictly lossless default) or query is None,
+    gather_laddered fetches 100% of rows from refine_table with bit-identical output.
+    When gate_threshold > 0.0 (or top_fraction is set), rows are first scored using
+    gate_table_1b and only high-gate rows trigger refine_table gathers.
+    """
+
+    def __init__(
+        self,
+        gate_table_1b: NGQ2Table,
+        refine_table: NGQ2Table,
+        *,
+        gate_threshold: float = 0.0,
+    ) -> None:
+        if gate_table_1b.fmt != ENGRAM_FMT_GATERQ1:
+            raise ValueError(
+                f"gate_table_1b must use ENGRAM_FMT_GATERQ1 ({ENGRAM_FMT_GATERQ1}), "
+                f"got {gate_table_1b.fmt}"
+            )
+        if gate_table_1b.shape != refine_table.shape:
+            raise ValueError(
+                f"gate_table_1b shape {gate_table_1b.shape} != refine_table shape {refine_table.shape}"
+            )
+        self.gate_table_1b = gate_table_1b
+        self.refine_table = refine_table
+        self.gate_threshold = float(gate_threshold)
+        self.total_queries = 0
+        self.refined_rows = 0
+        self.laddered_rows = 0
+
+    @classmethod
+    def from_weights(
+        cls,
+        weights: np.ndarray | torch.Tensor,
+        *,
+        refine_fmt: int = ENGRAM_FMT_NGQ2,
+        tile_len: int | None = None,
+        trellis_depth: int = DEFAULT_TRELLIS_DEPTH,
+        gate_threshold: float = 0.0,
+        beam_width: int = 0,
+    ) -> "GateRQHBMGateLadder":
+        """Build a GateRQHBMGateLadder (1-bit gate table + backing refine table) from weights."""
+        gate_tbl = NGQ2Table.from_weights(
+            weights,
+            fmt=ENGRAM_FMT_GATERQ1,
+            tile_len=tile_len,
+            trellis_depth=trellis_depth,
+        )
+        refine_tbl = NGQ2Table.from_weights(
+            weights,
+            fmt=refine_fmt,
+            tile_len=tile_len,
+            trellis_depth=trellis_depth,
+            beam_width=beam_width,
+        )
+        return cls(gate_tbl, refine_tbl, gate_threshold=gate_threshold)
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return self.refine_table.shape
+
+    @property
+    def hbm_gate_bytes(self) -> int:
+        return self.gate_table_1b.data_nbytes
+
+    @property
+    def refine_bytes(self) -> int:
+        return self.refine_table.data_nbytes
+
+    @property
+    def vram_reduction_vs_bf16(self) -> float:
+        bf16_bytes = self.refine_table.num_rows * self.refine_table.row_dim * 2
+        return float(bf16_bytes) / float(max(1, self.hbm_gate_bytes))
+
+    def score_gate_1b(
+        self,
+        row_ids: Sequence[int] | np.ndarray | torch.Tensor,
+        query: np.ndarray | torch.Tensor,
+        *,
+        key_proj_weight: torch.Tensor | None = None,
+        norm_key_weight: torch.Tensor | None = None,
+        norm_query_weight: torch.Tensor | None = None,
+        eps: float = 1e-6,
+    ) -> torch.Tensor:
+        """Compute signed-sqrt sigmoid gate scores in (0, 1) from the 1-bit gate table."""
+        if isinstance(row_ids, torch.Tensor):
+            idx = np.ascontiguousarray(row_ids.detach().cpu().numpy(), dtype=np.int64).reshape(-1)
+        else:
+            idx = np.ascontiguousarray(np.asarray(row_ids, dtype=np.int64)).reshape(-1)
+        n = int(idx.shape[0])
+        if n == 0:
+            return torch.empty((0,), dtype=torch.float32)
+
+        emb_1b = torch.from_numpy(self.gate_table_1b.gather_f32(idx))
+        if key_proj_weight is not None:
+            k_raw = torch.nn.functional.linear(
+                emb_1b, key_proj_weight.detach().to(device="cpu", dtype=torch.float32)
+            )
+        else:
+            k_raw = emb_1b
+
+        if isinstance(query, torch.Tensor):
+            q_f = query.detach().to(device="cpu", dtype=torch.float32)
+        else:
+            q_f = torch.as_tensor(query, dtype=torch.float32, device="cpu")
+
+        if q_f.ndim == 1:
+            q_f = q_f.unsqueeze(0).expand(n, -1)
+        elif q_f.ndim == 2 and q_f.shape[0] == 1 and n > 1:
+            q_f = q_f.expand(n, -1)
+        elif q_f.ndim != 2 or q_f.shape[0] != n:
+            raise ValueError(
+                f"query must have shape [D], [1, D], or [{n}, D], got {tuple(q_f.shape)}"
+            )
+        if q_f.shape[-1] != k_raw.shape[-1]:
+            raise ValueError(
+                f"query dim {q_f.shape[-1]} != key dim {k_raw.shape[-1]}"
+            )
+
+        if norm_key_weight is not None:
+            k = engram_rmsnorm_fp32(
+                k_raw, norm_key_weight.detach().to(device="cpu", dtype=torch.float32), eps=eps
+            )
+        else:
+            k = k_raw / torch.sqrt(k_raw.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+
+        if norm_query_weight is not None:
+            q = engram_rmsnorm_fp32(
+                q_f, norm_query_weight.detach().to(device="cpu", dtype=torch.float32), eps=eps
+            )
+        else:
+            q = q_f / torch.sqrt(q_f.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+
+        dim = int(k.shape[-1])
+        s = (k * q).sum(dim=-1) / math.sqrt(float(dim))
+        sp = torch.sign(s) * torch.sqrt(s.abs().clamp_min(float(eps)))
+        return torch.sigmoid(sp)
+
+    def _gather_from_table(
+        self,
+        table: NGQ2Table,
+        idx: np.ndarray,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        if dtype == torch.bfloat16:
+            return table.gather_bf16(idx)
+        return torch.from_numpy(table.gather_f32(idx))
+
+    def gather_laddered(
+        self,
+        row_ids: Sequence[int] | np.ndarray | torch.Tensor,
+        query: np.ndarray | torch.Tensor | None = None,
+        *,
+        gate_threshold: float | None = None,
+        top_fraction: float | None = None,
+        dtype: torch.dtype = torch.float32,
+        key_proj_weight: torch.Tensor | None = None,
+        norm_key_weight: torch.Tensor | None = None,
+        norm_query_weight: torch.Tensor | None = None,
+        eps: float = 1e-6,
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        """Gather rows with optional 1-bit gate filtering before refine_table lookup.
+
+        Strictly lossless when gate_threshold <= 0.0 and top_fraction is None (or query is None).
+        """
+        if dtype not in (torch.float32, torch.bfloat16):
+            raise ValueError(f"unsupported dtype: {dtype}")
+        if isinstance(row_ids, torch.Tensor):
+            idx = np.ascontiguousarray(row_ids.detach().cpu().numpy(), dtype=np.int64).reshape(-1)
+        else:
+            idx = np.ascontiguousarray(np.asarray(row_ids, dtype=np.int64)).reshape(-1)
+        n = int(idx.shape[0])
+        thr = self.gate_threshold if gate_threshold is None else float(gate_threshold)
+
+        if n == 0:
+            empty = torch.empty((0, self.refine_table.row_dim), dtype=dtype)
+            return empty, {
+                "refined_count": 0,
+                "skipped_count": 0,
+                "gate_scores": None,
+                "refine_mask": torch.zeros((0,), dtype=torch.bool),
+                "lossless": True,
+            }
+
+        if (thr <= 0.0 and top_fraction is None) or query is None:
+            out = self._gather_from_table(self.refine_table, idx, dtype)
+            self.total_queries += 1
+            self.refined_rows += n
+            return out, {
+                "refined_count": n,
+                "skipped_count": 0,
+                "gate_scores": None,
+                "refine_mask": torch.ones((n,), dtype=torch.bool),
+                "lossless": True,
+            }
+
+        gate_scores = self.score_gate_1b(
+            idx,
+            query,
+            key_proj_weight=key_proj_weight,
+            norm_key_weight=norm_key_weight,
+            norm_query_weight=norm_query_weight,
+            eps=eps,
+        )
+        refine_mask = torch.ones((n,), dtype=torch.bool)
+        if thr > 0.0:
+            refine_mask = refine_mask & (gate_scores >= thr)
+        if top_fraction is not None:
+            frac = float(top_fraction)
+            if not (0.0 <= frac <= 1.0):
+                raise ValueError(f"top_fraction must be in [0.0, 1.0], got {frac}")
+            k = max(0, min(n, int(math.ceil(n * frac))))
+            top_mask = torch.zeros((n,), dtype=torch.bool)
+            if k > 0:
+                top_idx = torch.topk(gate_scores, k=k, largest=True, sorted=False).indices
+                top_mask[top_idx] = True
+            refine_mask = refine_mask & top_mask
+
+        refine_pos = np.flatnonzero(refine_mask.numpy())
+        n_ref = int(refine_pos.size)
+        n_skip = n - n_ref
+
+        if n_skip == 0:
+            out = self._gather_from_table(self.refine_table, idx, dtype)
+        elif n_ref == 0:
+            out = self._gather_from_table(self.gate_table_1b, idx, dtype)
+        else:
+            out = self._gather_from_table(self.gate_table_1b, idx, dtype)
+            ref_vals = self._gather_from_table(self.refine_table, idx[refine_pos], dtype)
+            pos_t = torch.from_numpy(refine_pos.astype(np.int64))
+            out.index_copy_(0, pos_t, ref_vals)
+
+        self.total_queries += 1
+        self.refined_rows += n_ref
+        self.laddered_rows += n_skip
+        return out, {
+            "refined_count": n_ref,
+            "skipped_count": n_skip,
+            "gate_scores": gate_scores,
+            "refine_mask": refine_mask,
+            "lossless": False,
+        }
+
+    def stats(self) -> dict[str, Any]:
+        total_rows = self.refined_rows + self.laddered_rows
+        return {
+            "total_queries": self.total_queries,
+            "refined_rows": self.refined_rows,
+            "laddered_rows": self.laddered_rows,
+            "refine_ratio": float(self.refined_rows) / float(max(1, total_rows)),
+            "gate_threshold": self.gate_threshold,
+            "hbm_gate_bytes": self.hbm_gate_bytes,
+            "refine_bytes": self.refine_bytes,
+            "vram_reduction_vs_bf16": self.vram_reduction_vs_bf16,
+        }
+
+
+@dataclass(frozen=True)
+class SlackTierPlacement:
+    """Per-layer Engram storage and async-stream placement decision."""
+
+    layer_idx: int
+    slack_ms: float
+    tier: str
+    open_mode: str
+    use_cuda_side_stream: bool
+    pin_dram: bool
+    use_gaterq_ladder: bool
+
+
+@dataclass(frozen=True)
+class SlackTierPolicy:
+    """Deadline-aware Engram tiering policy separating tight early layers from deep slack layers."""
+
+    layer_latency_ms: float = 0.65
+    tight_deadline_ms: float = 1.0
+    nvme_deadline_ms: float = 4.0
+    prefer_gaterq1_for_tight: bool = False
+
+    def __post_init__(self) -> None:
+        if self.layer_latency_ms <= 0.0:
+            raise ValueError(f"layer_latency_ms must be positive, got {self.layer_latency_ms}")
+        if self.tight_deadline_ms < 0.0:
+            raise ValueError(f"tight_deadline_ms must be >= 0, got {self.tight_deadline_ms}")
+        if self.nvme_deadline_ms < self.tight_deadline_ms:
+            raise ValueError(
+                f"nvme_deadline_ms ({self.nvme_deadline_ms}) must be >= "
+                f"tight_deadline_ms ({self.tight_deadline_ms})"
+            )
+
+    def classify_layer(self, layer_idx: int) -> SlackTierPlacement:
+        idx = int(layer_idx)
+        slack_ms = float(max(0, idx)) * float(self.layer_latency_ms)
+        if slack_ms < self.tight_deadline_ms:
+            if self.prefer_gaterq1_for_tight:
+                return SlackTierPlacement(
+                    layer_idx=idx,
+                    slack_ms=slack_ms,
+                    tier="hbm_gaterq1",
+                    open_mode="ram",
+                    use_cuda_side_stream=False,
+                    pin_dram=True,
+                    use_gaterq_ladder=True,
+                )
+            return SlackTierPlacement(
+                layer_idx=idx,
+                slack_ms=slack_ms,
+                tier="dram_mmap",
+                open_mode="ram",
+                use_cuda_side_stream=False,
+                pin_dram=True,
+                use_gaterq_ladder=False,
+            )
+        if slack_ms < self.nvme_deadline_ms:
+            return SlackTierPlacement(
+                layer_idx=idx,
+                slack_ms=slack_ms,
+                tier="dram_mmap",
+                open_mode="mmap",
+                use_cuda_side_stream=False,
+                pin_dram=True,
+                use_gaterq_ladder=False,
+            )
+        return SlackTierPlacement(
+            layer_idx=idx,
+            slack_ms=slack_ms,
+            tier="nvme_async",
+            open_mode="pread",
+            use_cuda_side_stream=True,
+            pin_dram=False,
+            use_gaterq_ladder=False,
+        )
+
+    def plan(self, layer_ids: Sequence[int]) -> dict[int, SlackTierPlacement]:
+        return {int(lid): self.classify_layer(int(lid)) for lid in layer_ids}
+
+
+def plan_slack_tier_placement(
+    layer_ids: Sequence[int],
+    *,
+    layer_latency_ms: float = 0.65,
+    tight_deadline_ms: float = 1.0,
+    nvme_deadline_ms: float = 4.0,
+    prefer_gaterq1_for_tight: bool = False,
+) -> dict[int, SlackTierPlacement]:
+    """Plan per-layer Engram tier placement (DRAM/HBM for early layers, async NVMe for deep layers)."""
+    policy = SlackTierPolicy(
+        layer_latency_ms=layer_latency_ms,
+        tight_deadline_ms=tight_deadline_ms,
+        nvme_deadline_ms=nvme_deadline_ms,
+        prefer_gaterq1_for_tight=prefer_gaterq1_for_tight,
+    )
+    return policy.plan(layer_ids)
+
+
 # Pre-Layer-0 Double-Buffered Async Prefetch Engine
 
 
@@ -1654,6 +2094,9 @@ class EngramPrefetchEngine:
         layer_idx: int | None = None,
         layer_seed_stride: int = HY4_FLASH_ENGRAM_SEED_STRIDE,
         eos_token_id: int | None = None,
+        slack_tier: str | None = None,
+        gate_ladder: GateRQHBMGateLadder | None = None,
+        cuda_side_stream: Any = None,
     ) -> None:
         if dtype not in (torch.bfloat16, torch.float32):
             raise ValueError(f"unsupported dtype: {dtype}")
@@ -1675,6 +2118,9 @@ class EngramPrefetchEngine:
         self.layer_idx = None if layer_idx is None else int(layer_idx)
         self.layer_seed_stride = int(layer_seed_stride)
         self.eos_token_id = None if eos_token_id is None else int(eos_token_id)
+        self.slack_tier = slack_tier
+        self.gate_ladder = gate_ladder
+        self._cuda_side_stream = cuda_side_stream
 
         self.cache = EngramHotRowCache(
             num_table_rows=table.num_rows,
@@ -1686,7 +2132,14 @@ class EngramPrefetchEngine:
         )
 
         self._use_cuda = self.device.type == "cuda" and torch.cuda.is_available()
-        self._dma_stream = torch.cuda.Stream(device=self.device) if self._use_cuda else None
+        if self._use_cuda:
+            self._dma_stream = (
+                cuda_side_stream
+                if cuda_side_stream is not None
+                else torch.cuda.Stream(device=self.device)
+            )
+        else:
+            self._dma_stream = None
         self._ring: list[_RingSlot] = [
             self._make_ring_slot(max(16, int(max_gather_rows))) for _ in range(self.num_buffers)
         ]
@@ -1948,6 +2401,8 @@ class EngramPrefetchEngine:
             "cache_evictions": self.cache.evictions,
             "prefetches_launched": self.prefetches_launched,
             "ring_waits": self.ring_waits,
+            "slack_tier": self.slack_tier,
+            "gaterq_enabled": self.gate_ladder is not None,
         }
 
     def close(self) -> None:

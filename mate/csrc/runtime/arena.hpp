@@ -14,9 +14,47 @@
 #include <cuda_runtime_api.h>
 #endif
 
+#ifdef __linux__
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
 namespace mate::runtime {
 
 constexpr size_t kDefaultArenaAlignment = 256;
+constexpr size_t kHugePageBytes = 2ULL * 1024ULL * 1024ULL;
+
+struct NumaAllocOptions {
+    int numa_node = -1;
+    bool use_thp_2m = true;
+    bool strict_bind = false;
+};
+
+inline int numa_mbind_range(void* ptr, size_t len, int numa_node) noexcept {
+    if (ptr == nullptr || len == 0 || numa_node < 0) {
+        return 0;
+    }
+#if defined(__linux__) && defined(SYS_mbind)
+    constexpr int kMpolBind = 2;
+    unsigned long nodemask[16] = {};
+    const size_t bits_per_word = sizeof(unsigned long) * 8;
+    const size_t word = static_cast<size_t>(numa_node) / bits_per_word;
+    const size_t bit = static_cast<size_t>(numa_node) % bits_per_word;
+    if (word >= 16) {
+        return -1;
+    }
+    nodemask[word] = 1UL << bit;
+    const unsigned long maxnode = static_cast<unsigned long>(numa_node) + 2UL;
+    const long rc = ::syscall(SYS_mbind, ptr, len, kMpolBind, nodemask, maxnode, 0UL);
+    return (rc == 0) ? 0 : -1;
+#else
+    (void)ptr;
+    (void)len;
+    (void)numa_node;
+    return -1;
+#endif
+}
 
 inline size_t align_up(size_t value, size_t alignment) {
     if (alignment <= 1) {
@@ -34,14 +72,18 @@ struct ArenaMark {
     size_t offset = 0;
 };
 
-// Static bump-allocated VRAM arena (falls back to 256B-aligned host memory when
-// built without CUDA so allocation and layout invariants can be tested on CPU).
+// Static bump-allocated VRAM arena (falls back to 256B-aligned host memory or
+// NUMA-bound 2 MiB THP mmap when built without CUDA).
 class VramArena {
 public:
     VramArena() = default;
 
     explicit VramArena(size_t capacity_bytes) {
         init(capacity_bytes);
+    }
+
+    VramArena(size_t capacity_bytes, NumaAllocOptions opts) {
+        init_numa(capacity_bytes, opts);
     }
 
     ~VramArena() {
@@ -55,11 +97,17 @@ public:
         : base_(other.base_),
           capacity_(other.capacity_),
           offset_(other.offset_),
-          is_device_(other.is_device_) {
+          is_device_(other.is_device_),
+          is_mmap_(other.is_mmap_),
+          numa_node_(other.numa_node_),
+          thp_advised_(other.thp_advised_) {
         other.base_ = nullptr;
         other.capacity_ = 0;
         other.offset_ = 0;
         other.is_device_ = false;
+        other.is_mmap_ = false;
+        other.numa_node_ = -1;
+        other.thp_advised_ = false;
     }
 
     VramArena& operator=(VramArena&& other) noexcept {
@@ -69,10 +117,16 @@ public:
             capacity_ = other.capacity_;
             offset_ = other.offset_;
             is_device_ = other.is_device_;
+            is_mmap_ = other.is_mmap_;
+            numa_node_ = other.numa_node_;
+            thp_advised_ = other.thp_advised_;
             other.base_ = nullptr;
             other.capacity_ = 0;
             other.offset_ = 0;
             other.is_device_ = false;
+            other.is_mmap_ = false;
+            other.numa_node_ = -1;
+            other.thp_advised_ = false;
         }
         return *this;
     }
@@ -102,6 +156,65 @@ public:
 #endif
         capacity_ = alloc_bytes;
         offset_ = 0;
+        is_mmap_ = false;
+        numa_node_ = -1;
+        thp_advised_ = false;
+    }
+
+    void init_numa(size_t capacity_bytes, NumaAllocOptions opts = {}) {
+        release();
+        if (capacity_bytes == 0) {
+            return;
+        }
+#ifdef MATE_HAS_CUDA
+        (void)opts;
+        init(capacity_bytes);
+        return;
+#elif defined(__linux__)
+        constexpr size_t kPageAlign = 4096;
+        const size_t alloc_bytes = align_up(capacity_bytes, kPageAlign);
+        void* ptr = ::mmap(
+            nullptr,
+            alloc_bytes,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0);
+        if (ptr == MAP_FAILED) {
+            throw std::bad_alloc();
+        }
+
+        // Apply THP advice and NUMA mbind BEFORE first touch so pages fault on target node.
+        bool thp_ok = false;
+#ifdef MADV_HUGEPAGE
+        if (opts.use_thp_2m) {
+            thp_ok = (::madvise(ptr, alloc_bytes, MADV_HUGEPAGE) == 0);
+        }
+#endif
+        int bound_node = -1;
+        if (opts.numa_node >= 0) {
+            const int rc = numa_mbind_range(ptr, alloc_bytes, opts.numa_node);
+            if (rc == 0) {
+                bound_node = opts.numa_node;
+            } else if (opts.strict_bind) {
+                ::munmap(ptr, alloc_bytes);
+                throw std::runtime_error(
+                    "VramArena::init_numa strict mbind failed for NUMA node " +
+                    std::to_string(opts.numa_node));
+            }
+        }
+
+        base_ = static_cast<uint8_t*>(ptr);
+        capacity_ = alloc_bytes;
+        offset_ = 0;
+        is_device_ = false;
+        is_mmap_ = true;
+        numa_node_ = bound_node;
+        thp_advised_ = thp_ok;
+#else
+        (void)opts;
+        init(capacity_bytes);
+#endif
     }
 
     void release() noexcept {
@@ -109,6 +222,12 @@ public:
 #ifdef MATE_HAS_CUDA
             if (is_device_) {
                 cudaFree(base_);
+            } else {
+                std::free(base_);
+            }
+#elif defined(__linux__)
+            if (is_mmap_) {
+                ::munmap(base_, capacity_);
             } else {
                 std::free(base_);
             }
@@ -120,6 +239,9 @@ public:
         capacity_ = 0;
         offset_ = 0;
         is_device_ = false;
+        is_mmap_ = false;
+        numa_node_ = -1;
+        thp_advised_ = false;
     }
 
     void* try_alloc(size_t bytes, size_t alignment = kDefaultArenaAlignment) noexcept {
@@ -187,12 +309,18 @@ public:
     size_t used() const noexcept { return offset_; }
     size_t remaining() const noexcept { return capacity_ - offset_; }
     bool is_device() const noexcept { return is_device_; }
+    bool is_mmap() const noexcept { return is_mmap_; }
+    int numa_node() const noexcept { return numa_node_; }
+    bool thp_advised() const noexcept { return thp_advised_; }
 
 private:
     uint8_t* base_ = nullptr;
     size_t capacity_ = 0;
     size_t offset_ = 0;
     bool is_device_ = false;
+    bool is_mmap_ = false;
+    int numa_node_ = -1;
+    bool thp_advised_ = false;
 };
 
 class ScopedArenaMark {

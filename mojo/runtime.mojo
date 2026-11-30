@@ -9,6 +9,14 @@ from hadamard import fwht_block_inplace
 
 
 comptime CACHE_LINE_BYTES = 64
+comptime MAX_RUNTIME_THREADS = 256
+comptime _THP_2M_BYTES = 2 * 1024 * 1024
+comptime _PROT_READ_WRITE: Int32 = 3
+comptime _MAP_PRIVATE_ANON: Int32 = 0x22
+comptime _MADV_HUGEPAGE: Int32 = 14
+comptime _MPOL_BIND: Int64 = 2
+comptime _SYS_MBIND_X86_64: Int64 = 237
+comptime _SYS_MBIND_AARCH64: Int64 = 235
 comptime ALIGN_64 = Alignment.of[SIMD[DType.float32, 16]]()
 comptime _RangeFn = def(Int, Int, Int) abi("C") thin -> None
 comptime _PthreadStartFn = def(Int) abi("C") thin -> Int
@@ -17,6 +25,11 @@ comptime _PthreadStartFn = def(Int) abi("C") thin -> Int
 @always_inline
 def _align64(n_bytes: Int) -> Int:
     return (n_bytes + 63) & ~63
+
+
+@always_inline
+def _align4k(n_bytes: Int) -> Int:
+    return (n_bytes + 4095) & ~4095
 
 
 @always_inline
@@ -33,13 +46,85 @@ def _cpu_pause():
         llvm_intrinsic["llvm.x86.sse2.pause", NoneType]()
 
 
+@always_inline
+def _sys_mbind_nr() -> Int64:
+    comptime if CompilationTarget.is_x86():
+        return _SYS_MBIND_X86_64
+    else:
+        return _SYS_MBIND_AARCH64
+
+
+def _numa_mbind_addr(addr: Int, n_bytes: Int, numa_node: Int) -> Int32:
+    """Bind virtual address range to a NUMA node via Linux SYS_mbind before first touch."""
+    if addr == 0 or n_bytes <= 0 or numa_node < 0 or numa_node >= 64:
+        return Int32(0)
+    comptime if CompilationTarget.is_linux():
+        var mask_buf = stack_allocation[1, UInt64]()
+        mask_buf.unsafe_store(0, UInt64(1) << UInt64(numa_node))
+        var maxnode = Int64(numa_node + 2)
+        var rc = external_call["syscall", Int64](
+            _sys_mbind_nr(),
+            Int64(addr),
+            Int64(n_bytes),
+            _MPOL_BIND,
+            Int64(Int(mask_buf)),
+            maxnode,
+            Int64(0),
+        )
+        return Int32(0) if rc == 0 else Int32(-1)
+    else:
+        return Int32(-1)
+
+
+def numa_alloc_thp(n_bytes: Int, numa_node: Int = -1) -> Int:
+    """Allocate page-aligned anonymous memory with MADV_HUGEPAGE and optional mbind()."""
+    if n_bytes <= 0:
+        return 0
+    comptime if CompilationTarget.is_linux():
+        var mapped_bytes = _align4k(n_bytes)
+        var addr = external_call["mmap", Int](
+            Int(0),
+            Int64(mapped_bytes),
+            _PROT_READ_WRITE,
+            _MAP_PRIVATE_ANON,
+            Int32(-1),
+            Int64(0),
+        )
+        if addr == -1 or addr == 0:
+            return 0
+        # Issue THP advice and NUMA mbind BEFORE first page fault.
+        _ = external_call["madvise", Int32](addr, Int64(mapped_bytes), _MADV_HUGEPAGE)
+        if numa_node >= 0:
+            _ = _numa_mbind_addr(addr, mapped_bytes, numa_node)
+        return addr
+    else:
+        return 0
+
+
+def numa_free_thp(addr: Int, n_bytes: Int):
+    """Release memory allocated via numa_alloc_thp."""
+    if addr == 0 or n_bytes <= 0:
+        return
+    comptime if CompilationTarget.is_linux():
+        var mapped_bytes = _align4k(n_bytes)
+        _ = external_call["munmap", Int32](addr, Int64(mapped_bytes))
+
+
+def detect_numa_node_count() -> Int:
+    """Return conservative NUMA node count (at least 1)."""
+    var cores = num_physical_cores()
+    if cores >= 128:
+        return 2
+    return 1
+
+
 def default_num_threads() -> Int:
-    """Return the runtime CPU parallelism level, clamped to [1, 64]."""
+    """Return the runtime CPU parallelism level, clamped to [1, MAX_RUNTIME_THREADS]."""
     var n = num_physical_cores()
     if n < 1:
         return 1
-    if n > 64:
-        return 64
+    if n > MAX_RUNTIME_THREADS:
+        return MAX_RUNTIME_THREADS
     return n
 
 
@@ -158,19 +243,21 @@ struct CpuThreadPool(Movable):
     """Persistent POSIX spin-barrier thread pool with static and atomic work-stealing dispatch."""
 
     var num_threads: Int
+    var numa_node: Int
     var _n_workers: Int
     var _epoch: Int32
     var _closed: Bool
     var _state_alloc: Allocation[UInt8, alignment=ALIGN_64]
     var _tids_alloc: Allocation[UInt64, alignment=ALIGN_64]
 
-    def __init__(out self, num_threads: Int = 0):
+    def __init__(out self, num_threads: Int = 0, numa_node: Int = -1):
         var req = num_threads if num_threads > 0 else default_num_threads()
         if req < 1:
             req = 1
-        elif req > 64:
-            req = 64
+        elif req > MAX_RUNTIME_THREADS:
+            req = MAX_RUNTIME_THREADS
         self.num_threads = req
+        self.numa_node = numa_node
         self._n_workers = req - 1
         self._epoch = Int32(0)
         self._closed = False
@@ -458,6 +545,10 @@ struct CpuDecodeArena(Movable):
     var _off_mlp_mid_scales: Int
     var _off_mlp_mid_sum: Int
     var _off_logits: Int
+    var numa_node: Int
+    var _slab_addr: Int
+    var _slab_mapped_bytes: Int
+    var _use_mmap: Bool
 
     var _slab: Allocation[UInt8, alignment=ALIGN_64]
 
@@ -471,6 +562,7 @@ struct CpuDecodeArena(Movable):
         vocab_size: Int,
         m_max: Int = 8,
         group_size: Int = 64,
+        numa_node: Int = -1,
     ):
         var eff_m = m_max if m_max >= 1 else 1
         if eff_m > 8:
@@ -496,6 +588,7 @@ struct CpuDecodeArena(Movable):
         self.max_in_groups = in_groups
         self.qkv_dim = qkv_d
         self.mlp_groups = mlp_grps
+        self.numa_node = numa_node
 
         var cursor = 0
         self._off_x_norm = cursor
@@ -535,81 +628,97 @@ struct CpuDecodeArena(Movable):
         cursor += _align64(eff_m * vocab_size * 4)
 
         self.total_bytes = cursor if cursor > 0 else 64
+        self._slab_addr = 0
+        self._slab_mapped_bytes = 0
+        self._use_mmap = False
+
+        if numa_node >= 0 or self.total_bytes >= _THP_2M_BYTES:
+            var mapped_addr = numa_alloc_thp(self.total_bytes, numa_node)
+            if mapped_addr != 0:
+                self._slab_addr = mapped_addr
+                self._slab_mapped_bytes = _align4k(self.total_bytes)
+                self._use_mmap = True
+                self._slab = alloc(Layout[UInt8, alignment=ALIGN_64](count=64))
+                return
+
         self._slab = alloc(Layout[UInt8, alignment=ALIGN_64](count=self.total_bytes))
+        self._slab_addr = Int(self._slab.unsafe_ptr())
 
     def __deinit__(deinit self):
+        if self._use_mmap and self._slab_addr != 0:
+            numa_free_thp(self._slab_addr, self._slab_mapped_bytes)
         dealloc(self._slab^)
 
     @always_inline
     def x_norm_f32(self) -> Pointer[Float32, MutAnyOrigin]:
         return Pointer[Float32, MutAnyOrigin](
-            unsafe_from_address=Int(self._slab.unsafe_ptr()) + self._off_x_norm
+            unsafe_from_address=self._slab_addr + self._off_x_norm
         )
 
     @always_inline
     def x_rot_f32(self) -> Pointer[Float32, MutAnyOrigin]:
         return Pointer[Float32, MutAnyOrigin](
-            unsafe_from_address=Int(self._slab.unsafe_ptr()) + self._off_x_rot
+            unsafe_from_address=self._slab_addr + self._off_x_rot
         )
 
     @always_inline
     def x_i16(self) -> Pointer[Int16, MutAnyOrigin]:
         return Pointer[Int16, MutAnyOrigin](
-            unsafe_from_address=Int(self._slab.unsafe_ptr()) + self._off_x_i16
+            unsafe_from_address=self._slab_addr + self._off_x_i16
         )
 
     @always_inline
     def x_scales(self) -> Pointer[Float32, MutAnyOrigin]:
         return Pointer[Float32, MutAnyOrigin](
-            unsafe_from_address=Int(self._slab.unsafe_ptr()) + self._off_x_scales
+            unsafe_from_address=self._slab_addr + self._off_x_scales
         )
 
     @always_inline
     def x_sum(self) -> Pointer[Int32, MutAnyOrigin]:
         return Pointer[Int32, MutAnyOrigin](
-            unsafe_from_address=Int(self._slab.unsafe_ptr()) + self._off_x_sum
+            unsafe_from_address=self._slab_addr + self._off_x_sum
         )
 
     @always_inline
     def qkv_f32(self) -> Pointer[Float32, MutAnyOrigin]:
         return Pointer[Float32, MutAnyOrigin](
-            unsafe_from_address=Int(self._slab.unsafe_ptr()) + self._off_qkv
+            unsafe_from_address=self._slab_addr + self._off_qkv
         )
 
     @always_inline
     def attn_out_f32(self) -> Pointer[Float32, MutAnyOrigin]:
         return Pointer[Float32, MutAnyOrigin](
-            unsafe_from_address=Int(self._slab.unsafe_ptr()) + self._off_attn_out
+            unsafe_from_address=self._slab_addr + self._off_attn_out
         )
 
     @always_inline
     def gate_up_f32(self) -> Pointer[Float32, MutAnyOrigin]:
         return Pointer[Float32, MutAnyOrigin](
-            unsafe_from_address=Int(self._slab.unsafe_ptr()) + self._off_gate_up
+            unsafe_from_address=self._slab_addr + self._off_gate_up
         )
 
     @always_inline
     def mlp_mid_i16(self) -> Pointer[Int16, MutAnyOrigin]:
         return Pointer[Int16, MutAnyOrigin](
-            unsafe_from_address=Int(self._slab.unsafe_ptr()) + self._off_mlp_mid_i16
+            unsafe_from_address=self._slab_addr + self._off_mlp_mid_i16
         )
 
     @always_inline
     def mlp_mid_scales(self) -> Pointer[Float32, MutAnyOrigin]:
         return Pointer[Float32, MutAnyOrigin](
-            unsafe_from_address=Int(self._slab.unsafe_ptr()) + self._off_mlp_mid_scales
+            unsafe_from_address=self._slab_addr + self._off_mlp_mid_scales
         )
 
     @always_inline
     def mlp_mid_sum(self) -> Pointer[Int32, MutAnyOrigin]:
         return Pointer[Int32, MutAnyOrigin](
-            unsafe_from_address=Int(self._slab.unsafe_ptr()) + self._off_mlp_mid_sum
+            unsafe_from_address=self._slab_addr + self._off_mlp_mid_sum
         )
 
     @always_inline
     def logits_f32(self) -> Pointer[Float32, MutAnyOrigin]:
         return Pointer[Float32, MutAnyOrigin](
-            unsafe_from_address=Int(self._slab.unsafe_ptr()) + self._off_logits
+            unsafe_from_address=self._slab_addr + self._off_logits
         )
 
 

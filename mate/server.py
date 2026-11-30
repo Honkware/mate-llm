@@ -140,6 +140,9 @@ class _RadixNode:
     ref_count: int = 0
     last_access: int = 0
     children: dict[tuple[int, ...], _RadixNode] = field(default_factory=dict)
+    ssm_checkpoint: Any = None
+    ssm_checkpoint_bytes: int = 0
+    is_frontier_checkpoint: bool = False
 
     @property
     def n_tokens(self) -> int:
@@ -153,14 +156,20 @@ class PrefixMatch:
     leaf: _RadixNode | None
     kv_handles: list[Any]
     provenance_hash: int
+    frontier_node: _RadixNode | None = None
+    frontier_matched_tokens: int = 0
+    replay_tokens: int = 0
+    ssm_checkpoint: Any = None
 
 
 class RadixPrefixCache:
-    """Chunked radix prefix cache with RR-Evict and 64-bit KV Provenance isolation.
+    """Chunked radix prefix cache with RR-Evict, FrontierReplay, and 64-bit KV Provenance isolation.
 
     Supports ``eviction_policy="rr_evict"`` (round-robin tail-chunk eviction across
     idle sessions, eliminating LRU recency-synchronization wipes) as well as
-    ``"lru"`` for direct comparison and ablation tests.
+    ``"lru"`` for direct comparison and ablation tests. When ``enable_frontier_replay=True``,
+    supports attaching hybrid GDN/SSM state checkpoints on radix frontier nodes and
+    computing exact ``replay_tokens`` from the deepest cached checkpoint.
     """
 
     def __init__(
@@ -168,6 +177,10 @@ class RadixPrefixCache:
         capacity_pages: int = 4096,
         chunk_size: int = 16,
         eviction_policy: str = "rr_evict",
+        *,
+        enable_frontier_replay: bool = False,
+        frontier_checkpoint_stride: int = 4,
+        max_ssm_checkpoint_bytes: int = 0,
     ) -> None:
         if int(capacity_pages) <= 0:
             raise ValueError(f"capacity_pages must be positive, got {capacity_pages}")
@@ -176,10 +189,21 @@ class RadixPrefixCache:
         policy = str(eviction_policy).strip().lower()
         if policy not in ("rr_evict", "lru"):
             raise ValueError(f"unsupported eviction_policy {eviction_policy!r}; expected 'rr_evict' or 'lru'")
+        if int(frontier_checkpoint_stride) <= 0:
+            raise ValueError(
+                f"frontier_checkpoint_stride must be positive, got {frontier_checkpoint_stride}"
+            )
+        if int(max_ssm_checkpoint_bytes) < 0:
+            raise ValueError(
+                f"max_ssm_checkpoint_bytes must be >= 0, got {max_ssm_checkpoint_bytes}"
+            )
 
         self.capacity_pages = int(capacity_pages)
         self.chunk_size = int(chunk_size)
         self.eviction_policy = policy
+        self.enable_frontier_replay = bool(enable_frontier_replay)
+        self.frontier_checkpoint_stride = int(frontier_checkpoint_stride)
+        self.max_ssm_checkpoint_bytes = int(max_ssm_checkpoint_bytes)
 
         self._lock = threading.RLock()
         self._roots: dict[int, _RadixNode] = {}
@@ -195,6 +219,9 @@ class RadixPrefixCache:
         self.total_prompt_tokens = 0
         self.matched_prompt_tokens = 0
         self.evicted_pages = 0
+        self._ssm_checkpoint_bytes = 0
+        self.frontier_hits = 0
+        self.frontier_replay_tokens = 0
 
     def _get_or_create_root(self, prov_hash: int) -> _RadixNode:
         root = self._roots.get(prov_hash)
@@ -214,7 +241,18 @@ class RadixPrefixCache:
             self._rr_session_set.add(session_id)
             self._rr_sessions.append(session_id)
 
+    def _clear_node_ssm_checkpoint(self, node: _RadixNode) -> int:
+        freed = 0
+        if node.ssm_checkpoint is not None:
+            freed = max(0, int(node.ssm_checkpoint_bytes))
+            self._ssm_checkpoint_bytes = max(0, self._ssm_checkpoint_bytes - freed)
+            node.ssm_checkpoint = None
+            node.ssm_checkpoint_bytes = 0
+            node.is_frontier_checkpoint = False
+        return freed
+
     def _remove_leaf_node(self, node: _RadixNode) -> None:
+        self._clear_node_ssm_checkpoint(node)
         parent = node.parent
         if parent is not None:
             parent.children.pop(node.chunk, None)
@@ -286,6 +324,51 @@ class RadixPrefixCache:
                 evicted += 1
         return evicted
 
+    def attach_ssm_checkpoint(
+        self,
+        node: _RadixNode,
+        checkpoint: Any,
+        nbytes: int = 0,
+        *,
+        is_frontier: bool = True,
+    ) -> None:
+        """Attach an SSM/GDN state checkpoint to a radix node for FrontierReplay."""
+        nb = max(0, int(nbytes))
+        with self._lock:
+            self._clear_node_ssm_checkpoint(node)
+            if (
+                self.max_ssm_checkpoint_bytes > 0
+                and self._ssm_checkpoint_bytes + nb > self.max_ssm_checkpoint_bytes
+            ):
+                target = max(0, self.max_ssm_checkpoint_bytes - nb)
+                self.evict_ssm_checkpoints(target)
+            node.ssm_checkpoint = checkpoint
+            node.ssm_checkpoint_bytes = nb
+            node.is_frontier_checkpoint = bool(is_frontier)
+            self._ssm_checkpoint_bytes += nb
+
+    def evict_ssm_checkpoints(self, target_bytes: int) -> int:
+        """Evict SSM checkpoints until total bytes <= target_bytes (non-frontier first)."""
+        target = max(0, int(target_bytes))
+        freed_total = 0
+        with self._lock:
+            if self._ssm_checkpoint_bytes <= target:
+                return 0
+            # Prioritize evicting non-frontier checkpoints before frontier checkpoints,
+            # ordered by oldest last_access and shallower depth.
+            candidates = [
+                n for n in self._nodes
+                if n.ssm_checkpoint is not None and n.ref_count == 0
+            ]
+            candidates.sort(
+                key=lambda n: (1 if n.is_frontier_checkpoint else 0, n.last_access, n.depth)
+            )
+            for node in candidates:
+                if self._ssm_checkpoint_bytes <= target:
+                    break
+                freed_total += self._clear_node_ssm_checkpoint(node)
+        return freed_total
+
     def pin_chain(self, leaf: _RadixNode | None) -> None:
         with self._lock:
             cur = leaf
@@ -346,6 +429,58 @@ class RadixPrefixCache:
                 self.matched_prompt_tokens += matched_tokens
 
             return PrefixMatch(matched_tokens, matched_pages, leaf, handles, prov_hash)
+
+    def match_prefix_frontier(
+        self,
+        token_ids: Sequence[int],
+        provenance: KVProvenance | int,
+        *,
+        pin: bool = False,
+        record_stats: bool = True,
+    ) -> PrefixMatch:
+        """Match prefix and locate deepest attached FrontierReplay SSM checkpoint.
+
+        Returns a :class:`PrefixMatch` populated with ``frontier_node``,
+        ``frontier_matched_tokens``, ``replay_tokens = matched_tokens - frontier_matched_tokens``,
+        and ``ssm_checkpoint``.
+        """
+        with self._lock:
+            match = self.match_prefix(
+                token_ids,
+                provenance,
+                pin=pin,
+                record_stats=record_stats,
+            )
+            if match.leaf is None:
+                return match
+
+            # Walk from matched leaf toward root to locate deepest attached SSM checkpoint.
+            cur: _RadixNode | None = match.leaf
+            frontier: _RadixNode | None = None
+            skipped_tokens = 0
+            while cur is not None and cur.parent is not None:
+                if cur.ssm_checkpoint is not None:
+                    frontier = cur
+                    break
+                skipped_tokens += cur.n_tokens
+                cur = cur.parent
+
+            if frontier is not None:
+                frontier_tokens = max(0, match.matched_tokens - skipped_tokens)
+                replay_tokens = skipped_tokens
+                match.frontier_node = frontier
+                match.frontier_matched_tokens = frontier_tokens
+                match.replay_tokens = replay_tokens
+                match.ssm_checkpoint = frontier.ssm_checkpoint
+                if record_stats:
+                    self.frontier_hits += 1
+                    self.frontier_replay_tokens += replay_tokens
+            else:
+                match.frontier_node = None
+                match.frontier_matched_tokens = 0
+                match.replay_tokens = match.matched_tokens
+                match.ssm_checkpoint = None
+            return match
 
     def insert_prefix(
         self,
@@ -416,6 +551,7 @@ class RadixPrefixCache:
     def stats(self) -> dict[str, Any]:
         with self._lock:
             pinned = sum(1 for n in self._nodes if n.ref_count > 0)
+            frontier_nodes = sum(1 for n in self._nodes if n.ssm_checkpoint is not None)
             return {
                 "eviction_policy": self.eviction_policy,
                 "capacity_pages": self.capacity_pages,
@@ -427,6 +563,11 @@ class RadixPrefixCache:
                 "token_hit_rate": self.token_hit_rate(),
                 "evicted_pages": self.evicted_pages,
                 "provenance_namespaces": len(self._roots),
+                "frontier_replay_enabled": self.enable_frontier_replay,
+                "frontier_checkpoint_nodes": frontier_nodes,
+                "ssm_checkpoint_bytes": self._ssm_checkpoint_bytes,
+                "frontier_hits": self.frontier_hits,
+                "frontier_replay_tokens": self.frontier_replay_tokens,
             }
 
 
@@ -1934,6 +2075,183 @@ class Eagle4WidthController:
         }
 
 
+@dataclass(slots=True)
+class S2MoEPlan:
+    """Lossless S2-MoE adaptive speculative width and shared-KV candidate grouping plan."""
+
+    draft_width: int
+    expert_overlap_ratio: float
+    shared_kv_groups: tuple[tuple[int, ...], ...]
+    reason: str
+
+
+class S2MoEAdaptiveSpecController:
+    """Thin strictly-lossless S2-MoE adaptive speculative expansion controller (U18).
+
+    Adapts speculative verify width based on cross-position MoE expert overlap (expanding
+    when draft tokens share routed experts to amortize expert weight reads, contracting
+    when cold-expert fanout exceeds budget) and aggregates draft candidates sharing a
+    common token prefix for shared-KV verification with exact index restoration.
+
+    Strictly lossless: NEVER drops routed experts and NEVER modifies target logits.
+    Optionally wraps an ``S2MoELosslessSpecHelper`` instance via ``s2_moe_helper`` without
+    requiring an eager or circular import of ``mate.offload_engine``.
+    """
+
+    def __init__(
+        self,
+        *,
+        expand_overlap_threshold: float = 0.50,
+        contract_cold_ratio: float = 0.50,
+        min_width: int = 1,
+        max_width: int = 16,
+        s2_moe_helper: Any = None,
+    ) -> None:
+        self.expand_overlap_threshold = float(expand_overlap_threshold)
+        self.contract_cold_ratio = float(contract_cold_ratio)
+        self.min_width = max(1, int(min_width))
+        self.max_width = max(self.min_width, int(max_width))
+        self.s2_moe_helper = s2_moe_helper
+        self.total_plans: int = 0
+        self.expanded_plans: int = 0
+        self.contracted_plans: int = 0
+        self.shared_kv_batches: int = 0
+        self.last_plan: S2MoEPlan | None = None
+
+    def plan_adaptive_width(
+        self,
+        candidate_expert_sets: Sequence[Sequence[int] | set[int]],
+        base_width: int,
+        *,
+        hot_experts: set[int] | Sequence[int] | None = None,
+        min_width: int | None = None,
+        max_width: int | None = None,
+    ) -> S2MoEPlan:
+        """Compute a strictly-lossless draft width plan from candidate expert sets."""
+        lo = self.min_width if min_width is None else max(1, int(min_width))
+        hi = self.max_width if max_width is None else max(lo, int(max_width))
+        bw = max(lo, min(hi, int(base_width)))
+        self.total_plans += 1
+
+        sets = [set(int(e) for e in s) for s in candidate_expert_sets if len(s) > 0]
+        if not sets:
+            plan = S2MoEPlan(bw, 0.0, (), "empty_routing")
+            self.last_plan = plan
+            return plan
+
+        total_mentions = sum(len(s) for s in sets)
+        union_experts: set[int] = set().union(*sets)
+        # Overlap ratio in [0, 1]: 0 when all positions route to disjoint experts,
+        # approaches 1 when all positions reuse the same experts.
+        if total_mentions > 0 and len(sets) > 1:
+            overlap = 1.0 - (
+                float(len(union_experts) - min(len(s) for s in sets))
+                / float(max(1, total_mentions - min(len(s) for s in sets)))
+            )
+            overlap = max(0.0, min(1.0, overlap))
+        else:
+            overlap = 1.0
+
+        cold_ratio = 0.0
+        if hot_experts is not None and union_experts:
+            hot_set = set(int(e) for e in hot_experts)
+            cold_count = sum(1 for e in union_experts if e not in hot_set)
+            cold_ratio = float(cold_count) / float(len(union_experts))
+
+        if cold_ratio > self.contract_cold_ratio and overlap < self.expand_overlap_threshold:
+            new_w = max(lo, bw - max(1, bw // 3))
+            reason = "cold_fanout_contract"
+            self.contracted_plans += 1
+        elif overlap >= self.expand_overlap_threshold and cold_ratio <= self.contract_cold_ratio:
+            boost = max(1, int(round(bw * 0.5 * overlap)))
+            new_w = min(hi, bw + boost)
+            reason = "high_overlap_expand"
+            if new_w > bw:
+                self.expanded_plans += 1
+        else:
+            new_w = bw
+            reason = "keep_base_width"
+
+        plan = S2MoEPlan(new_w, overlap, (), reason)
+        self.last_plan = plan
+        return plan
+
+    def aggregate_shared_kv_candidates(
+        self,
+        candidate_token_seqs: Sequence[Sequence[int]],
+        *,
+        prefix_len: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Group candidates sharing an identical token prefix for shared-KV verify.
+
+        Preserves exact ``orig_indices`` mapping so verification outputs restore
+        losslessly to the original candidate order.
+        """
+        self.shared_kv_batches += 1
+        if not candidate_token_seqs:
+            return []
+        groups_by_key: dict[tuple[int, ...], list[int]] = {}
+        order_keys: list[tuple[int, ...]] = []
+        for idx, seq in enumerate(candidate_token_seqs):
+            t_seq = tuple(int(t) for t in seq)
+            if prefix_len is not None:
+                key = t_seq[: max(0, int(prefix_len))]
+            else:
+                key = t_seq[:-1] if len(t_seq) > 1 else t_seq
+            if key not in groups_by_key:
+                groups_by_key[key] = []
+                order_keys.append(key)
+            groups_by_key[key].append(idx)
+
+        result: list[dict[str, Any]] = []
+        for key in order_keys:
+            orig_indices = tuple(groups_by_key[key])
+            suffixes = [
+                tuple(int(t) for t in candidate_token_seqs[i])[len(key) :]
+                for i in orig_indices
+            ]
+            result.append(
+                {
+                    "shared_prefix": key,
+                    "orig_indices": orig_indices,
+                    "suffixes": suffixes,
+                }
+            )
+        return result
+
+    @staticmethod
+    def restore_candidate_outputs(
+        aggregated_groups: Sequence[dict[str, Any]],
+        group_outputs: Sequence[Sequence[Any]],
+    ) -> list[Any]:
+        """Restore per-group verification outputs back to original candidate index order."""
+        total = sum(len(g["orig_indices"]) for g in aggregated_groups)
+        restored: list[Any] = [None] * total
+        for grp, outs in zip(aggregated_groups, group_outputs):
+            orig_indices = grp["orig_indices"]
+            if len(orig_indices) != len(outs):
+                raise ValueError(
+                    f"group output length {len(outs)} != orig_indices length {len(orig_indices)}"
+                )
+            for orig_idx, val in zip(orig_indices, outs):
+                restored[int(orig_idx)] = val
+        return restored
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "total_plans": self.total_plans,
+            "expanded_plans": self.expanded_plans,
+            "contracted_plans": self.contracted_plans,
+            "shared_kv_batches": self.shared_kv_batches,
+            "has_external_helper": self.s2_moe_helper is not None,
+            "last_draft_width": self.last_plan.draft_width if self.last_plan is not None else 0,
+            "last_overlap_ratio": (
+                self.last_plan.expert_overlap_ratio if self.last_plan is not None else 0.0
+            ),
+            "last_reason": self.last_plan.reason if self.last_plan is not None else "init",
+        }
+
+
 def compute_ragged_draft_width(
     confidences: Sequence[float],
     *,
@@ -3269,6 +3587,7 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
         prefix_cache: RadixPrefixCache | None = None,
         basin: BasinAdmissionController | None = None,
         auto_start: bool = True,
+        s2_moe_controller: S2MoEAdaptiveSpecController | None = None,
     ) -> None:
         super().__init__(
             model=model,
@@ -3302,6 +3621,7 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
             eagle4_controller.cost_model if (eagle4_controller is not None and eagle4_controller.cost_model is not None) else StepCostModel()
         )
         self.eagle4 = eagle4_controller or Eagle4WidthController()
+        self.s2_moe_controller = s2_moe_controller
         self.enable_dcut = bool(enable_dcut)
         self.dcut_ratios = tuple(float(r) for r in dcut_ratios)
         self.dcut_shifted_causal = bool(dcut_shifted_causal)
@@ -4159,6 +4479,7 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
                 "pdscope": self.pdscope.stats(),
                 "isomoe": self.isomoe.stats(),
                 "memory_watchdog": self.memory_watchdog.stats(),
+                "s2_moe": self.s2_moe_controller.stats() if self.s2_moe_controller is not None else None,
             }
         )
         return base
@@ -4196,6 +4517,8 @@ class MateEngine:
         draft_bits: int | None = None,
         batch_spec_threshold: float = 0.0,
         batch_spec_min: int = 1,
+        enable_frontier_replay: bool = False,
+        s2_moe_controller: S2MoEAdaptiveSpecController | None = None,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -4212,6 +4535,8 @@ class MateEngine:
         self.quant_bits = int(quant_bits)
         self.kv_bits = int(kv_bits)
         self.enable_continuous_batching = bool(enable_continuous_batching)
+        self.enable_frontier_replay = bool(enable_frontier_replay)
+        self.s2_moe_controller = s2_moe_controller
 
         self._zero_copy_e8 = bool(
             use_isoquant_kv and kv_backend == "e8" and enable_fast_e8_attention(model)
@@ -4233,6 +4558,7 @@ class MateEngine:
             capacity_pages=prefix_cache_pages,
             chunk_size=chunk_size,
             eviction_policy="rr_evict",
+            enable_frontier_replay=self.enable_frontier_replay,
         )
         self.basin = BasinAdmissionController(
             total_kv_pages=prefix_cache_pages,
@@ -4265,6 +4591,7 @@ class MateEngine:
             prefix_cache=self.prefix_cache,
             basin=self.basin,
             auto_start=True,
+            s2_moe_controller=self.s2_moe_controller,
         )
 
     def _make_kv_cache(self) -> IsoQuantHFCache | None:

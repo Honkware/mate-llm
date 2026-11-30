@@ -87,6 +87,7 @@ def doorbell_kick(
     layer_id: int = 0,
     expected_seq: int = -1,
     skip_if_no_miss: bool = False,
+    zero_slot_id: int = -1,
 ) -> int:
     """Publish cold expert misses to the doorbell mailbox before VRAM hot compute.
 
@@ -109,14 +110,25 @@ def doorbell_kick(
         and has_doorbell_ops()
     ):
         ext = get_cuda_ext()
-        ext.mate_cuda_doorbell_kick(
-            mailbox,
-            topk_ids.to(dtype=torch.int32).contiguous(),
-            slot_table.to(dtype=torch.int32).contiguous(),
-            int(layer_id),
-            int(expected_seq),
-            bool(skip_if_no_miss),
-        )
+        if int(zero_slot_id) >= 0:
+            ext.mate_cuda_doorbell_kick(
+                mailbox,
+                topk_ids.to(dtype=torch.int32).contiguous(),
+                slot_table.to(dtype=torch.int32).contiguous(),
+                int(layer_id),
+                int(expected_seq),
+                bool(skip_if_no_miss),
+                int(zero_slot_id),
+            )
+        else:
+            ext.mate_cuda_doorbell_kick(
+                mailbox,
+                topk_ids.to(dtype=torch.int32).contiguous(),
+                slot_table.to(dtype=torch.int32).contiguous(),
+                int(layer_id),
+                int(expected_seq),
+                bool(skip_if_no_miss),
+            )
         return int(expected_seq)
 
     # Exact PyTorch CPU/GPU fallback preserving identical mailbox layout and ordering.
@@ -125,14 +137,16 @@ def doorbell_kick(
     slots_cpu = slot_table.detach().cpu().tolist()
     num_experts = len(slots_cpu)
     max_cap = int(mb_cpu.numel()) - DOORBELL_MAILBOX_HEADER_WORDS
+    z_id = int(zero_slot_id)
 
-    cold_unique = sorted(
-        {
-            int(eid)
-            for eid in ids_flat
-            if 0 <= int(eid) < num_experts and int(slots_cpu[int(eid)]) < 0
-        }
-    )
+    cold_set: set[int] = set()
+    for raw_eid in ids_flat:
+        eid = int(raw_eid)
+        if 0 <= eid < num_experts:
+            slot_val = int(slots_cpu[eid])
+            if slot_val < 0 or (z_id >= 0 and (slot_val & 0x1FFFFFFF) == z_id):
+                cold_set.add(eid)
+    cold_unique = sorted(cold_set)
     if len(cold_unique) > max_cap:
         cold_unique = cold_unique[:max_cap]
     n_miss = len(cold_unique)
@@ -157,6 +171,42 @@ def doorbell_kick(
     if mailbox.is_cuda:
         mailbox.copy_(mb_cpu.to(device=mailbox.device))
     return next_seq
+
+
+def build_graph_slot_ids(
+    topk_ids: torch.Tensor,
+    slot_table: torch.Tensor,
+    zero_slot_id: int,
+) -> torch.Tensor:
+    """Map logical topk_ids to VRAM slab slot indices, remapping cold experts to zero_slot_id."""
+    z_id = int(zero_slot_id)
+    if z_id < 0:
+        raise ValueError(f"zero_slot_id must be >= 0, got {zero_slot_id}")
+
+    if (
+        topk_ids.is_cuda
+        and slot_table.is_cuda
+        and _use_direct_ext()
+        and has_doorbell_ops()
+        and hasattr(get_cuda_ext(), "mate_cuda_build_graph_slot_ids")
+    ):
+        ext = get_cuda_ext()
+        return ext.mate_cuda_build_graph_slot_ids(
+            topk_ids.to(dtype=torch.int32).contiguous(),
+            slot_table.to(dtype=torch.int32).contiguous(),
+            z_id,
+        )
+
+    ids_i32 = topk_ids.to(dtype=torch.int32)
+    table_i32 = slot_table.to(device=ids_i32.device, dtype=torch.int32)
+    num_experts = int(table_i32.numel())
+    valid = (ids_i32 >= 0) & (ids_i32 < num_experts)
+    safe_ids = torch.where(valid, ids_i32, torch.zeros_like(ids_i32))
+    raw_slots = table_i32[safe_ids.long()] if num_experts > 0 else torch.full_like(ids_i32, -1)
+    phys_slots = raw_slots & 0x1FFFFFFF
+    is_cold = (~valid) | (raw_slots < 0) | (phys_slots == z_id)
+    zero_fill = torch.full_like(ids_i32, z_id)
+    return torch.where(is_cold, zero_fill, phys_slots)
 
 
 def doorbell_wait(
@@ -368,6 +418,7 @@ __all__ = [
     "DOORBELL_OFF_MISS_EIDS",
     "DOORBELL_OFF_STATUS_FLAGS",
     "alloc_doorbell_mailbox",
+    "build_graph_slot_ids",
     "complete_mailbox_seq",
     "doorbell_kick",
     "doorbell_wait",

@@ -2566,6 +2566,9 @@ __device__ __forceinline__ uint8_t gdn_f32_to_e4m3fn(float x) {
 static constexpr int GDN_STATE_FP32 = 0;
 static constexpr int GDN_STATE_BF16_SR = 1;
 static constexpr int GDN_STATE_H2_FP8 = 2;
+static constexpr int GDN_STATE_DUAL_FP8_FP32 = 3;
+static constexpr int GDN_STATE_DAMP = 4;
+static constexpr int GDN_STATE_LEAPQUANT = 5;
 
 __device__ __forceinline__ uint32_t gdn_lowbias32(uint32_t x) {
     x ^= x >> 16;
@@ -4972,7 +4975,7 @@ gdn_treewy_commit_general_kernel(
     gdn_pdl_trigger();
 }
 
-// O(1) PLE dilated conv1d read-only verify kernel over ring buffer.
+// O(1) PLE dilated conv1d read-only verify kernel over ring buffer with optional corrx0 tape fix.
 // Supports arbitrary dilation >= 1, arbitrary kernel_size >= 1, chains (any M) and trees (M <= 64).
 // NEVER writes to ring_state or ring_pos_t -> O(1) rollback on reject. Zero stack spills.
 __global__ void __launch_bounds__(256, 2)
@@ -4983,6 +4986,8 @@ conv1d_ring_verify_kernel(
     const void* __restrict__ weight,
     const void* __restrict__ bias,
     const int32_t* __restrict__ parent_idx_t,
+    const void* __restrict__ tape_raw,
+    const void* __restrict__ tape_len_t,
     void* __restrict__ y_out,
     int batch_sz,
     int m_tok,
@@ -4990,12 +4995,15 @@ conv1d_ring_verify_kernel(
     int ring_len,
     int kernel_size,
     int dilation,
+    int tape_cap,
     int has_parent,
     int pos_is_i64,
+    int tape_len_is_i64,
     int x_dtype,
     int state_dtype,
     int w_dtype,
     int bias_dtype,
+    int tape_dtype,
     int apply_silu) {
     __shared__ int sh_parent[64];
     if (has_parent != 0 && threadIdx.x < static_cast<unsigned int>(m_tok) && threadIdx.x < 64u) {
@@ -5017,10 +5025,19 @@ conv1d_ring_verify_kernel(
     const int64_t t0 = pos_is_i64
         ? reinterpret_cast<const int64_t*>(ring_pos_t)[bs]
         : static_cast<int64_t>(reinterpret_cast<const int32_t*>(ring_pos_t)[bs]);
+    int64_t tape_len = 0;
+    if (tape_raw != nullptr && tape_len_t != nullptr && tape_cap > 0) {
+        tape_len = tape_len_is_i64
+            ? reinterpret_cast<const int64_t*>(tape_len_t)[bs]
+            : static_cast<int64_t>(reinterpret_cast<const int32_t*>(tape_len_t)[bs]);
+        if (tape_len < 0) tape_len = 0;
+        if (tape_len > tape_cap) tape_len = tape_cap;
+    }
 
     const int64_t st_base = (static_cast<int64_t>(bs) * channels + c) * ring_len;
     const int64_t w_base = static_cast<int64_t>(c) * kernel_size;
     const int64_t x_bs_base = static_cast<int64_t>(bs) * m_tok * channels;
+    const int64_t tape_bs_base = static_cast<int64_t>(bs) * tape_cap * channels;
 
     float acc = (bias != nullptr) ? gdn_load_typed(bias, c, bias_dtype) : 0.0f;
 
@@ -5033,11 +5050,18 @@ conv1d_ring_verify_kernel(
                 xv = gdn_load_typed(
                     x_spec, x_bs_base + static_cast<int64_t>(src_m) * channels + c, x_dtype);
             } else {
-                const int64_t tau = t0 + static_cast<int64_t>(m - delta);
-                if (tau >= 0) {
-                    int64_t slot = tau % ring_len;
-                    if (slot < 0) slot += ring_len;
-                    xv = gdn_load_typed(ring_state, st_base + slot, state_dtype);
+                const int64_t steps_past_root = static_cast<int64_t>(delta - m);
+                if (tape_len > 0 && steps_past_root <= tape_len) {
+                    const int64_t tape_pos = tape_len - steps_past_root;
+                    xv = gdn_load_typed(
+                        tape_raw, tape_bs_base + tape_pos * channels + c, tape_dtype);
+                } else {
+                    const int64_t tau = t0 - (steps_past_root - tape_len);
+                    if (tau >= 0) {
+                        int64_t slot = tau % ring_len;
+                        if (slot < 0) slot += ring_len;
+                        xv = gdn_load_typed(ring_state, st_base + slot, state_dtype);
+                    }
                 }
             }
             acc = fmaf(xv, gdn_load_typed(weight, w_base + k, w_dtype), acc);
@@ -5050,8 +5074,13 @@ conv1d_ring_verify_kernel(
             if (cur >= 0) {
                 xv = gdn_load_typed(
                     x_spec, x_bs_base + static_cast<int64_t>(cur) * channels + c, x_dtype);
+            } else if (tape_len > 0 && static_cast<int64_t>(steps_past_root) <= tape_len) {
+                // corrx0 exact tree-root boundary: read trailing uncommitted ReplaySSM raw tokens.
+                const int64_t tape_pos = tape_len - static_cast<int64_t>(steps_past_root);
+                xv = gdn_load_typed(
+                    tape_raw, tape_bs_base + tape_pos * channels + c, tape_dtype);
             } else {
-                const int64_t tau = t0 - static_cast<int64_t>(steps_past_root);
+                const int64_t tau = t0 - (static_cast<int64_t>(steps_past_root) - tape_len);
                 if (tau >= 0) {
                     int64_t slot = tau % ring_len;
                     if (slot < 0) slot += ring_len;
@@ -6224,7 +6253,9 @@ torch::Tensor mate_cuda_conv1d_ring_verify_rollback(
     c10::optional<torch::Tensor> accept_len_opt,
     c10::optional<torch::Tensor> accept_path_opt,
     int64_t dilation,
-    bool apply_silu) {
+    bool apply_silu,
+    c10::optional<torch::Tensor> tape_raw_opt = c10::nullopt,
+    c10::optional<torch::Tensor> tape_len_opt = c10::nullopt) {
     TORCH_CHECK(x_spec.is_cuda() && ring_state.is_cuda() &&
                 ring_pos_t.is_cuda() && weight.is_cuda(),
                 "conv1d_ring_verify_rollback inputs must be CUDA tensors");
@@ -6281,6 +6312,33 @@ torch::Tensor mate_cuda_conv1d_ring_verify_rollback(
         has_parent = 1;
     }
 
+    torch::Tensor tape_c;
+    torch::Tensor tape_len_c;
+    const void* tape_ptr = nullptr;
+    const void* tape_len_ptr = nullptr;
+    int tape_cap = 0;
+    int tape_dtype = 0;
+    int tape_len_is_i64 = 0;
+    if (tape_raw_opt.has_value() && tape_raw_opt.value().defined() &&
+        tape_len_opt.has_value() && tape_len_opt.value().defined() &&
+        tape_raw_opt.value().numel() > 0) {
+        tape_c = tape_raw_opt.value().contiguous();
+        tape_len_c = tape_len_opt.value().contiguous();
+        TORCH_CHECK(tape_c.is_cuda() && tape_len_c.is_cuda(),
+                    "corrx0 tape_raw and tape_len must be CUDA tensors");
+        TORCH_CHECK(tape_c.dim() == 3 && tape_c.size(0) == batch_sz && tape_c.size(2) == channels,
+                    "corrx0 tape_raw must have shape [B, W, C]");
+        TORCH_CHECK(tape_len_c.numel() >= batch_sz &&
+                    (tape_len_c.scalar_type() == torch::kInt32 ||
+                     tape_len_c.scalar_type() == torch::kInt64),
+                    "corrx0 tape_len must be int32/int64 with at least B elements");
+        tape_ptr = tape_c.data_ptr();
+        tape_len_ptr = tape_len_c.data_ptr();
+        tape_cap = static_cast<int>(tape_c.size(1));
+        tape_dtype = gdn_dtype_to_code(tape_c.scalar_type());
+        tape_len_is_i64 = (tape_len_c.scalar_type() == torch::kInt64) ? 1 : 0;
+    }
+
     const int pos_is_i64 = (ring_pos_t.scalar_type() == torch::kInt64) ? 1 : 0;
     const int64_t total = batch_sz * m_tok * channels;
     const int threads = 256;
@@ -6294,6 +6352,8 @@ torch::Tensor mate_cuda_conv1d_ring_verify_rollback(
         w_c.data_ptr(),
         b_ptr,
         parent_ptr,
+        tape_ptr,
+        tape_len_ptr,
         y_out.data_ptr(),
         static_cast<int>(batch_sz),
         static_cast<int>(m_tok),
@@ -6301,12 +6361,15 @@ torch::Tensor mate_cuda_conv1d_ring_verify_rollback(
         static_cast<int>(ring_len),
         static_cast<int>(kernel_size),
         static_cast<int>(dilation),
+        tape_cap,
         has_parent,
         pos_is_i64,
+        tape_len_is_i64,
         gdn_dtype_to_code(x_c.scalar_type()),
         gdn_dtype_to_code(ring_state.scalar_type()),
         gdn_dtype_to_code(w_c.scalar_type()),
         b_dtype,
+        tape_dtype,
         apply_silu ? 1 : 0);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
@@ -8312,6 +8375,441 @@ void mate_cuda_gdn_reset_l2_persistence() {
     C10_CUDA_CHECK(err);
 }
 
+// ---------------------------------------------------------------------------
+// U21: ReplaySSM Dual-Precision (FP8-read / FP32-master) Shadow Refresh
+// ---------------------------------------------------------------------------
+// Commits accepted tokens to the FP32 master state via existing gdn_treewy_commit,
+// then refreshes the H2-FP8 read shadow + per-row scales from the FP32 master.
+
+__global__ void __launch_bounds__(256, 2)
+gdn_fp32_to_h2fp8_shadow_kernel(
+    const float* __restrict__ state_fp32,
+    uint8_t* __restrict__ state_fp8,
+    float* __restrict__ state_row_scale,
+    int num_rows,
+    int head_v_dim) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= num_rows) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const float* __restrict__ src = state_fp32 + static_cast<int64_t>(row) * head_v_dim;
+    uint8_t* __restrict__ dst = state_fp8 + static_cast<int64_t>(row) * head_v_dim;
+
+    float local_max = 0.0f;
+    for (int j = tid; j < head_v_dim; j += blockDim.x) {
+        const float v = src[j];
+        if (v == v) {
+            local_max = fmaxf(local_max, fabsf(v));
+        }
+    }
+    __shared__ float sh_max[8];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    #pragma unroll
+    for (int d = 16; d >= 1; d >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFu, local_max, d));
+    }
+    if (lane == 0) sh_max[warp] = local_max;
+    __syncthreads();
+
+    float row_max = 0.0f;
+    if (warp == 0) {
+        row_max = (lane < (blockDim.x >> 5)) ? sh_max[lane] : 0.0f;
+        #pragma unroll
+        for (int d = 4; d >= 1; d >>= 1) {
+            row_max = fmaxf(row_max, __shfl_xor_sync(0xFFFFFFFFu, row_max, d));
+        }
+        if (lane == 0) {
+            const float sc = (row_max > 1e-12f) ? (row_max / 448.0f) : 1.0f;
+            sh_max[0] = sc;
+            state_row_scale[row] = sc;
+        }
+    }
+    __syncthreads();
+
+    const float sc = sh_max[0];
+    const float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    for (int j = tid; j < head_v_dim; j += blockDim.x) {
+        dst[j] = gdn_f32_to_e4m3fn(src[j] * inv_sc);
+    }
+}
+
+void mate_cuda_gdn_dual_commit_fp32_to_fp8(
+    torch::Tensor qkv_tree,
+    torch::Tensor a_tree,
+    torch::Tensor b_tree,
+    torch::Tensor A_log,
+    torch::Tensor dt_bias,
+    torch::Tensor state_fp32_master,
+    torch::Tensor state_fp8_shadow,
+    torch::Tensor state_row_scale,
+    torch::Tensor accept_path_t,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    double pace_clip_alpha,
+    int64_t pos_base) {
+    TORCH_CHECK(
+        state_fp32_master.is_cuda() && state_fp8_shadow.is_cuda() && state_row_scale.is_cuda(),
+        "dual_commit_fp32_to_fp8 states must be CUDA tensors");
+    TORCH_CHECK(
+        state_fp32_master.scalar_type() == torch::kFloat32,
+        "state_fp32_master must be float32");
+    TORCH_CHECK(
+        state_fp8_shadow.scalar_type() == torch::kUInt8,
+        "state_fp8_shadow must be uint8");
+    TORCH_CHECK(
+        state_fp32_master.is_contiguous(),
+        "state_fp32_master must be contiguous");
+    TORCH_CHECK(
+        state_fp8_shadow.is_contiguous(),
+        "state_fp8_shadow must be contiguous");
+    TORCH_CHECK(
+        state_row_scale.is_contiguous(),
+        "state_row_scale must be contiguous");
+
+    // Step 1: exact commit into FP32 master via existing TreeWY commit implementation.
+    mate_cuda_gdn_treewy_commit_impl(
+        qkv_tree,
+        a_tree,
+        b_tree,
+        A_log,
+        dt_bias,
+        state_fp32_master,
+        c10::nullopt,
+        accept_path_t,
+        num_k_heads,
+        num_v_heads,
+        head_k_dim,
+        head_v_dim,
+        GDN_STATE_FP32,
+        pace_clip_alpha,
+        pos_base);
+
+    // Step 2: refresh H2-FP8 read shadow + per-row scales from updated FP32 master.
+    c10::cuda::CUDAGuard device_guard(state_fp32_master.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const int64_t num_rows = state_fp32_master.numel() / head_v_dim;
+    if (num_rows <= 0) return;
+    gdn_fp32_to_h2fp8_shadow_kernel<<<static_cast<unsigned int>(num_rows), 256, 0, stream>>>(
+        state_fp32_master.data_ptr<float>(),
+        state_fp8_shadow.data_ptr<uint8_t>(),
+        state_row_scale.data_ptr<float>(),
+        static_cast<int>(num_rows),
+        static_cast<int>(head_v_dim));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// ---------------------------------------------------------------------------
+// U21: DAMP Mixed-Precision Dynamic GDN State Compression (~9.9 bpe target)
+// ---------------------------------------------------------------------------
+// High-energy rows (flagged by high_row_mask[row] != 0) are stored in BF16 in
+// high_rows_bf16; remaining rows are quantized to E4M3 FP8 with per-row scales.
+
+__global__ void __launch_bounds__(256, 2)
+gdn_damp_quantize_kernel(
+    const float* __restrict__ state_fp32,
+    const uint8_t* __restrict__ high_row_mask,
+    uint8_t* __restrict__ low_fp8,
+    float* __restrict__ low_scales,
+    __nv_bfloat16* __restrict__ high_bf16,
+    int num_rows,
+    int head_v_dim) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= num_rows) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const float* __restrict__ src = state_fp32 + static_cast<int64_t>(row) * head_v_dim;
+
+    if (high_row_mask[row] != 0u) {
+        __nv_bfloat16* __restrict__ hdst = high_bf16 + static_cast<int64_t>(row) * head_v_dim;
+        for (int j = tid; j < head_v_dim; j += blockDim.x) {
+            hdst[j] = __float2bfloat16(src[j]);
+        }
+        if (tid == 0) low_scales[row] = 0.0f;
+        return;
+    }
+
+    float local_max = 0.0f;
+    for (int j = tid; j < head_v_dim; j += blockDim.x) {
+        local_max = fmaxf(local_max, fabsf(src[j]));
+    }
+    __shared__ float sh_max[8];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    #pragma unroll
+    for (int d = 16; d >= 1; d >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFu, local_max, d));
+    }
+    if (lane == 0) sh_max[warp] = local_max;
+    __syncthreads();
+    if (warp == 0) {
+        float m = (lane < (blockDim.x >> 5)) ? sh_max[lane] : 0.0f;
+        #pragma unroll
+        for (int d = 4; d >= 1; d >>= 1) {
+            m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, d));
+        }
+        if (lane == 0) {
+            const float sc = (m > 1e-12f) ? (m / 448.0f) : 1.0f;
+            sh_max[0] = sc;
+            low_scales[row] = sc;
+        }
+    }
+    __syncthreads();
+
+    const float inv_sc = (sh_max[0] > 0.0f) ? (1.0f / sh_max[0]) : 0.0f;
+    uint8_t* __restrict__ ldst = low_fp8 + static_cast<int64_t>(row) * head_v_dim;
+    for (int j = tid; j < head_v_dim; j += blockDim.x) {
+        ldst[j] = gdn_f32_to_e4m3fn(src[j] * inv_sc);
+    }
+}
+
+__global__ void __launch_bounds__(256, 2)
+gdn_damp_dequantize_kernel(
+    const uint8_t* __restrict__ high_row_mask,
+    const uint8_t* __restrict__ low_fp8,
+    const float* __restrict__ low_scales,
+    const __nv_bfloat16* __restrict__ high_bf16,
+    float* __restrict__ out_fp32,
+    int num_rows,
+    int head_v_dim) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= num_rows) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    float* __restrict__ dst = out_fp32 + static_cast<int64_t>(row) * head_v_dim;
+
+    if (high_row_mask[row] != 0u) {
+        const __nv_bfloat16* __restrict__ hsrc = high_bf16 + static_cast<int64_t>(row) * head_v_dim;
+        for (int j = tid; j < head_v_dim; j += blockDim.x) {
+            dst[j] = __bfloat162float(hsrc[j]);
+        }
+    } else {
+        const float sc = low_scales[row];
+        const uint8_t* __restrict__ lsrc = low_fp8 + static_cast<int64_t>(row) * head_v_dim;
+        for (int j = tid; j < head_v_dim; j += blockDim.x) {
+            dst[j] = gdn_e4m3fn_to_f32(lsrc[j]) * sc;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// U21: LeapQuant Outlier-Split 4b / 8b GDN State Compression
+// ---------------------------------------------------------------------------
+// Normal elements within outlier_threshold * row_rms are quantized to signed 4-bit
+// symmetric codes [-7, 7]; outliers exceeding threshold are stored in FP8 E4M3.
+
+__global__ void __launch_bounds__(256, 2)
+gdn_leapquant_quantize_kernel(
+    const float* __restrict__ state_fp32,
+    uint8_t* __restrict__ base_q4_packed,
+    float* __restrict__ base_scales,
+    uint8_t* __restrict__ outlier_mask,
+    uint8_t* __restrict__ outlier_fp8,
+    float* __restrict__ outlier_scales,
+    int num_rows,
+    int head_v_dim,
+    float outlier_threshold) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= num_rows) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const float* __restrict__ src = state_fp32 + static_cast<int64_t>(row) * head_v_dim;
+
+    float sum_sq = 0.0f;
+    float abs_max = 0.0f;
+    for (int j = tid; j < head_v_dim; j += blockDim.x) {
+        const float v = src[j];
+        sum_sq = fmaf(v, v, sum_sq);
+        abs_max = fmaxf(abs_max, fabsf(v));
+    }
+    __shared__ float sh_sq[8];
+    __shared__ float sh_mx[8];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    #pragma unroll
+    for (int d = 16; d >= 1; d >>= 1) {
+        sum_sq += __shfl_xor_sync(0xFFFFFFFFu, sum_sq, d);
+        abs_max = fmaxf(abs_max, __shfl_xor_sync(0xFFFFFFFFu, abs_max, d));
+    }
+    if (lane == 0) {
+        sh_sq[warp] = sum_sq;
+        sh_mx[warp] = abs_max;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float s = (lane < (blockDim.x >> 5)) ? sh_sq[lane] : 0.0f;
+        float m = (lane < (blockDim.x >> 5)) ? sh_mx[lane] : 0.0f;
+        #pragma unroll
+        for (int d = 4; d >= 1; d >>= 1) {
+            s += __shfl_xor_sync(0xFFFFFFFFu, s, d);
+            m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, d));
+        }
+        if (lane == 0) {
+            const float rms = sqrtf(s / static_cast<float>(head_v_dim) + 1e-12f);
+            const float clip_v = fmaxf(outlier_threshold * rms, 1e-8f);
+            sh_sq[0] = clip_v;
+            base_scales[row] = clip_v / 7.0f;
+            const float osc = (m > 1e-12f) ? (m / 448.0f) : 1.0f;
+            sh_mx[0] = osc;
+            outlier_scales[row] = osc;
+        }
+    }
+    __syncthreads();
+
+    const float clip_v = sh_sq[0];
+    const float inv_bsc = 7.0f / clip_v;
+    const float inv_osc = (sh_mx[0] > 0.0f) ? (1.0f / sh_mx[0]) : 0.0f;
+    const int packed_cols = head_v_dim >> 1;
+    uint8_t* __restrict__ q4_dst = base_q4_packed + static_cast<int64_t>(row) * packed_cols;
+    uint8_t* __restrict__ om_dst = outlier_mask + static_cast<int64_t>(row) * head_v_dim;
+    uint8_t* __restrict__ of_dst = outlier_fp8 + static_cast<int64_t>(row) * head_v_dim;
+
+    for (int p = tid; p < packed_cols; p += blockDim.x) {
+        const int j0 = p * 2;
+        const int j1 = j0 + 1;
+        const float v0 = src[j0];
+        const float v1 = src[j1];
+        const bool o0 = fabsf(v0) > clip_v;
+        const bool o1 = fabsf(v1) > clip_v;
+        om_dst[j0] = o0 ? 1u : 0u;
+        om_dst[j1] = o1 ? 1u : 0u;
+        of_dst[j0] = o0 ? gdn_f32_to_e4m3fn(v0 * inv_osc) : 0u;
+        of_dst[j1] = o1 ? gdn_f32_to_e4m3fn(v1 * inv_osc) : 0u;
+        int q0 = o0 ? 0 : static_cast<int>(rintf(fminf(fmaxf(v0 * inv_bsc, -7.0f), 7.0f)));
+        int q1 = o1 ? 0 : static_cast<int>(rintf(fminf(fmaxf(v1 * inv_bsc, -7.0f), 7.0f)));
+        q4_dst[p] = static_cast<uint8_t>(((q0 + 8) & 0x0F) | (((q1 + 8) & 0x0F) << 4));
+    }
+}
+
+__global__ void __launch_bounds__(256, 2)
+gdn_leapquant_dequantize_kernel(
+    const uint8_t* __restrict__ base_q4_packed,
+    const float* __restrict__ base_scales,
+    const uint8_t* __restrict__ outlier_mask,
+    const uint8_t* __restrict__ outlier_fp8,
+    const float* __restrict__ outlier_scales,
+    float* __restrict__ out_fp32,
+    int num_rows,
+    int head_v_dim) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= num_rows) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const float bsc = base_scales[row];
+    const float osc = outlier_scales[row];
+    const int packed_cols = head_v_dim >> 1;
+    const uint8_t* __restrict__ q4_src = base_q4_packed + static_cast<int64_t>(row) * packed_cols;
+    const uint8_t* __restrict__ om_src = outlier_mask + static_cast<int64_t>(row) * head_v_dim;
+    const uint8_t* __restrict__ of_src = outlier_fp8 + static_cast<int64_t>(row) * head_v_dim;
+    float* __restrict__ dst = out_fp32 + static_cast<int64_t>(row) * head_v_dim;
+
+    for (int p = tid; p < packed_cols; p += blockDim.x) {
+        const uint8_t byte_v = q4_src[p];
+        const int q0 = static_cast<int>(byte_v & 0x0Fu) - 8;
+        const int q1 = static_cast<int>((byte_v >> 4) & 0x0Fu) - 8;
+        const int j0 = p * 2;
+        const int j1 = j0 + 1;
+        dst[j0] = om_src[j0] ? (gdn_e4m3fn_to_f32(of_src[j0]) * osc) : (static_cast<float>(q0) * bsc);
+        dst[j1] = om_src[j1] ? (gdn_e4m3fn_to_f32(of_src[j1]) * osc) : (static_cast<float>(q1) * bsc);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// U21: FlashQLA Chunked GDN Prefill Hook (FP32 state accumulation)
+// ---------------------------------------------------------------------------
+
+__global__ void __launch_bounds__(128, 2)
+gdn_flashqla_prefill_chunk_kernel(
+    const float* __restrict__ q_all,
+    const float* __restrict__ k_all,
+    const float* __restrict__ v_all,
+    const float* __restrict__ g_all,
+    const float* __restrict__ beta_all,
+    float* __restrict__ state_fp32,
+    float* __restrict__ out_fp32,
+    int seq_len,
+    int num_v_heads,
+    int head_k_dim,
+    int head_v_dim) {
+    const int bh = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid >= head_v_dim) return;
+
+    float* __restrict__ st = state_fp32 + static_cast<int64_t>(bh) * head_k_dim * head_v_dim;
+    const int64_t qk_head_stride = static_cast<int64_t>(seq_len) * head_k_dim;
+    const int64_t v_head_stride = static_cast<int64_t>(seq_len) * head_v_dim;
+    const int64_t gb_head_stride = static_cast<int64_t>(seq_len);
+
+    for (int t = 0; t < seq_len; ++t) {
+        const float decay = expf(g_all[bh * gb_head_stride + t]);
+        const float beta = beta_all[bh * gb_head_stride + t];
+        const float* __restrict__ kt = k_all + bh * qk_head_stride + static_cast<int64_t>(t) * head_k_dim;
+        const float* __restrict__ qt = q_all + bh * qk_head_stride + static_cast<int64_t>(t) * head_k_dim;
+        const float vt = v_all[bh * v_head_stride + static_cast<int64_t>(t) * head_v_dim + tid];
+
+        float kv_mem = 0.0f;
+        for (int ki = 0; ki < head_k_dim; ++ki) {
+            const float s_dec = st[ki * head_v_dim + tid] * decay;
+            st[ki * head_v_dim + tid] = s_dec;
+            kv_mem = fmaf(s_dec, kt[ki], kv_mem);
+        }
+        const float delta = (vt - kv_mem) * beta;
+        float out_v = 0.0f;
+        for (int ki = 0; ki < head_k_dim; ++ki) {
+            const float s_new = fmaf(kt[ki], delta, st[ki * head_v_dim + tid]);
+            st[ki * head_v_dim + tid] = s_new;
+            out_v = fmaf(s_new, qt[ki], out_v);
+        }
+        out_fp32[bh * v_head_stride + static_cast<int64_t>(t) * head_v_dim + tid] = out_v;
+    }
+}
+
+torch::Tensor mate_cuda_gdn_flashqla_prefill_chunk(
+    torch::Tensor q_chunk,
+    torch::Tensor k_chunk,
+    torch::Tensor v_chunk,
+    torch::Tensor g_chunk,
+    torch::Tensor beta_chunk,
+    torch::Tensor state_fp32) {
+    TORCH_CHECK(
+        q_chunk.is_cuda() && k_chunk.is_cuda() && v_chunk.is_cuda() && state_fp32.is_cuda(),
+        "flashqla_prefill_chunk inputs must be CUDA tensors");
+    c10::cuda::CUDAGuard device_guard(q_chunk.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    auto q_f = q_chunk.to(torch::kFloat32).contiguous();
+    auto k_f = k_chunk.to(torch::kFloat32).contiguous();
+    auto v_f = v_chunk.to(torch::kFloat32).contiguous();
+    auto g_f = g_chunk.to(torch::kFloat32).contiguous();
+    auto b_f = beta_chunk.to(torch::kFloat32).contiguous();
+    TORCH_CHECK(state_fp32.scalar_type() == torch::kFloat32 && state_fp32.is_contiguous(),
+                "state_fp32 must be contiguous float32 [B, H, D_k, D_v]");
+
+    const int64_t bsz = q_f.size(0);
+    const int64_t num_v_heads = q_f.size(1);
+    const int64_t seq_len = q_f.size(2);
+    const int64_t head_k_dim = q_f.size(3);
+    const int64_t head_v_dim = v_f.size(3);
+    TORCH_CHECK(head_v_dim <= 128, "flashqla_prefill_chunk requires head_v_dim <= 128");
+
+    auto out = torch::empty({bsz, num_v_heads, seq_len, head_v_dim}, q_f.options());
+    if (bsz == 0 || num_v_heads == 0 || seq_len == 0) {
+        return out.to(q_chunk.scalar_type());
+    }
+    const int64_t total_bh = bsz * num_v_heads;
+    gdn_flashqla_prefill_chunk_kernel<<<static_cast<unsigned int>(total_bh), 128, 0, stream>>>(
+        q_f.data_ptr<float>(),
+        k_f.data_ptr<float>(),
+        v_f.data_ptr<float>(),
+        g_f.data_ptr<float>(),
+        b_f.data_ptr<float>(),
+        state_fp32.data_ptr<float>(),
+        out.data_ptr<float>(),
+        static_cast<int>(seq_len),
+        static_cast<int>(num_v_heads),
+        static_cast<int>(head_k_dim),
+        static_cast<int>(head_v_dim));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out.to(q_chunk.scalar_type());
+}
+
 void register_gdn_ops(pybind11::module_& m) {
     m.def("mate_cuda_gdn_replay_fold_h2_fp8", &mate_cuda_gdn_replay_fold_h2_fp8,
           "ReplaySSM + PACE + H2-GDN FP8 checkpoint fold",
@@ -8418,8 +8916,33 @@ void register_gdn_ops(pybind11::module_& m) {
           pybind11::arg("state_mode") = -1,
           pybind11::arg("pace_clip_alpha") = 0.0,
           pybind11::arg("pos_base") = 0);
+    m.def("mate_cuda_gdn_dual_commit_fp32_to_fp8", &mate_cuda_gdn_dual_commit_fp32_to_fp8,
+          "ReplaySSM dual-precision commit to FP32 master + H2-FP8 read shadow refresh",
+          pybind11::arg("qkv_tree"),
+          pybind11::arg("a_tree"),
+          pybind11::arg("b_tree"),
+          pybind11::arg("A_log"),
+          pybind11::arg("dt_bias"),
+          pybind11::arg("state_fp32_master"),
+          pybind11::arg("state_fp8_shadow"),
+          pybind11::arg("state_row_scale"),
+          pybind11::arg("accept_path_t"),
+          pybind11::arg("num_k_heads"),
+          pybind11::arg("num_v_heads"),
+          pybind11::arg("head_k_dim"),
+          pybind11::arg("head_v_dim"),
+          pybind11::arg("pace_clip_alpha") = 0.0,
+          pybind11::arg("pos_base") = 0);
+    m.def("mate_cuda_gdn_flashqla_prefill_chunk", &mate_cuda_gdn_flashqla_prefill_chunk,
+          "FlashQLA chunked GDN prefill hook with FP32 state accumulation",
+          pybind11::arg("q_chunk"),
+          pybind11::arg("k_chunk"),
+          pybind11::arg("v_chunk"),
+          pybind11::arg("g_chunk"),
+          pybind11::arg("beta_chunk"),
+          pybind11::arg("state_fp32"));
     m.def("mate_cuda_conv1d_ring_verify_rollback", &mate_cuda_conv1d_ring_verify_rollback,
-          "O(1) rollback dilated conv1d ring-buffer verify over chains or trees",
+          "O(1) rollback dilated conv1d ring-buffer verify over chains or trees with optional corrx0",
           pybind11::arg("x_spec"),
           pybind11::arg("ring_state"),
           pybind11::arg("ring_pos_t"),
@@ -8429,7 +8952,9 @@ void register_gdn_ops(pybind11::module_& m) {
           pybind11::arg("accept_len_opt") = c10::nullopt,
           pybind11::arg("accept_path_opt") = c10::nullopt,
           pybind11::arg("dilation") = 1,
-          pybind11::arg("apply_silu") = true);
+          pybind11::arg("apply_silu") = true,
+          pybind11::arg("tape_raw_opt") = c10::nullopt,
+          pybind11::arg("tape_len_opt") = c10::nullopt);
     m.def("mate_cuda_conv1d_ring_commit", &mate_cuda_conv1d_ring_commit,
           "Selective O(1)-rollback commit of accepted tokens to dilated conv1d ring buffer",
           pybind11::arg("x_spec"),

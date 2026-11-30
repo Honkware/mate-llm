@@ -5,6 +5,7 @@ from std.math import exp, round, sqrt
 from std.memory import Allocation, Layout, Pointer, alloc, bitcast, dealloc, stack_allocation
 from std.sys import llvm_intrinsic
 from std.sys.info import CompilationTarget, size_of
+from hadamard import _fwht128_reg_inplace
 from runtime import (
     ALIGN_64,
     ASYNC_RING_CAP,
@@ -22,6 +23,8 @@ comptime _HAS_AVX512_VBMI = _HAS_AVX512_BW and CompilationTarget._has_feature["a
 comptime _HAS_AVX512_VNNI = _HAS_AVX512_BW and (
     CompilationTarget.has_vnni() or CompilationTarget._has_feature["avx512vnni"]()
 )
+comptime _HAS_NEON = CompilationTarget.has_neon()
+comptime _HAS_NEON_DOTPROD = _HAS_NEON and CompilationTarget._has_feature["dotprod"]()
 
 
 comptime HRQ_PAIR2D_2B: Int32 = 1
@@ -184,12 +187,23 @@ def _bp3_alphas() -> SIMD[DType.float32, 4]:
     return SIMD[DType.float32, 4](BP3_ALPHA0, BP3_ALPHA1, BP3_ALPHA2, Float32(0.0))
 
 
-# AVX2 & AVX-512 SIMD Intrinsics with Portable Fallback
+# AVX2, AVX-512 & ARM NEON SIMD Intrinsics with Portable Fallback
 
 @always_inline
 def _vpshufb(tbl: SIMD[DType.int8, 32], idx: SIMD[DType.int8, 32]) -> SIMD[DType.int8, 32]:
     comptime if CompilationTarget.has_avx2():
         return llvm_intrinsic["llvm.x86.avx2.pshuf.b", SIMD[DType.int8, 32]](tbl, idx)
+    elif _HAS_NEON:
+        comptime M_SHUF = SIMD[DType.uint8, 16](0x8F)
+        var i0 = bitcast[DType.int8, 16](bitcast[DType.uint8, 16](idx.slice[16, offset=0]()) & M_SHUF)
+        var i1 = bitcast[DType.int8, 16](bitcast[DType.uint8, 16](idx.slice[16, offset=16]()) & M_SHUF)
+        var r0 = llvm_intrinsic["llvm.aarch64.neon.tbl1.v16i8", SIMD[DType.int8, 16]](
+            tbl.slice[16, offset=0](), i0
+        )
+        var r1 = llvm_intrinsic["llvm.aarch64.neon.tbl1.v16i8", SIMD[DType.int8, 16]](
+            tbl.slice[16, offset=16](), i1
+        )
+        return r0.join(r1)
     else:
         var out = SIMD[DType.int8, 32](0)
         comptime for i in range(16):
@@ -262,6 +276,21 @@ def _vpshufb_512(tbl: SIMD[DType.int8, 64], idx: SIMD[DType.int8, 64]) -> SIMD[D
 def _vpermb_512(tbl: SIMD[DType.int8, 64], idx: SIMD[DType.int8, 64]) -> SIMD[DType.int8, 64]:
     comptime if _HAS_AVX512_VBMI:
         return llvm_intrinsic["llvm.x86.avx512.permvar.qi.512", SIMD[DType.int8, 64]](tbl, idx)
+    elif _HAS_NEON:
+        comptime M63 = SIMD[DType.uint8, 16](0x3F)
+        var t0 = tbl.slice[16, offset=0]()
+        var t1 = tbl.slice[16, offset=16]()
+        var t2 = tbl.slice[16, offset=32]()
+        var t3 = tbl.slice[16, offset=48]()
+        var i0 = bitcast[DType.int8, 16](bitcast[DType.uint8, 16](idx.slice[16, offset=0]()) & M63)
+        var i1 = bitcast[DType.int8, 16](bitcast[DType.uint8, 16](idx.slice[16, offset=16]()) & M63)
+        var i2 = bitcast[DType.int8, 16](bitcast[DType.uint8, 16](idx.slice[16, offset=32]()) & M63)
+        var i3 = bitcast[DType.int8, 16](bitcast[DType.uint8, 16](idx.slice[16, offset=48]()) & M63)
+        var r0 = llvm_intrinsic["llvm.aarch64.neon.tbl4.v16i8", SIMD[DType.int8, 16]](t0, t1, t2, t3, i0)
+        var r1 = llvm_intrinsic["llvm.aarch64.neon.tbl4.v16i8", SIMD[DType.int8, 16]](t0, t1, t2, t3, i1)
+        var r2 = llvm_intrinsic["llvm.aarch64.neon.tbl4.v16i8", SIMD[DType.int8, 16]](t0, t1, t2, t3, i2)
+        var r3 = llvm_intrinsic["llvm.aarch64.neon.tbl4.v16i8", SIMD[DType.int8, 16]](t0, t1, t2, t3, i3)
+        return r0.join(r1).join(r2.join(r3))
     else:
         var out = SIMD[DType.int8, 64](0)
         comptime for i in range(64):
@@ -287,6 +316,47 @@ def _vpdpbusd_512(
 ) -> SIMD[DType.int32, 16]:
     comptime if _HAS_AVX512_VNNI:
         return llvm_intrinsic["llvm.x86.avx512.vpdpbusd.512", SIMD[DType.int32, 16]](acc, u, s)
+    elif _HAS_NEON_DOTPROD:
+        # Exact unsigned u8 x signed i8 via bit-split into non-negative i8 halves:
+        # u = (u & 0x7F) + 128 * (u >> 7), both fitting in [0, 127] for exact sdot.
+        comptime ZERO4 = SIMD[DType.int32, 4](0)
+        comptime M7F = SIMD[DType.uint8, 64](0x7F)
+        var uu = bitcast[DType.uint8, 64](u)
+        var u_lo = bitcast[DType.int8, 64](uu & M7F)
+        var u_hi = bitcast[DType.int8, 64](uu >> UInt8(7))
+        var a0 = llvm_intrinsic["llvm.aarch64.neon.sdot.v4i32.v16i8", SIMD[DType.int32, 4]](
+            acc.slice[4, offset=0](), u_lo.slice[16, offset=0](), s.slice[16, offset=0]()
+        ) + (
+            llvm_intrinsic["llvm.aarch64.neon.sdot.v4i32.v16i8", SIMD[DType.int32, 4]](
+                ZERO4, u_hi.slice[16, offset=0](), s.slice[16, offset=0]()
+            )
+            << Int32(7)
+        )
+        var a1 = llvm_intrinsic["llvm.aarch64.neon.sdot.v4i32.v16i8", SIMD[DType.int32, 4]](
+            acc.slice[4, offset=4](), u_lo.slice[16, offset=16](), s.slice[16, offset=16]()
+        ) + (
+            llvm_intrinsic["llvm.aarch64.neon.sdot.v4i32.v16i8", SIMD[DType.int32, 4]](
+                ZERO4, u_hi.slice[16, offset=16](), s.slice[16, offset=16]()
+            )
+            << Int32(7)
+        )
+        var a2 = llvm_intrinsic["llvm.aarch64.neon.sdot.v4i32.v16i8", SIMD[DType.int32, 4]](
+            acc.slice[4, offset=8](), u_lo.slice[16, offset=32](), s.slice[16, offset=32]()
+        ) + (
+            llvm_intrinsic["llvm.aarch64.neon.sdot.v4i32.v16i8", SIMD[DType.int32, 4]](
+                ZERO4, u_hi.slice[16, offset=32](), s.slice[16, offset=32]()
+            )
+            << Int32(7)
+        )
+        var a3 = llvm_intrinsic["llvm.aarch64.neon.sdot.v4i32.v16i8", SIMD[DType.int32, 4]](
+            acc.slice[4, offset=12](), u_lo.slice[16, offset=48](), s.slice[16, offset=48]()
+        ) + (
+            llvm_intrinsic["llvm.aarch64.neon.sdot.v4i32.v16i8", SIMD[DType.int32, 4]](
+                ZERO4, u_hi.slice[16, offset=48](), s.slice[16, offset=48]()
+            )
+            << Int32(7)
+        )
+        return a0.join(a1).join(a2.join(a3))
     else:
         comptime ONES_I16 = SIMD[DType.int16, 16](1)
         var d0 = _vpmaddwd(_vpmaddubsw(u.slice[32, offset=0](), s.slice[32, offset=0]()), ONES_I16)
@@ -361,7 +431,11 @@ def _fwht8_reg(v_in: SIMD[DType.float32, 8]) -> SIMD[DType.float32, 8]:
 
 @always_inline
 def _fwht128_inplace[m: MutOrigin](buf: Pointer[Float32, m]):
-    """Normalized in-place 128-point FWHT with register-level 8-point butterflies."""
+    """Normalized in-place 128-point FWHT (16-wide ZMM registers on AVX-512F, 8-wide fallback)."""
+    comptime if CompilationTarget.has_avx512f():
+        _fwht128_reg_inplace(buf, INV_SQRT_128, True)
+        return
+
     var i = 0
     while i < 128:
         buf.unsafe_store[width=8](i, _fwht8_reg(buf.unsafe_load[width=8](i)))

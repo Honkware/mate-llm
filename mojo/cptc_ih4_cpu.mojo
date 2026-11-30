@@ -3,9 +3,18 @@ from std.math import round, sqrt
 from std.memory import Pointer, bitcast, stack_allocation
 from std.sys import llvm_intrinsic
 from std.sys.info import CompilationTarget, num_physical_cores
-from cptc import read_bits_le
+from cptc import CPTC_FULL_LEN, CPTC_HALF_LEN, cptc_decode_i8, read_bits_le
+from hadamard import _fwht16_reg
 from runtime import CpuThreadPool, ParallelRangeTask
 
+
+comptime _HAS_AVX512_BW = CompilationTarget.has_avx512f() and CompilationTarget._has_feature["avx512bw"]()
+comptime _HAS_AVX512_VBMI = _HAS_AVX512_BW and CompilationTarget._has_feature["avx512vbmi"]()
+comptime _HAS_AVX512_VNNI = _HAS_AVX512_BW and (
+    CompilationTarget.has_vnni() or CompilationTarget._has_feature["avx512vnni"]()
+)
+comptime _HAS_NEON = CompilationTarget.has_neon()
+comptime _HAS_NEON_DOTPROD = _HAS_NEON and CompilationTarget._has_feature["dotprod"]()
 
 comptime IH4_DP4A_MULT = UInt32(0x165667B1)
 comptime IH4_DP4A_A0 = UInt16(0x67B1)
@@ -37,6 +46,7 @@ def ih4_bytesum_u32[W: Int](h: SIMD[DType.uint32, W]) -> SIMD[DType.int32, W]:
 
     - AVX-512 VNNI: single vpdpbusd instruction (16 lanes or 8 lanes).
     - AVX2 (W=8): vpmaddubsw + vpmaddwd (2 instructions, ~2.8x faster than shift/mask).
+    - ARM64 NEON+dotprod: udot instruction (4, 8, or 16 lanes).
     - Fallback: portable SIMD shift/mask.
     """
     comptime if CompilationTarget.has_vnni() and W == 16:
@@ -60,6 +70,20 @@ def ih4_bytesum_u32[W: Int](h: SIMD[DType.uint32, W]) -> SIMD[DType.int32, W]:
             DType.int32, W
         ]()
     elif CompilationTarget.has_avx2() and W == 16:
+        var lo = ih4_bytesum_u32[8](h.slice[8, offset=0]())
+        var hi = ih4_bytesum_u32[8](h.slice[8, offset=8]())
+        return lo.join(hi)._refine[DType.int32, W]()
+    elif _HAS_NEON_DOTPROD and W == 4:
+        comptime ZERO = SIMD[DType.int32, 4](0)
+        comptime ONES_I8 = SIMD[DType.int8, 16](1)
+        return llvm_intrinsic["llvm.aarch64.neon.udot.v4i32.v16i8", SIMD[DType.int32, 4]](
+            ZERO, bitcast[DType.int8, 16](h), ONES_I8
+        )._refine[DType.int32, W]()
+    elif _HAS_NEON_DOTPROD and W == 8:
+        var lo = ih4_bytesum_u32[4](h.slice[4, offset=0]())
+        var hi = ih4_bytesum_u32[4](h.slice[4, offset=4]())
+        return lo.join(hi)._refine[DType.int32, W]()
+    elif _HAS_NEON_DOTPROD and W == 16:
         var lo = ih4_bytesum_u32[8](h.slice[8, offset=0]())
         var hi = ih4_bytesum_u32[8](h.slice[8, offset=8]())
         return lo.join(hi)._refine[DType.int32, W]()
@@ -174,6 +198,10 @@ def _fwht_unnorm_and_amax[m: MutOrigin](buf: Pointer[Float32, m], block_size: In
         return abs(v).reduce_max()
 
     if block_size == 16:
+        comptime if CompilationTarget.has_avx512f():
+            var v16 = _fwht16_reg(buf.unsafe_load[width=16](0))
+            buf.unsafe_store[width=16](0, v16)
+            return abs(v16).reduce_max()
         var a0 = _fwht8_reg(buf.unsafe_load[width=8](0))
         var a1 = _fwht8_reg(buf.unsafe_load[width=8](8))
         var u = a0 + a1
@@ -183,12 +211,17 @@ def _fwht_unnorm_and_amax[m: MutOrigin](buf: Pointer[Float32, m], block_size: In
         return max(abs(u), abs(v)).reduce_max()
 
     var i = 0
-    while i < block_size:
-        var a0 = _fwht8_reg(buf.unsafe_load[width=8](i))
-        var a1 = _fwht8_reg(buf.unsafe_load[width=8](i + 8))
-        buf.unsafe_store[width=8](i, a0 + a1)
-        buf.unsafe_store[width=8](i + 8, a0 - a1)
-        i += 16
+    comptime if CompilationTarget.has_avx512f():
+        while i < block_size:
+            buf.unsafe_store[width=16](i, _fwht16_reg(buf.unsafe_load[width=16](i)))
+            i += 16
+    else:
+        while i < block_size:
+            var a0 = _fwht8_reg(buf.unsafe_load[width=8](i))
+            var a1 = _fwht8_reg(buf.unsafe_load[width=8](i + 8))
+            buf.unsafe_store[width=8](i, a0 + a1)
+            buf.unsafe_store[width=8](i + 8, a0 - a1)
+            i += 16
 
     var stride = 16
     while stride * 2 < block_size:
@@ -1567,6 +1600,20 @@ def _u7_mac32[M_UNROLL: Int, B: Int, o_x: Origin, m_a: MutOrigin](
             var p = llvm_intrinsic["llvm.x86.avx2.pmadd.ub.sw", SIMD[DType.int16, 16]](wb, xv)
             var d = llvm_intrinsic["llvm.x86.avx2.pmadd.wd", SIMD[DType.int32, 8]](p, ONES_I16)
             accs.unsafe_store[width=8](m * 8, accs.unsafe_load[width=8](m * 8) + d)
+    elif _HAS_NEON_DOTPROD:
+        var wb0 = wb.slice[16, offset=0]()
+        var wb1 = wb.slice[16, offset=16]()
+        comptime for m in range(M_UNROLL):
+            var xv0 = x_grp.unsafe_load[width=16](m * B + chunk_off)
+            var xv1 = x_grp.unsafe_load[width=16](m * B + chunk_off + 16)
+            var cur = accs.unsafe_load[width=8](m * 8)
+            var r0 = llvm_intrinsic["llvm.aarch64.neon.sdot.v4i32.v16i8", SIMD[DType.int32, 4]](
+                cur.slice[4, offset=0](), wb0, xv0
+            )
+            var r1 = llvm_intrinsic["llvm.aarch64.neon.sdot.v4i32.v16i8", SIMD[DType.int32, 4]](
+                cur.slice[4, offset=4](), wb1, xv1
+            )
+            accs.unsafe_store[width=8](m * 8, r0.join(r1))
     else:
         var wu = bitcast[DType.uint8, 32](wb).cast[DType.int32]()
         comptime for m in range(M_UNROLL):
@@ -2456,4 +2503,483 @@ def ih4_cpu_gemv_u7_pool[
         subspace_dim,
     )
     pool.dispatch_ranges(n_blocks, task, max_threads=num_threads, min_items=4)
+
+
+# Native CPTC-TQIR CPU SIMD Kernel (64B LUT pinned in ZMM0 / 4x NEON regs)
+
+@always_inline
+def _cptc_lut64_lookup_64(
+    tbl64: SIMD[DType.int8, 64],
+    idx64: SIMD[DType.int8, 64],
+) -> SIMD[DType.int8, 64]:
+    """Decode 64 CPTC table entries from a 64-byte register-pinned LUT.
+
+    - AVX-512 VBMI: single vpermb (llvm.x86.avx512.permvar.qi.512) with LUT pinned in ZMM0.
+    - ARM64 NEON: 4x tbl4 (llvm.aarch64.neon.tbl4.v16i8) with LUT pinned in 4 NEON registers.
+    - Fallback: portable 64-lane table gather.
+    """
+    comptime if _HAS_AVX512_VBMI:
+        return llvm_intrinsic["llvm.x86.avx512.permvar.qi.512", SIMD[DType.int8, 64]](tbl64, idx64)
+    elif _HAS_NEON:
+        var t0 = tbl64.slice[16, offset=0]()
+        var t1 = tbl64.slice[16, offset=16]()
+        var t2 = tbl64.slice[16, offset=32]()
+        var t3 = tbl64.slice[16, offset=48]()
+        var r0 = llvm_intrinsic["llvm.aarch64.neon.tbl4.v16i8", SIMD[DType.int8, 16]](
+            t0, t1, t2, t3, idx64.slice[16, offset=0]()
+        )
+        var r1 = llvm_intrinsic["llvm.aarch64.neon.tbl4.v16i8", SIMD[DType.int8, 16]](
+            t0, t1, t2, t3, idx64.slice[16, offset=16]()
+        )
+        var r2 = llvm_intrinsic["llvm.aarch64.neon.tbl4.v16i8", SIMD[DType.int8, 16]](
+            t0, t1, t2, t3, idx64.slice[16, offset=32]()
+        )
+        var r3 = llvm_intrinsic["llvm.aarch64.neon.tbl4.v16i8", SIMD[DType.int8, 16]](
+            t0, t1, t2, t3, idx64.slice[16, offset=48]()
+        )
+        return r0.join(r1).join(r2.join(r3))
+    else:
+        var out = SIMD[DType.int8, 64](0)
+        comptime for i in range(64):
+            out[i] = tbl64[Int(idx64[i]) & 63]
+        return out
+
+
+@always_inline
+def _cptc_dot64_i8_i8(
+    w_i8: SIMD[DType.int8, 64],
+    x_i8: SIMD[DType.int8, 64],
+) -> Int32:
+    """Exact 64-lane int8 x int8 -> int32 dot product for symmetric [-127, 127] inputs.
+
+    - AVX-512 VNNI: sign-fold into non-negative u7 weight magnitude + vpdpbusd.512.
+    - ARM64 NEON+dotprod: 4x signed sdot.v4i32.v16i8.
+    - AVX2: sign-fold into non-negative u7 + 2x (pmadd.ub.sw + pmadd.wd), non-saturating.
+    - Fallback: portable int32 SIMD multiply-add.
+    """
+    comptime if _HAS_AVX512_VNNI:
+        comptime ZERO16 = SIMD[DType.int32, 16](0)
+        comptime ZERO64 = SIMD[DType.int8, 64](0)
+        var w_neg = w_i8.lt(ZERO64)
+        var w_mag = w_neg.select(-w_i8, w_i8)
+        var x_eff = w_neg.select(-x_i8, x_i8)
+        return llvm_intrinsic["llvm.x86.avx512.vpdpbusd.512", SIMD[DType.int32, 16]](
+            ZERO16, w_mag, x_eff
+        ).reduce_add()
+    elif _HAS_NEON_DOTPROD:
+        comptime ZERO4 = SIMD[DType.int32, 4](0)
+        var acc = llvm_intrinsic["llvm.aarch64.neon.sdot.v4i32.v16i8", SIMD[DType.int32, 4]](
+            ZERO4, w_i8.slice[16, offset=0](), x_i8.slice[16, offset=0]()
+        )
+        acc = llvm_intrinsic["llvm.aarch64.neon.sdot.v4i32.v16i8", SIMD[DType.int32, 4]](
+            acc, w_i8.slice[16, offset=16](), x_i8.slice[16, offset=16]()
+        )
+        acc = llvm_intrinsic["llvm.aarch64.neon.sdot.v4i32.v16i8", SIMD[DType.int32, 4]](
+            acc, w_i8.slice[16, offset=32](), x_i8.slice[16, offset=32]()
+        )
+        acc = llvm_intrinsic["llvm.aarch64.neon.sdot.v4i32.v16i8", SIMD[DType.int32, 4]](
+            acc, w_i8.slice[16, offset=48](), x_i8.slice[16, offset=48]()
+        )
+        return acc.reduce_add()
+    elif CompilationTarget.has_avx2():
+        comptime ZERO64 = SIMD[DType.int8, 64](0)
+        comptime ONES_I16 = SIMD[DType.int16, 16](1)
+        var w_neg = w_i8.lt(ZERO64)
+        var w_mag = w_neg.select(-w_i8, w_i8)
+        var x_eff = w_neg.select(-x_i8, x_i8)
+        var p0 = llvm_intrinsic["llvm.x86.avx2.pmadd.ub.sw", SIMD[DType.int16, 16]](
+            w_mag.slice[32, offset=0](), x_eff.slice[32, offset=0]()
+        )
+        var p1 = llvm_intrinsic["llvm.x86.avx2.pmadd.ub.sw", SIMD[DType.int16, 16]](
+            w_mag.slice[32, offset=32](), x_eff.slice[32, offset=32]()
+        )
+        var d0 = llvm_intrinsic["llvm.x86.avx2.pmadd.wd", SIMD[DType.int32, 8]](p0, ONES_I16)
+        var d1 = llvm_intrinsic["llvm.x86.avx2.pmadd.wd", SIMD[DType.int32, 8]](p1, ONES_I16)
+        return (d0 + d1).reduce_add()
+    else:
+        return (w_i8.cast[DType.int32]() * x_i8.cast[DType.int32]()).reduce_add()
+
+
+@always_inline
+def _cptc_pull_q8[BITS: Int, o_p: Origin](
+    packed: Pointer[UInt8, o_p],
+    total_bytes: Int,
+    need_bits: Int,
+    v_mask8: SIMD[DType.uint16, 8],
+    mut bitbuf: UInt64,
+    mut avail: Int,
+    mut byte_pos: Int,
+) -> SIMD[DType.uint16, 8]:
+    """Pull 8 consecutive trellis states from the tail-biting bitstream."""
+    comptime SHIFTS_LO = SIMD[DType.uint64, 4](
+        UInt64(0), UInt64(BITS), UInt64(2 * BITS), UInt64(3 * BITS)
+    )
+    comptime SHIFTS_HI = SIMD[DType.uint64, 4](
+        UInt64(4 * BITS), UInt64(5 * BITS), UInt64(6 * BITS), UInt64(7 * BITS)
+    )
+    comptime STEP_BITS = 8 * BITS
+
+    if avail <= 32 and byte_pos + 4 <= total_bytes:
+        var w32 = UInt64(bitcast[DType.uint32, 1](packed.unsafe_load[width=4](byte_pos)))
+        bitbuf |= w32 << UInt64(avail)
+        avail += 32
+        byte_pos += 4
+    while avail < need_bits and byte_pos < total_bytes:
+        bitbuf |= UInt64(packed.unsafe_load(byte_pos)) << UInt64(avail)
+        avail += 8
+        byte_pos += 1
+
+    var lo4 = (SIMD[DType.uint64, 4](bitbuf) >> SHIFTS_LO).cast[DType.uint16]()
+    var hi4 = (SIMD[DType.uint64, 4](bitbuf) >> SHIFTS_HI).cast[DType.uint16]()
+    bitbuf >>= UInt64(STEP_BITS)
+    avail -= STEP_BITS
+    return lo4.join(hi4) & v_mask8
+
+
+@always_inline
+def _cptc_decode64_step[BITS: Int, o_p: Origin](
+    packed: Pointer[UInt8, o_p],
+    total_bytes: Int,
+    need_bits: Int,
+    v_mask8: SIMD[DType.uint16, 8],
+    v_a0_16: SIMD[DType.uint16, 16],
+    v_a1_16: SIMD[DType.uint16, 16],
+    tbl64: SIMD[DType.int8, 64],
+    mut bitbuf: UInt64,
+    mut avail: Int,
+    mut byte_pos: Int,
+) -> SIMD[DType.int8, 64]:
+    """Decode 64 CPTC weights into a single 64-byte SIMD register using register-pinned LUT."""
+    comptime V_HALF16 = SIMD[DType.uint16, 16](CPTC_HALF_LEN)
+    comptime V_LAST16 = SIMD[DType.uint16, 16](CPTC_FULL_LEN - 1)
+
+    var vq0 = _cptc_pull_q8[BITS](packed, total_bytes, need_bits, v_mask8, bitbuf, avail, byte_pos).join(
+        _cptc_pull_q8[BITS](packed, total_bytes, need_bits, v_mask8, bitbuf, avail, byte_pos)
+    )
+    var vq1 = _cptc_pull_q8[BITS](packed, total_bytes, need_bits, v_mask8, bitbuf, avail, byte_pos).join(
+        _cptc_pull_q8[BITS](packed, total_bytes, need_bits, v_mask8, bitbuf, avail, byte_pos)
+    )
+    var vq2 = _cptc_pull_q8[BITS](packed, total_bytes, need_bits, v_mask8, bitbuf, avail, byte_pos).join(
+        _cptc_pull_q8[BITS](packed, total_bytes, need_bits, v_mask8, bitbuf, avail, byte_pos)
+    )
+    var vq3 = _cptc_pull_q8[BITS](packed, total_bytes, need_bits, v_mask8, bitbuf, avail, byte_pos).join(
+        _cptc_pull_q8[BITS](packed, total_bytes, need_bits, v_mask8, bitbuf, avail, byte_pos)
+    )
+
+    var idx0 = ((v_a0_16 * vq0) >> 10) + ((v_a1_16 * vq0) >> 10)
+    var neg0 = idx0.ge(V_HALF16)
+    var li0 = neg0.select(V_LAST16 - idx0, idx0).cast[DType.int8]()
+
+    var idx1 = ((v_a0_16 * vq1) >> 10) + ((v_a1_16 * vq1) >> 10)
+    var neg1 = idx1.ge(V_HALF16)
+    var li1 = neg1.select(V_LAST16 - idx1, idx1).cast[DType.int8]()
+
+    var idx2 = ((v_a0_16 * vq2) >> 10) + ((v_a1_16 * vq2) >> 10)
+    var neg2 = idx2.ge(V_HALF16)
+    var li2 = neg2.select(V_LAST16 - idx2, idx2).cast[DType.int8]()
+
+    var idx3 = ((v_a0_16 * vq3) >> 10) + ((v_a1_16 * vq3) >> 10)
+    var neg3 = idx3.ge(V_HALF16)
+    var li3 = neg3.select(V_LAST16 - idx3, idx3).cast[DType.int8]()
+
+    var li64 = li0.join(li1).join(li2.join(li3))
+    var neg64 = neg0.join(neg1).join(neg2.join(neg3))
+    var vals64 = _cptc_lut64_lookup_64(tbl64, li64)
+    return neg64.select(-vals64, vals64)
+
+
+def _cptc_decode_tile_i8_simd_k[BITS: Int, o_p: Origin, o_l: Origin, m_out: MutOrigin](
+    packed: Pointer[UInt8, o_p],
+    lut_i8: Pointer[Int8, o_l],
+    out_buf: Pointer[Int8, m_out],
+    tile_len: Int,
+    trellis_depth: Int,
+    a0: UInt16,
+    a1: UInt16,
+):
+    var m_bits = trellis_depth - BITS
+    var total_bits = tile_len * BITS
+    var total_bytes = (total_bits + 7) >> 3
+    var q_mask = UInt16((1 << trellis_depth) - 1)
+    var v_mask8 = SIMD[DType.uint16, 8](q_mask)
+    var v_a0_16 = SIMD[DType.uint16, 16](a0)
+    var v_a1_16 = SIMD[DType.uint16, 16](a1)
+    var tbl64 = lut_i8.unsafe_load[width=64](0)
+    var need_bits = m_bits + 8 * BITS
+
+    var state = read_bits_le(packed, total_bits - m_bits, m_bits) if m_bits > 0 else 0
+    var bitbuf = UInt64(state)
+    var avail = m_bits
+    var byte_pos = 0
+
+    var t = 0
+    while t + 64 <= tile_len:
+        var w64 = _cptc_decode64_step[BITS](
+            packed, total_bytes, need_bits, v_mask8, v_a0_16, v_a1_16, tbl64,
+            bitbuf, avail, byte_pos,
+        )
+        out_buf.unsafe_store[width=64](t, w64)
+        t += 64
+
+    while t < tile_len:
+        while avail < trellis_depth and byte_pos < total_bytes:
+            bitbuf |= UInt64(packed.unsafe_load(byte_pos)) << UInt64(avail)
+            avail += 8
+            byte_pos += 1
+        var q = UInt16(bitbuf) & q_mask
+        out_buf.unsafe_store(t, cptc_decode_i8(q, a0, a1, lut_i8))
+        bitbuf >>= UInt64(BITS)
+        avail -= BITS
+        t += 1
+
+
+def cptc_tqir_decode_tile_i8_simd[o_p: Origin, o_l: Origin, m_out: MutOrigin](
+    packed: Pointer[UInt8, o_p],
+    lut_i8: Pointer[Int8, o_l],
+    out_buf: Pointer[Int8, m_out],
+    tile_len: Int,
+    bits: Int,
+    trellis_depth: Int,
+    a0: UInt16,
+    a1: UInt16,
+):
+    """Native CPU SIMD CPTC-TQIR tile decoder pinning the 64B LUT in ZMM0 / 4x NEON regs."""
+    var m_bits = trellis_depth - bits
+    if bits == 2 and m_bits + 16 <= 64:
+        _cptc_decode_tile_i8_simd_k[2](packed, lut_i8, out_buf, tile_len, trellis_depth, a0, a1)
+        return
+    if bits == 3 and m_bits + 24 <= 64:
+        _cptc_decode_tile_i8_simd_k[3](packed, lut_i8, out_buf, tile_len, trellis_depth, a0, a1)
+        return
+    if bits == 4 and m_bits + 32 <= 64:
+        _cptc_decode_tile_i8_simd_k[4](packed, lut_i8, out_buf, tile_len, trellis_depth, a0, a1)
+        return
+
+    var total_bits = tile_len * bits
+    var total_bytes = (total_bits + 7) >> 3
+    var q_mask = UInt16((1 << trellis_depth) - 1)
+    var state = read_bits_le(packed, total_bits - m_bits, m_bits) if m_bits > 0 else 0
+    var bitbuf = UInt64(state)
+    var avail = m_bits
+    var byte_pos = 0
+    for t in range(tile_len):
+        if avail <= 32 and byte_pos + 4 <= total_bytes:
+            var w32 = UInt64(bitcast[DType.uint32, 1](packed.unsafe_load[width=4](byte_pos)))
+            bitbuf |= w32 << UInt64(avail)
+            avail += 32
+            byte_pos += 4
+        while avail < trellis_depth and byte_pos < total_bytes:
+            bitbuf |= UInt64(packed.unsafe_load(byte_pos)) << UInt64(avail)
+            avail += 8
+            byte_pos += 1
+        var q = UInt16(bitbuf) & q_mask
+        out_buf.unsafe_store(t, cptc_decode_i8(q, a0, a1, lut_i8))
+        bitbuf >>= UInt64(bits)
+        avail -= bits
+
+
+def _cptc_tqir_gemv_simd_k[
+    BITS: Int,
+    o_x: Origin,
+    o_xs: Origin,
+    o_w: Origin,
+    o_ts: Origin,
+    o_l: Origin,
+    m_y: MutOrigin,
+](
+    x_i8: Pointer[Int8, o_x],
+    x_scales: Pointer[Float32, o_xs],
+    packed_w: Pointer[UInt8, o_w],
+    tile_scales: Pointer[Float32, o_ts],
+    lut_i8: Pointer[Int8, o_l],
+    lut_i8_scale: Float32,
+    y_out: Pointer[Float32, m_y],
+    batch_m: Int,
+    out_n: Int,
+    in_k: Int,
+    trellis_depth: Int,
+    a0: UInt16,
+    a1: UInt16,
+    subspace_dim: Int,
+):
+    var m_bits = trellis_depth - BITS
+    var total_bits = 256 * BITS
+    var bytes_per_tile = total_bits >> 3
+    var q_mask = UInt16((1 << trellis_depth) - 1)
+    var v_mask8 = SIMD[DType.uint16, 8](q_mask)
+    var v_a0_16 = SIMD[DType.uint16, 16](a0)
+    var v_a1_16 = SIMD[DType.uint16, 16](a1)
+    var tbl64 = lut_i8.unsafe_load[width=64](0)
+    var need_bits = m_bits + 8 * BITS
+
+    var tile_rows = 256 // subspace_dim
+    var n_groups = in_k // subspace_dim
+    var n_blocks = (out_n + tile_rows - 1) // tile_rows
+
+    for p in range(n_blocks):
+        var row_base = p * tile_rows
+        var valid_rows = out_n - row_base
+        if valid_rows > tile_rows:
+            valid_rows = tile_rows
+
+        for g in range(n_groups):
+            var tile_idx = p * n_groups + g
+            var w_scale = tile_scales.unsafe_load(tile_idx) * lut_i8_scale
+            var src = packed_w.unsafe_offset(tile_idx * bytes_per_tile)
+            var state = read_bits_le(src, total_bits - m_bits, m_bits) if m_bits > 0 else 0
+            var bitbuf = UInt64(state)
+            var avail = m_bits
+            var byte_pos = 0
+            var col_off = g * subspace_dim
+
+            if subspace_dim == 128:
+                var w0a = _cptc_decode64_step[BITS](
+                    src, bytes_per_tile, need_bits, v_mask8, v_a0_16, v_a1_16, tbl64,
+                    bitbuf, avail, byte_pos,
+                )
+                var w0b = _cptc_decode64_step[BITS](
+                    src, bytes_per_tile, need_bits, v_mask8, v_a0_16, v_a1_16, tbl64,
+                    bitbuf, avail, byte_pos,
+                )
+                if valid_rows == 2:
+                    var w1a = _cptc_decode64_step[BITS](
+                        src, bytes_per_tile, need_bits, v_mask8, v_a0_16, v_a1_16, tbl64,
+                        bitbuf, avail, byte_pos,
+                    )
+                    var w1b = _cptc_decode64_step[BITS](
+                        src, bytes_per_tile, need_bits, v_mask8, v_a0_16, v_a1_16, tbl64,
+                        bitbuf, avail, byte_pos,
+                    )
+                    for m in range(batch_m):
+                        var xm = x_i8.unsafe_offset(m * in_k + col_off)
+                        var xa = xm.unsafe_load[width=64](0)
+                        var xb = xm.unsafe_load[width=64](64)
+                        var d0 = _cptc_dot64_i8_i8(w0a, xa) + _cptc_dot64_i8_i8(w0b, xb)
+                        var d1 = _cptc_dot64_i8_i8(w1a, xa) + _cptc_dot64_i8_i8(w1b, xb)
+                        var comb = w_scale * x_scales.unsafe_load(m)
+                        var base_y = m * out_n + row_base
+                        y_out.unsafe_store(base_y, y_out.unsafe_load(base_y) + Float32(d0) * comb)
+                        y_out.unsafe_store(
+                            base_y + 1, y_out.unsafe_load(base_y + 1) + Float32(d1) * comb
+                        )
+                else:
+                    for m in range(batch_m):
+                        var xm = x_i8.unsafe_offset(m * in_k + col_off)
+                        var xa = xm.unsafe_load[width=64](0)
+                        var xb = xm.unsafe_load[width=64](64)
+                        var d0 = _cptc_dot64_i8_i8(w0a, xa) + _cptc_dot64_i8_i8(w0b, xb)
+                        var comb = w_scale * x_scales.unsafe_load(m)
+                        var base_y = m * out_n + row_base
+                        y_out.unsafe_store(base_y, y_out.unsafe_load(base_y) + Float32(d0) * comb)
+            else:
+                for rr in range(valid_rows):
+                    var w64 = _cptc_decode64_step[BITS](
+                        src, bytes_per_tile, need_bits, v_mask8, v_a0_16, v_a1_16, tbl64,
+                        bitbuf, avail, byte_pos,
+                    )
+                    for m in range(batch_m):
+                        var xa = x_i8.unsafe_load[width=64](m * in_k + col_off)
+                        var d = _cptc_dot64_i8_i8(w64, xa)
+                        var comb = w_scale * x_scales.unsafe_load(m)
+                        var y_idx = m * out_n + row_base + rr
+                        y_out.unsafe_store(y_idx, y_out.unsafe_load(y_idx) + Float32(d) * comb)
+
+
+def cptc_tqir_gemv_simd[
+    o_x: Origin,
+    o_xs: Origin,
+    o_w: Origin,
+    o_ts: Origin,
+    o_l: Origin,
+    m_y: MutOrigin,
+](
+    x_i8: Pointer[Int8, o_x],
+    x_scales: Pointer[Float32, o_xs],
+    packed_w: Pointer[UInt8, o_w],
+    tile_scales: Pointer[Float32, o_ts],
+    lut_i8: Pointer[Int8, o_l],
+    lut_i8_scale: Float32,
+    y_out: Pointer[Float32, m_y],
+    batch_m: Int,
+    out_n: Int,
+    in_k: Int,
+    bits: Int,
+    trellis_depth: Int,
+    a0: UInt16,
+    a1: UInt16,
+    subspace_dim: Int = 128,
+):
+    """Native CPU SIMD CPTC-TQIR GEMV: Y[m, n] = sum_k (W_i8[n, k] * x_i8[m, k]) * scales.
+
+    Pins the 64-byte CPTC LUT in ZMM0 (AVX-512 VBMI+VNNI) or 4 NEON registers (ARM64 tbl4+sdot)
+    with exact AVX2 and portable fallback.
+    """
+    if batch_m <= 0 or out_n <= 0 or in_k <= 0:
+        return
+
+    var total_y = batch_m * out_n
+    var zi = 0
+    while zi + 8 <= total_y:
+        y_out.unsafe_store[width=8](zi, SIMD[DType.float32, 8](0.0))
+        zi += 8
+    while zi < total_y:
+        y_out.unsafe_store(zi, Float32(0.0))
+        zi += 1
+
+    var m_bits = trellis_depth - bits
+    if (subspace_dim == 128 or subspace_dim == 64) and (in_k % subspace_dim == 0):
+        if bits == 2 and m_bits + 16 <= 64:
+            _cptc_tqir_gemv_simd_k[2](
+                x_i8, x_scales, packed_w, tile_scales, lut_i8, lut_i8_scale, y_out,
+                batch_m, out_n, in_k, trellis_depth, a0, a1, subspace_dim,
+            )
+            return
+        if bits == 3 and m_bits + 24 <= 64:
+            _cptc_tqir_gemv_simd_k[3](
+                x_i8, x_scales, packed_w, tile_scales, lut_i8, lut_i8_scale, y_out,
+                batch_m, out_n, in_k, trellis_depth, a0, a1, subspace_dim,
+            )
+            return
+        if bits == 4 and m_bits + 32 <= 64:
+            _cptc_tqir_gemv_simd_k[4](
+                x_i8, x_scales, packed_w, tile_scales, lut_i8, lut_i8_scale, y_out,
+                batch_m, out_n, in_k, trellis_depth, a0, a1, subspace_dim,
+            )
+            return
+
+    var tile_rows = 256 // subspace_dim
+    var n_groups = in_k // subspace_dim
+    var n_blocks = (out_n + tile_rows - 1) // tile_rows
+    var bytes_per_tile = (256 * bits) >> 3
+    var tile_i8 = stack_allocation[256, Int8]()
+    for p in range(n_blocks):
+        var row_base = p * tile_rows
+        var valid_rows = out_n - row_base
+        if valid_rows > tile_rows:
+            valid_rows = tile_rows
+        for g in range(n_groups):
+            var tile_idx = p * n_groups + g
+            var w_scale = tile_scales.unsafe_load(tile_idx) * lut_i8_scale
+            cptc_tqir_decode_tile_i8_simd(
+                packed_w.unsafe_offset(tile_idx * bytes_per_tile),
+                lut_i8,
+                tile_i8,
+                256,
+                bits,
+                trellis_depth,
+                a0,
+                a1,
+            )
+            var col_off = g * subspace_dim
+            for m in range(batch_m):
+                var xm = x_i8.unsafe_offset(m * in_k + col_off)
+                var comb = w_scale * x_scales.unsafe_load(m)
+                for rr in range(valid_rows):
+                    var wr = tile_i8.unsafe_offset(rr * subspace_dim)
+                    var acc = Int32(0)
+                    for c in range(subspace_dim):
+                        acc += Int32(wr.unsafe_load(c)) * Int32(xm.unsafe_load(c))
+                    var y_idx = m * out_n + row_base + rr
+                    y_out.unsafe_store(y_idx, y_out.unsafe_load(y_idx) + Float32(acc) * comb)
+
 

@@ -4,6 +4,9 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -379,13 +382,93 @@ struct MateLayerMeta {
     bool has_svh = false;
 };
 
+// RAII container for a small hot tensor replicated onto a target NUMA node via
+// mmap + MADV_HUGEPAGE + SYS_mbind before first touch (zero external libnuma dependency).
+struct NumaReplicatedTensor {
+    NumaReplicatedTensor() = default;
+
+    ~NumaReplicatedTensor() {
+        release();
+    }
+
+    NumaReplicatedTensor(const NumaReplicatedTensor&) = delete;
+    NumaReplicatedTensor& operator=(const NumaReplicatedTensor&) = delete;
+
+    NumaReplicatedTensor(NumaReplicatedTensor&& other) noexcept
+        : data_(other.data_),
+          size_(other.size_),
+          mapped_size_(other.mapped_size_),
+          numa_node_(other.numa_node_),
+          thp_advised_(other.thp_advised_),
+          is_mmap_(other.is_mmap_) {
+        other.data_ = nullptr;
+        other.size_ = 0;
+        other.mapped_size_ = 0;
+        other.numa_node_ = -1;
+        other.thp_advised_ = false;
+        other.is_mmap_ = false;
+    }
+
+    NumaReplicatedTensor& operator=(NumaReplicatedTensor&& other) noexcept {
+        if (this != &other) {
+            release();
+            data_ = other.data_;
+            size_ = other.size_;
+            mapped_size_ = other.mapped_size_;
+            numa_node_ = other.numa_node_;
+            thp_advised_ = other.thp_advised_;
+            is_mmap_ = other.is_mmap_;
+            other.data_ = nullptr;
+            other.size_ = 0;
+            other.mapped_size_ = 0;
+            other.numa_node_ = -1;
+            other.thp_advised_ = false;
+            other.is_mmap_ = false;
+        }
+        return *this;
+    }
+
+    void release() noexcept {
+        if (data_ != nullptr) {
+            if (is_mmap_ && mapped_size_ > 0) {
+                ::munmap(data_, mapped_size_);
+            } else {
+                std::free(data_);
+            }
+            data_ = nullptr;
+        }
+        size_ = 0;
+        mapped_size_ = 0;
+        numa_node_ = -1;
+        thp_advised_ = false;
+        is_mmap_ = false;
+    }
+
+    const uint8_t* data() const noexcept { return data_; }
+    uint8_t* mutable_data() noexcept { return data_; }
+    size_t size() const noexcept { return size_; }
+    int numa_node() const noexcept { return numa_node_; }
+    bool thp_advised() const noexcept { return thp_advised_; }
+    bool empty() const noexcept { return data_ == nullptr || size_ == 0; }
+
+    uint8_t* data_ = nullptr;
+    size_t size_ = 0;
+    size_t mapped_size_ = 0;
+    int numa_node_ = -1;
+    bool thp_advised_ = false;
+    bool is_mmap_ = false;
+};
+
 // Zero-copy mmap reader for .mate.safetensors v1 and v2 checkpoints.
 class SafetensorsMmap {
 public:
     SafetensorsMmap() = default;
 
-    explicit SafetensorsMmap(const std::string& path) {
-        open(path);
+    explicit SafetensorsMmap(
+        const std::string& path,
+        int numa_node = -1,
+        bool advise_hugepage = true) {
+        open(path, numa_node, advise_hugepage);
     }
 
     ~SafetensorsMmap() {
@@ -407,13 +490,17 @@ public:
           format_(std::move(other.format_)),
           format_version_(other.format_version_),
           has_folded_hadamard_(other.has_folded_hadamard_),
-          folded_hadamard_json_(std::move(other.folded_hadamard_json_)) {
+          folded_hadamard_json_(std::move(other.folded_hadamard_json_)),
+          numa_node_(other.numa_node_),
+          thp_advised_(other.thp_advised_) {
         other.map_base_ = nullptr;
         other.file_size_ = 0;
         other.header_len_ = 0;
         other.data_offset_ = 0;
         other.format_version_ = 0;
         other.has_folded_hadamard_ = false;
+        other.numa_node_ = -1;
+        other.thp_advised_ = false;
     }
 
     SafetensorsMmap& operator=(SafetensorsMmap&& other) noexcept {
@@ -431,17 +518,21 @@ public:
             format_version_ = other.format_version_;
             has_folded_hadamard_ = other.has_folded_hadamard_;
             folded_hadamard_json_ = std::move(other.folded_hadamard_json_);
+            numa_node_ = other.numa_node_;
+            thp_advised_ = other.thp_advised_;
             other.map_base_ = nullptr;
             other.file_size_ = 0;
             other.header_len_ = 0;
             other.data_offset_ = 0;
             other.format_version_ = 0;
             other.has_folded_hadamard_ = false;
+            other.numa_node_ = -1;
+            other.thp_advised_ = false;
         }
         return *this;
     }
 
-    void open(const std::string& path) {
+    void open(const std::string& path, int numa_node = -1, bool advise_hugepage = true) {
         close();
         const int fd = ::open(path.c_str(), O_RDONLY);
         if (fd < 0) {
@@ -464,6 +555,36 @@ public:
         if (mapped == MAP_FAILED) {
             throw std::runtime_error("SafetensorsMmap mmap failed: " + path);
         }
+
+#ifdef __linux__
+#ifdef MADV_HUGEPAGE
+        if (advise_hugepage && fsize >= 2ULL * 1024ULL * 1024ULL) {
+            thp_advised_ = (::madvise(mapped, fsize, MADV_HUGEPAGE) == 0);
+        }
+#else
+        (void)advise_hugepage;
+#endif
+#ifdef SYS_mbind
+        if (numa_node >= 0) {
+            unsigned long nodemask[16] = {};
+            const size_t bits_per_word = sizeof(unsigned long) * 8;
+            const size_t word = static_cast<size_t>(numa_node) / bits_per_word;
+            const size_t bit = static_cast<size_t>(numa_node) % bits_per_word;
+            if (word < 16) {
+                nodemask[word] = 1UL << bit;
+                const unsigned long maxnode = static_cast<unsigned long>(numa_node) + 2UL;
+                if (::syscall(SYS_mbind, mapped, fsize, 2, nodemask, maxnode, 0UL) == 0) {
+                    numa_node_ = numa_node;
+                }
+            }
+        }
+#else
+        (void)numa_node;
+#endif
+#else
+        (void)numa_node;
+        (void)advise_hugepage;
+#endif
 
         map_base_ = static_cast<const uint8_t*>(mapped);
         file_size_ = fsize;
@@ -492,12 +613,74 @@ public:
         format_version_ = 0;
         has_folded_hadamard_ = false;
         folded_hadamard_json_.clear();
+        numa_node_ = -1;
+        thp_advised_ = false;
     }
 
     bool is_open() const noexcept { return map_base_ != nullptr; }
     size_t file_size() const noexcept { return file_size_; }
     size_t header_length() const noexcept { return header_len_; }
     size_t data_section_offset() const noexcept { return data_offset_; }
+    int numa_node() const noexcept { return numa_node_; }
+    bool thp_advised() const noexcept { return thp_advised_; }
+
+    NumaReplicatedTensor replicate_tensor_to_numa(
+        const std::string& name,
+        int numa_node,
+        bool advise_hugepage = true) const {
+        const TensorInfo& info = tensor(name);
+        NumaReplicatedTensor rep;
+        if (info.nbytes == 0) {
+            return rep;
+        }
+        const size_t mapped_len = (info.nbytes + 4095ULL) & ~4095ULL;
+        void* ptr = ::mmap(
+            nullptr,
+            mapped_len,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0);
+        if (ptr == MAP_FAILED) {
+            throw std::bad_alloc();
+        }
+        rep.data_ = static_cast<uint8_t*>(ptr);
+        rep.size_ = info.nbytes;
+        rep.mapped_size_ = mapped_len;
+        rep.is_mmap_ = true;
+
+#ifdef __linux__
+#ifdef MADV_HUGEPAGE
+        if (advise_hugepage) {
+            rep.thp_advised_ = (::madvise(ptr, mapped_len, MADV_HUGEPAGE) == 0);
+        }
+#else
+        (void)advise_hugepage;
+#endif
+#ifdef SYS_mbind
+        if (numa_node >= 0) {
+            unsigned long nodemask[16] = {};
+            const size_t bits_per_word = sizeof(unsigned long) * 8;
+            const size_t word = static_cast<size_t>(numa_node) / bits_per_word;
+            const size_t bit = static_cast<size_t>(numa_node) % bits_per_word;
+            if (word < 16) {
+                nodemask[word] = 1UL << bit;
+                const unsigned long maxnode = static_cast<unsigned long>(numa_node) + 2UL;
+                if (::syscall(SYS_mbind, ptr, mapped_len, 2, nodemask, maxnode, 0UL) == 0) {
+                    rep.numa_node_ = numa_node;
+                }
+            }
+        }
+#else
+        (void)numa_node;
+#endif
+#else
+        (void)numa_node;
+        (void)advise_hugepage;
+#endif
+        std::memcpy(rep.data_, info.data, info.nbytes);
+        return rep;
+    }
 
     const std::unordered_map<std::string, std::string>& metadata() const noexcept {
         return metadata_;
@@ -737,6 +920,8 @@ private:
     int format_version_ = 0;
     bool has_folded_hadamard_ = false;
     std::string folded_hadamard_json_;
+    int numa_node_ = -1;
+    bool thp_advised_ = false;
 };
 
 }  // namespace mate::runtime

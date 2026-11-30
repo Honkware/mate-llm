@@ -237,6 +237,8 @@ struct MateAsyncOffloadManager::Impl {
     int64_t expert_bytes = 0;
     int64_t device_index = 0;
     int64_t io_threads = 2;
+    bool reserve_zero_slot = false;
+    int64_t zero_slot_idx = -1;
 
     torch::Tensor vram_slab;
     uint8_t* vram_base = nullptr;
@@ -251,6 +253,7 @@ struct MateAsyncOffloadManager::Impl {
     std::vector<cudaEvent_t> ram_dma_done_events;
 
     int nvme_fd = -1;
+    bool direct_io_active = false;
     bool closed = false;
 
     mutable std::mutex mu;
@@ -523,17 +526,26 @@ struct MateAsyncOffloadManager::Impl {
             // Blocking positional pread() directly into pinned host RAM (zero GIL, zero mutex).
             if (io_err == 0) {
                 int fd_local = -1;
+                bool use_direct = false;
                 {
                     std::lock_guard<std::mutex> lk(mu);
                     fd_local = nvme_fd;
+                    use_direct = direct_io_active;
                 }
                 if (fd_local < 0) {
                     io_err = EBADF;
                 } else {
+                    size_t read_len = static_cast<size_t>(job.payload_bytes);
+                    if (use_direct && (job.file_offset & 4095LL) == 0) {
+                        size_t aligned_len = static_cast<size_t>((job.payload_bytes + 4095LL) & ~4095LL);
+                        if (aligned_len <= static_cast<size_t>(expert_bytes)) {
+                            read_len = aligned_len;
+                        }
+                    }
                     io_err = pread_all(
                         fd_local,
                         ram_ptr(job.ram_slot),
-                        static_cast<size_t>(job.payload_bytes),
+                        read_len,
                         static_cast<off_t>(job.file_offset));
                 }
             }
@@ -660,7 +672,8 @@ MateAsyncOffloadManager::MateAsyncOffloadManager(
     int64_t expert_bytes,
     int64_t device_index,
     const std::string& nvme_path,
-    int64_t io_threads)
+    int64_t io_threads,
+    bool reserve_zero_slot)
     : impl_(std::make_unique<Impl>()) {
     if (vram_slots <= 0) {
         throw std::invalid_argument("vram_slots must be >= 1");
@@ -680,15 +693,26 @@ MateAsyncOffloadManager::MateAsyncOffloadManager(
     impl_->expert_bytes = expert_bytes;
     impl_->device_index = device_index;
     impl_->io_threads = io_threads;
+    impl_->reserve_zero_slot = reserve_zero_slot;
+    impl_->zero_slot_idx = reserve_zero_slot ? vram_slots : -1;
 
     c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_index));
 
-    // Allocate contiguous GPU VRAM expert slab pool [vram_slots, expert_bytes].
+    // Allocate contiguous GPU VRAM expert slab pool [vram_slots (+ 1 zero slot), expert_bytes].
+    const int64_t alloc_vram_slots = vram_slots + (reserve_zero_slot ? 1 : 0);
     auto cuda_opts = torch::TensorOptions()
                          .dtype(torch::kUInt8)
                          .device(torch::kCUDA, static_cast<c10::DeviceIndex>(device_index));
-    impl_->vram_slab = torch::empty({vram_slots, expert_bytes}, cuda_opts);
+    impl_->vram_slab = torch::empty({alloc_vram_slots, expert_bytes}, cuda_opts);
     impl_->vram_base = impl_->vram_slab.data_ptr<uint8_t>();
+    if (reserve_zero_slot) {
+        check_cuda_call(
+            cudaMemset(
+                impl_->vram_ptr(static_cast<int32_t>(vram_slots)),
+                0,
+                static_cast<size_t>(expert_bytes)),
+            "cudaMemset(zero_slot)");
+    }
 
     // Allocate contiguous pinned host RAM slab pool via cudaHostAlloc.
     if (ram_slots > 0) {
@@ -742,7 +766,13 @@ MateAsyncOffloadManager::MateAsyncOffloadManager(
     }
 
     // Initialize O(1) slot pools and intrusive LRU structures.
-    impl_->vram_meta.resize(static_cast<size_t>(vram_slots));
+    // The reserved all-zero slot (if enabled) is pinned and READY, never pushed to free/LRU.
+    impl_->vram_meta.resize(static_cast<size_t>(alloc_vram_slots));
+    if (reserve_zero_slot) {
+        auto& zmeta = impl_->vram_meta[static_cast<size_t>(vram_slots)];
+        zmeta.pinned = true;
+        zmeta.state = SlotState::READY;
+    }
     impl_->vram_lru.init(static_cast<int32_t>(vram_slots));
     impl_->vram_free.reserve(static_cast<size_t>(vram_slots));
     for (int64_t i = vram_slots - 1; i >= 0; --i) {
@@ -763,7 +793,7 @@ MateAsyncOffloadManager::MateAsyncOffloadManager(
     }
 
     if (!nvme_path.empty()) {
-        open_nvme_file(nvme_path, true);
+        open_nvme_file(nvme_path, true, false);
     }
 }
 
@@ -778,7 +808,8 @@ MateAsyncOffloadManager::~MateAsyncOffloadManager() {
 
 int64_t MateAsyncOffloadManager::open_nvme_file(
     const std::string& path,
-    bool parse_experts_mate) {
+    bool parse_experts_mate,
+    bool use_direct_io) {
     if (path.empty()) {
         throw std::invalid_argument("nvme path must be non-empty");
     }
@@ -839,6 +870,20 @@ int64_t MateAsyncOffloadManager::open_nvme_file(
         }
     }
 
+    bool direct_active = false;
+#ifdef O_DIRECT
+    if (use_direct_io && (impl_->expert_bytes % 4096 == 0)) {
+        int direct_fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+        if (direct_fd >= 0) {
+            ::close(new_fd);
+            new_fd = direct_fd;
+            direct_active = true;
+        }
+    }
+#else
+    (void)use_direct_io;
+#endif
+
     int old_fd = -1;
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
@@ -848,6 +893,7 @@ int64_t MateAsyncOffloadManager::open_nvme_file(
         }
         old_fd = impl_->nvme_fd;
         impl_->nvme_fd = new_fd;
+        impl_->direct_io_active = direct_active;
         for (const auto& kv : parsed_entries) {
             impl_->nvme_map[kv.first] = kv.second;
         }
@@ -1502,7 +1548,8 @@ torch::Tensor MateAsyncOffloadManager::ram_slab() const {
 }
 
 torch::Tensor MateAsyncOffloadManager::get_vram_slot_tensor(int64_t slot_idx) const {
-    if (slot_idx < 0 || slot_idx >= impl_->vram_slots) {
+    const int64_t max_slots = impl_->vram_slots + (impl_->reserve_zero_slot ? 1 : 0);
+    if (slot_idx < 0 || slot_idx >= max_slots) {
         throw std::invalid_argument("vram slot_idx out of range");
     }
     return impl_->vram_slab.select(0, slot_idx);
@@ -1513,6 +1560,13 @@ torch::Tensor MateAsyncOffloadManager::get_ram_slot_tensor(int64_t slot_idx) con
         throw std::invalid_argument("ram slot_idx out of range");
     }
     return impl_->ram_slab.select(0, slot_idx);
+}
+
+torch::Tensor MateAsyncOffloadManager::get_zero_slot_tensor() const {
+    if (!impl_->reserve_zero_slot || impl_->zero_slot_idx < 0) {
+        throw std::runtime_error("zero_slot is not reserved on this MateAsyncOffloadManager");
+    }
+    return impl_->vram_slab.select(0, impl_->zero_slot_idx);
 }
 
 OffloadStats MateAsyncOffloadManager::stats() const {
@@ -1582,6 +1636,19 @@ int64_t MateAsyncOffloadManager::device_index() const {
     return impl_->device_index;
 }
 
+bool MateAsyncOffloadManager::has_zero_slot() const {
+    return impl_->reserve_zero_slot;
+}
+
+int64_t MateAsyncOffloadManager::zero_slot_index() const {
+    return impl_->zero_slot_idx;
+}
+
+bool MateAsyncOffloadManager::direct_io_active() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->direct_io_active;
+}
+
 void register_offload_async_ops(pybind11::module_& m) {
     namespace py = pybind11;
 
@@ -1595,21 +1662,26 @@ void register_offload_async_ops(pybind11::module_& m) {
         "MateAsyncOffloadManager",
         "Zero-GIL C++/CUDA 3-tier (VRAM / Pinned RAM / NVMe) async expert offload manager")
         .def(
-            py::init<int64_t, int64_t, int64_t, int64_t, const std::string&, int64_t>(),
+            py::init<int64_t, int64_t, int64_t, int64_t, const std::string&, int64_t, bool>(),
             py::arg("vram_slots"),
             py::arg("ram_slots"),
             py::arg("expert_bytes"),
             py::arg("device_index") = 0,
             py::arg("nvme_path") = "",
-            py::arg("io_threads") = 2)
+            py::arg("io_threads") = 2,
+            py::arg("reserve_zero_slot") = false)
         .def(
             "open_nvme_file",
-            [](MateAsyncOffloadManager& self, const std::string& path, bool parse_experts_mate) {
+            [](MateAsyncOffloadManager& self,
+               const std::string& path,
+               bool parse_experts_mate,
+               bool use_direct_io) {
                 py::gil_scoped_release nogil;
-                return self.open_nvme_file(path, parse_experts_mate);
+                return self.open_nvme_file(path, parse_experts_mate, use_direct_io);
             },
             py::arg("path"),
-            py::arg("parse_experts_mate") = true)
+            py::arg("parse_experts_mate") = true,
+            py::arg("use_direct_io") = false)
         .def(
             "register_nvme_expert",
             [](MateAsyncOffloadManager& self,
@@ -1736,6 +1808,7 @@ void register_offload_async_ops(pybind11::module_& m) {
         .def("ram_slab", &MateAsyncOffloadManager::ram_slab)
         .def("get_vram_slot_tensor", &MateAsyncOffloadManager::get_vram_slot_tensor, py::arg("slot_idx"))
         .def("get_ram_slot_tensor", &MateAsyncOffloadManager::get_ram_slot_tensor, py::arg("slot_idx"))
+        .def("get_zero_slot_tensor", &MateAsyncOffloadManager::get_zero_slot_tensor)
         .def(
             "stats",
             [](const MateAsyncOffloadManager& self) {
@@ -1781,7 +1854,10 @@ void register_offload_async_ops(pybind11::module_& m) {
         .def_property_readonly("vram_capacity", &MateAsyncOffloadManager::vram_capacity)
         .def_property_readonly("ram_capacity", &MateAsyncOffloadManager::ram_capacity)
         .def_property_readonly("expert_bytes", &MateAsyncOffloadManager::expert_bytes)
-        .def_property_readonly("device_index", &MateAsyncOffloadManager::device_index);
+        .def_property_readonly("device_index", &MateAsyncOffloadManager::device_index)
+        .def_property_readonly("has_zero_slot", &MateAsyncOffloadManager::has_zero_slot)
+        .def_property_readonly("zero_slot_index", &MateAsyncOffloadManager::zero_slot_index)
+        .def_property_readonly("direct_io_active", &MateAsyncOffloadManager::direct_io_active);
 }
 
 }  // namespace mate_offload_async

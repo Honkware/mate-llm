@@ -1841,6 +1841,449 @@ mla_fp4_splitk_merge_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Kernel 6: RAQ-MLA / QuantMLA Dual-Role 2.5-Bit Offline-Fusible MLA KV
+// ---------------------------------------------------------------------------
+// First n_high channels (default d_c / 4): 4-bit E2M1 nibbles (n_high / 2 bytes).
+// Remaining d_c - n_high channels: 2-bit symmetric codes {-1.5, -0.5, +0.5, +1.5}
+// ((d_c - n_high) / 4 bytes). For d_c=512, n_high=128 -> 64 + 96 = 160 B/tok (2.50 bpe).
+// Offline A_c^-1 is folded into W_UK and W_UV -> zero online rotation in decode.
+
+__device__ __forceinline__ uint32_t dual2p5_quantize_2b(float x) {
+    if (x < -1.0f) return 0u;
+    if (x < 0.0f) return 1u;
+    if (x < 1.0f) return 2u;
+    return 3u;
+}
+
+__device__ __forceinline__ float dual2p5_dequantize_2b(uint32_t code) {
+    // Maps {0, 1, 2, 3} -> {-1.5f, -0.5f, +0.5f, +1.5f}.
+    return static_cast<float>(static_cast<int>(code & 3u)) - 1.5f;
+}
+
+template <int GROUP_SIZE>
+__global__ void __launch_bounds__(128, 4)
+mla_dual2p5_pack_kernel(
+    const void* __restrict__ c_kv_in,
+    const void* __restrict__ k_pe_in,
+    uint8_t* __restrict__ c_pool_packed,
+    __half* __restrict__ c_pool_scales,
+    void* __restrict__ k_pe_pool,
+    const void* __restrict__ slot_mapping,
+    int n_tokens,
+    int d_c,
+    int n_high,
+    int d_rope,
+    int n_groups,
+    int c_bpt,
+    int total_slots,
+    int c_in_dtype,
+    int kpe_in_dtype,
+    int kpe_pool_dtype,
+    int slot_is_i64) {
+    const int tok = static_cast<int>(blockIdx.x);
+    if (tok >= n_tokens) return;
+
+    const int64_t slot = sparse_read_int(slot_mapping, tok, slot_is_i64);
+    if (slot < 0 || slot >= total_slots) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    const int64_t c_src_base = static_cast<int64_t>(tok) * d_c;
+    uint8_t* __restrict__ dst_packed = c_pool_packed + slot * c_bpt;
+    __half* __restrict__ dst_scales = c_pool_scales + slot * n_groups;
+    const int high_groups = n_high / GROUP_SIZE;
+    const int high_bytes = n_high >> 1;
+
+    if constexpr (GROUP_SIZE == 32) {
+        for (int g = warp_id; g < n_groups; g += 4) {
+            const int d = g * 32 + lane;
+            const float v = sparse_load_f32(c_kv_in, c_src_base + d, c_in_dtype);
+            float amax = fabsf(v);
+            #pragma unroll
+            for (int delta = 16; delta >= 1; delta >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, delta));
+            }
+            const bool is_high = (g < high_groups);
+            const float max_q = is_high ? 6.0f : 1.5f;
+            const float sc = (amax > 1e-8f) ? (amax / max_q) : 0.0f;
+            const float sc_f16 = __half2float(__float2half(sc));
+            const float inv_sc = (sc_f16 > 1e-8f) ? (1.0f / sc_f16) : 0.0f;
+            if (is_high) {
+                const uint32_t nib = fp4_e2m1_quantize_nibble(v * inv_sc);
+                const uint32_t hi_nib = __shfl_down_sync(0xFFFFFFFFu, nib, 1);
+                if ((lane & 1) == 0) {
+                    dst_packed[g * 16 + (lane >> 1)] = static_cast<uint8_t>(nib | (hi_nib << 4));
+                }
+            } else {
+                const uint32_t c0 = dual2p5_quantize_2b(v * inv_sc);
+                const uint32_t c1 = __shfl_down_sync(0xFFFFFFFFu, c0, 1);
+                const uint32_t c2 = __shfl_down_sync(0xFFFFFFFFu, c0, 2);
+                const uint32_t c3 = __shfl_down_sync(0xFFFFFFFFu, c0, 3);
+                if ((lane & 3) == 0) {
+                    const int lg = g - high_groups;
+                    dst_packed[high_bytes + lg * 8 + (lane >> 2)] =
+                        static_cast<uint8_t>(c0 | (c1 << 2) | (c2 << 4) | (c3 << 6));
+                }
+            }
+            if (lane == 0) {
+                dst_scales[g] = __float2half(sc);
+            }
+        }
+    } else {
+        const int half_w = lane >> 4;
+        const int sub_l = lane & 15;
+        for (int g_base = warp_id * 2; g_base < n_groups; g_base += 8) {
+            const int g = g_base + half_w;
+            const bool active = (g < n_groups);
+            const float v = active
+                ? sparse_load_f32(c_kv_in, c_src_base + g * 16 + sub_l, c_in_dtype)
+                : 0.0f;
+            float amax = fabsf(v);
+            #pragma unroll
+            for (int delta = 8; delta >= 1; delta >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, delta));
+            }
+            const bool is_high = (g < high_groups);
+            const float max_q = is_high ? 6.0f : 1.5f;
+            const float sc = (amax > 1e-8f) ? (amax / max_q) : 0.0f;
+            const float sc_f16 = __half2float(__float2half(sc));
+            const float inv_sc = (sc_f16 > 1e-8f) ? (1.0f / sc_f16) : 0.0f;
+            if (is_high) {
+                const uint32_t nib = active ? fp4_e2m1_quantize_nibble(v * inv_sc) : 0u;
+                const uint32_t hi_nib = __shfl_down_sync(0xFFFFFFFFu, nib, 1);
+                if (active && (sub_l & 1) == 0) {
+                    dst_packed[g * 8 + (sub_l >> 1)] = static_cast<uint8_t>(nib | (hi_nib << 4));
+                }
+            } else {
+                const uint32_t c0 = active ? dual2p5_quantize_2b(v * inv_sc) : 0u;
+                const uint32_t c1 = __shfl_down_sync(0xFFFFFFFFu, c0, 1);
+                const uint32_t c2 = __shfl_down_sync(0xFFFFFFFFu, c0, 2);
+                const uint32_t c3 = __shfl_down_sync(0xFFFFFFFFu, c0, 3);
+                if (active && (sub_l & 3) == 0) {
+                    const int lg = g - high_groups;
+                    dst_packed[high_bytes + lg * 4 + (sub_l >> 2)] =
+                        static_cast<uint8_t>(c0 | (c1 << 2) | (c2 << 4) | (c3 << 6));
+                }
+            }
+            if (active && sub_l == 0) {
+                dst_scales[g] = __float2half(sc);
+            }
+        }
+    }
+
+    const int64_t kpe_src_base = static_cast<int64_t>(tok) * d_rope;
+    const int64_t kpe_dst_base = slot * d_rope;
+    for (int d = tid; d < d_rope; d += blockDim.x) {
+        const float val = sparse_load_f32(k_pe_in, kpe_src_base + d, kpe_in_dtype);
+        sparse_store_f32(k_pe_pool, kpe_dst_base + d, val, kpe_pool_dtype);
+    }
+}
+
+template <int DC_PAD, int GROUP_SIZE, bool IS_FULL>
+__global__ void __launch_bounds__(SPARSE_ATTN_THREADS, 4)
+mla_dual2p5_decode_kernel(
+    const void* __restrict__ q_nope,
+    const void* __restrict__ q_pe,
+    const uint8_t* __restrict__ c_pool_packed,
+    const __half* __restrict__ c_pool_scales,
+    const void* __restrict__ k_pe_pool,
+    const int32_t* __restrict__ active_blocks,
+    const int32_t* __restrict__ block_table,
+    const int32_t* __restrict__ logical_blocks,
+    const void* __restrict__ seq_len_ptr,
+    const void* __restrict__ q_pos_ptr,
+    const void* __restrict__ attn_gate,
+    void* __restrict__ out_ptr,
+    int n_q_heads,
+    int m_q,
+    int d_c,
+    int n_high,
+    int d_rope,
+    int n_groups,
+    int c_bpt,
+    int k_blk,
+    int num_blocks,
+    int max_logical_blocks,
+    int page_size,
+    int seq_len_count,
+    int seq_is_i64,
+    int q_pos_is_i64,
+    int q_dtype,
+    int qpe_dtype,
+    int kpe_dtype,
+    int gate_dtype,
+    int gate_mode,
+    int out_dtype,
+    float attn_scale) {
+    constexpr int N_C = DC_PAD / 32;
+
+    __shared__ float s_o[4 * DC_PAD];
+    __shared__ float s_m[4];
+    __shared__ float s_l[4];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    const int qh = static_cast<int>(blockIdx.x);
+    const int m = static_cast<int>(blockIdx.y);
+    const int b = static_cast<int>(blockIdx.z);
+
+    const int64_t qn_base = ((static_cast<int64_t>(b) * n_q_heads + qh) * m_q + m) * d_c;
+    const int64_t qp_base = ((static_cast<int64_t>(b) * n_q_heads + qh) * m_q + m) * d_rope;
+
+    const int d_base = lane * N_C;
+    const bool lane_active = (d_base < d_c);
+    const int high_bytes = n_high >> 1;
+
+    float q_c[N_C];
+    float o_c[N_C];
+    #pragma unroll
+    for (int i = 0; i < N_C; ++i) {
+        const int d = d_base + i;
+        q_c[i] = (d < d_c) ? sparse_load_f32(q_nope, qn_base + d, q_dtype) : 0.0f;
+        o_c[i] = 0.0f;
+    }
+
+    const int d_r0 = lane * 2;
+    const int d_r1 = 64 + lane * 2;
+    const float qr0 = (d_r0 < d_rope) ? sparse_load_f32(q_pe, qp_base + d_r0, qpe_dtype) : 0.0f;
+    const float qr1 = (d_r0 + 1 < d_rope) ? sparse_load_f32(q_pe, qp_base + d_r0 + 1, qpe_dtype) : 0.0f;
+    const float qr2 = (d_r1 < d_rope) ? sparse_load_f32(q_pe, qp_base + d_r1, qpe_dtype) : 0.0f;
+    const float qr3 = (d_r1 + 1 < d_rope) ? sparse_load_f32(q_pe, qp_base + d_r1 + 1, qpe_dtype) : 0.0f;
+
+    const int seq_idx = (seq_len_count > 1) ? b : 0;
+    const int seq_len = static_cast<int>(sparse_read_int(seq_len_ptr, seq_idx, seq_is_i64));
+    const int q_pos = (q_pos_ptr != nullptr)
+        ? static_cast<int>(sparse_read_int(q_pos_ptr, static_cast<int64_t>(b) * m_q + m, q_pos_is_i64))
+        : ((m_q == 1) ? (seq_len - 1) : (seq_len - m_q + m));
+
+    const int num_valid_blocks = (seq_len > 0) ? ((seq_len + page_size - 1) / page_size) : 0;
+    const int iter_limit = IS_FULL ? num_valid_blocks : k_blk;
+
+    const int64_t sel_base = (static_cast<int64_t>(b) * m_q + m) * k_blk;
+    const int32_t* __restrict__ bt_row = (block_table != nullptr)
+        ? (block_table + static_cast<int64_t>(b) * max_logical_blocks)
+        : nullptr;
+
+    const float attn_scale_log2 = attn_scale * SPARSE_LOG2E;
+    float m_i = -INFINITY;
+    float l_i = 0.0f;
+
+    for (int ki = warp_id; ki < iter_limit; ki += 4) {
+        int logical_blk = -1;
+        int phys_blk = -1;
+        if constexpr (IS_FULL) {
+            logical_blk = ki;
+            phys_blk = (bt_row != nullptr && logical_blk < max_logical_blocks)
+                ? bt_row[logical_blk]
+                : logical_blk;
+        } else {
+            const int sel_id = active_blocks[sel_base + ki];
+            if (sel_id < 0) continue;
+            if (bt_row != nullptr) {
+                if (sel_id >= max_logical_blocks) continue;
+                logical_blk = sel_id;
+                phys_blk = bt_row[sel_id];
+            } else {
+                phys_blk = sel_id;
+                logical_blk = (logical_blocks != nullptr) ? logical_blocks[sel_base + ki] : sel_id;
+            }
+        }
+        if (phys_blk < 0 || phys_blk >= num_blocks || logical_blk < 0) continue;
+
+        for (int off = 0; off < page_size; ++off) {
+            const int t = logical_blk * page_size + off;
+            if (t >= seq_len || t > q_pos) continue;
+
+            const int64_t slot = static_cast<int64_t>(phys_blk) * page_size + off;
+            const uint8_t* __restrict__ cp = c_pool_packed + slot * c_bpt;
+            const __half* __restrict__ cs = c_pool_scales + slot * n_groups;
+
+            float c_vals[N_C];
+            float c_dot = 0.0f;
+            if (lane_active) {
+                #pragma unroll
+                for (int i = 0; i < N_C; ++i) {
+                    const int d = d_base + i;
+                    float cv = 0.0f;
+                    if (d < d_c) {
+                        const float sc = __half2float(sparse_ldg_half(cs + (d / GROUP_SIZE)));
+                        if (d < n_high) {
+                            const uint8_t byte_v = sparse_ldg_u8(cp + (d >> 1));
+                            const uint32_t nib = ((d & 1) == 0) ? (byte_v & 0xFu) : ((byte_v >> 4) & 0xFu);
+                            cv = fp4_e2m1_dequant_alu(nib) * sc;
+                        } else {
+                            const int ld = d - n_high;
+                            const uint8_t byte_v = sparse_ldg_u8(cp + high_bytes + (ld >> 2));
+                            const uint32_t code = (byte_v >> ((ld & 3) * 2)) & 3u;
+                            cv = dual2p5_dequantize_2b(code) * sc;
+                        }
+                    }
+                    c_vals[i] = cv;
+                    c_dot = fmaf(q_c[i], cv, c_dot);
+                }
+            }
+            float dot = c_dot;
+            const int64_t kpe_base = slot * d_rope;
+            if (d_r0 < d_rope) {
+                dot = fmaf(qr0, sparse_load_f32(k_pe_pool, kpe_base + d_r0, kpe_dtype), dot);
+            }
+            if (d_r0 + 1 < d_rope) {
+                dot = fmaf(qr1, sparse_load_f32(k_pe_pool, kpe_base + d_r0 + 1, kpe_dtype), dot);
+            }
+            if (d_r1 < d_rope) {
+                dot = fmaf(qr2, sparse_load_f32(k_pe_pool, kpe_base + d_r1, kpe_dtype), dot);
+            }
+            if (d_r1 + 1 < d_rope) {
+                dot = fmaf(qr3, sparse_load_f32(k_pe_pool, kpe_base + d_r1 + 1, kpe_dtype), dot);
+            }
+
+            #pragma unroll
+            for (int delta = 16; delta >= 1; delta >>= 1) {
+                dot += __shfl_xor_sync(0xFFFFFFFFu, dot, delta);
+            }
+            dot *= attn_scale_log2;
+
+            // BLASST online-max V-skip (identical log2 threshold to U10 kernels).
+            if ((dot - m_i) < SPARSE_VSKIP_LOG2) continue;
+
+            const float m_new = fmaxf(m_i, dot);
+            const float alpha = (m_i > -INFINITY) ? sparse_fast_exp2f(m_i - m_new) : 0.0f;
+            const float p = sparse_fast_exp2f(dot - m_new);
+            l_i = fmaf(l_i, alpha, p);
+            m_i = m_new;
+
+            if (lane_active) {
+                #pragma unroll
+                for (int i = 0; i < N_C; ++i) {
+                    o_c[i] = fmaf(o_c[i], alpha, p * c_vals[i]);
+                }
+            }
+        }
+    }
+
+    if (lane == 0) {
+        s_m[warp_id] = m_i;
+        s_l[warp_id] = l_i;
+    }
+    if (lane_active) {
+        #pragma unroll
+        for (int i = 0; i < N_C; ++i) {
+            const int d = d_base + i;
+            if (d < d_c) {
+                s_o[warp_id * DC_PAD + d] = o_c[i];
+            }
+        }
+    }
+    __syncthreads();
+
+    if (warp_id == 0) {
+        float m_all = -INFINITY;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            if (s_l[w] > 0.0f && s_m[w] > m_all) {
+                m_all = s_m[w];
+            }
+        }
+        float w_scale[4];
+        float l_all = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            w_scale[w] = (s_l[w] > 0.0f && s_m[w] > -INFINITY)
+                ? sparse_fast_exp2f(s_m[w] - m_all)
+                : 0.0f;
+            l_all = fmaf(w_scale[w], s_l[w], l_all);
+        }
+        const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+        const int64_t row_idx = (static_cast<int64_t>(b) * n_q_heads + qh) * m_q + m;
+        const float scalar_gate = (gate_mode == 1)
+            ? sparse_sigmoid(sparse_load_f32(attn_gate, row_idx, gate_dtype))
+            : 1.0f;
+
+        if (lane_active) {
+            #pragma unroll
+            for (int i = 0; i < N_C; ++i) {
+                const int d = d_base + i;
+                if (d < d_c) {
+                    float acc = 0.0f;
+                    #pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        acc = fmaf(w_scale[w], s_o[w * DC_PAD + d], acc);
+                    }
+                    float val = acc * inv_l;
+                    if (gate_mode == 1) {
+                        val *= scalar_gate;
+                    } else if (gate_mode == 2) {
+                        val *= sparse_sigmoid(sparse_load_f32(attn_gate, qn_base + d, gate_dtype));
+                    }
+                    sparse_store_f32(out_ptr, qn_base + d, val, out_dtype);
+                }
+            }
+        }
+    }
+}
+
+template <int GROUP_SIZE, bool IS_FULL>
+static void dispatch_mla_dual2p5_dim(
+    int dc_pad,
+    dim3 grid,
+    cudaStream_t stream,
+    const void* q_nope,
+    const void* q_pe,
+    const uint8_t* c_pool_packed,
+    const __half* c_pool_scales,
+    const void* k_pe_pool,
+    const int32_t* active_blocks,
+    const int32_t* block_table,
+    const int32_t* logical_blocks,
+    const void* seq_len_ptr,
+    const void* q_pos_ptr,
+    const void* attn_gate,
+    void* out_ptr,
+    int n_q_heads,
+    int m_q,
+    int d_c,
+    int n_high,
+    int d_rope,
+    int n_groups,
+    int c_bpt,
+    int k_blk,
+    int num_blocks,
+    int max_logical_blocks,
+    int page_size,
+    int seq_len_count,
+    int seq_is_i64,
+    int q_pos_is_i64,
+    int q_dtype,
+    int qpe_dtype,
+    int kpe_dtype,
+    int gate_dtype,
+    int gate_mode,
+    int out_dtype,
+    float attn_scale) {
+#define LAUNCH_DUAL2P5(DP)                                                                      \
+    mla_dual2p5_decode_kernel<DP, GROUP_SIZE, IS_FULL><<<grid, SPARSE_ATTN_THREADS, 0, stream>>>( \
+        q_nope, q_pe, c_pool_packed, c_pool_scales, k_pe_pool, active_blocks, block_table,      \
+        logical_blocks, seq_len_ptr, q_pos_ptr, attn_gate, out_ptr, n_q_heads, m_q, d_c,        \
+        n_high, d_rope, n_groups, c_bpt, k_blk, num_blocks, max_logical_blocks, page_size,      \
+        seq_len_count, seq_is_i64, q_pos_is_i64, q_dtype, qpe_dtype, kpe_dtype, gate_dtype,     \
+        gate_mode, out_dtype, attn_scale)
+    if (dc_pad == 64) {
+        LAUNCH_DUAL2P5(64);
+    } else if (dc_pad == 128) {
+        LAUNCH_DUAL2P5(128);
+    } else if (dc_pad == 256) {
+        LAUNCH_DUAL2P5(256);
+    } else {
+        LAUNCH_DUAL2P5(512);
+    }
+#undef LAUNCH_DUAL2P5
+}
+
 template <int K_BITS, int V_BITS>
 static void dispatch_r4_sparse_dim(
     int padded_dim,
@@ -3123,6 +3566,298 @@ torch::Tensor mate_cuda_mla_fp4_decode(
     return squeezed_m ? out.squeeze(2) : out;
 }
 
+void mate_cuda_mla_dual2p5_pack(
+    torch::Tensor c_kv_in,
+    torch::Tensor k_pe_in,
+    torch::Tensor c_pool_packed,
+    torch::Tensor c_pool_scales,
+    torch::Tensor k_pe_pool,
+    torch::Tensor slot_mapping,
+    int64_t high_channels,
+    int64_t page_size,
+    int64_t group_size) {
+    TORCH_CHECK(c_kv_in.is_cuda() && k_pe_in.is_cuda(), "c_kv_in and k_pe_in must be CUDA tensors");
+    TORCH_CHECK(
+        c_pool_packed.is_cuda() && c_pool_scales.is_cuda() && k_pe_pool.is_cuda(),
+        "Dual-2.5b MLA pool tensors must be CUDA tensors");
+    TORCH_CHECK(group_size == 16 || group_size == 32, "group_size must be 16 or 32");
+
+    c10::cuda::CUDAGuard device_guard(c_kv_in.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    torch::Tensor c_in = c_kv_in.contiguous();
+    torch::Tensor kpe_in = k_pe_in.contiguous();
+    torch::Tensor slot_c = slot_mapping.contiguous();
+
+    const int64_t d_c = c_in.size(-1);
+    const int64_t d_rope = kpe_in.size(-1);
+    const int64_t n_tokens = c_in.numel() / d_c;
+    TORCH_CHECK((d_c % group_size) == 0, "d_c must be divisible by group_size");
+    TORCH_CHECK(
+        high_channels >= 0 && high_channels <= d_c && (high_channels % group_size) == 0,
+        "high_channels must be in [0, d_c] and divisible by group_size");
+    TORCH_CHECK(kpe_in.numel() / d_rope == n_tokens, "k_pe_in token count mismatch");
+    TORCH_CHECK(slot_c.numel() == n_tokens, "slot_mapping token count mismatch");
+
+    const int64_t n_groups = d_c / group_size;
+    const int64_t c_bpt = (high_channels >> 1) + ((d_c - high_channels) >> 2);
+    TORCH_CHECK(c_pool_packed.size(-1) == c_bpt, "c_pool_packed last dim must match dual-2.5b c_bpt");
+    const int64_t total_slots = c_pool_packed.size(0) * page_size;
+    const int slot_is_i64 = (slot_c.scalar_type() == torch::kInt64) ? 1 : 0;
+
+    if (n_tokens == 0) return;
+
+    dim3 grid(static_cast<unsigned int>(n_tokens));
+    if (group_size == 16) {
+        mla_dual2p5_pack_kernel<16><<<grid, 128, 0, stream>>>(
+            c_in.data_ptr(),
+            kpe_in.data_ptr(),
+            c_pool_packed.data_ptr<uint8_t>(),
+            reinterpret_cast<__half*>(c_pool_scales.data_ptr()),
+            k_pe_pool.data_ptr(),
+            slot_c.data_ptr(),
+            static_cast<int>(n_tokens),
+            static_cast<int>(d_c),
+            static_cast<int>(high_channels),
+            static_cast<int>(d_rope),
+            static_cast<int>(n_groups),
+            static_cast<int>(c_bpt),
+            static_cast<int>(total_slots),
+            sparse_dtype_to_code(c_in.scalar_type()),
+            sparse_dtype_to_code(kpe_in.scalar_type()),
+            sparse_dtype_to_code(k_pe_pool.scalar_type()),
+            slot_is_i64);
+    } else {
+        mla_dual2p5_pack_kernel<32><<<grid, 128, 0, stream>>>(
+            c_in.data_ptr(),
+            kpe_in.data_ptr(),
+            c_pool_packed.data_ptr<uint8_t>(),
+            reinterpret_cast<__half*>(c_pool_scales.data_ptr()),
+            k_pe_pool.data_ptr(),
+            slot_c.data_ptr(),
+            static_cast<int>(n_tokens),
+            static_cast<int>(d_c),
+            static_cast<int>(high_channels),
+            static_cast<int>(d_rope),
+            static_cast<int>(n_groups),
+            static_cast<int>(c_bpt),
+            static_cast<int>(total_slots),
+            sparse_dtype_to_code(c_in.scalar_type()),
+            sparse_dtype_to_code(kpe_in.scalar_type()),
+            sparse_dtype_to_code(k_pe_pool.scalar_type()),
+            slot_is_i64);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+torch::Tensor mate_cuda_mla_dual2p5_decode(
+    torch::Tensor q_nope,
+    torch::Tensor q_pe,
+    torch::Tensor c_pool_packed,
+    torch::Tensor c_pool_scales,
+    torch::Tensor k_pe_pool,
+    torch::Tensor seq_len_tensor,
+    double attn_scale,
+    int64_t high_channels,
+    int64_t csa2_mode,
+    int64_t page_size,
+    int64_t group_size,
+    int64_t top_k_blocks,
+    int64_t n_sink_blocks,
+    int64_t n_local_blocks,
+    c10::optional<torch::Tensor> block_table_opt,
+    c10::optional<torch::Tensor> logical_blocks_opt,
+    c10::optional<torch::Tensor> cached_block_indices_opt,
+    c10::optional<torch::Tensor> q_idx_opt,
+    c10::optional<torch::Tensor> k_pool_summary_opt,
+    c10::optional<torch::Tensor> q_pe_idx_opt,
+    c10::optional<torch::Tensor> k_pe_summary_opt,
+    c10::optional<torch::Tensor> idx_weights_opt,
+    double idx_scale,
+    bool relu_scores,
+    c10::optional<torch::Tensor> scores_buf_opt,
+    c10::optional<torch::Tensor> q_pos_opt,
+    c10::optional<torch::Tensor> attn_gate_opt,
+    c10::optional<torch::Tensor> out_opt) {
+    TORCH_CHECK(q_nope.is_cuda() && q_pe.is_cuda(), "q_nope and q_pe must be CUDA tensors");
+    TORCH_CHECK(
+        c_pool_packed.is_cuda() && c_pool_scales.is_cuda() && k_pe_pool.is_cuda(),
+        "Dual-2.5b MLA pool tensors must be CUDA tensors");
+    TORCH_CHECK(group_size == 16 || group_size == 32, "group_size must be 16 or 32");
+    TORCH_CHECK(csa2_mode >= 0 && csa2_mode <= 2, "csa2_mode must be 0, 1, or 2");
+
+    c10::cuda::CUDAGuard device_guard(q_nope.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    bool squeezed_m = false;
+    torch::Tensor qn_c = q_nope.contiguous();
+    torch::Tensor qp_c = q_pe.contiguous();
+    if (qn_c.dim() == 3) {
+        qn_c = qn_c.unsqueeze(2);
+        qp_c = qp_c.unsqueeze(2);
+        squeezed_m = true;
+    }
+    TORCH_CHECK(qn_c.dim() == 4 && qp_c.dim() == 4, "q_nope and q_pe must be 3D or 4D");
+
+    const int64_t bsz = qn_c.size(0);
+    const int64_t n_q_heads = qn_c.size(1);
+    const int64_t m_q = qn_c.size(2);
+    const int64_t d_c = qn_c.size(3);
+    const int64_t d_rope = qp_c.size(3);
+    TORCH_CHECK(d_c <= 512 && (d_c % group_size) == 0, "d_c must be <= 512 and divisible by group_size");
+    TORCH_CHECK(
+        high_channels >= 0 && high_channels <= d_c && (high_channels % group_size) == 0,
+        "high_channels must be in [0, d_c] and divisible by group_size");
+
+    const int64_t c_bpt = (high_channels >> 1) + ((d_c - high_channels) >> 2);
+    const int n_groups = static_cast<int>(d_c / group_size);
+    const int dc_pad = (d_c <= 64) ? 64 : ((d_c <= 128) ? 128 : ((d_c <= 256) ? 256 : 512));
+
+    torch::Tensor cp_c = c_pool_packed.contiguous();
+    torch::Tensor cs_c = c_pool_scales.contiguous();
+    torch::Tensor kpe_c = k_pe_pool.contiguous();
+    torch::Tensor seq_c = seq_len_tensor.contiguous();
+    const int64_t num_blocks = cp_c.size(0);
+
+    torch::Tensor active_idx;
+    const int32_t* active_ptr = nullptr;
+    int64_t k_blk = 0;
+    if (csa2_mode == 1) {
+        TORCH_CHECK(
+            q_idx_opt.has_value() && k_pool_summary_opt.has_value(),
+            "CSA2_REINDEX requires q_idx and k_pool_summary");
+        auto sel_pair = mate_cuda_mla_indexpool_select(
+            q_idx_opt.value(),
+            k_pool_summary_opt.value(),
+            seq_c,
+            page_size,
+            top_k_blocks,
+            n_sink_blocks,
+            n_local_blocks,
+            q_pe_idx_opt,
+            k_pe_summary_opt,
+            idx_weights_opt,
+            idx_scale,
+            relu_scores,
+            scores_buf_opt,
+            cached_block_indices_opt,
+            c10::nullopt);
+        active_idx = std::get<0>(sel_pair).contiguous();
+        active_ptr = active_idx.data_ptr<int32_t>();
+        k_blk = active_idx.size(-1);
+    } else if (csa2_mode == 2) {
+        TORCH_CHECK(cached_block_indices_opt.has_value(), "CSA2_REUSE requires cached_block_indices");
+        active_idx = cached_block_indices_opt.value().contiguous();
+        active_ptr = active_idx.data_ptr<int32_t>();
+        k_blk = active_idx.size(-1);
+    }
+
+    torch::Tensor bt_c;
+    const int32_t* bt_ptr = nullptr;
+    int max_logical_blocks = 0;
+    if (block_table_opt.has_value() && block_table_opt.value().defined()) {
+        bt_c = block_table_opt.value().contiguous();
+        bt_ptr = bt_c.data_ptr<int32_t>();
+        max_logical_blocks = static_cast<int>(bt_c.size(-1));
+    }
+
+    torch::Tensor lblk_c;
+    const int32_t* lblk_ptr = nullptr;
+    if (logical_blocks_opt.has_value() && logical_blocks_opt.value().defined()) {
+        lblk_c = logical_blocks_opt.value().contiguous();
+        lblk_ptr = lblk_c.data_ptr<int32_t>();
+    }
+
+    torch::Tensor qpos_c;
+    const void* qpos_ptr = nullptr;
+    int q_pos_is_i64 = 0;
+    if (q_pos_opt.has_value() && q_pos_opt.value().defined()) {
+        qpos_c = q_pos_opt.value().contiguous();
+        qpos_ptr = qpos_c.data_ptr();
+        q_pos_is_i64 = (qpos_c.scalar_type() == torch::kInt64) ? 1 : 0;
+    }
+
+    torch::Tensor gate_c;
+    const void* gate_ptr = nullptr;
+    int gate_dtype = 0;
+    int gate_mode = 0;
+    if (attn_gate_opt.has_value() && attn_gate_opt.value().defined()) {
+        gate_c = attn_gate_opt.value().contiguous();
+        gate_ptr = gate_c.data_ptr();
+        gate_dtype = sparse_dtype_to_code(gate_c.scalar_type());
+        gate_mode = (gate_c.numel() == bsz * n_q_heads * m_q) ? 1 : 2;
+    }
+
+    torch::Tensor out = (out_opt.has_value() && out_opt.value().defined())
+        ? out_opt.value()
+        : torch::empty({bsz, n_q_heads, m_q, d_c}, qn_c.options());
+    if (out.dim() == 3) {
+        out = out.unsqueeze(2);
+    }
+
+    const int seq_is_i64 = (seq_c.scalar_type() == torch::kInt64) ? 1 : 0;
+    const int q_dtype = sparse_dtype_to_code(qn_c.scalar_type());
+    const int qpe_dtype = sparse_dtype_to_code(qp_c.scalar_type());
+    const int kpe_dtype = sparse_dtype_to_code(kpe_c.scalar_type());
+    const int out_dtype = sparse_dtype_to_code(out.scalar_type());
+
+    dim3 grid(
+        static_cast<unsigned int>(n_q_heads),
+        static_cast<unsigned int>(m_q),
+        static_cast<unsigned int>(bsz));
+    if (csa2_mode == 0) {
+        if (group_size == 16) {
+            dispatch_mla_dual2p5_dim<16, true>(
+                dc_pad, grid, stream, qn_c.data_ptr(), qp_c.data_ptr(),
+                cp_c.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(cs_c.data_ptr()),
+                kpe_c.data_ptr(), active_ptr, bt_ptr, lblk_ptr, seq_c.data_ptr(), qpos_ptr,
+                gate_ptr, out.data_ptr(), static_cast<int>(n_q_heads), static_cast<int>(m_q),
+                static_cast<int>(d_c), static_cast<int>(high_channels), static_cast<int>(d_rope),
+                n_groups, static_cast<int>(c_bpt), static_cast<int>(k_blk),
+                static_cast<int>(num_blocks), max_logical_blocks, static_cast<int>(page_size),
+                static_cast<int>(seq_c.numel()), seq_is_i64, q_pos_is_i64, q_dtype, qpe_dtype,
+                kpe_dtype, gate_dtype, gate_mode, out_dtype, static_cast<float>(attn_scale));
+        } else {
+            dispatch_mla_dual2p5_dim<32, true>(
+                dc_pad, grid, stream, qn_c.data_ptr(), qp_c.data_ptr(),
+                cp_c.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(cs_c.data_ptr()),
+                kpe_c.data_ptr(), active_ptr, bt_ptr, lblk_ptr, seq_c.data_ptr(), qpos_ptr,
+                gate_ptr, out.data_ptr(), static_cast<int>(n_q_heads), static_cast<int>(m_q),
+                static_cast<int>(d_c), static_cast<int>(high_channels), static_cast<int>(d_rope),
+                n_groups, static_cast<int>(c_bpt), static_cast<int>(k_blk),
+                static_cast<int>(num_blocks), max_logical_blocks, static_cast<int>(page_size),
+                static_cast<int>(seq_c.numel()), seq_is_i64, q_pos_is_i64, q_dtype, qpe_dtype,
+                kpe_dtype, gate_dtype, gate_mode, out_dtype, static_cast<float>(attn_scale));
+        }
+    } else {
+        if (group_size == 16) {
+            dispatch_mla_dual2p5_dim<16, false>(
+                dc_pad, grid, stream, qn_c.data_ptr(), qp_c.data_ptr(),
+                cp_c.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(cs_c.data_ptr()),
+                kpe_c.data_ptr(), active_ptr, bt_ptr, lblk_ptr, seq_c.data_ptr(), qpos_ptr,
+                gate_ptr, out.data_ptr(), static_cast<int>(n_q_heads), static_cast<int>(m_q),
+                static_cast<int>(d_c), static_cast<int>(high_channels), static_cast<int>(d_rope),
+                n_groups, static_cast<int>(c_bpt), static_cast<int>(k_blk),
+                static_cast<int>(num_blocks), max_logical_blocks, static_cast<int>(page_size),
+                static_cast<int>(seq_c.numel()), seq_is_i64, q_pos_is_i64, q_dtype, qpe_dtype,
+                kpe_dtype, gate_dtype, gate_mode, out_dtype, static_cast<float>(attn_scale));
+        } else {
+            dispatch_mla_dual2p5_dim<32, false>(
+                dc_pad, grid, stream, qn_c.data_ptr(), qp_c.data_ptr(),
+                cp_c.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(cs_c.data_ptr()),
+                kpe_c.data_ptr(), active_ptr, bt_ptr, lblk_ptr, seq_c.data_ptr(), qpos_ptr,
+                gate_ptr, out.data_ptr(), static_cast<int>(n_q_heads), static_cast<int>(m_q),
+                static_cast<int>(d_c), static_cast<int>(high_channels), static_cast<int>(d_rope),
+                n_groups, static_cast<int>(c_bpt), static_cast<int>(k_blk),
+                static_cast<int>(num_blocks), max_logical_blocks, static_cast<int>(page_size),
+                static_cast<int>(seq_c.numel()), seq_is_i64, q_pos_is_i64, q_dtype, qpe_dtype,
+                kpe_dtype, gate_dtype, gate_mode, out_dtype, static_cast<float>(attn_scale));
+        }
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return squeezed_m ? out.squeeze(2) : out;
+}
+
 void register_sparse_kv_ops(pybind11::module_& m) {
     m.def("mate_cuda_qsa_hytopk_select", &mate_cuda_qsa_hytopk_select,
           "QSA HyTopK 4Q/1K GPU block indexer with forced sink/local blocks",
@@ -3214,6 +3949,49 @@ void register_sparse_kv_ops(pybind11::module_& m) {
           py::arg("k_pe_pool"),
           py::arg("seq_len_tensor"),
           py::arg("attn_scale"),
+          py::arg("csa2_mode") = 0,
+          py::arg("page_size") = 4,
+          py::arg("group_size") = 16,
+          py::arg("top_k_blocks") = 512,
+          py::arg("n_sink_blocks") = 4,
+          py::arg("n_local_blocks") = 32,
+          py::arg("block_table_opt") = c10::nullopt,
+          py::arg("logical_blocks_opt") = c10::nullopt,
+          py::arg("cached_block_indices_opt") = c10::nullopt,
+          py::arg("q_idx_opt") = c10::nullopt,
+          py::arg("k_pool_summary_opt") = c10::nullopt,
+          py::arg("q_pe_idx_opt") = c10::nullopt,
+          py::arg("k_pe_summary_opt") = c10::nullopt,
+          py::arg("idx_weights_opt") = c10::nullopt,
+          py::arg("idx_scale") = -1.0,
+          py::arg("relu_scores") = true,
+          py::arg("scores_buf_opt") = c10::nullopt,
+          py::arg("q_pos_opt") = c10::nullopt,
+          py::arg("attn_gate_opt") = c10::nullopt,
+          py::arg("out_opt") = c10::nullopt);
+
+    m.def("mate_cuda_mla_dual2p5_pack", &mate_cuda_mla_dual2p5_pack,
+          "RAQ-MLA / QuantMLA dual-role 2.5-bit (4b high + 2b low) offline-fusible MLA KV packer",
+          py::arg("c_kv_in"),
+          py::arg("k_pe_in"),
+          py::arg("c_pool_packed"),
+          py::arg("c_pool_scales"),
+          py::arg("k_pe_pool"),
+          py::arg("slot_mapping"),
+          py::arg("high_channels"),
+          py::arg("page_size") = 4,
+          py::arg("group_size") = 16);
+
+    m.def("mate_cuda_mla_dual2p5_decode", &mate_cuda_mla_dual2p5_decode,
+          "RAQ-MLA / QuantMLA dual-role 2.5-bit absorbed MLA decode (0 online rotation)",
+          py::arg("q_nope"),
+          py::arg("q_pe"),
+          py::arg("c_pool_packed"),
+          py::arg("c_pool_scales"),
+          py::arg("k_pe_pool"),
+          py::arg("seq_len_tensor"),
+          py::arg("attn_scale"),
+          py::arg("high_channels"),
           py::arg("csa2_mode") = 0,
           py::arg("page_size") = 4,
           py::arg("group_size") = 16,

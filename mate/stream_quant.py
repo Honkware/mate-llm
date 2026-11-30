@@ -1219,9 +1219,13 @@ class NGQ2TableEntry:
     bits: int
     trellis_depth: int
     layer_idx: int | None
+    gaterq_1b_offset: int | None = None
+    gaterq_1b_nbytes: int = 0
+    gaterq_1b_tile_len: int | None = None
+    slack_tier: str | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        d: dict[str, object] = {
             "name": self.name,
             "rows": self.rows,
             "dim": self.dim,
@@ -1235,6 +1239,15 @@ class NGQ2TableEntry:
             "trellis_depth": self.trellis_depth,
             "layer_idx": self.layer_idx,
         }
+        if self.gaterq_1b_offset is not None:
+            d["gaterq_1b_offset"] = self.gaterq_1b_offset
+            d["gaterq_1b_nbytes"] = self.gaterq_1b_nbytes
+            d["gaterq_1b_tile_len"] = (
+                self.tile_len if self.gaterq_1b_tile_len is None else self.gaterq_1b_tile_len
+            )
+        if self.slack_tier is not None:
+            d["slack_tier"] = self.slack_tier
+        return d
 
 
 class NGQ2SlabWriter:
@@ -1250,12 +1263,16 @@ class NGQ2SlabWriter:
         alignment: int = NGQ2_ALIGNMENT,
         chunk_rows: int = 32768,
         encode_device: torch.device | str | None = None,
+        emit_gaterq_1b: bool = False,
+        slack_tier_policy: object | None = None,
     ) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.trellis_depth = int(trellis_depth)
         self.alignment = int(alignment)
         self.chunk_rows = max(1, int(chunk_rows))
+        self.emit_gaterq_1b = bool(emit_gaterq_1b)
+        self.slack_tier_policy = slack_tier_policy
         self.codec = CPTCTQIRCodec(bits=2, trellis_depth=self.trellis_depth)
         if encode_device is None:
             self._encode_device = (
@@ -1371,6 +1388,36 @@ class NGQ2SlabWriter:
             self._fp.write(b"\x00" * (aligned_end - end_pos))
         aligned_nbytes = aligned_end - aligned_start
 
+        layer_idx = _extract_layer_index(name)
+        slack_tier: str | None = None
+        if self.slack_tier_policy is not None and layer_idx is not None:
+            classify_fn = getattr(self.slack_tier_policy, "classify_layer", None)
+            if callable(classify_fn):
+                placement = classify_fn(layer_idx)
+                slack_tier = str(getattr(placement, "tier", placement))
+
+        gaterq_1b_offset: int | None = None
+        gaterq_1b_nbytes = 0
+        gaterq_1b_tile_len: int | None = None
+        if self.emit_gaterq_1b:
+            from mate.engram import encode_gaterq1_rows
+
+            gaterq_1b_offset = self._fp.tell()
+            gaterq_1b_tile_len = TILE_LEN
+            for r0 in range(0, rows, self.chunk_rows):
+                r1 = min(rows, r0 + self.chunk_rows)
+                chunk = table[r0:r1].detach().to(device="cpu", dtype=torch.float32).numpy()
+                if padded_dim > dim:
+                    chunk = np.pad(chunk, ((0, 0), (0, padded_dim - dim)), mode="constant")
+                g_rows, _ = encode_gaterq1_rows(chunk, tile_len=TILE_LEN)
+                g_raw = g_rows.tobytes()
+                self._fp.write(g_raw)
+                gaterq_1b_nbytes += len(g_raw)
+            g_end = self._fp.tell()
+            g_aligned_end = _align_up(g_end, self.alignment)
+            if g_aligned_end > g_end:
+                self._fp.write(b"\x00" * (g_aligned_end - g_end))
+
         eff_bpw = (payload_bytes * 8.0) / float(max(1, rows * dim))
         entry = NGQ2TableEntry(
             name=name,
@@ -1384,7 +1431,11 @@ class NGQ2SlabWriter:
             effective_bpw=eff_bpw,
             bits=2,
             trellis_depth=self.trellis_depth,
-            layer_idx=_extract_layer_index(name),
+            layer_idx=layer_idx,
+            gaterq_1b_offset=gaterq_1b_offset,
+            gaterq_1b_nbytes=gaterq_1b_nbytes,
+            gaterq_1b_tile_len=gaterq_1b_tile_len,
+            slack_tier=slack_tier,
         )
         self.entries.append(entry)
         return entry
@@ -1494,6 +1545,63 @@ def decode_ngq2_table(
     packed = np.ascontiguousarray(raw_rows[:, ts_end:].reshape(n_sel * tiles_per_row, 64), dtype=np.uint8)
     dec = codec.decode_tiles(packed, tile_scales).reshape(n_sel, padded_dim)
     out = np.ascontiguousarray((dec * row_scales)[:, :dim], dtype=np.float32)
+    return torch.from_numpy(out)
+
+
+def decode_ngq2_gaterq1_table(
+    path: str | Path,
+    table_name: str,
+    row_indices: Sequence[int] | None = None,
+) -> torch.Tensor:
+    """Decode all or selected rows from a GateRQ 1-bit side-table inside engram.ngq2."""
+    from mate.engram import ENGRAM_FMT_GATERQ1, _decode_rows_numpy_f32, format_row_stride
+
+    p = Path(path)
+    idx = read_ngq2_index(p)
+    target = None
+    for entry in idx["tables"]:  # type: ignore[index]
+        if entry["name"] == table_name:
+            target = entry
+            break
+    if target is None:
+        raise KeyError(f"table {table_name!r} not found in {p}")
+    if target.get("gaterq_1b_offset") is None:
+        raise KeyError(f"table {table_name!r} in {p} does not contain a GateRQ 1-bit side-table")
+
+    rows = int(target["rows"])
+    dim = int(target["dim"])
+    padded_dim = int(target["padded_dim"])
+    tile_len = int(target.get("gaterq_1b_tile_len") or target["tile_len"])
+    row_stride = format_row_stride(ENGRAM_FMT_GATERQ1, padded_dim, tile_len)
+    offset = int(target["gaterq_1b_offset"])
+
+    sel = list(range(rows)) if row_indices is None else [int(r) for r in row_indices]
+    n_sel = len(sel)
+    if n_sel == 0:
+        return torch.empty((0, dim), dtype=torch.float32)
+
+    raw_rows = np.empty((n_sel, row_stride), dtype=np.uint8)
+    with p.open("rb") as f:
+        for i, r in enumerate(sel):
+            if not (0 <= r < rows):
+                raise IndexError(f"row {r} out of bounds for table {table_name!r} ({rows} rows)")
+            f.seek(offset + r * row_stride)
+            buf = f.read(row_stride)
+            if len(buf) != row_stride:
+                raise IOError(f"short read for GateRQ 1-bit row {r} in {p}")
+            raw_rows[i] = np.frombuffer(buf, dtype=np.uint8, count=row_stride)
+
+    dec = _decode_rows_numpy_f32(
+        raw_rows,
+        ENGRAM_FMT_GATERQ1,
+        padded_dim,
+        tile_len,
+        0,
+        0,
+        0,
+        None,
+    )
+    out = np.ascontiguousarray(dec[:, :dim], dtype=np.float32)
     return torch.from_numpy(out)
 
 

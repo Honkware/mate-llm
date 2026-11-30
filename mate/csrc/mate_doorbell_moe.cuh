@@ -30,16 +30,24 @@ constexpr int32_t DOORBELL_FLAG_HAS_MISSES = 1;
 constexpr int32_t DOORBELL_FLAG_TIMEOUT = 2;
 
 // 1-thread CUDA-Graph-safe GPU KICK kernel.
-// Scans topk_ids against slot_table (slot < 0 => cold), writes strictly ascending
-// unique cold expert IDs into the host-mapped pinned mailbox, issues
-// __threadfence_system(), and publishes kick_seq with system-release ordering.
+// Scans topk_ids against slot_table (slot < 0 or slot == zero_slot_id => cold),
+// writes strictly ascending unique cold expert IDs into the host-mapped pinned mailbox,
+// issues __threadfence_system(), and publishes kick_seq with system-release ordering.
 void mate_cuda_doorbell_kick(
     torch::Tensor mailbox,
     torch::Tensor topk_ids,
     torch::Tensor slot_table,
     int64_t layer_id = 0,
     int64_t expected_seq = -1,
-    bool skip_if_no_miss = false);
+    bool skip_if_no_miss = false,
+    int64_t zero_slot_id = -1);
+
+// CUDA-Graph-safe mapping from logical topk_ids to physical VRAM slab slot indices,
+// remapping cold experts (slot < 0 or zero_slot_id) to the reserved all-zero dummy slot.
+torch::Tensor mate_cuda_build_graph_slot_ids(
+    torch::Tensor topk_ids,
+    torch::Tensor slot_table,
+    int64_t zero_slot_id);
 
 // 1-thread CUDA-Graph-safe GPU WAIT kernel.
 // Polls mailbox[done_seq] using ld.acquire.sys with __nanosleep(sleep_ns) until
