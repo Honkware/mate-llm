@@ -3742,7 +3742,7 @@ torch::Tensor mate_cuda_mla_dual2p5_decode(
             scores_buf_opt,
             cached_block_indices_opt,
             c10::nullopt);
-        active_idx = std::get<0>(sel_pair).contiguous();
+        active_idx = sel_pair.at(0).contiguous();
         active_ptr = active_idx.data_ptr<int32_t>();
         k_blk = active_idx.size(-1);
     } else if (csa2_mode == 2) {
