@@ -2451,6 +2451,7 @@ def _ldlq_group_quantize_gpu(
     grad_w: torch.Tensor | None = None,
     tr_alpha: float = 0.25,
     df_viterbi: bool = False,
+    h_g: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """GPU-resident Hessian-aware LDLQ error feedback + MAX Mojo/CUDA GPU Viterbi."""
     dev = w_rot.device
@@ -2592,8 +2593,50 @@ def _ldlq_group_quantize_gpu(
         del g_work, step, w_norm, row_scale, step_n, s_norm_n, s_norm, max_step
         del finite_row, clamp_row, keep_row, scaled_step, delta
 
+    s_rr_g: torch.Tensor | None = None
     row_w: torch.Tensor | None = None
-    if h_out is not None:
+    if h_g is not None:
+        hg_t = h_g.detach().to(device=dev, dtype=torch.float32)
+        padded_out = n_blocks * tile_rows
+        if hg_t.ndim == 3:
+            n_ob, b_out, _ = hg_t.shape
+            if b_out >= tile_rows and b_out % tile_rows == 0:
+                sub_per_ob = b_out // tile_rows
+                idx_tr = torch.arange(sub_per_ob, device=dev) * tile_rows
+                offs = idx_tr[:, None] + torch.arange(tile_rows, device=dev)[None, :]
+                s_all = hg_t[:, offs[:, :, None], offs[:, None, :]].reshape(n_ob * sub_per_ob, tile_rows, tile_rows)
+                if s_all.shape[0] >= n_blocks:
+                    s_rr_g = s_all[:n_blocks].contiguous()
+                else:
+                    pad_eye = torch.eye(tile_rows, device=dev, dtype=torch.float32).unsqueeze(0).expand(n_blocks - s_all.shape[0], -1, -1)
+                    s_rr_g = torch.cat([s_all, pad_eye], dim=0).contiguous()
+            else:
+                d_all = torch.diagonal(hg_t, dim1=-2, dim2=-1).reshape(-1)
+                d_pad = torch.ones((padded_out,), device=dev, dtype=torch.float32)
+                n_cp = min(padded_out, d_all.numel())
+                d_pad[:n_cp] = d_all[:n_cp].clamp_min(1e-12)
+                row_w = d_pad.view(n_blocks, tile_rows, 1)
+        elif hg_t.ndim == 2:
+            n_cp = min(padded_out, hg_t.shape[0])
+            s_rr_g = torch.eye(tile_rows, device=dev, dtype=torch.float32).unsqueeze(0).repeat(n_blocks, 1, 1)
+            n_full = n_cp // tile_rows
+            if n_full > 0:
+                idx_b = torch.arange(n_full, device=dev) * tile_rows
+                offs = idx_b[:, None] + torch.arange(tile_rows, device=dev)[None, :]
+                s_rr_g[:n_full] = hg_t[offs[:, :, None], offs[:, None, :]]
+            rem = n_cp - n_full * tile_rows
+            if rem > 0 and n_full < n_blocks:
+                r0 = n_full * tile_rows
+                s_rr_g[n_full, :rem, :rem] = hg_t[r0:r0 + rem, r0:r0 + rem]
+        elif hg_t.ndim == 1:
+            d_pad = torch.ones((padded_out,), device=dev, dtype=torch.float32)
+            n_cp = min(padded_out, hg_t.numel())
+            d_pad[:n_cp] = hg_t[:n_cp].clamp_min(1e-12)
+            row_w = d_pad.view(n_blocks, tile_rows, 1)
+        if s_rr_g is not None:
+            s_rr_g = 0.5 * (s_rr_g + s_rr_g.transpose(1, 2))
+            row_w = torch.diagonal(s_rr_g, dim1=1, dim2=2).clamp_min(1e-12).unsqueeze(2)
+    elif h_out is not None:
         ho = h_out.detach().to(device=dev, dtype=torch.float32)
         if ho.ndim == 2 and tuple(ho.shape) == (n_blocks, tile_rows):
             row_w = ho.clamp_min(1e-12).unsqueeze(2)
@@ -2640,14 +2683,19 @@ def _ldlq_group_quantize_gpu(
                 dec.reshape(n_blocks, tile_rows, subspace_dim) / safe_s[:, None, None]
             ).reshape(n_blocks * tile_rows, subspace_dim)
             u_s = u_blk @ s_gg
-            num_3d = (block * u_s).reshape(n_blocks, tile_rows, subspace_dim)
-            den_3d = (u_blk * u_s).reshape(n_blocks, tile_rows, subspace_dim)
-            if row_w is not None:
-                num = (row_w * num_3d).sum(dim=(1, 2))
-                den = (row_w * den_3d).sum(dim=(1, 2))
+            if s_rr_g is not None:
+                su_3d = torch.bmm(s_rr_g, u_s.reshape(n_blocks, tile_rows, subspace_dim))
+                num = (block.reshape(n_blocks, tile_rows, subspace_dim) * su_3d).sum(dim=(1, 2))
+                den = (u_blk.reshape(n_blocks, tile_rows, subspace_dim) * su_3d).sum(dim=(1, 2))
             else:
-                num = num_3d.sum(dim=(1, 2))
-                den = den_3d.sum(dim=(1, 2))
+                num_3d = (block * u_s).reshape(n_blocks, tile_rows, subspace_dim)
+                den_3d = (u_blk * u_s).reshape(n_blocks, tile_rows, subspace_dim)
+                if row_w is not None:
+                    num = (row_w * num_3d).sum(dim=(1, 2))
+                    den = (row_w * den_3d).sum(dim=(1, 2))
+                else:
+                    num = num_3d.sum(dim=(1, 2))
+                    den = den_3d.sum(dim=(1, 2))
             valid = (s_cand.abs() > 1e-12) & (den > 1e-12) & torch.isfinite(num) & torch.isfinite(den)
             s_opt = torch.where(valid, num / den.clamp_min(1e-12), s_cand)
             s_ref = torch.where((s_opt > 0.0) & torch.isfinite(s_opt), s_opt, s_cand)
@@ -2658,8 +2706,12 @@ def _ldlq_group_quantize_gpu(
                 return s_ref, dec_ref, None
             err = block - dec_ref
             es = err @ s_gg
-            loss_3d = (err * es).reshape(n_blocks, tile_rows, subspace_dim)
-            loss = (row_w * loss_3d).sum(dim=(1, 2)) if row_w is not None else loss_3d.sum(dim=(1, 2))
+            if s_rr_g is not None:
+                ses_3d = torch.bmm(s_rr_g, es.reshape(n_blocks, tile_rows, subspace_dim))
+                loss = (err.reshape(n_blocks, tile_rows, subspace_dim) * ses_3d).sum(dim=(1, 2))
+            else:
+                loss_3d = (err * es).reshape(n_blocks, tile_rows, subspace_dim)
+                loss = (row_w * loss_3d).sum(dim=(1, 2)) if row_w is not None else loss_3d.sum(dim=(1, 2))
             return s_ref, dec_ref, loss
 
         def _encode_tiles_group(t_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -2874,7 +2926,6 @@ def quantize_matrix(
     use_cpu_only_hess_metric = (
         bool(curvetq_start)
         or bool(xor_trellis_2b)
-        or (h_g is not None)
         or (
             (hessian is not None)
             and (bool(schur_replay) or (bool(curvature_weight) and not cuda_ext.is_available()))
@@ -2892,6 +2943,15 @@ def quantize_matrix(
             h_out_t = (
                 torch.from_numpy(h_out_np).to(device=dev, dtype=torch.float32)
                 if h_out_np is not None
+                else None
+            )
+            h_g_t = (
+                (
+                    h_g.detach().to(device=dev, dtype=torch.float32)
+                    if isinstance(h_g, torch.Tensor)
+                    else torch.as_tensor(h_g, device=dev, dtype=torch.float32)
+                )
+                if h_g is not None
                 else None
             )
 
@@ -2968,8 +3028,9 @@ def quantize_matrix(
                     grad_w=g_rot_t,
                     tr_alpha=tr_alpha,
                     df_viterbi=bool(df_viterbi),
+                    h_g=h_g_t,
                 )
-                del h_rot_t, w_rot_t, dx_rot_t, g_rot_t
+                del h_rot_t, w_rot_t, dx_rot_t, g_rot_t, h_g_t
                 packed_cpu = packed_t.reshape(-1).cpu()
                 scales_cpu = scales_t.cpu()
                 del packed_t, scales_t
