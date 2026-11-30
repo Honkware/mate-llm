@@ -1056,6 +1056,17 @@ def fold_vo_head_hadamard(
             if v_norm is not None and isinstance(getattr(v_norm, "weight", None), torch.Tensor):
                 layers_skipped_other += 1
                 continue
+            # Skip gated-attention layers (e.g. Qwen3.5/Qwen3.8) where q_proj emits
+            # [Q, gate] (out_features == 2 * o_proj.in_features) and elementwise
+            # sigmoid(gate) sits between V-attention and o_proj (breaks R2 invariance).
+            q_proj = getattr(attn, "q_proj", None)
+            if (
+                (isinstance(q_proj, nn.Linear) and q_proj.out_features == 2 * o_proj.in_features)
+                or bool(getattr(attn, "attn_output_gate", False))
+                or bool(getattr(cfg, "attn_output_gate", False))
+            ):
+                layers_skipped_other += 1
+                continue
 
             v_proj = attn.v_proj
             assert isinstance(v_proj, nn.Linear)
