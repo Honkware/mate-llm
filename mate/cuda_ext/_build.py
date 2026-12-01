@@ -249,7 +249,7 @@ def _cuda_build_fingerprint(cuda_flags: list[str] | None = None) -> dict[str, st
         p = csrc_dir / fname
         if p.is_file():
             src_hasher.update(fname.encode("ascii"))
-            src_hasher.update(p.read_bytes())
+            src_hasher.update(p.read_bytes().replace(b"\r\n", b"\n"))
     flags_str = " ".join(flags)
     src_hasher.update(flags_str.encode("ascii"))
     flags_hash = hashlib.sha256(flags_str.encode("ascii")).hexdigest()[:8]
