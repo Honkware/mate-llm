@@ -86,7 +86,7 @@ print(tok.decode(out[0], skip_special_tokens=True))
 
 ## Pre-Quantized Checkpoints
 
-Ready-to-run `.mate.safetensors` checkpoints are published on Hugging Face under [huggingface.co/Honkware](https://huggingface.co/Honkware):
+Ready-to-run `.mate.safetensors` checkpoints are published in the [Honkware MATE collection on Hugging Face](https://huggingface.co/collections/Honkware/mate-6b0e3271d4aca4338ff84c57):
 
 | Model Family | Variants | Architecture |
 |---|---|---|
