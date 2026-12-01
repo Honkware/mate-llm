@@ -738,6 +738,7 @@ def _forward_step(model: Any, input_ids: torch.Tensor, kv_cache: Any) -> Any:
 
 _CHAT_STOP_SPECIAL_TOKENS: tuple[str, ...] = (
     "<|im_end|>",
+    "<|im_start|>",
     "<|eot_id|>",
     "<end_of_turn>",
     "<|turn|>",
