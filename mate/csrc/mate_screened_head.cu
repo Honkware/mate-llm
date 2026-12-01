@@ -9,6 +9,7 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
 
 #include <cmath>
 #include <cstdint>
@@ -2194,6 +2195,1028 @@ std::vector<torch::Tensor> mate_cuda_screened_head_topk_i8(
     return {top_vals, top_idxs, cand_counts};
 }
 
+// ---------------------------------------------------------------------------
+// S3: Bit-Exact Two-Stage Cauchy-Schwarz Screened BF16 LM-Head Kernels
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ float2 sh_bf16x2_to_f2(uint32_t u) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u));
+#else
+    const __nv_bfloat16* p = reinterpret_cast<const __nv_bfloat16*>(&u);
+    return make_float2(__bfloat162float(p[0]), __bfloat162float(p[1]));
+#endif
+}
+
+__device__ __forceinline__ float sh_ldg_bias_opt(
+    const void* __restrict__ ptr, int64_t idx, int bias_dtype) {
+    if (bias_dtype == 1) {
+        return __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(ptr)[idx]);
+    }
+    if (bias_dtype == 2) {
+        return __half2float(reinterpret_cast<const __half*>(ptr)[idx]);
+    }
+    if (bias_dtype == 3) {
+        return reinterpret_cast<const float*>(ptr)[idx];
+    }
+    return 0.0f;
+}
+
+__device__ __forceinline__ float sh_q2_dot_bf16x8(uint32_t q16, uint4 xv) {
+    float acc = 0.0f;
+    const float2 x0 = sh_bf16x2_to_f2(xv.x);
+    acc = fmaf(fmaf(static_cast<float>(q16 & 3u), 2.0f, -3.0f), x0.x, acc);
+    acc = fmaf(fmaf(static_cast<float>((q16 >> 2) & 3u), 2.0f, -3.0f), x0.y, acc);
+    const float2 x1 = sh_bf16x2_to_f2(xv.y);
+    acc = fmaf(fmaf(static_cast<float>((q16 >> 4) & 3u), 2.0f, -3.0f), x1.x, acc);
+    acc = fmaf(fmaf(static_cast<float>((q16 >> 6) & 3u), 2.0f, -3.0f), x1.y, acc);
+    const float2 x2 = sh_bf16x2_to_f2(xv.z);
+    acc = fmaf(fmaf(static_cast<float>((q16 >> 8) & 3u), 2.0f, -3.0f), x2.x, acc);
+    acc = fmaf(fmaf(static_cast<float>((q16 >> 10) & 3u), 2.0f, -3.0f), x2.y, acc);
+    const float2 x3 = sh_bf16x2_to_f2(xv.w);
+    acc = fmaf(fmaf(static_cast<float>((q16 >> 12) & 3u), 2.0f, -3.0f), x3.x, acc);
+    acc = fmaf(fmaf(static_cast<float>((q16 >> 14) & 3u), 2.0f, -3.0f), x3.y, acc);
+    return acc;
+}
+
+__device__ __forceinline__ float sh_eval_exact_bf16_row(
+    int row_id,
+    const __nv_bfloat16* __restrict__ x_row,
+    const __nv_bfloat16* __restrict__ w_bf16,
+    const void* __restrict__ bias_ptr,
+    int bias_dtype,
+    int hidden_k,
+    int lane) {
+    const __nv_bfloat16* w_row = w_bf16 + static_cast<int64_t>(row_id) * hidden_k;
+    const uint4* x_u4 = reinterpret_cast<const uint4*>(x_row);
+    const uint4* w_u4 = reinterpret_cast<const uint4*>(w_row);
+    const int n_vec8 = hidden_k >> 3;
+    float acc = 0.0f;
+    for (int v = lane; v < n_vec8; v += 32) {
+        const uint4 xv = sh_ldg_act_u4(x_u4 + v);
+        const uint4 wv = sh_ldg_weight_na_u4(w_u4 + v);
+        const float2 x0 = sh_bf16x2_to_f2(xv.x);
+        const float2 w0 = sh_bf16x2_to_f2(wv.x);
+        acc = fmaf(x0.x, w0.x, acc);
+        acc = fmaf(x0.y, w0.y, acc);
+        const float2 x1 = sh_bf16x2_to_f2(xv.y);
+        const float2 w1 = sh_bf16x2_to_f2(wv.y);
+        acc = fmaf(x1.x, w1.x, acc);
+        acc = fmaf(x1.y, w1.y, acc);
+        const float2 x2 = sh_bf16x2_to_f2(xv.z);
+        const float2 w2 = sh_bf16x2_to_f2(wv.z);
+        acc = fmaf(x2.x, w2.x, acc);
+        acc = fmaf(x2.y, w2.y, acc);
+        const float2 x3 = sh_bf16x2_to_f2(xv.w);
+        const float2 w3 = sh_bf16x2_to_f2(wv.w);
+        acc = fmaf(x3.x, w3.x, acc);
+        acc = fmaf(x3.y, w3.y, acc);
+    }
+    acc = sh_warp_reduce_sum_f32(acc);
+    if (lane == 0 && bias_dtype != 0) {
+        acc += sh_ldg_bias_opt(bias_ptr, row_id, bias_dtype);
+    }
+    return acc;
+}
+
+__global__ void __launch_bounds__(SCREEN_THREADS, 4)
+screened_bf16_x_norm_init_kernel(
+    const __nv_bfloat16* __restrict__ x_bf16,
+    float* __restrict__ x_norms_out,
+    int32_t* __restrict__ cand_counts_out,
+    int batch_m,
+    int hidden_k) {
+    __shared__ float sh_wsum[SCREEN_WARPS];
+    const int m_idx = static_cast<int>(blockIdx.x);
+    if (m_idx >= batch_m) {
+        return;
+    }
+    const int tid = static_cast<int>(threadIdx.x);
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+
+    const __nv_bfloat16* x_row = x_bf16 + static_cast<int64_t>(m_idx) * hidden_k;
+    const uint4* x_u4 = reinterpret_cast<const uint4*>(x_row);
+    const int n_vec8 = hidden_k >> 3;
+    float sum_sq = 0.0f;
+    for (int v = tid; v < n_vec8; v += SCREEN_THREADS) {
+        const uint4 xv = sh_ldg_act_u4(x_u4 + v);
+        const float2 x0 = sh_bf16x2_to_f2(xv.x);
+        sum_sq = fmaf(x0.x, x0.x, sum_sq);
+        sum_sq = fmaf(x0.y, x0.y, sum_sq);
+        const float2 x1 = sh_bf16x2_to_f2(xv.y);
+        sum_sq = fmaf(x1.x, x1.x, sum_sq);
+        sum_sq = fmaf(x1.y, x1.y, sum_sq);
+        const float2 x2 = sh_bf16x2_to_f2(xv.z);
+        sum_sq = fmaf(x2.x, x2.x, sum_sq);
+        sum_sq = fmaf(x2.y, x2.y, sum_sq);
+        const float2 x3 = sh_bf16x2_to_f2(xv.w);
+        sum_sq = fmaf(x3.x, x3.x, sum_sq);
+        sum_sq = fmaf(x3.y, x3.y, sum_sq);
+    }
+    sum_sq = sh_warp_reduce_sum_f32(sum_sq);
+    if (lane == 0) {
+        sh_wsum[w] = sum_sq;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float total = sh_wsum[0] + sh_wsum[1] + sh_wsum[2] + sh_wsum[3];
+        x_norms_out[m_idx] = sqrtf(fmaxf(total, 0.0f));
+        cand_counts_out[m_idx] = 0;
+    }
+}
+
+template <int GROUP_SIZE>
+__global__ void __launch_bounds__(SCREEN_THREADS, 4)
+screened_bf16_stage1_coarse_kernel(
+    const __nv_bfloat16* __restrict__ x_bf16,
+    const float* __restrict__ x_norms,
+    const uint8_t* __restrict__ q2_packed,
+    const void* __restrict__ q2_scales,
+    const float* __restrict__ res_l2_norms,
+    const void* __restrict__ bias_ptr,
+    float* __restrict__ row_ub,
+    float* __restrict__ cta_top_c_vals,
+    int32_t* __restrict__ cta_top_c_idxs,
+    float* __restrict__ cta_top_lb_vals,
+    int batch_m,
+    int vocab_size,
+    int hidden_k,
+    bool scales_fp16,
+    int bias_dtype,
+    int k_eff) {
+    static_assert(GROUP_SIZE == 32 || GROUP_SIZE == 64 || GROUP_SIZE == 128,
+                  "GROUP_SIZE must be 32, 64, or 128");
+    constexpr int LANES_PER_GRP = GROUP_SIZE / 16;
+    constexpr int GROUPS_PER_STEP = 32 / LANES_PER_GRP;
+    constexpr int U32_PER_GROUP = GROUP_SIZE / 16;
+
+    __shared__ float sh_top_c_val[SCREEN_MAX_K];
+    __shared__ int32_t sh_top_c_idx[SCREEN_MAX_K];
+    __shared__ float sh_top_lb_val[SCREEN_MAX_K];
+    __shared__ float sh_cand_c_val[SCREEN_WARPS];
+    __shared__ int32_t sh_cand_c_idx[SCREEN_WARPS];
+    __shared__ float sh_cand_lb_val[SCREEN_WARPS];
+    __shared__ float sh_min_c_val;
+    __shared__ int32_t sh_min_c_idx;
+    __shared__ int sh_min_c_pos;
+    __shared__ float sh_min_lb_val;
+    __shared__ int sh_min_lb_pos;
+
+    const int m_idx = static_cast<int>(blockIdx.y);
+    if (m_idx >= batch_m) {
+        return;
+    }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+    const int cta_id = static_cast<int>(blockIdx.x);
+    const int num_ctas = static_cast<int>(gridDim.x);
+
+    const bool top1_only = (k_eff <= 1);
+    if (!top1_only) {
+        if (tid < SCREEN_MAX_K) {
+            sh_top_c_val[tid] = -1e30f;
+            sh_top_c_idx[tid] = -1;
+            sh_top_lb_val[tid] = -1e30f;
+        }
+        if (tid == 0) {
+            sh_min_c_val = -1e30f;
+            sh_min_c_idx = -1;
+            sh_min_c_pos = 0;
+            sh_min_lb_val = -1e30f;
+            sh_min_lb_pos = 0;
+        }
+        __syncthreads();
+    }
+
+    const __nv_bfloat16* x_row = x_bf16 + static_cast<int64_t>(m_idx) * hidden_k;
+    const uint4* x_u4 = reinterpret_cast<const uint4*>(x_row);
+    const float x_norm = x_norms[m_idx];
+    const int n_groups = hidden_k / GROUP_SIZE;
+    const int64_t row_u32_stride = static_cast<int64_t>(hidden_k) >> 4;
+    const uint32_t* q2_u32 = reinterpret_cast<const uint32_t*>(q2_packed);
+    float* row_ub_m = row_ub + static_cast<int64_t>(m_idx) * vocab_size;
+
+    const int grp_in_warp = lane / LANES_PER_GRP;
+    const int seg = lane & (LANES_PER_GRP - 1);
+
+    float best_c_val = -1e30f;
+    int32_t best_c_idx = -1;
+    float best_lb_val = -1e30f;
+
+    const int total_warps = num_ctas * SCREEN_WARPS;
+    for (int r_base = cta_id * SCREEN_WARPS; r_base < vocab_size; r_base += total_warps) {
+        const int r = r_base + w;
+        const bool r_valid = (r < vocab_size);
+
+        float s_coarse = 0.0f;
+        if (r_valid) {
+            const uint32_t* q_row = q2_u32 + static_cast<int64_t>(r) * row_u32_stride;
+            const int64_t rg_base = static_cast<int64_t>(r) * n_groups;
+
+            for (int g_base = 0; g_base < n_groups; g_base += GROUPS_PER_STEP) {
+                const int g = g_base + grp_in_warp;
+                float gdot = 0.0f;
+                if (g < n_groups) {
+                    const uint32_t q32 = sh_ldg_weight_na_u32(
+                        q_row + static_cast<int64_t>(g) * U32_PER_GROUP + seg);
+                    const int vec_off = (g * GROUP_SIZE + seg * 16) >> 3;
+                    const uint4 xv0 = sh_ldg_act_u4(x_u4 + vec_off);
+                    const uint4 xv1 = sh_ldg_act_u4(x_u4 + vec_off + 1);
+                    gdot = sh_q2_dot_bf16x8(q32 & 0xFFFFu, xv0) +
+                           sh_q2_dot_bf16x8(q32 >> 16, xv1);
+                }
+
+                #pragma unroll
+                for (int off = LANES_PER_GRP >> 1; off >= 1; off >>= 1) {
+                    gdot += __shfl_down_sync(0xFFFFFFFFu, gdot, off);
+                }
+
+                if (seg == 0 && g < n_groups) {
+                    const float sc = sh_ldg_scale_opt(q2_scales, rg_base + g, scales_fp16);
+                    s_coarse = fmaf(gdot, sc, s_coarse);
+                }
+            }
+
+            s_coarse = sh_warp_reduce_sum_f32(s_coarse);
+        }
+
+        float ub = -1e30f;
+        float lb = -1e30f;
+        if (r_valid && lane == 0) {
+            if (bias_dtype != 0) {
+                s_coarse += sh_ldg_bias_opt(bias_ptr, r, bias_dtype);
+            }
+            const float rad = x_norm * res_l2_norms[r];
+            const float rad_safe = rad * (1.0f + 1e-5f) + 1e-4f * (fabsf(s_coarse) + 1.0f);
+            ub = s_coarse + rad_safe;
+            lb = s_coarse - rad_safe;
+            row_ub_m[r] = ub;
+            if (top1_only) {
+                if (sh_cand_better(s_coarse, r, best_c_val, best_c_idx)) {
+                    best_c_val = s_coarse;
+                    best_c_idx = r;
+                }
+                if (lb > best_lb_val) {
+                    best_lb_val = lb;
+                }
+            }
+        }
+
+        if (!top1_only) {
+            int beat = 0;
+            if (lane == 0) {
+                sh_cand_c_val[w] = r_valid ? s_coarse : -1e30f;
+                sh_cand_c_idx[w] = r_valid ? r : -1;
+                sh_cand_lb_val[w] = r_valid ? lb : -1e30f;
+                if (r_valid && (sh_cand_better(s_coarse, r, sh_min_c_val, sh_min_c_idx) ||
+                                lb > sh_min_lb_val)) {
+                    beat = 1;
+                }
+            }
+            if (__syncthreads_or(beat)) {
+                if (tid == 0) {
+                    for (int c = 0; c < SCREEN_WARPS; ++c) {
+                        const float cv = sh_cand_c_val[c];
+                        const int32_t ci = sh_cand_c_idx[c];
+                        if (ci >= 0 && sh_cand_better(cv, ci, sh_min_c_val, sh_min_c_idx)) {
+                            sh_top_c_val[sh_min_c_pos] = cv;
+                            sh_top_c_idx[sh_min_c_pos] = ci;
+                            int worst = 0;
+                            float wv = sh_top_c_val[0];
+                            int32_t wi = sh_top_c_idx[0];
+                            for (int j = 1; j < k_eff; ++j) {
+                                if (sh_cand_better(wv, wi, sh_top_c_val[j], sh_top_c_idx[j])) {
+                                    worst = j;
+                                    wv = sh_top_c_val[j];
+                                    wi = sh_top_c_idx[j];
+                                }
+                            }
+                            sh_min_c_pos = worst;
+                            sh_min_c_val = wv;
+                            sh_min_c_idx = wi;
+                        }
+                        const float lv = sh_cand_lb_val[c];
+                        if (ci >= 0 && lv > sh_min_lb_val) {
+                            sh_top_lb_val[sh_min_lb_pos] = lv;
+                            int worst = 0;
+                            float wv = sh_top_lb_val[0];
+                            for (int j = 1; j < k_eff; ++j) {
+                                if (sh_top_lb_val[j] < wv) {
+                                    worst = j;
+                                    wv = sh_top_lb_val[j];
+                                }
+                            }
+                            sh_min_lb_pos = worst;
+                            sh_min_lb_val = wv;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    if (top1_only) {
+        if (lane == 0) {
+            sh_cand_c_val[w] = best_c_val;
+            sh_cand_c_idx[w] = best_c_idx;
+            sh_cand_lb_val[w] = best_lb_val;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float bv = sh_cand_c_val[0];
+            int32_t bi = sh_cand_c_idx[0];
+            float blb = sh_cand_lb_val[0];
+            for (int i = 1; i < SCREEN_WARPS; ++i) {
+                if (sh_cand_better(sh_cand_c_val[i], sh_cand_c_idx[i], bv, bi)) {
+                    bv = sh_cand_c_val[i];
+                    bi = sh_cand_c_idx[i];
+                }
+                if (sh_cand_lb_val[i] > blb) {
+                    blb = sh_cand_lb_val[i];
+                }
+            }
+            const int64_t out_off = static_cast<int64_t>(m_idx) * num_ctas + cta_id;
+            cta_top_c_vals[out_off] = bv;
+            cta_top_c_idxs[out_off] = bi;
+            cta_top_lb_vals[out_off] = blb;
+        }
+    } else {
+        if (tid == 0) {
+            for (int i = 1; i < k_eff; ++i) {
+                const float kv = sh_top_c_val[i];
+                const int32_t ki = sh_top_c_idx[i];
+                int j = i - 1;
+                while (j >= 0 && sh_cand_better(kv, ki, sh_top_c_val[j], sh_top_c_idx[j])) {
+                    sh_top_c_val[j + 1] = sh_top_c_val[j];
+                    sh_top_c_idx[j + 1] = sh_top_c_idx[j];
+                    --j;
+                }
+                sh_top_c_val[j + 1] = kv;
+                sh_top_c_idx[j + 1] = ki;
+
+                const float lv = sh_top_lb_val[i];
+                int jl = i - 1;
+                while (jl >= 0 && lv > sh_top_lb_val[jl]) {
+                    sh_top_lb_val[jl + 1] = sh_top_lb_val[jl];
+                    --jl;
+                }
+                sh_top_lb_val[jl + 1] = lv;
+            }
+            const int64_t base_off =
+                (static_cast<int64_t>(m_idx) * num_ctas + cta_id) * k_eff;
+            for (int i = 0; i < k_eff; ++i) {
+                cta_top_c_vals[base_off + i] = sh_top_c_val[i];
+                cta_top_c_idxs[base_off + i] = sh_top_c_idx[i];
+                cta_top_lb_vals[base_off + i] = sh_top_lb_val[i];
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(SCREEN_THREADS, 4)
+screened_bf16_seed_threshold_kernel(
+    const __nv_bfloat16* __restrict__ x_bf16,
+    const __nv_bfloat16* __restrict__ w_bf16,
+    const void* __restrict__ bias_ptr,
+    const float* __restrict__ cta_top_c_vals,
+    const int32_t* __restrict__ cta_top_c_idxs,
+    const float* __restrict__ cta_top_lb_vals,
+    float* __restrict__ thresh_out,
+    int32_t* __restrict__ seed_row0_out,
+    int batch_m,
+    int vocab_size,
+    int hidden_k,
+    int bias_dtype,
+    int num_ctas,
+    int k_eff) {
+    __shared__ float sh_wval[SCREEN_WARPS];
+    __shared__ int32_t sh_widx[SCREEN_WARPS];
+    __shared__ int32_t sh_wsrc[SCREEN_WARPS];
+    __shared__ int32_t sh_seed_idx[SCREEN_MAX_K];
+    __shared__ float sh_seed_exact[SCREEN_MAX_K];
+    __shared__ float sh_kth_lb;
+    __shared__ int32_t sh_win_cta;
+
+    const int m_idx = static_cast<int>(blockIdx.x);
+    if (m_idx >= batch_m) {
+        return;
+    }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+
+    if (tid < SCREEN_MAX_K) {
+        sh_seed_idx[tid] = -1;
+        sh_seed_exact[tid] = -1e30f;
+    }
+    __syncthreads();
+
+    const int64_t cta_base = (static_cast<int64_t>(m_idx) * num_ctas + tid) * k_eff;
+
+    // 1. K-way exact merge across Stage-1 CTAs for top-K distinct coarse seed rows.
+    int ptr_c = 0;
+    float cur_cv = -1e30f;
+    int32_t cur_ci = -1;
+    if (tid < num_ctas && k_eff > 0) {
+        cur_cv = cta_top_c_vals[cta_base];
+        cur_ci = cta_top_c_idxs[cta_base];
+    }
+    for (int k = 0; k < k_eff; ++k) {
+        float bv = cur_cv;
+        int32_t bi = cur_ci;
+        int32_t bs = tid;
+        #pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
+            const int32_t oi = __shfl_down_sync(0xFFFFFFFFu, bi, off);
+            const int32_t os = __shfl_down_sync(0xFFFFFFFFu, bs, off);
+            if (sh_cand_better(ov, oi, bv, bi)) {
+                bv = ov;
+                bi = oi;
+                bs = os;
+            }
+        }
+        if (lane == 0) {
+            sh_wval[w] = bv;
+            sh_widx[w] = bi;
+            sh_wsrc[w] = bs;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float gv = sh_wval[0];
+            int32_t gi = sh_widx[0];
+            int32_t gs = sh_wsrc[0];
+            for (int i = 1; i < SCREEN_WARPS; ++i) {
+                if (sh_cand_better(sh_wval[i], sh_widx[i], gv, gi)) {
+                    gv = sh_wval[i];
+                    gi = sh_widx[i];
+                    gs = sh_wsrc[i];
+                }
+            }
+            sh_seed_idx[k] = gi;
+            sh_win_cta = (gi >= 0) ? gs : -1;
+        }
+        __syncthreads();
+        if (tid == sh_win_cta) {
+            ++ptr_c;
+            if (ptr_c < k_eff) {
+                cur_cv = cta_top_c_vals[cta_base + ptr_c];
+                cur_ci = cta_top_c_idxs[cta_base + ptr_c];
+            } else {
+                cur_cv = -1e30f;
+                cur_ci = -1;
+            }
+        }
+    }
+
+    // 2. K-way exact merge across Stage-1 CTAs for exact global K-th largest LB.
+    int ptr_lb = 0;
+    float cur_lb = (tid < num_ctas && k_eff > 0) ? cta_top_lb_vals[cta_base] : -1e30f;
+    for (int k = 0; k < k_eff; ++k) {
+        float bv = cur_lb;
+        int32_t bs = tid;
+        #pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
+            const int32_t os = __shfl_down_sync(0xFFFFFFFFu, bs, off);
+            if (ov > bv) {
+                bv = ov;
+                bs = os;
+            }
+        }
+        if (lane == 0) {
+            sh_wval[w] = bv;
+            sh_wsrc[w] = bs;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float gv = sh_wval[0];
+            int32_t gs = sh_wsrc[0];
+            for (int i = 1; i < SCREEN_WARPS; ++i) {
+                if (sh_wval[i] > gv) {
+                    gv = sh_wval[i];
+                    gs = sh_wsrc[i];
+                }
+            }
+            if (k == k_eff - 1) {
+                sh_kth_lb = gv;
+            }
+            sh_win_cta = gs;
+        }
+        __syncthreads();
+        if (tid == sh_win_cta) {
+            ++ptr_lb;
+            cur_lb = (ptr_lb < k_eff) ? cta_top_lb_vals[cta_base + ptr_lb] : -1e30f;
+        }
+    }
+
+    // 3. Evaluate exact BF16 dot product on the K seed rows (4 warps in parallel).
+    const __nv_bfloat16* x_row = x_bf16 + static_cast<int64_t>(m_idx) * hidden_k;
+    for (int j = w; j < k_eff; j += SCREEN_WARPS) {
+        const int row_id = sh_seed_idx[j];
+        if (row_id >= 0 && row_id < vocab_size) {
+            const float sc = sh_eval_exact_bf16_row(
+                row_id, x_row, w_bf16, bias_ptr, bias_dtype, hidden_k, lane);
+            if (lane == 0) {
+                sh_seed_exact[j] = sc;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float t_exact = 1e30f;
+        int valid_cnt = 0;
+        for (int j = 0; j < k_eff; ++j) {
+            if (sh_seed_idx[j] >= 0) {
+                if (sh_seed_exact[j] < t_exact) {
+                    t_exact = sh_seed_exact[j];
+                }
+                ++valid_cnt;
+            }
+        }
+        if (valid_cnt < k_eff) {
+            t_exact = -1e30f;
+        }
+        thresh_out[m_idx] = fmaxf(sh_kth_lb, t_exact);
+        seed_row0_out[m_idx] = (sh_seed_idx[0] >= 0) ? sh_seed_idx[0] : 0;
+    }
+}
+
+__global__ void __launch_bounds__(SCREEN_THREADS, 4)
+screened_bf16_stage2_refine_kernel(
+    const __nv_bfloat16* __restrict__ x_bf16,
+    const __nv_bfloat16* __restrict__ w_bf16,
+    const void* __restrict__ bias_ptr,
+    const int32_t* __restrict__ cand_rows,
+    const int32_t* __restrict__ cand_counts,
+    float* __restrict__ stage2_vals,
+    int32_t* __restrict__ stage2_idxs,
+    int batch_m,
+    int vocab_size,
+    int hidden_k,
+    int bias_dtype,
+    int k_eff,
+    float softcap) {
+    __shared__ float sh_top_val[SCREEN_MAX_K];
+    __shared__ int32_t sh_top_idx[SCREEN_MAX_K];
+    __shared__ float sh_cand_val[SCREEN_WARPS];
+    __shared__ int32_t sh_cand_idx[SCREEN_WARPS];
+    __shared__ float sh_min_val;
+    __shared__ int32_t sh_min_idx;
+    __shared__ int sh_min_pos;
+
+    const int m_idx = static_cast<int>(blockIdx.y);
+    if (m_idx >= batch_m) {
+        return;
+    }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+    const int cta_id = static_cast<int>(blockIdx.x);
+    const int num_ctas = static_cast<int>(gridDim.x);
+
+    const bool top1_only = (k_eff <= 1);
+    if (!top1_only) {
+        if (tid < SCREEN_MAX_K) {
+            sh_top_val[tid] = -1e30f;
+            sh_top_idx[tid] = -1;
+        }
+        if (tid == 0) {
+            sh_min_val = -1e30f;
+            sh_min_idx = -1;
+            sh_min_pos = 0;
+        }
+        __syncthreads();
+    }
+
+    const int n_cands = cand_counts[m_idx];
+    const int32_t* cand_m = cand_rows + static_cast<int64_t>(m_idx) * vocab_size;
+    const __nv_bfloat16* x_row = x_bf16 + static_cast<int64_t>(m_idx) * hidden_k;
+
+    float best_val = -1e30f;
+    int32_t best_idx = -1;
+
+    const int total_warps = num_ctas * SCREEN_WARPS;
+    for (int idx_base = cta_id * SCREEN_WARPS; idx_base < n_cands; idx_base += total_warps) {
+        const int idx = idx_base + w;
+        const bool valid = (idx < n_cands);
+        int32_t row_id = -1;
+        float score = -1e30f;
+
+        if (valid) {
+            row_id = cand_m[idx];
+            if (row_id >= 0 && row_id < vocab_size) {
+                score = sh_eval_exact_bf16_row(
+                    row_id, x_row, w_bf16, bias_ptr, bias_dtype, hidden_k, lane);
+                score = sh_apply_softcap(score, softcap);
+            } else {
+                row_id = -1;
+            }
+        }
+
+        if (top1_only) {
+            if (lane == 0 && row_id >= 0 && sh_cand_better(score, row_id, best_val, best_idx)) {
+                best_val = score;
+                best_idx = row_id;
+            }
+        } else {
+            int beat = 0;
+            if (lane == 0) {
+                sh_cand_val[w] = (row_id >= 0) ? score : -1e30f;
+                sh_cand_idx[w] = row_id;
+                if (row_id >= 0 && sh_cand_better(score, row_id, sh_min_val, sh_min_idx)) {
+                    beat = 1;
+                }
+            }
+            if (__syncthreads_or(beat)) {
+                if (tid == 0) {
+                    for (int c = 0; c < SCREEN_WARPS; ++c) {
+                        const float cv = sh_cand_val[c];
+                        const int32_t ci = sh_cand_idx[c];
+                        if (ci >= 0 && sh_cand_better(cv, ci, sh_min_val, sh_min_idx)) {
+                            sh_top_val[sh_min_pos] = cv;
+                            sh_top_idx[sh_min_pos] = ci;
+                            int worst = 0;
+                            float wv = sh_top_val[0];
+                            int32_t wi = sh_top_idx[0];
+                            for (int j = 1; j < k_eff; ++j) {
+                                if (sh_cand_better(wv, wi, sh_top_val[j], sh_top_idx[j])) {
+                                    worst = j;
+                                    wv = sh_top_val[j];
+                                    wi = sh_top_idx[j];
+                                }
+                            }
+                            sh_min_pos = worst;
+                            sh_min_val = wv;
+                            sh_min_idx = wi;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    if (top1_only) {
+        if (lane == 0) {
+            sh_cand_val[w] = best_val;
+            sh_cand_idx[w] = best_idx;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float bv = sh_cand_val[0];
+            int32_t bi = sh_cand_idx[0];
+            for (int i = 1; i < SCREEN_WARPS; ++i) {
+                if (sh_cand_better(sh_cand_val[i], sh_cand_idx[i], bv, bi)) {
+                    bv = sh_cand_val[i];
+                    bi = sh_cand_idx[i];
+                }
+            }
+            const int64_t out_off = static_cast<int64_t>(m_idx) * num_ctas + cta_id;
+            stage2_vals[out_off] = bv;
+            stage2_idxs[out_off] = bi;
+        }
+    } else {
+        if (tid == 0) {
+            for (int i = 1; i < k_eff; ++i) {
+                const float kv = sh_top_val[i];
+                const int32_t ki = sh_top_idx[i];
+                int j = i - 1;
+                while (j >= 0 && sh_cand_better(kv, ki, sh_top_val[j], sh_top_idx[j])) {
+                    sh_top_val[j + 1] = sh_top_val[j];
+                    sh_top_idx[j + 1] = sh_top_idx[j];
+                    --j;
+                }
+                sh_top_val[j + 1] = kv;
+                sh_top_idx[j + 1] = ki;
+            }
+            const int64_t base_off =
+                (static_cast<int64_t>(m_idx) * num_ctas + cta_id) * k_eff;
+            for (int i = 0; i < k_eff; ++i) {
+                stage2_vals[base_off + i] = sh_top_val[i];
+                stage2_idxs[base_off + i] = sh_top_idx[i];
+            }
+        }
+    }
+}
+
+static void launch_screened_bf16_pipeline(
+    const torch::Tensor& x_bf16,
+    const torch::Tensor& w_bf16,
+    const torch::Tensor& q2_packed,
+    const torch::Tensor& q2_scales,
+    const torch::Tensor& res_l2_norms,
+    int64_t k_req,
+    int64_t group_size,
+    const c10::optional<torch::Tensor>& bias_opt,
+    double final_logit_softcapping,
+    float* out_vals_ptr,
+    int64_t* out_idxs_ptr,
+    int32_t* survivor_counts_ptr,
+    const c10::optional<torch::Tensor>& survivor_buf_opt) {
+    TORCH_CHECK(x_bf16.is_cuda() && w_bf16.is_cuda() && q2_packed.is_cuda() &&
+                q2_scales.is_cuda() && res_l2_norms.is_cuda(),
+                "all inputs must be CUDA tensors");
+    TORCH_CHECK(x_bf16.scalar_type() == torch::kBFloat16, "x_bf16 must be bfloat16");
+    TORCH_CHECK(w_bf16.scalar_type() == torch::kBFloat16, "w_bf16 must be bfloat16");
+    TORCH_CHECK(q2_packed.scalar_type() == torch::kByte, "q2_packed must be uint8");
+    const bool scales_fp16 = (q2_scales.scalar_type() == torch::kFloat16);
+    TORCH_CHECK(scales_fp16 || q2_scales.scalar_type() == torch::kFloat32,
+                "q2_scales must be float16 or float32");
+    TORCH_CHECK(res_l2_norms.scalar_type() == torch::kFloat32, "res_l2_norms must be float32");
+    TORCH_CHECK(w_bf16.dim() == 2, "w_bf16 must be 2D [V, K]");
+    TORCH_CHECK(group_size == 32 || group_size == 64 || group_size == 128,
+                "group_size must be 32, 64, or 128");
+    TORCH_CHECK(k_req >= 1 && k_req <= SCREEN_MAX_K, "top_k must be in [1, 64]");
+
+    const int64_t vocab_size = w_bf16.size(0);
+    const int64_t hidden_k = w_bf16.size(1);
+    TORCH_CHECK(vocab_size > 0 && hidden_k > 0, "w_bf16 must be non-empty");
+    TORCH_CHECK((hidden_k % group_size) == 0, "hidden_k must be divisible by group_size");
+    TORCH_CHECK((x_bf16.numel() % hidden_k) == 0, "x_bf16 numel must be divisible by hidden_k");
+
+    const int64_t batch_m = x_bf16.numel() / hidden_k;
+    if (batch_m == 0) {
+        return;
+    }
+
+    auto x_c = x_bf16.contiguous();
+    if ((reinterpret_cast<uintptr_t>(x_c.data_ptr()) & 15u) != 0u) {
+        x_c = x_c.clone();
+    }
+    auto w_c = w_bf16.contiguous();
+    if ((reinterpret_cast<uintptr_t>(w_c.data_ptr()) & 15u) != 0u) {
+        w_c = w_c.clone();
+    }
+    auto q2_c = q2_packed.contiguous();
+    if ((reinterpret_cast<uintptr_t>(q2_c.data_ptr()) & 15u) != 0u) {
+        q2_c = q2_c.clone();
+    }
+    auto qs_c = q2_scales.contiguous();
+    auto rn_c = res_l2_norms.contiguous();
+
+    const int64_t n_groups = hidden_k / group_size;
+    TORCH_CHECK(static_cast<int64_t>(q2_c.nbytes()) >= vocab_size * (hidden_k / 4),
+                "q2_packed buffer too small");
+    TORCH_CHECK(qs_c.numel() >= vocab_size * n_groups, "q2_scales buffer too small");
+    TORCH_CHECK(rn_c.numel() >= vocab_size, "res_l2_norms buffer too small");
+
+    const void* bias_ptr = nullptr;
+    int bias_dtype = 0;
+    torch::Tensor bias_c;
+    if (bias_opt.has_value() && bias_opt.value().defined() && bias_opt.value().numel() > 0) {
+        bias_c = bias_opt.value().contiguous();
+        TORCH_CHECK(bias_c.is_cuda() && bias_c.numel() >= vocab_size,
+                    "bias must be a CUDA tensor with >= vocab_size elements");
+        if (bias_c.scalar_type() == torch::kBFloat16) {
+            bias_dtype = 1;
+        } else if (bias_c.scalar_type() == torch::kFloat16) {
+            bias_dtype = 2;
+        } else if (bias_c.scalar_type() == torch::kFloat32) {
+            bias_dtype = 3;
+        } else {
+            TORCH_CHECK(false, "bias must be bfloat16, float16, or float32");
+        }
+        bias_ptr = bias_c.data_ptr();
+    }
+
+    const int k_eff = static_cast<int>(k_req < vocab_size ? k_req : vocab_size);
+    const cudaDeviceProp* dev_prop = at::cuda::getCurrentDeviceProperties();
+    const int sm_count = (dev_prop->multiProcessorCount > 0) ? dev_prop->multiProcessorCount : 58;
+    int num_ctas_s1 = sm_count;
+    const int max_useful = static_cast<int>((vocab_size + SCREEN_WARPS - 1) / SCREEN_WARPS);
+    if (num_ctas_s1 > max_useful) num_ctas_s1 = max_useful;
+    if (num_ctas_s1 > SCREEN_MAX_CTAS) num_ctas_s1 = SCREEN_MAX_CTAS;
+    if (num_ctas_s1 < 1) num_ctas_s1 = 1;
+    const int num_ctas_s2 = num_ctas_s1;
+
+    auto opts_f32 = x_c.options().dtype(torch::kFloat32);
+    auto opts_i32 = x_c.options().dtype(torch::kInt32);
+    auto x_norms_buf = torch::empty({batch_m}, opts_f32);
+    auto row_ub_buf = torch::empty({batch_m, vocab_size}, opts_f32);
+    auto cta_top_c_vals = torch::empty({batch_m, num_ctas_s1, k_eff}, opts_f32);
+    auto cta_top_c_idxs = torch::empty({batch_m, num_ctas_s1, k_eff}, opts_i32);
+    auto cta_top_lb_vals = torch::empty({batch_m, num_ctas_s1, k_eff}, opts_f32);
+    auto thresh_buf = torch::empty({batch_m}, opts_f32);
+    auto seed_row0_buf = torch::empty({batch_m}, opts_i32);
+    torch::Tensor cand_rows_buf;
+    if (survivor_buf_opt.has_value() && survivor_buf_opt.value().defined() &&
+        survivor_buf_opt.value().numel() >= batch_m * vocab_size) {
+        cand_rows_buf = survivor_buf_opt.value();
+        TORCH_CHECK(cand_rows_buf.is_cuda() && cand_rows_buf.scalar_type() == torch::kInt32 &&
+                    cand_rows_buf.is_contiguous(),
+                    "survivor_buf must be contiguous CUDA int32 tensor with >= M*V elements");
+    } else {
+        cand_rows_buf = torch::empty({batch_m, vocab_size}, opts_i32);
+    }
+    auto stage2_vals_buf = torch::empty({batch_m, num_ctas_s2, k_eff}, opts_f32);
+    auto stage2_idxs_buf = torch::empty({batch_m, num_ctas_s2, k_eff}, opts_i32);
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const __nv_bfloat16* x_ptr =
+        reinterpret_cast<const __nv_bfloat16*>(x_c.data_ptr<at::BFloat16>());
+    const __nv_bfloat16* w_ptr =
+        reinterpret_cast<const __nv_bfloat16*>(w_c.data_ptr<at::BFloat16>());
+    const float softcap = static_cast<float>(final_logit_softcapping);
+
+    const dim3 grid_init(static_cast<unsigned int>(batch_m), 1u, 1u);
+    screened_bf16_x_norm_init_kernel<<<grid_init, SCREEN_THREADS, 0, stream>>>(
+        x_ptr,
+        x_norms_buf.data_ptr<float>(),
+        survivor_counts_ptr,
+        static_cast<int>(batch_m),
+        static_cast<int>(hidden_k));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    const dim3 grid_s1(
+        static_cast<unsigned int>(num_ctas_s1),
+        static_cast<unsigned int>(batch_m),
+        1u);
+    if (group_size == 64) {
+        screened_bf16_stage1_coarse_kernel<64><<<grid_s1, SCREEN_THREADS, 0, stream>>>(
+            x_ptr, x_norms_buf.data_ptr<float>(), q2_c.data_ptr<uint8_t>(),
+            qs_c.data_ptr(), rn_c.data_ptr<float>(), bias_ptr,
+            row_ub_buf.data_ptr<float>(),
+            cta_top_c_vals.data_ptr<float>(), cta_top_c_idxs.data_ptr<int32_t>(),
+            cta_top_lb_vals.data_ptr<float>(),
+            static_cast<int>(batch_m), static_cast<int>(vocab_size),
+            static_cast<int>(hidden_k), scales_fp16, bias_dtype, k_eff);
+    } else if (group_size == 32) {
+        screened_bf16_stage1_coarse_kernel<32><<<grid_s1, SCREEN_THREADS, 0, stream>>>(
+            x_ptr, x_norms_buf.data_ptr<float>(), q2_c.data_ptr<uint8_t>(),
+            qs_c.data_ptr(), rn_c.data_ptr<float>(), bias_ptr,
+            row_ub_buf.data_ptr<float>(),
+            cta_top_c_vals.data_ptr<float>(), cta_top_c_idxs.data_ptr<int32_t>(),
+            cta_top_lb_vals.data_ptr<float>(),
+            static_cast<int>(batch_m), static_cast<int>(vocab_size),
+            static_cast<int>(hidden_k), scales_fp16, bias_dtype, k_eff);
+    } else {
+        screened_bf16_stage1_coarse_kernel<128><<<grid_s1, SCREEN_THREADS, 0, stream>>>(
+            x_ptr, x_norms_buf.data_ptr<float>(), q2_c.data_ptr<uint8_t>(),
+            qs_c.data_ptr(), rn_c.data_ptr<float>(), bias_ptr,
+            row_ub_buf.data_ptr<float>(),
+            cta_top_c_vals.data_ptr<float>(), cta_top_c_idxs.data_ptr<int32_t>(),
+            cta_top_lb_vals.data_ptr<float>(),
+            static_cast<int>(batch_m), static_cast<int>(vocab_size),
+            static_cast<int>(hidden_k), scales_fp16, bias_dtype, k_eff);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    screened_bf16_seed_threshold_kernel<<<grid_init, SCREEN_THREADS, 0, stream>>>(
+        x_ptr, w_ptr, bias_ptr,
+        cta_top_c_vals.data_ptr<float>(), cta_top_c_idxs.data_ptr<int32_t>(),
+        cta_top_lb_vals.data_ptr<float>(),
+        thresh_buf.data_ptr<float>(), seed_row0_buf.data_ptr<int32_t>(),
+        static_cast<int>(batch_m), static_cast<int>(vocab_size),
+        static_cast<int>(hidden_k), bias_dtype, num_ctas_s1, k_eff);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    const int filter_blocks_x =
+        static_cast<int>((vocab_size + 255) / 256) < 256
+            ? static_cast<int>((vocab_size + 255) / 256)
+            : 256;
+    const dim3 grid_filter(
+        static_cast<unsigned int>(filter_blocks_x > 0 ? filter_blocks_x : 1),
+        static_cast<unsigned int>(batch_m),
+        1u);
+    screened_head_filter_kernel<<<grid_filter, 256, 0, stream>>>(
+        row_ub_buf.data_ptr<float>(),
+        thresh_buf.data_ptr<float>(),
+        cand_rows_buf.data_ptr<int32_t>(),
+        survivor_counts_ptr,
+        static_cast<int>(batch_m),
+        static_cast<int>(vocab_size),
+        softcap);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    const dim3 grid_s2(
+        static_cast<unsigned int>(num_ctas_s2),
+        static_cast<unsigned int>(batch_m),
+        1u);
+    screened_bf16_stage2_refine_kernel<<<grid_s2, SCREEN_THREADS, 0, stream>>>(
+        x_ptr, w_ptr, bias_ptr,
+        cand_rows_buf.data_ptr<int32_t>(),
+        survivor_counts_ptr,
+        stage2_vals_buf.data_ptr<float>(),
+        stage2_idxs_buf.data_ptr<int32_t>(),
+        static_cast<int>(batch_m),
+        static_cast<int>(vocab_size),
+        static_cast<int>(hidden_k),
+        bias_dtype,
+        k_eff,
+        softcap);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    screened_head_final_merge_kernel<<<grid_init, SCREEN_THREADS, 0, stream>>>(
+        stage2_vals_buf.data_ptr<float>(),
+        stage2_idxs_buf.data_ptr<int32_t>(),
+        seed_row0_buf.data_ptr<int32_t>(),
+        out_vals_ptr,
+        out_idxs_ptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        0,
+        static_cast<int>(batch_m),
+        num_ctas_s2,
+        k_eff);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+std::vector<torch::Tensor> mate_cuda_screened_bf16_lm_head_argmax(
+    torch::Tensor x_bf16,
+    torch::Tensor w_bf16,
+    torch::Tensor q2_packed,
+    torch::Tensor q2_scales,
+    torch::Tensor res_l2_norms,
+    int64_t group_size,
+    c10::optional<torch::Tensor> bias_opt,
+    double final_logit_softcapping,
+    c10::optional<torch::Tensor> out_tok,
+    c10::optional<torch::Tensor> out_logit,
+    c10::optional<torch::Tensor> survivor_count_out,
+    c10::optional<torch::Tensor> survivor_buf) {
+    c10::cuda::CUDAGuard device_guard(x_bf16.device());
+    TORCH_CHECK(w_bf16.dim() == 2 && w_bf16.size(1) > 0, "w_bf16 must be 2D [V, K]");
+    const int64_t hidden_k = w_bf16.size(1);
+    const int64_t batch_m = x_bf16.numel() / hidden_k;
+
+    torch::Tensor tok_t;
+    if (out_tok.has_value() && out_tok.value().defined() && out_tok.value().numel() > 0) {
+        tok_t = out_tok.value();
+        TORCH_CHECK(tok_t.is_cuda() && tok_t.scalar_type() == torch::kInt64 &&
+                    tok_t.is_contiguous() && tok_t.numel() >= batch_m,
+                    "out_tok must be contiguous CUDA int64 tensor with >= M elements");
+    } else {
+        tok_t = torch::empty({batch_m}, x_bf16.options().dtype(torch::kInt64));
+    }
+
+    torch::Tensor logit_t;
+    if (out_logit.has_value() && out_logit.value().defined() && out_logit.value().numel() > 0) {
+        logit_t = out_logit.value();
+        TORCH_CHECK(logit_t.is_cuda() && logit_t.scalar_type() == torch::kFloat32 &&
+                    logit_t.is_contiguous() && logit_t.numel() >= batch_m,
+                    "out_logit must be contiguous CUDA float32 tensor with >= M elements");
+    } else {
+        logit_t = torch::empty({batch_m}, x_bf16.options().dtype(torch::kFloat32));
+    }
+
+    torch::Tensor surv_t;
+    if (survivor_count_out.has_value() && survivor_count_out.value().defined() &&
+        survivor_count_out.value().numel() > 0) {
+        surv_t = survivor_count_out.value();
+        TORCH_CHECK(surv_t.is_cuda() && surv_t.scalar_type() == torch::kInt32 &&
+                    surv_t.is_contiguous() && surv_t.numel() >= batch_m,
+                    "survivor_count_out must be contiguous CUDA int32 tensor with >= M elements");
+    } else {
+        surv_t = torch::empty({batch_m}, x_bf16.options().dtype(torch::kInt32));
+    }
+
+    launch_screened_bf16_pipeline(
+        x_bf16, w_bf16, q2_packed, q2_scales, res_l2_norms,
+        1, group_size, bias_opt, final_logit_softcapping,
+        logit_t.data_ptr<float>(), tok_t.data_ptr<int64_t>(),
+        surv_t.data_ptr<int32_t>(), survivor_buf);
+    return {tok_t, logit_t, surv_t};
+}
+
+std::vector<torch::Tensor> mate_cuda_screened_bf16_lm_head_topk(
+    torch::Tensor x_bf16,
+    torch::Tensor w_bf16,
+    torch::Tensor q2_packed,
+    torch::Tensor q2_scales,
+    torch::Tensor res_l2_norms,
+    int64_t top_k,
+    int64_t group_size,
+    c10::optional<torch::Tensor> bias_opt,
+    double final_logit_softcapping,
+    c10::optional<torch::Tensor> survivor_buf) {
+    c10::cuda::CUDAGuard device_guard(x_bf16.device());
+    TORCH_CHECK(w_bf16.dim() == 2 && w_bf16.size(1) > 0, "w_bf16 must be 2D [V, K]");
+    const int64_t vocab_size = w_bf16.size(0);
+    const int64_t hidden_k = w_bf16.size(1);
+    const int64_t batch_m = x_bf16.numel() / hidden_k;
+    const int64_t k_eff = (top_k < vocab_size) ? top_k : vocab_size;
+
+    auto top_vals = torch::empty({batch_m, k_eff}, x_bf16.options().dtype(torch::kFloat32));
+    auto top_idxs = torch::empty({batch_m, k_eff}, x_bf16.options().dtype(torch::kInt64));
+    auto surv_cnt = torch::empty({batch_m}, x_bf16.options().dtype(torch::kInt32));
+
+    launch_screened_bf16_pipeline(
+        x_bf16, w_bf16, q2_packed, q2_scales, res_l2_norms,
+        k_eff, group_size, bias_opt, final_logit_softcapping,
+        top_vals.data_ptr<float>(), top_idxs.data_ptr<int64_t>(),
+        surv_cnt.data_ptr<int32_t>(), survivor_buf);
+    return {top_vals, top_idxs, surv_cnt};
+}
+
 void register_screened_head_ops(pybind11::module_& m) {
     namespace py = pybind11;
     m.def("mate_cuda_build_screened_head_index", &mate_cuda_build_screened_head_index,
@@ -2256,6 +3279,35 @@ void register_screened_head_ops(pybind11::module_& m) {
           py::arg("subspace_dim") = 128,
           py::arg("coarse_bits") = 2,
           py::arg("final_logit_softcapping") = 0.0);
+
+    m.def("mate_cuda_screened_bf16_lm_head_argmax", &mate_cuda_screened_bf16_lm_head_argmax,
+          "Bit-exact Two-Stage Cauchy-Schwarz Interval-Screened BF16 LM-Head argmax",
+          py::arg("x_bf16"),
+          py::arg("w_bf16"),
+          py::arg("q2_packed"),
+          py::arg("q2_scales"),
+          py::arg("res_l2_norms"),
+          py::arg("group_size") = 64,
+          py::arg("bias_opt") = py::none(),
+          py::arg("final_logit_softcapping") = 0.0,
+          py::arg("out_tok") = py::none(),
+          py::arg("out_logit") = py::none(),
+          py::arg("survivor_count_out") = py::none(),
+          py::arg("survivor_buf") = py::none());
+
+    m.def("mate_cuda_screened_bf16_lm_head_topk", &mate_cuda_screened_bf16_lm_head_topk,
+          "Bit-exact Two-Stage Cauchy-Schwarz Interval-Screened BF16 LM-Head top-K",
+          py::arg("x_bf16"),
+          py::arg("w_bf16"),
+          py::arg("q2_packed"),
+          py::arg("q2_scales"),
+          py::arg("res_l2_norms"),
+          py::arg("top_k") = 1,
+          py::arg("group_size") = 64,
+          py::arg("bias_opt") = py::none(),
+          py::arg("final_logit_softcapping") = 0.0,
+          py::arg("survivor_buf") = py::none());
 }
 
 }  // namespace mate_screened_head
+

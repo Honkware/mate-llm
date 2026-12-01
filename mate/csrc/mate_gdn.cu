@@ -318,8 +318,8 @@ __device__ __forceinline__ void gdn_fwht_warp_4(
     v0 *= scale; v1 *= scale; v2 *= scale; v3 *= scale;
 }
 
-__device__ __forceinline__ float gdn_conv1d_ring_silu(
-    const void* __restrict__ qkv,
+__device__ __forceinline__ float gdn_conv1d_ring_silu_val(
+    float xv,
     void* __restrict__ conv_state,
     const void* __restrict__ conv_weight,
     const void* __restrict__ conv_bias,
@@ -328,7 +328,6 @@ __device__ __forceinline__ float gdn_conv1d_ring_silu(
     int64_t c,
     int kernel_size,
     int write_slot,
-    int qkv_dtype,
     int conv_st_dtype,
     int conv_w_dtype,
     int conv_bias_dtype,
@@ -347,12 +346,32 @@ __device__ __forceinline__ float gdn_conv1d_ring_silu(
             gdn_load_typed(conv_weight, w_base + k, conv_w_dtype),
             acc);
     }
-    const float xv = gdn_load_typed(qkv, idx, qkv_dtype);
     acc = fmaf(xv, gdn_load_typed(conv_weight, w_base + (kernel_size - 1), conv_w_dtype), acc);
     if (do_write) {
         gdn_store_typed(conv_state, st_base + write_slot, xv, conv_st_dtype);
     }
     return gdn_silu(acc);
+}
+
+__device__ __forceinline__ float gdn_conv1d_ring_silu(
+    const void* __restrict__ qkv,
+    void* __restrict__ conv_state,
+    const void* __restrict__ conv_weight,
+    const void* __restrict__ conv_bias,
+    int64_t bs,
+    int64_t channels,
+    int64_t c,
+    int kernel_size,
+    int write_slot,
+    int qkv_dtype,
+    int conv_st_dtype,
+    int conv_w_dtype,
+    int conv_bias_dtype,
+    bool do_write) {
+    const float xv = gdn_load_typed(qkv, bs * channels + c, qkv_dtype);
+    return gdn_conv1d_ring_silu_val(
+        xv, conv_state, conv_weight, conv_bias, bs, channels, c,
+        kernel_size, write_slot, conv_st_dtype, conv_w_dtype, conv_bias_dtype, do_write);
 }
 
 static constexpr int GDN_MAX_HEAD_SLOTS = 256;
@@ -555,7 +574,9 @@ gdn_decode_step_128_kernel(
     int conv_bias_dtype,
     int pos_is_i64,
     int ab_hidden_dim,
-    int ab_sub64) {
+    int ab_sub64,
+    const int8_t* __restrict__ qkv_dh_signs = nullptr,
+    int qkv_dh_sub64 = 0) {
     static constexpr int COL_CHUNK = 128 / S_SPLITS;
     static constexpr int VEC_ELEMS = STATE_BF16 ? 8 : 4;
     static constexpr int COL_VECS = COL_CHUNK / VEC_ELEMS;
@@ -600,6 +621,7 @@ gdn_decode_step_128_kernel(
 
     __shared__ float sh_q[128];
     __shared__ float sh_k[128];
+    __shared__ float sh_v_dh[128];
     __shared__ float sh_buf[ROW_GROUPS * COL_CHUNK];
     __shared__ float sh_delta[128];
     __shared__ float sh_reduce[8];
@@ -608,6 +630,36 @@ gdn_decode_step_128_kernel(
     __shared__ float sh_decay;
     __shared__ float sh_beta;
     __shared__ int sh_is_last;
+
+    // Optional fused DoubleHadamard inverse signed FWHT on Q/K/V before conv1d/GDN.
+    // Warps 0, 1, 2 transform Q, K, V in parallel (4 elems/lane, zero extra smem round-trips).
+    if (qkv_dh_signs != nullptr) {
+        if (warp_id < 3) {
+            const int64_t c_head = (warp_id == 0)
+                ? (static_cast<int64_t>(hk) * 128)
+                : ((warp_id == 1)
+                    ? (key_dim + static_cast<int64_t>(hk) * 128)
+                    : (key_dim * 2 + static_cast<int64_t>(hv) * 128));
+            const int64_t src_off = qkv_base + c_head + lane * 4;
+            float v0 = gdn_load_typed(qkv, src_off + 0, qkv_dtype);
+            float v1 = gdn_load_typed(qkv, src_off + 1, qkv_dtype);
+            float v2 = gdn_load_typed(qkv, src_off + 2, qkv_dtype);
+            float v3 = gdn_load_typed(qkv, src_off + 3, qkv_dtype);
+            if (qkv_dh_sub64 != 0) {
+                gdn_fwht_warp_4<8>(v0, v1, v2, v3, lane, 0.125f);
+            } else {
+                gdn_fwht_warp_4<16>(v0, v1, v2, v3, lane, 0.08838834764831845f);
+            }
+            const int8_t* sg = qkv_dh_signs + c_head + lane * 4;
+            v0 *= static_cast<float>(sg[0]);
+            v1 *= static_cast<float>(sg[1]);
+            v2 *= static_cast<float>(sg[2]);
+            v3 *= static_cast<float>(sg[3]);
+            float* dst = (warp_id == 0) ? sh_q : ((warp_id == 1) ? sh_k : sh_v_dh);
+            reinterpret_cast<float4*>(dst)[lane] = make_float4(v0, v1, v2, v3);
+        }
+        __syncthreads();
+    }
 
     // 1. Load & L2-normalize q and k using tid < 128 (warps 0..3).
     // Ring-buffer conv1d reads only slots != write_slot; only (hv % kv_repeat == 0 && split_id == 0)
@@ -621,17 +673,33 @@ gdn_decode_step_128_kernel(
             const bool write_qk = ((hv % kv_repeat) == 0) && (split_id == 0);
             const int64_t q_c = static_cast<int64_t>(hk) * 128 + tid;
             const int64_t k_c = key_dim + static_cast<int64_t>(hk) * 128 + tid;
-            qv = gdn_conv1d_ring_silu(
-                qkv, conv_state, conv_weight, conv_bias, bs, qkv_stride, q_c,
-                conv_kernel_size, write_slot, qkv_dtype, conv_st_dtype,
-                conv_w_dtype, conv_bias_dtype, write_qk);
-            kv = gdn_conv1d_ring_silu(
-                qkv, conv_state, conv_weight, conv_bias, bs, qkv_stride, k_c,
-                conv_kernel_size, write_slot, qkv_dtype, conv_st_dtype,
-                conv_w_dtype, conv_bias_dtype, write_qk);
+            if (qkv_dh_signs != nullptr) {
+                qv = gdn_conv1d_ring_silu_val(
+                    sh_q[tid], conv_state, conv_weight, conv_bias, bs, qkv_stride, q_c,
+                    conv_kernel_size, write_slot, conv_st_dtype,
+                    conv_w_dtype, conv_bias_dtype, write_qk);
+                kv = gdn_conv1d_ring_silu_val(
+                    sh_k[tid], conv_state, conv_weight, conv_bias, bs, qkv_stride, k_c,
+                    conv_kernel_size, write_slot, conv_st_dtype,
+                    conv_w_dtype, conv_bias_dtype, write_qk);
+            } else {
+                qv = gdn_conv1d_ring_silu(
+                    qkv, conv_state, conv_weight, conv_bias, bs, qkv_stride, q_c,
+                    conv_kernel_size, write_slot, qkv_dtype, conv_st_dtype,
+                    conv_w_dtype, conv_bias_dtype, write_qk);
+                kv = gdn_conv1d_ring_silu(
+                    qkv, conv_state, conv_weight, conv_bias, bs, qkv_stride, k_c,
+                    conv_kernel_size, write_slot, qkv_dtype, conv_st_dtype,
+                    conv_w_dtype, conv_bias_dtype, write_qk);
+            }
         } else {
-            qv = gdn_load_typed(qkv, qkv_base + static_cast<int64_t>(hk) * 128 + tid, qkv_dtype);
-            kv = gdn_load_typed(qkv, qkv_base + key_dim + static_cast<int64_t>(hk) * 128 + tid, qkv_dtype);
+            if (qkv_dh_signs != nullptr) {
+                qv = sh_q[tid];
+                kv = sh_k[tid];
+            } else {
+                qv = gdn_load_typed(qkv, qkv_base + static_cast<int64_t>(hk) * 128 + tid, qkv_dtype);
+                kv = gdn_load_typed(qkv, qkv_base + key_dim + static_cast<int64_t>(hk) * 128 + tid, qkv_dtype);
+            }
         }
         sh_q[tid] = qv;
         sh_k[tid] = kv;
@@ -800,13 +868,24 @@ gdn_decode_step_128_kernel(
         float v_j;
         if constexpr (FUSE_CONV1D) {
             const int64_t v_c = key_dim * 2 + static_cast<int64_t>(hv) * 128 + col_g;
-            v_j = gdn_conv1d_ring_silu(
-                qkv, conv_state, conv_weight, conv_bias, bs, qkv_stride, v_c,
-                conv_kernel_size, write_slot, qkv_dtype, conv_st_dtype,
-                conv_w_dtype, conv_bias_dtype, true);
+            if (qkv_dh_signs != nullptr) {
+                v_j = gdn_conv1d_ring_silu_val(
+                    sh_v_dh[col_g], conv_state, conv_weight, conv_bias, bs, qkv_stride, v_c,
+                    conv_kernel_size, write_slot, conv_st_dtype,
+                    conv_w_dtype, conv_bias_dtype, true);
+            } else {
+                v_j = gdn_conv1d_ring_silu(
+                    qkv, conv_state, conv_weight, conv_bias, bs, qkv_stride, v_c,
+                    conv_kernel_size, write_slot, qkv_dtype, conv_st_dtype,
+                    conv_w_dtype, conv_bias_dtype, true);
+            }
         } else {
-            const int64_t v_off = qkv_base + key_dim * 2 + static_cast<int64_t>(hv) * 128 + col_g;
-            v_j = gdn_load_typed(qkv, v_off, qkv_dtype);
+            if (qkv_dh_signs != nullptr) {
+                v_j = sh_v_dh[col_g];
+            } else {
+                const int64_t v_off = qkv_base + key_dim * 2 + static_cast<int64_t>(hv) * 128 + col_g;
+                v_j = gdn_load_typed(qkv, v_off, qkv_dtype);
+            }
         }
         sh_delta[tid] = (v_j - kv_mem) * beta;
     }
@@ -1658,7 +1737,9 @@ static void dispatch_gdn_decode_step_128_typed(
     int conv_bias_dtype,
     int pos_is_i64,
     int ab_hidden_dim,
-    int ab_sub64) {
+    int ab_sub64,
+    const int8_t* qkv_dh_signs = nullptr,
+    int qkv_dh_sub64 = 0) {
     if (splits == 4) {
         const dim3 grid(static_cast<unsigned int>(num_v_heads * 4),
                         static_cast<unsigned int>(batch_sz));
@@ -1669,7 +1750,8 @@ static void dispatch_gdn_decode_step_128_typed(
             num_k_heads, static_cast<int>(num_v_heads),
             qkv_dtype, z_dtype, a_dtype, b_dtype, alog_dtype, dt_dtype, nw_dtype,
             norm_eps, out_sub64, conv_kernel_size, conv_st_dtype, conv_w_dtype,
-            conv_bias_dtype, pos_is_i64, ab_hidden_dim, ab_sub64);
+            conv_bias_dtype, pos_is_i64, ab_hidden_dim, ab_sub64,
+            qkv_dh_signs, qkv_dh_sub64);
     } else if (splits == 2) {
         const dim3 grid(static_cast<unsigned int>(num_v_heads * 2),
                         static_cast<unsigned int>(batch_sz));
@@ -1680,7 +1762,8 @@ static void dispatch_gdn_decode_step_128_typed(
             num_k_heads, static_cast<int>(num_v_heads),
             qkv_dtype, z_dtype, a_dtype, b_dtype, alog_dtype, dt_dtype, nw_dtype,
             norm_eps, out_sub64, conv_kernel_size, conv_st_dtype, conv_w_dtype,
-            conv_bias_dtype, pos_is_i64, ab_hidden_dim, ab_sub64);
+            conv_bias_dtype, pos_is_i64, ab_hidden_dim, ab_sub64,
+            qkv_dh_signs, qkv_dh_sub64);
     } else {
         const dim3 grid(static_cast<unsigned int>(num_v_heads),
                         static_cast<unsigned int>(batch_sz));
@@ -1691,7 +1774,8 @@ static void dispatch_gdn_decode_step_128_typed(
             num_k_heads, static_cast<int>(num_v_heads),
             qkv_dtype, z_dtype, a_dtype, b_dtype, alog_dtype, dt_dtype, nw_dtype,
             norm_eps, out_sub64, conv_kernel_size, conv_st_dtype, conv_w_dtype,
-            conv_bias_dtype, pos_is_i64, ab_hidden_dim, ab_sub64);
+            conv_bias_dtype, pos_is_i64, ab_hidden_dim, ab_sub64,
+            qkv_dh_signs, qkv_dh_sub64);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -1739,7 +1823,9 @@ static void dispatch_gdn_decode_step_128(
     int conv_bias_dtype,
     int pos_is_i64,
     int ab_hidden_dim,
-    int ab_sub64) {
+    int ab_sub64,
+    const int8_t* qkv_dh_signs = nullptr,
+    int qkv_dh_sub64 = 0) {
     if (state_is_bf16) {
         dispatch_gdn_decode_step_128_typed<FUSE_CONV1D, true, FUSE_AB>(
             splits, batch_sz, num_v_heads, stream,
@@ -1748,7 +1834,8 @@ static void dispatch_gdn_decode_step_128(
             ab_x_i8, ab_x_sc, ab_w_rot_i8, ab_row_sc,
             num_k_heads, qkv_dtype, z_dtype, a_dtype, b_dtype, alog_dtype, dt_dtype, nw_dtype,
             norm_eps, out_sub64, conv_kernel_size, conv_st_dtype, conv_w_dtype,
-            conv_bias_dtype, pos_is_i64, ab_hidden_dim, ab_sub64);
+            conv_bias_dtype, pos_is_i64, ab_hidden_dim, ab_sub64,
+            qkv_dh_signs, qkv_dh_sub64);
     } else {
         dispatch_gdn_decode_step_128_typed<FUSE_CONV1D, false, FUSE_AB>(
             splits, batch_sz, num_v_heads, stream,
@@ -1757,7 +1844,8 @@ static void dispatch_gdn_decode_step_128(
             ab_x_i8, ab_x_sc, ab_w_rot_i8, ab_row_sc,
             num_k_heads, qkv_dtype, z_dtype, a_dtype, b_dtype, alog_dtype, dt_dtype, nw_dtype,
             norm_eps, out_sub64, conv_kernel_size, conv_st_dtype, conv_w_dtype,
-            conv_bias_dtype, pos_is_i64, ab_hidden_dim, ab_sub64);
+            conv_bias_dtype, pos_is_i64, ab_hidden_dim, ab_sub64,
+            qkv_dh_signs, qkv_dh_sub64);
     }
 }
 
@@ -2277,7 +2365,7 @@ std::vector<torch::Tensor> mate_cuda_conv1d_gdn_decode_step_fwht_i8(
     return {out_i8, out_sc};
 }
 
-std::vector<torch::Tensor> mate_cuda_conv1d_gdn_ab_decode_step_fwht_i8(
+std::vector<torch::Tensor> mate_cuda_conv1d_gdn_ab_decode_step_dh_fwht_i8(
     torch::Tensor qkv_raw,
     torch::Tensor conv_state,
     torch::Tensor conv_weight,
@@ -2299,7 +2387,9 @@ std::vector<torch::Tensor> mate_cuda_conv1d_gdn_ab_decode_step_fwht_i8(
     int64_t head_v_dim,
     int64_t ab_subspace_dim,
     int64_t out_subspace_dim,
-    double norm_eps) {
+    double norm_eps,
+    c10::optional<torch::Tensor> qkv_dh_signs,
+    int64_t dh_subspace_dim) {
     TORCH_CHECK(head_k_dim == 128 && head_v_dim == 128,
                 "conv1d_gdn_ab_decode_step_fwht_i8 requires head_k_dim == 128 and head_v_dim == 128");
     TORCH_CHECK(ab_subspace_dim == 64 || ab_subspace_dim == 128,
@@ -2384,6 +2474,19 @@ std::vector<torch::Tensor> mate_cuda_conv1d_gdn_ab_decode_step_fwht_i8(
         cb_dtype = gdn_dtype_to_code(cb_c.scalar_type());
     }
 
+    torch::Tensor qkv_dh_c;
+    const int8_t* qkv_dh_ptr = nullptr;
+    int qkv_dh_sub64 = 0;
+    if (qkv_dh_signs.has_value() && qkv_dh_signs.value().defined() && qkv_dh_signs.value().numel() > 0) {
+        TORCH_CHECK(dh_subspace_dim == 64 || dh_subspace_dim == 128,
+                    "dh_subspace_dim must be 64 or 128 when qkv_dh_signs is provided");
+        qkv_dh_c = qkv_dh_signs.value().to(torch::kInt8).contiguous();
+        TORCH_CHECK(qkv_dh_c.is_cuda() && qkv_dh_c.numel() >= channels,
+                    "qkv_dh_signs must be CUDA with numel >= channels");
+        qkv_dh_ptr = qkv_dh_c.data_ptr<int8_t>();
+        qkv_dh_sub64 = (dh_subspace_dim == 64) ? 1 : 0;
+    }
+
     auto out_i8 = torch::empty({batch_sz, 1, val_dim}, qkv_c.options().dtype(torch::kInt8));
     auto out_sc = torch::empty({batch_sz, 1, n_out_groups}, qkv_c.options().dtype(torch::kFloat32));
 
@@ -2436,8 +2539,40 @@ std::vector<torch::Tensor> mate_cuda_conv1d_gdn_ab_decode_step_fwht_i8(
         cb_dtype,
         (pos_c.scalar_type() == torch::kInt64) ? 1 : 0,
         static_cast<int>(hidden_dim),
-        (ab_subspace_dim == 64) ? 1 : 0);
+        (ab_subspace_dim == 64) ? 1 : 0,
+        qkv_dh_ptr,
+        qkv_dh_sub64);
     return {out_i8, out_sc};
+}
+
+std::vector<torch::Tensor> mate_cuda_conv1d_gdn_ab_decode_step_fwht_i8(
+    torch::Tensor qkv_raw,
+    torch::Tensor conv_state,
+    torch::Tensor conv_weight,
+    c10::optional<torch::Tensor> conv_bias,
+    torch::Tensor pos_t,
+    torch::Tensor z,
+    torch::Tensor x_i8,
+    torch::Tensor x_sc,
+    torch::Tensor ab_w_rot_i8,
+    torch::Tensor ab_row_sc,
+    torch::Tensor A_log,
+    torch::Tensor dt_bias,
+    torch::Tensor norm_w,
+    torch::Tensor state,
+    torch::Tensor out_signs,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    int64_t ab_subspace_dim,
+    int64_t out_subspace_dim,
+    double norm_eps) {
+    return mate_cuda_conv1d_gdn_ab_decode_step_dh_fwht_i8(
+        qkv_raw, conv_state, conv_weight, conv_bias, pos_t, z,
+        x_i8, x_sc, ab_w_rot_i8, ab_row_sc, A_log, dt_bias, norm_w, state,
+        out_signs, num_k_heads, num_v_heads, head_k_dim, head_v_dim,
+        ab_subspace_dim, out_subspace_dim, norm_eps, c10::nullopt, 0);
 }
 
 torch::Tensor mate_cuda_bf16_skinny_gemv(
@@ -8831,6 +8966,33 @@ void register_gdn_ops(pybind11::module_& m) {
     m.def("mate_cuda_conv1d_gdn_ab_decode_step_fwht_i8",
           &mate_cuda_conv1d_gdn_ab_decode_step_fwht_i8,
           "Fused ring-buffer conv1d + FWHT-rotated INT8 in_proj_ab + 128x128 GDN decode step + out_proj FWHT-INT8");
+    m.def("mate_cuda_conv1d_gdn_ab_decode_step_dh_fwht_i8",
+          &mate_cuda_conv1d_gdn_ab_decode_step_dh_fwht_i8,
+          "Fused DoubleHadamard inverse-FWHT + ring-buffer conv1d + INT8 in_proj_ab + 128x128 GDN decode step + out_proj FWHT-INT8",
+          pybind11::arg("qkv_raw"),
+          pybind11::arg("conv_state"),
+          pybind11::arg("conv_weight"),
+          pybind11::arg("conv_bias"),
+          pybind11::arg("pos_t"),
+          pybind11::arg("z"),
+          pybind11::arg("x_i8"),
+          pybind11::arg("x_sc"),
+          pybind11::arg("ab_w_rot_i8"),
+          pybind11::arg("ab_row_sc"),
+          pybind11::arg("A_log"),
+          pybind11::arg("dt_bias"),
+          pybind11::arg("norm_w"),
+          pybind11::arg("state"),
+          pybind11::arg("out_signs"),
+          pybind11::arg("num_k_heads"),
+          pybind11::arg("num_v_heads"),
+          pybind11::arg("head_k_dim"),
+          pybind11::arg("head_v_dim"),
+          pybind11::arg("ab_subspace_dim"),
+          pybind11::arg("out_subspace_dim"),
+          pybind11::arg("norm_eps") = 1e-6,
+          pybind11::arg("qkv_dh_signs") = pybind11::none(),
+          pybind11::arg("dh_subspace_dim") = 0);
     m.def("mate_cuda_gdn_decode_step_h2fp8", &mate_cuda_gdn_decode_step_h2fp8,
           "Single-token H2-FP8 + PACE GDN decode step (state_mode=2)",
           pybind11::arg("qkv"),

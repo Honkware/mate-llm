@@ -13,6 +13,7 @@ import os
 import shutil
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -20,12 +21,17 @@ import torch
 
 _PKG_DIR = Path(__file__).resolve().parent.parent
 _CSRC_PATH = _PKG_DIR / "csrc" / "mate_cuda_kernels.cu"
+_FRONTIER_CSRC_PATH = _PKG_DIR / "csrc" / "mate_frontier_module.cu"
 _DEFAULT_CACHE_DIR = Path.home() / ".cache" / "mate_cuda_ext"
 
 _EXT_MOD: Any = None
 _EXT_BUILD_FAILED = False
+_FRONTIER_MOD: Any = None
+_FRONTIER_BUILD_FAILED = False
 _LAST_ERROR: Exception | None = None
 _IS_AVAILABLE_CACHE: bool | None = None
+
+_MISSING = object()
 
 _DTYPE_TO_CODE: dict[torch.dtype, int] = {
     torch.float32: 0,
@@ -64,6 +70,10 @@ def _is_disabled_by_env() -> bool:
     return os.environ.get("MATE_DISABLE_CUDA_EXT", "").strip() == "1"
 
 
+def _is_monolithic_by_env() -> bool:
+    return os.environ.get("MATE_CUDA_MONOLITHIC", "").strip() == "1"
+
+
 def _use_direct_ext() -> bool:
     """Return True when safe to invoke the pybind11 extension directly."""
     if hasattr(torch, "compiler"):
@@ -72,6 +82,10 @@ def _use_direct_ext() -> bool:
 
 
 _EXT_FILENAME = "mate_cuda_ext_native.pyd" if os.name == "nt" else "mate_cuda_ext_native.so"
+_CORE_EXT_FILENAME = "mate_cuda_ext_core.pyd" if os.name == "nt" else "mate_cuda_ext_core.so"
+_FRONTIER_EXT_FILENAME = (
+    "mate_cuda_ext_frontier.pyd" if os.name == "nt" else "mate_cuda_ext_frontier.so"
+)
 
 
 def _find_nvcc() -> str | None:
@@ -115,9 +129,9 @@ def _bundled_prebuilt_candidates() -> tuple[Path, ...]:
     )
 
 
-def _expected_cache_build_dir(fp: dict[str, str]) -> Path:
+def _expected_cache_build_dir(fp: dict[str, str], prefix: str = "mate_cuda") -> Path:
     base = Path(os.environ.get("MATE_CUDA_EXT_CACHE", str(_DEFAULT_CACHE_DIR)))
-    return base / f"mate_cuda_t{fp['torch']}_cu{fp['cuda']}_{fp['arch']}_{fp['flags_hash']}"
+    return base / f"{prefix}_t{fp['torch']}_cu{fp['cuda']}_{fp['arch']}_{fp['flags_hash']}"
 
 
 def _has_prebuilt_so() -> bool:
@@ -141,6 +155,13 @@ def _has_prebuilt_so() -> bool:
             pass
 
     try:
+        if not _is_monolithic_by_env():
+            core_fp = _core_build_fingerprint()
+            core_dir = _expected_cache_build_dir(core_fp, prefix="mate_cuda_core")
+            if (core_dir / _CORE_EXT_FILENAME).is_file() and _meta_matches(
+                core_dir / "mate_cuda_meta.json", core_fp
+            ):
+                return True
         fp = _cuda_build_fingerprint()
         build_dir = _expected_cache_build_dir(fp)
         cached_so = build_dir / _EXT_FILENAME
@@ -209,23 +230,62 @@ def _extra_cuda_cflags() -> list[str]:
     return flags
 
 
-_CUDA_TRACKED_FILES: tuple[str, ...] = (
+def _core_cuda_cflags(cuda_flags: list[str] | None = None) -> list[str]:
+    flags = _extra_cuda_cflags() if cuda_flags is None else list(cuda_flags)
+    if "-DMATE_CORE_ONLY=1" not in flags:
+        flags.append("-DMATE_CORE_ONLY=1")
+    return flags
+
+
+_CORE_SOURCE_FILES: tuple[str, ...] = (
+    "mate_cuda_kernels.cu",
+    "mate_gemv_v3.cu",
+    "mate_t2tc.cu",
+    "mate_gdn.cu",
+    "mate_r4kv.cu",
+    "mate_screened_head.cu",
+)
+
+_FRONTIER_SOURCE_FILES: tuple[str, ...] = (
+    "mate_frontier_module.cu",
+    "mate_e8_v3.cu",
+    "mate_moe_gemv.cu",
+    "mate_hyper_res.cu",
+    "mate_sparse_r4kv.cu",
+    "mate_doorbell_moe.cu",
+    "mate_nvfp4_moe.cu",
+    "mate_spec_gpu.cu",
+    "mate_inkling_engine.cu",
+    "mate_offload_async.cu",
+)
+
+_CUDA_SOURCE_FILES: tuple[str, ...] = _CORE_SOURCE_FILES + _FRONTIER_SOURCE_FILES
+
+_MONOLITHIC_SOURCE_FILES: tuple[str, ...] = tuple(
+    fname for fname in _CUDA_SOURCE_FILES if fname != "mate_frontier_module.cu"
+)
+
+_CORE_TRACKED_FILES: tuple[str, ...] = (
     "mate_cuda_kernels.cu",
     "mate_gemv_v2.cuh",
     "mate_gemv_v3.cuh",
     "mate_gemv_v3.cu",
     "mate_t2tc.cu",
     "mate_kv_v2.cuh",
-    "mate_e8_v3.cuh",
-    "mate_e8_v3.cu",
     "mate_gdn.cuh",
     "mate_gdn.cu",
     "mate_r4kv.cuh",
     "mate_r4kv.cu",
-    "mate_moe_gemv.cuh",
-    "mate_moe_gemv.cu",
     "mate_screened_head.cuh",
     "mate_screened_head.cu",
+)
+
+_FRONTIER_TRACKED_FILES: tuple[str, ...] = (
+    "mate_frontier_module.cu",
+    "mate_e8_v3.cuh",
+    "mate_e8_v3.cu",
+    "mate_moe_gemv.cuh",
+    "mate_moe_gemv.cu",
     "mate_hyper_res.cuh",
     "mate_hyper_res.cu",
     "mate_sparse_r4kv.cuh",
@@ -242,12 +302,167 @@ _CUDA_TRACKED_FILES: tuple[str, ...] = (
     "mate_offload_async.cu",
 )
 
+_CUDA_TRACKED_FILES: tuple[str, ...] = _CORE_TRACKED_FILES + _FRONTIER_TRACKED_FILES
 
-def _cuda_build_fingerprint(cuda_flags: list[str] | None = None) -> dict[str, str]:
+_FRONTIER_OP_NAMES: frozenset[str] = frozenset({
+    # mate_e8_v3.cu
+    "mate_cuda_e8_decode_attn_v3",
+    # mate_moe_gemv.cu
+    "mate_cuda_grouped_moe_trellis_ffn",
+    "mate_cuda_grouped_moe_trellis_i8",
+    "mate_cuda_moe_route_topk",
+    "mate_cuda_moe_group_sort",
+    "mate_cuda_moe_prealloc_workspace",
+    # mate_hyper_res.cu
+    "mate_cuda_hyper_gr4",
+    "mate_cuda_hyper_ihc4",
+    "mate_cuda_hyper_mega_mhc",
+    "mate_cuda_inkling_block_attn_res",
+    "mate_cuda_inkling_ctrl",
+    "HYPER_GR4",
+    "HYPER_IHC4",
+    "HYPER_MEGA_MHC",
+    "HYPER_INKLING_CTRL",
+    # mate_sparse_r4kv.cu
+    "mate_cuda_qsa_hytopk_select",
+    "mate_cuda_r4kv_sparse_block_decode",
+    "mate_cuda_mla_indexpool_select",
+    "mate_cuda_mla_sparse_decode",
+    "mate_cuda_mla_fp4_pack",
+    "mate_cuda_mla_fp4_decode",
+    "mate_cuda_mla_dual2p5_pack",
+    "mate_cuda_mla_dual2p5_decode",
+    # mate_doorbell_moe.cu
+    "mate_cuda_doorbell_kick",
+    "mate_cuda_build_graph_slot_ids",
+    "mate_cuda_doorbell_wait",
+    "mate_cuda_psr_merge_partials",
+    # mate_nvfp4_moe.cu
+    "mate_cuda_grouped_moe_nvfp4",
+    "mate_cuda_grouped_moe_mxfp8",
+    # mate_spec_gpu.cu
+    "mate_cuda_spec_verify_greedy",
+    "mate_cuda_spec_verify_stochastic",
+    "mate_cuda_gpu_sample_top_p_min_p",
+    "mate_cuda_softcap_gumbel_sample",
+    "mate_cuda_polygraph_update_plan",
+    "mate_cuda_polygraph_tile_guard_copy",
+    "mate_cuda_damoe_select_switch_bucket",
+    "mate_cuda_ostinato_budget_horizon",
+    "MateCppSuffixTrie",
+    # mate_inkling_engine.cu
+    "mate_cuda_inkling_pre_attn_fused",
+    "mate_cuda_inkling_bf16_gemv_fused",
+    "mate_cuda_inkling_bf16_gemv_qkv3",
+    "mate_cuda_inkling_fp8_gemv_fused",
+    "mate_cuda_inkling_fp8_gemv_qkv3",
+    "mate_cuda_inkling_qkv_sconv_clip_write",
+    "mate_cuda_inkling_splitk_attn_gate",
+    "mate_cuda_inkling_post_attn_mlp_pre",
+    "mate_cuda_inkling_post_mlp_res",
+    "mate_cuda_inkling_router_topk",
+    "mate_cuda_inkling_set_l2_persistence",
+    "mate_cuda_inkling_reset_l2_persistence",
+    "mate_cuda_inkling_loopquant_svh_clip",
+    "mate_cuda_inkling_loopvq_encode",
+    "mate_cuda_inkling_loopvq_decode",
+    # mate_offload_async.cu
+    "MateAsyncOffloadManager",
+    "OFFLOAD_TIER_NONE",
+    "OFFLOAD_TIER_VRAM",
+    "OFFLOAD_TIER_RAM",
+    "OFFLOAD_TIER_NVME",
+})
+
+_FRONTIER_OP_PREFIXES: tuple[str, ...] = (
+    "mate_cuda_grouped_moe_",
+    "mate_cuda_moe_",
+    "mate_cuda_hyper_",
+    "mate_cuda_inkling_",
+    "mate_cuda_qsa_",
+    "mate_cuda_mla_",
+    "mate_cuda_doorbell_",
+    "mate_cuda_psr_",
+    "mate_cuda_spec_verify_",
+    "mate_cuda_gpu_sample_",
+    "mate_cuda_polygraph_",
+    "mate_cuda_damoe_",
+    "mate_cuda_ostinato_",
+    "OFFLOAD_TIER_",
+    "HYPER_",
+)
+
+
+def _is_frontier_symbol(name: str) -> bool:
+    if name in _FRONTIER_OP_NAMES:
+        return True
+    return name.startswith(_FRONTIER_OP_PREFIXES)
+
+
+class _CoreFrontierExtProxy:
+    """Transparent proxy delegating core ops to mate_cuda_ext_core and lazily
+    compiling/loading mate_cuda_ext_frontier only when a frontier symbol is accessed.
+    """
+
+    def __init__(self, core_mod: Any, frontier_loader: Callable[[], Any]) -> None:
+        object.__setattr__(self, "_core", core_mod)
+        object.__setattr__(self, "_frontier", None)
+        object.__setattr__(self, "_frontier_loader", frontier_loader)
+
+    @property
+    def frontier_loaded(self) -> bool:
+        return object.__getattribute__(self, "_frontier") is not None
+
+    def _ensure_frontier(self) -> Any:
+        frontier = object.__getattribute__(self, "_frontier")
+        if frontier is None:
+            loader = object.__getattribute__(self, "_frontier_loader")
+            frontier = loader()
+            object.__setattr__(self, "_frontier", frontier)
+        return frontier
+
+    def __getattr__(self, name: str) -> Any:
+        core = object.__getattribute__(self, "_core")
+        val = getattr(core, name, _MISSING)
+        if val is not _MISSING:
+            return val
+
+        frontier = object.__getattribute__(self, "_frontier")
+        if frontier is not None:
+            val = getattr(frontier, name, _MISSING)
+            if val is not _MISSING:
+                return val
+            raise AttributeError(f"mate CUDA extension has no attribute {name!r}")
+
+        if not _is_frontier_symbol(name):
+            raise AttributeError(f"mate CUDA extension has no attribute {name!r}")
+
+        frontier = self._ensure_frontier()
+        val = getattr(frontier, name, _MISSING)
+        if val is not _MISSING:
+            return val
+        raise AttributeError(f"mate CUDA frontier extension has no attribute {name!r}")
+
+    def __dir__(self) -> list[str]:
+        core = object.__getattribute__(self, "_core")
+        frontier = object.__getattribute__(self, "_frontier")
+        names = set(dir(core))
+        if frontier is not None:
+            names |= set(dir(frontier))
+        else:
+            names |= set(_FRONTIER_OP_NAMES)
+        return sorted(names)
+
+
+def _cuda_build_fingerprint(
+    cuda_flags: list[str] | None = None,
+    tracked_files: tuple[str, ...] | None = None,
+) -> dict[str, str]:
     flags = _extra_cuda_cflags() if cuda_flags is None else list(cuda_flags)
+    files = _CUDA_TRACKED_FILES if tracked_files is None else tracked_files
     src_hasher = hashlib.sha256()
     csrc_dir = _CSRC_PATH.parent
-    for fname in _CUDA_TRACKED_FILES:
+    for fname in files:
         p = csrc_dir / fname
         if p.is_file():
             src_hasher.update(fname.encode("ascii"))
@@ -269,6 +484,20 @@ def _cuda_build_fingerprint(cuda_flags: list[str] | None = None) -> dict[str, st
         "cuda": cuda_ver,
         "arch": arch_tag,
     }
+
+
+def _core_build_fingerprint(cuda_flags: list[str] | None = None) -> dict[str, str]:
+    return _cuda_build_fingerprint(
+        cuda_flags=_core_cuda_cflags(cuda_flags),
+        tracked_files=_CORE_TRACKED_FILES,
+    )
+
+
+def _frontier_build_fingerprint(cuda_flags: list[str] | None = None) -> dict[str, str]:
+    return _cuda_build_fingerprint(
+        cuda_flags=cuda_flags,
+        tracked_files=_FRONTIER_TRACKED_FILES,
+    )
 
 
 def _default_max_jobs() -> int:
@@ -321,15 +550,28 @@ def _default_max_jobs() -> int:
 
 def _cache_build_dir() -> Path:
     fp = _cuda_build_fingerprint()
-    base = Path(os.environ.get("MATE_CUDA_EXT_CACHE", str(_DEFAULT_CACHE_DIR)))
     # Keep a stable per-(torch, cuda, arch, flags) build dir so ninja reuses unchanged .o files.
-    build_dir = base / f"mate_cuda_t{fp['torch']}_cu{fp['cuda']}_{fp['arch']}_{fp['flags_hash']}"
+    build_dir = _expected_cache_build_dir(fp, prefix="mate_cuda")
     build_dir.mkdir(parents=True, exist_ok=True)
     return build_dir
 
 
-def _load_so_module(so_path: Path) -> Any:
-    spec = importlib.util.spec_from_file_location("mate_cuda_ext_native", str(so_path))
+def _core_cache_build_dir(fp: dict[str, str] | None = None) -> Path:
+    core_fp = _core_build_fingerprint() if fp is None else fp
+    build_dir = _expected_cache_build_dir(core_fp, prefix="mate_cuda_core")
+    build_dir.mkdir(parents=True, exist_ok=True)
+    return build_dir
+
+
+def _frontier_cache_build_dir(fp: dict[str, str] | None = None) -> Path:
+    frontier_fp = _frontier_build_fingerprint() if fp is None else fp
+    build_dir = _expected_cache_build_dir(frontier_fp, prefix="mate_cuda_frontier")
+    build_dir.mkdir(parents=True, exist_ok=True)
+    return build_dir
+
+
+def _load_so_module(so_path: Path, module_name: str = "mate_cuda_ext_native") -> Any:
+    spec = importlib.util.spec_from_file_location(module_name, str(so_path))
     if spec is None or spec.loader is None:
         raise ImportError(f"could not create import spec for {so_path}")
     mod = importlib.util.module_from_spec(spec)
@@ -347,7 +589,25 @@ def _meta_matches(meta_path: Path, fp: dict[str, str]) -> bool:
     return all(meta.get(k) == fp[k] for k in ("src_hash", "flags_hash", "torch", "cuda", "arch"))
 
 
-def _try_load_prebuilt(build_dir: Path, fp: dict[str, str]) -> Any | None:
+def _try_load_cached_so(
+    build_dir: Path,
+    fp: dict[str, str],
+    ext_filename: str,
+    module_name: str,
+) -> Any | None:
+    if os.environ.get("MATE_CUDA_FORCE_REBUILD", "").strip() == "1":
+        return None
+    cached_so = build_dir / ext_filename
+    cached_meta = build_dir / "mate_cuda_meta.json"
+    if cached_so.is_file() and _meta_matches(cached_meta, fp):
+        try:
+            return _load_so_module(cached_so, module_name=module_name)
+        except Exception:
+            return None
+    return None
+
+
+def _try_load_explicit_prebuilt(fp: dict[str, str]) -> Any | None:
     if os.environ.get("MATE_CUDA_FORCE_REBUILD", "").strip() == "1":
         return None
 
@@ -361,7 +621,7 @@ def _try_load_prebuilt(build_dir: Path, fp: dict[str, str]) -> Any | None:
             strict = os.environ.get("MATE_CUDA_EXT_PREBUILT_STRICT", "1").strip() != "0"
             if (not strict) or _meta_matches(meta_cand, fp):
                 try:
-                    return _load_so_module(so_path)
+                    return _load_so_module(so_path, module_name="mate_cuda_ext_native")
                 except Exception:
                     pass
 
@@ -373,18 +633,168 @@ def _try_load_prebuilt(build_dir: Path, fp: dict[str, str]) -> Any | None:
             strict = os.environ.get("MATE_CUDA_EXT_PREBUILT_STRICT", "1").strip() != "0"
             if (not strict) or (not meta_cand.is_file()) or _meta_matches(meta_cand, fp):
                 try:
-                    return _load_so_module(cand)
+                    return _load_so_module(cand, module_name="mate_cuda_ext_native")
                 except Exception:
                     pass
-
-    cached_so = build_dir / _EXT_FILENAME
-    cached_meta = build_dir / "mate_cuda_meta.json"
-    if cached_so.is_file() and _meta_matches(cached_meta, fp):
-        try:
-            return _load_so_module(cached_so)
-        except Exception:
-            return None
     return None
+
+
+def _try_load_prebuilt(build_dir: Path, fp: dict[str, str]) -> Any | None:
+    explicit = _try_load_explicit_prebuilt(fp)
+    if explicit is not None:
+        return explicit
+    return _try_load_cached_so(build_dir, fp, _EXT_FILENAME, "mate_cuda_ext_native")
+
+
+def _configure_jit_env(cuda_flags: list[str]) -> bool:
+    verbose = os.environ.get("MATE_CUDA_EXT_VERBOSE", "").strip() == "1"
+    if "MAX_JOBS" not in os.environ:
+        env_jobs = os.environ.get("MATE_CUDA_MAX_JOBS", "").strip()
+        os.environ["MAX_JOBS"] = env_jobs if env_jobs else str(_default_max_jobs())
+    arch_env = os.environ.get("TORCH_CUDA_ARCH_LIST", "").strip()
+    if "-DMATE_ARCH_SM120A=1" in cuda_flags:
+        if not arch_env or arch_env in ("12.0", "12.0+PTX"):
+            os.environ["TORCH_CUDA_ARCH_LIST"] = "12.0a"
+    elif not arch_env and torch.cuda.is_available():
+        major, minor = torch.cuda.get_device_capability()
+        os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
+    return verbose
+
+
+def _jit_compile_module(
+    *,
+    name: str,
+    source_files: tuple[str, ...],
+    cuda_flags: list[str],
+    build_dir: Path,
+    fp: dict[str, str],
+    banner: str,
+) -> Any:
+    from torch.utils.cpp_extension import load
+
+    verbose = _configure_jit_env(cuda_flags)
+    csrc_dir = _CSRC_PATH.parent
+    print(banner, file=sys.stderr, flush=True)
+    t_jit = time.perf_counter()
+    mod = load(
+        name=name,
+        sources=[str(csrc_dir / fname) for fname in source_files],
+        extra_include_paths=[str(csrc_dir)],
+        build_directory=str(build_dir),
+        extra_cflags=["/O2"] if os.name == "nt" else ["-O3"],
+        extra_cuda_cflags=cuda_flags,
+        verbose=verbose,
+    )
+    print(
+        f"[mate] {name} ready in {time.perf_counter() - t_jit:.1f}s.",
+        file=sys.stderr,
+        flush=True,
+    )
+    try:
+        (build_dir / "mate_cuda_meta.json").write_text(
+            json.dumps(fp, indent=2), encoding="utf-8"
+        )
+    except OSError:
+        pass
+    return mod
+
+
+def _load_core_extension() -> Any:
+    cuda_flags = _core_cuda_cflags()
+    fp = _core_build_fingerprint(cuda_flags)
+    build_dir = _core_cache_build_dir(fp)
+
+    cached = _try_load_cached_so(build_dir, fp, _CORE_EXT_FILENAME, "mate_cuda_ext_core")
+    if cached is not None:
+        return cached
+
+    if not _CSRC_PATH.is_file() or _find_nvcc() is None:
+        raise RuntimeError(
+            "mate CUDA core extension cache unavailable and nvcc/source is unavailable for JIT build"
+        )
+
+    return _jit_compile_module(
+        name="mate_cuda_ext_core",
+        source_files=_CORE_SOURCE_FILES,
+        cuda_flags=cuda_flags,
+        build_dir=build_dir,
+        fp=fp,
+        banner="[mate] Compiling core CUDA kernels (6 TUs; first run only, cached afterward)...",
+    )
+
+
+def _load_frontier_extension() -> Any:
+    global _FRONTIER_MOD, _FRONTIER_BUILD_FAILED, _LAST_ERROR
+    if _FRONTIER_MOD is not None:
+        return _FRONTIER_MOD
+    if _FRONTIER_BUILD_FAILED:
+        raise RuntimeError(f"mate CUDA frontier extension build previously failed: {_LAST_ERROR}")
+
+    cuda_flags = _extra_cuda_cflags()
+    fp = _frontier_build_fingerprint(cuda_flags)
+    build_dir = _frontier_cache_build_dir(fp)
+
+    cached = _try_load_cached_so(
+        build_dir, fp, _FRONTIER_EXT_FILENAME, "mate_cuda_ext_frontier"
+    )
+    if cached is not None:
+        _FRONTIER_MOD = cached
+        return _FRONTIER_MOD
+
+    if not _FRONTIER_CSRC_PATH.is_file() or _find_nvcc() is None:
+        exc = RuntimeError(
+            "mate CUDA frontier extension cache unavailable and nvcc/source is unavailable for JIT build"
+        )
+        _FRONTIER_BUILD_FAILED = True
+        _LAST_ERROR = exc
+        raise exc
+
+    try:
+        _FRONTIER_MOD = _jit_compile_module(
+            name="mate_cuda_ext_frontier",
+            source_files=_FRONTIER_SOURCE_FILES,
+            cuda_flags=cuda_flags,
+            build_dir=build_dir,
+            fp=fp,
+            banner="[mate] Compiling frontier CUDA kernels (10 TUs; lazy first access, cached afterward)...",
+        )
+    except Exception as exc:
+        _FRONTIER_BUILD_FAILED = True
+        _LAST_ERROR = exc
+        raise
+    return _FRONTIER_MOD
+
+
+def _load_extension() -> Any:
+    """Compile or load the native CUDA extension (split core+frontier by default)."""
+    if _is_monolithic_by_env():
+        cuda_flags = _extra_cuda_cflags()
+        fp = _cuda_build_fingerprint(cuda_flags)
+        build_dir = _cache_build_dir()
+        prebuilt = _try_load_prebuilt(build_dir, fp)
+        if prebuilt is not None:
+            return prebuilt
+        if not _CSRC_PATH.is_file() or _find_nvcc() is None:
+            raise RuntimeError(
+                "mate CUDA extension prebuilt .so failed to load and nvcc/source is unavailable for JIT build"
+            )
+        return _jit_compile_module(
+            name="mate_cuda_ext_native",
+            source_files=_MONOLITHIC_SOURCE_FILES,
+            cuda_flags=cuda_flags,
+            build_dir=build_dir,
+            fp=fp,
+            banner="[mate] Compiling native CUDA kernels (monolithic; first run only, cached afterward)...",
+        )
+
+    cuda_flags = _extra_cuda_cflags()
+    mono_fp = _cuda_build_fingerprint(cuda_flags)
+    explicit_prebuilt = _try_load_explicit_prebuilt(mono_fp)
+    if explicit_prebuilt is not None:
+        return explicit_prebuilt
+
+    core_mod = _load_core_extension()
+    return _CoreFrontierExtProxy(core_mod, _load_frontier_extension)
 
 
 def get_cuda_ext() -> Any:
@@ -399,79 +809,8 @@ def get_cuda_ext() -> Any:
             "mate CUDA extension unavailable (requires CUDA GPU and either a prebuilt .so or nvcc)"
         )
 
-    cuda_flags = _extra_cuda_cflags()
-    fp = _cuda_build_fingerprint(cuda_flags)
-    build_dir = _cache_build_dir()
-
-    prebuilt = _try_load_prebuilt(build_dir, fp)
-    if prebuilt is not None:
-        _EXT_MOD = prebuilt
-        return _EXT_MOD
-
-    if not _CSRC_PATH.is_file() or _find_nvcc() is None:
-        exc = RuntimeError(
-            "mate CUDA extension prebuilt .so failed to load and nvcc/source is unavailable for JIT build"
-        )
-        _EXT_BUILD_FAILED = True
-        _LAST_ERROR = exc
-        raise exc
-
-    from torch.utils.cpp_extension import load
-
-    verbose = os.environ.get("MATE_CUDA_EXT_VERBOSE", "").strip() == "1"
-    if "MAX_JOBS" not in os.environ:
-        env_jobs = os.environ.get("MATE_CUDA_MAX_JOBS", "").strip()
-        os.environ["MAX_JOBS"] = env_jobs if env_jobs else str(_default_max_jobs())
-    arch_env = os.environ.get("TORCH_CUDA_ARCH_LIST", "").strip()
-    if "-DMATE_ARCH_SM120A=1" in cuda_flags:
-        if not arch_env or arch_env in ("12.0", "12.0+PTX"):
-            os.environ["TORCH_CUDA_ARCH_LIST"] = "12.0a"
-    elif not arch_env and torch.cuda.is_available():
-        major, minor = torch.cuda.get_device_capability()
-        os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
     try:
-        print(
-            "[mate] Compiling native CUDA kernels (first run only; cached afterward)...",
-            file=sys.stderr,
-            flush=True,
-        )
-        _t_jit = time.perf_counter()
-        _EXT_MOD = load(
-            name="mate_cuda_ext_native",
-            sources=[
-                str(_CSRC_PATH),
-                str(_CSRC_PATH.parent / "mate_gemv_v3.cu"),
-                str(_CSRC_PATH.parent / "mate_t2tc.cu"),
-                str(_CSRC_PATH.parent / "mate_e8_v3.cu"),
-                str(_CSRC_PATH.parent / "mate_gdn.cu"),
-                str(_CSRC_PATH.parent / "mate_r4kv.cu"),
-                str(_CSRC_PATH.parent / "mate_moe_gemv.cu"),
-                str(_CSRC_PATH.parent / "mate_screened_head.cu"),
-                str(_CSRC_PATH.parent / "mate_hyper_res.cu"),
-                str(_CSRC_PATH.parent / "mate_sparse_r4kv.cu"),
-                str(_CSRC_PATH.parent / "mate_doorbell_moe.cu"),
-                str(_CSRC_PATH.parent / "mate_nvfp4_moe.cu"),
-                str(_CSRC_PATH.parent / "mate_spec_gpu.cu"),
-                str(_CSRC_PATH.parent / "mate_inkling_engine.cu"),
-                str(_CSRC_PATH.parent / "mate_offload_async.cu"),
-            ],
-            extra_include_paths=[str(_CSRC_PATH.parent)],
-            build_directory=str(build_dir),
-            extra_cflags=["/O2"] if os.name == "nt" else ["-O3"],
-            extra_cuda_cflags=cuda_flags,
-            verbose=verbose,
-        )
-        print(
-            f"[mate] Native CUDA kernels ready in {time.perf_counter() - _t_jit:.1f}s.",
-            file=sys.stderr,
-            flush=True,
-        )
-        try:
-            (build_dir / "mate_cuda_meta.json").write_text(
-                json.dumps(fp, indent=2), encoding="utf-8"
-            )
-        except OSError:
-            pass
+        _EXT_MOD = _load_extension()
     except Exception as exc:
         _EXT_BUILD_FAILED = True
         _LAST_ERROR = exc
@@ -516,9 +855,10 @@ def _strip_cpp_comments_and_strings(src: str) -> str:
     return "".join(out)
 
 
-def verify_cuda_source_syntax(path: Path | None = None) -> dict[str, Any]:
-    """Validate CUDA C++ source file presence, ASCII cleanliness, delimiter balance, and symbols."""
-    src_path = _CSRC_PATH if path is None else Path(path)
+def _verify_single_cuda_file(
+    src_path: Path,
+    required_symbols: tuple[str, ...] = (),
+) -> dict[str, Any]:
     if not src_path.is_file():
         raise FileNotFoundError(f"CUDA kernel source not found: {src_path}")
 
@@ -553,6 +893,26 @@ def verify_cuda_source_syntax(path: Path | None = None) -> dict[str, Any]:
             f"unclosed delimiter expecting {exp_ch!r} opened at line {start_line} in {src_path}"
         )
 
+    missing = [sym for sym in required_symbols if sym not in text]
+    if missing:
+        raise ValueError(f"missing required CUDA source symbols in {src_path}: {missing}")
+
+    if "roundf(" in stripped:
+        raise ValueError(f"found roundf() in {src_path}; use rintf() for round-half-to-even")
+
+    return {
+        "path": str(src_path),
+        "bytes": len(raw),
+        "lines": text.count("\n") + 1,
+        "ascii_only": True,
+        "balanced_delimiters": True,
+        "symbols_present": list(required_symbols),
+    }
+
+
+def verify_cuda_source_syntax(path: Path | None = None) -> dict[str, Any]:
+    """Validate CUDA C++ source file presence, ASCII cleanliness, delimiter balance, and symbols."""
+    src_path = _CSRC_PATH if path is None else Path(path)
     required_symbols = (
         "mate_cuda_signed_fwht",
         "mate_cuda_trellis_gemv",
@@ -568,18 +928,16 @@ def verify_cuda_source_syntax(path: Path | None = None) -> dict[str, Any]:
         "__launch_bounds__",
         "rintf(",
     )
-    missing = [sym for sym in required_symbols if sym not in text]
-    if missing:
-        raise ValueError(f"missing required CUDA source symbols: {missing}")
-
-    if "roundf(" in stripped:
-        raise ValueError("found roundf() in CUDA source; use rintf() for round-half-to-even")
-
-    return {
-        "path": str(src_path),
-        "bytes": len(raw),
-        "lines": text.count("\n") + 1,
-        "ascii_only": True,
-        "balanced_delimiters": True,
-        "symbols_present": list(required_symbols),
-    }
+    report = _verify_single_cuda_file(src_path, required_symbols=required_symbols)
+    if path is None:
+        frontier_report = _verify_single_cuda_file(
+            _FRONTIER_CSRC_PATH,
+            required_symbols=(
+                "PYBIND11_MODULE(TORCH_EXTENSION_NAME",
+                "mate_cuda_e8_decode_attn_v3",
+                "register_moe_ops",
+                "register_offload_async_ops",
+            ),
+        )
+        report["frontier_module"] = frontier_report
+    return report

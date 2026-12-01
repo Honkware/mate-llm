@@ -82,6 +82,32 @@ std::vector<torch::Tensor> mate_cuda_conv1d_gdn_decode_step_fwht_i8(
     int64_t subspace_dim,
     double norm_eps = 1e-6);
 
+std::vector<torch::Tensor> mate_cuda_conv1d_gdn_ab_decode_step_dh_fwht_i8(
+    torch::Tensor qkv_raw,
+    torch::Tensor conv_state,
+    torch::Tensor conv_weight,
+    c10::optional<torch::Tensor> conv_bias,
+    torch::Tensor pos_t,
+    torch::Tensor z,
+    torch::Tensor x_i8,
+    torch::Tensor x_sc,
+    torch::Tensor ab_w_rot_i8,
+    torch::Tensor ab_row_sc,
+    torch::Tensor A_log,
+    torch::Tensor dt_bias,
+    torch::Tensor norm_w,
+    torch::Tensor state,
+    torch::Tensor out_signs,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    int64_t ab_subspace_dim,
+    int64_t out_subspace_dim,
+    double norm_eps = 1e-6,
+    c10::optional<torch::Tensor> qkv_dh_signs = c10::nullopt,
+    int64_t dh_subspace_dim = 0);
+
 torch::Tensor mate_cuda_bf16_skinny_gemv(
     torch::Tensor x_bf16,
     torch::Tensor w_bf16,

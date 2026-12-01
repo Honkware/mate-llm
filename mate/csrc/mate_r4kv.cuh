@@ -104,7 +104,36 @@ torch::Tensor mate_cuda_qk_norm_rope_r4_pack_ext(
     double weight_offset = 0.0,
     bool rotate_q = true,
     double v_norm_eps = 0.0,
-    c10::optional<torch::Tensor> carrier_bk_opt = c10::nullopt);
+    c10::optional<torch::Tensor> carrier_bk_opt = c10::nullopt,
+    c10::optional<torch::Tensor> q_dh_signs_opt = c10::nullopt,
+    c10::optional<torch::Tensor> k_dh_signs_opt = c10::nullopt,
+    c10::optional<torch::Tensor> v_dh_signs_opt = c10::nullopt,
+    int64_t dh_subspace_dim = 0);
+
+torch::Tensor mate_cuda_qk_norm_rope_r4_pack_dh(
+    torch::Tensor q_in,
+    torch::Tensor k_in,
+    torch::Tensor v_in,
+    c10::optional<torch::Tensor> q_norm_w,
+    c10::optional<torch::Tensor> k_norm_w,
+    torch::Tensor cos_cache,
+    torch::Tensor sin_cache,
+    torch::Tensor pos_t,
+    torch::Tensor k_packed,
+    torch::Tensor k_scales,
+    torch::Tensor v_packed,
+    torch::Tensor v_scales,
+    int64_t k_bits,
+    int64_t v_bits,
+    double norm_eps = 1e-6,
+    double weight_offset = 0.0,
+    bool rotate_q = true,
+    double v_norm_eps = 0.0,
+    c10::optional<torch::Tensor> carrier_bk_opt = c10::nullopt,
+    c10::optional<torch::Tensor> q_dh_signs_opt = c10::nullopt,
+    c10::optional<torch::Tensor> k_dh_signs_opt = c10::nullopt,
+    c10::optional<torch::Tensor> v_dh_signs_opt = c10::nullopt,
+    int64_t dh_subspace_dim = 0);
 
 void mate_cuda_r4_pack_range_ext(
     torch::Tensor k_in,

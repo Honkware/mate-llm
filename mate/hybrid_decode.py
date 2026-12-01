@@ -118,6 +118,51 @@ GDN_STATE_DAMP: int = 4
 GDN_STATE_LEAPQUANT: int = 5
 
 
+def _unpack_residual_rmsnorm_fwht_i8_result(
+    res: tuple[Any, ...],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Unpack 3-tuple (x_i8, x_sc, updated_res) or 4-tuple (x_i8, x_sc, x_bias, updated_res)."""
+    if len(res) == 4:
+        return res[0], res[1], res[2], res[3]
+    return res[0], res[1], None, res[2]
+
+
+def _unpack_swiglu_packed_fwht_i8_result(
+    res: tuple[Any, ...],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Unpack 2-tuple (x_i8, x_sc) or 3-tuple (x_i8, x_sc, x_bias) from SwiGLU/GeGLU FWHT i8."""
+    if len(res) == 3:
+        return res[0], res[1], res[2]
+    return res[0], res[1], None
+
+
+def _forward_from_rotated_i8_with_bias(
+    proj: Any,
+    x_i8: torch.Tensor,
+    x_sc: torch.Tensor,
+    *,
+    out_dtype: torch.dtype,
+    x_bias: torch.Tensor | None = None,
+    packed: bool = False,
+) -> Any:
+    """Forward pre-quantized rotated INT8 activations with optional x_bias into TrellisLinear or FusedTrellisProjection."""
+    fn = proj.forward_packed_from_rotated_i8 if packed else proj.forward_from_rotated_i8
+    if x_bias is not None:
+        try:
+            return fn(x_i8, x_sc, out_dtype=out_dtype, x_bias=x_bias)
+        except TypeError:
+            fused_lin = getattr(proj, "fused_linear", None)
+            if fused_lin is not None and getattr(proj, "shared_signs", False):
+                try:
+                    y = fused_lin.forward_from_rotated_i8(
+                        x_i8, x_sc, out_dtype=out_dtype, x_bias=x_bias
+                    )
+                    return y if packed else proj._split_output(y)
+                except TypeError:
+                    pass
+    return fn(x_i8, x_sc, out_dtype=out_dtype)
+
+
 def gdn_conv1d_tree_corrx0_ref(
     x_spec: torch.Tensor,
     ring_state: torch.Tensor,
@@ -1946,6 +1991,28 @@ class HybridFastDecodeRunner:
                 subspace_dim=int(lm_lin.subspace_dim),
                 coarse_bits=self._screened_head_coarse_bits,
             )
+
+        # Optional BF16/FP16 Screened LM-Head (Wave 3B opt-in via MATE_SCREENED_LM_HEAD=1).
+        self._screened_bf16_lm_head: Any = None
+        if (
+            os.environ.get("MATE_SCREENED_LM_HEAD", "0") == "1"
+            and not isinstance(self._lm_head, _TRELLIS_LIKE)
+        ):
+            try:
+                from .screened_lm_head import ScreenedBF16LMHead  # type: ignore[import-not-found]
+
+                if isinstance(self._lm_head, ScreenedBF16LMHead):
+                    self._screened_bf16_lm_head = self._lm_head
+                elif isinstance(self._lm_head, nn.Linear):
+                    if hasattr(ScreenedBF16LMHead, "from_linear"):
+                        self._screened_bf16_lm_head = ScreenedBF16LMHead.from_linear(
+                            self._lm_head,
+                            final_logit_softcapping=self._final_logit_softcapping,
+                        )
+                    else:
+                        self._screened_bf16_lm_head = ScreenedBF16LMHead(self._lm_head.weight)
+            except Exception:
+                self._screened_bf16_lm_head = None
 
         rotary_emb = getattr(backbone, "rotary_emb", None)
         layer_types = getattr(config, "layer_types", None)
@@ -3887,6 +3954,7 @@ class HybridFastDecodeRunner:
         x_2d: torch.Tensor,
         x_rot_i8: torch.Tensor | None = None,
         x_scales: torch.Tensor | None = None,
+        x_bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run shared expert reusing MoE rotated INT8 input or fused gate_up projection when available."""
         assert moe_spec.shared_expert is not None
@@ -3908,19 +3976,28 @@ class HybridFastDecodeRunner:
                     and act_fn is F.silu
                     and dn_p.uses_dp4a_i8(x_2d.dtype)
                 ):
-                    gu_out = gu_f.forward_packed_from_rotated_i8(
-                        x_rot_i8, x_scales, out_dtype=x_2d.dtype
+                    gu_out = _forward_from_rotated_i8_with_bias(
+                        gu_f,
+                        x_rot_i8,
+                        x_scales,
+                        out_dtype=x_2d.dtype,
+                        x_bias=x_bias,
+                        packed=True,
                     )
-                    act_i8, act_sc = cuda_ext.swiglu_packed_fwht_i8(
-                        gu_out,
-                        dn_p.signs_in,
-                        padded_in=dn_p.padded_in,
-                        subspace_dim=dn_p.subspace_dim,
+                    act_i8, act_sc, act_bias = _unpack_swiglu_packed_fwht_i8_result(
+                        cuda_ext.swiglu_packed_fwht_i8(
+                            gu_out,
+                            dn_p.signs_in,
+                            padded_in=dn_p.padded_in,
+                            subspace_dim=dn_p.subspace_dim,
+                        )
                     )
-                    sh_raw = dn_p.forward_from_rotated_i8(act_i8, act_sc, out_dtype=x_2d.dtype)
+                    sh_raw = _forward_from_rotated_i8_with_bias(
+                        dn_p, act_i8, act_sc, out_dtype=x_2d.dtype, x_bias=act_bias
+                    )
                 else:
-                    g_o, u_o = gu_f.forward_from_rotated_i8(
-                        x_rot_i8, x_scales, out_dtype=x_2d.dtype
+                    g_o, u_o = _forward_from_rotated_i8_with_bias(
+                        gu_f, x_rot_i8, x_scales, out_dtype=x_2d.dtype, x_bias=x_bias
                     )
                     sh_raw = dn_p(act_fn(g_o) * u_o)
             else:
@@ -3939,6 +4016,7 @@ class HybridFastDecodeRunner:
         h_mlp: torch.Tensor,
         x_rot_i8: torch.Tensor | None = None,
         x_scales: torch.Tensor | None = None,
+        x_bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Execute MoE block: Doorbell offload, Grouped T2TC/DP4A, LatentMoE, or PSR dense fallback."""
         orig_shape = h_mlp.shape
@@ -4118,7 +4196,7 @@ class HybridFastDecodeRunner:
                 )
             if moe_spec.shared_expert is not None:
                 sh_out = self._run_shared_expert(
-                    moe_spec, x_2d, x_rot_i8=x_rot_i8, x_scales=x_scales
+                    moe_spec, x_2d, x_rot_i8=x_rot_i8, x_scales=x_scales, x_bias=x_bias
                 )
                 y_2d = (y_2d.to(torch.float32) + sh_out).to(dtype=h_mlp.dtype)
             return y_2d.reshape(orig_shape)
@@ -5164,19 +5242,23 @@ class HybridFastDecodeRunner:
             ):
                 nw, n_eps, n_off = spec.post_attn_norm_params
                 h_mlp = torch.empty_like(residual)
-                moe_i8, moe_sc, hidden = cuda_ext.residual_rmsnorm_fwht_i8(
-                    attn_out,
-                    residual,
-                    nw,
-                    spec.moe.input_signs_in,
-                    eps=n_eps,
-                    padded_in=int(spec.moe.trellis_slabs["padded_in"]),
-                    subspace_dim=int(spec.moe.trellis_slabs["subspace_dim"]),
-                    weight_offset=n_off,
-                    normed_out=h_mlp,
+                moe_i8, moe_sc, moe_x_bias, hidden_new = _unpack_residual_rmsnorm_fwht_i8_result(
+                    cuda_ext.residual_rmsnorm_fwht_i8(
+                        attn_out,
+                        residual,
+                        nw,
+                        spec.moe.input_signs_in,
+                        eps=n_eps,
+                        padded_in=int(spec.moe.trellis_slabs["padded_in"]),
+                        subspace_dim=int(spec.moe.trellis_slabs["subspace_dim"]),
+                        weight_offset=n_off,
+                        normed_out=h_mlp,
+                    )
                 )
+                assert hidden_new is not None
+                hidden = hidden_new
                 mlp_out = self._run_moe_block(
-                    spec.moe, h_mlp, x_rot_i8=moe_i8, x_scales=moe_sc
+                    spec.moe, h_mlp, x_rot_i8=moe_i8, x_scales=moe_sc, x_bias=moe_x_bias
                 )
                 return hidden, mlp_out
             hidden = residual + attn_out
@@ -5198,20 +5280,24 @@ class HybridFastDecodeRunner:
             ):
                 paw, pa_eps, pa_off = spec.post_attn_norm_params
                 pnw, pn_eps, pn_off = spec.pre_ffn_norm_params
-                mlp_i8, mlp_sc, res2 = cuda_ext.gemma_postnorm_res_rmsnorm_fwht_i8(
-                    attn_out,
-                    residual,
-                    paw,
-                    pa_eps,
-                    pa_off,
-                    None,
-                    pnw,
-                    pn_eps,
-                    pn_off,
-                    spec.gate_up_fused.signs_in,
-                    padded_in=spec.gate_up_fused.padded_in,
-                    subspace_dim=spec.gate_up_fused.subspace_dim,
+                mlp_i8, mlp_sc, mlp_x_bias, res2_new = _unpack_residual_rmsnorm_fwht_i8_result(
+                    cuda_ext.gemma_postnorm_res_rmsnorm_fwht_i8(
+                        attn_out,
+                        residual,
+                        paw,
+                        pa_eps,
+                        pa_off,
+                        None,
+                        pnw,
+                        pn_eps,
+                        pn_off,
+                        spec.gate_up_fused.signs_in,
+                        padded_in=spec.gate_up_fused.padded_in,
+                        subspace_dim=spec.gate_up_fused.subspace_dim,
+                    )
                 )
+                assert res2_new is not None
+                res2 = res2_new
                 if (
                     spec.is_gelu_tanh
                     and spec.down_is_trellis
@@ -5219,21 +5305,36 @@ class HybridFastDecodeRunner:
                     and isinstance(spec.down_proj, _TRELLIS_LIKE)
                     and spec.down_proj.uses_dp4a_i8(res2.dtype)
                 ):
-                    gu = spec.gate_up_fused.forward_packed_from_rotated_i8(
-                        mlp_i8, mlp_sc, out_dtype=res2.dtype
+                    gu = _forward_from_rotated_i8_with_bias(
+                        spec.gate_up_fused,
+                        mlp_i8,
+                        mlp_sc,
+                        out_dtype=res2.dtype,
+                        x_bias=mlp_x_bias,
+                        packed=True,
                     )
-                    down_i8, down_sc = cuda_ext.geglu_packed_fwht_i8(
-                        gu,
-                        spec.down_proj.signs_in,
-                        padded_in=spec.down_proj.padded_in,
-                        subspace_dim=spec.down_proj.subspace_dim,
+                    down_i8, down_sc, down_x_bias = _unpack_swiglu_packed_fwht_i8_result(
+                        cuda_ext.geglu_packed_fwht_i8(
+                            gu,
+                            spec.down_proj.signs_in,
+                            padded_in=spec.down_proj.padded_in,
+                            subspace_dim=spec.down_proj.subspace_dim,
+                        )
                     )
-                    mlp_out = spec.down_proj.forward_from_rotated_i8(
-                        down_i8, down_sc, out_dtype=res2.dtype
+                    mlp_out = _forward_from_rotated_i8_with_bias(
+                        spec.down_proj,
+                        down_i8,
+                        down_sc,
+                        out_dtype=res2.dtype,
+                        x_bias=down_x_bias,
                     )
                 else:
-                    g_o, u_o = spec.gate_up_fused.forward_from_rotated_i8(
-                        mlp_i8, mlp_sc, out_dtype=res2.dtype
+                    g_o, u_o = _forward_from_rotated_i8_with_bias(
+                        spec.gate_up_fused,
+                        mlp_i8,
+                        mlp_sc,
+                        out_dtype=res2.dtype,
+                        x_bias=mlp_x_bias,
                     )
                     mlp_out = spec.down_proj(spec.act_fn(g_o) * u_o)
             else:
@@ -5271,17 +5372,22 @@ class HybridFastDecodeRunner:
         ):
             nw, n_eps, n_off = spec.post_attn_norm_params
             use_gu_i8 = spec.gate_up_fused.uses_dp4a_i8(residual.dtype)
+            mlp_x_bias_std: torch.Tensor | None = None
             if use_gu_i8:
-                mlp_i8, mlp_sc, hidden = cuda_ext.residual_rmsnorm_fwht_i8(
-                    attn_out,
-                    residual,
-                    nw,
-                    spec.gate_up_fused.signs_in,
-                    eps=n_eps,
-                    padded_in=spec.gate_up_fused.padded_in,
-                    subspace_dim=spec.gate_up_fused.subspace_dim,
-                    weight_offset=n_off,
+                mlp_i8, mlp_sc, mlp_x_bias_std, hidden_new = _unpack_residual_rmsnorm_fwht_i8_result(
+                    cuda_ext.residual_rmsnorm_fwht_i8(
+                        attn_out,
+                        residual,
+                        nw,
+                        spec.gate_up_fused.signs_in,
+                        eps=n_eps,
+                        padded_in=spec.gate_up_fused.padded_in,
+                        subspace_dim=spec.gate_up_fused.subspace_dim,
+                        weight_offset=n_off,
+                    )
                 )
+                assert hidden_new is not None
+                hidden = hidden_new
             else:
                 mlp_rot, hidden = cuda_ext.residual_rmsnorm_fwht(
                     attn_out,
@@ -5297,19 +5403,32 @@ class HybridFastDecodeRunner:
                 down_lin = spec.down_proj
                 assert isinstance(down_lin, _TRELLIS_LIKE)
                 if use_gu_i8:
-                    gu = spec.gate_up_fused.forward_packed_from_rotated_i8(
-                        mlp_i8, mlp_sc, out_dtype=hidden.dtype
+                    gu = _forward_from_rotated_i8_with_bias(
+                        spec.gate_up_fused,
+                        mlp_i8,
+                        mlp_sc,
+                        out_dtype=hidden.dtype,
+                        x_bias=mlp_x_bias_std,
+                        packed=True,
                     )
                 else:
                     gu = spec.gate_up_fused.forward_packed_from_rotated(mlp_rot, out_dtype=hidden.dtype)
                 if down_lin.uses_dp4a_i8(hidden.dtype):
-                    down_i8, down_sc = cuda_ext.swiglu_packed_fwht_i8(
-                        gu,
-                        down_lin.signs_in,
-                        padded_in=down_lin.padded_in,
-                        subspace_dim=down_lin.subspace_dim,
+                    down_i8, down_sc, down_x_bias = _unpack_swiglu_packed_fwht_i8_result(
+                        cuda_ext.swiglu_packed_fwht_i8(
+                            gu,
+                            down_lin.signs_in,
+                            padded_in=down_lin.padded_in,
+                            subspace_dim=down_lin.subspace_dim,
+                        )
                     )
-                    mlp_out = down_lin.forward_from_rotated_i8(down_i8, down_sc, out_dtype=hidden.dtype)
+                    mlp_out = _forward_from_rotated_i8_with_bias(
+                        down_lin,
+                        down_i8,
+                        down_sc,
+                        out_dtype=hidden.dtype,
+                        x_bias=down_x_bias,
+                    )
                 else:
                     down_rot = cuda_ext.swiglu_packed_fwht(
                         gu,
@@ -5320,8 +5439,12 @@ class HybridFastDecodeRunner:
                     mlp_out = down_lin.forward_from_rotated(down_rot, out_dtype=hidden.dtype)
             else:
                 if use_gu_i8:
-                    g_o, u_o = spec.gate_up_fused.forward_from_rotated_i8(
-                        mlp_i8, mlp_sc, out_dtype=hidden.dtype
+                    g_o, u_o = _forward_from_rotated_i8_with_bias(
+                        spec.gate_up_fused,
+                        mlp_i8,
+                        mlp_sc,
+                        out_dtype=hidden.dtype,
+                        x_bias=mlp_x_bias_std,
                     )
                 else:
                     g_o, u_o = spec.gate_up_fused.forward_from_rotated(mlp_rot, out_dtype=hidden.dtype)
@@ -5711,36 +5834,46 @@ class HybridFastDecodeRunner:
                     if spec.qkvz_fused.uses_dp4a_i8(hidden.dtype):
                         h_norm = None if use_fused_ab else torch.empty_like(hidden)
                         if pending_mlp_out is not None:
-                            x_i8, x_sc, hidden = cuda_ext.residual_rmsnorm_fwht_i8(
-                                pending_mlp_out,
-                                hidden,
-                                nw,
-                                spec.qkvz_fused.signs_in,
-                                eps=n_eps,
-                                padded_in=spec.qkvz_fused.padded_in,
-                                subspace_dim=spec.qkvz_fused.subspace_dim,
-                                weight_offset=n_off,
-                                normed_out=h_norm,
+                            x_i8, x_sc, x_bias, hidden_new = _unpack_residual_rmsnorm_fwht_i8_result(
+                                cuda_ext.residual_rmsnorm_fwht_i8(
+                                    pending_mlp_out,
+                                    hidden,
+                                    nw,
+                                    spec.qkvz_fused.signs_in,
+                                    eps=n_eps,
+                                    padded_in=spec.qkvz_fused.padded_in,
+                                    subspace_dim=spec.qkvz_fused.subspace_dim,
+                                    weight_offset=n_off,
+                                    normed_out=h_norm,
+                                )
                             )
+                            assert hidden_new is not None
+                            hidden = hidden_new
                             pending_mlp_out = None
                         else:
-                            x_i8, x_sc, _ = cuda_ext.residual_rmsnorm_fwht_i8(
-                                hidden,
-                                None,
-                                nw,
-                                spec.qkvz_fused.signs_in,
-                                eps=n_eps,
-                                padded_in=spec.qkvz_fused.padded_in,
-                                subspace_dim=spec.qkvz_fused.subspace_dim,
-                                weight_offset=n_off,
-                                normed_out=h_norm,
+                            x_i8, x_sc, x_bias, _ = _unpack_residual_rmsnorm_fwht_i8_result(
+                                cuda_ext.residual_rmsnorm_fwht_i8(
+                                    hidden,
+                                    None,
+                                    nw,
+                                    spec.qkvz_fused.signs_in,
+                                    eps=n_eps,
+                                    padded_in=spec.qkvz_fused.padded_in,
+                                    subspace_dim=spec.qkvz_fused.subspace_dim,
+                                    weight_offset=n_off,
+                                    normed_out=h_norm,
+                                )
                             )
                         if use_fused_ab:
                             x_i8_ab = x_i8
                             x_sc_ab = x_sc
                         residual = hidden
-                        qkv_lin, z_lin = spec.qkvz_fused.forward_from_rotated_i8(
-                            x_i8, x_sc, out_dtype=hidden.dtype
+                        qkv_lin, z_lin = _forward_from_rotated_i8_with_bias(
+                            spec.qkvz_fused,
+                            x_i8,
+                            x_sc,
+                            out_dtype=hidden.dtype,
+                            x_bias=x_bias,
                         )
                     else:
                         if pending_mlp_out is not None:
@@ -6305,46 +6438,62 @@ class HybridFastDecodeRunner:
                         if spec.qkv_fused.uses_dp4a_i8(hidden.dtype):
                             if pending_gemma is not None:
                                 p_out, (pw, peps, poff), p_sc = pending_gemma
-                                x_i8, x_sc, hidden = cuda_ext.gemma_postnorm_res_rmsnorm_fwht_i8(
-                                    p_out,
-                                    hidden,
-                                    pw,
-                                    peps,
-                                    poff,
-                                    p_sc,
-                                    nw,
-                                    n_eps,
-                                    n_off,
-                                    spec.qkv_fused.signs_in,
-                                    padded_in=spec.qkv_fused.padded_in,
-                                    subspace_dim=spec.qkv_fused.subspace_dim,
+                                x_i8, x_sc, x_bias, hidden_new = _unpack_residual_rmsnorm_fwht_i8_result(
+                                    cuda_ext.gemma_postnorm_res_rmsnorm_fwht_i8(
+                                        p_out,
+                                        hidden,
+                                        pw,
+                                        peps,
+                                        poff,
+                                        p_sc,
+                                        nw,
+                                        n_eps,
+                                        n_off,
+                                        spec.qkv_fused.signs_in,
+                                        padded_in=spec.qkv_fused.padded_in,
+                                        subspace_dim=spec.qkv_fused.subspace_dim,
+                                    )
                                 )
+                                assert hidden_new is not None
+                                hidden = hidden_new
                                 pending_gemma = None
                             elif pending_mlp_out is not None:
-                                x_i8, x_sc, hidden = cuda_ext.residual_rmsnorm_fwht_i8(
-                                    pending_mlp_out,
-                                    hidden,
-                                    nw,
-                                    spec.qkv_fused.signs_in,
-                                    eps=n_eps,
-                                    padded_in=spec.qkv_fused.padded_in,
-                                    subspace_dim=spec.qkv_fused.subspace_dim,
-                                    weight_offset=n_off,
+                                x_i8, x_sc, x_bias, hidden_new = _unpack_residual_rmsnorm_fwht_i8_result(
+                                    cuda_ext.residual_rmsnorm_fwht_i8(
+                                        pending_mlp_out,
+                                        hidden,
+                                        nw,
+                                        spec.qkv_fused.signs_in,
+                                        eps=n_eps,
+                                        padded_in=spec.qkv_fused.padded_in,
+                                        subspace_dim=spec.qkv_fused.subspace_dim,
+                                        weight_offset=n_off,
+                                    )
                                 )
+                                assert hidden_new is not None
+                                hidden = hidden_new
                                 pending_mlp_out = None
                             else:
-                                x_i8, x_sc, _ = cuda_ext.residual_rmsnorm_fwht_i8(
-                                    hidden,
-                                    None,
-                                    nw,
-                                    spec.qkv_fused.signs_in,
-                                    eps=n_eps,
-                                    padded_in=spec.qkv_fused.padded_in,
-                                    subspace_dim=spec.qkv_fused.subspace_dim,
-                                    weight_offset=n_off,
+                                x_i8, x_sc, x_bias, _ = _unpack_residual_rmsnorm_fwht_i8_result(
+                                    cuda_ext.residual_rmsnorm_fwht_i8(
+                                        hidden,
+                                        None,
+                                        nw,
+                                        spec.qkv_fused.signs_in,
+                                        eps=n_eps,
+                                        padded_in=spec.qkv_fused.padded_in,
+                                        subspace_dim=spec.qkv_fused.subspace_dim,
+                                        weight_offset=n_off,
+                                    )
                                 )
                             residual = hidden
-                            outs = spec.qkv_fused.forward_from_rotated_i8(x_i8, x_sc, out_dtype=hidden.dtype)
+                            outs = _forward_from_rotated_i8_with_bias(
+                                spec.qkv_fused,
+                                x_i8,
+                                x_sc,
+                                out_dtype=hidden.dtype,
+                                x_bias=x_bias,
+                            )
                         else:
                             hidden = _flush_pending_gemma(hidden)
                             if pending_mlp_out is not None:
@@ -6703,31 +6852,35 @@ class HybridFastDecodeRunner:
             if lm_lin.uses_dp4a_i8(hidden.dtype):
                 if pending_gemma is not None:
                     p_out, (pw, peps, poff), p_sc = pending_gemma
-                    lm_i8, lm_sc, _ = cuda_ext.gemma_postnorm_res_rmsnorm_fwht_i8(
-                        p_out,
-                        hidden,
-                        pw,
-                        peps,
-                        poff,
-                        p_sc,
-                        nw,
-                        n_eps,
-                        n_off,
-                        lm_lin.signs_in,
-                        padded_in=lm_lin.padded_in,
-                        subspace_dim=lm_lin.subspace_dim,
+                    lm_i8, lm_sc, lm_x_bias, _ = _unpack_residual_rmsnorm_fwht_i8_result(
+                        cuda_ext.gemma_postnorm_res_rmsnorm_fwht_i8(
+                            p_out,
+                            hidden,
+                            pw,
+                            peps,
+                            poff,
+                            p_sc,
+                            nw,
+                            n_eps,
+                            n_off,
+                            lm_lin.signs_in,
+                            padded_in=lm_lin.padded_in,
+                            subspace_dim=lm_lin.subspace_dim,
+                        )
                     )
                     pending_gemma = None
                 else:
-                    lm_i8, lm_sc, _ = cuda_ext.residual_rmsnorm_fwht_i8(
-                        pending_mlp_out if pending_mlp_out is not None else hidden,
-                        hidden if pending_mlp_out is not None else None,
-                        nw,
-                        lm_lin.signs_in,
-                        eps=n_eps,
-                        padded_in=lm_lin.padded_in,
-                        subspace_dim=lm_lin.subspace_dim,
-                        weight_offset=n_off,
+                    lm_i8, lm_sc, lm_x_bias, _ = _unpack_residual_rmsnorm_fwht_i8_result(
+                        cuda_ext.residual_rmsnorm_fwht_i8(
+                            pending_mlp_out if pending_mlp_out is not None else hidden,
+                            hidden if pending_mlp_out is not None else None,
+                            nw,
+                            lm_lin.signs_in,
+                            eps=n_eps,
+                            padded_in=lm_lin.padded_in,
+                            subspace_dim=lm_lin.subspace_dim,
+                            weight_offset=n_off,
+                        )
                     )
                 if (
                     greedy_argmax_only
@@ -6777,7 +6930,9 @@ class HybridFastDecodeRunner:
                         max_seq_len=self.max_seq_len,
                     )
                     return None, next_tok.reshape(())
-                logits = lm_lin.forward_from_rotated_i8(lm_i8, lm_sc, out_dtype=hidden.dtype).squeeze(1)
+                logits = _forward_from_rotated_i8_with_bias(
+                    lm_lin, lm_i8, lm_sc, out_dtype=hidden.dtype, x_bias=lm_x_bias
+                ).squeeze(1)
             else:
                 hidden = _flush_pending_gemma(hidden)
                 lm_rot, _ = cuda_ext.residual_rmsnorm_fwht(
@@ -6815,6 +6970,22 @@ class HybridFastDecodeRunner:
                     advance_seq_len=advance_seq_len,
                 )
                 return None, next_tok
+            if (
+                greedy_argmax_only
+                and self._screened_bf16_lm_head is not None
+                and (self._final_logit_softcapping is None or self._final_logit_softcapping > 0.0)
+            ):
+                argmax_fn = getattr(self._screened_bf16_lm_head, "forward_argmax", None)
+                if argmax_fn is None:
+                    argmax_fn = getattr(self._screened_bf16_lm_head, "greedy_argmax", None)
+                if callable(argmax_fn):
+                    res = argmax_fn(hidden.reshape(1, -1))
+                    next_tok = res[0] if isinstance(res, tuple) else res
+                    if isinstance(next_tok, torch.Tensor):
+                        next_tok = next_tok.reshape(())
+                    if next_token_out is not None and isinstance(next_tok, torch.Tensor):
+                        next_token_out.copy_(next_tok.to(dtype=next_token_out.dtype))
+                    return None, next_tok
             logits = self._lm_head(hidden).squeeze(1)
         if self._final_logit_softcapping is not None:
             cap_v = self._final_logit_softcapping
@@ -6899,17 +7070,25 @@ class HybridFastDecodeRunner:
                 and spec.qkv_fused.uses_dp4a_i8(hidden.dtype)
             ):
                 nw, n_eps, n_off = spec.in_norm_params
-                qkv_i8, qkv_sc, _ = cuda_ext.residual_rmsnorm_fwht_i8(
-                    hidden,
-                    None,
-                    nw,
-                    spec.qkv_fused.signs_in,
-                    eps=n_eps,
-                    padded_in=spec.qkv_fused.padded_in,
-                    subspace_dim=spec.qkv_fused.subspace_dim,
-                    weight_offset=n_off,
+                qkv_i8, qkv_sc, qkv_x_bias, _ = _unpack_residual_rmsnorm_fwht_i8_result(
+                    cuda_ext.residual_rmsnorm_fwht_i8(
+                        hidden,
+                        None,
+                        nw,
+                        spec.qkv_fused.signs_in,
+                        eps=n_eps,
+                        padded_in=spec.qkv_fused.padded_in,
+                        subspace_dim=spec.qkv_fused.subspace_dim,
+                        weight_offset=n_off,
+                    )
                 )
-                outs = spec.qkv_fused.forward_from_rotated_i8(qkv_i8, qkv_sc, out_dtype=hidden.dtype)
+                outs = _forward_from_rotated_i8_with_bias(
+                    spec.qkv_fused,
+                    qkv_i8,
+                    qkv_sc,
+                    out_dtype=hidden.dtype,
+                    x_bias=qkv_x_bias,
+                )
                 if spec.k_eq_v:
                     fused_qkv_out = (outs[0], outs[1], None)
                 else:
@@ -7945,33 +8124,43 @@ class HybridFastDecodeRunner:
                         nw, n_eps, n_off = spec.in_norm_params
                         h_norm = torch.empty_like(hidden)
                         if pending_mlp_out is not None:
-                            x_i8, x_sc, hidden = cuda_ext.residual_rmsnorm_fwht_i8(
-                                pending_mlp_out,
-                                hidden,
-                                nw,
-                                spec.qkvz_fused.signs_in,
-                                eps=n_eps,
-                                padded_in=spec.qkvz_fused.padded_in,
-                                subspace_dim=spec.qkvz_fused.subspace_dim,
-                                weight_offset=n_off,
-                                normed_out=h_norm,
+                            x_i8, x_sc, x_bias, hidden_new = _unpack_residual_rmsnorm_fwht_i8_result(
+                                cuda_ext.residual_rmsnorm_fwht_i8(
+                                    pending_mlp_out,
+                                    hidden,
+                                    nw,
+                                    spec.qkvz_fused.signs_in,
+                                    eps=n_eps,
+                                    padded_in=spec.qkvz_fused.padded_in,
+                                    subspace_dim=spec.qkvz_fused.subspace_dim,
+                                    weight_offset=n_off,
+                                    normed_out=h_norm,
+                                )
                             )
+                            assert hidden_new is not None
+                            hidden = hidden_new
                             pending_mlp_out = None
                         else:
-                            x_i8, x_sc, _ = cuda_ext.residual_rmsnorm_fwht_i8(
-                                hidden,
-                                None,
-                                nw,
-                                spec.qkvz_fused.signs_in,
-                                eps=n_eps,
-                                padded_in=spec.qkvz_fused.padded_in,
-                                subspace_dim=spec.qkvz_fused.subspace_dim,
-                                weight_offset=n_off,
-                                normed_out=h_norm,
+                            x_i8, x_sc, x_bias, _ = _unpack_residual_rmsnorm_fwht_i8_result(
+                                cuda_ext.residual_rmsnorm_fwht_i8(
+                                    hidden,
+                                    None,
+                                    nw,
+                                    spec.qkvz_fused.signs_in,
+                                    eps=n_eps,
+                                    padded_in=spec.qkvz_fused.padded_in,
+                                    subspace_dim=spec.qkvz_fused.subspace_dim,
+                                    weight_offset=n_off,
+                                    normed_out=h_norm,
+                                )
                             )
                         residual = hidden
-                        qkv_lin, z_lin = spec.qkvz_fused.forward_from_rotated_i8(
-                            x_i8, x_sc, out_dtype=hidden.dtype
+                        qkv_lin, z_lin = _forward_from_rotated_i8_with_bias(
+                            spec.qkvz_fused,
+                            x_i8,
+                            x_sc,
+                            out_dtype=hidden.dtype,
+                            x_bias=x_bias,
                         )
                     else:
                         if pending_mlp_out is not None:
@@ -8218,23 +8407,27 @@ class HybridFastDecodeRunner:
                 nw, n_eps, n_off = self._final_norm_params
                 lm_lin = self._lm_head
                 normed_out = torch.empty_like(hidden) if capture_hidden else None
-                lm_i8, lm_sc, pre_norm_res = cuda_ext.residual_rmsnorm_fwht_i8(
-                    pending_mlp_out if pending_mlp_out is not None else hidden,
-                    hidden if pending_mlp_out is not None else None,
-                    nw,
-                    lm_lin.signs_in,
-                    eps=n_eps,
-                    padded_in=lm_lin.padded_in,
-                    subspace_dim=lm_lin.subspace_dim,
-                    weight_offset=n_off,
-                    normed_out=normed_out,
+                lm_i8, lm_sc, lm_x_bias, pre_norm_res = _unpack_residual_rmsnorm_fwht_i8_result(
+                    cuda_ext.residual_rmsnorm_fwht_i8(
+                        pending_mlp_out if pending_mlp_out is not None else hidden,
+                        hidden if pending_mlp_out is not None else None,
+                        nw,
+                        lm_lin.signs_in,
+                        eps=n_eps,
+                        padded_in=lm_lin.padded_in,
+                        subspace_dim=lm_lin.subspace_dim,
+                        weight_offset=n_off,
+                        normed_out=normed_out,
+                    )
                 )
                 if capture_hidden and normed_out is not None:
-                    pre_h = pre_norm_res if pending_mlp_out is not None else hidden
+                    pre_h = pre_norm_res if (pending_mlp_out is not None and pre_norm_res is not None) else hidden
                     self._last_pre_norm_hidden_tap = pre_h.detach()
                     self._last_hidden_tap = normed_out.detach()
                     self._last_layer_taps = tuple(layer_taps) if layer_taps else (self._last_hidden_tap,)
-                logits = lm_lin.forward_from_rotated_i8(lm_i8, lm_sc, out_dtype=hidden.dtype)
+                logits = _forward_from_rotated_i8_with_bias(
+                    lm_lin, lm_i8, lm_sc, out_dtype=hidden.dtype, x_bias=lm_x_bias
+                )
             else:
                 if pending_mlp_out is not None:
                     hidden = hidden + pending_mlp_out
@@ -9046,33 +9239,43 @@ class HybridFastDecodeRunner:
                     nw, n_eps, n_off = spec.in_norm_params
                     h_norm = torch.empty_like(hidden)
                     if pending_mlp_out is not None:
-                        x_i8, x_sc, hidden = cuda_ext.residual_rmsnorm_fwht_i8(
-                            pending_mlp_out,
-                            hidden,
-                            nw,
-                            spec.qkvz_fused.signs_in,
-                            eps=n_eps,
-                            padded_in=spec.qkvz_fused.padded_in,
-                            subspace_dim=spec.qkvz_fused.subspace_dim,
-                            weight_offset=n_off,
-                            normed_out=h_norm,
+                        x_i8, x_sc, x_bias, hidden_new = _unpack_residual_rmsnorm_fwht_i8_result(
+                            cuda_ext.residual_rmsnorm_fwht_i8(
+                                pending_mlp_out,
+                                hidden,
+                                nw,
+                                spec.qkvz_fused.signs_in,
+                                eps=n_eps,
+                                padded_in=spec.qkvz_fused.padded_in,
+                                subspace_dim=spec.qkvz_fused.subspace_dim,
+                                weight_offset=n_off,
+                                normed_out=h_norm,
+                            )
                         )
+                        assert hidden_new is not None
+                        hidden = hidden_new
                         pending_mlp_out = None
                     else:
-                        x_i8, x_sc, _ = cuda_ext.residual_rmsnorm_fwht_i8(
-                            hidden,
-                            None,
-                            nw,
-                            spec.qkvz_fused.signs_in,
-                            eps=n_eps,
-                            padded_in=spec.qkvz_fused.padded_in,
-                            subspace_dim=spec.qkvz_fused.subspace_dim,
-                            weight_offset=n_off,
-                            normed_out=h_norm,
+                        x_i8, x_sc, x_bias, _ = _unpack_residual_rmsnorm_fwht_i8_result(
+                            cuda_ext.residual_rmsnorm_fwht_i8(
+                                hidden,
+                                None,
+                                nw,
+                                spec.qkvz_fused.signs_in,
+                                eps=n_eps,
+                                padded_in=spec.qkvz_fused.padded_in,
+                                subspace_dim=spec.qkvz_fused.subspace_dim,
+                                weight_offset=n_off,
+                                normed_out=h_norm,
+                            )
                         )
                     residual = hidden
-                    qkv_lin, z_lin = spec.qkvz_fused.forward_from_rotated_i8(
-                        x_i8, x_sc, out_dtype=hidden.dtype
+                    qkv_lin, z_lin = _forward_from_rotated_i8_with_bias(
+                        spec.qkvz_fused,
+                        x_i8,
+                        x_sc,
+                        out_dtype=hidden.dtype,
+                        x_bias=x_bias,
                     )
                 else:
                     if pending_mlp_out is not None:
@@ -9242,33 +9445,43 @@ class HybridFastDecodeRunner:
                     if need_normed:
                         h_norm_attn = torch.empty_like(hidden)
                     if pending_mlp_out is not None:
-                        qkv_i8, qkv_sc, hidden = cuda_ext.residual_rmsnorm_fwht_i8(
-                            pending_mlp_out,
-                            hidden,
-                            nw,
-                            spec.qkv_fused.signs_in,
-                            eps=n_eps,
-                            padded_in=spec.qkv_fused.padded_in,
-                            subspace_dim=spec.qkv_fused.subspace_dim,
-                            weight_offset=n_off,
-                            normed_out=h_norm_attn,
+                        qkv_i8, qkv_sc, qkv_x_bias, hidden_new = _unpack_residual_rmsnorm_fwht_i8_result(
+                            cuda_ext.residual_rmsnorm_fwht_i8(
+                                pending_mlp_out,
+                                hidden,
+                                nw,
+                                spec.qkv_fused.signs_in,
+                                eps=n_eps,
+                                padded_in=spec.qkv_fused.padded_in,
+                                subspace_dim=spec.qkv_fused.subspace_dim,
+                                weight_offset=n_off,
+                                normed_out=h_norm_attn,
+                            )
                         )
+                        assert hidden_new is not None
+                        hidden = hidden_new
                         pending_mlp_out = None
                     else:
-                        qkv_i8, qkv_sc, _ = cuda_ext.residual_rmsnorm_fwht_i8(
-                            hidden,
-                            None,
-                            nw,
-                            spec.qkv_fused.signs_in,
-                            eps=n_eps,
-                            padded_in=spec.qkv_fused.padded_in,
-                            subspace_dim=spec.qkv_fused.subspace_dim,
-                            weight_offset=n_off,
-                            normed_out=h_norm_attn,
+                        qkv_i8, qkv_sc, qkv_x_bias, _ = _unpack_residual_rmsnorm_fwht_i8_result(
+                            cuda_ext.residual_rmsnorm_fwht_i8(
+                                hidden,
+                                None,
+                                nw,
+                                spec.qkv_fused.signs_in,
+                                eps=n_eps,
+                                padded_in=spec.qkv_fused.padded_in,
+                                subspace_dim=spec.qkv_fused.subspace_dim,
+                                weight_offset=n_off,
+                                normed_out=h_norm_attn,
+                            )
                         )
                     residual = hidden
-                    outs = spec.qkv_fused.forward_from_rotated_i8(
-                        qkv_i8, qkv_sc, out_dtype=hidden.dtype
+                    outs = _forward_from_rotated_i8_with_bias(
+                        spec.qkv_fused,
+                        qkv_i8,
+                        qkv_sc,
+                        out_dtype=hidden.dtype,
+                        x_bias=qkv_x_bias,
                     )
                     if spec.k_eq_v:
                         q_lin, k_lin = outs
@@ -9390,21 +9603,25 @@ class HybridFastDecodeRunner:
             nw, n_eps, n_off = self._final_norm_params
             lm_lin = self._lm_head
             normed_out = torch.empty_like(hidden) if capture_hidden else None
-            lm_i8, lm_sc, pre_norm_res = cuda_ext.residual_rmsnorm_fwht_i8(
-                pending_mlp_out if pending_mlp_out is not None else hidden,
-                hidden if pending_mlp_out is not None else None,
-                nw,
-                lm_lin.signs_in,
-                eps=n_eps,
-                padded_in=lm_lin.padded_in,
-                subspace_dim=lm_lin.subspace_dim,
-                weight_offset=n_off,
-                normed_out=normed_out,
+            lm_i8, lm_sc, lm_x_bias, pre_norm_res = _unpack_residual_rmsnorm_fwht_i8_result(
+                cuda_ext.residual_rmsnorm_fwht_i8(
+                    pending_mlp_out if pending_mlp_out is not None else hidden,
+                    hidden if pending_mlp_out is not None else None,
+                    nw,
+                    lm_lin.signs_in,
+                    eps=n_eps,
+                    padded_in=lm_lin.padded_in,
+                    subspace_dim=lm_lin.subspace_dim,
+                    weight_offset=n_off,
+                    normed_out=normed_out,
+                )
             )
             if capture_hidden:
-                pre_norm_tap = pre_norm_res if pending_mlp_out is not None else hidden
+                pre_norm_tap = pre_norm_res if (pending_mlp_out is not None and pre_norm_res is not None) else hidden
                 final_hidden_tap = normed_out
-            logits = lm_lin.forward_from_rotated_i8(lm_i8, lm_sc, out_dtype=hidden.dtype)
+            logits = _forward_from_rotated_i8_with_bias(
+                lm_lin, lm_i8, lm_sc, out_dtype=hidden.dtype, x_bias=lm_x_bias
+            )
         else:
             if pending_mlp_out is not None:
                 hidden = hidden + pending_mlp_out

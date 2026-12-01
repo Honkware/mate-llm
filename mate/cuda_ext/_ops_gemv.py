@@ -2519,6 +2519,184 @@ def u16_fused_gemv_coda_ref(
     )
 
 
+def has_screened_bf16_lm_head_ops() -> bool:
+    """Return True if the compiled CUDA extension exports screened BF16 LM-head ops."""
+    try:
+        ext = get_cuda_ext()
+        return (
+            hasattr(ext, "mate_cuda_screened_bf16_lm_head_argmax")
+            and hasattr(ext, "mate_cuda_screened_bf16_lm_head_topk")
+        )
+    except Exception:
+        return False
+
+
+def screened_bf16_lm_head_topk(
+    x_bf16: torch.Tensor,
+    w_bf16: torch.Tensor,
+    q2_packed: torch.Tensor,
+    q2_scales: torch.Tensor,
+    res_l2_norms: torch.Tensor,
+    top_k: int = 1,
+    *,
+    group_size: int = 64,
+    bias: torch.Tensor | None = None,
+    final_logit_softcapping: float = 0.0,
+    survivor_buf: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Bit-exact Two-Stage Cauchy-Schwarz Interval-Screened BF16 LM-Head top-K.
+
+    Returns (top_vals [M, k_eff] float32, top_idxs [M, k_eff] int64, survivor_count [M] int32).
+    """
+    vocab_size, hidden_k = int(w_bf16.shape[0]), int(w_bf16.shape[1])
+    x_2d = x_bf16 if x_bf16.ndim == 2 else x_bf16.reshape(-1, hidden_k)
+    k_eff = min(int(top_k), vocab_size)
+
+    if x_2d.is_cuda and w_bf16.is_cuda and k_eff <= 64 and has_screened_bf16_lm_head_ops():
+        ext = get_cuda_ext()
+        res = ext.mate_cuda_screened_bf16_lm_head_topk(
+            x_2d.to(dtype=torch.bfloat16).contiguous(),
+            w_bf16,
+            q2_packed,
+            q2_scales,
+            res_l2_norms,
+            int(k_eff),
+            int(group_size),
+            bias,
+            float(final_logit_softcapping),
+            survivor_buf,
+        )
+        return res[0], res[1], res[2]
+
+    batch_m = int(x_2d.shape[0])
+    n_groups = hidden_k // int(group_size)
+    softcap = float(final_logit_softcapping)
+
+    # Convert BF16 inputs to FP32 for exact FP32 accumulation (matching CUDA kernel).
+    x_f32 = x_2d.to(dtype=torch.bfloat16).to(dtype=torch.float32)
+    x_norms = torch.linalg.vector_norm(x_f32, ord=2, dim=-1)
+
+    q2_i8 = _unpack_coarse_plane_i8_ref(q2_packed, hidden_k, 2).reshape(
+        vocab_size, n_groups, int(group_size)
+    )
+    w_hat = (
+        q2_i8.to(dtype=torch.float32)
+        * q2_scales.reshape(vocab_size, n_groups).to(dtype=torch.float32).unsqueeze(-1)
+    ).reshape(vocab_size, hidden_k)
+
+    s_coarse = x_f32 @ w_hat.t()
+    bias_f32 = bias.to(dtype=torch.float32) if bias is not None else None
+    if bias_f32 is not None:
+        s_coarse = s_coarse + bias_f32.unsqueeze(0)
+
+    rad = x_norms.unsqueeze(1) * res_l2_norms.reshape(1, vocab_size).to(dtype=torch.float32)
+    rad_safe = rad * (1.0 + 1e-5) + 1e-4 * (s_coarse.abs() + 1.0)
+    lb = s_coarse - rad_safe
+    ub = s_coarse + rad_safe
+
+    out_vals = torch.empty((batch_m, k_eff), dtype=torch.float32, device=x_2d.device)
+    out_idxs = torch.empty((batch_m, k_eff), dtype=torch.int64, device=x_2d.device)
+    surv_counts = torch.empty((batch_m,), dtype=torch.int32, device=x_2d.device)
+
+    for m in range(batch_m):
+        kth_lb = float(torch.topk(lb[m], k_eff, largest=True).values[-1].item())
+        seed_idxs = torch.topk(s_coarse[m], k_eff, largest=True).indices
+        w_seeds = w_bf16[seed_idxs].to(dtype=torch.bfloat16).to(dtype=torch.float32)
+        seed_exact = w_seeds @ x_f32[m]
+        if bias_f32 is not None:
+            seed_exact = seed_exact + bias_f32[seed_idxs]
+
+        thresh = max(kth_lb, float(seed_exact.min().item()))
+        if softcap > 0.0:
+            th_eff = float(_apply_softcap_ref(torch.tensor(thresh, dtype=torch.float32), softcap).item())
+            survive_mask = _apply_softcap_ref(ub[m], softcap) >= th_eff
+        else:
+            survive_mask = ub[m] >= thresh
+
+        cand_rows = torch.nonzero(survive_mask, as_tuple=False).reshape(-1)
+        if cand_rows.numel() == 0:
+            cand_rows = seed_idxs
+        surv_counts[m] = int(cand_rows.numel())
+
+        w_cands = w_bf16[cand_rows].to(dtype=torch.bfloat16).to(dtype=torch.float32)
+        cand_scores = w_cands @ x_f32[m]
+        if bias_f32 is not None:
+            cand_scores = cand_scores + bias_f32[cand_rows]
+        cand_scores = _apply_softcap_ref(cand_scores, softcap)
+
+        tv, ti = _sort_candidates_tiebreak(cand_scores, cand_rows, k_eff)
+        out_vals[m] = tv
+        out_idxs[m] = ti
+
+    return out_vals, out_idxs, surv_counts
+
+
+def screened_bf16_lm_head_argmax(
+    x_bf16: torch.Tensor,
+    w_bf16: torch.Tensor,
+    q2_packed: torch.Tensor,
+    q2_scales: torch.Tensor,
+    res_l2_norms: torch.Tensor,
+    *,
+    group_size: int = 64,
+    bias: torch.Tensor | None = None,
+    final_logit_softcapping: float = 0.0,
+    out_tok: torch.Tensor | None = None,
+    out_logit: torch.Tensor | None = None,
+    survivor_count_out: torch.Tensor | None = None,
+    survivor_buf: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Bit-exact Two-Stage Cauchy-Schwarz Interval-Screened BF16 LM-Head argmax.
+
+    Returns (best_token_id [M] int64, best_logit [M] float32, survivor_count [M] int32).
+    """
+    hidden_k = int(w_bf16.shape[1])
+    x_2d = x_bf16 if x_bf16.ndim == 2 else x_bf16.reshape(-1, hidden_k)
+
+    if x_2d.is_cuda and w_bf16.is_cuda and has_screened_bf16_lm_head_ops():
+        ext = get_cuda_ext()
+        res = ext.mate_cuda_screened_bf16_lm_head_argmax(
+            x_2d.to(dtype=torch.bfloat16).contiguous(),
+            w_bf16,
+            q2_packed,
+            q2_scales,
+            res_l2_norms,
+            int(group_size),
+            bias,
+            float(final_logit_softcapping),
+            out_tok,
+            out_logit,
+            survivor_count_out,
+            survivor_buf,
+        )
+        return res[0], res[1], res[2]
+
+    vals, idxs, counts = screened_bf16_lm_head_topk(
+        x_2d,
+        w_bf16,
+        q2_packed,
+        q2_scales,
+        res_l2_norms,
+        top_k=1,
+        group_size=int(group_size),
+        bias=bias,
+        final_logit_softcapping=float(final_logit_softcapping),
+        survivor_buf=survivor_buf,
+    )
+    toks = idxs[:, 0].contiguous()
+    logits = vals[:, 0].contiguous()
+    if out_tok is not None and out_tok.numel() >= toks.numel():
+        out_tok[: toks.numel()].copy_(toks)
+        toks = out_tok
+    if out_logit is not None and out_logit.numel() >= logits.numel():
+        out_logit[: logits.numel()].copy_(logits)
+        logits = out_logit
+    if survivor_count_out is not None and survivor_count_out.numel() >= counts.numel():
+        survivor_count_out[: counts.numel()].copy_(counts)
+        counts = survivor_count_out
+    return toks, logits, counts
+
+
 # Direct C++-name aliases for callers matching kernel names verbatim
 mate_cuda_signed_fwht = signed_fwht
 mate_cuda_trellis_gemv = trellis_gemv
@@ -2546,3 +2724,6 @@ mate_cuda_cptc_decode_tiles = cptc_decode_tiles
 mate_cuda_build_screened_head_index = build_screened_head_index
 mate_cuda_screened_head_argmax_i8 = screened_head_argmax_i8
 mate_cuda_screened_head_topk_i8 = screened_head_topk_i8
+mate_cuda_screened_bf16_lm_head_argmax = screened_bf16_lm_head_argmax
+mate_cuda_screened_bf16_lm_head_topk = screened_bf16_lm_head_topk
+

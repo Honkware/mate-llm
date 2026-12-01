@@ -4271,7 +4271,7 @@ __device__ __forceinline__ int32_t v3_b3_alu_dot32(
     return ia;
 }
 
-template <bool SCALES_FP16>
+template <bool SCALES_FP16, int SUBSPACE_DIM = 128>
 __device__ __forceinline__ void v3_b3_alu_step_u4_row2(
     uint4 c0,
     uint4 c1,
@@ -4289,18 +4289,30 @@ __device__ __forceinline__ void v3_b3_alu_step_u4_row2(
     uint32_t ih4_mult,
     float w_scale_mul,
     float& acc0,
-    float& acc1) {
+    float& acc1,
+    const int32_t* x_bias_ptr = nullptr,
+    int local_lane = 0) {
     const uint4 xa = v3_ldg_act_u4(&xm_u4[0]);
-    int32_t x_sum = v3_dp4a_u8s8(0x01010101u, xa.x, 0);
-    x_sum = v3_dp4a_u8s8(0x01010101u, xa.y, x_sum);
-    x_sum = v3_dp4a_u8s8(0x01010101u, xa.z, x_sum);
-    x_sum = v3_dp4a_u8s8(0x01010101u, xa.w, x_sum);
     const uint4 xb = v3_ldg_act_u4(&xm_u4[1]);
-    x_sum = v3_dp4a_u8s8(0x01010101u, xb.x, x_sum);
-    x_sum = v3_dp4a_u8s8(0x01010101u, xb.y, x_sum);
-    x_sum = v3_dp4a_u8s8(0x01010101u, xb.z, x_sum);
-    x_sum = v3_dp4a_u8s8(0x01010101u, xb.w, x_sum);
-    const int32_t x_bias = -255 * x_sum;
+    int32_t x_bias = 0;
+    if (x_bias_ptr != nullptr) {
+        if ((local_lane & 1) == 0) {
+            constexpr int BLOCKS64_PER_GROUP = SUBSPACE_DIM / 64;
+            constexpr int LANES_PER_ROW_32 = SUBSPACE_DIM / 32;
+            const int blk_in_group = (local_lane & (LANES_PER_ROW_32 - 1)) >> 1;
+            x_bias = v3_ldg_act_i32(x_bias_ptr + tile_id * BLOCKS64_PER_GROUP + blk_in_group);
+        }
+    } else {
+        int32_t x_sum = v3_dp4a_u8s8(0x01010101u, xa.x, 0);
+        x_sum = v3_dp4a_u8s8(0x01010101u, xa.y, x_sum);
+        x_sum = v3_dp4a_u8s8(0x01010101u, xa.z, x_sum);
+        x_sum = v3_dp4a_u8s8(0x01010101u, xa.w, x_sum);
+        x_sum = v3_dp4a_u8s8(0x01010101u, xb.x, x_sum);
+        x_sum = v3_dp4a_u8s8(0x01010101u, xb.y, x_sum);
+        x_sum = v3_dp4a_u8s8(0x01010101u, xb.z, x_sum);
+        x_sum = v3_dp4a_u8s8(0x01010101u, xb.w, x_sum);
+        x_bias = -255 * x_sum;
+    }
 
     uint32_t p0, w0_0, w0_1, w0_2;
     v3_b3_alu_unpack_u4(c0, src_x, src_y, src_z, src_w, mod4, p0, w0_0, w0_1, w0_2);
@@ -4317,7 +4329,7 @@ __device__ __forceinline__ void v3_b3_alu_step_u4_row2(
     acc1 = fmaf(static_cast<float>((ia1 << 1) + x_bias), s1, acc1);
 }
 
-template <bool SCALES_FP16>
+template <bool SCALES_FP16, int SUBSPACE_DIM = 128>
 __device__ __forceinline__ void v3_b3_alu_tail_u4_row2(
     uint4 c0,
     uint4 c1,
@@ -4335,23 +4347,34 @@ __device__ __forceinline__ void v3_b3_alu_tail_u4_row2(
     uint32_t ih4_mult,
     float w_scale_mul,
     float& acc0,
-    float& acc1) {
+    float& acc1,
+    const int32_t* x_bias_ptr = nullptr,
+    int local_lane = 0) {
     uint32_t p0, w0_0, w0_1, w0_2;
     v3_b3_alu_unpack_u4(c0, src_x, src_y, src_z, src_w, mod4, p0, w0_0, w0_1, w0_2);
     uint32_t p1, w1_0, w1_1, w1_2;
     v3_b3_alu_unpack_u4(c1, src_x, src_y, src_z, src_w, mod4, p1, w1_0, w1_1, w1_2);
     if (tile_id == 0) {
         const uint4 xa = v3_ldg_act_u4(&xm_u4[0]);
-        int32_t x_sum = v3_dp4a_u8s8(0x01010101u, xa.x, 0);
-        x_sum = v3_dp4a_u8s8(0x01010101u, xa.y, x_sum);
-        x_sum = v3_dp4a_u8s8(0x01010101u, xa.z, x_sum);
-        x_sum = v3_dp4a_u8s8(0x01010101u, xa.w, x_sum);
         const uint4 xb = v3_ldg_act_u4(&xm_u4[1]);
-        x_sum = v3_dp4a_u8s8(0x01010101u, xb.x, x_sum);
-        x_sum = v3_dp4a_u8s8(0x01010101u, xb.y, x_sum);
-        x_sum = v3_dp4a_u8s8(0x01010101u, xb.z, x_sum);
-        x_sum = v3_dp4a_u8s8(0x01010101u, xb.w, x_sum);
-        const int32_t x_bias = -255 * x_sum;
+        int32_t x_bias = 0;
+        if (x_bias_ptr != nullptr) {
+            if ((local_lane & 1) == 0) {
+                constexpr int LANES_PER_ROW_32 = SUBSPACE_DIM / 32;
+                const int blk_in_group = (local_lane & (LANES_PER_ROW_32 - 1)) >> 1;
+                x_bias = v3_ldg_act_i32(x_bias_ptr + blk_in_group);
+            }
+        } else {
+            int32_t x_sum = v3_dp4a_u8s8(0x01010101u, xa.x, 0);
+            x_sum = v3_dp4a_u8s8(0x01010101u, xa.y, x_sum);
+            x_sum = v3_dp4a_u8s8(0x01010101u, xa.z, x_sum);
+            x_sum = v3_dp4a_u8s8(0x01010101u, xa.w, x_sum);
+            x_sum = v3_dp4a_u8s8(0x01010101u, xb.x, x_sum);
+            x_sum = v3_dp4a_u8s8(0x01010101u, xb.y, x_sum);
+            x_sum = v3_dp4a_u8s8(0x01010101u, xb.z, x_sum);
+            x_sum = v3_dp4a_u8s8(0x01010101u, xb.w, x_sum);
+            x_bias = -255 * x_sum;
+        }
 
         const int32_t ia0 = v3_b3_alu_dot32(p0, w0_0, w0_1, w0_2, xa, xb, ih4_mult);
         const int32_t ia1 = v3_b3_alu_dot32(p1, w1_0, w1_1, w1_2, xa, xb, ih4_mult);
@@ -4364,7 +4387,7 @@ __device__ __forceinline__ void v3_b3_alu_tail_u4_row2(
     }
 }
 
-template <bool SCALES_FP16>
+template <bool SCALES_FP16, int SUBSPACE_DIM = 128>
 __device__ __forceinline__ void v3_b3_alu_step_u4_row1(
     uint4 c0,
     const uint4* xm_u4,
@@ -4379,18 +4402,30 @@ __device__ __forceinline__ void v3_b3_alu_step_u4_row1(
     int mod4,
     uint32_t ih4_mult,
     float w_scale_mul,
-    float& acc0) {
+    float& acc0,
+    const int32_t* x_bias_ptr = nullptr,
+    int local_lane = 0) {
     const uint4 xa = v3_ldg_act_u4(&xm_u4[0]);
-    int32_t x_sum = v3_dp4a_u8s8(0x01010101u, xa.x, 0);
-    x_sum = v3_dp4a_u8s8(0x01010101u, xa.y, x_sum);
-    x_sum = v3_dp4a_u8s8(0x01010101u, xa.z, x_sum);
-    x_sum = v3_dp4a_u8s8(0x01010101u, xa.w, x_sum);
     const uint4 xb = v3_ldg_act_u4(&xm_u4[1]);
-    x_sum = v3_dp4a_u8s8(0x01010101u, xb.x, x_sum);
-    x_sum = v3_dp4a_u8s8(0x01010101u, xb.y, x_sum);
-    x_sum = v3_dp4a_u8s8(0x01010101u, xb.z, x_sum);
-    x_sum = v3_dp4a_u8s8(0x01010101u, xb.w, x_sum);
-    const int32_t x_bias = -255 * x_sum;
+    int32_t x_bias = 0;
+    if (x_bias_ptr != nullptr) {
+        if ((local_lane & 1) == 0) {
+            constexpr int BLOCKS64_PER_GROUP = SUBSPACE_DIM / 64;
+            constexpr int LANES_PER_ROW_32 = SUBSPACE_DIM / 32;
+            const int blk_in_group = (local_lane & (LANES_PER_ROW_32 - 1)) >> 1;
+            x_bias = v3_ldg_act_i32(x_bias_ptr + tile_id * BLOCKS64_PER_GROUP + blk_in_group);
+        }
+    } else {
+        int32_t x_sum = v3_dp4a_u8s8(0x01010101u, xa.x, 0);
+        x_sum = v3_dp4a_u8s8(0x01010101u, xa.y, x_sum);
+        x_sum = v3_dp4a_u8s8(0x01010101u, xa.z, x_sum);
+        x_sum = v3_dp4a_u8s8(0x01010101u, xa.w, x_sum);
+        x_sum = v3_dp4a_u8s8(0x01010101u, xb.x, x_sum);
+        x_sum = v3_dp4a_u8s8(0x01010101u, xb.y, x_sum);
+        x_sum = v3_dp4a_u8s8(0x01010101u, xb.z, x_sum);
+        x_sum = v3_dp4a_u8s8(0x01010101u, xb.w, x_sum);
+        x_bias = -255 * x_sum;
+    }
 
     uint32_t p0, w0_0, w0_1, w0_2;
     v3_b3_alu_unpack_u4(c0, src_x, src_y, src_z, src_w, mod4, p0, w0_0, w0_1, w0_2);
@@ -4401,7 +4436,7 @@ __device__ __forceinline__ void v3_b3_alu_step_u4_row1(
     acc0 = fmaf(static_cast<float>((ia0 << 1) + x_bias), s0, acc0);
 }
 
-template <bool SCALES_FP16>
+template <bool SCALES_FP16, int SUBSPACE_DIM = 128>
 __device__ __forceinline__ void v3_b3_alu_tail_u4_row1(
     uint4 c0,
     const uint4* xm_u4,
@@ -4416,21 +4451,32 @@ __device__ __forceinline__ void v3_b3_alu_tail_u4_row1(
     int mod4,
     uint32_t ih4_mult,
     float w_scale_mul,
-    float& acc0) {
+    float& acc0,
+    const int32_t* x_bias_ptr = nullptr,
+    int local_lane = 0) {
     uint32_t p0, w0_0, w0_1, w0_2;
     v3_b3_alu_unpack_u4(c0, src_x, src_y, src_z, src_w, mod4, p0, w0_0, w0_1, w0_2);
     if (tile_id == 0) {
         const uint4 xa = v3_ldg_act_u4(&xm_u4[0]);
-        int32_t x_sum = v3_dp4a_u8s8(0x01010101u, xa.x, 0);
-        x_sum = v3_dp4a_u8s8(0x01010101u, xa.y, x_sum);
-        x_sum = v3_dp4a_u8s8(0x01010101u, xa.z, x_sum);
-        x_sum = v3_dp4a_u8s8(0x01010101u, xa.w, x_sum);
         const uint4 xb = v3_ldg_act_u4(&xm_u4[1]);
-        x_sum = v3_dp4a_u8s8(0x01010101u, xb.x, x_sum);
-        x_sum = v3_dp4a_u8s8(0x01010101u, xb.y, x_sum);
-        x_sum = v3_dp4a_u8s8(0x01010101u, xb.z, x_sum);
-        x_sum = v3_dp4a_u8s8(0x01010101u, xb.w, x_sum);
-        const int32_t x_bias = -255 * x_sum;
+        int32_t x_bias = 0;
+        if (x_bias_ptr != nullptr) {
+            if ((local_lane & 1) == 0) {
+                constexpr int LANES_PER_ROW_32 = SUBSPACE_DIM / 32;
+                const int blk_in_group = (local_lane & (LANES_PER_ROW_32 - 1)) >> 1;
+                x_bias = v3_ldg_act_i32(x_bias_ptr + blk_in_group);
+            }
+        } else {
+            int32_t x_sum = v3_dp4a_u8s8(0x01010101u, xa.x, 0);
+            x_sum = v3_dp4a_u8s8(0x01010101u, xa.y, x_sum);
+            x_sum = v3_dp4a_u8s8(0x01010101u, xa.z, x_sum);
+            x_sum = v3_dp4a_u8s8(0x01010101u, xa.w, x_sum);
+            x_sum = v3_dp4a_u8s8(0x01010101u, xb.x, x_sum);
+            x_sum = v3_dp4a_u8s8(0x01010101u, xb.y, x_sum);
+            x_sum = v3_dp4a_u8s8(0x01010101u, xb.z, x_sum);
+            x_sum = v3_dp4a_u8s8(0x01010101u, xb.w, x_sum);
+            x_bias = -255 * x_sum;
+        }
 
         const int32_t ia0 = v3_b3_alu_dot32(p0, w0_0, w0_1, w0_2, xa, xb, ih4_mult);
 
@@ -4458,11 +4504,15 @@ trellis_gemv_v3_i8_b3_alu_kernel(
     int trellis_depth,
     uint32_t ih4_mult,
     int res_dtype_code,
-    int out_dtype_code) {
+    int out_dtype_code,
+    const int32_t* x_bias_gmem = nullptr,
+    const void* __restrict__ svh = nullptr,
+    int svh_dtype_code = 0) {
     (void)trellis_depth;
     constexpr int TILE_ROWS = 256 / SUBSPACE_DIM;
     constexpr int LANES_PER_ROW_32 = SUBSPACE_DIM / 32;  // 4 for B=128, 2 for B=64
     constexpr int SUBSPACE_U4 = SUBSPACE_DIM >> 4;       // 8 for B=128, 4 for B=64
+    constexpr int BLOCKS64_PER_GROUP = SUBSPACE_DIM / 64;
     constexpr int U4_PER_TILE = 6;                       // 96 B / 16 B
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -4511,6 +4561,9 @@ trellis_gemv_v3_i8_b3_alu_kernel(
             int64_t sc0 = base0;
             int64_t sc1 = base1;
             const float* xsc_ptr = x_scales_gmem + g_start;
+            const int32_t* xbias_ptr = (x_bias_gmem != nullptr)
+                ? (x_bias_gmem + static_cast<int64_t>(g_start) * BLOCKS64_PER_GROUP)
+                : nullptr;
             const uint4* xm_u4 = x_u4_base + static_cast<int64_t>(g_start) * SUBSPACE_U4;
             int g = g_start;
 
@@ -4528,15 +4581,16 @@ trellis_gemv_v3_i8_b3_alu_kernel(
                         n1 = v3_ldg_weight_na_u4(ptr1 + 24 + lane);
                     }
 
-                    v3_b3_alu_step_u4_row2<SCALES_FP16>(
+                    v3_b3_alu_step_u4_row2<SCALES_FP16, SUBSPACE_DIM>(
                         c0, c1, xm_u4, xsc_ptr, tile_scales, sc0, sc1,
                         tile_id, src_x, src_y, src_z, src_w, mod4,
-                        ih4_mult, w_scale_mul, acc0, acc1);
+                        ih4_mult, w_scale_mul, acc0, acc1, xbias_ptr, local);
 
                     c0 = n0; c1 = n1;
                     ptr0 += 24; ptr1 += 24;
                     sc0 += 4; sc1 += 4;
                     xsc_ptr += 4;
+                    if (xbias_ptr != nullptr) xbias_ptr += 4 * BLOCKS64_PER_GROUP;
                     xm_u4 += 4 * SUBSPACE_U4;
                 }
             } else {
@@ -4546,13 +4600,14 @@ trellis_gemv_v3_i8_b3_alu_kernel(
             for (; g < g_end; ++g) {
                 const uint4 w0 = (lane < 6) ? v3_ldg_weight_na_u4(ptr0 + lane) : make_uint4(0u, 0u, 0u, 0u);
                 const uint4 w1 = (lane < 6) ? v3_ldg_weight_na_u4(ptr1 + lane) : make_uint4(0u, 0u, 0u, 0u);
-                v3_b3_alu_tail_u4_row2<SCALES_FP16>(
+                v3_b3_alu_tail_u4_row2<SCALES_FP16, SUBSPACE_DIM>(
                     w0, w1, xm_u4, xsc_ptr, tile_scales, sc0, sc1,
                     tile_id, src_x, src_y, src_z, src_w, mod4,
-                    ih4_mult, w_scale_mul, acc0, acc1);
+                    ih4_mult, w_scale_mul, acc0, acc1, xbias_ptr, local);
                 ptr0 += 6; ptr1 += 6;
                 sc0 += 1; sc1 += 1;
                 xsc_ptr += 1;
+                if (xbias_ptr != nullptr) xbias_ptr += BLOCKS64_PER_GROUP;
                 xm_u4 += SUBSPACE_U4;
             }
 
@@ -4581,6 +4636,7 @@ trellis_gemv_v3_i8_b3_alu_kernel(
                 for (int k = 1; k < K_WARPS; ++k) {
                     tot += sh_kred[w + k][0][rr_lane];
                 }
+                if (svh != nullptr) tot *= v3_to_f32_svh(svh, r0, svh_dtype_code);
                 if (residual_ptr != nullptr) tot += v3_load_typed(residual_ptr, r0, res_dtype_code);
                 v3_store_typed(y_out, r0, tot, out_dtype_code);
             }
@@ -4591,6 +4647,7 @@ trellis_gemv_v3_i8_b3_alu_kernel(
                 for (int k = 1; k < K_WARPS; ++k) {
                     tot += sh_kred[w + k][1][rr_lane];
                 }
+                if (svh != nullptr) tot *= v3_to_f32_svh(svh, r1, svh_dtype_code);
                 if (residual_ptr != nullptr) tot += v3_load_typed(residual_ptr, r1, res_dtype_code);
                 v3_store_typed(y_out, r1, tot, out_dtype_code);
             }
@@ -4613,6 +4670,7 @@ trellis_gemv_v3_i8_b3_alu_kernel(
                 int64_t sc0 = base0;
                 int64_t sc1 = base1;
                 const float* xsc_ptr = x_scales_gmem;
+                const int32_t* xbias_ptr = x_bias_gmem;
                 const uint4* xm_u4 = x_u4_base;
                 float acc0 = 0.0f;
                 float acc1 = 0.0f;
@@ -4635,15 +4693,16 @@ trellis_gemv_v3_i8_b3_alu_kernel(
                             n1 = v3_ldg_weight_na_u4(ptr1 + 24 + lane);
                         }
 
-                        v3_b3_alu_step_u4_row2<SCALES_FP16>(
+                        v3_b3_alu_step_u4_row2<SCALES_FP16, SUBSPACE_DIM>(
                             c0, c1, xm_u4, xsc_ptr, tile_scales, sc0, sc1,
                             tile_id, src_x, src_y, src_z, src_w, mod4,
-                            ih4_mult, w_scale_mul, acc0, acc1);
+                            ih4_mult, w_scale_mul, acc0, acc1, xbias_ptr, local);
 
                         c0 = n0; c1 = n1;
                         ptr0 += 24; ptr1 += 24;
                         sc0 += 4; sc1 += 4;
                         xsc_ptr += 4;
+                        if (xbias_ptr != nullptr) xbias_ptr += 4 * BLOCKS64_PER_GROUP;
                         xm_u4 += 4 * SUBSPACE_U4;
                     }
                 } else if (!pdl_synced) {
@@ -4654,13 +4713,14 @@ trellis_gemv_v3_i8_b3_alu_kernel(
                 for (; g < n_groups; ++g) {
                     const uint4 w0 = (lane < 6) ? v3_ldg_weight_na_u4(ptr0 + lane) : make_uint4(0u, 0u, 0u, 0u);
                     const uint4 w1 = (lane < 6) ? v3_ldg_weight_na_u4(ptr1 + lane) : make_uint4(0u, 0u, 0u, 0u);
-                    v3_b3_alu_tail_u4_row2<SCALES_FP16>(
+                    v3_b3_alu_tail_u4_row2<SCALES_FP16, SUBSPACE_DIM>(
                         w0, w1, xm_u4, xsc_ptr, tile_scales, sc0, sc1,
                         tile_id, src_x, src_y, src_z, src_w, mod4,
-                        ih4_mult, w_scale_mul, acc0, acc1);
+                        ih4_mult, w_scale_mul, acc0, acc1, xbias_ptr, local);
                     ptr0 += 6; ptr1 += 6;
                     sc0 += 1; sc1 += 1;
                     xsc_ptr += 1;
+                    if (xbias_ptr != nullptr) xbias_ptr += BLOCKS64_PER_GROUP;
                     xm_u4 += SUBSPACE_U4;
                 }
 
@@ -4677,12 +4737,14 @@ trellis_gemv_v3_i8_b3_alu_kernel(
                     const int r0 = p0 * TILE_ROWS + rr_lane;
                     if (r0 < out_features) {
                         float tot = acc0;
+                        if (svh != nullptr) tot *= v3_to_f32_svh(svh, r0, svh_dtype_code);
                         if (residual_ptr != nullptr) tot += v3_load_typed(residual_ptr, r0, res_dtype_code);
                         v3_store_typed(y_out, r0, tot, out_dtype_code);
                     }
                     const int r1 = (p0 + 1) * TILE_ROWS + rr_lane;
                     if (r1 < out_features) {
                         float tot = acc1;
+                        if (svh != nullptr) tot *= v3_to_f32_svh(svh, r1, svh_dtype_code);
                         if (residual_ptr != nullptr) tot += v3_load_typed(residual_ptr, r1, res_dtype_code);
                         v3_store_typed(y_out, r1, tot, out_dtype_code);
                     }
@@ -4696,6 +4758,7 @@ trellis_gemv_v3_i8_b3_alu_kernel(
         const uint4* __restrict__ ptr0 = packed_u4 + base0 * U4_PER_TILE;
         int64_t sc0 = base0;
         const float* xsc_ptr = x_scales_gmem;
+        const int32_t* xbias_ptr = x_bias_gmem;
         const uint4* xm_u4 = x_u4_base;
         float acc0 = 0.0f;
         int g = 0;
@@ -4711,14 +4774,15 @@ trellis_gemv_v3_i8_b3_alu_kernel(
                 uint4 n0 = (has_next && lane < 24)
                     ? v3_ldg_weight_na_u4(ptr0 + 24 + lane)
                     : make_uint4(0u, 0u, 0u, 0u);
-                v3_b3_alu_step_u4_row1<SCALES_FP16>(
+                v3_b3_alu_step_u4_row1<SCALES_FP16, SUBSPACE_DIM>(
                     c0, xm_u4, xsc_ptr, tile_scales, sc0,
                     tile_id, src_x, src_y, src_z, src_w, mod4,
-                    ih4_mult, w_scale_mul, acc0);
+                    ih4_mult, w_scale_mul, acc0, xbias_ptr, local);
                 c0 = n0;
                 ptr0 += 24;
                 sc0 += 4;
                 xsc_ptr += 4;
+                if (xbias_ptr != nullptr) xbias_ptr += 4 * BLOCKS64_PER_GROUP;
                 xm_u4 += 4 * SUBSPACE_U4;
             }
         } else if (!pdl_synced) {
@@ -4728,13 +4792,14 @@ trellis_gemv_v3_i8_b3_alu_kernel(
 
         for (; g < n_groups; ++g) {
             const uint4 w0 = (lane < 6) ? v3_ldg_weight_na_u4(ptr0 + lane) : make_uint4(0u, 0u, 0u, 0u);
-            v3_b3_alu_tail_u4_row1<SCALES_FP16>(
+            v3_b3_alu_tail_u4_row1<SCALES_FP16, SUBSPACE_DIM>(
                 w0, xm_u4, xsc_ptr, tile_scales, sc0,
                 tile_id, src_x, src_y, src_z, src_w, mod4,
-                ih4_mult, w_scale_mul, acc0);
+                ih4_mult, w_scale_mul, acc0, xbias_ptr, local);
             ptr0 += 6;
             sc0 += 1;
             xsc_ptr += 1;
+            if (xbias_ptr != nullptr) xbias_ptr += BLOCKS64_PER_GROUP;
             xm_u4 += SUBSPACE_U4;
         }
 
@@ -4748,6 +4813,7 @@ trellis_gemv_v3_i8_b3_alu_kernel(
             const int r0 = p0 * TILE_ROWS + rr_lane;
             if (r0 < out_features) {
                 float tot = acc0;
+                if (svh != nullptr) tot *= v3_to_f32_svh(svh, r0, svh_dtype_code);
                 if (residual_ptr != nullptr) tot += v3_load_typed(residual_ptr, r0, res_dtype_code);
                 v3_store_typed(y_out, r0, tot, out_dtype_code);
             }
@@ -5504,6 +5570,223 @@ trellis_gemv_v3_i8_b4_alu_streamk_kernel(
                     xbias_ptr, local);
             }
             ptr0 += 8; ptr1 += 8;
+            sc0 += 1; sc1 += 1;
+            xsc_ptr += 1;
+            if (xbias_ptr != nullptr) xbias_ptr += BLOCKS64_PER_GROUP;
+            xm_u4 += SUBSPACE_U4;
+        }
+
+        acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, 16);
+        acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, 16);
+        acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, 8);
+        acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, 8);
+        #pragma unroll
+        for (int offset = LANES_PER_ROW_32 >> 1; offset >= 1; offset >>= 1) {
+            acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, offset);
+            acc1 += __shfl_down_sync(0xFFFFFFFFu, acc1, offset);
+        }
+
+        const bool is_full_pair = (u == pair_u0) && (seg_u1 == pair_u1);
+        if (is_full_pair) {
+            if (is_row_leader) {
+                const int r0 = p0 * TILE_ROWS + rr_lane;
+                if (r0 < out_features) {
+                    float tot = acc0;
+                    if (svh != nullptr) tot *= v3_to_f32_svh(svh, r0, svh_dtype_code);
+                    if (residual_ptr != nullptr) tot += v3_load_typed(residual_ptr, r0, res_dtype_code);
+                    v3_store_typed(y_out, r0, tot, out_dtype_code);
+                }
+                const int r1 = (p0 + 1) * TILE_ROWS + rr_lane;
+                if (r1 < out_features) {
+                    float tot = acc1;
+                    if (svh != nullptr) tot *= v3_to_f32_svh(svh, r1, svh_dtype_code);
+                    if (residual_ptr != nullptr) tot += v3_load_typed(residual_ptr, r1, res_dtype_code);
+                    v3_store_typed(y_out, r1, tot, out_dtype_code);
+                }
+            }
+        } else {
+            const int64_t first_w = (num_warps * (pair_u0 + 1) - 1) / total_units;
+            const int64_t last_w = (num_warps * pair_u1 - 1) / total_units;
+            const int expected_parts = static_cast<int>(last_w - first_w + 1);
+            float* slot_base = g_v3_streamk_accum[slot] + static_cast<int64_t>(pair_idx) * 8;
+
+            if (is_row_leader) {
+                atomicAdd(slot_base + rr_lane, acc0);
+                atomicAdd(slot_base + 4 + rr_lane, acc1);
+            }
+            __threadfence();
+            __syncwarp();
+
+            int is_last = 0;
+            if (lane == 0) {
+                const int prev = atomicAdd(&g_v3_streamk_count[slot][pair_idx], 1);
+                is_last = (prev == expected_parts - 1) ? 1 : 0;
+                if (is_last) {
+                    atomicExch(&g_v3_streamk_count[slot][pair_idx], 0);
+                }
+            }
+            is_last = __shfl_sync(0xFFFFFFFFu, is_last, 0);
+
+            if (is_last && is_row_leader) {
+                float tot0 = atomicExch(slot_base + rr_lane, 0.0f);
+                float tot1 = atomicExch(slot_base + 4 + rr_lane, 0.0f);
+                const int r0 = p0 * TILE_ROWS + rr_lane;
+                if (r0 < out_features) {
+                    if (svh != nullptr) tot0 *= v3_to_f32_svh(svh, r0, svh_dtype_code);
+                    if (residual_ptr != nullptr) tot0 += v3_load_typed(residual_ptr, r0, res_dtype_code);
+                    v3_store_typed(y_out, r0, tot0, out_dtype_code);
+                }
+                const int r1 = (p0 + 1) * TILE_ROWS + rr_lane;
+                if (r1 < out_features) {
+                    if (svh != nullptr) tot1 *= v3_to_f32_svh(svh, r1, svh_dtype_code);
+                    if (residual_ptr != nullptr) tot1 += v3_load_typed(residual_ptr, r1, res_dtype_code);
+                    v3_store_typed(y_out, r1, tot1, out_dtype_code);
+                }
+            }
+        }
+
+        u = seg_u1;
+        ++pair_idx;
+        pair_u0 = pair_u1;
+    }
+    if (!pdl_synced) {
+        v3_pdl_wait_dependents();
+    }
+}
+
+template <int SUBSPACE_DIM, bool SCALES_FP16, int L_DEPTH = 10>
+__global__ void __launch_bounds__(GEMV_V3_BLOCK_THREADS, 8)
+trellis_gemv_v3_i8_b3_alu_streamk_kernel(
+    const uint4* x_i8_u4,
+    const float* x_scales_gmem,
+    const uint4* __restrict__ packed_u4,
+    const void* __restrict__ tile_scales,
+    const float* __restrict__ lut_f32,
+    const void* residual_ptr,
+    void* __restrict__ y_out,
+    int out_features,
+    int padded_in,
+    int trellis_depth,
+    uint32_t ih4_mult,
+    int res_dtype_code,
+    int out_dtype_code,
+    int total_pairs,
+    int units_per_pair,
+    int scratch_slot = 0,
+    const int32_t* x_bias_gmem = nullptr,
+    const void* __restrict__ svh = nullptr,
+    int svh_dtype_code = 0) {
+    (void)trellis_depth;
+    constexpr int TILE_ROWS = 256 / SUBSPACE_DIM;
+    constexpr int LANES_PER_ROW_32 = SUBSPACE_DIM / 32;  // 4 for B=128, 2 for B=64
+    constexpr int SUBSPACE_U4 = SUBSPACE_DIM >> 4;       // 8 for B=128, 4 for B=64
+    constexpr int BLOCKS64_PER_GROUP = SUBSPACE_DIM / 64;
+    constexpr int U4_PER_TILE = 6;                       // 96 B / 16 B
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+    const int slot = scratch_slot & 1;
+    const int64_t num_warps = static_cast<int64_t>(gridDim.x) * GEMV_V3_WARPS_PER_BLOCK;
+    const int64_t wid = static_cast<int64_t>(blockIdx.x) * GEMV_V3_WARPS_PER_BLOCK + w;
+    const int64_t total_units = static_cast<int64_t>(total_pairs) * units_per_pair;
+
+    const int64_t u0 = (total_units * wid) / num_warps;
+    const int64_t u1 = (total_units * (wid + 1)) / num_warps;
+    if (u0 >= u1) {
+        v3_pdl_wait_dependents();
+        return;
+    }
+
+    const int n_groups = padded_in / SUBSPACE_DIM;
+    const float w_scale_mul = 2.0f * v3_ldg_nc_f32(lut_f32);
+
+    const int tile_id = lane >> 3;
+    const int local = lane & 7;
+    const int mod4 = local & 3;
+    const int tb = tile_id * 6;
+    const int src_x = tb + ((local * 3 + 2) >> 2);
+    const int src_y = tb + ((local * 3 + 1) >> 2);
+    const int src_z = tb + ((local * 3) >> 2);
+    const int src_w = tb + ((local == 0) ? 5 : (((local * 3) - 1) >> 2));
+
+    const int x_u4_off = (local & (LANES_PER_ROW_32 - 1)) * 2;
+    const int rr_lane = local / LANES_PER_ROW_32;
+    const bool is_row_leader = (lane < 8) && ((lane & (LANES_PER_ROW_32 - 1)) == 0);
+    const uint4* x_u4_base = x_i8_u4 + static_cast<int64_t>(tile_id) * SUBSPACE_U4 + x_u4_off;
+
+    int pair_idx = static_cast<int>(u0 / units_per_pair);
+    int64_t pair_u0 = static_cast<int64_t>(pair_idx) * units_per_pair;
+    bool pdl_synced = false;
+
+    #pragma unroll 1
+    for (int64_t u = u0; u < u1; ) {
+        const int64_t pair_u1 = pair_u0 + units_per_pair;
+        const int64_t seg_u1 = (u1 < pair_u1) ? u1 : pair_u1;
+        const int g_start = static_cast<int>((u - pair_u0) * 4);
+        int g_end = static_cast<int>((seg_u1 - pair_u0) * 4);
+        if (g_end > n_groups) g_end = n_groups;
+
+        const int p0 = pair_idx * 2;
+        const int64_t base0 = static_cast<int64_t>(p0) * n_groups + g_start;
+        const int64_t base1 = base0 + n_groups;
+        const uint4* __restrict__ ptr0 = packed_u4 + base0 * U4_PER_TILE;
+        const uint4* __restrict__ ptr1 = packed_u4 + base1 * U4_PER_TILE;
+        int64_t sc0 = base0;
+        int64_t sc1 = base1;
+        const float* xsc_ptr = x_scales_gmem + g_start;
+        const int32_t* xbias_ptr = (x_bias_gmem != nullptr)
+            ? (x_bias_gmem + static_cast<int64_t>(g_start) * BLOCKS64_PER_GROUP)
+            : nullptr;
+        const uint4* xm_u4 = x_u4_base + static_cast<int64_t>(g_start) * SUBSPACE_U4;
+
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        int g = g_start;
+
+        if (g + 3 < g_end) {
+            uint4 c0 = (lane < 24) ? v3_ldg_weight_na_u4(ptr0 + lane) : make_uint4(0u, 0u, 0u, 0u);
+            uint4 c1 = (lane < 24) ? v3_ldg_weight_na_u4(ptr1 + lane) : make_uint4(0u, 0u, 0u, 0u);
+            if (!pdl_synced) {
+                v3_pdl_wait_dependents();
+                pdl_synced = true;
+            }
+
+            #pragma unroll 1
+            for (; g + 3 < g_end; g += 4) {
+                const bool has_next = (g + 7 < g_end);
+                uint4 n0 = make_uint4(0u, 0u, 0u, 0u);
+                uint4 n1 = make_uint4(0u, 0u, 0u, 0u);
+                if (has_next && lane < 24) {
+                    n0 = v3_ldg_weight_na_u4(ptr0 + 24 + lane);
+                    n1 = v3_ldg_weight_na_u4(ptr1 + 24 + lane);
+                }
+
+                v3_b3_alu_step_u4_row2<SCALES_FP16, SUBSPACE_DIM>(
+                    c0, c1, xm_u4, xsc_ptr, tile_scales, sc0, sc1,
+                    tile_id, src_x, src_y, src_z, src_w, mod4,
+                    ih4_mult, w_scale_mul, acc0, acc1, xbias_ptr, local);
+
+                c0 = n0; c1 = n1;
+                ptr0 += 24; ptr1 += 24;
+                sc0 += 4; sc1 += 4;
+                xsc_ptr += 4;
+                if (xbias_ptr != nullptr) xbias_ptr += 4 * BLOCKS64_PER_GROUP;
+                xm_u4 += 4 * SUBSPACE_U4;
+            }
+        } else if (!pdl_synced) {
+            v3_pdl_wait_dependents();
+            pdl_synced = true;
+        }
+
+        for (; g < g_end; ++g) {
+            const uint4 w0 = (lane < 6) ? v3_ldg_weight_na_u4(ptr0 + lane) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 w1 = (lane < 6) ? v3_ldg_weight_na_u4(ptr1 + lane) : make_uint4(0u, 0u, 0u, 0u);
+            v3_b3_alu_tail_u4_row2<SCALES_FP16, SUBSPACE_DIM>(
+                w0, w1, xm_u4, xsc_ptr, tile_scales, sc0, sc1,
+                tile_id, src_x, src_y, src_z, src_w, mod4,
+                ih4_mult, w_scale_mul, acc0, acc1, xbias_ptr, local);
+            ptr0 += 6; ptr1 += 6;
             sc0 += 1; sc1 += 1;
             xsc_ptr += 1;
             if (xbias_ptr != nullptr) xbias_ptr += BLOCKS64_PER_GROUP;
@@ -7390,6 +7673,21 @@ static inline void v3_prefer_b4_alu_streamk_carveout_once(cudaStream_t stream) {
     }
 }
 
+template <int SUBSPACE_DIM, bool SCALES_FP16, int L_DEPTH>
+static inline void v3_prefer_b3_alu_streamk_carveout_once(cudaStream_t stream) {
+    static bool configured = false;
+    if (!configured) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
+            cap == cudaStreamCaptureStatusNone) {
+            cudaFuncSetAttribute(
+                trellis_gemv_v3_i8_b3_alu_streamk_kernel<SUBSPACE_DIM, SCALES_FP16, L_DEPTH>,
+                cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+            configured = true;
+        }
+    }
+}
+
 template <int SUBSPACE_DIM, bool SCALES_FP16, int ROW_UNROLL, int K_WARPS, int L_DEPTH>
 static inline void v3_prefer_b4_lut1k_carveout_once(cudaStream_t stream) {
     static bool configured = false;
@@ -7616,6 +7914,15 @@ static void dispatch_trellis_gemv_v3_i8_bits_l(
             if (b4_path == V3B4Mode::ALU) {
                 const uint4* x_i8_u4 = reinterpret_cast<const uint4*>(x_i8_gmem);
                 const uint4* packed_u4 = reinterpret_cast<const uint4*>(packed_u32);
+                const int total_pairs = total_blocks >> 1;
+                const int units_per_pair = (n_groups + 3) >> 2;
+                const int64_t total_units = static_cast<int64_t>(total_pairs) * units_per_pair;
+                const bool use_streamk =
+                    v3_streamk_enabled(eff_sm, dev_major) &&
+                    ((total_blocks & 1) == 0) &&
+                    (total_pairs > 0) &&
+                    (total_pairs <= V3_STREAMK_MAX_PAIRS) &&
+                    (total_units >= 4);
                 const int alu_wave_cap = eff_sm * 8;
                 const bool alu_use_kw4 = use_kw4 && (kw4_ctas <= alu_wave_cap);
                 const bool alu_use_kw2 =
@@ -7624,20 +7931,39 @@ static void dispatch_trellis_gemv_v3_i8_bits_l(
                     (n_groups >= 16) &&
                     (total_blocks <= kw2_max_blocks) &&
                     (kw2_ctas <= alu_wave_cap);
-                if (alu_use_kw4) {
+                if (use_streamk) {
+                    constexpr int occ_ctas = 6;
+                    const int64_t max_ctas_i64 = total_units / 4;
+                    int gx = eff_sm * occ_ctas;
+                    if (static_cast<int64_t>(gx) > max_ctas_i64) {
+                        const int max_ctas = static_cast<int>(max_ctas_i64);
+                        gx = (max_ctas >= eff_sm) ? ((max_ctas / eff_sm) * eff_sm) : max_ctas;
+                    }
+                    if (gx < 1) gx = 1;
+                    const int scratch_slot = v3_next_streamk_slot();
+                    v3_prefer_b3_alu_streamk_carveout_once<SUBSPACE_DIM, SCALES_FP16, 10>(stream);
+                    v3_launch_pdl(
+                        trellis_gemv_v3_i8_b3_alu_streamk_kernel<SUBSPACE_DIM, SCALES_FP16, 10>,
+                        dim3(static_cast<unsigned int>(gx), 1u, 1u), block, 0, stream, use_pdl,
+                        x_i8_u4, x_scales_gmem, packed_u4, tile_scales, lut_f32, res_ptr, y_out,
+                        out_features, padded_in, trellis_depth, ih4_mult, res_dtype_code, out_dtype_code,
+                        total_pairs, units_per_pair, scratch_slot, x_bias_gmem, svh, svh_dtype_code);
+                } else if (alu_use_kw4) {
                     v3_prefer_b3_alu_carveout_once<SUBSPACE_DIM, SCALES_FP16, 2, 4, 10>(stream);
                     v3_launch_pdl(
                         trellis_gemv_v3_i8_b3_alu_kernel<SUBSPACE_DIM, SCALES_FP16, 2, 4, 10>,
                         dim3(static_cast<unsigned int>(kw4_ctas), 1u, 1u), block, 0, stream, use_pdl,
                         x_i8_u4, x_scales_gmem, packed_u4, tile_scales, lut_f32, res_ptr, y_out,
-                        out_features, padded_in, trellis_depth, ih4_mult, res_dtype_code, out_dtype_code);
+                        out_features, padded_in, trellis_depth, ih4_mult, res_dtype_code, out_dtype_code,
+                        x_bias_gmem, svh, svh_dtype_code);
                 } else if (alu_use_kw2) {
                     v3_prefer_b3_alu_carveout_once<SUBSPACE_DIM, SCALES_FP16, 2, 2, 10>(stream);
                     v3_launch_pdl(
                         trellis_gemv_v3_i8_b3_alu_kernel<SUBSPACE_DIM, SCALES_FP16, 2, 2, 10>,
                         dim3(static_cast<unsigned int>(kw2_ctas), 1u, 1u), block, 0, stream, use_pdl,
                         x_i8_u4, x_scales_gmem, packed_u4, tile_scales, lut_f32, res_ptr, y_out,
-                        out_features, padded_in, trellis_depth, ih4_mult, res_dtype_code, out_dtype_code);
+                        out_features, padded_in, trellis_depth, ih4_mult, res_dtype_code, out_dtype_code,
+                        x_bias_gmem, svh, svh_dtype_code);
                 } else if (total_blocks > pair_row_threshold) {
                     v3_prefer_b3_alu_carveout_once<SUBSPACE_DIM, SCALES_FP16, 2, 1, 10>(stream);
                     const int gx = v3_balanced_persistent_grid(pair_ctas, eff_sm, 8);
@@ -7645,7 +7971,8 @@ static void dispatch_trellis_gemv_v3_i8_bits_l(
                         trellis_gemv_v3_i8_b3_alu_kernel<SUBSPACE_DIM, SCALES_FP16, 2, 1, 10>,
                         dim3(static_cast<unsigned int>(gx), 1u, 1u), block, 0, stream, use_pdl,
                         x_i8_u4, x_scales_gmem, packed_u4, tile_scales, lut_f32, res_ptr, y_out,
-                        out_features, padded_in, trellis_depth, ih4_mult, res_dtype_code, out_dtype_code);
+                        out_features, padded_in, trellis_depth, ih4_mult, res_dtype_code, out_dtype_code,
+                        x_bias_gmem, svh, svh_dtype_code);
                 } else {
                     v3_prefer_b3_alu_carveout_once<SUBSPACE_DIM, SCALES_FP16, 1, 1, 10>(stream);
                     const int gx = v3_balanced_persistent_grid(total_ctas, eff_sm, 8);
@@ -7653,7 +7980,8 @@ static void dispatch_trellis_gemv_v3_i8_bits_l(
                         trellis_gemv_v3_i8_b3_alu_kernel<SUBSPACE_DIM, SCALES_FP16, 1, 1, 10>,
                         dim3(static_cast<unsigned int>(gx), 1u, 1u), block, 0, stream, use_pdl,
                         x_i8_u4, x_scales_gmem, packed_u4, tile_scales, lut_f32, res_ptr, y_out,
-                        out_features, padded_in, trellis_depth, ih4_mult, res_dtype_code, out_dtype_code);
+                        out_features, padded_in, trellis_depth, ih4_mult, res_dtype_code, out_dtype_code,
+                        x_bias_gmem, svh, svh_dtype_code);
                 }
                 launched_b3_alu = true;
             }
@@ -8094,7 +8422,8 @@ torch::Tensor mate_cuda_trellis_gemv_v3_i8_preq(
     const bool use_b23_alu =
         ((bits == 2 || bits == 3) && b4_path == V3B4Mode::ALU && ih4_valid && trellis_depth == 10);
     const bool svh_fused_in_kernel =
-        ((bits == 4 || bits == 5 || bits == 6) && b4_path == V3B4Mode::ALU);
+        ((bits == 4 || bits == 5 || bits == 6) && b4_path == V3B4Mode::ALU) ||
+        (bits == 3 && use_b23_alu);
     const void* kernel_res_ptr = (svh_ptr != nullptr && !svh_fused_in_kernel) ? nullptr : res_ptr;
     const void* kernel_svh_ptr = svh_fused_in_kernel ? svh_ptr : nullptr;
 
@@ -8890,10 +9219,12 @@ trellis_gemv_v3_i8_b3_alu_argmax_kernel(
     const float* __restrict__ lut_f32,
     int out_features,
     int padded_in,
-    uint32_t ih4_mult) {
+    uint32_t ih4_mult,
+    const int32_t* x_bias_gmem = nullptr) {
     constexpr int TILE_ROWS = 256 / SUBSPACE_DIM;
     constexpr int LANES_PER_ROW_32 = SUBSPACE_DIM / 32;
     constexpr int SUBSPACE_U4 = SUBSPACE_DIM >> 4;
+    constexpr int BLOCKS64_PER_GROUP = SUBSPACE_DIM / 64;
     constexpr int U4_PER_TILE = 6;
 
     __shared__ float sh_max_v[GEMV_V3_WARPS_PER_BLOCK];
@@ -8936,6 +9267,7 @@ trellis_gemv_v3_i8_b3_alu_argmax_kernel(
             int64_t sc0 = base0;
             int64_t sc1 = base1;
             const float* xsc_ptr = x_scales_gmem;
+            const int32_t* xbias_ptr = x_bias_gmem;
             const uint4* xm_u4 = x_u4_base;
             float acc0 = 0.0f;
             float acc1 = 0.0f;
@@ -8952,27 +9284,29 @@ trellis_gemv_v3_i8_b3_alu_argmax_kernel(
                         n0 = v3_ldg_weight_na_u4(ptr0 + 24 + lane);
                         n1 = v3_ldg_weight_na_u4(ptr1 + 24 + lane);
                     }
-                    v3_b3_alu_step_u4_row2<SCALES_FP16>(
+                    v3_b3_alu_step_u4_row2<SCALES_FP16, SUBSPACE_DIM>(
                         c0, c1, xm_u4, xsc_ptr, tile_scales, sc0, sc1,
                         tile_id, src_x, src_y, src_z, src_w, mod4,
-                        ih4_mult, w_scale_mul, acc0, acc1);
+                        ih4_mult, w_scale_mul, acc0, acc1, xbias_ptr, local);
                     c0 = n0; c1 = n1;
                     ptr0 += 24; ptr1 += 24;
                     sc0 += 4; sc1 += 4;
                     xsc_ptr += 4;
+                    if (xbias_ptr != nullptr) xbias_ptr += 4 * BLOCKS64_PER_GROUP;
                     xm_u4 += 4 * SUBSPACE_U4;
                 }
             }
             for (; g < n_groups; ++g) {
                 const uint4 w0 = (lane < 6) ? v3_ldg_weight_na_u4(ptr0 + lane) : make_uint4(0u, 0u, 0u, 0u);
                 const uint4 w1 = (lane < 6) ? v3_ldg_weight_na_u4(ptr1 + lane) : make_uint4(0u, 0u, 0u, 0u);
-                v3_b3_alu_tail_u4_row2<SCALES_FP16>(
+                v3_b3_alu_tail_u4_row2<SCALES_FP16, SUBSPACE_DIM>(
                     w0, w1, xm_u4, xsc_ptr, tile_scales, sc0, sc1,
                     tile_id, src_x, src_y, src_z, src_w, mod4,
-                    ih4_mult, w_scale_mul, acc0, acc1);
+                    ih4_mult, w_scale_mul, acc0, acc1, xbias_ptr, local);
                 ptr0 += 6; ptr1 += 6;
                 sc0 += 1; sc1 += 1;
                 xsc_ptr += 1;
+                if (xbias_ptr != nullptr) xbias_ptr += BLOCKS64_PER_GROUP;
                 xm_u4 += SUBSPACE_U4;
             }
 
@@ -8996,6 +9330,7 @@ trellis_gemv_v3_i8_b3_alu_argmax_kernel(
             const uint4* __restrict__ ptr0 = packed_u4 + base0 * U4_PER_TILE;
             int64_t sc0 = base0;
             const float* xsc_ptr = x_scales_gmem;
+            const int32_t* xbias_ptr = x_bias_gmem;
             const uint4* xm_u4 = x_u4_base;
             float acc0 = 0.0f;
             int g = 0;
@@ -9007,26 +9342,28 @@ trellis_gemv_v3_i8_b3_alu_argmax_kernel(
                     uint4 n0 = (has_next && lane < 24)
                         ? v3_ldg_weight_na_u4(ptr0 + 24 + lane)
                         : make_uint4(0u, 0u, 0u, 0u);
-                    v3_b3_alu_step_u4_row1<SCALES_FP16>(
+                    v3_b3_alu_step_u4_row1<SCALES_FP16, SUBSPACE_DIM>(
                         c0, xm_u4, xsc_ptr, tile_scales, sc0,
                         tile_id, src_x, src_y, src_z, src_w, mod4,
-                        ih4_mult, w_scale_mul, acc0);
+                        ih4_mult, w_scale_mul, acc0, xbias_ptr, local);
                     c0 = n0;
                     ptr0 += 24;
                     sc0 += 4;
                     xsc_ptr += 4;
+                    if (xbias_ptr != nullptr) xbias_ptr += 4 * BLOCKS64_PER_GROUP;
                     xm_u4 += 4 * SUBSPACE_U4;
                 }
             }
             for (; g < n_groups; ++g) {
                 const uint4 w0 = (lane < 6) ? v3_ldg_weight_na_u4(ptr0 + lane) : make_uint4(0u, 0u, 0u, 0u);
-                v3_b3_alu_tail_u4_row1<SCALES_FP16>(
+                v3_b3_alu_tail_u4_row1<SCALES_FP16, SUBSPACE_DIM>(
                     w0, xm_u4, xsc_ptr, tile_scales, sc0,
                     tile_id, src_x, src_y, src_z, src_w, mod4,
-                    ih4_mult, w_scale_mul, acc0);
+                    ih4_mult, w_scale_mul, acc0, xbias_ptr, local);
                 ptr0 += 6;
                 sc0 += 1;
                 xsc_ptr += 1;
+                if (xbias_ptr != nullptr) xbias_ptr += BLOCKS64_PER_GROUP;
                 xm_u4 += SUBSPACE_U4;
             }
 
@@ -9895,7 +10232,7 @@ static int dispatch_trellis_gemv_v3_i8_argmax_bits(
             dim3(static_cast<unsigned int>(gx), 1u, 1u), block, 0, stream, use_pdl,
             reinterpret_cast<const uint4*>(x_i8_gmem), x_scales_gmem,
             reinterpret_cast<const uint4*>(packed_u32), tile_scales, lut_f32,
-            out_features, padded_in, ih4_mult);
+            out_features, padded_in, ih4_mult, static_cast<const int32_t*>(nullptr));
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return gx;
     }

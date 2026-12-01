@@ -164,6 +164,51 @@ __device__ __forceinline__ void r4_fwht_warp_8(
     v4 *= INV_SQRT_256; v5 *= INV_SQRT_256; v6 *= INV_SQRT_256; v7 *= INV_SQRT_256;
 }
 
+template <int MAX_DELTA>
+__device__ __forceinline__ void r4_fwht_warp_8_sub(
+    float& v0, float& v1, float& v2, float& v3,
+    float& v4, float& v5, float& v6, float& v7,
+    int lane, float inv_sqrt_d) {
+    const float a0 = v0 + v1, a1 = v0 - v1;
+    const float a2 = v2 + v3, a3 = v2 - v3;
+    const float a4 = v4 + v5, a5 = v4 - v5;
+    const float a6 = v6 + v7, a7 = v6 - v7;
+
+    const float b0 = a0 + a2, b2 = a0 - a2;
+    const float b1 = a1 + a3, b3 = a1 - a3;
+    const float b4 = a4 + a6, b6 = a4 - a6;
+    const float b5 = a5 + a7, b7 = a5 - a7;
+
+    v0 = b0 + b4; v4 = b0 - b4;
+    v1 = b1 + b5; v5 = b1 - b5;
+    v2 = b2 + b6; v6 = b2 - b6;
+    v3 = b3 + b7; v7 = b3 - b7;
+
+    #pragma unroll
+    for (int delta = 1; delta <= MAX_DELTA; delta <<= 1) {
+        const float p0 = __shfl_xor_sync(0xFFFFFFFFu, v0, delta);
+        const float p1 = __shfl_xor_sync(0xFFFFFFFFu, v1, delta);
+        const float p2 = __shfl_xor_sync(0xFFFFFFFFu, v2, delta);
+        const float p3 = __shfl_xor_sync(0xFFFFFFFFu, v3, delta);
+        const float p4 = __shfl_xor_sync(0xFFFFFFFFu, v4, delta);
+        const float p5 = __shfl_xor_sync(0xFFFFFFFFu, v5, delta);
+        const float p6 = __shfl_xor_sync(0xFFFFFFFFu, v6, delta);
+        const float p7 = __shfl_xor_sync(0xFFFFFFFFu, v7, delta);
+        const bool hi = (lane & delta) != 0;
+        v0 = hi ? (p0 - v0) : (v0 + p0);
+        v1 = hi ? (p1 - v1) : (v1 + p1);
+        v2 = hi ? (p2 - v2) : (v2 + p2);
+        v3 = hi ? (p3 - v3) : (v3 + p3);
+        v4 = hi ? (p4 - v4) : (v4 + p4);
+        v5 = hi ? (p5 - v5) : (v5 + p5);
+        v6 = hi ? (p6 - v6) : (v6 + p6);
+        v7 = hi ? (p7 - v7) : (v7 + p7);
+    }
+
+    v0 *= inv_sqrt_d; v1 *= inv_sqrt_d; v2 *= inv_sqrt_d; v3 *= inv_sqrt_d;
+    v4 *= inv_sqrt_d; v5 *= inv_sqrt_d; v6 *= inv_sqrt_d; v7 *= inv_sqrt_d;
+}
+
 __device__ __forceinline__ void r4_warp_fwht_smem(
     float* __restrict__ vec_smem, int dim, int lane) {
     if (dim == 64) {
@@ -892,7 +937,11 @@ __global__ void qk_norm_rope_r4_pack_kernel(
     float norm_eps,
     float weight_offset,
     int rotate_q,
-    float v_norm_eps) {
+    float v_norm_eps,
+    const int8_t* __restrict__ q_dh_signs,
+    const int8_t* __restrict__ k_dh_signs,
+    const int8_t* __restrict__ v_dh_signs,
+    int dh_subspace_dim) {
     const int head_job = static_cast<int>(blockIdx.x);
     const int mt = static_cast<int>(blockIdx.y);
     const int b = static_cast<int>(blockIdx.z);
@@ -920,12 +969,26 @@ __global__ void qk_norm_rope_r4_pack_kernel(
     const int64_t src_base =
         ((static_cast<int64_t>(b) * m_tok + mt) * n_h + h) * head_dim;
     const void* nw_ptr = is_q ? q_norm_w : (is_k ? k_norm_w : nullptr);
+    const int8_t* dh_signs = is_q ? q_dh_signs : (is_k ? k_dh_signs : v_dh_signs);
 
     // Register-resident vectorized fast path for head_dim == 128 (4 elems/lane, zero sh_vec round-trips).
     if (head_dim == 128 && padded_dim == 128 &&
         (cos_cache == nullptr || rope_dim == 0 || rope_dim == 128 || rope_dim == 64)) {
         float v0, v1, v2, v3;
         r4_load4_typed(src_ptr, src_base + lane * 4, src_dtype, v0, v1, v2, v3);
+
+        if (dh_signs != nullptr && dh_subspace_dim > 0) {
+            if (dh_subspace_dim == 128) {
+                r4_fwht_warp_4<16>(v0, v1, v2, v3, lane, 0.08838834764831845f);
+            } else {
+                r4_fwht_warp_4<8>(v0, v1, v2, v3, lane, 0.125f);
+            }
+            const int8_t* sg = dh_signs + static_cast<int64_t>(h) * 128 + lane * 4;
+            v0 *= static_cast<float>(sg[0]);
+            v1 *= static_cast<float>(sg[1]);
+            v2 *= static_cast<float>(sg[2]);
+            v3 *= static_cast<float>(sg[3]);
+        }
 
         if (nw_ptr != nullptr) {
             const int nw_dtype = is_q ? qnw_dtype : knw_dtype;
@@ -1068,6 +1131,23 @@ __global__ void qk_norm_rope_r4_pack_kernel(
         (cos_cache == nullptr || rope_dim == 0 || rope_dim == 256 || rope_dim == 128)) {
         float v0, v1, v2, v3, v4, v5, v6, v7;
         r4_load8_typed(src_ptr, src_base + lane * 8, src_dtype, v0, v1, v2, v3, v4, v5, v6, v7);
+
+        if (dh_signs != nullptr && dh_subspace_dim > 0) {
+            if (dh_subspace_dim == 128) {
+                r4_fwht_warp_8_sub<8>(v0, v1, v2, v3, v4, v5, v6, v7, lane, 0.08838834764831845f);
+            } else {
+                r4_fwht_warp_8_sub<4>(v0, v1, v2, v3, v4, v5, v6, v7, lane, 0.125f);
+            }
+            const int8_t* sg = dh_signs + static_cast<int64_t>(h) * 256 + lane * 8;
+            v0 *= static_cast<float>(sg[0]);
+            v1 *= static_cast<float>(sg[1]);
+            v2 *= static_cast<float>(sg[2]);
+            v3 *= static_cast<float>(sg[3]);
+            v4 *= static_cast<float>(sg[4]);
+            v5 *= static_cast<float>(sg[5]);
+            v6 *= static_cast<float>(sg[6]);
+            v7 *= static_cast<float>(sg[7]);
+        }
 
         if (nw_ptr != nullptr) {
             const int nw_dtype = is_q ? qnw_dtype : knw_dtype;
@@ -1251,6 +1331,18 @@ __global__ void qk_norm_rope_r4_pack_kernel(
         sh_vec[d] = (d < head_dim) ? r4_load_typed(src_ptr, src_base + d, src_dtype) : 0.0f;
     }
     __syncwarp();
+
+    if (dh_signs != nullptr && dh_subspace_dim > 0) {
+        for (int blk = 0; blk < head_dim; blk += dh_subspace_dim) {
+            r4_warp_fwht_smem(sh_vec + blk, dh_subspace_dim, lane);
+        }
+        __syncwarp();
+        const int8_t* sg = dh_signs + static_cast<int64_t>(h) * head_dim;
+        for (int d = lane; d < head_dim; d += 32) {
+            sh_vec[d] *= static_cast<float>(sg[d]);
+        }
+        __syncwarp();
+    }
 
     // Optional QK-RMSNorm (weighted) or V-RMSNorm (weightless, e.g. Gemma 4)
     if (nw_ptr != nullptr) {
@@ -8298,7 +8390,11 @@ torch::Tensor mate_cuda_qk_norm_rope_r4_pack_ext(
     double weight_offset,
     bool rotate_q,
     double v_norm_eps,
-    c10::optional<torch::Tensor> carrier_bk_opt) {
+    c10::optional<torch::Tensor> carrier_bk_opt,
+    c10::optional<torch::Tensor> q_dh_signs_opt,
+    c10::optional<torch::Tensor> k_dh_signs_opt,
+    c10::optional<torch::Tensor> v_dh_signs_opt,
+    int64_t dh_subspace_dim) {
     TORCH_CHECK(q_in.is_cuda() && k_in.is_cuda() && v_in.is_cuda(), "inputs must be CUDA");
     TORCH_CHECK(k_bits == 4 || k_bits == 2, "k_bits must be 4 or 2");
     TORCH_CHECK(v_bits == 4 || v_bits == 2, "v_bits must be 4 or 2");
@@ -8325,9 +8421,13 @@ torch::Tensor mate_cuda_qk_norm_rope_r4_pack_ext(
     auto q_out = torch::empty({b_sz, n_q_heads, m_tok, padded_dim}, q_c.options().dtype(torch::kFloat32));
 
     torch::Tensor qnw_c, knw_c, bk_c;
+    torch::Tensor q_dh_c, k_dh_c, v_dh_c;
     const void* qnw_ptr = nullptr;
     const void* knw_ptr = nullptr;
     const float* bk_ptr = nullptr;
+    const int8_t* q_dh_ptr = nullptr;
+    const int8_t* k_dh_ptr = nullptr;
+    const int8_t* v_dh_ptr = nullptr;
     int qnw_dt = 0, knw_dt = 0;
     if (q_norm_w.has_value() && q_norm_w.value().defined() && q_norm_w.value().numel() > 0) {
         qnw_c = q_norm_w.value().contiguous();
@@ -8344,6 +8444,30 @@ torch::Tensor mate_cuda_qk_norm_rope_r4_pack_ext(
         TORCH_CHECK(bk_c.is_cuda(), "carrier_bk must be CUDA");
         TORCH_CHECK(bk_c.numel() >= n_kv_heads * head_dim, "carrier_bk shape mismatch");
         bk_ptr = bk_c.data_ptr<float>();
+    }
+    if (q_dh_signs_opt.has_value() && q_dh_signs_opt.value().defined() && q_dh_signs_opt.value().numel() > 0) {
+        q_dh_c = q_dh_signs_opt.value().to(torch::kInt8).contiguous();
+        TORCH_CHECK(q_dh_c.is_cuda(), "q_dh_signs must be CUDA");
+        TORCH_CHECK(q_dh_c.numel() >= n_q_heads * head_dim, "q_dh_signs shape mismatch");
+        q_dh_ptr = q_dh_c.data_ptr<int8_t>();
+    }
+    if (k_dh_signs_opt.has_value() && k_dh_signs_opt.value().defined() && k_dh_signs_opt.value().numel() > 0) {
+        k_dh_c = k_dh_signs_opt.value().to(torch::kInt8).contiguous();
+        TORCH_CHECK(k_dh_c.is_cuda(), "k_dh_signs must be CUDA");
+        TORCH_CHECK(k_dh_c.numel() >= n_kv_heads * head_dim, "k_dh_signs shape mismatch");
+        k_dh_ptr = k_dh_c.data_ptr<int8_t>();
+    }
+    if (v_dh_signs_opt.has_value() && v_dh_signs_opt.value().defined() && v_dh_signs_opt.value().numel() > 0) {
+        v_dh_c = v_dh_signs_opt.value().to(torch::kInt8).contiguous();
+        TORCH_CHECK(v_dh_c.is_cuda(), "v_dh_signs must be CUDA");
+        TORCH_CHECK(v_dh_c.numel() >= n_kv_heads * head_dim, "v_dh_signs shape mismatch");
+        v_dh_ptr = v_dh_c.data_ptr<int8_t>();
+    }
+    if (q_dh_ptr != nullptr || k_dh_ptr != nullptr || v_dh_ptr != nullptr) {
+        TORCH_CHECK(dh_subspace_dim == 64 || dh_subspace_dim == 128,
+                    "dh_subspace_dim must be 64 or 128 when DH signs are provided");
+        TORCH_CHECK((head_dim % dh_subspace_dim) == 0,
+                    "head_dim must be divisible by dh_subspace_dim");
     }
 
     const dim3 grid(
@@ -8379,9 +8503,42 @@ torch::Tensor mate_cuda_qk_norm_rope_r4_pack_ext(
         (pos_c.scalar_type() == torch::kInt64) ? 1 : 0,
         static_cast<float>(norm_eps), static_cast<float>(weight_offset),
         rotate_q ? 1 : 0,
-        static_cast<float>(v_norm_eps));
+        static_cast<float>(v_norm_eps),
+        q_dh_ptr, k_dh_ptr, v_dh_ptr,
+        static_cast<int>(dh_subspace_dim));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return q_out;
+}
+
+torch::Tensor mate_cuda_qk_norm_rope_r4_pack_dh(
+    torch::Tensor q_in,
+    torch::Tensor k_in,
+    torch::Tensor v_in,
+    c10::optional<torch::Tensor> q_norm_w,
+    c10::optional<torch::Tensor> k_norm_w,
+    torch::Tensor cos_cache,
+    torch::Tensor sin_cache,
+    torch::Tensor pos_t,
+    torch::Tensor k_packed,
+    torch::Tensor k_scales,
+    torch::Tensor v_packed,
+    torch::Tensor v_scales,
+    int64_t k_bits,
+    int64_t v_bits,
+    double norm_eps,
+    double weight_offset,
+    bool rotate_q,
+    double v_norm_eps,
+    c10::optional<torch::Tensor> carrier_bk_opt,
+    c10::optional<torch::Tensor> q_dh_signs_opt,
+    c10::optional<torch::Tensor> k_dh_signs_opt,
+    c10::optional<torch::Tensor> v_dh_signs_opt,
+    int64_t dh_subspace_dim) {
+    return mate_cuda_qk_norm_rope_r4_pack_ext(
+        q_in, k_in, v_in, q_norm_w, k_norm_w, cos_cache, sin_cache, pos_t,
+        k_packed, k_scales, v_packed, v_scales, k_bits, v_bits,
+        norm_eps, weight_offset, rotate_q, v_norm_eps, carrier_bk_opt,
+        q_dh_signs_opt, k_dh_signs_opt, v_dh_signs_opt, dh_subspace_dim);
 }
 
 torch::Tensor mate_cuda_qk_norm_rope_r4_pack(
@@ -8406,7 +8563,8 @@ torch::Tensor mate_cuda_qk_norm_rope_r4_pack(
     return mate_cuda_qk_norm_rope_r4_pack_ext(
         q_in, k_in, v_in, q_norm_w, k_norm_w, cos_cache, sin_cache, pos_t,
         k_packed, k_scales, v_packed, v_scales, k_bits, v_bits,
-        norm_eps, weight_offset, rotate_q, v_norm_eps, c10::nullopt);
+        norm_eps, weight_offset, rotate_q, v_norm_eps, c10::nullopt,
+        c10::nullopt, c10::nullopt, c10::nullopt, 0);
 }
 
 void mate_cuda_r4_pack_range_ext(
@@ -8947,8 +9105,13 @@ torch::Tensor mate_cuda_r4kv_decode_attn_ext(
         out = out_i8_opt.value();
     }
 
-    const int sm_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    const auto* dev_props = at::cuda::getCurrentDeviceProperties();
+    const int sm_count = dev_props->multiProcessorCount;
     const int eff_sm = (sm_count > 0) ? sm_count : 58;
+    const int dev_major = dev_props->major;
+    const int dev_minor = dev_props->minor;
+    const bool is_blackwell = (dev_major >= 12);
+    const bool is_ada_large = (dev_major == 8 && dev_minor == 9 && eff_sm >= 100);
     const int gqa_ratio = static_cast<int>(n_q_heads / n_kv_heads);
     int g_tile = 1;
     if (has_carrier || dual_res_q) {
@@ -8967,7 +9130,7 @@ torch::Tensor mate_cuda_r4kv_decode_attn_ext(
             g_tile = 8;
         }
     } else if (gqa_ratio == 6) {
-        g_tile = (eff_sm >= 100 && dim >= 256) ? 3 : 6;
+        g_tile = (is_blackwell && dim >= 256) ? 3 : 6;
     } else if (gqa_ratio == 5) {
         g_tile = 5;
     } else if (gqa_ratio == 4) {
@@ -8999,7 +9162,9 @@ torch::Tensor mate_cuda_r4kv_decode_attn_ext(
     }
     int n_g_tiles = (gqa_ratio + g_tile - 1) / g_tile;
 
-    int min_tok_per_split = (eff_sm >= 100) ? 512 : ((dim >= 256) ? 128 : 256);
+    // Blackwell (sm_120+, dev_major >= 12) uses 512 tok/split floor; sm_89 (including RTX 4090
+    // with 128 SMs) uses finer splits so high-SM Ada GPUs are not under-split at 2K-16K context.
+    int min_tok_per_split = is_blackwell ? 512 : ((dim >= 256) ? 128 : 256);
 
     int num_splits = 1;
     const int cap_splits = (max_splits < 1)
@@ -9010,7 +9175,7 @@ torch::Tensor mate_cuda_r4kv_decode_attn_ext(
     const int64_t split_min_len = 512;
     if (cap_splits > 1 && eff_len >= split_min_len) {
         const int64_t base_blocks = b_sz * n_kv_heads * n_g_tiles;
-        const int64_t target_ctas = (eff_sm >= 100)
+        const int64_t target_ctas = is_blackwell
             ? (((eff_len >= 16384) || (dim >= 256 && base_blocks <= 8 && eff_len >= 4096))
                    ? (static_cast<int64_t>(eff_sm) * 4)
                    : ((eff_len >= 4096) ? (static_cast<int64_t>(eff_sm) * 2) : static_cast<int64_t>(eff_sm)))
@@ -9018,19 +9183,22 @@ torch::Tensor mate_cuda_r4kv_decode_attn_ext(
         num_splits = static_cast<int>(target_ctas / base_blocks);
 
         // Enforce at least 512 tokens per split on Blackwell (caps d=32K splits to <= 64).
-        if (eff_sm >= 100 && min_tok_per_split < 512) {
+        if (is_blackwell && min_tok_per_split < 512) {
             min_tok_per_split = 512;
         }
         const int max_splits_tok = static_cast<int>((eff_len + min_tok_per_split - 1) / min_tok_per_split);
         if (num_splits > max_splits_tok) num_splits = max_splits_tok;
 
-        // Bound partial-buffer traffic: allow up to 8 MB L2-resident partials on Blackwell (96 MB L2).
+        // Bound partial-buffer traffic: allow up to 8 MB L2-resident partials on Blackwell (96 MB L2)
+        // and 4 MB on high-SM Ada (72 MB L2 on RTX 4090).
         const int64_t kv_bytes_per_tok = k_bpt + v_bpt + 2 * n_groups * 2;
         const int64_t kv_bytes_per_layer = b_sz * n_kv_heads * eff_len * kv_bytes_per_tok;
         const int64_t partial_bytes_per_split = 2 * b_sz * n_q_heads * dim * 2;
         int64_t partial_budget = kv_bytes_per_layer / 4;
-        if (eff_sm >= 100 && partial_budget < (8LL * 1024 * 1024)) {
+        if (is_blackwell && partial_budget < (8LL * 1024 * 1024)) {
             partial_budget = 8LL * 1024 * 1024;
+        } else if (is_ada_large && partial_budget < (4LL * 1024 * 1024)) {
+            partial_budget = 4LL * 1024 * 1024;
         }
         int max_splits_bw = static_cast<int>(partial_budget / partial_bytes_per_split);
         if (max_splits_bw < 1) max_splits_bw = 1;
@@ -9039,8 +9207,8 @@ torch::Tensor mate_cuda_r4kv_decode_attn_ext(
         if (num_splits > cap_splits) num_splits = cap_splits;
         if (num_splits < 1) num_splits = 1;
 
-        // Exact SM-wave alignment on Blackwell (eff_sm >= 100): avoid partial tail waves.
-        if (eff_sm >= 100 && num_splits > 1) {
+        // Exact SM-wave alignment on Blackwell (dev_major >= 12): avoid partial tail waves.
+        if (is_blackwell && num_splits > 1) {
             const int64_t total_ctas = num_splits * base_blocks;
             if (total_ctas > eff_sm) {
                 const int64_t full_waves = total_ctas / eff_sm;
@@ -9101,7 +9269,7 @@ torch::Tensor mate_cuda_r4kv_decode_attn_ext(
         single_launch_merge = (num_splits > 1 && total_tiles <= R4_SPLIT_DONE_SLOTS) ? 1 : 0;
     } else if (env_sl != nullptr && env_sl[0] == '0') {
         single_launch_merge = 0;
-    } else if (eff_sm >= 100) {
+    } else if (is_blackwell) {
         // Route large split counts and wider GQA tiles to the 32-CTA r4kv_merge_fwht_kernel
         // with 128-bit uint4 loads and PDL chaining instead of the serial 8-CTA tail.
         single_launch_merge =
@@ -9817,9 +9985,11 @@ torch::Tensor mate_cuda_r4kv_paged_decode_attn(
     const int64_t max_logical = max_blocks * page_size;
     int64_t eff_len = (seq_len_hint > 0) ? seq_len_hint : max_logical;
     if (eff_len > max_logical) eff_len = max_logical;
-    const int sm_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    const auto* dev_props = at::cuda::getCurrentDeviceProperties();
+    const int sm_count = dev_props->multiProcessorCount;
     const int eff_sm = (sm_count > 0) ? sm_count : 58;
-    const int64_t paged_split_min_len = (eff_sm >= 100) ? 128 : 512;
+    const bool is_blackwell = (dev_props->major >= 12);
+    const int64_t paged_split_min_len = is_blackwell ? 128 : 512;
     if (cap_splits > 1 && eff_len >= paged_split_min_len) {
         const int64_t base_blocks = b_sz * n_kv_heads * n_g_tiles;
         const int64_t target_ctas = (eff_len >= 8192) ? (eff_sm * 4) : (eff_sm * 2);
@@ -10916,7 +11086,11 @@ void register_r4kv_ops(pybind11::module_& m) {
           py::arg("k_bits"), py::arg("v_bits"),
           py::arg("norm_eps") = 1e-6, py::arg("weight_offset") = 0.0,
           py::arg("rotate_q") = true, py::arg("v_norm_eps") = 0.0,
-          py::arg("carrier_bk") = py::none());
+          py::arg("carrier_bk") = py::none(),
+          py::arg("q_dh_signs") = py::none(),
+          py::arg("k_dh_signs") = py::none(),
+          py::arg("v_dh_signs") = py::none(),
+          py::arg("dh_subspace_dim") = 0);
 
     m.def("mate_cuda_qk_norm_rope_r4_pack_ext", &mate_cuda_qk_norm_rope_r4_pack_ext,
           "Fused QK-RMSNorm + Carrier-R4KV pre-RoPE b_K strip + RoPE + FWHT + R4KV pack",
@@ -10927,7 +11101,26 @@ void register_r4kv_ops(pybind11::module_& m) {
           py::arg("k_bits"), py::arg("v_bits"),
           py::arg("norm_eps") = 1e-6, py::arg("weight_offset") = 0.0,
           py::arg("rotate_q") = true, py::arg("v_norm_eps") = 0.0,
-          py::arg("carrier_bk") = py::none());
+          py::arg("carrier_bk") = py::none(),
+          py::arg("q_dh_signs") = py::none(),
+          py::arg("k_dh_signs") = py::none(),
+          py::arg("v_dh_signs") = py::none(),
+          py::arg("dh_subspace_dim") = 0);
+
+    m.def("mate_cuda_qk_norm_rope_r4_pack_dh", &mate_cuda_qk_norm_rope_r4_pack_dh,
+          "Fused DoubleHadamard inverse-FWHT + QK-RMSNorm + RoPE + FWHT + R4KV pack",
+          py::arg("q_in"), py::arg("k_in"), py::arg("v_in"),
+          py::arg("q_norm_w"), py::arg("k_norm_w"),
+          py::arg("cos_cache"), py::arg("sin_cache"), py::arg("pos_t"),
+          py::arg("k_packed"), py::arg("k_scales"), py::arg("v_packed"), py::arg("v_scales"),
+          py::arg("k_bits"), py::arg("v_bits"),
+          py::arg("norm_eps") = 1e-6, py::arg("weight_offset") = 0.0,
+          py::arg("rotate_q") = true, py::arg("v_norm_eps") = 0.0,
+          py::arg("carrier_bk") = py::none(),
+          py::arg("q_dh_signs") = py::none(),
+          py::arg("k_dh_signs") = py::none(),
+          py::arg("v_dh_signs") = py::none(),
+          py::arg("dh_subspace_dim") = 0);
 
     m.def("mate_cuda_r4_pack_range", &mate_cuda_r4_pack_range_ext,
           "Batch prefill FWHT + Carrier-R4KV K/V range packer",

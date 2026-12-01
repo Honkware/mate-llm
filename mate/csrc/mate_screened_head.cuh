@@ -74,6 +74,39 @@ std::vector<torch::Tensor> mate_cuda_screened_head_topk_i8(
     int64_t coarse_bits = 2,
     double final_logit_softcapping = 0.0);
 
+// Bit-exact Two-Stage Cauchy-Schwarz Interval-Screened BF16 LM-Head argmax.
+// CUDA-Graph safe (zero host-device sync).
+// Returns {best_token_id [M] int64, best_logit [M] float32, survivor_count [M] int32}.
+std::vector<torch::Tensor> mate_cuda_screened_bf16_lm_head_argmax(
+    torch::Tensor x_bf16,
+    torch::Tensor w_bf16,
+    torch::Tensor q2_packed,
+    torch::Tensor q2_scales,
+    torch::Tensor res_l2_norms,
+    int64_t group_size = 64,
+    c10::optional<torch::Tensor> bias_opt = c10::nullopt,
+    double final_logit_softcapping = 0.0,
+    c10::optional<torch::Tensor> out_tok = c10::nullopt,
+    c10::optional<torch::Tensor> out_logit = c10::nullopt,
+    c10::optional<torch::Tensor> survivor_count_out = c10::nullopt,
+    c10::optional<torch::Tensor> survivor_buf = c10::nullopt);
+
+// Bit-exact Two-Stage Cauchy-Schwarz Interval-Screened BF16 LM-Head top-K (K <= 64).
+// CUDA-Graph safe (zero host-device sync).
+// Returns {top_vals [M, K] float32, top_idxs [M, K] int64, survivor_count [M] int32}.
+std::vector<torch::Tensor> mate_cuda_screened_bf16_lm_head_topk(
+    torch::Tensor x_bf16,
+    torch::Tensor w_bf16,
+    torch::Tensor q2_packed,
+    torch::Tensor q2_scales,
+    torch::Tensor res_l2_norms,
+    int64_t top_k = 1,
+    int64_t group_size = 64,
+    c10::optional<torch::Tensor> bias_opt = c10::nullopt,
+    double final_logit_softcapping = 0.0,
+    c10::optional<torch::Tensor> survivor_buf = c10::nullopt);
+
 void register_screened_head_ops(pybind11::module_& m);
 
 }  // namespace mate_screened_head
+

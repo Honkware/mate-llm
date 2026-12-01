@@ -526,11 +526,93 @@ def sample_logits(
 mate_cuda_sample_logits = sample_logits
 
 
+def residual_rmsnorm_fwht_i8(
+    x: torch.Tensor,
+    residual: torch.Tensor | None,
+    norm_weight: torch.Tensor,
+    signs_in: torch.Tensor,
+    *,
+    eps: float = 1e-6,
+    padded_in: int | None = None,
+    subspace_dim: int = 128,
+    weight_offset: float = 0.0,
+    normed_out: torch.Tensor | None = None,
+    dh_out_signs: torch.Tensor | None = None,
+    dh_subspace_dim: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused residual add + RMSNorm + signed FWHT + INT8 quant (+ optional DH inverse FWHT)."""
+    ext = get_cuda_ext()
+    pad_in = int(signs_in.shape[-1]) if padded_in is None else int(padded_in)
+    res_t = residual if residual is not None else torch.empty(0, dtype=x.dtype, device=x.device)
+    if dh_out_signs is not None and int(dh_subspace_dim) > 0:
+        return ext.mate_cuda_residual_rmsnorm_fwht_i8(
+            x,
+            res_t,
+            norm_weight,
+            signs_in,
+            float(eps),
+            pad_in,
+            int(subspace_dim),
+            float(weight_offset),
+            normed_out,
+            dh_out_signs,
+            int(dh_subspace_dim),
+        )
+    return ext.mate_cuda_residual_rmsnorm_fwht_i8(
+        x,
+        res_t,
+        norm_weight,
+        signs_in,
+        float(eps),
+        pad_in,
+        int(subspace_dim),
+        float(weight_offset),
+        normed_out,
+    )
+
+
+mate_cuda_residual_rmsnorm_fwht_i8 = residual_rmsnorm_fwht_i8
+
+
+def swiglu_packed_fwht_i8(
+    gate_up: torch.Tensor,
+    signs_in: torch.Tensor,
+    *,
+    padded_in: int | None = None,
+    subspace_dim: int = 128,
+    dh_out_signs: torch.Tensor | None = None,
+    dh_subspace_dim: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused packed gate_up SwiGLU + signed FWHT + INT8 quant (+ optional DH inverse FWHT)."""
+    ext = get_cuda_ext()
+    pad_in = int(signs_in.shape[-1]) if padded_in is None else int(padded_in)
+    if dh_out_signs is not None and int(dh_subspace_dim) > 0:
+        return ext.mate_cuda_swiglu_packed_fwht_i8(
+            gate_up,
+            signs_in,
+            pad_in,
+            int(subspace_dim),
+            dh_out_signs,
+            int(dh_subspace_dim),
+        )
+    return ext.mate_cuda_swiglu_packed_fwht_i8(
+        gate_up,
+        signs_in,
+        pad_in,
+        int(subspace_dim),
+    )
+
+
+mate_cuda_swiglu_packed_fwht_i8 = swiglu_packed_fwht_i8
+
+
 _DYNAMIC_BUILD_STATE: dict[str, str] = {
     "_EXT": "_EXT_MOD",
     "_EXT_MOD": "_EXT_MOD",
     "_EXT_FAILED": "_EXT_BUILD_FAILED",
     "_EXT_BUILD_FAILED": "_EXT_BUILD_FAILED",
+    "_FRONTIER_MOD": "_FRONTIER_MOD",
+    "_FRONTIER_BUILD_FAILED": "_FRONTIER_BUILD_FAILED",
     "_LAST_ERROR": "_LAST_ERROR",
     "_IS_AVAILABLE_CACHE": "_IS_AVAILABLE_CACHE",
 }
