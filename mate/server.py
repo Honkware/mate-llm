@@ -736,6 +736,51 @@ def _forward_step(model: Any, input_ids: torch.Tensor, kv_cache: Any) -> Any:
     )
 
 
+_CHAT_STOP_SPECIAL_TOKENS: tuple[str, ...] = (
+    "<|im_end|>",
+    "<|eot_id|>",
+    "<end_of_turn>",
+    "<|turn|>",
+    "<|return|>",
+)
+
+
+def _collect_eos_ids(tokenizer: Any, model: Any = None) -> set[int] | None:
+    """Collect all EOS and chat turn-end token IDs from tokenizer, generation_config, and config."""
+    ids: set[int] = set()
+
+    def _add(val: Any) -> None:
+        if val is None:
+            return
+        if isinstance(val, (list, tuple, set)):
+            for item in val:
+                if isinstance(item, int) and not isinstance(item, bool) and item >= 0:
+                    ids.add(int(item))
+        elif isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            ids.add(int(val))
+
+    _add(getattr(tokenizer, "eos_token_id", None))
+    if model is not None:
+        gen_cfg = getattr(model, "generation_config", None)
+        if gen_cfg is not None:
+            _add(getattr(gen_cfg, "eos_token_id", None))
+        cfg = getattr(model, "config", None)
+        if cfg is not None:
+            _add(getattr(cfg, "eos_token_id", None))
+            text_cfg = getattr(cfg, "text_config", None)
+            if text_cfg is not None:
+                _add(getattr(text_cfg, "eos_token_id", None))
+
+    added_enc = getattr(tokenizer, "added_tokens_encoder", None)
+    if isinstance(added_enc, dict):
+        for tok_str in _CHAT_STOP_SPECIAL_TOKENS:
+            tid = added_enc.get(tok_str)
+            if isinstance(tid, int) and tid >= 0:
+                ids.add(int(tid))
+
+    return ids if ids else None
+
+
 def _format_chat_fallback(messages: list[dict[str, Any]]) -> str:
     parts: list[str] = []
     for msg in messages:
@@ -1335,7 +1380,7 @@ class ContinuousBatchScheduler:
             return handle
 
         detok = _IncrementalDetokenizer(self.tokenizer, skip_special_tokens=True)
-        eos_id = getattr(self.tokenizer, "eos_token_id", None)
+        eos_id = _collect_eos_ids(self.tokenizer, self.model)
         holdback = max((len(s) - 1 for s in stops), default=0)
         dry_breakers = (
             resolve_dry_breaker_ids(
@@ -4889,7 +4934,7 @@ class MateEngine:
         elapsed = max(1e-9, time.perf_counter() - t0)
 
         new_ids = out_ids[0, prompt_tokens:].tolist()
-        eos_id = getattr(self.tokenizer, "eos_token_id", None)
+        eos_id = _collect_eos_ids(self.tokenizer, self.model)
         finish_reason = "length"
         if new_ids and _is_eos(int(new_ids[-1]), eos_id):
             new_ids = new_ids[:-1]
@@ -5559,7 +5604,7 @@ class MateEngine:
 
         # Direct non-batched fallback when enable_continuous_batching=False.
         kv_cache = self._make_kv_cache()
-        eos_id = getattr(self.tokenizer, "eos_token_id", None)
+        eos_id = _collect_eos_ids(self.tokenizer, self.model)
         holdback = max((len(s) - 1 for s in stop_seqs), default=0)
         prompt_list_direct = [int(t) for t in input_ids[0].detach().cpu().tolist()]
         dry_breakers_direct = (
