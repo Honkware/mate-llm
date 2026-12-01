@@ -2246,10 +2246,21 @@ def load_quantized_model(
                 orig_out = int(getattr(orig_mod, "out_features", qm.out_features))
             except AttributeError:
                 orig_out = qm.out_features
+            b_out_meta = (
+                model_meta.get("double_hadamard_subspace_dim_out", {}).get(name)
+                if isinstance(model_meta, dict)
+                else None
+            )
+            subspace_dim_out = (
+                int(b_out_meta)
+                if b_out_meta is not None
+                else (qm.subspace_dim if qm.subspace_dim in (64, 128) and (qm.out_features % qm.subspace_dim == 0) else None)
+            )
             repl: nn.Module = double_cls(
                 qm,
                 signs_out=signs_out,
                 out_features=orig_out,
+                subspace_dim_out=subspace_dim_out,
                 bias=b_dev,
                 input_already_rotated=(name in rotated_input_layers),
             ).to(target_dev)
