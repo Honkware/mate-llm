@@ -3986,6 +3986,7 @@ class FastDecodeRunner:
         speculative: str | SpeculatorProtocol | None = None,
         max_draft_tokens: int | None = None,
         speculator: SpeculatorProtocol | None = None,
+        on_token: Any | None = None,
     ) -> dict[str, Any]:
         """Generate up to max_new_tokens using CUDA-Graph M=1 decode and optional speculation."""
         if max_draft_tokens is not None and int(max_draft_tokens) < 1:
@@ -4129,6 +4130,8 @@ class FastDecodeRunner:
             stopped = True
         else:
             generated_ids.append(first_tok)
+            if on_token is not None:
+                on_token(first_tok)
             context_ids.append(first_tok)
             if _check_stop_seqs() or len(generated_ids) >= max_new_tokens:
                 stopped = True
@@ -4233,6 +4236,8 @@ class FastDecodeRunner:
                         self.kv_cache.crop(in_flight_pos + 1)
                         break
                     generated_ids.append(tok_val)
+                    if on_token is not None:
+                        on_token(tok_val)
                     context_ids.append(tok_val)
                     self.kv_cache.seq_len = in_flight_pos + 1
                     if not can_lookahead:
@@ -4313,6 +4318,8 @@ class FastDecodeRunner:
                     stopped = True
                     break
                 generated_ids.append(next_tok)
+                if on_token is not None:
+                    on_token(next_tok)
                 context_ids.append(next_tok)
                 if active_spec is not None:
                     if is_routed_spec and need_hidden_tap:
@@ -4390,6 +4397,8 @@ class FastDecodeRunner:
                         stopped = True
                         break
                     generated_ids.append(tok)
+                    if on_token is not None:
+                        on_token(tok)
                     context_ids.append(tok)
                     committed_toks.append(tok)
                     if _check_stop_seqs() or len(generated_ids) >= max_new_tokens:
@@ -4463,6 +4472,8 @@ class FastDecodeRunner:
                     stopped = True
                     break
                 generated_ids.append(tok)
+                if on_token is not None:
+                    on_token(tok)
                 context_ids.append(tok)
                 committed_toks.append(tok)
                 if _check_stop_seqs() or len(generated_ids) >= max_new_tokens:

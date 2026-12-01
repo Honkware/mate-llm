@@ -9217,6 +9217,8 @@ class HybridFastDecodeRunner:
         max_draft_tokens: int | None = None,
         top_p: float = 1.0,
         speculative: str | SpeculatorProtocol | None = None,
+        on_token: Any | None = None,
+        stop_on_eos: bool = True,
     ) -> dict[str, Any]:
         if max_draft_tokens is not None and int(max_draft_tokens) < 1:
             raise ValueError(f"max_draft_tokens must be >= 1, got {max_draft_tokens}")
@@ -9303,7 +9305,29 @@ class HybridFastDecodeRunner:
             torch.cuda.synchronize(self.device)
         t_prefill = time.perf_counter()
 
+        from ._sampling import _collect_eos_ids, _is_eos, _sample_next_token
+
+        eos_id = (
+            _collect_eos_ids(self.tokenizer, self.model)
+            if (stop_on_eos and self.tokenizer is not None)
+            else None
+        )
+        if _is_eos(first_tok, eos_id):
+            return {
+                "token_ids": [],
+                "decode_tok_per_sec": 0.0,
+                "prefill_sec": t_prefill - t0,
+                "cuda_graph_active": self.cuda_graph_active,
+                "screened_head_active": self._screened_head_index is not None,
+                "captured_graph_widths": self.captured_graph_widths,
+                "kv_compression_ratio": float(self.kv_compression_ratio)
+                if hasattr(self, "kv_compression_ratio")
+                else 1.0,
+            }
+
         generated = [first_tok]
+        if on_token is not None:
+            on_token(first_tok)
         if max_new_tokens <= 1:
             return {
                 "token_ids": generated,
@@ -9312,6 +9336,9 @@ class HybridFastDecodeRunner:
                 "cuda_graph_active": self.cuda_graph_active,
                 "screened_head_active": self._screened_head_index is not None,
                 "captured_graph_widths": self.captured_graph_widths,
+                "kv_compression_ratio": float(self.kv_compression_ratio)
+                if hasattr(self, "kv_compression_ratio")
+                else 1.0,
             }
 
         use_fast_graph = (
@@ -9434,10 +9461,12 @@ class HybridFastDecodeRunner:
                     if greedy:
                         nxt = int(torch.argmax(step_logits[0], dim=-1).item())
                     else:
-                        from ._sampling import _sample_next_token
-
                         nxt = _sample_next_token(step_logits[0], float(temperature), float(top_p))
+                    if _is_eos(nxt, eos_id):
+                        break
                     generated.append(nxt)
+                    if on_token is not None:
+                        on_token(nxt)
                     if is_routed_spec and capture_step_tap:
                         active_spec.observe_tokens(
                             [nxt],
@@ -9495,10 +9524,18 @@ class HybridFastDecodeRunner:
                     )
                     self.compact_kv_path(start_p, ver.accepted_path_indices)
                     emitted = list(ver.emitted_tokens)
+                    hit_eos = False
                     for tok in emitted:
+                        if _is_eos(tok, eos_id):
+                            hit_eos = True
+                            break
                         if len(generated) >= max_new_tokens:
                             break
                         generated.append(tok)
+                        if on_token is not None:
+                            on_token(tok)
+                    if hit_eos:
+                        break
                     if capture_step_tap:
                         path_t = torch.tensor(
                             ver.accepted_path_indices, dtype=torch.long, device=self.device
@@ -9538,10 +9575,18 @@ class HybridFastDecodeRunner:
                 self.crop(new_len)
                 emitted = draft[:n_acc] + [bonus]
                 active_spec.on_verify(n_acc, new_len)
+                hit_eos = False
                 for tok in emitted:
+                    if _is_eos(tok, eos_id):
+                        hit_eos = True
+                        break
                     if len(generated) >= max_new_tokens:
                         break
                     generated.append(tok)
+                    if on_token is not None:
+                        on_token(tok)
+                if hit_eos:
+                    break
                 active_spec.observe_tokens(emitted)
                 cur_tok = bonus
         elif use_fast_graph and (
@@ -9592,7 +9637,12 @@ class HybridFastDecodeRunner:
                     pin_bufs[nxt_slot].copy_(active_next_tok, non_blocking=True)
                     evs[nxt_slot].record()
                 evs[cur_slot].synchronize()
-                generated.append(int(pin_bufs[cur_slot].item()))
+                tok_val = int(pin_bufs[cur_slot].item())
+                if _is_eos(tok_val, eos_id):
+                    break
+                generated.append(tok_val)
+                if on_token is not None:
+                    on_token(tok_val)
             self._gdn_conv_seq_len = self._seq_len
             self._sync_sparse_mla_host_seq_len(self._seq_len, seq_id=0)
         elif float(temperature) == 0.0 and self._screened_head_index is not None:
@@ -9601,7 +9651,11 @@ class HybridFastDecodeRunner:
                 if self._seq_len >= self.max_seq_len:
                     break
                 cur_tok = self.decode_one_greedy(cur_tok, self._seq_len)
+                if _is_eos(cur_tok, eos_id):
+                    break
                 generated.append(cur_tok)
+                if on_token is not None:
+                    on_token(cur_tok)
         else:
             cur_tok = first_tok
             for _ in range(max_new_tokens - 1):
@@ -9611,13 +9665,20 @@ class HybridFastDecodeRunner:
                     torch.tensor([[cur_tok]], dtype=torch.long, device=self.device),
                     self._seq_len,
                 )
-                cur_tok = int(torch.argmax(step_logits[0], dim=-1).item())
+                if greedy:
+                    cur_tok = int(torch.argmax(step_logits[0], dim=-1).item())
+                else:
+                    cur_tok = _sample_next_token(step_logits[0], float(temperature), float(top_p))
+                if _is_eos(cur_tok, eos_id):
+                    break
                 generated.append(cur_tok)
+                if on_token is not None:
+                    on_token(cur_tok)
 
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
         t_dec_end = time.perf_counter()
-        dec_tokens = len(generated) - 1
+        dec_tokens = max(0, len(generated) - 1)
         dec_tps = dec_tokens / max(t_dec_end - t_dec_start, 1e-9)
         return {
             "token_ids": generated,
@@ -9626,4 +9687,7 @@ class HybridFastDecodeRunner:
             "cuda_graph_active": self.cuda_graph_active,
             "screened_head_active": self._screened_head_index is not None,
             "captured_graph_widths": self.captured_graph_widths,
+            "kv_compression_ratio": float(self.kv_compression_ratio)
+            if hasattr(self, "kv_compression_ratio")
+            else 1.0,
         }
