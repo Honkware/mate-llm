@@ -9880,6 +9880,8 @@ class HybridFastDecodeRunner:
                         use_tree_verify=False,
                     )
                 )
+            elif speculative in ("none", "off", "false", "0", ""):
+                active_spec = None
             else:
                 raise ValueError(f"unsupported speculative mode {speculative!r}")
 
