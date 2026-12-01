@@ -125,6 +125,14 @@ def format_tools_system_prompt(
         choice_type = str(tool_choice.get("type", "auto")).strip().lower()
         if choice_type == "tool" and isinstance(tool_choice.get("name"), str):
             forced_name = tool_choice["name"].strip()
+        elif choice_type == "function":
+            fn_spec = tool_choice.get("function")
+            if isinstance(fn_spec, dict) and isinstance(fn_spec.get("name"), str):
+                forced_name = fn_spec["name"].strip()
+                choice_type = "tool"
+            elif isinstance(tool_choice.get("name"), str):
+                forced_name = tool_choice["name"].strip()
+                choice_type = "tool"
 
     if choice_type == "none":
         return ""
@@ -141,7 +149,7 @@ def format_tools_system_prompt(
         desc = f" - {tool['description']}" if tool["description"] else ""
         lines.append(f"- {tool['name']}{desc}\n  input_schema: {schema_json}")
 
-    if choice_type == "any":
+    if choice_type in ("any", "required"):
         lines.append("")
         lines.append("You must call at least one of the available tools in your response.")
     elif choice_type == "tool" and forced_name:
@@ -180,9 +188,11 @@ def _parse_thinking_config(raw_thinking: Any) -> tuple[bool | None, int | None]:
     t_type = str(raw_thinking.get("type", "enabled")).strip().lower()
     if t_type == "disabled":
         return False, None
+    if t_type == "adaptive":
+        return True, None
     if t_type != "enabled":
         raise AnthropicRequestError(
-            f"unsupported thinking.type {t_type!r}; expected 'enabled' or 'disabled'"
+            f"unsupported thinking.type {t_type!r}; expected 'enabled', 'adaptive', or 'disabled'"
         )
     raw_budget = raw_thinking.get("budget_tokens")
     if raw_budget is None:
@@ -601,6 +611,7 @@ def handle_anthropic_messages(
         parse_thinking=(req.enable_thinking is not False),
         parse_tool_calls=True,
         parse_fenced_tool_calls=True,
+        start_in_thinking=prompt.rstrip().endswith("<think>"),
         call_id_factory=_make_anthropic_call_id,
     )
     events = parser.feed(str(res.get("text", "")))
@@ -668,6 +679,7 @@ def stream_anthropic_messages(
         parse_thinking=(req.enable_thinking is not False),
         parse_tool_calls=True,
         parse_fenced_tool_calls=True,
+        start_in_thinking=prompt.rstrip().endswith("<think>"),
         call_id_factory=_make_anthropic_call_id,
     )
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from array import array
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 import inspect
 import math
@@ -3127,7 +3128,9 @@ class FastDecodeRunner:
         else:
             # Generic fallback for E8/KVarN: unpack prefix via temporary attend or layer state.
             if isinstance(self.kv_cache, StaticE8KVCache) and start_pos > 0:
-                k_pre, v_pre = self.kv_cache._layers[layer_idx].get_kv()
+                k_pre, v_pre = self.kv_cache._layers[layer_idx].reconstruct_kv(
+                    device=q.device, dtype=q.dtype
+                )
                 k_pre = k_pre[:, :, :start_pos, : layer.head_dim].to(q.dtype)
                 v_pre = v_pre[:, :, :start_pos, : layer.head_dim].to(q.dtype)
                 k_all = torch.cat([k_pre, k_tree.to(q.dtype)], dim=2)

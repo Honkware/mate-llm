@@ -6819,7 +6819,9 @@ class HybridFastDecodeRunner:
                             ).to(q.dtype)
                         else:
                             if s0 > 0:
-                                k_pre, v_pre = self._uniform_kv._layers[slot_idx].get_kv()
+                                k_pre, v_pre = self._uniform_kv._layers[slot_idx].reconstruct_kv(
+                                    device=q.device, dtype=q.dtype
+                                )
                                 k_pre = k_pre[:, :, :s0, : spec.head_dim].to(q.dtype)
                                 v_pre = v_pre[:, :, :s0, : spec.head_dim].to(q.dtype)
                             else:

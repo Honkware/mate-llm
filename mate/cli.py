@@ -96,22 +96,31 @@ def _cmd_ls(args: argparse.Namespace) -> None:
         from huggingface_hub import scan_cache_dir
     except ImportError as exc:
         raise RuntimeError("huggingface_hub is required for mate ls (install mate-llm[hf])") from exc
+    try:
+        from huggingface_hub import CacheNotFound
+    except ImportError:
+        from huggingface_hub.errors import CacheNotFound
 
-    cache_info = scan_cache_dir()
     rows: list[dict[str, Any]] = []
-    for repo in sorted(cache_info.repos, key=lambda r: r.repo_id):
-        if getattr(repo, "repo_type", "model") != "model":
-            continue
-        size_bytes = int(getattr(repo, "size_on_disk", 0))
-        rows.append(
-            {
-                "repo_id": repo.repo_id,
-                "format": _detect_cached_repo_format(repo),
-                "size_bytes": size_bytes,
-                "size_gb": round(size_bytes / 1e9, 3),
-                "revisions": len(getattr(repo, "revisions", ()) or ()),
-            }
-        )
+    try:
+        cache_info = scan_cache_dir()
+    except (CacheNotFound, FileNotFoundError):
+        cache_info = None
+
+    if cache_info is not None:
+        for repo in sorted(cache_info.repos, key=lambda r: r.repo_id):
+            if getattr(repo, "repo_type", "model") != "model":
+                continue
+            size_bytes = int(getattr(repo, "size_on_disk", 0))
+            rows.append(
+                {
+                    "repo_id": repo.repo_id,
+                    "format": _detect_cached_repo_format(repo),
+                    "size_bytes": size_bytes,
+                    "size_gb": round(size_bytes / 1e9, 3),
+                    "revisions": len(getattr(repo, "revisions", ()) or ()),
+                }
+            )
 
     if args.json:
         print(json.dumps(rows, indent=2))
@@ -348,6 +357,10 @@ def _cmd_chat(args: argparse.Namespace) -> None:
 
     local_candidate = Path(args.model).expanduser()
     target = str(local_candidate) if local_candidate.exists() else normalize_model_spec(args.model)
+    if "/" not in target and not local_candidate.exists():
+        mapped = SHORT_ALIASES.get(target.lower().replace("_", "-")) or SHORT_ALIASES.get(target.lower())
+        if mapped:
+            target = mapped
     model, tokenizer = _load_model_and_tokenizer(
         target,
         quantize_bits=args.bits,

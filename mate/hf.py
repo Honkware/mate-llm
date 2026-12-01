@@ -3,8 +3,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import inspect
+import json
 import math
 from pathlib import Path
+import sys
 import time
 from typing import Any, Callable, Iterable, Sequence
 
@@ -1901,6 +1903,7 @@ def _find_mate_checkpoint_in_dir(
 def is_mate_repo(
     repo_or_dir: str | Path,
     checkpoint_file: str = "model.mate.safetensors",
+    offline: bool = False,
 ) -> bool:
     """Return True if repo_or_dir is a local directory or HF Hub repo holding a MATE checkpoint."""
     from .model_resolver import is_offline_mode, normalize_model_spec
@@ -1936,7 +1939,7 @@ def is_mate_repo(
     except Exception:
         pass
 
-    if is_offline_mode():
+    if is_offline_mode(offline):
         return False
 
     try:
@@ -1953,16 +1956,32 @@ def _instantiate_meta_causal_lm(cfg: Any, *, trust_remote_code: bool = True) -> 
     import transformers
     from transformers import AutoModelForCausalLM
 
+    try:
+        from transformers import GenerationMixin  # noqa: F401
+    except Exception:
+        pass
+
     text_cfg = getattr(cfg, "text_config", cfg)
+    # Trigger lazy model-class imports before entering torch.device("meta") so
+    # transformers/torch._dynamo import-time probes do not run on the meta device.
+    try:
+        _ = AutoModelForCausalLM._model_mapping[type(text_cfg)]
+    except Exception:
+        pass
+
+    archs = list(getattr(text_cfg, "architectures", None) or getattr(cfg, "architectures", None) or ())
+    resolved_arch_classes: list[Any] = []
+    for arch in archs:
+        cls = getattr(transformers, arch, None)
+        if cls is not None:
+            resolved_arch_classes.append(cls)
+
     with torch.device("meta"):
         try:
             return AutoModelForCausalLM.from_config(text_cfg, trust_remote_code=trust_remote_code)
         except ValueError:
-            archs = list(getattr(text_cfg, "architectures", None) or getattr(cfg, "architectures", None) or ())
-            for arch in archs:
-                cls = getattr(transformers, arch, None)
-                if cls is not None:
-                    return cls.from_config(text_cfg) if hasattr(cls, "from_config") else cls(text_cfg)
+            for cls in resolved_arch_classes:
+                return cls.from_config(text_cfg) if hasattr(cls, "from_config") else cls(text_cfg)
             raise
 
 
@@ -1994,14 +2013,19 @@ def load_quantized_model(
     dtype: torch.dtype = torch.bfloat16,
     checkpoint_file: str = "model.mate.safetensors",
     trust_remote_code: bool = True,
+    local_files_only: bool = False,
 ) -> tuple[nn.Module, Any]:
     """Load a self-contained MATE directory or Hugging Face repo without downloading BF16 weights."""
+    from .model_resolver import is_offline_mode
+
     try:
         from transformers import AutoConfig, AutoTokenizer
     except ImportError as exc:
         raise RuntimeError(
             "transformers is required to load MATE Hugging Face repos (install mate-llm[hf])"
         ) from exc
+
+    local_only = is_offline_mode(local_files_only)
 
     local_path = Path(repo_or_dir)
     if local_path.is_file():
@@ -2018,7 +2042,23 @@ def load_quantized_model(
             raise RuntimeError(
                 "huggingface_hub is required to download MATE repos (install mate-llm[hf])"
             ) from exc
-        local_dir = Path(snapshot_download(repo_id=str(repo_or_dir)))
+        local_dir = Path(snapshot_download(repo_id=str(repo_or_dir), local_files_only=local_only))
+
+    is_inkling_slab = (local_dir / "inkling_buffers.safetensors").is_file()
+    if not is_inkling_slab:
+        mate_cfg_path = local_dir / "mate_config.json"
+        if mate_cfg_path.is_file():
+            try:
+                mate_cfg = json.loads(mate_cfg_path.read_text(encoding="utf-8"))
+                if isinstance(mate_cfg, dict) and "inkling_moe_slab_meta" in mate_cfg:
+                    is_inkling_slab = True
+            except (OSError, ValueError):
+                pass
+    if is_inkling_slab:
+        raise NotImplementedError(
+            f"{local_dir} is an Inkling-2 slab checkpoint; load it via Inkling2ExactModel "
+            "instead of load_quantized_model()."
+        )
 
     ckpt_path = _find_mate_checkpoint_in_dir(local_dir, checkpoint_file=checkpoint_file)
     if ckpt_path is None:
@@ -2029,12 +2069,20 @@ def load_quantized_model(
     else:
         target_dev = torch.device(device)
 
-    cfg = AutoConfig.from_pretrained(str(local_dir), trust_remote_code=trust_remote_code)
+    cfg = AutoConfig.from_pretrained(
+        str(local_dir), trust_remote_code=trust_remote_code, local_files_only=local_only
+    )
     if getattr(cfg, "quantization_config", None) is not None:
         cfg.quantization_config = None
     model = _instantiate_meta_causal_lm(cfg, trust_remote_code=trust_remote_code)
     model.eval()
 
+    _t_load = time.perf_counter()
+    print(
+        f"[mate] Loading checkpoint {ckpt_path.name} onto {target_dev}...",
+        file=sys.stderr,
+        flush=True,
+    )
     qms, extra, model_meta = load_checkpoint(str(ckpt_path))
     special_layers = model_meta.get("special_layers", {}) if isinstance(model_meta, dict) else {}
     rotated_input_layers = set(
@@ -2203,6 +2251,7 @@ def load_quantized_model(
                 signs_out=signs_out,
                 out_features=orig_out,
                 bias=b_dev,
+                input_already_rotated=(name in rotated_input_layers),
             ).to(target_dev)
         else:
             svh_dev = (
@@ -2265,6 +2314,13 @@ def load_quantized_model(
     if isinstance(model_meta, dict) and isinstance(model_meta.get("folded_hadamard"), dict):
         model._mate_folded_hadamard = dict(model_meta["folded_hadamard"])
 
-    tokenizer = AutoTokenizer.from_pretrained(str(local_dir), trust_remote_code=trust_remote_code)
+    tokenizer = AutoTokenizer.from_pretrained(
+        str(local_dir), trust_remote_code=trust_remote_code, local_files_only=local_only
+    )
     model.eval()
+    print(
+        f"[mate] Loaded {len(qms)} quantized layers in {time.perf_counter() - _t_load:.1f}s.",
+        file=sys.stderr,
+        flush=True,
+    )
     return model, tokenizer

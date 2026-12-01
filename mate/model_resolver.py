@@ -146,7 +146,10 @@ def normalize_model_spec(raw: str | Path) -> str:
 
 
 def _is_explicit_local_path(raw: str) -> bool:
-    return raw.startswith(("/", "./", "../", "~"))
+    return (
+        raw.startswith(("/", "./", "../", "~", "\\", ".\\", "..\\"))
+        or (len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha())
+    )
 
 
 def read_safetensors_header_local(path: str | Path) -> dict[str, Any]:

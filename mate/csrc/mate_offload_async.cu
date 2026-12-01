@@ -18,8 +18,20 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
 
+#ifndef _WIN32
 #include <fcntl.h>
 #include <unistd.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+#include <fcntl.h>
+#endif
 
 #include <cerrno>
 #include <condition_variable>
@@ -64,10 +76,70 @@ static inline uint64_t read_u64_le(const uint8_t* ptr) {
     return val;
 }
 
-static inline int pread_all(int fd, uint8_t* dst, size_t nbytes, off_t offset) {
+#ifdef _WIN32
+using NvmeFileHandle = HANDLE;
+
+static inline NvmeFileHandle invalid_nvme_handle() {
+    return INVALID_HANDLE_VALUE;
+}
+
+static inline bool is_valid_nvme_handle(NvmeFileHandle handle) {
+    return handle != INVALID_HANDLE_VALUE && handle != nullptr;
+}
+
+static inline void close_nvme_handle(NvmeFileHandle handle) {
+    if (is_valid_nvme_handle(handle)) {
+        ::CloseHandle(handle);
+    }
+}
+
+static inline int pread_all(NvmeFileHandle handle, uint8_t* dst, size_t nbytes, int64_t offset) {
+    if (offset < 0) {
+        return EINVAL;
+    }
     size_t done = 0;
     while (done < nbytes) {
-        ssize_t n = ::pread(fd, dst + done, nbytes - done, offset + static_cast<off_t>(done));
+        const size_t remaining = nbytes - done;
+        const DWORD chunk =
+            (remaining > 0x7FFFFFFFu) ? 0x7FFFFFFFu : static_cast<DWORD>(remaining);
+        const uint64_t cur_off = static_cast<uint64_t>(offset) + static_cast<uint64_t>(done);
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(cur_off & 0xFFFFFFFFULL);
+        ov.OffsetHigh = static_cast<DWORD>((cur_off >> 32) & 0xFFFFFFFFULL);
+        DWORD bytes_read = 0;
+        BOOL ok = ::ReadFile(handle, dst + done, chunk, &bytes_read, &ov);
+        if (!ok || bytes_read == 0) {
+            return EIO;
+        }
+        done += static_cast<size_t>(bytes_read);
+    }
+    return 0;
+}
+#else
+using NvmeFileHandle = int;
+
+static inline constexpr NvmeFileHandle invalid_nvme_handle() {
+    return -1;
+}
+
+static inline bool is_valid_nvme_handle(NvmeFileHandle fd) {
+    return fd >= 0;
+}
+
+static inline void close_nvme_handle(NvmeFileHandle fd) {
+    if (fd >= 0) {
+        ::close(fd);
+    }
+}
+
+static inline int pread_all(int fd, uint8_t* dst, size_t nbytes, int64_t offset) {
+    size_t done = 0;
+    while (done < nbytes) {
+        ssize_t n = ::pread(
+            fd,
+            dst + done,
+            nbytes - done,
+            static_cast<off_t>(offset) + static_cast<off_t>(done));
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -81,6 +153,7 @@ static inline int pread_all(int fd, uint8_t* dst, size_t nbytes, off_t offset) {
     }
     return 0;
 }
+#endif
 
 static inline void check_cuda_call(cudaError_t err, const char* what) {
     if (err != cudaSuccess) {
@@ -252,7 +325,7 @@ struct MateAsyncOffloadManager::Impl {
     std::vector<cudaEvent_t> vram_use_events;
     std::vector<cudaEvent_t> ram_dma_done_events;
 
-    int nvme_fd = -1;
+    NvmeFileHandle nvme_fd = invalid_nvme_handle();
     bool direct_io_active = false;
     bool closed = false;
 
@@ -525,14 +598,14 @@ struct MateAsyncOffloadManager::Impl {
 
             // Blocking positional pread() directly into pinned host RAM (zero GIL, zero mutex).
             if (io_err == 0) {
-                int fd_local = -1;
+                NvmeFileHandle fd_local = invalid_nvme_handle();
                 bool use_direct = false;
                 {
                     std::lock_guard<std::mutex> lk(mu);
                     fd_local = nvme_fd;
                     use_direct = direct_io_active;
                 }
-                if (fd_local < 0) {
+                if (!is_valid_nvme_handle(fd_local)) {
                     io_err = EBADF;
                 } else {
                     size_t read_len = static_cast<size_t>(job.payload_bytes);
@@ -546,7 +619,7 @@ struct MateAsyncOffloadManager::Impl {
                         fd_local,
                         ram_ptr(job.ram_slot),
                         read_len,
-                        static_cast<off_t>(job.file_offset));
+                        job.file_offset);
                 }
             }
 
@@ -659,9 +732,9 @@ struct MateAsyncOffloadManager::Impl {
             cudaStreamDestroy(h2d_stream);
             h2d_stream = nullptr;
         }
-        if (nvme_fd >= 0) {
-            ::close(nvme_fd);
-            nvme_fd = -1;
+        if (is_valid_nvme_handle(nvme_fd)) {
+            close_nvme_handle(nvme_fd);
+            nvme_fd = invalid_nvme_handle();
         }
     }
 };
@@ -817,11 +890,27 @@ int64_t MateAsyncOffloadManager::open_nvme_file(
     // Drain any in-flight NVMe reads before swapping the backing file descriptor.
     flush();
 
-    int new_fd = ::open(path.c_str(), O_RDONLY);
+#ifdef _WIN32
+    NvmeFileHandle new_fd = ::CreateFileA(
+        path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (!is_valid_nvme_handle(new_fd)) {
+        DWORD win_err = ::GetLastError();
+        throw std::runtime_error(
+            "failed to open NVMe file '" + path + "': Win32 error " + std::to_string(win_err));
+    }
+#else
+    NvmeFileHandle new_fd = ::open(path.c_str(), O_RDONLY);
     if (new_fd < 0) {
         throw std::runtime_error(
             "failed to open NVMe file '" + path + "': " + std::strerror(errno));
     }
+#endif
 
     std::vector<std::pair<uint64_t, NvmeEntry>> parsed_entries;
     if (parse_experts_mate) {
@@ -833,19 +922,19 @@ int64_t MateAsyncOffloadManager::open_nvme_file(
             uint64_t index_offset = read_u64_le(hdr + 32);
             uint64_t index_bytes = read_u64_le(hdr + 40);
             if (version != 1) {
-                ::close(new_fd);
+                close_nvme_handle(new_fd);
                 throw std::runtime_error("unsupported experts.mate version");
             }
             if (index_bytes < static_cast<uint64_t>(num_entries) * kExpertsMateIndexEntrySize) {
-                ::close(new_fd);
+                close_nvme_handle(new_fd);
                 throw std::runtime_error("truncated experts.mate index table");
             }
             if (index_bytes > 0) {
                 std::vector<uint8_t> idx_buf(static_cast<size_t>(index_bytes));
                 int idx_err = pread_all(
-                    new_fd, idx_buf.data(), idx_buf.size(), static_cast<off_t>(index_offset));
+                    new_fd, idx_buf.data(), idx_buf.size(), static_cast<int64_t>(index_offset));
                 if (idx_err != 0) {
-                    ::close(new_fd);
+                    close_nvme_handle(new_fd);
                     throw std::runtime_error("failed to read experts.mate index table");
                 }
                 parsed_entries.reserve(num_entries);
@@ -857,7 +946,7 @@ int64_t MateAsyncOffloadManager::open_nvme_file(
                     uint64_t f_off = read_u64_le(eptr + 8);
                     uint64_t p_bytes = read_u64_le(eptr + 16);
                     if (static_cast<int64_t>(p_bytes) > impl_->expert_bytes) {
-                        ::close(new_fd);
+                        close_nvme_handle(new_fd);
                         throw std::runtime_error(
                             "experts.mate entry payload_bytes exceeds manager expert_bytes");
                     }
@@ -871,7 +960,7 @@ int64_t MateAsyncOffloadManager::open_nvme_file(
     }
 
     bool direct_active = false;
-#ifdef O_DIRECT
+#if !defined(_WIN32) && defined(O_DIRECT)
     if (use_direct_io && (impl_->expert_bytes % 4096 == 0)) {
         int direct_fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
         if (direct_fd >= 0) {
@@ -884,11 +973,11 @@ int64_t MateAsyncOffloadManager::open_nvme_file(
     (void)use_direct_io;
 #endif
 
-    int old_fd = -1;
+    NvmeFileHandle old_fd = invalid_nvme_handle();
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
         if (impl_->closed) {
-            ::close(new_fd);
+            close_nvme_handle(new_fd);
             throw std::runtime_error("MateAsyncOffloadManager is closed");
         }
         old_fd = impl_->nvme_fd;
@@ -898,8 +987,8 @@ int64_t MateAsyncOffloadManager::open_nvme_file(
             impl_->nvme_map[kv.first] = kv.second;
         }
     }
-    if (old_fd >= 0) {
-        ::close(old_fd);
+    if (is_valid_nvme_handle(old_fd)) {
+        close_nvme_handle(old_fd);
     }
     return static_cast<int64_t>(parsed_entries.size());
 }
@@ -1224,7 +1313,7 @@ std::vector<int64_t> MateAsyncOffloadManager::prefetch_experts(
             // Tier 3: NVMe miss -> reserve RAM + VRAM slots and dispatch background std::thread pread().
             auto nit = impl_->nvme_map.find(key);
             if (nit != impl_->nvme_map.end()) {
-                if (impl_->nvme_fd < 0) {
+                if (!is_valid_nvme_handle(impl_->nvme_fd)) {
                     throw std::runtime_error(
                         "MateAsyncOffloadManager: NVMe file descriptor is not open");
                 }
@@ -1380,7 +1469,7 @@ std::vector<int64_t> MateAsyncOffloadManager::wait_and_get_slots(
 
             auto nit = impl_->nvme_map.find(key);
             if (nit != impl_->nvme_map.end()) {
-                if (impl_->nvme_fd < 0) {
+                if (!is_valid_nvme_handle(impl_->nvme_fd)) {
                     throw std::runtime_error(
                         "MateAsyncOffloadManager: NVMe file descriptor is not open");
                 }

@@ -741,7 +741,9 @@ def _format_chat_fallback(messages: list[dict[str, Any]]) -> str:
     for msg in messages:
         role = str(msg.get("role", "user"))
         raw_content = msg.get("content", "")
-        if isinstance(raw_content, list):
+        if raw_content is None:
+            content = ""
+        elif isinstance(raw_content, list):
             chunks: list[str] = []
             for item in raw_content:
                 if isinstance(item, str):
@@ -916,9 +918,24 @@ def create_step_backend(
             draft_bits=draft_bits,
         )
     if mode == "cpu":
-        from .cpu_runner import CpuFastDecodeRunner
+        try:
+            from .cpu_runner import CpuFastDecodeRunner
 
-        return CpuFastDecodeRunner(model, max_seq_len=max_seq_len)
+            return CpuFastDecodeRunner(model, max_seq_len=max_seq_len)
+        except (TypeError, ValueError, AttributeError, RuntimeError):
+            from .hybrid_decode import HybridFastDecodeRunner, is_hybrid_supported_model
+
+            if is_hybrid_supported_model(model):
+                return HybridFastDecodeRunner(
+                    model,
+                    tokenizer=tokenizer,
+                    max_seq_len=max_seq_len,
+                    kv_mode=_resolve_runner_kv_mode(kv_backend, mode="hybrid"),
+                    e8_rate=e8_rate,
+                    draft_model=draft_model,
+                    draft_bits=draft_bits,
+                )
+            return None
     if mode in ("hf", "eager"):
         return None
     raise ValueError(
@@ -4734,7 +4751,7 @@ class MateEngine:
             backend=backend,
             tokenizer=tokenizer,
             max_seq_len=max_seq_len,
-            kv_backend=kv_backend,
+            kv_backend=("fp16" if not use_isoquant_kv else kv_backend),
             e8_rate=e8_rate,
             draft_model=draft_model,
             draft_bits=draft_bits,
@@ -4782,6 +4799,19 @@ class MateEngine:
     def _make_kv_cache(self) -> IsoQuantHFCache | None:
         if not self.use_isoquant_kv:
             return None
+        from .hybrid_decode import is_hybrid_supported_model
+
+        if is_hybrid_supported_model(self.model):
+            return None
+        backbone = getattr(self.model, "model", self.model)
+        backbone = getattr(backbone, "language_model", backbone)
+        layers = getattr(backbone, "layers", None)
+        if layers is not None:
+            try:
+                if any(hasattr(layer, "linear_attn") for layer in layers):
+                    return None
+            except TypeError:
+                pass
         hf_kv_backend = self.kv_backend if self.kv_backend in ("isoquant", "e8") else "e8"
         return IsoQuantHFCache(
             max_seq_len=self.max_seq_len,
@@ -4822,13 +4852,13 @@ class MateEngine:
                     )
                     if isinstance(rendered, str):
                         return rendered
-                except (ValueError, NotImplementedError, AttributeError, TypeError):
+                except Exception:
                     pass
             try:
                 rendered = apply_fn(messages, tokenize=False, add_generation_prompt=True)
                 if isinstance(rendered, str):
                     return rendered
-            except (ValueError, NotImplementedError, AttributeError, TypeError):
+            except Exception:
                 pass
         return _format_chat_fallback(messages)
 
@@ -5791,11 +5821,24 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
             super().log_message(format, *args)
 
     def _send_cors_headers(self) -> None:
+        allow_headers = [
+            "Content-Type",
+            "Authorization",
+            "X-Tenant-Id",
+            "x-api-key",
+            "anthropic-version",
+            "anthropic-beta",
+        ]
+        req_headers = self.headers.get("Access-Control-Request-Headers") if self.headers else None
+        if req_headers:
+            seen = {h.lower() for h in allow_headers}
+            for raw_h in req_headers.split(","):
+                header_name = raw_h.strip()
+                if header_name and header_name.lower() not in seen:
+                    allow_headers.append(header_name)
+                    seen.add(header_name.lower())
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header(
-            "Access-Control-Allow-Headers",
-            "Content-Type, Authorization, X-Tenant-Id, x-api-key, anthropic-version, anthropic-beta",
-        )
+        self.send_header("Access-Control-Allow-Headers", ", ".join(allow_headers))
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 
     def _send_json(self, status: int, payload: dict[str, Any]) -> None:
@@ -5844,17 +5887,57 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(f"event: {event}\ndata: {text}\n\n".encode("utf-8"))
         self.wfile.flush()
 
+    def _read_chunked_body(self) -> bytes | None:
+        chunks: list[bytes] = []
+        while True:
+            line = self.rfile.readline()
+            if not line:
+                self._send_error_json(400, "unexpected EOF in chunked body")
+                return None
+            size_part = line.split(b";", 1)[0].strip()
+            try:
+                chunk_size = int(size_part, 16)
+            except ValueError:
+                self._send_error_json(400, "invalid chunk size in chunked body")
+                return None
+            if chunk_size < 0:
+                self._send_error_json(400, "invalid chunk size in chunked body")
+                return None
+            if chunk_size == 0:
+                while True:
+                    trailer = self.rfile.readline()
+                    if not trailer or trailer in (b"\r\n", b"\n"):
+                        break
+                break
+            data = self.rfile.read(chunk_size)
+            if len(data) < chunk_size:
+                self._send_error_json(400, "truncated chunk in chunked body")
+                return None
+            chunks.append(data)
+            crlf = self.rfile.readline()
+            if crlf not in (b"\r\n", b"\n"):
+                self._send_error_json(400, "malformed chunk delimiter in chunked body")
+                return None
+        return b"".join(chunks)
+
     def _read_json_body(self) -> dict[str, Any] | None:
         raw_len = self.headers.get("Content-Length")
-        if raw_len is None:
+        transfer_encoding = str(self.headers.get("Transfer-Encoding") or "").lower()
+        if raw_len is not None:
+            try:
+                n_bytes = int(raw_len)
+            except ValueError:
+                self._send_error_json(400, "invalid Content-Length header")
+                return None
+            raw = self.rfile.read(max(0, n_bytes))
+        elif "chunked" in transfer_encoding:
+            chunked_raw = self._read_chunked_body()
+            if chunked_raw is None:
+                return None
+            raw = chunked_raw
+        else:
             self._send_error_json(400, "missing Content-Length header")
             return None
-        try:
-            n_bytes = int(raw_len)
-        except ValueError:
-            self._send_error_json(400, "invalid Content-Length header")
-            return None
-        raw = self.rfile.read(max(0, n_bytes))
         try:
             obj = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -5864,6 +5947,120 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
             self._send_error_json(400, "JSON body must be an object")
             return None
         return obj
+
+    def _parse_sampling_params(
+        self, body: dict[str, Any]
+    ) -> tuple[int, float, float, str | list[str] | None] | None:
+        raw_max = body.get("max_completion_tokens")
+        max_field = "max_completion_tokens"
+        if raw_max is None:
+            raw_max = body.get("max_tokens")
+            max_field = "max_tokens"
+        if raw_max is None:
+            max_tokens = 128
+        elif isinstance(raw_max, bool) or not isinstance(raw_max, int):
+            self._send_error_json(400, f"field '{max_field}' must be an integer")
+            return None
+        else:
+            max_tokens = int(raw_max)
+
+        raw_temp = body.get("temperature")
+        if raw_temp is None:
+            temperature = 0.0
+        elif isinstance(raw_temp, bool) or not isinstance(raw_temp, (int, float)):
+            self._send_error_json(400, "field 'temperature' must be a number")
+            return None
+        else:
+            temperature = float(raw_temp)
+
+        raw_top_p = body.get("top_p")
+        if raw_top_p is None:
+            top_p = 1.0
+        elif isinstance(raw_top_p, bool) or not isinstance(raw_top_p, (int, float)):
+            self._send_error_json(400, "field 'top_p' must be a number")
+            return None
+        else:
+            top_p = float(raw_top_p)
+
+        stop = body.get("stop")
+        if stop is not None:
+            if isinstance(stop, str):
+                pass
+            elif isinstance(stop, list) and all(isinstance(s, str) for s in stop):
+                pass
+            else:
+                self._send_error_json(400, "field 'stop' must be a string, list of strings, or null")
+                return None
+
+        return max_tokens, temperature, top_p, stop
+
+    def _normalize_chat_messages(self, raw_messages: Any) -> list[dict[str, Any]] | None:
+        if not isinstance(raw_messages, list) or not raw_messages:
+            self._send_error_json(400, "field 'messages' must be a non-empty list")
+            return None
+        messages: list[dict[str, Any]] = []
+        for entry in raw_messages:
+            if not isinstance(entry, dict):
+                self._send_error_json(400, "each entry in 'messages' must be an object")
+                return None
+            msg = dict(entry)
+            raw_content = msg.get("content")
+            if raw_content is None:
+                content_str = ""
+            elif isinstance(raw_content, str):
+                content_str = raw_content
+            elif isinstance(raw_content, list):
+                parts: list[str] = []
+                for item in raw_content:
+                    if isinstance(item, str):
+                        parts.append(item)
+                    elif isinstance(item, dict) and item.get("type") == "text":
+                        txt = item.get("text")
+                        if isinstance(txt, str):
+                            parts.append(txt)
+                content_str = "\n".join(parts)
+            else:
+                content_str = str(raw_content)
+
+            if (
+                msg.get("role") == "assistant"
+                and not content_str
+                and isinstance(msg.get("tool_calls"), list)
+                and msg["tool_calls"]
+            ):
+                tc_blocks: list[str] = []
+                for tc in msg["tool_calls"]:
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function")
+                    if isinstance(fn, dict):
+                        tc_name = fn.get("name")
+                        tc_args = fn.get("arguments", {})
+                    else:
+                        tc_name = tc.get("name")
+                        tc_args = tc.get("arguments", {})
+                    if not isinstance(tc_name, str) or not tc_name.strip():
+                        continue
+                    if isinstance(tc_args, str):
+                        try:
+                            parsed_args: Any = json.loads(tc_args) if tc_args.strip() else {}
+                        except json.JSONDecodeError:
+                            parsed_args = {"raw": tc_args}
+                    elif isinstance(tc_args, dict):
+                        parsed_args = tc_args
+                    else:
+                        parsed_args = {}
+                    payload = json.dumps(
+                        {"name": tc_name.strip(), "arguments": parsed_args},
+                        ensure_ascii=False,
+                    )
+                    tc_blocks.append(f"<tool_call>{payload}</tool_call>")
+                if tc_blocks:
+                    content_str = "\n".join(tc_blocks)
+
+            msg["content"] = content_str
+            messages.append(msg)
+        return messages
 
     def do_OPTIONS(self) -> None:
         self.send_response(204)
@@ -5932,6 +6129,14 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
             except AnthropicRequestError as exc:
                 self._send_json(exc.status_code, exc.to_payload())
                 return
+            except Exception as exc:
+                self._send_json(
+                    500,
+                    AnthropicRequestError(
+                        f"internal server error: {exc}", status_code=500, error_type="api_error"
+                    ).to_payload(),
+                )
+                return
             self._send_json(200, payload)
             return
 
@@ -5945,6 +6150,14 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
             self._send_json(
                 500,
                 AnthropicRequestError("empty message stream", status_code=500, error_type="api_error").to_payload(),
+            )
+            return
+        except Exception as exc:
+            self._send_json(
+                500,
+                AnthropicRequestError(
+                    f"internal server error: {exc}", status_code=500, error_type="api_error"
+                ).to_payload(),
             )
             return
 
@@ -5970,6 +6183,14 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
         except AnthropicRequestError as exc:
             self._send_json(exc.status_code, exc.to_payload())
             return
+        except Exception as exc:
+            self._send_json(
+                500,
+                AnthropicRequestError(
+                    f"internal server error: {exc}", status_code=500, error_type="api_error"
+                ).to_payload(),
+            )
+            return
         self._send_json(200, payload)
 
     def _handle_completions(self) -> None:
@@ -5985,12 +6206,13 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
             self._send_error_json(400, "field 'prompt' must be a string or list of strings")
             return
 
+        parsed_params = self._parse_sampling_params(body)
+        if parsed_params is None:
+            return
+        max_tokens, temperature, top_p, stop = parsed_params
+
         engine = self.server.engine
         model_id = str(body.get("model") or engine.model_name)
-        max_tokens = int(body.get("max_tokens", 128))
-        temperature = float(body.get("temperature", 0.0))
-        top_p = float(body.get("top_p", 1.0))
-        stop = body.get("stop")
         stream = bool(body.get("stream", False))
         tenant_id = str(body.get("tenant_id") or self.headers.get("X-Tenant-Id") or "")
         adapter_id = str(body.get("adapter_id") or "")
@@ -6000,16 +6222,20 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
         created = int(time.time())
 
         if not stream:
-            res = engine.generate(
-                prompt,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                stop=stop,
-                tenant_id=tenant_id,
-                adapter_id=adapter_id,
-                session_id=str(session_id) if session_id is not None else None,
-            )
+            try:
+                res = engine.generate(
+                    prompt,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    stop=stop,
+                    tenant_id=tenant_id,
+                    adapter_id=adapter_id,
+                    session_id=str(session_id) if session_id is not None else None,
+                )
+            except Exception as exc:
+                self._send_error_json(500, f"internal server error: {exc}", err_type="api_error")
+                return
             self._send_json(
                 200,
                 {
@@ -6038,62 +6264,73 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        self._start_sse()
-        gen = engine.stream_generate(
-            prompt,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            stop=stop,
-            tenant_id=tenant_id,
-            adapter_id=adapter_id,
-            session_id=str(session_id) if session_id is not None else None,
-        )
         try:
-            for chunk in gen:
-                if chunk.text:
-                    self._write_sse(
-                        {
-                            "id": req_id,
-                            "object": "text_completion",
-                            "created": created,
-                            "model": model_id,
-                            "choices": [
-                                {
-                                    "index": 0,
-                                    "text": chunk.text,
-                                    "logprobs": None,
-                                    "finish_reason": None,
-                                }
-                            ],
-                        }
-                    )
-                if chunk.finish_reason is not None:
-                    self._write_sse(
-                        {
-                            "id": req_id,
-                            "object": "text_completion",
-                            "created": created,
-                            "model": model_id,
-                            "choices": [
-                                {
-                                    "index": 0,
-                                    "text": "",
-                                    "logprobs": None,
-                                    "finish_reason": chunk.finish_reason,
-                                }
-                            ],
-                            "usage": {
-                                "prompt_tokens": chunk.prompt_tokens,
-                                "completion_tokens": chunk.completion_tokens,
-                                "total_tokens": chunk.prompt_tokens + chunk.completion_tokens,
-                            },
-                            "mate_stats": {
-                                "tok_per_sec": round(chunk.tok_per_sec, 3),
-                                "kv_compression_ratio": round(chunk.kv_compression_ratio, 3),
-                            },
-                        }
-                    )
+            gen = engine.stream_generate(
+                prompt,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                stop=stop,
+                tenant_id=tenant_id,
+                adapter_id=adapter_id,
+                session_id=str(session_id) if session_id is not None else None,
+            )
+            first_chunk = next(gen, None)
+        except Exception as exc:
+            self._send_error_json(500, f"internal server error: {exc}", err_type="api_error")
+            return
+
+        def _emit_completion_chunk(chunk: Any) -> None:
+            if chunk.text:
+                self._write_sse(
+                    {
+                        "id": req_id,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "text": chunk.text,
+                                "logprobs": None,
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+                )
+            if chunk.finish_reason is not None:
+                self._write_sse(
+                    {
+                        "id": req_id,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "text": "",
+                                "logprobs": None,
+                                "finish_reason": chunk.finish_reason,
+                            }
+                        ],
+                        "usage": {
+                            "prompt_tokens": chunk.prompt_tokens,
+                            "completion_tokens": chunk.completion_tokens,
+                            "total_tokens": chunk.prompt_tokens + chunk.completion_tokens,
+                        },
+                        "mate_stats": {
+                            "tok_per_sec": round(chunk.tok_per_sec, 3),
+                            "kv_compression_ratio": round(chunk.kv_compression_ratio, 3),
+                        },
+                    }
+                )
+
+        self._start_sse()
+        try:
+            if first_chunk is not None:
+                _emit_completion_chunk(first_chunk)
+                for chunk in gen:
+                    _emit_completion_chunk(chunk)
             self._write_sse("[DONE]")
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -6105,12 +6342,10 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
         body = self._read_json_body()
         if body is None:
             return
-        raw_messages = body.get("messages")
-        if not isinstance(raw_messages, list) or not raw_messages:
-            self._send_error_json(400, "field 'messages' must be a non-empty list")
+        messages = self._normalize_chat_messages(body.get("messages"))
+        if messages is None:
             return
 
-        messages = [dict(m) if isinstance(m, dict) else m for m in raw_messages]
         raw_tools = body.get("tools")
         if isinstance(raw_tools, list) and raw_tools:
             tool_prompt = format_tools_system_prompt(raw_tools, body.get("tool_choice"))
@@ -6121,12 +6356,13 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                 else:
                     messages.insert(0, {"role": "system", "content": tool_prompt})
 
+        parsed_params = self._parse_sampling_params(body)
+        if parsed_params is None:
+            return
+        max_tokens, temperature, top_p, stop = parsed_params
+
         engine = self.server.engine
         model_id = str(body.get("model") or engine.model_name)
-        max_tokens = int(body.get("max_tokens", 128))
-        temperature = float(body.get("temperature", 0.0))
-        top_p = float(body.get("top_p", 1.0))
-        stop = body.get("stop")
         stream = bool(body.get("stream", False))
         tenant_id = str(body.get("tenant_id") or self.headers.get("X-Tenant-Id") or "")
         adapter_id = str(body.get("adapter_id") or "")
@@ -6136,18 +6372,35 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
         created = int(time.time())
         call_id_fn = lambda _idx: f"call_{uuid.uuid4().hex[:24]}"
 
+        start_in_thinking = False
+        format_chat_fn = getattr(engine, "format_chat", None)
+        if callable(format_chat_fn):
+            try:
+                rendered_prompt = format_chat_fn(messages)
+                if isinstance(rendered_prompt, str):
+                    start_in_thinking = rendered_prompt.rstrip().endswith("<think>")
+            except Exception:
+                start_in_thinking = False
+
         if not stream:
-            res = engine.chat(
-                messages,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                stop=stop,
-                tenant_id=tenant_id,
-                adapter_id=adapter_id,
-                session_id=str(session_id) if session_id is not None else None,
+            try:
+                res = engine.chat(
+                    messages,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    stop=stop,
+                    tenant_id=tenant_id,
+                    adapter_id=adapter_id,
+                    session_id=str(session_id) if session_id is not None else None,
+                )
+            except Exception as exc:
+                self._send_error_json(500, f"internal server error: {exc}", err_type="api_error")
+                return
+            parser = StreamParser(
+                start_in_thinking=start_in_thinking,
+                call_id_factory=call_id_fn,
             )
-            parser = StreamParser(call_id_factory=call_id_fn)
             events = parser.feed(res["text"])
             events.extend(parser.flush())
             text_parts: list[str] = []
@@ -6205,10 +6458,29 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        try:
+            gen = engine.stream_chat(
+                messages,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                stop=stop,
+                tenant_id=tenant_id,
+                adapter_id=adapter_id,
+                session_id=str(session_id) if session_id is not None else None,
+            )
+            first_chunk = next(gen, None)
+        except Exception as exc:
+            self._send_error_json(500, f"internal server error: {exc}", err_type="api_error")
+            return
+
         self._start_sse()
         sent_role = False
         saw_tool_calls = False
-        parser = StreamParser(call_id_factory=call_id_fn)
+        parser = StreamParser(
+            start_in_thinking=start_in_thinking,
+            call_id_factory=call_id_fn,
+        )
 
         def _emit_chat_events(parsed_events: list[Any]) -> None:
             nonlocal sent_role, saw_tool_calls
@@ -6257,54 +6529,50 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                         }
                     )
 
-        gen = engine.stream_chat(
-            messages,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            stop=stop,
-            tenant_id=tenant_id,
-            adapter_id=adapter_id,
-            session_id=str(session_id) if session_id is not None else None,
-        )
-        try:
-            for chunk in gen:
-                if chunk.text:
-                    _emit_chat_events(parser.feed(chunk.text))
-                if chunk.finish_reason is not None:
-                    _emit_chat_events(parser.flush())
-                    if not sent_role:
-                        self._write_sse(
-                            {
-                                "id": req_id,
-                                "object": "chat.completion.chunk",
-                                "created": created,
-                                "model": model_id,
-                                "choices": [
-                                    {"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}
-                                ],
-                            }
-                        )
-                        sent_role = True
-                    final_reason = "tool_calls" if saw_tool_calls else chunk.finish_reason
+        def _emit_chat_chunk(chunk: Any) -> None:
+            nonlocal sent_role
+            if chunk.text:
+                _emit_chat_events(parser.feed(chunk.text))
+            if chunk.finish_reason is not None:
+                _emit_chat_events(parser.flush())
+                if not sent_role:
                     self._write_sse(
                         {
                             "id": req_id,
                             "object": "chat.completion.chunk",
                             "created": created,
                             "model": model_id,
-                            "choices": [{"index": 0, "delta": {}, "finish_reason": final_reason}],
-                            "usage": {
-                                "prompt_tokens": chunk.prompt_tokens,
-                                "completion_tokens": chunk.completion_tokens,
-                                "total_tokens": chunk.prompt_tokens + chunk.completion_tokens,
-                            },
-                            "mate_stats": {
-                                "tok_per_sec": round(chunk.tok_per_sec, 3),
-                                "kv_compression_ratio": round(chunk.kv_compression_ratio, 3),
-                            },
+                            "choices": [
+                                {"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}
+                            ],
                         }
                     )
+                    sent_role = True
+                final_reason = "tool_calls" if saw_tool_calls else chunk.finish_reason
+                self._write_sse(
+                    {
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": final_reason}],
+                        "usage": {
+                            "prompt_tokens": chunk.prompt_tokens,
+                            "completion_tokens": chunk.completion_tokens,
+                            "total_tokens": chunk.prompt_tokens + chunk.completion_tokens,
+                        },
+                        "mate_stats": {
+                            "tok_per_sec": round(chunk.tok_per_sec, 3),
+                            "kv_compression_ratio": round(chunk.kv_compression_ratio, 3),
+                        },
+                    }
+                )
+
+        try:
+            if first_chunk is not None:
+                _emit_chat_chunk(first_chunk)
+                for chunk in gen:
+                    _emit_chat_chunk(chunk)
             self._write_sse("[DONE]")
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -6365,14 +6633,26 @@ def _load_model_and_tokenizer(
     if checkpoint is None:
         from .hf import is_mate_repo, load_quantized_model
 
-        if is_mate_repo(resolved_id):
-            return load_quantized_model(resolved_id, device=target_dev, dtype=torch_dtype)
+        if is_mate_repo(resolved_id, offline=local_only):
+            return load_quantized_model(
+                resolved_id,
+                device=target_dev,
+                dtype=torch_dtype,
+                local_files_only=local_only,
+            )
 
     load_kwargs: dict[str, Any] = {}
     if local_only:
         load_kwargs["local_files_only"] = True
     tokenizer = AutoTokenizer.from_pretrained(resolved_id, **load_kwargs)
-    model = AutoModelForCausalLM.from_pretrained(resolved_id, dtype=torch_dtype, **load_kwargs)
+    try:
+        model = AutoModelForCausalLM.from_pretrained(resolved_id, dtype=torch_dtype, **load_kwargs)
+    except ValueError:
+        from transformers import AutoModelForImageTextToText
+
+        model = AutoModelForImageTextToText.from_pretrained(
+            resolved_id, dtype=torch_dtype, **load_kwargs
+        )
     if checkpoint is not None:
         from ._policy import _set_submodule
         from .linear import TrellisLinear
@@ -6423,6 +6703,12 @@ def serve_model(
         dtype=dtype,
         offline=offline,
     )
+    if verbose:
+        print(
+            f"[mate] Initializing inference engine and KV cache (max_seq_len={max_seq_len})...",
+            file=sys.stderr,
+            flush=True,
+        )
     engine = MateEngine(
         model=model,
         tokenizer=tokenizer,

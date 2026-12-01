@@ -280,7 +280,7 @@ __device__ __forceinline__ int e8v3_d8_packed(
     uint32_t lo = 0u;
     uint32_t hi = 0u;
 
-    auto step_coord = [&](int u, int idx) __attribute__((always_inline)) {
+    auto step_coord = [&](int u, int idx) {
         const uint32_t pos = static_cast<uint32_t>(u + BIAS);
         int q_u;
         int rem;

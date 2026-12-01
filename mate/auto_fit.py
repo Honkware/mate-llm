@@ -174,6 +174,34 @@ def _read_proc_meminfo_gb() -> tuple[float, float]:
         total_gb = (total_kb * 1024.0) / _GIB
         avail_gb = (avail_kb * 1024.0) / _GIB if avail_kb > 0 else total_gb * 0.80
         return (round(total_gb, 2), round(avail_gb, 2))
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = _MEMORYSTATUSEX()
+            status.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if (
+                ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
+                and status.ullTotalPhys > 0
+            ):
+                total_gb = status.ullTotalPhys / _GIB
+                avail_gb = status.ullAvailPhys / _GIB if status.ullAvailPhys > 0 else total_gb * 0.80
+                return (round(total_gb, 2), round(avail_gb, 2))
+        except (AttributeError, OSError, ValueError):
+            pass
     try:
         pages = os.sysconf("SC_PHYS_PAGES")
         page_sz = os.sysconf("SC_PAGE_SIZE")
@@ -655,6 +683,8 @@ def estimate_model_from_hf_config(
         arch_family = "moe"
     elif num_gdn_layers > 0:
         arch_family = "hybrid_gdn"
+    elif "gemma4" in model_type:
+        arch_family = "hybrid_attn"
     else:
         arch_family = "dense"
 
@@ -963,7 +993,7 @@ def _build_builtin_catalog() -> dict[str, ModelInfo]:
 
     gemma4_12b = ModelInfo(
         name="gemma-4-12B-it",
-        arch_family="dense",
+        arch_family="hybrid_attn",
         model_type="gemma4",
         num_layers=48,
         num_attn_layers=10,
@@ -1125,6 +1155,7 @@ def resolve_model_info(
         ModelResolutionError,
         OfflineCacheMissError,
         SHORT_ALIASES,
+        _is_explicit_local_path,
         is_offline_mode,
         normalize_model_spec,
         resolve_model_target,
@@ -1132,7 +1163,7 @@ def resolve_model_info(
 
     raw_str = str(model_or_path).strip()
     norm_spec = normalize_model_spec(raw_str)
-    is_bare_alias = "/" not in norm_spec and not raw_str.startswith(("/", "./", "../", "~"))
+    is_bare_alias = "/" not in norm_spec and not _is_explicit_local_path(raw_str)
 
     try:
         resolved = resolve_model_target(raw_str, offline=offline)
@@ -1408,7 +1439,7 @@ class FitPlan:
         if self.backend == "cpu_mojo":
             server_backend = "cpu"
             device = "cpu"
-        elif self.arch_family in ("hybrid_gdn", "inkling_loop_moe", "moe_hybrid", "moe"):
+        elif self.arch_family in ("hybrid_gdn", "hybrid_attn", "inkling_loop_moe", "moe_hybrid", "moe"):
             server_backend = "hybrid"
             device = "cuda"
         else:

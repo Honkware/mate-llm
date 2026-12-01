@@ -11,6 +11,8 @@ import importlib.util
 import json
 import os
 import shutil
+import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -69,15 +71,19 @@ def _use_direct_ext() -> bool:
     return True
 
 
+_EXT_FILENAME = "mate_cuda_ext_native.pyd" if os.name == "nt" else "mate_cuda_ext_native.so"
+
+
 def _find_nvcc() -> str | None:
     """Locate the nvcc compiler binary if a CUDA toolkit is installed."""
-    direct = shutil.which("nvcc")
+    nvcc_name = "nvcc.exe" if os.name == "nt" else "nvcc"
+    direct = shutil.which(nvcc_name)
     if direct:
         return direct
     for env_key in ("CUDA_HOME", "CUDA_PATH"):
         base = os.environ.get(env_key)
         if base:
-            cand = Path(base) / "bin" / "nvcc"
+            cand = Path(base) / "bin" / nvcc_name
             if cand.is_file():
                 return str(cand)
     try:
@@ -85,7 +91,7 @@ def _find_nvcc() -> str | None:
 
         cuda_home = cpp_extension.CUDA_HOME
         if cuda_home:
-            cand = Path(cuda_home) / "bin" / "nvcc"
+            cand = Path(cuda_home) / "bin" / nvcc_name
             if cand.is_file():
                 return str(cand)
     except Exception:
@@ -104,8 +110,8 @@ def get_last_error() -> Exception | None:
 def _bundled_prebuilt_candidates() -> tuple[Path, ...]:
     here = Path(__file__).resolve().parent
     return (
-        here / "mate_cuda_ext_native.so",
-        _PKG_DIR / "mate_cuda_ext_native.so",
+        here / _EXT_FILENAME,
+        _PKG_DIR / _EXT_FILENAME,
     )
 
 
@@ -137,7 +143,7 @@ def _has_prebuilt_so() -> bool:
     try:
         fp = _cuda_build_fingerprint()
         build_dir = _expected_cache_build_dir(fp)
-        cached_so = build_dir / "mate_cuda_ext_native.so"
+        cached_so = build_dir / _EXT_FILENAME
         cached_meta = build_dir / "mate_cuda_meta.json"
         if cached_so.is_file() and _meta_matches(cached_meta, fp):
             return True
@@ -338,7 +344,7 @@ def _try_load_prebuilt(build_dir: Path, fp: dict[str, str]) -> Any | None:
                 except Exception:
                     pass
 
-    cached_so = build_dir / "mate_cuda_ext_native.so"
+    cached_so = build_dir / _EXT_FILENAME
     cached_meta = build_dir / "mate_cuda_meta.json"
     if cached_so.is_file() and _meta_matches(cached_meta, fp):
         try:
@@ -391,6 +397,12 @@ def get_cuda_ext() -> Any:
         major, minor = torch.cuda.get_device_capability()
         os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
     try:
+        print(
+            "[mate] Compiling native CUDA kernels (first run only; cached afterward)...",
+            file=sys.stderr,
+            flush=True,
+        )
+        _t_jit = time.perf_counter()
         _EXT_MOD = load(
             name="mate_cuda_ext_native",
             sources=[
@@ -412,9 +424,14 @@ def get_cuda_ext() -> Any:
             ],
             extra_include_paths=[str(_CSRC_PATH.parent)],
             build_directory=str(build_dir),
-            extra_cflags=["-O3"],
+            extra_cflags=["/O2"] if os.name == "nt" else ["-O3"],
             extra_cuda_cflags=cuda_flags,
             verbose=verbose,
+        )
+        print(
+            f"[mate] Native CUDA kernels ready in {time.perf_counter() - _t_jit:.1f}s.",
+            file=sys.stderr,
+            flush=True,
         )
         try:
             (build_dir / "mate_cuda_meta.json").write_text(
