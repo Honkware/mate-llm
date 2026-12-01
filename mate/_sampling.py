@@ -1,6 +1,7 @@
-"""Shared sampling, EOS detection, and incremental detokenization helpers."""
+"""Shared sampling, EOS detection, loop guard, and incremental detokenization helpers."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import torch
@@ -97,7 +98,166 @@ class _IncrementalDetokenizer:
         return delta
 
 
+class OnlineLoopDetector:
+    """Rolling-window detector for consecutive span loops and single-token stuttering."""
+
+    __slots__ = (
+        "_min_span",
+        "_max_span",
+        "_max_repeats",
+        "_single_token_limit",
+        "_cap",
+        "_buf",
+        "_last_tok",
+        "_single_run",
+    )
+
+    def __init__(
+        self,
+        min_span: int = 8,
+        max_span: int = 64,
+        max_repeats: int = 4,
+    ) -> None:
+        self._min_span = max(1, int(min_span))
+        self._max_span = max(self._min_span, int(max_span))
+        self._max_repeats = max(2, int(max_repeats))
+        self._single_token_limit = 32
+        self._cap = self._max_span * self._max_repeats + 16
+        self._buf: list[int] = []
+        self._last_tok: int | None = None
+        self._single_run = 0
+
+    def reset(self) -> None:
+        self._buf.clear()
+        self._last_tok = None
+        self._single_run = 0
+
+    def push(self, token_id: int) -> bool:
+        tok = int(token_id)
+        if tok == self._last_tok:
+            self._single_run += 1
+        else:
+            self._last_tok = tok
+            self._single_run = 1
+
+        buf = self._buf
+        buf.append(tok)
+        if len(buf) > self._cap * 2:
+            del buf[: -self._cap]
+
+        if self._single_run >= self._single_token_limit:
+            return True
+
+        n = len(buf)
+        k = self._max_repeats
+        max_l = min(self._max_span, n // k)
+        if max_l < self._min_span:
+            return False
+
+        last_idx = n - 1
+        for span in range(self._min_span, max_l + 1):
+            if buf[last_idx - span] != tok:
+                continue
+            if buf[n - k * span : n - span] == buf[n - (k - 1) * span : n]:
+                return True
+        return False
+
+
 _GPU_SAMPLE_STEP: dict[int, torch.Tensor] = {}
+
+
+def _apply_sampling_penalties(
+    logits: torch.Tensor,
+    generated_ids: Sequence[int] | None = None,
+    repetition_penalty: float = 1.0,
+    presence_penalty: float = 0.0,
+    frequency_penalty: float = 0.0,
+    dry_multiplier: float = 0.0,
+    dry_base: float = 1.75,
+    dry_allowed_length: int = 2,
+    dry_sequence_breaker_ids: Sequence[int] | None = None,
+) -> torch.Tensor:
+    if not generated_ids:
+        return logits
+
+    rep = float(repetition_penalty)
+    pres = float(presence_penalty)
+    freq = float(frequency_penalty)
+    dry_mult = float(dry_multiplier)
+
+    has_rep = rep != 1.0 and rep > 0.0
+    has_pf = pres != 0.0 or freq != 0.0
+    has_dry = dry_mult > 0.0
+    if not (has_rep or has_pf or has_dry):
+        return logits
+
+    vocab = int(logits.shape[-1])
+    if vocab <= 0:
+        return logits
+
+    out = logits.clone()
+
+    if has_rep or has_pf:
+        counts: dict[int, int] = {}
+        for raw_t in generated_ids:
+            tid = int(raw_t)
+            if 0 <= tid < vocab:
+                counts[tid] = counts.get(tid, 0) + 1
+        if counts:
+            idx_list = list(counts.keys())
+            idx_t = torch.tensor(idx_list, dtype=torch.long, device=out.device)
+            if has_rep:
+                vals = out.index_select(-1, idx_t)
+                penalized = torch.where(vals > 0.0, vals / rep, vals * rep)
+                out.index_copy_(-1, idx_t, penalized)
+            if has_pf:
+                pen_list = [pres + freq * counts[tid] for tid in idx_list]
+                pen_t = torch.tensor(pen_list, dtype=out.dtype, device=out.device)
+                out[..., idx_t] = out[..., idx_t] - pen_t
+
+    if has_dry:
+        seq = [int(t) for t in generated_ids]
+        n = len(seq)
+        if n >= 2:
+            breakers = (
+                {int(b) for b in dry_sequence_breaker_ids}
+                if dry_sequence_breaker_ids is not None
+                else set()
+            )
+            last_tok = seq[-1]
+            if last_tok not in breakers:
+                allowed_len = max(1, int(dry_allowed_length))
+                base = max(1.0, float(dry_base))
+                start_idx = max(0, n - 1024)
+                max_match: dict[int, int] = {}
+                for i in range(start_idx, n - 1):
+                    if seq[i] != last_tok:
+                        continue
+                    cand = seq[i + 1]
+                    if cand in breakers or not (0 <= cand < vocab):
+                        continue
+                    match_len = 1
+                    while (
+                        i - match_len >= start_idx
+                        and seq[i - match_len] == seq[n - 1 - match_len]
+                        and seq[i - match_len] not in breakers
+                    ):
+                        match_len += 1
+                    if match_len >= allowed_len:
+                        prev = max_match.get(cand, 0)
+                        if match_len > prev:
+                            max_match[cand] = match_len
+                if max_match:
+                    idx_list = list(max_match.keys())
+                    pen_list = [
+                        dry_mult * (base ** min(64, m_len - allowed_len))
+                        for m_len in max_match.values()
+                    ]
+                    idx_t = torch.tensor(idx_list, dtype=torch.long, device=out.device)
+                    pen_t = torch.tensor(pen_list, dtype=out.dtype, device=out.device)
+                    out[..., idx_t] = out[..., idx_t] - pen_t
+
+    return out
 
 
 def _sample_next_token(
@@ -105,19 +265,49 @@ def _sample_next_token(
     temperature: float,
     top_p: float,
     min_p: float = 0.0,
+    top_k: int = 0,
+    seed: int | None = None,
+    repetition_penalty: float = 1.0,
+    presence_penalty: float = 0.0,
+    frequency_penalty: float = 0.0,
+    generated_ids: Sequence[int] | None = None,
+    dry_multiplier: float = 0.0,
+    dry_base: float = 1.75,
+    dry_allowed_length: int = 2,
+    dry_sequence_breaker_ids: Sequence[int] | None = None,
 ) -> int:
-    if logits.is_cuda and logits.ndim == 1:
+    has_penalties = bool(generated_ids) and (
+        (float(repetition_penalty) != 1.0 and float(repetition_penalty) > 0.0)
+        or float(presence_penalty) != 0.0
+        or float(frequency_penalty) != 0.0
+        or float(dry_multiplier) > 0.0
+    )
+
+    if logits.is_cuda and logits.ndim == 1 and int(top_k) <= 0 and seed is None:
         try:
             from mate.cuda_ext._ops_spec import gpu_sample_top_p_min_p, has_spec_gpu_ops
 
             if has_spec_gpu_ops():
-                dev_idx = int(logits.device.index or 0)
+                gpu_logits = logits.detach()
+                if has_penalties:
+                    gpu_logits = _apply_sampling_penalties(
+                        gpu_logits.to(dtype=torch.float32),
+                        generated_ids=generated_ids,
+                        repetition_penalty=repetition_penalty,
+                        presence_penalty=presence_penalty,
+                        frequency_penalty=frequency_penalty,
+                        dry_multiplier=dry_multiplier,
+                        dry_base=dry_base,
+                        dry_allowed_length=dry_allowed_length,
+                        dry_sequence_breaker_ids=dry_sequence_breaker_ids,
+                    )
+                dev_idx = int(gpu_logits.device.index or 0)
                 step_c = _GPU_SAMPLE_STEP.get(dev_idx)
-                if step_c is None or step_c.device != logits.device:
-                    step_c = torch.zeros((1,), dtype=torch.int64, device=logits.device)
+                if step_c is None or step_c.device != gpu_logits.device:
+                    step_c = torch.zeros((1,), dtype=torch.int64, device=gpu_logits.device)
                     _GPU_SAMPLE_STEP[dev_idx] = step_c
                 tok = gpu_sample_top_p_min_p(
-                    logits.detach().unsqueeze(0),
+                    gpu_logits.unsqueeze(0),
                     temperature=float(temperature),
                     top_p=float(top_p),
                     min_p=float(min_p),
@@ -128,28 +318,45 @@ def _sample_next_token(
         except Exception:
             pass
 
-    vec = torch.nan_to_num(
-        logits.detach().to(dtype=torch.float32), nan=-1e9, posinf=1e4, neginf=-1e9
-    )
     if temperature <= 0.0:
+        vec = torch.nan_to_num(
+            logits.detach().to(dtype=torch.float32), nan=-1e9, posinf=1e4, neginf=-1e9
+        )
+        if has_penalties:
+            vec = _apply_sampling_penalties(
+                vec,
+                generated_ids=generated_ids,
+                repetition_penalty=repetition_penalty,
+                presence_penalty=presence_penalty,
+                frequency_penalty=frequency_penalty,
+                dry_multiplier=dry_multiplier,
+                dry_base=dry_base,
+                dry_allowed_length=dry_allowed_length,
+                dry_sequence_breaker_ids=dry_sequence_breaker_ids,
+            )
         return int(torch.argmax(vec).item())
 
-    scaled = torch.nan_to_num(
-        vec / float(temperature), nan=-1e9, posinf=1e4, neginf=-1e9
+    probs = _logits_to_probs(
+        logits,
+        temperature=temperature,
+        top_p=top_p,
+        min_p=min_p,
+        top_k=top_k,
+        repetition_penalty=repetition_penalty,
+        presence_penalty=presence_penalty,
+        frequency_penalty=frequency_penalty,
+        generated_ids=generated_ids,
+        dry_multiplier=dry_multiplier,
+        dry_base=dry_base,
+        dry_allowed_length=dry_allowed_length,
+        dry_sequence_breaker_ids=dry_sequence_breaker_ids,
     )
-    if 0.0 < top_p < 1.0:
-        sorted_logits, sorted_idx = torch.sort(scaled, descending=True)
-        probs = torch.softmax(sorted_logits, dim=-1)
-        cumprobs = torch.cumsum(probs, dim=-1)
-        keep = (cumprobs - probs) < top_p
-        keep[0] = True
-        filtered = torch.where(keep, probs, torch.zeros_like(probs))
-        filtered = filtered / filtered.sum().clamp_min(1e-12)
-        pick_t = _sample_idx_from_probs_tensor(filtered)
-        return int(sorted_idx.gather(-1, pick_t).item())
-
-    probs = torch.softmax(scaled, dim=-1)
-    return _sample_from_probs(probs)
+    rng: torch.Generator | None = None
+    if seed is not None:
+        gen_dev = probs.device if probs.device.type in ("cpu", "cuda") else torch.device("cpu")
+        rng = torch.Generator(device=gen_dev)
+        rng.manual_seed(int(seed))
+    return _sample_from_probs(probs, rng=rng)
 
 
 def _is_eos(token_id: int, eos_token_id: Any) -> bool:
@@ -239,9 +446,8 @@ def _sample_idx_from_probs_tensor(
     probs: torch.Tensor, rng: torch.Generator | None = None
 ) -> torch.Tensor:
     p = _sanitize_probs(probs)
-    if rng is not None and p.device.type != "cpu":
-        # Draw on CPU when caller supplies a CPU Generator so tests stay deterministic.
-        return torch.multinomial(p.cpu(), 1, generator=rng).to(device=probs.device)
+    if rng is not None and rng.device != p.device:
+        return torch.multinomial(p.to(device=rng.device), 1, generator=rng).to(device=probs.device)
     return torch.multinomial(p, 1, generator=rng)
 
 
@@ -250,9 +456,30 @@ def _logits_to_probs(
     temperature: float,
     top_p: float = 1.0,
     valid_vocab_size: int | None = None,
+    min_p: float = 0.0,
+    top_k: int = 0,
+    repetition_penalty: float = 1.0,
+    presence_penalty: float = 0.0,
+    frequency_penalty: float = 0.0,
+    generated_ids: Sequence[int] | None = None,
+    dry_multiplier: float = 0.0,
+    dry_base: float = 1.75,
+    dry_allowed_length: int = 2,
+    dry_sequence_breaker_ids: Sequence[int] | None = None,
 ) -> torch.Tensor:
     raw = torch.nan_to_num(
         logits.detach().to(dtype=torch.float32), nan=-1e9, posinf=1e4, neginf=-1e9
+    )
+    raw = _apply_sampling_penalties(
+        raw,
+        generated_ids=generated_ids,
+        repetition_penalty=repetition_penalty,
+        presence_penalty=presence_penalty,
+        frequency_penalty=frequency_penalty,
+        dry_multiplier=dry_multiplier,
+        dry_base=dry_base,
+        dry_allowed_length=dry_allowed_length,
+        dry_sequence_breaker_ids=dry_sequence_breaker_ids,
     )
     if temperature <= 0.0:
         vec = _mask_padding_logits(raw, valid_vocab_size)
@@ -265,16 +492,31 @@ def _logits_to_probs(
         raw / float(temperature), nan=-1e9, posinf=1e4, neginf=-1e9
     )
     scaled = _mask_padding_logits(scaled, valid_vocab_size)
+
+    k = int(top_k)
+    if k > 0 and k < int(scaled.shape[-1]):
+        kth_vals = torch.topk(scaled, k, dim=-1).values[..., -1:]
+        scaled = torch.where(scaled >= kth_vals, scaled, torch.full_like(scaled, float("-inf")))
+
+    mp = float(min_p)
+    if 0.0 < mp <= 1.0:
+        base_probs = torch.softmax(scaled, dim=-1)
+        max_prob = base_probs.max(dim=-1, keepdim=True).values
+        keep = base_probs >= (max_prob * mp)
+        top_idx = torch.argmax(scaled, dim=-1, keepdim=True)
+        keep.scatter_(-1, top_idx, True)
+        scaled = torch.where(keep, scaled, torch.full_like(scaled, float("-inf")))
+
     if 0.0 < top_p < 1.0:
         sorted_logits, sorted_idx = torch.sort(scaled, descending=True)
         sorted_probs = torch.softmax(sorted_logits, dim=-1)
         cumprobs = torch.cumsum(sorted_probs, dim=-1)
         keep = (cumprobs - sorted_probs) < top_p
-        keep[0] = True
+        keep[..., 0] = True
         filtered = torch.where(keep, sorted_probs, torch.zeros_like(sorted_probs))
-        filtered = filtered / filtered.sum().clamp_min(1e-12)
+        filtered = filtered / filtered.sum(dim=-1, keepdim=True).clamp_min(1e-12)
         out = torch.zeros_like(scaled)
-        out.scatter_(0, sorted_idx, filtered)
+        out.scatter_(-1, sorted_idx, filtered)
         return out
 
     return torch.softmax(scaled, dim=-1)
@@ -282,9 +524,8 @@ def _logits_to_probs(
 
 def _sample_from_probs(probs: torch.Tensor, rng: torch.Generator | None = None) -> int:
     p = _sanitize_probs(probs)
-    if rng is not None and p.device.type != "cpu":
-        # Draw on CPU when caller supplies a CPU Generator so tests stay deterministic.
-        return int(torch.multinomial(p.cpu(), 1, generator=rng).item())
+    if rng is not None and rng.device != p.device:
+        return int(torch.multinomial(p.to(device=rng.device), 1, generator=rng).item())
     return int(torch.multinomial(p, 1, generator=rng).item())
 
 

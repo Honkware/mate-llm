@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import sys
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -30,6 +31,8 @@ _FRONTIER_MOD: Any = None
 _FRONTIER_BUILD_FAILED = False
 _LAST_ERROR: Exception | None = None
 _IS_AVAILABLE_CACHE: bool | None = None
+_CORE_LOCK = threading.Lock()
+_FRONTIER_LOCK = threading.Lock()
 
 _MISSING = object()
 
@@ -251,6 +254,7 @@ _CORE_SOURCE_FILES: tuple[str, ...] = (
     "mate_gdn.cu",
     "mate_r4kv.cu",
     "mate_screened_head.cu",
+    "mate_spec_gpu.cu",
 )
 
 _FRONTIER_SOURCE_FILES: tuple[str, ...] = (
@@ -261,7 +265,6 @@ _FRONTIER_SOURCE_FILES: tuple[str, ...] = (
     "mate_sparse_r4kv.cu",
     "mate_doorbell_moe.cu",
     "mate_nvfp4_moe.cu",
-    "mate_spec_gpu.cu",
     "mate_inkling_engine.cu",
     "mate_offload_async.cu",
 )
@@ -285,6 +288,8 @@ _CORE_TRACKED_FILES: tuple[str, ...] = (
     "mate_r4kv.cu",
     "mate_screened_head.cuh",
     "mate_screened_head.cu",
+    "mate_spec_gpu.cuh",
+    "mate_spec_gpu.cu",
 )
 
 _FRONTIER_TRACKED_FILES: tuple[str, ...] = (
@@ -301,8 +306,6 @@ _FRONTIER_TRACKED_FILES: tuple[str, ...] = (
     "mate_doorbell_moe.cu",
     "mate_nvfp4_moe.cuh",
     "mate_nvfp4_moe.cu",
-    "mate_spec_gpu.cuh",
-    "mate_spec_gpu.cu",
     "mate_inkling_engine.cuh",
     "mate_inkling_engine.cu",
     "mate_offload_async.cuh",
@@ -347,16 +350,6 @@ _FRONTIER_OP_NAMES: frozenset[str] = frozenset({
     # mate_nvfp4_moe.cu
     "mate_cuda_grouped_moe_nvfp4",
     "mate_cuda_grouped_moe_mxfp8",
-    # mate_spec_gpu.cu
-    "mate_cuda_spec_verify_greedy",
-    "mate_cuda_spec_verify_stochastic",
-    "mate_cuda_gpu_sample_top_p_min_p",
-    "mate_cuda_softcap_gumbel_sample",
-    "mate_cuda_polygraph_update_plan",
-    "mate_cuda_polygraph_tile_guard_copy",
-    "mate_cuda_damoe_select_switch_bucket",
-    "mate_cuda_ostinato_budget_horizon",
-    "MateCppSuffixTrie",
     # mate_inkling_engine.cu
     "mate_cuda_inkling_pre_attn_fused",
     "mate_cuda_inkling_bf16_gemv_fused",
@@ -390,11 +383,6 @@ _FRONTIER_OP_PREFIXES: tuple[str, ...] = (
     "mate_cuda_mla_",
     "mate_cuda_doorbell_",
     "mate_cuda_psr_",
-    "mate_cuda_spec_verify_",
-    "mate_cuda_gpu_sample_",
-    "mate_cuda_polygraph_",
-    "mate_cuda_damoe_",
-    "mate_cuda_ostinato_",
     "OFFLOAD_TIER_",
     "HYPER_",
 )
@@ -852,73 +840,77 @@ def _try_download_prebuilt_core(build_dir: Path, fp: dict[str, str]) -> Any | No
 
 
 def _load_core_extension() -> Any:
-    cuda_flags = _core_cuda_cflags()
-    fp = _core_build_fingerprint(cuda_flags)
-    build_dir = _core_cache_build_dir(fp)
+    with _CORE_LOCK:
+        cuda_flags = _core_cuda_cflags()
+        fp = _core_build_fingerprint(cuda_flags)
+        build_dir = _core_cache_build_dir(fp)
 
-    cached = _try_load_cached_so(build_dir, fp, _CORE_EXT_FILENAME, "mate_cuda_ext_core")
-    if cached is not None:
-        return cached
+        cached = _try_load_cached_so(build_dir, fp, _CORE_EXT_FILENAME, "mate_cuda_ext_core")
+        if cached is not None:
+            return cached
 
-    downloaded = _try_download_prebuilt_core(build_dir, fp)
-    if downloaded is not None:
-        return downloaded
+        downloaded = _try_download_prebuilt_core(build_dir, fp)
+        if downloaded is not None:
+            return downloaded
 
-    if not _CSRC_PATH.is_file() or _find_nvcc() is None:
-        raise RuntimeError(
-            "mate CUDA core extension cache unavailable and nvcc/source is unavailable for JIT build"
+        if not _CSRC_PATH.is_file() or _find_nvcc() is None:
+            raise RuntimeError(
+                "mate CUDA core extension cache unavailable and nvcc/source is unavailable for JIT build"
+            )
+
+        return _jit_compile_module(
+            name="mate_cuda_ext_core",
+            source_files=_CORE_SOURCE_FILES,
+            cuda_flags=cuda_flags,
+            build_dir=build_dir,
+            fp=fp,
+            banner="[mate] Compiling core CUDA kernels (7 TUs; first run only, cached afterward)...",
         )
-
-    return _jit_compile_module(
-        name="mate_cuda_ext_core",
-        source_files=_CORE_SOURCE_FILES,
-        cuda_flags=cuda_flags,
-        build_dir=build_dir,
-        fp=fp,
-        banner="[mate] Compiling core CUDA kernels (6 TUs; first run only, cached afterward)...",
-    )
 
 
 def _load_frontier_extension() -> Any:
     global _FRONTIER_MOD, _FRONTIER_BUILD_FAILED, _LAST_ERROR
     if _FRONTIER_MOD is not None:
         return _FRONTIER_MOD
-    if _FRONTIER_BUILD_FAILED:
-        raise RuntimeError(f"mate CUDA frontier extension build previously failed: {_LAST_ERROR}")
+    with _FRONTIER_LOCK:
+        if _FRONTIER_MOD is not None:
+            return _FRONTIER_MOD
+        if _FRONTIER_BUILD_FAILED:
+            raise RuntimeError(f"mate CUDA frontier extension build previously failed: {_LAST_ERROR}")
 
-    cuda_flags = _extra_cuda_cflags()
-    fp = _frontier_build_fingerprint(cuda_flags)
-    build_dir = _frontier_cache_build_dir(fp)
+        cuda_flags = _extra_cuda_cflags()
+        fp = _frontier_build_fingerprint(cuda_flags)
+        build_dir = _frontier_cache_build_dir(fp)
 
-    cached = _try_load_cached_so(
-        build_dir, fp, _FRONTIER_EXT_FILENAME, "mate_cuda_ext_frontier"
-    )
-    if cached is not None:
-        _FRONTIER_MOD = cached
+        cached = _try_load_cached_so(
+            build_dir, fp, _FRONTIER_EXT_FILENAME, "mate_cuda_ext_frontier"
+        )
+        if cached is not None:
+            _FRONTIER_MOD = cached
+            return _FRONTIER_MOD
+
+        if not _FRONTIER_CSRC_PATH.is_file() or _find_nvcc() is None:
+            exc = RuntimeError(
+                "mate CUDA frontier extension cache unavailable and nvcc/source is unavailable for JIT build"
+            )
+            _FRONTIER_BUILD_FAILED = True
+            _LAST_ERROR = exc
+            raise exc
+
+        try:
+            _FRONTIER_MOD = _jit_compile_module(
+                name="mate_cuda_ext_frontier",
+                source_files=_FRONTIER_SOURCE_FILES,
+                cuda_flags=cuda_flags,
+                build_dir=build_dir,
+                fp=fp,
+                banner="[mate] Compiling frontier CUDA kernels (9 TUs; lazy first access, cached afterward)...",
+            )
+        except Exception as exc:
+            _FRONTIER_BUILD_FAILED = True
+            _LAST_ERROR = exc
+            raise
         return _FRONTIER_MOD
-
-    if not _FRONTIER_CSRC_PATH.is_file() or _find_nvcc() is None:
-        exc = RuntimeError(
-            "mate CUDA frontier extension cache unavailable and nvcc/source is unavailable for JIT build"
-        )
-        _FRONTIER_BUILD_FAILED = True
-        _LAST_ERROR = exc
-        raise exc
-
-    try:
-        _FRONTIER_MOD = _jit_compile_module(
-            name="mate_cuda_ext_frontier",
-            source_files=_FRONTIER_SOURCE_FILES,
-            cuda_flags=cuda_flags,
-            build_dir=build_dir,
-            fp=fp,
-            banner="[mate] Compiling frontier CUDA kernels (10 TUs; lazy first access, cached afterward)...",
-        )
-    except Exception as exc:
-        _FRONTIER_BUILD_FAILED = True
-        _LAST_ERROR = exc
-        raise
-    return _FRONTIER_MOD
 
 
 def _load_extension() -> Any:

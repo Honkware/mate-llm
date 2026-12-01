@@ -2,10 +2,16 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
+import os
+import shutil
 import subprocess
 import sys
 import time
+import tomllib
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +34,148 @@ from .model_resolver import (
     is_offline_mode,
     normalize_model_spec,
 )
+
+
+def _deep_merge_config(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for key, val in override.items():
+        if isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge_config(merged[key], val)
+        else:
+            merged[key] = val
+    return merged
+
+
+def _default_user_config_path() -> Path:
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            return Path(appdata) / "mate" / "config.toml"
+    return Path.home() / ".config" / "mate" / "config.toml"
+
+
+def _load_mate_config(config_path: str | Path | None = None) -> dict[str, Any]:
+    """Load and merge declarative MATE config files in precedence order.
+
+    Precedence (lowest to highest):
+      1. ``~/.config/mate/config.toml`` (or ``%APPDATA%/mate/config.toml`` on Windows)
+      2. ``./mate.toml`` in current working directory
+      3. Explicit ``--config <path>`` if provided
+    """
+    candidates: list[tuple[Path, bool]] = [
+        (_default_user_config_path(), False),
+        (Path.cwd() / "mate.toml", False),
+    ]
+    if config_path is not None:
+        candidates.append((Path(config_path).expanduser(), True))
+
+    merged: dict[str, Any] = {}
+    for path, explicit in candidates:
+        if not path.is_file():
+            if explicit:
+                print(f"[mate] warning: config file not found: {path}", file=sys.stderr)
+            continue
+        try:
+            with path.open("rb") as f:
+                data = tomllib.load(f)
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            print(f"[mate] warning: failed to load config {path}: {exc}", file=sys.stderr)
+            continue
+        if isinstance(data, dict):
+            merged = _deep_merge_config(merged, data)
+    return merged
+
+
+def _extract_config_arg(argv: list[str]) -> str | None:
+    """Pre-scan argv (before any '--') for an explicit --config path."""
+    for idx, token in enumerate(argv):
+        if token == "--":
+            break
+        if token == "--config" and idx + 1 < len(argv):
+            return argv[idx + 1]
+        if token.startswith("--config="):
+            return token.split("=", 1)[1]
+    return None
+
+
+def _apply_config_to_parser(parser: argparse.ArgumentParser, config: dict[str, Any]) -> None:
+    """Apply merged mate.toml defaults onto subparsers below explicit CLI flags."""
+    if not config:
+        return
+
+    subparsers_action = next(
+        (a for a in parser._actions if isinstance(a, argparse._SubParsersAction)),
+        None,
+    )
+    if subparsers_action is None:
+        return
+
+    top_scalars = {k: v for k, v in config.items() if not isinstance(v, dict)}
+    alias_pairs = (
+        ("ctx", "max_seq_len"),
+        ("max_seq_len", "ctx"),
+        ("keep_alive", "idle_unload"),
+        ("idle_unload", "keep_alive"),
+    )
+
+    for cmd_name, subparser in subparsers_action.choices.items():
+        section = config.get(cmd_name)
+        combined: dict[str, Any] = dict(top_scalars)
+        if isinstance(section, dict):
+            combined.update(section)
+        if not combined:
+            continue
+
+        actions_by_dest = {
+            a.dest: a
+            for a in subparser._actions
+            if a.dest not in ("help", "cmd", "func", "config") and bool(a.option_strings)
+        }
+        overrides: dict[str, Any] = {}
+        for raw_key, val in combined.items():
+            key = str(raw_key).strip().replace("-", "_")
+            target_dest = key if key in actions_by_dest else None
+            if target_dest is None:
+                for src_alias, dst_alias in alias_pairs:
+                    if key == src_alias and dst_alias in actions_by_dest:
+                        target_dest = dst_alias
+                        break
+            if target_dest is None:
+                continue
+            action = actions_by_dest[target_dest]
+            if action.type is Path and isinstance(val, str):
+                val = Path(val)
+            overrides[target_dest] = val
+
+        if overrides:
+            subparser.set_defaults(**overrides)
+
+
+def _resolve_api_key(args: argparse.Namespace) -> str | None:
+    raw = getattr(args, "api_key", None)
+    if raw is None:
+        raw = os.environ.get("MATE_API_KEY")
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    return cleaned or None
+
+
+def _call_serve_model(serve_model_fn: Any, **kwargs: Any) -> Any:
+    """Invoke serve_model while filtering kwargs against its live signature."""
+    sig = inspect.signature(serve_model_fn)
+    params = sig.parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if has_var_kw:
+        return serve_model_fn(**kwargs)
+
+    call_kwargs: dict[str, Any] = {}
+    for k, v in kwargs.items():
+        if k in params:
+            call_kwargs[k] = v
+        elif k == "idle_unload" and "keep_alive" in params and "keep_alive" not in kwargs:
+            call_kwargs["keep_alive"] = v
+    return serve_model_fn(**call_kwargs)
 
 
 def _cmd_bench(_args: argparse.Namespace) -> None:
@@ -339,7 +487,8 @@ def _cmd_serve(args: argparse.Namespace) -> None:
         print(plan.format_table(), flush=True)
     default_enable_thinking, default_reasoning_effort = _resolve_thinking_defaults(args)
 
-    serve_model(
+    _call_serve_model(
+        serve_model,
         model_id_or_path=target,
         host=args.host,
         port=args.port,
@@ -360,6 +509,8 @@ def _cmd_serve(args: argparse.Namespace) -> None:
         offline=bool(args.offline),
         default_enable_thinking=default_enable_thinking,
         default_reasoning_effort=default_reasoning_effort,
+        api_key=_resolve_api_key(args),
+        idle_unload=int(getattr(args, "idle_unload", 0) or 0),
     )
 
 
@@ -462,7 +613,8 @@ def _cmd_run(args: argparse.Namespace) -> None:
     if args.serve:
         from .server import serve_model
 
-        serve_model(
+        _call_serve_model(
+            serve_model,
             model_id_or_path=target,
             host=args.host,
             port=args.port,
@@ -483,6 +635,8 @@ def _cmd_run(args: argparse.Namespace) -> None:
             offline=bool(args.offline),
             default_enable_thinking=default_enable_thinking,
             default_reasoning_effort=default_reasoning_effort,
+            api_key=_resolve_api_key(args),
+            idle_unload=int(getattr(args, "idle_unload", 0) or 0),
         )
         return
 
@@ -538,11 +692,373 @@ def _cmd_run(args: argparse.Namespace) -> None:
     )
 
 
+_TOOL_INSTALL_HINTS: dict[str, str] = {
+    "claude": "npm install -g @anthropic-ai/claude-code",
+    "opencode": "npm install -g opencode-ai",
+    "codex": "npm install -g @openai/codex",
+}
+
+
+def _http_get_json(url: str, *, timeout: float = 2.0) -> tuple[int | None, dict[str, Any] | None]:
+    """Perform a simple GET request and return (status_code, parsed_json_dict)."""
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            raw = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw) if raw.strip() else {}
+            return status, data if isinstance(data, dict) else {"value": data}
+    except urllib.error.HTTPError as exc:
+        return exc.code, None
+    except (urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError):
+        return None, None
+
+
+def _build_launch_env(
+    tool: str,
+    *,
+    host: str,
+    port: int,
+    api_key: str,
+    served_model: str,
+) -> dict[str, str]:
+    base_url = f"http://{host}:{port}"
+    if tool == "claude":
+        return {
+            "ANTHROPIC_BASE_URL": base_url,
+            "ANTHROPIC_API_KEY": api_key,
+            "ANTHROPIC_MODEL": served_model,
+        }
+    return {
+        "OPENAI_BASE_URL": f"{base_url}/v1",
+        "OPENAI_API_KEY": api_key,
+        "OPENAI_MODEL": served_model,
+    }
+
+
+def _cmd_launch(args: argparse.Namespace) -> None:
+    tool = args.tool
+    host = args.host
+    port = int(args.port)
+    ctx = int(args.ctx)
+    api_key = str(args.api_key)
+    base_url = f"http://{host}:{port}"
+    health_url = f"{base_url}/health"
+
+    extra = list(getattr(args, "extra_args", None) or [])
+    if extra and extra[0] == "--":
+        extra = extra[1:]
+
+    status, health = _http_get_json(health_url, timeout=1.5)
+    server_running = status == 200 and isinstance(health, dict)
+
+    if args.dry_run:
+        served_model = (
+            str(health.get("model"))
+            if server_running and health and health.get("model")
+            else (args.model or "mate-local")
+        )
+        tool_env = _build_launch_env(
+            tool,
+            host=host,
+            port=port,
+            api_key=api_key,
+            served_model=served_model,
+        )
+        cmd = [tool, *extra]
+        for k, v in tool_env.items():
+            print(f"{k}={v}")
+        if not server_running and args.model:
+            spawn_cmd = [
+                sys.executable,
+                "-m",
+                "mate",
+                "run",
+                args.model,
+                "--ctx",
+                str(ctx),
+                "--serve",
+                "--port",
+                str(port),
+                "--host",
+                host,
+            ]
+            print(f"# background server: {' '.join(spawn_cmd)}")
+        print(f"command: {' '.join(cmd)}")
+        return
+
+    server_proc: subprocess.Popen[Any] | None = None
+    try:
+        if server_running and health is not None:
+            served_model = str(health.get("model") or args.model or "mate-local")
+        else:
+            if not args.model:
+                print(
+                    f"No MATE server running on {base_url}. Pass --model <model> to auto-start one.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+
+            spawn_cmd = [
+                sys.executable,
+                "-m",
+                "mate",
+                "run",
+                args.model,
+                "--ctx",
+                str(ctx),
+                "--serve",
+                "--port",
+                str(port),
+                "--host",
+                host,
+            ]
+            server_proc = subprocess.Popen(spawn_cmd)
+            deadline = time.monotonic() + float(getattr(args, "startup_timeout", 120.0))
+            served_model = args.model
+            while time.monotonic() < deadline:
+                if server_proc.poll() is not None:
+                    print(
+                        f"MATE server exited early with code {server_proc.returncode}.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(server_proc.returncode or 1)
+                st, body = _http_get_json(health_url, timeout=1.5)
+                if st == 200 and isinstance(body, dict):
+                    served_model = str(body.get("model") or args.model)
+                    server_running = True
+                    break
+                time.sleep(0.5)
+
+            if not server_running:
+                print(
+                    f"Timed out waiting for MATE server on {health_url}.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+
+        if shutil.which(tool) is None:
+            hint = _TOOL_INSTALL_HINTS.get(tool, f"install `{tool}` and ensure it is on PATH")
+            print(
+                f"'{tool}' not found on PATH. Install it with:\n  {hint}",
+                file=sys.stderr,
+            )
+            sys.exit(127)
+
+        tool_env = _build_launch_env(
+            tool,
+            host=host,
+            port=port,
+            api_key=api_key,
+            served_model=served_model,
+        )
+        merged_env = {**os.environ, **tool_env}
+        rc = subprocess.call([tool, *extra], env=merged_env)
+        if rc != 0:
+            sys.exit(rc)
+    finally:
+        if server_proc is not None and server_proc.poll() is None:
+            server_proc.terminate()
+            try:
+                server_proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                server_proc.kill()
+
+
+def _format_bytes(num_bytes: int | float) -> str:
+    val = float(max(0, num_bytes))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            if unit == "B":
+                return f"{int(val)} B"
+            return f"{val:.2f} {unit}"
+        val /= 1024.0
+    return f"{val:.2f} TB"
+
+
+def _format_uptime(seconds: int | float | None) -> str:
+    if seconds is None:
+        return "-"
+    total = max(0, int(seconds))
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, secs = divmod(rem, 60)
+    if days > 0:
+        return f"{days}d {hours}h"
+    if hours > 0:
+        return f"{hours}h {mins}m"
+    if mins > 0:
+        return f"{mins}m {secs}s"
+    return f"{secs}s"
+
+
+def _cmd_ps(args: argparse.Namespace) -> None:
+    base_url = f"http://{args.host}:{args.port}"
+    stats_status, stats = _http_get_json(f"{base_url}/v1/stats", timeout=2.0)
+    props_status, props = _http_get_json(f"{base_url}/props", timeout=2.0)
+
+    if stats_status is None and props_status is None:
+        print(f"No MATE server running on {base_url}")
+        return
+
+    stats_d: dict[str, Any] = stats or {}
+    props_d: dict[str, Any] = props or {}
+
+    model_name = (
+        props_d.get("model")
+        or props_d.get("model_alias")
+        or stats_d.get("model")
+    )
+    if not model_name:
+        _, health = _http_get_json(f"{base_url}/health", timeout=1.5)
+        if isinstance(health, dict):
+            model_name = health.get("model")
+    model_name = str(model_name or "unknown")
+
+    gen_settings = props_d.get("default_generation_settings")
+    ctx_val = (
+        props_d.get("max_seq_len")
+        or props_d.get("n_ctx")
+        or (gen_settings.get("n_ctx") if isinstance(gen_settings, dict) else None)
+        or stats_d.get("max_seq_len")
+    )
+    ctx_str = str(ctx_val) if ctx_val is not None else "-"
+
+    kv_backend = props_d.get("kv_backend") or stats_d.get("kv_backend")
+    watchdog = stats_d.get("memory_watchdog")
+    vram_str: str | None = None
+    if isinstance(watchdog, dict) and watchdog.get("total_vram_bytes"):
+        used_gb = float(watchdog.get("current_used_bytes", 0)) / (1024**3)
+        total_gb = float(watchdog["total_vram_bytes"]) / (1024**3)
+        vram_str = f"{used_gb:.1f}/{total_gb:.1f} GB"
+    elif props_d.get("vram_used_gb") is not None:
+        used = float(props_d["vram_used_gb"])
+        total = props_d.get("vram_total_gb")
+        vram_str = f"{used:.1f}/{float(total):.1f} GB" if total is not None else f"{used:.1f} GB"
+    elif stats_d.get("vram_used_gb") is not None:
+        used = float(stats_d["vram_used_gb"])
+        total = stats_d.get("vram_total_gb")
+        vram_str = f"{used:.1f}/{float(total):.1f} GB" if total is not None else f"{used:.1f} GB"
+
+    if vram_str and kv_backend:
+        vram_kv = f"{vram_str} ({kv_backend})"
+    elif vram_str:
+        vram_kv = vram_str
+    elif kv_backend:
+        vram_kv = str(kv_backend)
+    else:
+        vram_kv = "-"
+
+    active_req = stats_d.get("active_requests")
+    if active_req is None:
+        active_req = stats_d.get("active_sessions")
+    if active_req is None and isinstance(stats_d.get("basin"), dict):
+        active_req = stats_d["basin"].get("active_sessions")
+    active_str = str(int(active_req)) if active_req is not None else "0"
+
+    uptime_val = props_d.get("uptime_s")
+    if uptime_val is None:
+        uptime_val = stats_d.get("uptime_s", stats_d.get("uptime_sec"))
+    uptime_str = _format_uptime(uptime_val)
+
+    row = {
+        "endpoint": base_url,
+        "model": model_name,
+        "ctx": ctx_val,
+        "vram_kv": vram_kv,
+        "active_requests": int(active_req) if active_req is not None else 0,
+        "uptime_s": uptime_val,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(row, indent=2))
+        return
+
+    headers = ["MODEL", "CTX", "VRAM / KV", "ACTIVE", "UPTIME"]
+    values = [model_name, ctx_str, vram_kv, active_str, uptime_str]
+    widths = [max(len(h), len(v)) for h, v in zip(headers, values)]
+    print("  ".join(h.ljust(w) for h, w in zip(headers, widths)))
+    print("  ".join(v.ljust(w) for v, w in zip(values, widths)))
+
+
+def _resolve_hf_cache_root() -> Path:
+    env_hub = os.environ.get("HF_HUB_CACHE")
+    if env_hub:
+        return Path(env_hub).expanduser()
+    env_home = os.environ.get("HF_HOME")
+    if env_home:
+        return Path(env_home).expanduser() / "hub"
+    try:
+        from huggingface_hub.constants import HF_HUB_CACHE
+
+        return Path(HF_HUB_CACHE).expanduser()
+    except ImportError:
+        return Path.home() / ".cache" / "huggingface" / "hub"
+
+
+def _dir_size_bytes(root: Path) -> int:
+    total = 0
+    for item in root.rglob("*"):
+        try:
+            if item.is_file() and not item.is_symlink():
+                total += item.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def _cmd_rm(args: argparse.Namespace) -> None:
+    cache_root = _resolve_hf_cache_root()
+    raw = args.model.strip()
+    norm = normalize_model_spec(raw)
+
+    candidates: set[str] = {raw.lower(), norm.lower()}
+    for key in (raw.lower(), raw.lower().replace("_", "-"), norm.lower(), norm.lower().replace("_", "-")):
+        mapped = SHORT_ALIASES.get(key)
+        if mapped:
+            candidates.add(mapped.lower())
+
+    matches: list[tuple[str, Path]] = []
+    if cache_root.is_dir():
+        for entry in sorted(cache_root.iterdir()):
+            if not entry.is_dir() or not entry.name.startswith("models--"):
+                continue
+            repo_id = entry.name[len("models--") :].replace("--", "/")
+            if repo_id.lower() in candidates or entry.name.lower() in candidates:
+                matches.append((repo_id, entry))
+
+    if not matches:
+        print(f"No cached model matching {args.model!r} found in {cache_root}.", file=sys.stderr)
+        sys.exit(1)
+
+    total_bytes = sum(_dir_size_bytes(path) for _, path in matches)
+    size_str = _format_bytes(total_bytes)
+    repo_list = ", ".join(repo_id for repo_id, _ in matches)
+
+    if not args.yes:
+        try:
+            reply = input(f"Remove cached model {repo_list} (reclaiming {size_str})? [y/N]: ").strip().lower()
+        except EOFError:
+            reply = ""
+        if reply not in ("y", "yes"):
+            print("Aborted.")
+            return
+
+    resolved_root = cache_root.resolve()
+    for repo_id, repo_dir in matches:
+        resolved_target = repo_dir.resolve()
+        if resolved_root not in resolved_target.parents:
+            print(f"Refusing to remove path outside cache root: {repo_dir}", file=sys.stderr)
+            sys.exit(1)
+        shutil.rmtree(repo_dir)
+        print(f"Removed {repo_id} ({size_str} reclaimed)")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="mate",
         description="MATE (Memory-Aligned Trellis Engine): CPTC-TQIR trellis quantization, serving, and Trellis-QLoRA CLI.",
     )
+    p.add_argument("--config", type=Path, default=None, help="Path to a mate.toml configuration file")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     p_bench = sub.add_parser("bench", help="Run native Mojo kernel microbenchmarks")
@@ -564,6 +1080,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_ls.add_argument("--json", action="store_true", help="Emit cached model list as JSON")
     p_ls.set_defaults(func=_cmd_ls)
 
+    p_ps = sub.add_parser("ps", help="Show status of a running MATE inference server")
+    p_ps.add_argument("--host", default="127.0.0.1", help="Server host (default: 127.0.0.1)")
+    p_ps.add_argument("--port", type=int, default=8000, help="Server port (default: 8000)")
+    p_ps.add_argument("--json", action="store_true", help="Emit server status as JSON")
+    p_ps.set_defaults(func=_cmd_ps)
+
+    p_rm = sub.add_parser("rm", help="Remove a cached Hugging Face or MATE model from local disk")
+    p_rm.add_argument("model", help="Hugging Face repo ID (owner/repo) or shorthand alias")
+    p_rm.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
+    p_rm.set_defaults(func=_cmd_rm)
+
+    p_launch = sub.add_parser(
+        "launch",
+        help="Launch an AI coding CLI (claude, opencode, codex) wired to a local MATE server",
+    )
+    p_launch.add_argument("tool", choices=("claude", "opencode", "codex"), help="Target CLI tool to launch")
+    p_launch.add_argument("-m", "--model", default=None, help="Model ID or alias (optional if server is already running)")
+    p_launch.add_argument("--host", default="127.0.0.1", help="MATE server host (default: 127.0.0.1)")
+    p_launch.add_argument("--port", type=int, default=8000, help="MATE server port (default: 8000)")
+    p_launch.add_argument("--ctx", "--max-seq-len", dest="ctx", type=int, default=32768, help="Context length when auto-starting server (default: 32768)")
+    p_launch.add_argument("--api-key", default="mate-local", help="API key exported to the launched tool (default: mate-local)")
+    p_launch.add_argument("--startup-timeout", type=float, default=120.0, help="Seconds to wait for auto-started server /health (default: 120)")
+    p_launch.add_argument("--config", type=Path, default=argparse.SUPPRESS, help="Path to a mate.toml configuration file")
+    p_launch.add_argument("--dry-run", action="store_true", help="Print env vars and command without executing")
+    p_launch.add_argument("extra_args", nargs="*", help="Extra arguments forwarded to the tool (pass after --)")
+    p_launch.set_defaults(func=_cmd_launch)
+
     p_fit = sub.add_parser(
         "fit",
         help="Compute a hardware auto-fit plan and memory budget without downloading weights",
@@ -575,6 +1118,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fit.add_argument("--compute-cap", default=None, help="Override GPU compute capability (e.g. sm_89, sm_120a)")
     p_fit.add_argument("--prefer-quality", action="store_true", help="Prefer higher KV/weight precision over margin")
     p_fit.add_argument("--offline", action="store_true", help="Use only local paths and local HF cache (zero network)")
+    p_fit.add_argument("--config", type=Path, default=argparse.SUPPRESS, help="Path to a mate.toml configuration file")
     p_fit.add_argument("--json", action="store_true", help="Emit the fit plan as JSON")
     p_fit.set_defaults(func=_cmd_fit)
 
@@ -587,6 +1131,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--serve", action="store_true", help="Launch OpenAI-compatible HTTP server instead of chat")
     p_run.add_argument("--host", default="127.0.0.1", help="Bind host when --serve is set (default: 127.0.0.1)")
     p_run.add_argument("--port", type=int, default=8000, help="Bind port when --serve is set (default: 8000)")
+    p_run.add_argument("--api-key", default=None, help="Optional Bearer API key when --serve is set (env: MATE_API_KEY)")
+    p_run.add_argument(
+        "--idle-unload",
+        "--keep-alive",
+        dest="idle_unload",
+        type=int,
+        default=0,
+        help="Unload model after N idle seconds when --serve is set (0 disables)",
+    )
+    p_run.add_argument("--config", type=Path, default=argparse.SUPPRESS, help="Path to a mate.toml configuration file")
     p_run.add_argument("--ctx", "--max-seq-len", dest="ctx", type=int, default=8192, help="Target context length in tokens (default: 8192)")
     p_run.add_argument("--max-tokens", type=int, default=2048, help="Maximum generated tokens per turn (default: 2048)")
     p_run.add_argument("--temperature", type=float, default=0.7, help="Sampling temperature (default: 0.7)")
@@ -657,6 +1211,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("model", help="Hugging Face model ID or local model directory")
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=8000)
+    p_srv.add_argument("--api-key", default=None, help="Optional Bearer API key required for requests (env: MATE_API_KEY)")
+    p_srv.add_argument(
+        "--idle-unload",
+        "--keep-alive",
+        dest="idle_unload",
+        type=int,
+        default=0,
+        help="Unload model after N idle seconds (0 disables)",
+    )
+    p_srv.add_argument("--config", type=Path, default=argparse.SUPPRESS, help="Path to a mate.toml configuration file")
     p_srv.add_argument("--bits", type=int, default=None, help="Quantize in-place at this bitwidth before serving")
     p_srv.add_argument("--checkpoint", type=Path, default=None, help="Optional pre-quantized MATE .safetensors checkpoint")
     p_srv.add_argument("--max-seq-len", "--ctx", dest="max_seq_len", type=int, default=4096)
@@ -716,6 +1280,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_chat = sub.add_parser("chat", help="Start an interactive terminal chat session")
     p_chat.add_argument("model", help="Hugging Face model ID or local model directory")
+    p_chat.add_argument("--config", type=Path, default=argparse.SUPPRESS, help="Path to a mate.toml configuration file")
     p_chat.add_argument("--bits", type=int, default=None, help="Quantize in-place at this bitwidth before chatting")
     p_chat.add_argument("--checkpoint", type=Path, default=None, help="Optional pre-quantized MATE .safetensors checkpoint")
     p_chat.add_argument("--max-seq-len", "--ctx", dest="max_seq_len", type=int, default=4096)
@@ -775,6 +1340,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> None:
     p = build_parser()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    config_path = _extract_config_arg(raw_argv)
+    config = _load_mate_config(config_path)
+    _apply_config_to_parser(p, config)
     args = p.parse_args(argv)
     args.func(args)
 

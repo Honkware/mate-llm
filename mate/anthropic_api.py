@@ -543,6 +543,47 @@ def _map_stop_reason(
     return "end_turn", None
 
 
+THINKING_SIGNATURE = "mate-think-v1"
+
+
+def format_anthropic_ping_event() -> bytes:
+    """Return an Anthropic SSE ping keepalive frame for long prefills."""
+    return b'event: ping\ndata: {"type": "ping"}\n\n'
+
+
+class ThinkingBudgetEnforcer:
+    """Stateful helper that tracks reasoning tokens against thinking.budget_tokens."""
+
+    def __init__(self, budget_tokens: int | None) -> None:
+        self.budget_tokens: int | None = (
+            None if budget_tokens is None else max(0, int(budget_tokens))
+        )
+        self.tokens_used: int = 0
+        self.chars_used: int = 0
+        self.exceeded: bool = False
+
+    def consume_reasoning(self, text: str, n_tokens: int = 1) -> bool:
+        """Consume reasoning text/tokens and return True once the budget is reached."""
+        if text:
+            self.chars_used += len(text)
+        if n_tokens > 0:
+            self.tokens_used += int(n_tokens)
+        if self.budget_tokens is not None and self.tokens_used >= self.budget_tokens:
+            self.exceeded = True
+        return self.exceeded
+
+    @property
+    def remaining(self) -> int | None:
+        if self.budget_tokens is None:
+            return None
+        return max(0, self.budget_tokens - self.tokens_used)
+
+    def reset(self) -> None:
+        self.tokens_used = 0
+        self.chars_used = 0
+        self.exceeded = False
+
+
 def _events_to_content_blocks(events: list[StreamEvent]) -> tuple[list[dict[str, Any]], bool]:
     blocks: list[dict[str, Any]] = []
     has_tool_use = False
@@ -553,7 +594,13 @@ def _events_to_content_blocks(events: list[StreamEvent]) -> tuple[list[dict[str,
             if blocks and blocks[-1]["type"] == "thinking":
                 blocks[-1]["thinking"] += ev.text
             else:
-                blocks.append({"type": "thinking", "thinking": ev.text})
+                blocks.append(
+                    {
+                        "type": "thinking",
+                        "thinking": ev.text,
+                        "signature": THINKING_SIGNATURE,
+                    }
+                )
         elif isinstance(ev, TextDelta):
             if not ev.text:
                 continue
@@ -581,11 +628,75 @@ def _make_anthropic_call_id(index: int) -> str:
     return f"toolu_{uuid.uuid4().hex[:24]}"
 
 
+def format_anthropic_message_response(
+    *,
+    model: str,
+    content_blocks: list[dict[str, Any]],
+    stop_reason: str | None,
+    stop_sequence: str | None = None,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    cache_read_input_tokens: int = 0,
+    cache_creation_input_tokens: int = 0,
+    message_id: str | None = None,
+) -> dict[str, Any]:
+    """Build a spec-compliant Anthropic /v1/messages response payload."""
+    return {
+        "id": message_id or f"msg_{uuid.uuid4().hex[:24]}",
+        "type": "message",
+        "role": "assistant",
+        "content": content_blocks,
+        "model": model,
+        "stop_reason": stop_reason,
+        "stop_sequence": stop_sequence,
+        "usage": {
+            "input_tokens": int(input_tokens),
+            "output_tokens": int(output_tokens),
+            "cache_read_input_tokens": int(cache_read_input_tokens),
+            "cache_creation_input_tokens": int(cache_creation_input_tokens),
+        },
+    }
+
+
+def format_anthropic_message_start(
+    *,
+    model: str,
+    input_tokens: int = 0,
+    cache_read_input_tokens: int = 0,
+    cache_creation_input_tokens: int = 0,
+    message_id: str | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Build the Anthropic SSE message_start event pair."""
+    return (
+        "message_start",
+        {
+            "type": "message_start",
+            "message": {
+                "id": message_id or f"msg_{uuid.uuid4().hex[:24]}",
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "model": model,
+                "stop_reason": None,
+                "stop_sequence": None,
+                "usage": {
+                    "input_tokens": int(input_tokens),
+                    "output_tokens": 0,
+                    "cache_read_input_tokens": int(cache_read_input_tokens),
+                    "cache_creation_input_tokens": int(cache_creation_input_tokens),
+                },
+            },
+        },
+    )
+
+
 def handle_anthropic_messages(
     engine: Any,
     body: dict[str, Any],
     *,
     default_tenant_id: str = "",
+    cache_read_input_tokens: int = 0,
+    cache_creation_input_tokens: int = 0,
 ) -> dict[str, Any]:
     """Execute a non-streaming POST /v1/messages request against MateEngine."""
     req = translate_anthropic_request(
@@ -623,19 +734,26 @@ def handle_anthropic_messages(
         has_tool_use=has_tool_use,
         stop_sequence=res.get("stop_sequence"),
     )
-    return {
-        "id": f"msg_{uuid.uuid4().hex[:24]}",
-        "type": "message",
-        "role": "assistant",
-        "content": content_blocks,
-        "model": req.model,
-        "stop_reason": stop_reason,
-        "stop_sequence": stop_seq,
-        "usage": {
-            "input_tokens": int(res.get("prompt_tokens", 0)),
-            "output_tokens": int(res.get("completion_tokens", 0)),
-        },
-    }
+    eff_cache_read = int(
+        cache_read_input_tokens
+        if cache_read_input_tokens
+        else res.get("cache_read_input_tokens", res.get("cached_tokens", 0)) or 0
+    )
+    eff_cache_create = int(
+        cache_creation_input_tokens
+        if cache_creation_input_tokens
+        else res.get("cache_creation_input_tokens", 0) or 0
+    )
+    return format_anthropic_message_response(
+        model=req.model,
+        content_blocks=content_blocks,
+        stop_reason=stop_reason,
+        stop_sequence=stop_seq,
+        input_tokens=int(res.get("prompt_tokens", 0)),
+        output_tokens=int(res.get("completion_tokens", 0)),
+        cache_read_input_tokens=eff_cache_read,
+        cache_creation_input_tokens=eff_cache_create,
+    )
 
 
 def stream_anthropic_messages(
@@ -643,6 +761,8 @@ def stream_anthropic_messages(
     body: dict[str, Any],
     *,
     default_tenant_id: str = "",
+    cache_read_input_tokens: int = 0,
+    cache_creation_input_tokens: int = 0,
 ) -> Iterator[tuple[str, dict[str, Any]]]:
     """Stream Anthropic SSE (event_name, payload_dict) pairs from MateEngine."""
     req = translate_anthropic_request(
@@ -654,25 +774,11 @@ def stream_anthropic_messages(
     prompt = _render_prompt(engine, req)
     input_tokens = _count_prompt_tokens(engine, prompt)
 
-    msg_id = f"msg_{uuid.uuid4().hex[:24]}"
-    yield (
-        "message_start",
-        {
-            "type": "message_start",
-            "message": {
-                "id": msg_id,
-                "type": "message",
-                "role": "assistant",
-                "content": [],
-                "model": req.model,
-                "stop_reason": None,
-                "stop_sequence": None,
-                "usage": {
-                    "input_tokens": input_tokens,
-                    "output_tokens": 0,
-                },
-            },
-        },
+    yield format_anthropic_message_start(
+        model=req.model,
+        input_tokens=input_tokens,
+        cache_read_input_tokens=cache_read_input_tokens,
+        cache_creation_input_tokens=cache_creation_input_tokens,
     )
 
     parser = StreamParser(
@@ -682,6 +788,7 @@ def stream_anthropic_messages(
         start_in_thinking=prompt.rstrip().endswith("<think>"),
         call_id_factory=_make_anthropic_call_id,
     )
+    budget_enforcer = ThinkingBudgetEnforcer(req.thinking_budget_tokens)
 
     open_block_type: str | None = None
     open_block_index = -1
@@ -696,8 +803,25 @@ def stream_anthropic_messages(
         if open_block_type is None:
             return []
         idx = open_block_index
+        prev_type = open_block_type
         open_block_type = None
-        return [("content_block_stop", {"type": "content_block_stop", "index": idx})]
+        closed: list[tuple[str, dict[str, Any]]] = []
+        if prev_type == "thinking":
+            closed.append(
+                (
+                    "content_block_delta",
+                    {
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": {
+                            "type": "signature_delta",
+                            "signature": THINKING_SIGNATURE,
+                        },
+                    },
+                )
+            )
+        closed.append(("content_block_stop", {"type": "content_block_stop", "index": idx}))
+        return closed
 
     def _emit_parser_events(
         parsed_events: list[StreamEvent],
@@ -706,7 +830,7 @@ def stream_anthropic_messages(
         out: list[tuple[str, dict[str, Any]]] = []
         for ev in parsed_events:
             if isinstance(ev, ThinkDelta):
-                if not ev.text:
+                if not ev.text or budget_enforcer.exceeded:
                     continue
                 if open_block_type != "thinking":
                     out.extend(_close_open_block())
@@ -733,6 +857,8 @@ def stream_anthropic_messages(
                         },
                     )
                 )
+                if budget_enforcer.consume_reasoning(ev.text, n_tokens=1):
+                    out.extend(_close_open_block())
             elif isinstance(ev, TextDelta):
                 if not ev.text:
                     continue

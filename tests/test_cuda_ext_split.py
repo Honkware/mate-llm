@@ -11,8 +11,9 @@ from mate.cuda_ext import _build
 
 
 def test_core_frontier_source_lists_and_syntax() -> None:
-    assert len(_build._CORE_SOURCE_FILES) == 6
-    assert len(_build._FRONTIER_SOURCE_FILES) == 10
+    assert len(_build._CORE_SOURCE_FILES) == 7
+    assert len(_build._FRONTIER_SOURCE_FILES) == 9
+    assert "mate_spec_gpu.cu" in _build._CORE_SOURCE_FILES
     assert "mate_frontier_module.cu" in _build._FRONTIER_SOURCE_FILES
     assert "mate_frontier_module.cu" in _build._CUDA_SOURCE_FILES
     assert set(_build._CORE_SOURCE_FILES).isdisjoint(set(_build._FRONTIER_SOURCE_FILES))

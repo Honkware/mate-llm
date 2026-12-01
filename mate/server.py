@@ -4,12 +4,15 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
+import gc
 import hashlib
 import heapq
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import inspect
 import json
 import math
+import os
 from pathlib import Path
 import queue
 import sys
@@ -23,6 +26,7 @@ import numpy as np
 import torch
 
 from . import _bridge
+from . import _sampling as _sampling_mod
 from ._hf_utils import (
     _cache_kwarg_name,
     _extract_past_kv,
@@ -68,6 +72,10 @@ class StreamChunk:
     tok_per_sec: float = 0.0
     kv_compression_ratio: float = 0.0
     stop_sequence: str | None = None
+    cached_tokens: int = 0
+    prompt_ms: float = 0.0
+    predicted_ms: float = 0.0
+    reasoning_tokens: int = 0
 
 
 def compute_kv_provenance_hash(
@@ -1408,6 +1416,258 @@ def apply_dry_repetition_penalty(
     return out
 
 
+def _build_timings(
+    *,
+    cache_n: int,
+    prompt_n: int,
+    prompt_ms: float,
+    predicted_n: int,
+    predicted_ms: float,
+    tok_per_sec: float = 0.0,
+) -> dict[str, Any]:
+    """Build a llama-server compatible timings telemetry payload."""
+    c_n = max(0, int(cache_n))
+    p_n = max(0, int(prompt_n) - c_n)
+    p_ms = max(0.0, float(prompt_ms))
+    d_n = max(0, int(predicted_n))
+    d_ms = max(0.0, float(predicted_ms))
+    prompt_per_sec = (p_n / (p_ms / 1000.0)) if (p_ms > 0.0 and p_n > 0) else 0.0
+    if d_ms > 0.0 and d_n > 0:
+        predicted_per_sec = d_n / (d_ms / 1000.0)
+    else:
+        predicted_per_sec = float(tok_per_sec or 0.0)
+    return {
+        "cache_n": c_n,
+        "prompt_n": p_n,
+        "prompt_ms": round(p_ms, 3),
+        "prompt_per_second": round(prompt_per_sec, 3),
+        "predicted_n": d_n,
+        "predicted_ms": round(d_ms, 3),
+        "predicted_per_second": round(predicted_per_sec, 3),
+    }
+
+
+def _encode_tokens_safe(
+    tokenizer: Any,
+    text: str,
+    *,
+    add_special_tokens: bool = False,
+) -> list[int]:
+    if not text or tokenizer is None:
+        return []
+    encode_fn = getattr(tokenizer, "encode", None)
+    if callable(encode_fn):
+        try:
+            res = encode_fn(text, add_special_tokens=add_special_tokens)
+            return [int(t) for t in res]
+        except TypeError:
+            try:
+                res = encode_fn(text)
+                return [int(t) for t in res]
+            except Exception:
+                pass
+        except Exception:
+            pass
+    if callable(tokenizer):
+        try:
+            out = tokenizer(text, return_tensors="pt")
+            ids = out["input_ids"]
+            if hasattr(ids, "detach"):
+                ids = ids.detach().cpu().tolist()
+            if isinstance(ids, list) and ids and isinstance(ids[0], list):
+                return [int(t) for t in ids[0]]
+            return [int(t) for t in ids]
+        except Exception:
+            pass
+    return []
+
+
+def _decode_tokens_safe(
+    tokenizer: Any,
+    token_ids: Sequence[int],
+    *,
+    skip_special_tokens: bool = True,
+) -> str:
+    if not token_ids or tokenizer is None:
+        return ""
+    ids = [int(t) for t in token_ids]
+    decode_fn = getattr(tokenizer, "decode", None)
+    if callable(decode_fn):
+        try:
+            return str(decode_fn(ids, skip_special_tokens=skip_special_tokens))
+        except TypeError:
+            return str(decode_fn(ids))
+    return ""
+
+
+def _infer_vocab_size(engine: Any) -> int:
+    tok = getattr(engine, "tokenizer", None)
+    if tok is not None:
+        vs = getattr(tok, "vocab_size", None)
+        if isinstance(vs, int) and vs > 0:
+            return int(vs)
+        try:
+            n = len(tok)
+            if isinstance(n, int) and n > 0:
+                return int(n)
+        except Exception:
+            pass
+    model = getattr(engine, "model", None)
+    if model is not None:
+        cfg = getattr(model, "config", None) or getattr(model, "cfg", None)
+        if cfg is not None:
+            for attr in ("vocab_size",):
+                v = getattr(cfg, attr, None)
+                if isinstance(v, int) and v > 0:
+                    return int(v)
+            text_cfg = getattr(cfg, "text_config", None)
+            if text_cfg is not None:
+                v = getattr(text_cfg, "vocab_size", None)
+                if isinstance(v, int) and v > 0:
+                    return int(v)
+    return 0
+
+
+def _build_fsm_from_response_format(
+    response_format: dict[str, Any] | None,
+    tokenizer: Any,
+) -> Any:
+    if not isinstance(response_format, dict):
+        return None
+    rf_type = response_format.get("type")
+    if rf_type in (None, "text"):
+        return None
+    try:
+        from .json_fsm import build_response_format_fsm
+    except ImportError:
+        return None
+    return build_response_format_fsm(response_format, tokenizer)
+
+
+def _make_loop_detector(loop_detect: bool) -> Any:
+    if not loop_detect:
+        return None
+    cls = getattr(_sampling_mod, "OnlineLoopDetector", None)
+    if cls is None:
+        return None
+    try:
+        return cls()
+    except Exception:
+        return None
+
+
+def _loop_detector_triggered(detector: Any, token_id: int) -> bool:
+    if detector is None:
+        return False
+    for method_name in ("update", "feed", "observe", "step", "check"):
+        fn = getattr(detector, method_name, None)
+        if callable(fn):
+            res = fn(int(token_id))
+            if isinstance(res, bool):
+                return res
+            if res:
+                return True
+            if getattr(detector, "is_looping", False) or getattr(detector, "triggered", False):
+                return True
+            return False
+    if callable(detector):
+        return bool(detector(int(token_id)))
+    return False
+
+
+def _reset_loop_detector(detector: Any) -> Any:
+    if detector is not None and callable(getattr(detector, "reset", None)):
+        detector.reset()
+        return detector
+    return _make_loop_detector(True)
+
+
+def _encode_think_close_tokens(tokenizer: Any) -> list[int]:
+    ids = _encode_tokens_safe(tokenizer, "</think>\n", add_special_tokens=False)
+    if not ids:
+        ids = _encode_tokens_safe(tokenizer, "</think>", add_special_tokens=False)
+    return ids
+
+
+def _call_sample_next_token(
+    logits_1d: torch.Tensor,
+    temperature: float,
+    top_p: float,
+    *,
+    min_p: float = 0.0,
+    top_k: int = 0,
+    seed: int | None = None,
+    rng: torch.Generator | None = None,
+    repetition_penalty: float = 1.0,
+    presence_penalty: float = 0.0,
+    frequency_penalty: float = 0.0,
+    token_history: Sequence[int] | None = None,
+) -> int:
+    param_names, has_var_kw = _get_callable_signature_info(_sample_next_token)
+    l_use = logits_1d
+
+    # Apply fallback repetition/presence/frequency penalties only when _sample_next_token
+    # does not handle them natively.
+    handles_rep = has_var_kw or "repetition_penalty" in param_names
+    handles_pres = has_var_kw or "presence_penalty" in param_names
+    handles_freq = has_var_kw or "frequency_penalty" in param_names
+    handles_topk = has_var_kw or "top_k" in param_names
+
+    if token_history and (
+        (repetition_penalty != 1.0 and not handles_rep)
+        or (presence_penalty != 0.0 and not handles_pres)
+        or (frequency_penalty != 0.0 and not handles_freq)
+    ):
+        l_use = l_use.clone().to(dtype=torch.float32)
+        vocab = int(l_use.shape[-1])
+        counts: dict[int, int] = {}
+        for tid in token_history:
+            itid = int(tid)
+            if 0 <= itid < vocab:
+                counts[itid] = counts.get(itid, 0) + 1
+        for tid, cnt in counts.items():
+            val = float(l_use[tid].item())
+            if repetition_penalty != 1.0 and not handles_rep:
+                val = val / repetition_penalty if val > 0.0 else val * repetition_penalty
+            if presence_penalty != 0.0 and not handles_pres:
+                val -= presence_penalty
+            if frequency_penalty != 0.0 and not handles_freq:
+                val -= frequency_penalty * cnt
+            l_use[tid] = val
+
+    if top_k > 0 and temperature > 0.0 and not handles_topk:
+        vocab = int(l_use.shape[-1])
+        k = min(int(top_k), vocab)
+        if 0 < k < vocab:
+            l_use = l_use.clone()
+            topk_vals, _ = torch.topk(l_use, k)
+            thresh = topk_vals[-1]
+            l_use = torch.where(l_use < thresh, torch.full_like(l_use, float("-inf")), l_use)
+
+    kw: dict[str, Any] = {}
+    if has_var_kw or "min_p" in param_names:
+        kw["min_p"] = float(min_p)
+    if has_var_kw or "top_k" in param_names:
+        kw["top_k"] = int(top_k)
+    if seed is not None and (has_var_kw or "seed" in param_names):
+        kw["seed"] = int(seed)
+    if rng is not None and (has_var_kw or "rng" in param_names):
+        kw["rng"] = rng
+    if has_var_kw or "repetition_penalty" in param_names:
+        kw["repetition_penalty"] = float(repetition_penalty)
+    if has_var_kw or "presence_penalty" in param_names:
+        kw["presence_penalty"] = float(presence_penalty)
+    if has_var_kw or "frequency_penalty" in param_names:
+        kw["frequency_penalty"] = float(frequency_penalty)
+    if token_history is not None:
+        for hist_kw in ("generated_ids", "recent_tokens", "past_tokens", "token_ids"):
+            if hist_kw in param_names:
+                kw[hist_kw] = token_history
+                break
+
+    return _sample_next_token(l_use, temperature, top_p, **kw)
+
+
 def _apply_slot_logit_processors(slot: _ActiveSlot, logits_1d: torch.Tensor) -> torch.Tensor:
     """Apply composable logit processors in strict order: overthinking -> DRY -> FSM."""
     l_use = logits_1d
@@ -1441,6 +1701,7 @@ class _ActiveSlot:
     eos_id: Any
     holdback: int
     matched_prefix_tokens: int = 0
+    cached_tokens: int = 0
     pinned_leaf: _RadixNode | None = None
     kv_cache: Any = None
     past_kv: Any = None
@@ -1454,6 +1715,7 @@ class _ActiveSlot:
     last_token_id: int = 0
     pos: int = 0
     t0: float = 0.0
+    t_prefill_done: float = 0.0
     kv_ratio: float = 1.0
     slot_id: int = -1
     prefill_offset: int = 0
@@ -1468,6 +1730,19 @@ class _ActiveSlot:
     dry_config: DRYPenaltyConfig | None = None
     dry_breaker_ids: frozenset[int] = frozenset()
     overthinking_logit_bias: dict[int, float] | None = None
+    min_p: float = 0.0
+    top_k: int = 0
+    seed: int | None = None
+    rng: torch.Generator | None = None
+    repetition_penalty: float = 1.0
+    presence_penalty: float = 0.0
+    frequency_penalty: float = 0.0
+    loop_detect: bool = True
+    loop_detector: Any = None
+    in_thinking: bool = False
+    think_loop_escaped: bool = False
+    think_tail: str = ""
+    injected_token_queue: deque[int] = field(default_factory=deque)
 
 
 class ContinuousBatchScheduler:
@@ -1568,6 +1843,14 @@ class ContinuousBatchScheduler:
         fsm: Any = None,
         dry_config: DRYPenaltyConfig | None = None,
         overthinking_logit_bias: dict[int, float] | None = None,
+        min_p: float = 0.0,
+        top_k: int = 0,
+        seed: int | None = None,
+        repetition_penalty: float = 1.0,
+        presence_penalty: float = 0.0,
+        frequency_penalty: float = 0.0,
+        loop_detect: bool = True,
+        starts_in_thinking: bool = False,
     ) -> ScheduledRequest:
         rid = req_id or f"req-{uuid.uuid4().hex[:16]}"
         sid = session_id or rid
@@ -1602,6 +1885,10 @@ class ContinuousBatchScheduler:
             if (dry_config is not None and float(dry_config.multiplier) > 0.0)
             else frozenset()
         )
+        rng: torch.Generator | None = None
+        if seed is not None:
+            rng = torch.Generator(device="cpu")
+            rng.manual_seed(int(seed))
 
         slot = _ActiveSlot(
             req_id=rid,
@@ -1621,6 +1908,16 @@ class ContinuousBatchScheduler:
             dry_config=dry_config,
             dry_breaker_ids=dry_breakers,
             overthinking_logit_bias=overthinking_logit_bias,
+            min_p=float(min_p),
+            top_k=int(top_k),
+            seed=int(seed) if seed is not None else None,
+            rng=rng,
+            repetition_penalty=float(repetition_penalty),
+            presence_penalty=float(presence_penalty),
+            frequency_penalty=float(frequency_penalty),
+            loop_detect=bool(loop_detect),
+            loop_detector=_make_loop_detector(bool(loop_detect)),
+            in_thinking=bool(starts_in_thinking),
         )
         self._on_slot_submitted(slot)
 
@@ -1641,11 +1938,39 @@ class ContinuousBatchScheduler:
             slot.finish_reason = "stop"
             return True
 
+        escaped_now = False
+        if slot.loop_detector is not None and _loop_detector_triggered(slot.loop_detector, next_id):
+            if slot.in_thinking and not slot.think_loop_escaped:
+                slot.think_loop_escaped = True
+                slot.in_thinking = False
+                slot.loop_detector = _reset_loop_detector(slot.loop_detector)
+                close_ids = _encode_think_close_tokens(self.tokenizer)
+                if close_ids:
+                    next_id = int(close_ids[0])
+                    for cid in close_ids[1:]:
+                        slot.injected_token_queue.append(int(cid))
+                    escaped_now = True
+                else:
+                    slot.pending_text += "</think>\n"
+                    escaped_now = True
+            else:
+                slot.generated_ids.append(next_id)
+                slot.last_token_id = next_id
+                slot.finish_reason = "repetition"
+                return True
+
         slot.generated_ids.append(next_id)
         slot.last_token_id = next_id
         piece = slot.detok.step(next_id)
         if piece:
             slot.pending_text += piece
+            if not escaped_now:
+                think_buf = slot.think_tail + piece
+                if "<think>" in think_buf:
+                    slot.in_thinking = True
+                if "</think>" in think_buf:
+                    slot.in_thinking = False
+                slot.think_tail = think_buf[-16:]
 
         if slot.stop_seqs:
             hit_pairs = [
@@ -1697,7 +2022,12 @@ class ContinuousBatchScheduler:
                     if slot.pending_text:
                         slot.handle._put(StreamChunk(text=slot.pending_text))
 
-                elapsed = max(1e-9, time.perf_counter() - slot.t0)
+                t_end = time.perf_counter()
+                elapsed = max(1e-9, t_end - slot.t0)
+                t_pf = slot.t_prefill_done if slot.t_prefill_done >= slot.t0 else t_end
+                prompt_ms = max(0.0, (t_pf - slot.t0) * 1000.0)
+                predicted_ms = max(0.0, (t_end - t_pf) * 1000.0)
+                cached_tokens = max(int(slot.cached_tokens), int(slot.matched_prefix_tokens))
                 n_comp = len(slot.generated_ids)
                 if slot.kv_cache is not None and hasattr(slot.kv_cache, "memory_stats"):
                     try:
@@ -1715,6 +2045,9 @@ class ContinuousBatchScheduler:
                         tok_per_sec=n_comp / elapsed,
                         kv_compression_ratio=slot.kv_ratio,
                         stop_sequence=slot.matched_stop_seq,
+                        cached_tokens=cached_tokens,
+                        prompt_ms=prompt_ms,
+                        predicted_ms=predicted_ms,
                     )
                 )
 
@@ -1788,6 +2121,7 @@ class ContinuousBatchScheduler:
                         cand.prompt_ids, cand.provenance, pin=True, record_stats=True
                     )
                     cand.matched_prefix_tokens = pinned.matched_tokens
+                    cand.cached_tokens = pinned.matched_tokens
                     cand.pinned_leaf = pinned.leaf
                     cand.t0 = time.perf_counter()
                     self._active.append(cand)
@@ -1798,8 +2132,22 @@ class ContinuousBatchScheduler:
                 self._waiting.appendleft(cand)
 
     def _sample_for_slot(self, slot: _ActiveSlot, logits_1d: torch.Tensor) -> int:
+        if slot.injected_token_queue:
+            return int(slot.injected_token_queue.popleft())
         l_use = _apply_slot_logit_processors(slot, logits_1d)
-        return _sample_next_token(l_use, slot.temperature, slot.top_p)
+        return _call_sample_next_token(
+            l_use,
+            slot.temperature,
+            slot.top_p,
+            min_p=slot.min_p,
+            top_k=slot.top_k,
+            seed=slot.seed,
+            rng=slot.rng,
+            repetition_penalty=slot.repetition_penalty,
+            presence_penalty=slot.presence_penalty,
+            frequency_penalty=slot.frequency_penalty,
+            token_history=slot.generated_ids,
+        )
 
     def _prefill_slot(self, slot: _ActiveSlot) -> bool:
         """Prefill one newly admitted slot and sample its first token. Returns True if finished."""
@@ -1809,13 +2157,18 @@ class ContinuousBatchScheduler:
         if self.backend is not None:
             logits: torch.Tensor | None = None
             if _supports_gdn_prefix_cache(self.backend):
-                logits, _ = _try_prefill_with_gdn_prefix_cache(
+                logits, gdn_matched = _try_prefill_with_gdn_prefix_cache(
                     self.backend,
                     self.prefix_cache,
                     slot.prompt_ids,
                     input_ids,
                     slot.provenance,
                 )
+                if gdn_matched > 0:
+                    slot.cached_tokens = max(int(slot.cached_tokens), int(gdn_matched))
+                    slot.matched_prefix_tokens = max(
+                        int(slot.matched_prefix_tokens), int(gdn_matched)
+                    )
             if logits is None:
                 _backend_reset(self.backend)
                 with torch.no_grad():
@@ -1828,6 +2181,7 @@ class ContinuousBatchScheduler:
                     slot.provenance,
                     slot.session_id,
                 )
+            slot.t_prefill_done = time.perf_counter()
             slot.pos = len(slot.prompt_ids)
             slot.kv_ratio = _backend_kv_ratio(self.backend)
             slot.prefilled = True
@@ -1838,6 +2192,7 @@ class ContinuousBatchScheduler:
             with torch.no_grad():
                 logits_b = self._batch_step_fn([slot], input_ids)
             logits = _extract_logits_1d(logits_b)
+            slot.t_prefill_done = time.perf_counter()
             slot.pos = len(slot.prompt_ids)
             slot.prefilled = True
             next_id = self._sample_for_slot(slot, logits)
@@ -1850,6 +2205,7 @@ class ContinuousBatchScheduler:
             out = _forward_step(self.model, input_ids, kv_cache)
         if not hasattr(out, "logits"):
             raise RuntimeError("model forward did not return logits")
+        slot.t_prefill_done = time.perf_counter()
         slot.past_kv = kv_cache if kv_cache is not None else _extract_past_kv(out)
         slot.pos = len(slot.prompt_ids)
         slot.prefilled = True
@@ -4217,6 +4573,7 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
                         cand.prompt_ids, cand.provenance, pin=True, record_stats=True
                     )
                     cand.matched_prefix_tokens = pinned.matched_tokens
+                    cand.cached_tokens = pinned.matched_tokens
                     cand.pinned_leaf = pinned.leaf
                     cand.t0 = time.perf_counter()
                     cand.slot_id = self._alloc_slot_id()
@@ -4257,8 +4614,22 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
             slot.slot_id = -1
 
     def _sample_with_fsm(self, slot: _ActiveSlot, logits_1d: torch.Tensor) -> int:
+        if slot.injected_token_queue:
+            return int(slot.injected_token_queue.popleft())
         l_use = _apply_slot_logit_processors(slot, logits_1d)
-        return _sample_next_token(l_use, slot.temperature, slot.top_p)
+        return _call_sample_next_token(
+            l_use,
+            slot.temperature,
+            slot.top_p,
+            min_p=slot.min_p,
+            top_k=slot.top_k,
+            seed=slot.seed,
+            rng=slot.rng,
+            repetition_penalty=slot.repetition_penalty,
+            presence_penalty=slot.presence_penalty,
+            frequency_penalty=slot.frequency_penalty,
+            token_history=slot.generated_ids,
+        )
 
     def _build_fsm_masks_for_slot(
         self,
@@ -4792,6 +5163,7 @@ class ForeSparkBatchScheduler(ContinuousBatchScheduler):
                             slot.pos = slot.prefill_offset
                             if slot.prefill_offset >= len(slot.prompt_ids):
                                 slot.prefilled = True
+                                slot.t_prefill_done = time.perf_counter()
                                 if self.backend is not None:
                                     slot.kv_ratio = _backend_kv_ratio(self.backend)
                                 emit_step_indices.append(i)
@@ -5034,52 +5406,72 @@ class MateEngine:
             use_isoquant_kv and kv_backend == "e8" and enable_fast_e8_attention(model)
         )
         self._spec_lock = threading.Lock()
+        self._swap_lock = threading.RLock()
+        self._unloaded: bool = False
+        self._last_activity: float = time.monotonic()
         self._created = int(time.time())
+        self._backend_arg = backend
+        self._max_batch_size = int(max_batch_size)
+        self._prefix_cache_pages = int(prefix_cache_pages)
+        self._chunk_size = int(chunk_size)
+        self._prefix_reserve_ratio = float(prefix_reserve_ratio)
+        self._prefill_chunk_size = int(prefill_chunk_size)
+        self._max_tokens_per_step = int(max_tokens_per_step)
+        self._enable_forespark_speculation = enable_forespark_speculation
+        self._load_kwargs: dict[str, Any] = {}
+        self.telemetry = telemetry or BatchTelemetry()
+        self.memory_watchdog = memory_watchdog or MemoryPressureWatchdog()
+        self.pdscope = PDScopeController()
+        self._init_runtime_components(backend=backend)
 
+    def _init_runtime_components(self, *, backend: EngineStepBackend | str | None = None) -> None:
+        self._zero_copy_e8 = bool(
+            self.use_isoquant_kv
+            and self.kv_backend == "e8"
+            and self.model is not None
+            and enable_fast_e8_attention(self.model)
+        )
         self.step_backend = create_step_backend(
-            model,
+            self.model,
             backend=backend,
-            tokenizer=tokenizer,
-            max_seq_len=max_seq_len,
-            kv_backend=("fp16" if not use_isoquant_kv else kv_backend),
-            e8_rate=e8_rate,
-            draft_model=draft_model,
-            draft_bits=draft_bits,
+            tokenizer=self.tokenizer,
+            max_seq_len=self.max_seq_len,
+            kv_backend=("fp16" if not self.use_isoquant_kv else self.kv_backend),
+            e8_rate=self.e8_rate,
+            draft_model=self.draft_model,
+            draft_bits=self.draft_bits,
         )
         eff_frontier_replay = bool(
             self.enable_frontier_replay or _supports_gdn_prefix_cache(self.step_backend)
         )
         self.enable_frontier_replay = eff_frontier_replay
         self.prefix_cache = RadixPrefixCache(
-            capacity_pages=prefix_cache_pages,
-            chunk_size=chunk_size,
+            capacity_pages=self._prefix_cache_pages,
+            chunk_size=self._chunk_size,
             eviction_policy="rr_evict",
             enable_frontier_replay=eff_frontier_replay,
             max_ssm_checkpoint_bytes=int(1.5 * 1024**3),
             max_ssm_checkpoints=8,
         )
         self.basin = BasinAdmissionController(
-            total_kv_pages=prefix_cache_pages,
-            prefix_reserve_ratio=prefix_reserve_ratio,
-            max_active_sessions=max_batch_size,
-            chunk_size=chunk_size,
+            total_kv_pages=self._prefix_cache_pages,
+            prefix_reserve_ratio=self._prefix_reserve_ratio,
+            max_active_sessions=self._max_batch_size,
+            chunk_size=self._chunk_size,
         )
-        self.telemetry = telemetry or BatchTelemetry()
-        self.memory_watchdog = memory_watchdog or MemoryPressureWatchdog()
-        self.pdscope = PDScopeController()
         eff_spec = (
-            bool(enable_forespark_speculation)
-            if enable_forespark_speculation is not None
-            else (speculative is not None)
+            bool(self._enable_forespark_speculation)
+            if self._enable_forespark_speculation is not None
+            else (self.speculative is not None)
         )
         self.scheduler = ForeSparkBatchScheduler(
-            model=model,
-            tokenizer=tokenizer,
+            model=self.model,
+            tokenizer=self.tokenizer,
             backend=self.step_backend,
             make_kv_cache=self._make_kv_cache,
-            max_batch_size=max_batch_size,
-            prefill_chunk_size=prefill_chunk_size,
-            max_tokens_per_step=max_tokens_per_step,
+            max_batch_size=self._max_batch_size,
+            prefill_chunk_size=self._prefill_chunk_size,
+            max_tokens_per_step=self._max_tokens_per_step,
             enable_speculation=eff_spec,
             batch_spec_threshold=self.batch_spec_threshold,
             batch_spec_min=self.batch_spec_min,
@@ -5091,6 +5483,102 @@ class MateEngine:
             auto_start=True,
             s2_moe_controller=self.s2_moe_controller,
         )
+
+    def ensure_loaded(self) -> None:
+        """Transparently reload the model if it was previously unloaded (e.g., on idle timeout)."""
+        with self._swap_lock:
+            self._last_activity = time.monotonic()
+            if self._unloaded:
+                self.reload(self.model_name)
+
+    def unload(self) -> dict[str, Any]:
+        """Thread-safely unload the active model, runner, and KV caches to reclaim GPU/CPU memory."""
+        with self._swap_lock:
+            if self._unloaded:
+                return {"status": "already_unloaded", "model": self.model_name}
+            sched = getattr(self, "scheduler", None)
+            if sched is not None:
+                try:
+                    sched.stop()
+                except Exception:
+                    pass
+                sched.model = None
+                sched.backend = None
+            self.model = None
+            self.step_backend = None
+            if hasattr(self, "_spec_decoder"):
+                self._spec_decoder = None
+            if hasattr(self, "_step_spec_router"):
+                self._step_spec_router = None
+            self.prefix_cache = RadixPrefixCache(
+                capacity_pages=self._prefix_cache_pages,
+                chunk_size=self._chunk_size,
+                eviction_policy="rr_evict",
+                enable_frontier_replay=self.enable_frontier_replay,
+                max_ssm_checkpoint_bytes=int(1.5 * 1024**3),
+                max_ssm_checkpoints=8,
+            )
+            gc.collect()
+            if torch.cuda.is_available():
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+            self._unloaded = True
+            return {"status": "unloaded", "model": self.model_name}
+
+    def reload(
+        self,
+        model_id: str | None = None,
+        *,
+        quantize_bits: int | None = None,
+        checkpoint: str | None = None,
+        device: str | None = None,
+        dtype: str | None = None,
+        offline: bool | None = None,
+        include_mtp: bool | None = None,
+        model: Any = None,
+        tokenizer: Any = None,
+        backend: EngineStepBackend | str | None = None,
+        loader: Callable[..., tuple[Any, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Thread-safely unload any current model and load/attach a new model into this engine."""
+        with self._swap_lock:
+            if not self._unloaded:
+                self.unload()
+            target_id = str(model_id or self.model_name)
+            if model is not None or tokenizer is not None:
+                new_model = model
+                new_tokenizer = tokenizer if tokenizer is not None else self.tokenizer
+            else:
+                load_kw = dict(self._load_kwargs)
+                if quantize_bits is not None:
+                    load_kw["quantize_bits"] = quantize_bits
+                if checkpoint is not None:
+                    load_kw["checkpoint"] = checkpoint
+                if device is not None:
+                    load_kw["device"] = device
+                if dtype is not None:
+                    load_kw["dtype"] = dtype
+                if offline is not None:
+                    load_kw["offline"] = offline
+                if include_mtp is not None:
+                    load_kw["include_mtp"] = include_mtp
+                elif "include_mtp" not in load_kw:
+                    load_kw["include_mtp"] = self.speculative not in ("off", "none", False)
+                load_fn = loader or _load_model_and_tokenizer
+                new_model, new_tokenizer = load_fn(target_id, **load_kw)
+                self._load_kwargs = load_kw
+
+            self.model = new_model
+            self.tokenizer = new_tokenizer
+            self.model_name = target_id
+            self._created = int(time.time())
+            eff_backend = backend if backend is not None else self._backend_arg
+            self._init_runtime_components(backend=eff_backend)
+            self._unloaded = False
+            self._last_activity = time.monotonic()
+            return {"status": "loaded", "model": self.model_name}
 
     def _make_kv_cache(self) -> IsoQuantHFCache | None:
         if not self.use_isoquant_kv:
@@ -5320,7 +5808,34 @@ class MateEngine:
         fsm: Any = None,
         dry_config: DRYPenaltyConfig | None = None,
         overthinking_logit_bias: dict[int, float] | None = None,
+        min_p: float = 0.0,
+        top_k: int = 0,
+        seed: int | None = None,
+        repetition_penalty: float = 1.0,
+        presence_penalty: float = 0.0,
+        frequency_penalty: float = 0.0,
+        dry_multiplier: float = 0.0,
+        dry_base: float = 1.75,
+        dry_allowed_length: int = 2,
+        dry_sequence_breakers: Sequence[str] | None = None,
+        loop_detect: bool = True,
+        response_format: dict[str, Any] | None = None,
     ) -> Iterator[StreamChunk]:
+        self.ensure_loaded()
+        if dry_config is None and float(dry_multiplier) > 0.0:
+            dry_config = DRYPenaltyConfig(
+                multiplier=float(dry_multiplier),
+                base=float(dry_base),
+                allowed_length=int(dry_allowed_length),
+                sequence_breakers=(
+                    tuple(dry_sequence_breakers)
+                    if dry_sequence_breakers is not None
+                    else DRYPenaltyConfig().sequence_breakers
+                ),
+            )
+        if fsm is None and response_format is not None:
+            fsm = _build_fsm_from_response_format(response_format, self.tokenizer)
+
         if isinstance(stop, str):
             stop_seqs = [stop] if stop else []
         elif stop:
@@ -5888,6 +6403,8 @@ class MateEngine:
             )
             return
 
+        starts_in_thinking = prompt.rstrip().endswith("<think>")
+
         if self.enable_continuous_batching:
             prompt_list = [int(t) for t in input_ids[0].detach().cpu().tolist()]
             prov = self._make_provenance(tenant_id=tenant_id, adapter_id=adapter_id)
@@ -5902,6 +6419,14 @@ class MateEngine:
                 fsm=fsm,
                 dry_config=dry_config,
                 overthinking_logit_bias=overthinking_logit_bias,
+                min_p=min_p,
+                top_k=top_k,
+                seed=seed,
+                repetition_penalty=repetition_penalty,
+                presence_penalty=presence_penalty,
+                frequency_penalty=frequency_penalty,
+                loop_detect=loop_detect,
+                starts_in_thinking=starts_in_thinking,
             )
             completed = False
             cancelled = False
@@ -5945,10 +6470,20 @@ class MateEngine:
             if (dry_config is not None and float(dry_config.multiplier) > 0.0)
             else frozenset()
         )
+        direct_rng: torch.Generator | None = None
+        if seed is not None:
+            direct_rng = torch.Generator(device="cpu")
+            direct_rng.manual_seed(int(seed))
+        loop_detector = _make_loop_detector(bool(loop_detect))
+        in_thinking = bool(starts_in_thinking)
+        think_loop_escaped = False
+        think_tail = ""
+        injected_tokens: deque[int] = deque()
 
         t0 = time.perf_counter()
         with torch.no_grad():
             out = _forward_step(self.model, input_ids, kv_cache)
+        t_prefill_done = time.perf_counter()
 
         if not hasattr(out, "logits"):
             yield from self._stream_via_generate_fallback(
@@ -5966,26 +6501,61 @@ class MateEngine:
         cur_ids = input_ids
 
         for step_idx in range(max_tokens):
-            l_use = out.logits[0, -1, :]
-            if overthinking_logit_bias:
-                from .scale_tune import apply_overthinking_penalty
+            if injected_tokens:
+                next_id = int(injected_tokens.popleft())
+            else:
+                l_use = out.logits[0, -1, :]
+                if overthinking_logit_bias:
+                    from .scale_tune import apply_overthinking_penalty
 
-                l_use = apply_overthinking_penalty(l_use, overthinking_logit_bias, in_place=False)
-            if dry_config is not None and float(dry_config.multiplier) > 0.0:
-                l_use = apply_dry_repetition_penalty(
+                    l_use = apply_overthinking_penalty(l_use, overthinking_logit_bias, in_place=False)
+                if dry_config is not None and float(dry_config.multiplier) > 0.0:
+                    l_use = apply_dry_repetition_penalty(
+                        l_use,
+                        prompt_list_direct + generated_ids,
+                        dry_config,
+                        dry_breakers_direct,
+                        in_place=False,
+                    )
+                if fsm is not None and hasattr(fsm, "allowed_bitset"):
+                    bitset = fsm.allowed_bitset(int(l_use.shape[-1]))
+                    l_use = apply_fsm_logits_mask(l_use, bitset)
+                next_id = _call_sample_next_token(
                     l_use,
-                    prompt_list_direct + generated_ids,
-                    dry_config,
-                    dry_breakers_direct,
-                    in_place=False,
+                    temperature,
+                    top_p,
+                    min_p=min_p,
+                    top_k=top_k,
+                    seed=seed,
+                    rng=direct_rng,
+                    repetition_penalty=repetition_penalty,
+                    presence_penalty=presence_penalty,
+                    frequency_penalty=frequency_penalty,
+                    token_history=generated_ids,
                 )
-            if fsm is not None and hasattr(fsm, "allowed_bitset"):
-                bitset = fsm.allowed_bitset(int(l_use.shape[-1]))
-                l_use = apply_fsm_logits_mask(l_use, bitset)
-            next_id = _sample_next_token(l_use, temperature, top_p)
             if _is_eos(next_id, eos_id):
                 finish_reason = "stop"
                 break
+
+            escaped_now = False
+            if loop_detector is not None and _loop_detector_triggered(loop_detector, next_id):
+                if in_thinking and not think_loop_escaped:
+                    think_loop_escaped = True
+                    in_thinking = False
+                    loop_detector = _reset_loop_detector(loop_detector)
+                    close_ids = _encode_think_close_tokens(self.tokenizer)
+                    if close_ids:
+                        next_id = int(close_ids[0])
+                        for cid in close_ids[1:]:
+                            injected_tokens.append(int(cid))
+                        escaped_now = True
+                    else:
+                        pending_text += "</think>\n"
+                        escaped_now = True
+                else:
+                    generated_ids.append(next_id)
+                    finish_reason = "repetition"
+                    break
 
             generated_ids.append(next_id)
             if fsm is not None and hasattr(fsm, "advance"):
@@ -5993,6 +6563,13 @@ class MateEngine:
             piece = detok.step(next_id)
             if piece:
                 pending_text += piece
+                if not escaped_now:
+                    think_buf = think_tail + piece
+                    if "<think>" in think_buf:
+                        in_thinking = True
+                    if "</think>" in think_buf:
+                        in_thinking = False
+                    think_tail = think_buf[-16:]
 
             if stop_seqs:
                 hit_pairs = [(pending_text.find(s), s) for s in stop_seqs if s in pending_text]
@@ -6041,7 +6618,10 @@ class MateEngine:
             if pending_text:
                 yield StreamChunk(text=pending_text)
 
-        elapsed = max(1e-9, time.perf_counter() - t0)
+        t_end = time.perf_counter()
+        elapsed = max(1e-9, t_end - t0)
+        prompt_ms = max(0.0, (t_prefill_done - t0) * 1000.0)
+        predicted_ms = max(0.0, (t_end - t_prefill_done) * 1000.0)
         n_comp = len(generated_ids)
         kv_ratio = kv_cache.memory_stats()["compression_ratio"] if kv_cache is not None else 1.0
         yield StreamChunk(
@@ -6052,6 +6632,9 @@ class MateEngine:
             tok_per_sec=n_comp / elapsed,
             kv_compression_ratio=kv_ratio,
             stop_sequence=matched_stop_seq,
+            cached_tokens=0,
+            prompt_ms=prompt_ms,
+            predicted_ms=predicted_ms,
         )
 
     def generate(
@@ -6068,6 +6651,18 @@ class MateEngine:
         fsm: Any = None,
         dry_config: DRYPenaltyConfig | None = None,
         overthinking_logit_bias: dict[int, float] | None = None,
+        min_p: float = 0.0,
+        top_k: int = 0,
+        seed: int | None = None,
+        repetition_penalty: float = 1.0,
+        presence_penalty: float = 0.0,
+        frequency_penalty: float = 0.0,
+        dry_multiplier: float = 0.0,
+        dry_base: float = 1.75,
+        dry_allowed_length: int = 2,
+        dry_sequence_breakers: Sequence[str] | None = None,
+        loop_detect: bool = True,
+        response_format: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         parts: list[str] = []
         last: StreamChunk | None = None
@@ -6083,6 +6678,18 @@ class MateEngine:
             fsm=fsm,
             dry_config=dry_config,
             overthinking_logit_bias=overthinking_logit_bias,
+            min_p=min_p,
+            top_k=top_k,
+            seed=seed,
+            repetition_penalty=repetition_penalty,
+            presence_penalty=presence_penalty,
+            frequency_penalty=frequency_penalty,
+            dry_multiplier=dry_multiplier,
+            dry_base=dry_base,
+            dry_allowed_length=dry_allowed_length,
+            dry_sequence_breakers=dry_sequence_breakers,
+            loop_detect=loop_detect,
+            response_format=response_format,
         ):
             if chunk.text:
                 parts.append(chunk.text)
@@ -6098,6 +6705,10 @@ class MateEngine:
             "total_tokens": last.prompt_tokens + last.completion_tokens,
             "tok_per_sec": last.tok_per_sec,
             "kv_compression_ratio": last.kv_compression_ratio,
+            "cached_tokens": int(getattr(last, "cached_tokens", 0) or 0),
+            "prompt_ms": float(getattr(last, "prompt_ms", 0.0) or 0.0),
+            "predicted_ms": float(getattr(last, "predicted_ms", 0.0) or 0.0),
+            "reasoning_tokens": int(getattr(last, "reasoning_tokens", 0) or 0),
         }
 
     def stream_chat(
@@ -6115,6 +6726,18 @@ class MateEngine:
         enable_thinking: bool | None = None,
         reasoning_effort: str | None = None,
         chat_template_kwargs: dict[str, Any] | None = None,
+        min_p: float = 0.0,
+        top_k: int = 0,
+        seed: int | None = None,
+        repetition_penalty: float = 1.0,
+        presence_penalty: float = 0.0,
+        frequency_penalty: float = 0.0,
+        dry_multiplier: float = 0.0,
+        dry_base: float = 1.75,
+        dry_allowed_length: int = 2,
+        dry_sequence_breakers: Sequence[str] | None = None,
+        loop_detect: bool = True,
+        response_format: dict[str, Any] | None = None,
     ) -> Iterator[StreamChunk]:
         prompt = self.format_chat(
             messages,
@@ -6132,6 +6755,18 @@ class MateEngine:
             adapter_id=adapter_id,
             session_id=session_id,
             fsm=fsm,
+            min_p=min_p,
+            top_k=top_k,
+            seed=seed,
+            repetition_penalty=repetition_penalty,
+            presence_penalty=presence_penalty,
+            frequency_penalty=frequency_penalty,
+            dry_multiplier=dry_multiplier,
+            dry_base=dry_base,
+            dry_allowed_length=dry_allowed_length,
+            dry_sequence_breakers=dry_sequence_breakers,
+            loop_detect=loop_detect,
+            response_format=response_format,
         )
 
     def chat(
@@ -6149,6 +6784,18 @@ class MateEngine:
         enable_thinking: bool | None = None,
         reasoning_effort: str | None = None,
         chat_template_kwargs: dict[str, Any] | None = None,
+        min_p: float = 0.0,
+        top_k: int = 0,
+        seed: int | None = None,
+        repetition_penalty: float = 1.0,
+        presence_penalty: float = 0.0,
+        frequency_penalty: float = 0.0,
+        dry_multiplier: float = 0.0,
+        dry_base: float = 1.75,
+        dry_allowed_length: int = 2,
+        dry_sequence_breakers: Sequence[str] | None = None,
+        loop_detect: bool = True,
+        response_format: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         prompt = self.format_chat(
             messages,
@@ -6166,6 +6813,18 @@ class MateEngine:
             adapter_id=adapter_id,
             session_id=session_id,
             fsm=fsm,
+            min_p=min_p,
+            top_k=top_k,
+            seed=seed,
+            repetition_penalty=repetition_penalty,
+            presence_penalty=presence_penalty,
+            frequency_penalty=frequency_penalty,
+            dry_multiplier=dry_multiplier,
+            dry_base=dry_base,
+            dry_allowed_length=dry_allowed_length,
+            dry_sequence_breakers=dry_sequence_breakers,
+            loop_detect=loop_detect,
+            response_format=response_format,
         )
 
     def stats(self) -> dict[str, Any]:
@@ -6190,12 +6849,47 @@ class MateHTTPServer(ThreadingHTTPServer):
         handler_cls: type[BaseHTTPRequestHandler],
         engine: MateEngine,
         verbose: bool = False,
+        *,
+        api_key: str | None = None,
+        idle_unload_seconds: float = 0.0,
     ) -> None:
         self.engine = engine
         self.verbose = verbose
+        resolved_key = api_key if api_key is not None else os.environ.get("MATE_API_KEY")
+        self.api_key: str | None = str(resolved_key) if resolved_key else None
+        self.idle_unload_seconds: float = max(0.0, float(idle_unload_seconds or 0.0))
+        self._watchdog_stop = threading.Event()
+        self._watchdog_thread: threading.Thread | None = None
         super().__init__(server_address, handler_cls)
+        if self.idle_unload_seconds > 0.0:
+            self._watchdog_thread = threading.Thread(
+                target=self._idle_watchdog_loop,
+                name="mate_idle_unload_watchdog",
+                daemon=True,
+            )
+            self._watchdog_thread.start()
+
+    def _idle_watchdog_loop(self) -> None:
+        interval = min(5.0, max(0.05, self.idle_unload_seconds / 4.0))
+        while not self._watchdog_stop.wait(timeout=interval):
+            eng = self.engine
+            if getattr(eng, "_unloaded", False):
+                continue
+            last_act = getattr(eng, "_last_activity", None)
+            if last_act is None:
+                continue
+            if (time.monotonic() - float(last_act)) >= self.idle_unload_seconds:
+                unload_fn = getattr(eng, "unload", None)
+                if callable(unload_fn):
+                    try:
+                        unload_fn()
+                    except Exception:
+                        pass
 
     def server_close(self) -> None:
+        self._watchdog_stop.set()
+        if self._watchdog_thread is not None and self._watchdog_thread.is_alive():
+            self._watchdog_thread.join(timeout=2.0)
         try:
             self.engine.close()
         finally:
@@ -6209,6 +6903,25 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         if self.server.verbose:
             super().log_message(format, *args)
+
+    def _check_auth(self, path: str) -> bool:
+        expected = getattr(self.server, "api_key", None)
+        if not expected or not path.startswith("/v1/"):
+            return True
+        provided: str | None = None
+        auth_header = self.headers.get("Authorization") if self.headers else None
+        if isinstance(auth_header, str):
+            parts = auth_header.strip().split(None, 1)
+            if len(parts) == 2 and parts[0].lower() == "bearer":
+                provided = parts[1].strip()
+        if provided is None and self.headers:
+            x_key = self.headers.get("x-api-key")
+            if isinstance(x_key, str) and x_key.strip():
+                provided = x_key.strip()
+        if provided is None or not hmac.compare_digest(provided, str(expected)):
+            self._send_error_json(401, "invalid or missing API key", err_type="authentication_error")
+            return False
+        return True
 
     def _send_cors_headers(self) -> None:
         allow_headers = [
@@ -6310,7 +7023,7 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                 return None
         return b"".join(chunks)
 
-    def _read_json_body(self) -> dict[str, Any] | None:
+    def _read_json_body(self, *, allow_empty: bool = False) -> dict[str, Any] | None:
         raw_len = self.headers.get("Content-Length")
         transfer_encoding = str(self.headers.get("Transfer-Encoding") or "").lower()
         if raw_len is not None:
@@ -6320,12 +7033,18 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                 self._send_error_json(400, "invalid Content-Length header")
                 return None
             raw = self.rfile.read(max(0, n_bytes))
+            if allow_empty and not raw.strip():
+                return {}
         elif "chunked" in transfer_encoding:
             chunked_raw = self._read_chunked_body()
             if chunked_raw is None:
                 return None
             raw = chunked_raw
+            if allow_empty and not raw.strip():
+                return {}
         else:
+            if allow_empty:
+                return {}
             self._send_error_json(400, "missing Content-Length header")
             return None
         try:
@@ -6338,9 +7057,7 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
             return None
         return obj
 
-    def _parse_sampling_params(
-        self, body: dict[str, Any]
-    ) -> tuple[int, float, float, str | list[str] | None] | None:
+    def _parse_sampling_params(self, body: dict[str, Any]) -> dict[str, Any] | None:
         raw_max = body.get("max_completion_tokens")
         max_field = "max_completion_tokens"
         if raw_max is None:
@@ -6384,7 +7101,162 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                 self._send_error_json(400, "field 'stop' must be a string, list of strings, or null")
                 return None
 
-        return max_tokens, temperature, top_p, stop
+        raw_min_p = body.get("min_p")
+        if raw_min_p is None:
+            min_p = 0.0
+        elif isinstance(raw_min_p, bool) or not isinstance(raw_min_p, (int, float)):
+            self._send_error_json(400, "field 'min_p' must be a number")
+            return None
+        else:
+            min_p = float(raw_min_p)
+            if min_p < 0.0 or min_p > 1.0:
+                self._send_error_json(400, "field 'min_p' must be between 0.0 and 1.0")
+                return None
+
+        raw_top_k = body.get("top_k")
+        if raw_top_k is None:
+            top_k = 0
+        elif isinstance(raw_top_k, bool) or not isinstance(raw_top_k, int) or raw_top_k < 0:
+            self._send_error_json(400, "field 'top_k' must be a non-negative integer")
+            return None
+        else:
+            top_k = int(raw_top_k)
+
+        raw_seed = body.get("seed")
+        if raw_seed is None:
+            seed: int | None = None
+        elif isinstance(raw_seed, bool) or not isinstance(raw_seed, int):
+            self._send_error_json(400, "field 'seed' must be an integer or null")
+            return None
+        else:
+            seed = int(raw_seed)
+
+        raw_rep = body.get("repetition_penalty")
+        if raw_rep is None:
+            repetition_penalty = 1.0
+        elif isinstance(raw_rep, bool) or not isinstance(raw_rep, (int, float)) or float(raw_rep) <= 0.0:
+            self._send_error_json(400, "field 'repetition_penalty' must be a positive number")
+            return None
+        else:
+            repetition_penalty = float(raw_rep)
+
+        raw_pres = body.get("presence_penalty")
+        if raw_pres is None:
+            presence_penalty = 0.0
+        elif isinstance(raw_pres, bool) or not isinstance(raw_pres, (int, float)):
+            self._send_error_json(400, "field 'presence_penalty' must be a number")
+            return None
+        else:
+            presence_penalty = float(raw_pres)
+
+        raw_freq = body.get("frequency_penalty")
+        if raw_freq is None:
+            frequency_penalty = 0.0
+        elif isinstance(raw_freq, bool) or not isinstance(raw_freq, (int, float)):
+            self._send_error_json(400, "field 'frequency_penalty' must be a number")
+            return None
+        else:
+            frequency_penalty = float(raw_freq)
+
+        raw_dry_mult = body.get("dry_multiplier")
+        if raw_dry_mult is None:
+            dry_multiplier = 0.0
+        elif isinstance(raw_dry_mult, bool) or not isinstance(raw_dry_mult, (int, float)) or float(raw_dry_mult) < 0.0:
+            self._send_error_json(400, "field 'dry_multiplier' must be a non-negative number")
+            return None
+        else:
+            dry_multiplier = float(raw_dry_mult)
+
+        raw_dry_base = body.get("dry_base")
+        if raw_dry_base is None:
+            dry_base = 1.75
+        elif isinstance(raw_dry_base, bool) or not isinstance(raw_dry_base, (int, float)) or float(raw_dry_base) <= 0.0:
+            self._send_error_json(400, "field 'dry_base' must be a positive number")
+            return None
+        else:
+            dry_base = float(raw_dry_base)
+
+        raw_dry_al = body.get("dry_allowed_length")
+        if raw_dry_al is None:
+            dry_allowed_length = 2
+        elif isinstance(raw_dry_al, bool) or not isinstance(raw_dry_al, int) or raw_dry_al < 0:
+            self._send_error_json(400, "field 'dry_allowed_length' must be a non-negative integer")
+            return None
+        else:
+            dry_allowed_length = int(raw_dry_al)
+
+        raw_dry_breakers = body.get("dry_sequence_breakers")
+        if raw_dry_breakers is None:
+            dry_sequence_breakers: list[str] | None = None
+        elif isinstance(raw_dry_breakers, list) and all(isinstance(s, str) for s in raw_dry_breakers):
+            dry_sequence_breakers = list(raw_dry_breakers)
+        else:
+            self._send_error_json(400, "field 'dry_sequence_breakers' must be a list of strings or null")
+            return None
+
+        raw_loop_detect = body.get("loop_detect")
+        if raw_loop_detect is None:
+            loop_detect = True
+        elif not isinstance(raw_loop_detect, bool):
+            self._send_error_json(400, "field 'loop_detect' must be a boolean")
+            return None
+        else:
+            loop_detect = raw_loop_detect
+
+        raw_rf = body.get("response_format")
+        if raw_rf is None:
+            response_format: dict[str, Any] | None = None
+        elif isinstance(raw_rf, dict):
+            response_format = dict(raw_rf)
+        else:
+            self._send_error_json(400, "field 'response_format' must be an object or null")
+            return None
+
+        return {
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "top_p": top_p,
+            "stop": stop,
+            "min_p": min_p,
+            "top_k": top_k,
+            "seed": seed,
+            "repetition_penalty": repetition_penalty,
+            "presence_penalty": presence_penalty,
+            "frequency_penalty": frequency_penalty,
+            "dry_multiplier": dry_multiplier,
+            "dry_base": dry_base,
+            "dry_allowed_length": dry_allowed_length,
+            "dry_sequence_breakers": dry_sequence_breakers,
+            "loop_detect": loop_detect,
+            "response_format": response_format,
+        }
+
+    def _filter_engine_sampling_kwargs(
+        self,
+        fn: Any,
+        params: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Pass only the extended sampling kwargs that target engine callable accepts."""
+        param_names, has_var_kw = _get_callable_signature_info(fn)
+        extra_keys = (
+            "min_p",
+            "top_k",
+            "seed",
+            "repetition_penalty",
+            "presence_penalty",
+            "frequency_penalty",
+            "dry_multiplier",
+            "dry_base",
+            "dry_allowed_length",
+            "dry_sequence_breakers",
+            "loop_detect",
+            "response_format",
+        )
+        out: dict[str, Any] = {}
+        for k in extra_keys:
+            if has_var_kw or k in param_names:
+                out[k] = params[k]
+        return out
 
     def _normalize_chat_messages(self, raw_messages: Any) -> list[dict[str, Any]] | None:
         if not isinstance(raw_messages, list) or not raw_messages:
@@ -6396,6 +7268,12 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                 self._send_error_json(400, "each entry in 'messages' must be an object")
                 return None
             msg = dict(entry)
+            if msg.get("role") == "developer":
+                msg["role"] = "system"
+            if msg.get("role") == "assistant" and "reasoning_content" in entry:
+                rc = entry["reasoning_content"]
+                if rc is not None:
+                    msg["reasoning_content"] = rc if isinstance(rc, str) else str(rc)
             raw_content = msg.get("content")
             if raw_content is None:
                 content_str = ""
@@ -6463,9 +7341,35 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path = urlsplit(self.path).path
+        if not self._check_auth(path):
+            return
         engine = self.server.engine
         if path == "/health":
-            self._send_json(200, {"status": "ok", "model": engine.model_name, "backend": "mate"})
+            self._send_json(
+                200,
+                {
+                    "status": "ok",
+                    "model": engine.model_name,
+                    "backend": "mate",
+                    "loaded": not bool(getattr(engine, "_unloaded", False)),
+                },
+            )
+            return
+        if path == "/props":
+            n_ctx = int(getattr(engine, "max_seq_len", 4096) or 4096)
+            sched = getattr(engine, "scheduler", None)
+            total_slots = int(getattr(sched, "max_batch_size", 1) or 1)
+            tok = getattr(engine, "tokenizer", None)
+            chat_template = getattr(tok, "chat_template", None) or ""
+            self._send_json(
+                200,
+                {
+                    "default_generation_settings": {"n_ctx": n_ctx},
+                    "total_slots": total_slots,
+                    "model_alias": engine.model_name,
+                    "chat_template": chat_template,
+                },
+            )
             return
         if path == "/metrics":
             self._send_text(200, engine.metrics_prometheus())
@@ -6474,6 +7378,8 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, engine.stats())
             return
         if path == "/v1/models":
+            n_ctx = int(getattr(engine, "max_seq_len", 4096) or 4096)
+            n_vocab = _infer_vocab_size(engine)
             self._send_json(
                 200,
                 {
@@ -6484,6 +7390,12 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                             "object": "model",
                             "created": engine._created,
                             "owned_by": "mate",
+                            "max_model_len": n_ctx,
+                            "context_length": n_ctx,
+                            "meta": {
+                                "n_ctx": n_ctx,
+                                "n_vocab": n_vocab,
+                            },
                         }
                     ],
                 },
@@ -6493,6 +7405,8 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlsplit(self.path).path
+        if not self._check_auth(path):
+            return
         if path == "/v1/completions":
             self._handle_completions()
             return
@@ -6505,7 +7419,330 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
         if path == "/v1/messages/count_tokens":
             self._handle_anthropic_count_tokens()
             return
+        if path == "/v1/responses":
+            self._handle_responses()
+            return
+        if path in ("/v1/token/encode", "/tokenize"):
+            self._handle_token_encode()
+            return
+        if path in ("/v1/token/decode", "/detokenize"):
+            self._handle_token_decode()
+            return
+        if path == "/v1/apply-template":
+            self._handle_apply_template()
+            return
+        if path == "/v1/model/load":
+            self._handle_model_load()
+            return
+        if path == "/v1/model/unload":
+            self._handle_model_unload()
+            return
         self._send_error_json(404, f"unknown route: {path}")
+
+    def _handle_token_encode(self) -> None:
+        body = self._read_json_body()
+        if body is None:
+            return
+        text = body.get("content")
+        if text is None:
+            text = body.get("text")
+        if text is None:
+            text = body.get("prompt")
+        if not isinstance(text, str):
+            self._send_error_json(400, "field 'content' (or 'text') must be a string")
+            return
+        add_special = bool(body.get("add_special", body.get("add_special_tokens", False)))
+        engine = self.server.engine
+        tokens = _encode_tokens_safe(
+            getattr(engine, "tokenizer", None), text, add_special_tokens=add_special
+        )
+        self._send_json(200, {"tokens": tokens, "count": len(tokens)})
+
+    def _handle_token_decode(self) -> None:
+        body = self._read_json_body()
+        if body is None:
+            return
+        tokens = body.get("tokens")
+        if not isinstance(tokens, list) or not all(
+            isinstance(t, int) and not isinstance(t, bool) for t in tokens
+        ):
+            self._send_error_json(400, "field 'tokens' must be a list of integers")
+            return
+        skip_special = bool(body.get("skip_special_tokens", True))
+        engine = self.server.engine
+        text = _decode_tokens_safe(
+            getattr(engine, "tokenizer", None), tokens, skip_special_tokens=skip_special
+        )
+        self._send_json(200, {"content": text, "text": text})
+
+    def _handle_apply_template(self) -> None:
+        body = self._read_json_body()
+        if body is None:
+            return
+        messages = self._normalize_chat_messages(body.get("messages"))
+        if messages is None:
+            return
+        tools = body.get("tools")
+        if tools is not None and not isinstance(tools, list):
+            self._send_error_json(400, "field 'tools' must be a list or null")
+            return
+        enable_thinking = body.get("enable_thinking")
+        if enable_thinking is not None and not isinstance(enable_thinking, bool):
+            self._send_error_json(400, "field 'enable_thinking' must be a boolean")
+            return
+        reasoning_effort = body.get("reasoning_effort")
+        if reasoning_effort is not None and not isinstance(reasoning_effort, str):
+            self._send_error_json(400, "field 'reasoning_effort' must be a string")
+            return
+        chat_template_kwargs = body.get("chat_template_kwargs")
+        if chat_template_kwargs is not None and not isinstance(chat_template_kwargs, dict):
+            self._send_error_json(400, "field 'chat_template_kwargs' must be an object")
+            return
+        engine = self.server.engine
+        format_chat_fn = getattr(engine, "format_chat", None)
+        if callable(format_chat_fn):
+            prompt = format_chat_fn(
+                messages,
+                tools=tools,
+                enable_thinking=enable_thinking,
+                reasoning_effort=reasoning_effort,
+                chat_template_kwargs=chat_template_kwargs,
+            )
+        else:
+            prompt = _format_chat_fallback(messages)
+        self._send_json(200, {"prompt": prompt})
+
+    def _handle_model_unload(self) -> None:
+        engine = self.server.engine
+        unload_fn = getattr(engine, "unload", None)
+        if not callable(unload_fn):
+            self._send_error_json(501, "engine does not support model unload", err_type="not_implemented_error")
+            return
+        try:
+            res = unload_fn()
+        except Exception as exc:
+            self._send_error_json(500, f"failed to unload model: {exc}", err_type="api_error")
+            return
+        self._send_json(200, res if isinstance(res, dict) else {"status": "unloaded", "model": engine.model_name})
+
+    def _handle_model_load(self) -> None:
+        body = self._read_json_body(allow_empty=True)
+        if body is None:
+            return
+        engine = self.server.engine
+        reload_fn = getattr(engine, "reload", None)
+        if not callable(reload_fn):
+            self._send_error_json(501, "engine does not support model reload", err_type="not_implemented_error")
+            return
+        model_id = body.get("model") or body.get("model_id") or engine.model_name
+        reload_kw: dict[str, Any] = {}
+        for k in ("quantize_bits", "checkpoint", "device", "dtype", "offline", "include_mtp"):
+            if k in body and body[k] is not None:
+                reload_kw[k] = body[k]
+        try:
+            res = reload_fn(str(model_id), **reload_kw)
+        except Exception as exc:
+            self._send_error_json(500, f"failed to load model: {exc}", err_type="api_error")
+            return
+        self._send_json(200, res if isinstance(res, dict) else {"status": "loaded", "model": engine.model_name})
+
+    def _handle_responses(self) -> None:
+        try:
+            from .responses_api import (
+                ResponsesStreamEmitter,
+                build_responses_object,
+                parse_responses_request,
+            )
+        except ImportError:
+            self._send_error_json(
+                501,
+                "OpenAI /v1/responses API is not available in this build",
+                err_type="not_implemented_error",
+            )
+            return
+
+        body = self._read_json_body()
+        if body is None:
+            return
+        engine = self.server.engine
+        try:
+            p_names, has_var_kw = _get_callable_signature_info(parse_responses_request)
+            parse_kw: dict[str, Any] = {}
+            if has_var_kw or "default_model" in p_names:
+                parse_kw["default_model"] = engine.model_name
+            parsed = parse_responses_request(body, **parse_kw)
+        except ValueError as exc:
+            self._send_error_json(400, str(exc))
+            return
+        except Exception as exc:
+            self._send_error_json(400, f"invalid responses request: {exc}")
+            return
+
+        def _get(obj: Any, key: str, default: Any = None) -> Any:
+            if isinstance(obj, dict):
+                return obj.get(key, default)
+            return getattr(obj, key, default)
+
+        messages = _get(parsed, "messages")
+        prompt = _get(parsed, "prompt")
+        if prompt is None:
+            if isinstance(messages, list) and messages:
+                prompt = engine.format_chat(
+                    messages,
+                    tools=_get(parsed, "tools"),
+                    enable_thinking=_get(parsed, "enable_thinking"),
+                    reasoning_effort=_get(parsed, "reasoning_effort"),
+                )
+            else:
+                raw_in = _get(parsed, "input", body.get("input", ""))
+                prompt = raw_in if isinstance(raw_in, str) else json.dumps(raw_in)
+
+        max_tokens = int(
+            _get(parsed, "max_output_tokens")
+            or _get(parsed, "max_tokens")
+            or min(2048, max(1, int(getattr(engine, "max_seq_len", 2048) or 2048)))
+        )
+        temperature = float(_get(parsed, "temperature", 0.0) or 0.0)
+        top_p = float(_get(parsed, "top_p", 1.0) or 1.0)
+        stop = _get(parsed, "stop")
+        stream = bool(_get(parsed, "stream", body.get("stream", False)))
+        model_id = str(_get(parsed, "model") or engine.model_name)
+        tenant_id = str(_get(parsed, "tenant_id") or self.headers.get("X-Tenant-Id") or "")
+
+        if not stream:
+            try:
+                res = engine.generate(
+                    prompt,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    stop=stop,
+                    tenant_id=tenant_id,
+                )
+                parser = StreamParser(
+                    start_in_thinking=prompt.rstrip().endswith("<think>"),
+                    call_id_factory=lambda _idx: f"call_{uuid.uuid4().hex[:24]}",
+                )
+                events = parser.feed(str(res.get("text", "")))
+                events.extend(parser.flush())
+                text_parts: list[str] = []
+                think_parts: list[str] = []
+                tool_calls_out: list[dict[str, Any]] = []
+                for ev in events:
+                    if isinstance(ev, TextDelta):
+                        text_parts.append(ev.text)
+                    elif isinstance(ev, ThinkDelta):
+                        think_parts.append(ev.text)
+                    elif isinstance(ev, ToolCallEnd):
+                        tool_calls_out.append(
+                            {
+                                "id": ev.id,
+                                "type": "function",
+                                "function": {"name": ev.name, "arguments": ev.raw_arguments},
+                            }
+                        )
+                think_text = "".join(think_parts)
+                tokenizer = getattr(engine, "tokenizer", None)
+                reasoning_tokens = int(res.get("reasoning_tokens", 0) or 0)
+                if think_text and reasoning_tokens == 0:
+                    reasoning_tokens = len(_encode_tokens_safe(tokenizer, think_text)) or len(
+                        think_text.split()
+                    )
+                status = "incomplete" if res.get("finish_reason") == "length" else "completed"
+                payload = build_responses_object(
+                    model=model_id,
+                    text="".join(text_parts),
+                    reasoning=think_text,
+                    tool_calls=tool_calls_out or None,
+                    input_tokens=int(res.get("prompt_tokens", 0) or 0),
+                    output_tokens=int(res.get("completion_tokens", 0) or 0),
+                    cached_tokens=int(res.get("cached_tokens", 0) or 0),
+                    reasoning_tokens=reasoning_tokens,
+                    status=status,
+                )
+            except Exception as exc:
+                self._send_error_json(500, f"internal server error: {exc}", err_type="api_error")
+                return
+            self._send_json(200, payload)
+            return
+
+        try:
+            emitter = ResponsesStreamEmitter(model=model_id)
+            parser = StreamParser(
+                start_in_thinking=prompt.rstrip().endswith("<think>"),
+                call_id_factory=lambda _idx: f"call_{uuid.uuid4().hex[:24]}",
+            )
+            gen = engine.stream_generate(
+                prompt,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                stop=stop,
+                tenant_id=tenant_id,
+            )
+            first_chunk = next(gen, None)
+        except Exception as exc:
+            self._send_error_json(500, f"internal server error: {exc}", err_type="api_error")
+            return
+
+        self._start_sse()
+        last_chunk: Any = None
+        think_parts_s: list[str] = []
+        tokenizer = getattr(engine, "tokenizer", None)
+        try:
+            def _emit_events(evs: Any) -> None:
+                if not evs:
+                    return
+                for ev in evs:
+                    if isinstance(ev, tuple) and len(ev) == 2:
+                        self._write_sse_event(str(ev[0]), ev[1])
+                    elif isinstance(ev, dict):
+                        ev_type = ev.get("type")
+                        if isinstance(ev_type, str):
+                            self._write_sse_event(ev_type, ev)
+                        else:
+                            self._write_sse(ev)
+
+            def _process_chunk(chunk: Any) -> None:
+                nonlocal last_chunk
+                last_chunk = chunk
+                if chunk.text:
+                    pevs = parser.feed(chunk.text)
+                    for pev in pevs:
+                        if isinstance(pev, ThinkDelta) and pev.text:
+                            think_parts_s.append(pev.text)
+                    _emit_events(emitter.feed_stream_events(pevs))
+
+            _emit_events(emitter.start())
+            if first_chunk is not None:
+                _process_chunk(first_chunk)
+                for chunk in gen:
+                    _process_chunk(chunk)
+            flushed_evs = parser.flush()
+            for pev in flushed_evs:
+                if isinstance(pev, ThinkDelta) and pev.text:
+                    think_parts_s.append(pev.text)
+            _emit_events(emitter.feed_stream_events(flushed_evs))
+            in_tok = int(getattr(last_chunk, "prompt_tokens", 0) or 0) if last_chunk else 0
+            out_tok = int(getattr(last_chunk, "completion_tokens", 0) or 0) if last_chunk else 0
+            cached_tok = int(getattr(last_chunk, "cached_tokens", 0) or 0) if last_chunk else 0
+            reason_tok = int(getattr(last_chunk, "reasoning_tokens", 0) or 0) if last_chunk else 0
+            if think_parts_s and reason_tok == 0:
+                think_s = "".join(think_parts_s)
+                reason_tok = len(_encode_tokens_safe(tokenizer, think_s)) or len(think_s.split())
+            _emit_events(
+                emitter.complete(
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    cached_tokens=cached_tok,
+                    reasoning_tokens=reason_tok,
+                )
+            )
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            if hasattr(gen, "close"):
+                gen.close()
 
     def _handle_anthropic_messages(self) -> None:
         body = self._read_json_body()
@@ -6517,7 +7754,11 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
 
         if not stream:
             try:
-                payload = handle_anthropic_messages(engine, body, default_tenant_id=tenant_id)
+                h_params, h_var_kw = _get_callable_signature_info(handle_anthropic_messages)
+                h_kw: dict[str, Any] = {"default_tenant_id": tenant_id}
+                if h_var_kw or "cache_read_input_tokens" in h_params:
+                    h_kw["cache_read_input_tokens"] = True
+                payload = handle_anthropic_messages(engine, body, **h_kw)
             except AnthropicRequestError as exc:
                 self._send_json(exc.status_code, exc.to_payload())
                 return
@@ -6532,7 +7773,11 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, payload)
             return
 
-        sse_gen = stream_anthropic_messages(engine, body, default_tenant_id=tenant_id)
+        s_params, s_var_kw = _get_callable_signature_info(stream_anthropic_messages)
+        s_kw: dict[str, Any] = {"default_tenant_id": tenant_id}
+        if s_var_kw or "cache_read_input_tokens" in s_params:
+            s_kw["cache_read_input_tokens"] = True
+        sse_gen = stream_anthropic_messages(engine, body, **s_kw)
         try:
             first_pair = next(sse_gen)
         except AnthropicRequestError as exc:
@@ -6601,11 +7846,18 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
         parsed_params = self._parse_sampling_params(body)
         if parsed_params is None:
             return
-        max_tokens, temperature, top_p, stop = parsed_params
+        max_tokens = parsed_params["max_tokens"]
+        temperature = parsed_params["temperature"]
+        top_p = parsed_params["top_p"]
+        stop = parsed_params["stop"]
 
         engine = self.server.engine
         model_id = str(body.get("model") or engine.model_name)
         stream = bool(body.get("stream", False))
+        stream_options = body.get("stream_options")
+        include_usage = isinstance(stream_options, dict) and bool(
+            stream_options.get("include_usage", False)
+        )
         tenant_id = str(body.get("tenant_id") or self.headers.get("X-Tenant-Id") or "")
         adapter_id = str(body.get("adapter_id") or "")
         session_id = body.get("session_id")
@@ -6624,10 +7876,21 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                     tenant_id=tenant_id,
                     adapter_id=adapter_id,
                     session_id=str(session_id) if session_id is not None else None,
+                    **self._filter_engine_sampling_kwargs(engine.generate, parsed_params),
                 )
             except Exception as exc:
                 self._send_error_json(500, f"internal server error: {exc}", err_type="api_error")
                 return
+            cached_tokens = int(res.get("cached_tokens", 0) or 0)
+            reasoning_tokens = int(res.get("reasoning_tokens", 0) or 0)
+            timings = _build_timings(
+                cache_n=cached_tokens,
+                prompt_n=int(res["prompt_tokens"]),
+                prompt_ms=float(res.get("prompt_ms", 0.0) or 0.0),
+                predicted_n=int(res["completion_tokens"]),
+                predicted_ms=float(res.get("predicted_ms", 0.0) or 0.0),
+                tok_per_sec=float(res.get("tok_per_sec", 0.0) or 0.0),
+            )
             self._send_json(
                 200,
                 {
@@ -6647,7 +7910,10 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                         "prompt_tokens": res["prompt_tokens"],
                         "completion_tokens": res["completion_tokens"],
                         "total_tokens": res["total_tokens"],
+                        "prompt_tokens_details": {"cached_tokens": cached_tokens},
+                        "completion_tokens_details": {"reasoning_tokens": reasoning_tokens},
                     },
+                    "timings": timings,
                     "mate_stats": {
                         "tok_per_sec": round(res["tok_per_sec"], 3),
                         "kv_compression_ratio": round(res["kv_compression_ratio"], 3),
@@ -6666,13 +7932,19 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                 tenant_id=tenant_id,
                 adapter_id=adapter_id,
                 session_id=str(session_id) if session_id is not None else None,
+                **self._filter_engine_sampling_kwargs(engine.stream_generate, parsed_params),
             )
             first_chunk = next(gen, None)
         except Exception as exc:
             self._send_error_json(500, f"internal server error: {exc}", err_type="api_error")
             return
 
+        final_usage_payload: dict[str, Any] | None = None
+        final_timings_payload: dict[str, Any] | None = None
+        final_mate_stats_payload: dict[str, Any] | None = None
+
         def _emit_completion_chunk(chunk: Any) -> None:
+            nonlocal final_usage_payload, final_timings_payload, final_mate_stats_payload
             if chunk.text:
                 self._write_sse(
                     {
@@ -6691,6 +7963,30 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                     }
                 )
             if chunk.finish_reason is not None:
+                cached_tokens = int(getattr(chunk, "cached_tokens", 0) or 0)
+                reasoning_tokens = int(getattr(chunk, "reasoning_tokens", 0) or 0)
+                usage = {
+                    "prompt_tokens": chunk.prompt_tokens,
+                    "completion_tokens": chunk.completion_tokens,
+                    "total_tokens": chunk.prompt_tokens + chunk.completion_tokens,
+                    "prompt_tokens_details": {"cached_tokens": cached_tokens},
+                    "completion_tokens_details": {"reasoning_tokens": reasoning_tokens},
+                }
+                timings = _build_timings(
+                    cache_n=cached_tokens,
+                    prompt_n=int(chunk.prompt_tokens),
+                    prompt_ms=float(getattr(chunk, "prompt_ms", 0.0) or 0.0),
+                    predicted_n=int(chunk.completion_tokens),
+                    predicted_ms=float(getattr(chunk, "predicted_ms", 0.0) or 0.0),
+                    tok_per_sec=float(getattr(chunk, "tok_per_sec", 0.0) or 0.0),
+                )
+                mate_stats = {
+                    "tok_per_sec": round(chunk.tok_per_sec, 3),
+                    "kv_compression_ratio": round(chunk.kv_compression_ratio, 3),
+                }
+                final_usage_payload = usage
+                final_timings_payload = timings
+                final_mate_stats_payload = mate_stats
                 self._write_sse(
                     {
                         "id": req_id,
@@ -6705,15 +8001,9 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                                 "finish_reason": chunk.finish_reason,
                             }
                         ],
-                        "usage": {
-                            "prompt_tokens": chunk.prompt_tokens,
-                            "completion_tokens": chunk.completion_tokens,
-                            "total_tokens": chunk.prompt_tokens + chunk.completion_tokens,
-                        },
-                        "mate_stats": {
-                            "tok_per_sec": round(chunk.tok_per_sec, 3),
-                            "kv_compression_ratio": round(chunk.kv_compression_ratio, 3),
-                        },
+                        "usage": usage,
+                        "timings": timings,
+                        "mate_stats": mate_stats,
                     }
                 )
 
@@ -6723,6 +8013,19 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                 _emit_completion_chunk(first_chunk)
                 for chunk in gen:
                     _emit_completion_chunk(chunk)
+            if include_usage and final_usage_payload is not None:
+                self._write_sse(
+                    {
+                        "id": req_id,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [],
+                        "usage": final_usage_payload,
+                        "timings": final_timings_payload,
+                        "mate_stats": final_mate_stats_payload,
+                    }
+                )
             self._write_sse("[DONE]")
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -6739,19 +8042,21 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
             return
 
         raw_tools = body.get("tools")
-        if isinstance(raw_tools, list) and raw_tools:
-            tool_prompt = format_tools_system_prompt(raw_tools, body.get("tool_choice"))
-            if tool_prompt:
-                if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
-                    existing = str(messages[0].get("content", ""))
-                    messages[0]["content"] = f"{existing}\n\n{tool_prompt}" if existing else tool_prompt
-                else:
-                    messages.insert(0, {"role": "system", "content": tool_prompt})
+        raw_tool_choice = body.get("tool_choice")
+        suppress_tools = (
+            isinstance(raw_tool_choice, str) and raw_tool_choice.strip().lower() == "none"
+        )
+        effective_tools: list[dict[str, Any]] | None = (
+            raw_tools if (isinstance(raw_tools, list) and raw_tools and not suppress_tools) else None
+        )
 
         parsed_params = self._parse_sampling_params(body)
         if parsed_params is None:
             return
-        max_tokens, temperature, top_p, stop = parsed_params
+        max_tokens = parsed_params["max_tokens"]
+        temperature = parsed_params["temperature"]
+        top_p = parsed_params["top_p"]
+        stop = parsed_params["stop"]
 
         raw_reasoning_effort = body.get("reasoning_effort")
         reasoning_effort: str | None = None
@@ -6792,6 +8097,10 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
         engine = self.server.engine
         model_id = str(body.get("model") or engine.model_name)
         stream = bool(body.get("stream", False))
+        stream_options = body.get("stream_options")
+        include_usage = isinstance(stream_options, dict) and bool(
+            stream_options.get("include_usage", False)
+        )
         tenant_id = str(body.get("tenant_id") or self.headers.get("X-Tenant-Id") or "")
         adapter_id = str(body.get("adapter_id") or "")
         session_id = body.get("session_id")
@@ -6803,8 +8112,60 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
 
         rendered_prompt: str | None = None
         start_in_thinking = False
+        used_native_tools = False
         format_chat_fn = getattr(engine, "format_chat", None)
-        if callable(format_chat_fn):
+        tokenizer = getattr(engine, "tokenizer", None)
+        apply_tmpl_fn = getattr(tokenizer, "apply_chat_template", None) if tokenizer is not None else None
+
+        if effective_tools and callable(apply_tmpl_fn):
+            # Try native tokenizer.apply_chat_template(..., tools=...) first; fall back
+            # to format_tools_system_prompt() if TypeError or if template ignores tools.
+            try:
+                base_kw: dict[str, Any] = dict(chat_template_kwargs or {})
+                if enable_thinking is not None:
+                    base_kw["enable_thinking"] = enable_thinking
+                if reasoning_effort is not None:
+                    base_kw["reasoning_effort"] = reasoning_effort
+                t_params, t_var_kw = _get_callable_signature_info(apply_tmpl_fn)
+                filtered_base = {
+                    k: v
+                    for k, v in base_kw.items()
+                    if k not in ("tokenize", "add_generation_prompt", "tools")
+                    and (t_var_kw or k in t_params)
+                }
+                rendered_with_tools = apply_tmpl_fn(
+                    messages,
+                    tools=effective_tools,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                    **filtered_base,
+                )
+                if isinstance(rendered_with_tools, str):
+                    rendered_without_tools = apply_tmpl_fn(
+                        messages,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                        **filtered_base,
+                    )
+                    if rendered_with_tools != rendered_without_tools:
+                        rendered_prompt = rendered_with_tools
+                        start_in_thinking = rendered_prompt.rstrip().endswith("<think>")
+                        used_native_tools = True
+            except TypeError:
+                used_native_tools = False
+            except Exception:
+                used_native_tools = False
+
+        if effective_tools and not used_native_tools:
+            tool_prompt = format_tools_system_prompt(effective_tools, raw_tool_choice)
+            if tool_prompt:
+                if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
+                    existing = str(messages[0].get("content", ""))
+                    messages[0]["content"] = f"{existing}\n\n{tool_prompt}" if existing else tool_prompt
+                else:
+                    messages.insert(0, {"role": "system", "content": tool_prompt})
+
+        if rendered_prompt is None and callable(format_chat_fn):
             try:
                 fmt_params, fmt_var_kw = _get_callable_signature_info(format_chat_fn)
                 fmt_kwargs: dict[str, Any] = {}
@@ -6826,7 +8187,7 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
 
         def _filter_chat_kwargs(fn: Any) -> dict[str, Any]:
             c_params, c_var_kw = _get_callable_signature_info(fn)
-            extra: dict[str, Any] = {}
+            extra: dict[str, Any] = self._filter_engine_sampling_kwargs(fn, parsed_params)
             if enable_thinking is not None and (c_var_kw or "enable_thinking" in c_params):
                 extra["enable_thinking"] = enable_thinking
             if reasoning_effort is not None and (c_var_kw or "reasoning_effort" in c_params):
@@ -6848,6 +8209,7 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                         tenant_id=tenant_id,
                         adapter_id=adapter_id,
                         session_id=session_id_str,
+                        **self._filter_engine_sampling_kwargs(gen_fn, parsed_params),
                     )
                 else:
                     res = engine.chat(
@@ -6891,12 +8253,28 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                     )
 
             msg_payload: dict[str, Any] = {"role": "assistant", "content": "".join(text_parts)}
-            if think_parts:
-                msg_payload["reasoning_content"] = "".join(think_parts)
+            think_text = "".join(think_parts)
+            if think_text:
+                msg_payload["reasoning_content"] = think_text
             finish_reason = res["finish_reason"]
             if tool_calls_out:
                 msg_payload["tool_calls"] = tool_calls_out
                 finish_reason = "tool_calls"
+
+            cached_tokens = int(res.get("cached_tokens", 0) or 0)
+            reasoning_tokens = int(res.get("reasoning_tokens", 0) or 0)
+            if think_text and reasoning_tokens == 0:
+                reasoning_tokens = len(_encode_tokens_safe(tokenizer, think_text)) or len(
+                    think_text.split()
+                )
+            timings = _build_timings(
+                cache_n=cached_tokens,
+                prompt_n=int(res["prompt_tokens"]),
+                prompt_ms=float(res.get("prompt_ms", 0.0) or 0.0),
+                predicted_n=int(res["completion_tokens"]),
+                predicted_ms=float(res.get("predicted_ms", 0.0) or 0.0),
+                tok_per_sec=float(res.get("tok_per_sec", 0.0) or 0.0),
+            )
 
             self._send_json(
                 200,
@@ -6916,7 +8294,10 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                         "prompt_tokens": res["prompt_tokens"],
                         "completion_tokens": res["completion_tokens"],
                         "total_tokens": res["total_tokens"],
+                        "prompt_tokens_details": {"cached_tokens": cached_tokens},
+                        "completion_tokens_details": {"reasoning_tokens": reasoning_tokens},
                     },
+                    "timings": timings,
                     "mate_stats": {
                         "tok_per_sec": round(res["tok_per_sec"], 3),
                         "kv_compression_ratio": round(res["kv_compression_ratio"], 3),
@@ -6937,6 +8318,7 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                     tenant_id=tenant_id,
                     adapter_id=adapter_id,
                     session_id=session_id_str,
+                    **self._filter_engine_sampling_kwargs(stream_gen_fn, parsed_params),
                 )
             else:
                 gen = engine.stream_chat(
@@ -6958,6 +8340,10 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
         self._start_sse()
         sent_role = False
         saw_tool_calls = False
+        stream_think_parts: list[str] = []
+        final_usage_payload: dict[str, Any] | None = None
+        final_timings_payload: dict[str, Any] | None = None
+        final_mate_stats_payload: dict[str, Any] | None = None
         parser = StreamParser(
             start_in_thinking=start_in_thinking,
             call_id_factory=call_id_fn,
@@ -6970,6 +8356,7 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                 if isinstance(ev, TextDelta) and ev.text:
                     delta = {"content": ev.text}
                 elif isinstance(ev, ThinkDelta) and ev.text:
+                    stream_think_parts.append(ev.text)
                     delta = {"reasoning_content": ev.text}
                 elif isinstance(ev, ToolCallStart):
                     saw_tool_calls = True
@@ -7011,7 +8398,7 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                     )
 
         def _emit_chat_chunk(chunk: Any) -> None:
-            nonlocal sent_role
+            nonlocal sent_role, final_usage_payload, final_timings_payload, final_mate_stats_payload
             if chunk.text:
                 _emit_chat_events(parser.feed(chunk.text))
             if chunk.finish_reason is not None:
@@ -7030,6 +8417,35 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                     )
                     sent_role = True
                 final_reason = "tool_calls" if saw_tool_calls else chunk.finish_reason
+                cached_tokens = int(getattr(chunk, "cached_tokens", 0) or 0)
+                reasoning_tokens = int(getattr(chunk, "reasoning_tokens", 0) or 0)
+                if stream_think_parts and reasoning_tokens == 0:
+                    think_text = "".join(stream_think_parts)
+                    reasoning_tokens = len(_encode_tokens_safe(tokenizer, think_text)) or len(
+                        think_text.split()
+                    )
+                usage = {
+                    "prompt_tokens": chunk.prompt_tokens,
+                    "completion_tokens": chunk.completion_tokens,
+                    "total_tokens": chunk.prompt_tokens + chunk.completion_tokens,
+                    "prompt_tokens_details": {"cached_tokens": cached_tokens},
+                    "completion_tokens_details": {"reasoning_tokens": reasoning_tokens},
+                }
+                timings = _build_timings(
+                    cache_n=cached_tokens,
+                    prompt_n=int(chunk.prompt_tokens),
+                    prompt_ms=float(getattr(chunk, "prompt_ms", 0.0) or 0.0),
+                    predicted_n=int(chunk.completion_tokens),
+                    predicted_ms=float(getattr(chunk, "predicted_ms", 0.0) or 0.0),
+                    tok_per_sec=float(getattr(chunk, "tok_per_sec", 0.0) or 0.0),
+                )
+                mate_stats = {
+                    "tok_per_sec": round(chunk.tok_per_sec, 3),
+                    "kv_compression_ratio": round(chunk.kv_compression_ratio, 3),
+                }
+                final_usage_payload = usage
+                final_timings_payload = timings
+                final_mate_stats_payload = mate_stats
                 self._write_sse(
                     {
                         "id": req_id,
@@ -7037,15 +8453,9 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                         "created": created,
                         "model": model_id,
                         "choices": [{"index": 0, "delta": {}, "finish_reason": final_reason}],
-                        "usage": {
-                            "prompt_tokens": chunk.prompt_tokens,
-                            "completion_tokens": chunk.completion_tokens,
-                            "total_tokens": chunk.prompt_tokens + chunk.completion_tokens,
-                        },
-                        "mate_stats": {
-                            "tok_per_sec": round(chunk.tok_per_sec, 3),
-                            "kv_compression_ratio": round(chunk.kv_compression_ratio, 3),
-                        },
+                        "usage": usage,
+                        "timings": timings,
+                        "mate_stats": mate_stats,
                     }
                 )
 
@@ -7054,6 +8464,19 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                 _emit_chat_chunk(first_chunk)
                 for chunk in gen:
                     _emit_chat_chunk(chunk)
+            if include_usage and final_usage_payload is not None:
+                self._write_sse(
+                    {
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [],
+                        "usage": final_usage_payload,
+                        "timings": final_timings_payload,
+                        "mate_stats": final_mate_stats_payload,
+                    }
+                )
             self._write_sse("[DONE]")
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -7067,9 +8490,19 @@ def create_server(
     host: str = "127.0.0.1",
     port: int = 8000,
     verbose: bool = False,
+    *,
+    api_key: str | None = None,
+    idle_unload_seconds: float = 0.0,
 ) -> MateHTTPServer:
     """Create a ThreadingHTTPServer serving OpenAI-compatible endpoints for engine."""
-    return MateHTTPServer((host, port), _MateRequestHandler, engine=engine, verbose=verbose)
+    return MateHTTPServer(
+        (host, port),
+        _MateRequestHandler,
+        engine=engine,
+        verbose=verbose,
+        api_key=api_key,
+        idle_unload_seconds=idle_unload_seconds,
+    )
 
 
 def _resolve_dtype(dtype: str, device: torch.device) -> torch.dtype:
@@ -7280,6 +8713,8 @@ def serve_model(
     offline: bool = False,
     default_enable_thinking: bool | None = None,
     default_reasoning_effort: str | None = None,
+    api_key: str | None = None,
+    idle_unload_seconds: float = 0.0,
 ) -> None:
     """Load a Hugging Face model (or MATE checkpoint) and serve OpenAI-compatible HTTP endpoints."""
     include_mtp = speculative not in ("off", "none", False)
@@ -7316,7 +8751,22 @@ def serve_model(
         default_enable_thinking=default_enable_thinking,
         default_reasoning_effort=default_reasoning_effort,
     )
-    server = create_server(engine, host=host, port=port, verbose=verbose)
+    engine._load_kwargs = {
+        "quantize_bits": quantize_bits,
+        "checkpoint": checkpoint,
+        "device": device,
+        "dtype": dtype,
+        "offline": offline,
+        "include_mtp": include_mtp,
+    }
+    server = create_server(
+        engine,
+        host=host,
+        port=port,
+        verbose=verbose,
+        api_key=api_key,
+        idle_unload_seconds=idle_unload_seconds,
+    )
     bound_host, bound_port = server.server_address[:2]
     print(
         f"serving {model_id_or_path} on http://{bound_host}:{bound_port} "
@@ -7340,49 +8790,194 @@ def run_interactive_chat(
     top_p: float = 0.95,
 ) -> None:
     """Run an interactive terminal chat session against a MateEngine."""
+    cur_system: str | None = system_prompt
+    cur_temp: float = float(temperature)
+    enable_thinking: bool | None = getattr(engine, "default_enable_thinking", None)
+    reasoning_effort: str | None = getattr(engine, "default_reasoning_effort", None)
     messages: list[dict[str, str]] = []
-    if system_prompt:
-        messages.append({"role": "system", "content": system_prompt})
+    if cur_system:
+        messages.append({"role": "system", "content": cur_system})
+
+    total_turns = 0
+    total_completion_tokens = 0
+    last_tok_per_sec = 0.0
+    last_cached_tokens = 0
+
+    dim_start = "\x1b[2m"
+    ansi_reset = "\x1b[0m"
+
+    help_text = (
+        "Commands:\n"
+        "  /think                  Enable thinking mode\n"
+        "  /nothink                Disable thinking mode\n"
+        "  /effort <level>         Set reasoning effort (none|low|medium|high|xhigh)\n"
+        "  /temp <float>           Set sampling temperature\n"
+        "  /system <text>          Update system prompt\n"
+        "  /stats                  Show session and engine stats\n"
+        "  /clear                  Reset conversation history\n"
+        "  /help                   Show this help message\n"
+        "  /exit                   Quit chat\n"
+        '  """ ... """             Multiline input delimiters'
+    )
 
     print(
         f"mate chat ({engine.model_name}, isoquant_kv={engine.use_isoquant_kv}). "
-        "Type /clear to reset or /exit to quit.",
+        "Type /help for commands, /clear to reset, or /exit to quit.",
         flush=True,
     )
     while True:
         try:
-            user_text = input("> ").strip()
+            raw_line = input("> ")
         except (EOFError, KeyboardInterrupt):
             print()
             break
+        user_text = raw_line.strip()
         if not user_text:
             continue
+
+        # Multiline input via """ delimiters.
+        if user_text.startswith('"""'):
+            rest = user_text[3:]
+            if rest.endswith('"""') and len(rest) >= 3:
+                user_text = rest[:-3].strip()
+            else:
+                ml_lines: list[str] = []
+                if rest:
+                    ml_lines.append(rest)
+                while True:
+                    try:
+                        nxt = input("... ")
+                    except (EOFError, KeyboardInterrupt):
+                        break
+                    if nxt.rstrip().endswith('"""'):
+                        before = nxt.rstrip()[:-3]
+                        if before:
+                            ml_lines.append(before)
+                        break
+                    ml_lines.append(nxt)
+                user_text = "\n".join(ml_lines).strip()
+            if not user_text:
+                continue
+
         if user_text in ("/exit", "/quit"):
             break
+        if user_text == "/help":
+            print(help_text, flush=True)
+            continue
         if user_text in ("/clear", "/reset"):
-            messages = [{"role": "system", "content": system_prompt}] if system_prompt else []
+            messages = [{"role": "system", "content": cur_system}] if cur_system else []
             print("history cleared", flush=True)
+            continue
+        if user_text == "/think":
+            enable_thinking = True
+            if reasoning_effort == "none":
+                reasoning_effort = None
+            print("thinking enabled", flush=True)
+            continue
+        if user_text == "/nothink":
+            enable_thinking = False
+            print("thinking disabled", flush=True)
+            continue
+        if user_text.startswith("/effort"):
+            parts = user_text.split(None, 1)
+            val = parts[1].strip().lower() if len(parts) > 1 else ""
+            if val not in ("none", "low", "medium", "high", "xhigh"):
+                print("usage: /effort <none|low|medium|high|xhigh>", flush=True)
+            else:
+                reasoning_effort = val
+                if val == "none":
+                    enable_thinking = False
+                print(f"reasoning_effort={reasoning_effort}", flush=True)
+            continue
+        if user_text.startswith("/temp"):
+            parts = user_text.split(None, 1)
+            try:
+                if len(parts) < 2:
+                    raise ValueError("missing value")
+                new_t = float(parts[1].strip())
+                if new_t < 0.0:
+                    raise ValueError("negative")
+                cur_temp = new_t
+                print(f"temperature={cur_temp}", flush=True)
+            except ValueError:
+                print("usage: /temp <non-negative float>", flush=True)
+            continue
+        if user_text.startswith("/system"):
+            parts = user_text.split(None, 1)
+            new_sys = parts[1].strip() if len(parts) > 1 else ""
+            cur_system = new_sys or None
+            if messages and messages[0].get("role") == "system":
+                if cur_system:
+                    messages[0]["content"] = cur_system
+                else:
+                    messages.pop(0)
+            elif cur_system:
+                messages.insert(0, {"role": "system", "content": cur_system})
+            print(f"system prompt updated ({'set' if cur_system else 'cleared'})", flush=True)
+            continue
+        if user_text == "/stats":
+            print(
+                f"turns={total_turns} completion_tokens={total_completion_tokens} "
+                f"last={last_tok_per_sec:.1f} tok/s cached={last_cached_tokens} "
+                f"temp={cur_temp} think={enable_thinking} effort={reasoning_effort}",
+                flush=True,
+            )
             continue
 
         messages.append({"role": "user", "content": user_text})
         reply_parts: list[str] = []
         last_chunk: StreamChunk | None = None
+        parser = StreamParser(parse_thinking=(enable_thinking is not False), parse_tool_calls=False)
+        in_thinking = False
+
+        def _render_events(events: list[Any]) -> None:
+            nonlocal in_thinking
+            for ev in events:
+                if isinstance(ev, ThinkDelta) and ev.text:
+                    if not in_thinking:
+                        sys.stdout.write(f"{dim_start}[thinking]\n")
+                        in_thinking = True
+                    sys.stdout.write(ev.text)
+                    sys.stdout.flush()
+                elif isinstance(ev, TextDelta) and ev.text:
+                    if in_thinking:
+                        sys.stdout.write(f"{ansi_reset}\n")
+                        in_thinking = False
+                    sys.stdout.write(ev.text)
+                    sys.stdout.flush()
+                    reply_parts.append(ev.text)
+
+        sc_params, sc_var_kw = _get_callable_signature_info(engine.stream_chat)
+        sc_kw: dict[str, Any] = {}
+        if enable_thinking is not None and (sc_var_kw or "enable_thinking" in sc_params):
+            sc_kw["enable_thinking"] = enable_thinking
+        if reasoning_effort is not None and (sc_var_kw or "reasoning_effort" in sc_params):
+            sc_kw["reasoning_effort"] = reasoning_effort
+
         for chunk in engine.stream_chat(
             messages,
             max_tokens=max_tokens,
-            temperature=temperature,
+            temperature=cur_temp,
             top_p=top_p,
+            **sc_kw,
         ):
             if chunk.text:
-                sys.stdout.write(chunk.text)
-                sys.stdout.flush()
-                reply_parts.append(chunk.text)
+                _render_events(parser.feed(chunk.text))
             last_chunk = chunk
+        _render_events(parser.flush())
+        if in_thinking:
+            sys.stdout.write(ansi_reset)
         sys.stdout.write("\n")
+        sys.stdout.flush()
+
+        total_turns += 1
         if last_chunk is not None:
+            last_tok_per_sec = float(last_chunk.tok_per_sec)
+            last_cached_tokens = int(getattr(last_chunk, "cached_tokens", 0) or 0)
+            total_completion_tokens += int(last_chunk.completion_tokens)
             print(
-                f"[{last_chunk.completion_tokens} tok, {last_chunk.tok_per_sec:.1f} tok/s, "
-                f"kv {last_chunk.kv_compression_ratio:.2f}x]",
+                f"[{last_tok_per_sec:.1f} tok/s | cached: {last_cached_tokens}]",
                 flush=True,
             )
         messages.append({"role": "assistant", "content": "".join(reply_parts)})
+
