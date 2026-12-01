@@ -12,7 +12,7 @@ from typing import Protocol
 
 import numpy as np
 import torch
-from safetensors.torch import load_file, save_file
+from safetensors.torch import save_file
 
 from . import cuda_ext
 from ._bridge import get_lib, get_max_gpu_ops, np_ptr
@@ -3513,13 +3513,28 @@ def save_checkpoint(
 
 def load_checkpoint(
     path: str | Path,
+    *,
+    device: str | torch.device = "cpu",
 ) -> tuple[dict[str, QuantizedMatrix], dict[str, torch.Tensor], dict[str, object]]:
     """Load a CPTC-TQIR Safetensors checkpoint back into QuantizedMatrix objects."""
     from safetensors import safe_open
 
-    with safe_open(str(path), framework="pt", device="cpu") as f:
+    dev = torch.device(device)
+    if dev.type == "cuda":
+        idx = (
+            dev.index
+            if dev.index is not None
+            else (torch.cuda.current_device() if torch.cuda.is_available() else 0)
+        )
+        st_device = f"cuda:{idx}"
+    elif dev.type == "cpu":
+        st_device = "cpu"
+    else:
+        st_device = str(dev)
+
+    with safe_open(str(path), framework="pt", device=st_device) as f:
         raw_meta = f.metadata() or {}
-    tensors = load_file(str(path), device="cpu")
+        tensors = {k: f.get_tensor(k) for k in f.keys()}
     layers_meta = json.loads(raw_meta.get("layers", "{}"))
     model_meta = json.loads(raw_meta.get("model", "{}"))
 

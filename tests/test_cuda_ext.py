@@ -200,7 +200,7 @@ def test_cuda_build_cache_and_prebuilt_guard(tmp_path, monkeypatch) -> None:
     from mate.cuda_ext import _build
 
     jobs = _build._default_max_jobs()
-    assert 2 <= jobs <= 11
+    assert 2 <= jobs <= 16
 
     monkeypatch.setenv("MATE_CUDA_EXT_CACHE", str(tmp_path))
     monkeypatch.delenv("MATE_CUDA_FORCE_REBUILD", raising=False)

@@ -386,7 +386,12 @@ class _FusedDoubleHadamardProjection(nn.Module):
 
     def _finish_packed(self, z: torch.Tensor) -> torch.Tensor:
         if z.is_cuda and cuda_ext.is_available() and self.subspace_dim_out in (64, 128):
-            y = cuda_ext.signed_fwht(z, self.signs_out, self.subspace_dim_out, inverse=True)
+            try:
+                y = cuda_ext.signed_fwht(
+                    z, self.signs_out, self.subspace_dim_out, inverse=True, out_dtype=z.dtype
+                )
+            except TypeError:
+                y = cuda_ext.signed_fwht(z, self.signs_out, self.subspace_dim_out, inverse=True)
             return y if y.dtype == z.dtype else y.to(z.dtype)
         y = _dh_signed_fwht(z, self.signs_out, self.subspace_dim_out, inverse=True)
         return y if y.dtype == z.dtype else y.to(z.dtype)
@@ -440,9 +445,13 @@ class _FusedDoubleHadamardProjection(nn.Module):
         return self._split_and_bias(y)
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        zs = self.inner_fused(x)
-        z_cat = torch.cat(zs, dim=-1)
-        return self._split_and_bias(self._finish_packed(z_cat))
+        if hasattr(self.inner_fused, "forward_packed"):
+            z = self.inner_fused.forward_packed(x)
+        elif self.inner_fused.has_contiguous_packed and self.inner_fused.fused_linear is not None:
+            z = self.inner_fused.fused_linear(x)
+        else:
+            z = torch.cat(self.inner_fused(x), dim=-1)
+        return self._split_and_bias(self._finish_packed(z))
 
 
 def _try_fuse_siblings(siblings: Sequence[nn.Module]) -> Any:
@@ -1059,6 +1068,8 @@ class FastDecodeRunner:
         self._greedy_next_token: torch.Tensor | None = None
         self._greedy_has_step_advance: bool = False
         self._greedy_graph_r4_short: bool = False
+        self._pin_tok_bufs: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._pin_tok_evs: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
 
         self._verify_graphs: dict[int, Any] = {}
         self._verify_static_ids: dict[int, torch.Tensor] = {}
@@ -4193,11 +4204,15 @@ class FastDecodeRunner:
                     self._sync_device()
                     t_decode_start = time.perf_counter()
                 assert active_graph is not None and active_next_tok is not None
-                host_bufs = (
-                    torch.empty((1,), dtype=torch.long, pin_memory=True),
-                    torch.empty((1,), dtype=torch.long, pin_memory=True),
-                )
-                evs = (torch.cuda.Event(), torch.cuda.Event())
+                if self._pin_tok_bufs is None:
+                    self._pin_tok_bufs = (
+                        torch.empty((1,), dtype=torch.long, pin_memory=True),
+                        torch.empty((1,), dtype=torch.long, pin_memory=True),
+                    )
+                if self._pin_tok_evs is None:
+                    self._pin_tok_evs = (torch.cuda.Event(), torch.cuda.Event())
+                host_bufs = self._pin_tok_bufs
+                evs = self._pin_tok_evs
                 # Enqueue step 0
                 self._load_static_token_id(pending_tok_t if pending_tok_t is not None else pending_tok)
                 self._static_pos.fill_(cur_pos)

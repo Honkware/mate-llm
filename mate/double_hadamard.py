@@ -421,7 +421,9 @@ class DoubleHadamardTrellisLinear(nn.Module):
         if z.is_cuda and self.subspace_dim_out in (64, 128):
             from . import cuda_ext
             if cuda_ext.is_available():
-                y_pad = cuda_ext.signed_fwht(z, self.signs_out, self.subspace_dim_out, inverse=True)
+                y_pad = cuda_ext.signed_fwht(
+                    z, self.signs_out, self.subspace_dim_out, inverse=True, out_dtype=z.dtype
+                )
                 if y_pad.dtype != z.dtype:
                     y_pad = y_pad.to(z.dtype)
                 y = y_pad[..., : self.out_features]

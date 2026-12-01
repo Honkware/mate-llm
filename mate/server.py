@@ -4722,6 +4722,8 @@ class MateEngine:
         batch_spec_min: int = 1,
         enable_frontier_replay: bool = False,
         s2_moe_controller: S2MoEAdaptiveSpecController | None = None,
+        default_enable_thinking: bool | None = None,
+        default_reasoning_effort: str | None = None,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -4740,6 +4742,8 @@ class MateEngine:
         self.enable_continuous_batching = bool(enable_continuous_batching)
         self.enable_frontier_replay = bool(enable_frontier_replay)
         self.s2_moe_controller = s2_moe_controller
+        self.default_enable_thinking = default_enable_thinking
+        self.default_reasoning_effort = default_reasoning_effort
 
         self._zero_copy_e8 = bool(
             use_isoquant_kv and kv_backend == "e8" and enable_fast_e8_attention(model)
@@ -4836,25 +4840,81 @@ class MateEngine:
         *,
         tools: list[dict[str, Any]] | None = None,
         enable_thinking: bool | None = None,
+        reasoning_effort: str | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
     ) -> str:
         apply_fn = getattr(self.tokenizer, "apply_chat_template", None)
         if callable(apply_fn):
+            tmpl_kwargs: dict[str, Any] = (
+                dict(chat_template_kwargs) if isinstance(chat_template_kwargs, dict) else {}
+            )
+            eff_reasoning_effort = (
+                reasoning_effort
+                if reasoning_effort is not None
+                else tmpl_kwargs.pop("reasoning_effort", None)
+            )
+            if eff_reasoning_effort is None:
+                eff_reasoning_effort = self.default_reasoning_effort
+
+            eff_enable_thinking = (
+                enable_thinking
+                if enable_thinking is not None
+                else tmpl_kwargs.pop("enable_thinking", None)
+            )
+            if eff_enable_thinking is None:
+                eff_enable_thinking = self.default_enable_thinking
+            if eff_reasoning_effort == "none" and eff_enable_thinking is None:
+                eff_enable_thinking = False
+
             extra_kw: dict[str, Any] = {}
-            if tools or enable_thinking is not None:
+            if (
+                tools
+                or eff_enable_thinking is not None
+                or eff_reasoning_effort is not None
+                or tmpl_kwargs
+            ):
                 param_names, has_var_kw = _get_callable_signature_info(apply_fn)
                 if tools and (has_var_kw or "tools" in param_names):
                     extra_kw["tools"] = tools
-                if enable_thinking is not None and (has_var_kw or "enable_thinking" in param_names):
-                    extra_kw["enable_thinking"] = enable_thinking
+                if eff_enable_thinking is not None and (
+                    has_var_kw or "enable_thinking" in param_names
+                ):
+                    extra_kw["enable_thinking"] = eff_enable_thinking
+                if eff_reasoning_effort is not None and (
+                    has_var_kw or "reasoning_effort" in param_names
+                ):
+                    extra_kw["reasoning_effort"] = eff_reasoning_effort
+                for k, v in tmpl_kwargs.items():
+                    if k not in ("tokenize", "add_generation_prompt") and (
+                        has_var_kw or k in param_names
+                    ):
+                        extra_kw[k] = v
+
             if extra_kw:
-                try:
-                    rendered = apply_fn(
-                        messages, tokenize=False, add_generation_prompt=True, **extra_kw
-                    )
-                    if isinstance(rendered, str):
-                        return rendered
-                except Exception:
-                    pass
+                candidate_kwargs: list[dict[str, Any]] = [extra_kw]
+                if "reasoning_effort" in extra_kw:
+                    no_effort = {k: v for k, v in extra_kw.items() if k != "reasoning_effort"}
+                    if no_effort:
+                        candidate_kwargs.append(no_effort)
+                if "enable_thinking" in extra_kw:
+                    no_think = {
+                        k: v
+                        for k, v in extra_kw.items()
+                        if k not in ("reasoning_effort", "enable_thinking")
+                    }
+                    if no_think:
+                        candidate_kwargs.append(no_think)
+                if "tools" in extra_kw and len(extra_kw) > 1:
+                    candidate_kwargs.append({"tools": extra_kw["tools"]})
+                for cand in candidate_kwargs:
+                    try:
+                        rendered = apply_fn(
+                            messages, tokenize=False, add_generation_prompt=True, **cand
+                        )
+                        if isinstance(rendered, str):
+                            return rendered
+                    except Exception:
+                        pass
             try:
                 rendered = apply_fn(messages, tokenize=False, add_generation_prompt=True)
                 if isinstance(rendered, str):
@@ -5735,7 +5795,7 @@ class MateEngine:
     def stream_chat(
         self,
         messages: list[dict[str, Any]],
-        max_tokens: int = 128,
+        max_tokens: int = 2048,
         temperature: float = 0.0,
         top_p: float = 1.0,
         stop: list[str] | str | None = None,
@@ -5744,8 +5804,16 @@ class MateEngine:
         adapter_id: str = "",
         session_id: str | None = None,
         fsm: Any = None,
+        enable_thinking: bool | None = None,
+        reasoning_effort: str | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
     ) -> Iterator[StreamChunk]:
-        prompt = self.format_chat(messages)
+        prompt = self.format_chat(
+            messages,
+            enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+            chat_template_kwargs=chat_template_kwargs,
+        )
         yield from self.stream_generate(
             prompt,
             max_tokens=max_tokens,
@@ -5761,7 +5829,7 @@ class MateEngine:
     def chat(
         self,
         messages: list[dict[str, Any]],
-        max_tokens: int = 128,
+        max_tokens: int = 2048,
         temperature: float = 0.0,
         top_p: float = 1.0,
         stop: list[str] | str | None = None,
@@ -5770,8 +5838,16 @@ class MateEngine:
         adapter_id: str = "",
         session_id: str | None = None,
         fsm: Any = None,
+        enable_thinking: bool | None = None,
+        reasoning_effort: str | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        prompt = self.format_chat(messages)
+        prompt = self.format_chat(
+            messages,
+            enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+            chat_template_kwargs=chat_template_kwargs,
+        )
         return self.generate(
             prompt,
             max_tokens=max_tokens,
@@ -5963,7 +6039,9 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
             raw_max = body.get("max_tokens")
             max_field = "max_tokens"
         if raw_max is None:
-            max_tokens = 128
+            engine = getattr(self.server, "engine", None)
+            max_seq = int(getattr(engine, "max_seq_len", 2048) or 2048)
+            max_tokens = min(2048, max(1, max_seq))
         elif isinstance(raw_max, bool) or not isinstance(raw_max, int):
             self._send_error_json(400, f"field '{max_field}' must be an integer")
             return None
@@ -6367,39 +6445,114 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
             return
         max_tokens, temperature, top_p, stop = parsed_params
 
+        raw_reasoning_effort = body.get("reasoning_effort")
+        reasoning_effort: str | None = None
+        if raw_reasoning_effort is not None:
+            if not isinstance(raw_reasoning_effort, str) or raw_reasoning_effort.lower() not in (
+                "none",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+            ):
+                self._send_error_json(
+                    400,
+                    "field 'reasoning_effort' must be one of 'none', 'low', 'medium', 'high', 'xhigh'",
+                )
+                return
+            reasoning_effort = raw_reasoning_effort.lower()
+
+        raw_enable_thinking = body.get("enable_thinking")
+        enable_thinking: bool | None = None
+        if raw_enable_thinking is not None:
+            if not isinstance(raw_enable_thinking, bool):
+                self._send_error_json(400, "field 'enable_thinking' must be a boolean")
+                return
+            enable_thinking = raw_enable_thinking
+
+        raw_chat_template_kwargs = body.get("chat_template_kwargs")
+        chat_template_kwargs: dict[str, Any] | None = None
+        if raw_chat_template_kwargs is not None:
+            if not isinstance(raw_chat_template_kwargs, dict):
+                self._send_error_json(400, "field 'chat_template_kwargs' must be an object")
+                return
+            chat_template_kwargs = dict(raw_chat_template_kwargs)
+
+        if reasoning_effort == "none" and enable_thinking is None:
+            enable_thinking = False
+
         engine = self.server.engine
         model_id = str(body.get("model") or engine.model_name)
         stream = bool(body.get("stream", False))
         tenant_id = str(body.get("tenant_id") or self.headers.get("X-Tenant-Id") or "")
         adapter_id = str(body.get("adapter_id") or "")
         session_id = body.get("session_id")
+        session_id_str = str(session_id) if session_id is not None else None
 
         req_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
         call_id_fn = lambda _idx: f"call_{uuid.uuid4().hex[:24]}"
 
+        rendered_prompt: str | None = None
         start_in_thinking = False
         format_chat_fn = getattr(engine, "format_chat", None)
         if callable(format_chat_fn):
             try:
-                rendered_prompt = format_chat_fn(messages)
-                if isinstance(rendered_prompt, str):
+                fmt_params, fmt_var_kw = _get_callable_signature_info(format_chat_fn)
+                fmt_kwargs: dict[str, Any] = {}
+                if enable_thinking is not None and (fmt_var_kw or "enable_thinking" in fmt_params):
+                    fmt_kwargs["enable_thinking"] = enable_thinking
+                if reasoning_effort is not None and (fmt_var_kw or "reasoning_effort" in fmt_params):
+                    fmt_kwargs["reasoning_effort"] = reasoning_effort
+                if chat_template_kwargs is not None and (
+                    fmt_var_kw or "chat_template_kwargs" in fmt_params
+                ):
+                    fmt_kwargs["chat_template_kwargs"] = chat_template_kwargs
+                rendered = format_chat_fn(messages, **fmt_kwargs)
+                if isinstance(rendered, str):
+                    rendered_prompt = rendered
                     start_in_thinking = rendered_prompt.rstrip().endswith("<think>")
             except Exception:
+                rendered_prompt = None
                 start_in_thinking = False
+
+        def _filter_chat_kwargs(fn: Any) -> dict[str, Any]:
+            c_params, c_var_kw = _get_callable_signature_info(fn)
+            extra: dict[str, Any] = {}
+            if enable_thinking is not None and (c_var_kw or "enable_thinking" in c_params):
+                extra["enable_thinking"] = enable_thinking
+            if reasoning_effort is not None and (c_var_kw or "reasoning_effort" in c_params):
+                extra["reasoning_effort"] = reasoning_effort
+            if chat_template_kwargs is not None and (c_var_kw or "chat_template_kwargs" in c_params):
+                extra["chat_template_kwargs"] = chat_template_kwargs
+            return extra
 
         if not stream:
             try:
-                res = engine.chat(
-                    messages,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    top_p=top_p,
-                    stop=stop,
-                    tenant_id=tenant_id,
-                    adapter_id=adapter_id,
-                    session_id=str(session_id) if session_id is not None else None,
-                )
+                gen_fn = getattr(engine, "generate", None)
+                if rendered_prompt is not None and callable(gen_fn):
+                    res = gen_fn(
+                        rendered_prompt,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                        top_p=top_p,
+                        stop=stop,
+                        tenant_id=tenant_id,
+                        adapter_id=adapter_id,
+                        session_id=session_id_str,
+                    )
+                else:
+                    res = engine.chat(
+                        messages,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                        top_p=top_p,
+                        stop=stop,
+                        tenant_id=tenant_id,
+                        adapter_id=adapter_id,
+                        session_id=session_id_str,
+                        **_filter_chat_kwargs(engine.chat),
+                    )
             except Exception as exc:
                 self._send_error_json(500, f"internal server error: {exc}", err_type="api_error")
                 return
@@ -6465,16 +6618,30 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            gen = engine.stream_chat(
-                messages,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                stop=stop,
-                tenant_id=tenant_id,
-                adapter_id=adapter_id,
-                session_id=str(session_id) if session_id is not None else None,
-            )
+            stream_gen_fn = getattr(engine, "stream_generate", None)
+            if rendered_prompt is not None and callable(stream_gen_fn):
+                gen = stream_gen_fn(
+                    rendered_prompt,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    stop=stop,
+                    tenant_id=tenant_id,
+                    adapter_id=adapter_id,
+                    session_id=session_id_str,
+                )
+            else:
+                gen = engine.stream_chat(
+                    messages,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    stop=stop,
+                    tenant_id=tenant_id,
+                    adapter_id=adapter_id,
+                    session_id=session_id_str,
+                    **_filter_chat_kwargs(engine.stream_chat),
+                )
             first_chunk = next(gen, None)
         except Exception as exc:
             self._send_error_json(500, f"internal server error: {exc}", err_type="api_error")
@@ -6699,6 +6866,8 @@ def serve_model(
     batch_spec_threshold: float = 0.0,
     batch_spec_min: int = 1,
     offline: bool = False,
+    default_enable_thinking: bool | None = None,
+    default_reasoning_effort: str | None = None,
 ) -> None:
     """Load a Hugging Face model (or MATE checkpoint) and serve OpenAI-compatible HTTP endpoints."""
     model, tokenizer = _load_model_and_tokenizer(
@@ -6730,6 +6899,8 @@ def serve_model(
         draft_bits=draft_bits,
         batch_spec_threshold=batch_spec_threshold,
         batch_spec_min=batch_spec_min,
+        default_enable_thinking=default_enable_thinking,
+        default_reasoning_effort=default_reasoning_effort,
     )
     server = create_server(engine, host=host, port=port, verbose=verbose)
     bound_host, bound_port = server.server_address[:2]

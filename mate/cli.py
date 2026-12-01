@@ -323,12 +323,21 @@ def _resolve_launch_target_and_flags(
     return target, flags, plan
 
 
+def _resolve_thinking_defaults(args: argparse.Namespace) -> tuple[bool | None, str | None]:
+    default_enable_thinking: bool | None = False if getattr(args, "no_thinking", False) else None
+    default_reasoning_effort: str | None = getattr(args, "reasoning_effort", None)
+    if default_reasoning_effort == "none" and default_enable_thinking is None:
+        default_enable_thinking = False
+    return default_enable_thinking, default_reasoning_effort
+
+
 def _cmd_serve(args: argparse.Namespace) -> None:
     from .server import serve_model
 
     target, flags, plan = _resolve_launch_target_and_flags(args, default_ctx=4096)
     if plan is not None:
         print(plan.format_table(), flush=True)
+    default_enable_thinking, default_reasoning_effort = _resolve_thinking_defaults(args)
 
     serve_model(
         model_id_or_path=target,
@@ -349,6 +358,8 @@ def _cmd_serve(args: argparse.Namespace) -> None:
         batch_spec_threshold=args.batch_spec_threshold,
         batch_spec_min=args.batch_spec_min,
         offline=bool(args.offline),
+        default_enable_thinking=default_enable_thinking,
+        default_reasoning_effort=default_reasoning_effort,
     )
 
 
@@ -361,6 +372,7 @@ def _cmd_chat(args: argparse.Namespace) -> None:
         mapped = SHORT_ALIASES.get(target.lower().replace("_", "-")) or SHORT_ALIASES.get(target.lower())
         if mapped:
             target = mapped
+    default_enable_thinking, default_reasoning_effort = _resolve_thinking_defaults(args)
     model, tokenizer = _load_model_and_tokenizer(
         target,
         quantize_bits=args.bits,
@@ -383,6 +395,8 @@ def _cmd_chat(args: argparse.Namespace) -> None:
         draft_bits=args.draft_bits,
         batch_spec_threshold=args.batch_spec_threshold,
         batch_spec_min=args.batch_spec_min,
+        default_enable_thinking=default_enable_thinking,
+        default_reasoning_effort=default_reasoning_effort,
     )
     run_interactive_chat(
         engine,
@@ -411,6 +425,7 @@ def _cmd_fit(args: argparse.Namespace) -> None:
 
 def _cmd_run(args: argparse.Namespace) -> None:
     target, flags, plan = _resolve_launch_target_and_flags(args, default_ctx=8192)
+    default_enable_thinking, default_reasoning_effort = _resolve_thinking_defaults(args)
     mode = "serve" if args.serve else ("one_shot" if args.prompt is not None else "interactive")
     resolved_launch: dict[str, Any] = {
         "mode": mode,
@@ -422,6 +437,8 @@ def _cmd_run(args: argparse.Namespace) -> None:
         "prompt": args.prompt,
         "max_tokens": args.max_tokens,
         "temperature": args.temperature,
+        "reasoning_effort": default_reasoning_effort,
+        "enable_thinking": default_enable_thinking,
         "launch_flags": flags,
     }
     if plan is not None:
@@ -464,6 +481,8 @@ def _cmd_run(args: argparse.Namespace) -> None:
             batch_spec_threshold=args.batch_spec_threshold,
             batch_spec_min=args.batch_spec_min,
             offline=bool(args.offline),
+            default_enable_thinking=default_enable_thinking,
+            default_reasoning_effort=default_reasoning_effort,
         )
         return
 
@@ -491,6 +510,8 @@ def _cmd_run(args: argparse.Namespace) -> None:
         draft_bits=args.draft_bits,
         batch_spec_threshold=args.batch_spec_threshold,
         batch_spec_min=args.batch_spec_min,
+        default_enable_thinking=default_enable_thinking,
+        default_reasoning_effort=default_reasoning_effort,
     )
 
     if args.prompt is not None:
@@ -567,9 +588,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--host", default="127.0.0.1", help="Bind host when --serve is set (default: 127.0.0.1)")
     p_run.add_argument("--port", type=int, default=8000, help="Bind port when --serve is set (default: 8000)")
     p_run.add_argument("--ctx", "--max-seq-len", dest="ctx", type=int, default=8192, help="Target context length in tokens (default: 8192)")
-    p_run.add_argument("--max-tokens", type=int, default=256, help="Maximum generated tokens per turn (default: 256)")
+    p_run.add_argument("--max-tokens", type=int, default=2048, help="Maximum generated tokens per turn (default: 2048)")
     p_run.add_argument("--temperature", type=float, default=0.7, help="Sampling temperature (default: 0.7)")
     p_run.add_argument("--system", default=None, help="Optional system prompt for chat or one-shot runs")
+    p_run.add_argument(
+        "--reasoning-effort",
+        choices=("none", "low", "medium", "high", "xhigh"),
+        default=None,
+        help="Reasoning effort level for thinking models (default: model default)",
+    )
+    p_run.add_argument(
+        "--no-thinking",
+        action="store_true",
+        help="Disable thinking/reasoning mode in the chat template",
+    )
     p_run.add_argument("--vram-gb", type=float, default=None, help="Override detected GPU VRAM in GB (0 for CPU-only)")
     p_run.add_argument("--ram-gb", type=float, default=None, help="Override detected host RAM in GB")
     p_run.add_argument("--compute-cap", default=None, help="Override GPU compute capability (e.g. sm_89, sm_120a)")
@@ -628,6 +660,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--bits", type=int, default=None, help="Quantize in-place at this bitwidth before serving")
     p_srv.add_argument("--checkpoint", type=Path, default=None, help="Optional pre-quantized MATE .safetensors checkpoint")
     p_srv.add_argument("--max-seq-len", "--ctx", dest="max_seq_len", type=int, default=4096)
+    p_srv.add_argument(
+        "--reasoning-effort",
+        choices=("none", "low", "medium", "high", "xhigh"),
+        default=None,
+        help="Default reasoning effort level for thinking models (default: model default)",
+    )
+    p_srv.add_argument(
+        "--no-thinking",
+        action="store_true",
+        help="Disable thinking/reasoning mode by default in the chat template",
+    )
     p_srv.add_argument("--vram-gb", type=float, default=None, help="Override detected GPU VRAM in GB (0 for CPU-only)")
     p_srv.add_argument("--ram-gb", type=float, default=None, help="Override detected host RAM in GB")
     p_srv.add_argument("--compute-cap", default=None, help="Override GPU compute capability (e.g. sm_89, sm_120a)")
@@ -676,9 +719,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--bits", type=int, default=None, help="Quantize in-place at this bitwidth before chatting")
     p_chat.add_argument("--checkpoint", type=Path, default=None, help="Optional pre-quantized MATE .safetensors checkpoint")
     p_chat.add_argument("--max-seq-len", "--ctx", dest="max_seq_len", type=int, default=4096)
-    p_chat.add_argument("--max-tokens", type=int, default=256)
+    p_chat.add_argument("--max-tokens", type=int, default=2048)
     p_chat.add_argument("--temperature", type=float, default=0.7)
     p_chat.add_argument("--system", default=None)
+    p_chat.add_argument(
+        "--reasoning-effort",
+        choices=("none", "low", "medium", "high", "xhigh"),
+        default=None,
+        help="Reasoning effort level for thinking models (default: model default)",
+    )
+    p_chat.add_argument(
+        "--no-thinking",
+        action="store_true",
+        help="Disable thinking/reasoning mode in the chat template",
+    )
     p_chat.add_argument("--offline", action="store_true", help="Use only local paths and local HF cache (zero network)")
     p_chat.add_argument(
         "--backend",

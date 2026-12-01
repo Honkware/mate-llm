@@ -86,11 +86,45 @@ static inline c10::ScalarType code_to_scalar_type(int64_t code) {
 //   subspace block. Pure register warp-butterfly (__shfl_xor_sync), 0 smem.
 // ===========================================================================
 
-template <typename InT, typename SignT, int SUBSPACE_DIM, bool INVERSE>
+__device__ __forceinline__ void store_fwht_pair(
+    float* __restrict__ base, int lane, float v0, float v1) {
+    reinterpret_cast<float2*>(base)[lane] = make_float2(v0, v1);
+}
+
+__device__ __forceinline__ void store_fwht_pair(
+    __half* __restrict__ base, int lane, float v0, float v1) {
+    reinterpret_cast<__half2*>(base)[lane] = __floats2half2_rn(v0, v1);
+}
+
+__device__ __forceinline__ void store_fwht_pair(
+    __nv_bfloat16* __restrict__ base, int lane, float v0, float v1) {
+    reinterpret_cast<__nv_bfloat162*>(base)[lane] = __floats2bfloat162_rn(v0, v1);
+}
+
+__device__ __forceinline__ void store_fwht_quad(
+    float* __restrict__ base, int lane, float v0, float v1, float v2, float v3) {
+    reinterpret_cast<float4*>(base)[lane] = make_float4(v0, v1, v2, v3);
+}
+
+__device__ __forceinline__ void store_fwht_quad(
+    __half* __restrict__ base, int lane, float v0, float v1, float v2, float v3) {
+    __half2* p = reinterpret_cast<__half2*>(base);
+    p[lane * 2 + 0] = __floats2half2_rn(v0, v1);
+    p[lane * 2 + 1] = __floats2half2_rn(v2, v3);
+}
+
+__device__ __forceinline__ void store_fwht_quad(
+    __nv_bfloat16* __restrict__ base, int lane, float v0, float v1, float v2, float v3) {
+    __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(base);
+    p[lane * 2 + 0] = __floats2bfloat162_rn(v0, v1);
+    p[lane * 2 + 1] = __floats2bfloat162_rn(v2, v3);
+}
+
+template <typename InT, typename SignT, typename OutT, int SUBSPACE_DIM, bool INVERSE>
 __global__ void signed_fwht_kernel(
     const InT* __restrict__ x_in,
     const SignT* __restrict__ signs_in,
-    float* __restrict__ x_out,
+    OutT* __restrict__ x_out,
     int64_t total_groups,
     int n_groups) {
     const int tid = static_cast<int>(threadIdx.x);
@@ -149,7 +183,7 @@ __global__ void signed_fwht_kernel(
             v1 *= s1;
         }
 
-        reinterpret_cast<float2*>(x_out + row_off)[lane] = make_float2(v0, v1);
+        store_fwht_pair(x_out + row_off, lane, v0, v1);
     } else {
         // SUBSPACE_DIM == 128 (4 elements per lane)
         const int i0 = lane * 4;
@@ -209,16 +243,15 @@ __global__ void signed_fwht_kernel(
             v3 *= s3;
         }
 
-        reinterpret_cast<float4*>(x_out + row_off)[lane] =
-            make_float4(v0, v1, v2, v3);
+        store_fwht_quad(x_out + row_off, lane, v0, v1, v2, v3);
     }
 }
 
-template <typename InT, typename SignT>
+template <typename InT, typename SignT, typename OutT>
 static void dispatch_signed_fwht_dim(
     const InT* x_ptr,
     const SignT* s_ptr,
-    float* out_ptr,
+    OutT* out_ptr,
     int64_t total_groups,
     int n_groups,
     int64_t subspace_dim,
@@ -230,49 +263,76 @@ static void dispatch_signed_fwht_dim(
 
     if (subspace_dim == 128) {
         if (inverse) {
-            signed_fwht_kernel<InT, SignT, 128, true><<<grid, threads, 0, stream>>>(
+            signed_fwht_kernel<InT, SignT, OutT, 128, true><<<grid, threads, 0, stream>>>(
                 x_ptr, s_ptr, out_ptr, total_groups, n_groups);
         } else {
-            signed_fwht_kernel<InT, SignT, 128, false><<<grid, threads, 0, stream>>>(
+            signed_fwht_kernel<InT, SignT, OutT, 128, false><<<grid, threads, 0, stream>>>(
                 x_ptr, s_ptr, out_ptr, total_groups, n_groups);
         }
     } else {
         if (inverse) {
-            signed_fwht_kernel<InT, SignT, 64, true><<<grid, threads, 0, stream>>>(
+            signed_fwht_kernel<InT, SignT, OutT, 64, true><<<grid, threads, 0, stream>>>(
                 x_ptr, s_ptr, out_ptr, total_groups, n_groups);
         } else {
-            signed_fwht_kernel<InT, SignT, 64, false><<<grid, threads, 0, stream>>>(
+            signed_fwht_kernel<InT, SignT, OutT, 64, false><<<grid, threads, 0, stream>>>(
                 x_ptr, s_ptr, out_ptr, total_groups, n_groups);
         }
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+template <typename InT, typename SignT>
+static void dispatch_signed_fwht_out(
+    const InT* x_ptr,
+    const SignT* s_ptr,
+    torch::Tensor& out,
+    int64_t total_groups,
+    int n_groups,
+    int64_t subspace_dim,
+    bool inverse,
+    cudaStream_t stream) {
+    if (out.scalar_type() == torch::kFloat32) {
+        dispatch_signed_fwht_dim<InT, SignT, float>(
+            x_ptr, s_ptr, out.data_ptr<float>(),
+            total_groups, n_groups, subspace_dim, inverse, stream);
+    } else if (out.scalar_type() == torch::kFloat16) {
+        dispatch_signed_fwht_dim<InT, SignT, __half>(
+            x_ptr, s_ptr, reinterpret_cast<__half*>(out.data_ptr<at::Half>()),
+            total_groups, n_groups, subspace_dim, inverse, stream);
+    } else if (out.scalar_type() == torch::kBFloat16) {
+        dispatch_signed_fwht_dim<InT, SignT, __nv_bfloat16>(
+            x_ptr, s_ptr, reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
+            total_groups, n_groups, subspace_dim, inverse, stream);
+    } else {
+        TORCH_CHECK(false, "out must be float32, float16, or bfloat16");
+    }
+}
+
 template <typename InT>
 static void dispatch_signed_fwht_sign(
     const InT* x_ptr,
     const torch::Tensor& signs_in,
-    float* out_ptr,
+    torch::Tensor& out,
     int64_t total_groups,
     int n_groups,
     int64_t subspace_dim,
     bool inverse,
     cudaStream_t stream) {
     if (signs_in.scalar_type() == torch::kChar) {
-        dispatch_signed_fwht_dim<InT, int8_t>(
+        dispatch_signed_fwht_out<InT, int8_t>(
             x_ptr,
             signs_in.data_ptr<int8_t>(),
-            out_ptr,
+            out,
             total_groups,
             n_groups,
             subspace_dim,
             inverse,
             stream);
     } else if (signs_in.scalar_type() == torch::kFloat32) {
-        dispatch_signed_fwht_dim<InT, float>(
+        dispatch_signed_fwht_out<InT, float>(
             x_ptr,
             signs_in.data_ptr<float>(),
-            out_ptr,
+            out,
             total_groups,
             n_groups,
             subspace_dim,
@@ -287,7 +347,8 @@ torch::Tensor mate_cuda_signed_fwht(
     torch::Tensor x,
     torch::Tensor signs_in,
     int64_t subspace_dim,
-    bool inverse) {
+    bool inverse,
+    int64_t out_dtype_code = 0) {
     TORCH_CHECK(x.is_cuda(), "x must be a CUDA tensor");
     TORCH_CHECK(signs_in.is_cuda(), "signs_in must be a CUDA tensor");
     TORCH_CHECK(x.dim() >= 1, "x must have at least 1 dimension");
@@ -300,10 +361,12 @@ torch::Tensor mate_cuda_signed_fwht(
     TORCH_CHECK(signs_in.numel() == padded_in,
                 "signs_in length must match padded_in");
 
+    const c10::ScalarType out_st = code_to_scalar_type(out_dtype_code);
+
     c10::cuda::CUDAGuard device_guard(x.device());
     auto x_c = x.contiguous();
     auto signs_c = signs_in.contiguous();
-    auto out = torch::empty(x_c.sizes(), x_c.options().dtype(torch::kFloat32));
+    auto out = torch::empty(x_c.sizes(), x_c.options().dtype(out_st));
 
     const int64_t total_elems = x_c.numel();
     if (total_elems == 0) {
@@ -317,17 +380,17 @@ torch::Tensor mate_cuda_signed_fwht(
 
     if (x_c.scalar_type() == torch::kFloat32) {
         dispatch_signed_fwht_sign<float>(
-            x_c.data_ptr<float>(), signs_c, out.data_ptr<float>(),
+            x_c.data_ptr<float>(), signs_c, out,
             total_groups, n_groups, subspace_dim, inverse, stream);
     } else if (x_c.scalar_type() == torch::kFloat16) {
         dispatch_signed_fwht_sign<__half>(
             reinterpret_cast<const __half*>(x_c.data_ptr<at::Half>()),
-            signs_c, out.data_ptr<float>(),
+            signs_c, out,
             total_groups, n_groups, subspace_dim, inverse, stream);
     } else if (x_c.scalar_type() == torch::kBFloat16) {
         dispatch_signed_fwht_sign<__nv_bfloat16>(
             reinterpret_cast<const __nv_bfloat16*>(x_c.data_ptr<at::BFloat16>()),
-            signs_c, out.data_ptr<float>(),
+            signs_c, out,
             total_groups, n_groups, subspace_dim, inverse, stream);
     } else {
         TORCH_CHECK(false, "x must be float32, float16, or bfloat16");
@@ -4268,11 +4331,471 @@ torch::Tensor mate_cuda_cptc_decode_tiles_curvetq(
     return out;
 }
 
+// ===========================================================================
+// Kernel 7: mate_cuda_sample_logits
+//   Single-block sorting-free GPU top-k / top-p / temperature sampler.
+//   Supports [V] or [1, V] BF16/FP16/FP32 logits -> [1] int64 token ID.
+//   Uses O(V) 32-bin histogram pivot search + Gumbel-Max rejection (no sort,
+//   no host sync, CUDA-Graph safe).
+// ===========================================================================
+
+static constexpr int SAMPLE_BLOCK_THREADS = 256;
+static constexpr int SAMPLE_NUM_WARPS = SAMPLE_BLOCK_THREADS / 32;
+static constexpr int SAMPLE_HIST_BINS = 32;
+
+__device__ __forceinline__ float sanitize_logit_f32(float v) {
+    if (isnan(v) || v < -1e30f) return -1e30f;
+    if (v > 1e30f) return 1e30f;
+    return v;
+}
+
+__device__ __forceinline__ float gumbel_noise_u64(uint64_t seed, uint64_t idx) {
+    uint64_t x = seed ^ ((idx + 1ULL) * 0x9E3779B97F4A7C15ULL);
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    x = x ^ (x >> 31);
+    const float u = (static_cast<float>(x >> 40) + 0.5f) * (1.0f / 16777216.0f);
+    return -logf(-logf(u));
+}
+
+__device__ __forceinline__ void block_argmax_256(
+    float val,
+    int64_t idx,
+    float* sh_val,
+    int64_t* sh_idx,
+    float& out_val,
+    int64_t& out_idx) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float ov = __shfl_down_sync(0xFFFFFFFFu, val, offset);
+        const int64_t oi = __shfl_down_sync(0xFFFFFFFFu, idx, offset);
+        if (ov > val || (ov == val && oi >= 0 && (idx < 0 || oi < idx))) {
+            val = ov;
+            idx = oi;
+        }
+    }
+    if (lane == 0) {
+        sh_val[warp] = val;
+        sh_idx[warp] = idx;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float wv = (lane < SAMPLE_NUM_WARPS) ? sh_val[lane] : -INFINITY;
+        int64_t wi = (lane < SAMPLE_NUM_WARPS) ? sh_idx[lane] : -1;
+        #pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            const float ov = __shfl_down_sync(0xFFFFFFFFu, wv, offset);
+            const int64_t oi = __shfl_down_sync(0xFFFFFFFFu, wi, offset);
+            if (ov > wv || (ov == wv && oi >= 0 && (wi < 0 || oi < wi))) {
+                wv = ov;
+                wi = oi;
+            }
+        }
+        if (lane == 0) {
+            sh_val[0] = wv;
+            sh_idx[0] = wi;
+        }
+    }
+    __syncthreads();
+    out_val = sh_val[0];
+    out_idx = sh_idx[0];
+}
+
+__device__ __forceinline__ float block_reduce_sum_f32_256(float val, float* sh_buf) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val += __shfl_down_sync(0xFFFFFFFFu, val, offset);
+    }
+    if (lane == 0) {
+        sh_buf[warp] = val;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float wv = (lane < SAMPLE_NUM_WARPS) ? sh_buf[lane] : 0.0f;
+        #pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            wv += __shfl_down_sync(0xFFFFFFFFu, wv, offset);
+        }
+        if (lane == 0) {
+            sh_buf[0] = wv;
+        }
+    }
+    __syncthreads();
+    return sh_buf[0];
+}
+
+__device__ __forceinline__ int block_reduce_sum_i32_256(int val, int* sh_buf) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val += __shfl_down_sync(0xFFFFFFFFu, val, offset);
+    }
+    if (lane == 0) {
+        sh_buf[warp] = val;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        int wv = (lane < SAMPLE_NUM_WARPS) ? sh_buf[lane] : 0;
+        #pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            wv += __shfl_down_sync(0xFFFFFFFFu, wv, offset);
+        }
+        if (lane == 0) {
+            sh_buf[0] = wv;
+        }
+    }
+    __syncthreads();
+    return sh_buf[0];
+}
+
+__device__ __forceinline__ float block_reduce_min_f32_256(float val, float* sh_buf) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val = fminf(val, __shfl_down_sync(0xFFFFFFFFu, val, offset));
+    }
+    if (lane == 0) {
+        sh_buf[warp] = val;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float wv = (lane < SAMPLE_NUM_WARPS) ? sh_buf[lane] : INFINITY;
+        #pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            wv = fminf(wv, __shfl_down_sync(0xFFFFFFFFu, wv, offset));
+        }
+        if (lane == 0) {
+            sh_buf[0] = wv;
+        }
+    }
+    __syncthreads();
+    return sh_buf[0];
+}
+
+template <typename InT>
+__global__ void __launch_bounds__(SAMPLE_BLOCK_THREADS, 1)
+sample_logits_kernel(
+    const InT* __restrict__ logits,
+    int64_t* __restrict__ out_token,
+    int64_t vocab,
+    float temperature,
+    float top_p,
+    int64_t top_k,
+    uint64_t seed) {
+    __shared__ float sh_val[SAMPLE_NUM_WARPS];
+    __shared__ int64_t sh_idx[SAMPLE_NUM_WARPS];
+    __shared__ float sh_f[SAMPLE_NUM_WARPS];
+    __shared__ int sh_i[SAMPLE_NUM_WARPS];
+    __shared__ int sh_cnt[SAMPLE_HIST_BINS];
+    __shared__ float sh_mass[SAMPLE_HIST_BINS];
+    __shared__ float sh_lo;
+    __shared__ float sh_hi;
+
+    const int tid = static_cast<int>(threadIdx.x);
+
+    // Fast path 1: Greedy argmax (temperature <= 0 or top_k == 1).
+    if (temperature <= 0.0f || top_k == 1) {
+        float best_v = -INFINITY;
+        int64_t best_i = -1;
+        for (int64_t i = tid; i < vocab; i += SAMPLE_BLOCK_THREADS) {
+            const float v = sanitize_logit_f32(to_f32(logits[i]));
+            if (v > best_v || (v == best_v && (best_i < 0 || i < best_i))) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        float final_v = 0.0f;
+        int64_t final_i = 0;
+        block_argmax_256(best_v, best_i, sh_val, sh_idx, final_v, final_i);
+        if (tid == 0) {
+            out_token[0] = (final_i >= 0) ? final_i : 0;
+        }
+        return;
+    }
+
+    const float inv_temp = 1.0f / temperature;
+    const bool use_topk = (top_k > 0 && top_k < vocab);
+    const bool use_topp = (top_p > 0.0f && top_p < 1.0f);
+
+    // Fast path 2: Pure temperature Gumbel-Max (single O(V) pass, no sort).
+    if (!use_topk && !use_topp) {
+        float best_v = -INFINITY;
+        int64_t best_i = -1;
+        for (int64_t i = tid; i < vocab; i += SAMPLE_BLOCK_THREADS) {
+            const float raw = sanitize_logit_f32(to_f32(logits[i]));
+            const float score = (raw <= -1e29f)
+                ? -1e30f
+                : (raw * inv_temp + gumbel_noise_u64(seed, static_cast<uint64_t>(i)));
+            if (score > best_v || (score == best_v && (best_i < 0 || i < best_i))) {
+                best_v = score;
+                best_i = i;
+            }
+        }
+        float final_v = 0.0f;
+        int64_t final_i = 0;
+        block_argmax_256(best_v, best_i, sh_val, sh_idx, final_v, final_i);
+        if (tid == 0) {
+            out_token[0] = (final_i >= 0) ? final_i : 0;
+        }
+        return;
+    }
+
+    // Pass 1: Find max scaled logit, min finite scaled logit, and argmax fallback.
+    float loc_max = -INFINITY;
+    int64_t loc_argmax = -1;
+    float loc_min = INFINITY;
+    for (int64_t i = tid; i < vocab; i += SAMPLE_BLOCK_THREADS) {
+        const float raw = sanitize_logit_f32(to_f32(logits[i]));
+        const float s = (raw <= -1e29f) ? -1e30f : (raw * inv_temp);
+        if (s > loc_max || (s == loc_max && (loc_argmax < 0 || i < loc_argmax))) {
+            loc_max = s;
+            loc_argmax = i;
+        }
+        if (s > -1e29f && s < loc_min) {
+            loc_min = s;
+        }
+    }
+    float max_val = 0.0f;
+    int64_t argmax_idx = 0;
+    block_argmax_256(loc_max, loc_argmax, sh_val, sh_idx, max_val, argmax_idx);
+    const float min_val = block_reduce_min_f32_256(loc_min, sh_f);
+
+    float tau = -1e30f;
+
+    if (min_val < max_val && max_val > -1e29f) {
+        // Stage A: Sorting-free Top-K threshold via 32-bin histogram pivot search.
+        if (use_topk) {
+            const float pad = 1e-4f * fmaxf(1.0f, fabsf(min_val));
+            float lo = min_val - pad;
+            float hi = max_val;
+            for (int iter = 0; iter < 5; ++iter) {
+                const float width = hi - lo;
+                if (width <= 1e-6f * fmaxf(1.0f, fabsf(hi))) {
+                    break;
+                }
+                if (tid < SAMPLE_HIST_BINS) {
+                    sh_cnt[tid] = 0;
+                }
+                __syncthreads();
+
+                const float inv_w = static_cast<float>(SAMPLE_HIST_BINS) / width;
+                int local_above = 0;
+                for (int64_t i = tid; i < vocab; i += SAMPLE_BLOCK_THREADS) {
+                    const float raw = sanitize_logit_f32(to_f32(logits[i]));
+                    if (raw <= -1e29f) continue;
+                    const float s = raw * inv_temp;
+                    if (s > hi) {
+                        local_above += 1;
+                    } else if (s > lo) {
+                        int b = static_cast<int>((s - lo) * inv_w);
+                        if (b < 0) b = 0;
+                        if (b >= SAMPLE_HIST_BINS) b = SAMPLE_HIST_BINS - 1;
+                        atomicAdd(&sh_cnt[b], 1);
+                    }
+                }
+                const int above_cnt = block_reduce_sum_i32_256(local_above, sh_i);
+                if (tid == 0) {
+                    int cum = above_cnt;
+                    int chosen = 0;
+                    for (int b = SAMPLE_HIST_BINS - 1; b >= 0; --b) {
+                        cum += sh_cnt[b];
+                        if (cum >= static_cast<int>(top_k)) {
+                            chosen = b;
+                            break;
+                        }
+                    }
+                    const float step = width / static_cast<float>(SAMPLE_HIST_BINS);
+                    sh_lo = lo + static_cast<float>(chosen) * step;
+                    sh_hi = lo + static_cast<float>(chosen + 1) * step;
+                }
+                __syncthreads();
+                lo = sh_lo;
+                hi = sh_hi;
+            }
+            tau = lo;
+        }
+
+        // Stage B: Sorting-free Top-P threshold via 32-bin probability-mass search.
+        if (use_topp) {
+            float loc_z = 0.0f;
+            for (int64_t i = tid; i < vocab; i += SAMPLE_BLOCK_THREADS) {
+                const float raw = sanitize_logit_f32(to_f32(logits[i]));
+                if (raw <= -1e29f) continue;
+                const float s = raw * inv_temp;
+                if (s >= tau) {
+                    loc_z += expf(s - max_val);
+                }
+            }
+            const float z_sum = block_reduce_sum_f32_256(loc_z, sh_f);
+            const float target_mass = top_p * z_sum;
+
+            const float base_lo = fmaxf(tau, fmaxf(min_val, max_val - 40.0f));
+            const float pad = 1e-4f * fmaxf(1.0f, fabsf(base_lo));
+            float lo = base_lo - pad;
+            float hi = max_val;
+
+            for (int iter = 0; iter < 5; ++iter) {
+                const float width = hi - lo;
+                if (width <= 1e-6f * fmaxf(1.0f, fabsf(hi))) {
+                    break;
+                }
+                if (tid < SAMPLE_HIST_BINS) {
+                    sh_mass[tid] = 0.0f;
+                }
+                __syncthreads();
+
+                const float inv_w = static_cast<float>(SAMPLE_HIST_BINS) / width;
+                float local_above = 0.0f;
+                for (int64_t i = tid; i < vocab; i += SAMPLE_BLOCK_THREADS) {
+                    const float raw = sanitize_logit_f32(to_f32(logits[i]));
+                    if (raw <= -1e29f) continue;
+                    const float s = raw * inv_temp;
+                    if (s < tau) continue;
+                    if (s > hi) {
+                        local_above += expf(s - max_val);
+                    } else if (s > lo) {
+                        int b = static_cast<int>((s - lo) * inv_w);
+                        if (b < 0) b = 0;
+                        if (b >= SAMPLE_HIST_BINS) b = SAMPLE_HIST_BINS - 1;
+                        atomicAdd(&sh_mass[b], expf(s - max_val));
+                    }
+                }
+                const float above_mass = block_reduce_sum_f32_256(local_above, sh_f);
+                if (tid == 0) {
+                    float cum = above_mass;
+                    int chosen = 0;
+                    for (int b = SAMPLE_HIST_BINS - 1; b >= 0; --b) {
+                        cum += sh_mass[b];
+                        if (cum >= target_mass) {
+                            chosen = b;
+                            break;
+                        }
+                    }
+                    const float step = width / static_cast<float>(SAMPLE_HIST_BINS);
+                    sh_lo = lo + static_cast<float>(chosen) * step;
+                    sh_hi = lo + static_cast<float>(chosen + 1) * step;
+                }
+                __syncthreads();
+                lo = sh_lo;
+                hi = sh_hi;
+            }
+            tau = fmaxf(tau, lo);
+        }
+    } else {
+        tau = max_val;
+    }
+
+    // Final Pass: Gumbel-Max sampling over surviving tokens (s >= tau).
+    float best_v = -INFINITY;
+    int64_t best_i = -1;
+    for (int64_t i = tid; i < vocab; i += SAMPLE_BLOCK_THREADS) {
+        const float raw = sanitize_logit_f32(to_f32(logits[i]));
+        if (raw <= -1e29f) continue;
+        const float s = raw * inv_temp;
+        if (s >= tau) {
+            const float score = s + gumbel_noise_u64(seed, static_cast<uint64_t>(i));
+            if (score > best_v || (score == best_v && (best_i < 0 || i < best_i))) {
+                best_v = score;
+                best_i = i;
+            }
+        }
+    }
+    float final_v = 0.0f;
+    int64_t final_i = -1;
+    block_argmax_256(best_v, best_i, sh_val, sh_idx, final_v, final_i);
+    if (tid == 0) {
+        out_token[0] = (final_i >= 0) ? final_i : ((argmax_idx >= 0) ? argmax_idx : 0);
+    }
+}
+
+torch::Tensor mate_cuda_sample_logits(
+    torch::Tensor logits,
+    double temperature,
+    double top_p,
+    int64_t top_k,
+    uint64_t seed,
+    c10::optional<torch::Tensor> out_token_opt = c10::nullopt) {
+    TORCH_CHECK(logits.is_cuda(), "logits must be a CUDA tensor");
+    TORCH_CHECK(logits.dim() == 1 || (logits.dim() == 2 && logits.size(0) == 1),
+                "logits must have shape [V] or [1, V]");
+    const int64_t vocab = logits.size(-1);
+    TORCH_CHECK(vocab > 0, "vocab size must be > 0");
+
+    c10::cuda::CUDAGuard device_guard(logits.device());
+    auto logits_c = logits.contiguous();
+    torch::Tensor out_token;
+    if (out_token_opt.has_value()) {
+        out_token = out_token_opt.value();
+        TORCH_CHECK(out_token.is_cuda(), "out_token must be a CUDA tensor");
+        TORCH_CHECK(out_token.scalar_type() == torch::kInt64, "out_token must be int64");
+        TORCH_CHECK(out_token.numel() >= 1 && out_token.is_contiguous(),
+                    "out_token must be contiguous with at least 1 element");
+    } else {
+        out_token = torch::empty({1}, logits_c.options().dtype(torch::kInt64));
+    }
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const float temp_f = static_cast<float>(temperature);
+    const float top_p_f = static_cast<float>(top_p);
+
+    if (logits_c.scalar_type() == torch::kFloat32) {
+        sample_logits_kernel<float><<<1, SAMPLE_BLOCK_THREADS, 0, stream>>>(
+            logits_c.data_ptr<float>(),
+            out_token.data_ptr<int64_t>(),
+            vocab, temp_f, top_p_f, top_k, seed);
+    } else if (logits_c.scalar_type() == torch::kFloat16) {
+        sample_logits_kernel<__half><<<1, SAMPLE_BLOCK_THREADS, 0, stream>>>(
+            reinterpret_cast<const __half*>(logits_c.data_ptr<at::Half>()),
+            out_token.data_ptr<int64_t>(),
+            vocab, temp_f, top_p_f, top_k, seed);
+    } else if (logits_c.scalar_type() == torch::kBFloat16) {
+        sample_logits_kernel<__nv_bfloat16><<<1, SAMPLE_BLOCK_THREADS, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(logits_c.data_ptr<at::BFloat16>()),
+            out_token.data_ptr<int64_t>(),
+            vocab, temp_f, top_p_f, top_k, seed);
+    } else {
+        TORCH_CHECK(false, "logits must be float32, float16, or bfloat16");
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out_token;
+}
+
 }  // namespace mate_cuda
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("mate_cuda_signed_fwht", &mate_cuda::mate_cuda_signed_fwht,
-          "Warp-butterfly signed FWHT (BF16/FP16/FP32 -> FP32)");
+          "Warp-butterfly signed FWHT (BF16/FP16/FP32 -> FP32/FP16/BF16)",
+          py::arg("x"),
+          py::arg("signs_in"),
+          py::arg("subspace_dim"),
+          py::arg("inverse"),
+          py::arg("out_dtype_code") = 0);
+    m.def("mate_cuda_sample_logits", &mate_cuda::mate_cuda_sample_logits,
+          "Single-block sorting-free GPU top-k/top-p/temperature sampler (BF16/FP16/FP32 -> int64[1])",
+          py::arg("logits"),
+          py::arg("temperature"),
+          py::arg("top_p"),
+          py::arg("top_k"),
+          py::arg("seed"),
+          py::arg("out_token") = c10::nullopt);
     m.def("mate_cuda_trellis_gemv", &mate_cuda::mate_cuda_trellis_gemv,
           "Zero-smem-LUT warp-shuffle trellis GEMV (L=8..16, K=1..6, M=1/2/4+)");
     m.def("mate_cuda_e8_decode_attn", &mate_cuda::mate_cuda_e8_decode_attn,

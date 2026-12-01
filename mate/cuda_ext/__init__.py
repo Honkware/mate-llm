@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import torch
+
 from . import (
     _build,
     _ops_doorbell,
@@ -408,6 +410,121 @@ from ._ops_offload import (
     create_async_offload_manager,
     has_offload_async_ops,
 )
+
+@torch.library.custom_op("mate::signed_fwht_typed", mutates_args=())
+def _op_signed_fwht_typed(
+    x: torch.Tensor,
+    signs_in: torch.Tensor,
+    subspace_dim: int,
+    inverse: bool,
+    out_dtype_code: int,
+) -> torch.Tensor:
+    ext = get_cuda_ext()
+    try:
+        return ext.mate_cuda_signed_fwht(
+            x, signs_in, int(subspace_dim), bool(inverse), int(out_dtype_code)
+        )
+    except TypeError:
+        out = ext.mate_cuda_signed_fwht(x, signs_in, int(subspace_dim), bool(inverse))
+        return out.to(code_to_dtype(int(out_dtype_code)))
+
+
+@_op_signed_fwht_typed.register_fake
+def _fake_signed_fwht_typed(
+    x: torch.Tensor,
+    signs_in: torch.Tensor,
+    subspace_dim: int,
+    inverse: bool,
+    out_dtype_code: int,
+) -> torch.Tensor:
+    return torch.empty(x.shape, dtype=code_to_dtype(int(out_dtype_code)), device=x.device)
+
+
+def signed_fwht(
+    x: torch.Tensor,
+    signs_in: torch.Tensor,
+    subspace_dim: int = 128,
+    inverse: bool = False,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Warp-butterfly signed FWHT on CUDA (BF16/FP16/FP32 -> FP32/FP16/BF16)."""
+    if out_dtype is None or out_dtype == torch.float32:
+        return torch.ops.mate.signed_fwht(x, signs_in, int(subspace_dim), bool(inverse))
+    code = dtype_to_code(out_dtype)
+    return torch.ops.mate.signed_fwht_typed(
+        x, signs_in, int(subspace_dim), bool(inverse), int(code)
+    )
+
+
+mate_cuda_signed_fwht = signed_fwht
+
+
+def has_sample_logits() -> bool:
+    """Return True if the compiled CUDA extension exports mate_cuda_sample_logits."""
+    if not is_available():
+        return False
+    try:
+        ext = get_cuda_ext()
+    except Exception:
+        return False
+    return hasattr(ext, "mate_cuda_sample_logits")
+
+
+def sample_logits(
+    logits: torch.Tensor,
+    temperature: float = 1.0,
+    top_p: float = 1.0,
+    top_k: int = 0,
+    seed: int = 0,
+    out_token: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Single-block sorting-free GPU top-k/top-p/temperature sampler -> int64[1]."""
+    if logits.ndim not in (1, 2) or (logits.ndim == 2 and logits.shape[0] != 1):
+        raise ValueError(
+            f"logits must have shape [V] or [1, V], got {tuple(logits.shape)}"
+        )
+    seed_u64 = int(seed) & 0xFFFFFFFFFFFFFFFF
+    if logits.is_cuda and _use_direct_ext() and has_sample_logits():
+        ext = get_cuda_ext()
+        return ext.mate_cuda_sample_logits(
+            logits,
+            float(temperature),
+            float(top_p),
+            int(top_k),
+            seed_u64,
+            out_token,
+        )
+    lg = logits.reshape(-1).to(dtype=torch.float32)
+    lg = torch.nan_to_num(lg, nan=-1e30, posinf=1e30, neginf=-1e30).clamp(-1e30, 1e30)
+    if float(temperature) <= 0.0 or int(top_k) == 1:
+        tok = torch.argmax(lg, dim=-1, keepdim=True).to(dtype=torch.int64)
+    else:
+        scaled = lg / float(temperature)
+        vocab = int(scaled.shape[0])
+        if 0 < int(top_k) < vocab:
+            vals, _ = torch.topk(scaled, int(top_k))
+            kth = vals[-1]
+            scaled = torch.where(scaled >= kth, scaled, torch.full_like(scaled, -1e30))
+        if 0.0 < float(top_p) < 1.0:
+            sorted_logits, sorted_idx = torch.sort(scaled, descending=True)
+            probs = torch.softmax(sorted_logits, dim=-1)
+            cum_probs = torch.cumsum(probs, dim=-1)
+            remove = (cum_probs - probs) > float(top_p)
+            remove[0] = False
+            sorted_logits = sorted_logits.masked_fill(remove, -1e30)
+            scaled = torch.empty_like(scaled).scatter_(0, sorted_idx, sorted_logits)
+        probs = torch.softmax(scaled, dim=-1)
+        gen = torch.Generator(device=probs.device)
+        gen.manual_seed(seed_u64 & 0x7FFFFFFFFFFFFFFF)
+        tok = torch.multinomial(probs, num_samples=1, generator=gen).to(dtype=torch.int64)
+    if out_token is not None:
+        out_token.reshape(-1)[0].copy_(tok[0])
+        return out_token
+    return tok
+
+
+mate_cuda_sample_logits = sample_logits
+
 
 _DYNAMIC_BUILD_STATE: dict[str, str] = {
     "_EXT": "_EXT_MOD",

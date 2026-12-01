@@ -1731,6 +1731,7 @@ def export_quantized_model(
     quantized_prefixes: set[str] = set()
     special_layers: dict[str, dict[str, object]] = {}
     rotated_input_layers: list[str] = []
+    double_hadamard_subspace_dim_out: dict[str, int] = {}
 
     for name, mod in model.named_modules():
         if any(name.startswith(p + ".") for p in quantized_prefixes):
@@ -1807,6 +1808,10 @@ def export_quantized_model(
             extra[f"{name}.signs_out"] = mod.signs_out.detach().cpu()
             if mod.bias is not None:
                 extra[f"{name}.bias"] = mod.bias.data
+            if hasattr(mod, "subspace_dim_out"):
+                double_hadamard_subspace_dim_out[name] = int(mod.subspace_dim_out)
+            if getattr(mod, "input_already_rotated", False):
+                rotated_input_layers.append(name)
         elif isinstance(mod, Int8Linear):
             quantized_prefixes.add(name)
             extra[f"{name}.qweight"] = mod.qweight.detach().cpu()
@@ -1879,6 +1884,8 @@ def export_quantized_model(
         model_meta["special_layers"] = special_layers
     if rotated_input_layers:
         model_meta["rotated_input_layers"] = rotated_input_layers
+    if double_hadamard_subspace_dim_out:
+        model_meta["double_hadamard_subspace_dim_out"] = double_hadamard_subspace_dim_out
     folded_meta = getattr(model, "_mate_folded_hadamard", None)
     if isinstance(folded_meta, dict) and folded_meta:
         model_meta["folded_hadamard"] = dict(folded_meta)
@@ -2006,6 +2013,25 @@ def _reinit_rotary_embeddings(model: nn.Module, target_dev: torch.device) -> Non
                 mod.attention_scaling = attention_scaling
 
 
+def _to_target(
+    t: torch.Tensor,
+    target_dev: torch.device,
+    dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    if t.device == target_dev and (dtype is None or t.dtype == dtype):
+        return t
+    if dtype is None:
+        return t.to(device=target_dev)
+    return t.to(device=target_dev, dtype=dtype)
+
+
+def _ensure_module_device(mod: nn.Module, target_dev: torch.device) -> nn.Module:
+    needs_move = any(p.device != target_dev for p in mod.parameters()) or any(
+        b.device != target_dev for b in mod.buffers()
+    )
+    return mod.to(target_dev) if needs_move else mod
+
+
 def load_quantized_model(
     repo_or_dir: str | Path,
     *,
@@ -2014,6 +2040,7 @@ def load_quantized_model(
     checkpoint_file: str = "model.mate.safetensors",
     trust_remote_code: bool = True,
     local_files_only: bool = False,
+    include_mtp: bool = False,
 ) -> tuple[nn.Module, Any]:
     """Load a self-contained MATE directory or Hugging Face repo without downloading BF16 weights."""
     from .model_resolver import is_offline_mode
@@ -2042,7 +2069,13 @@ def load_quantized_model(
             raise RuntimeError(
                 "huggingface_hub is required to download MATE repos (install mate-llm[hf])"
             ) from exc
-        local_dir = Path(snapshot_download(repo_id=str(repo_or_dir), local_files_only=local_only))
+        dl_kwargs: dict[str, Any] = {
+            "repo_id": str(repo_or_dir),
+            "local_files_only": local_only,
+        }
+        if not include_mtp:
+            dl_kwargs["ignore_patterns"] = ["*mtp_drafter*"]
+        local_dir = Path(snapshot_download(**dl_kwargs))
 
     is_inkling_slab = (local_dir / "inkling_buffers.safetensors").is_file()
     if not is_inkling_slab:
@@ -2065,9 +2098,13 @@ def load_quantized_model(
         raise FileNotFoundError(f"No {checkpoint_file} found in {local_dir}")
 
     if isinstance(device, str) and device == "auto":
-        target_dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        target_dev = torch.device(
+            f"cuda:{torch.cuda.current_device()}" if torch.cuda.is_available() else "cpu"
+        )
     else:
         target_dev = torch.device(device)
+        if target_dev.type == "cuda" and target_dev.index is None and torch.cuda.is_available():
+            target_dev = torch.device(f"cuda:{torch.cuda.current_device()}")
 
     cfg = AutoConfig.from_pretrained(
         str(local_dir), trust_remote_code=trust_remote_code, local_files_only=local_only
@@ -2083,7 +2120,7 @@ def load_quantized_model(
         file=sys.stderr,
         flush=True,
     )
-    qms, extra, model_meta = load_checkpoint(str(ckpt_path))
+    qms, extra, model_meta = load_checkpoint(str(ckpt_path), device=target_dev)
     special_layers = model_meta.get("special_layers", {}) if isinstance(model_meta, dict) else {}
     rotated_input_layers = set(
         model_meta.get("rotated_input_layers", ()) if isinstance(model_meta, dict) else ()
@@ -2102,8 +2139,10 @@ def load_quantized_model(
                 qw = extra.pop(f"{name}.qweight")
                 sc = extra.pop(f"{name}.scales")
                 bias = extra.pop(f"{name}.bias", None)
-                b_dev = bias.to(device=target_dev, dtype=dtype) if bias is not None else None
-                repl_s: nn.Module = Int8Linear(qw, sc, bias=b_dev).to(target_dev)
+                b_dev = _to_target(bias, target_dev, dtype) if bias is not None else None
+                repl_s: nn.Module = _ensure_module_device(
+                    Int8Linear(qw, sc, bias=b_dev), target_dev
+                )
                 repl_s.role = str(spec.get("role", "shared_expert"))
                 _set_submodule(model, name, repl_s)
             elif ltype == "nf12_linear":
@@ -2115,12 +2154,15 @@ def load_quantized_model(
                     orig_shape=(int(spec["out_features"]), int(spec["in_features"])),
                 )
                 bias = extra.pop(f"{name}.bias", None)
-                b_dev = bias.to(device=target_dev, dtype=dtype) if bias is not None else None
-                repl_s = NF12Linear(
-                    nf12_t,
-                    bias=b_dev,
-                    row_chunk=int(spec.get("row_chunk", 512)),
-                ).to(target_dev)
+                b_dev = _to_target(bias, target_dev, dtype) if bias is not None else None
+                repl_s = _ensure_module_device(
+                    NF12Linear(
+                        nf12_t,
+                        bias=b_dev,
+                        row_chunk=int(spec.get("row_chunk", 512)),
+                    ),
+                    target_dev,
+                )
                 _set_submodule(model, name, repl_s)
             elif ltype == "nf12_embedding":
                 nf12_t = NF12Tensor(
@@ -2130,14 +2172,17 @@ def load_quantized_model(
                     exp_base=int(spec["exp_base"]),
                     orig_shape=(int(spec["num_embeddings"]), int(spec["embedding_dim"])),
                 )
-                repl_s = NF12Embedding(
-                    nf12_t,
-                    padding_idx=spec.get("padding_idx", None),
-                ).to(target_dev)
+                repl_s = _ensure_module_device(
+                    NF12Embedding(
+                        nf12_t,
+                        padding_idx=spec.get("padding_idx", None),
+                    ),
+                    target_dev,
+                )
                 _set_submodule(model, name, repl_s)
             elif ltype == "banded_lm_head":
-                perm = extra.pop(f"{name}.perm").to(device=target_dev, dtype=torch.long)
-                inv_perm = extra.pop(f"{name}.inv_perm").to(device=target_dev, dtype=torch.long)
+                perm = _to_target(extra.pop(f"{name}.perm"), target_dev, torch.long)
+                inv_perm = _to_target(extra.pop(f"{name}.inv_perm"), target_dev, torch.long)
                 band_bits = [int(b) for b in spec.get("band_bits", ())]
                 band_sizes = tuple(int(sz) for sz in spec.get("band_sizes", ()))
                 out_features = int(spec["out_features"])
@@ -2148,23 +2193,30 @@ def load_quantized_model(
                     b_key = str(b_spec["key"])
                     b_bias = extra.pop(f"{b_key}.bias", None)
                     b_bias_dev = (
-                        b_bias.to(device=target_dev, dtype=dtype) if b_bias is not None else None
+                        _to_target(b_bias, target_dev, dtype) if b_bias is not None else None
                     )
                     if b_type == "trellis":
                         b_qm = qms.pop(b_key)
                         b_svh = extra.pop(f"{b_key}.svh", None)
                         b_svh_dev = (
-                            b_svh.to(device=target_dev, dtype=torch.float32)
+                            _to_target(b_svh, target_dev, torch.float32)
                             if b_svh is not None
                             else None
                         )
                         bands_list.append(
-                            TrellisLinear(b_qm, bias=b_bias_dev, svh=b_svh_dev).to(target_dev)
+                            _ensure_module_device(
+                                TrellisLinear(b_qm, bias=b_bias_dev, svh=b_svh_dev),
+                                target_dev,
+                            )
                         )
                     elif b_type == "int8":
                         qw = extra.pop(f"{b_key}.qweight")
                         sc = extra.pop(f"{b_key}.scales")
-                        bands_list.append(Int8Linear(qw, sc, bias=b_bias_dev).to(target_dev))
+                        bands_list.append(
+                            _ensure_module_device(
+                                Int8Linear(qw, sc, bias=b_bias_dev), target_dev
+                            )
+                        )
                     elif b_type == "nf12_linear":
                         nf12_t = NF12Tensor(
                             low_bytes=extra.pop(f"{b_key}.low_bytes"),
@@ -2174,11 +2226,14 @@ def load_quantized_model(
                             orig_shape=(int(b_spec["out_features"]), int(b_spec["in_features"])),
                         )
                         bands_list.append(
-                            NF12Linear(
-                                nf12_t,
-                                bias=b_bias_dev,
-                                row_chunk=int(b_spec.get("row_chunk", 512)),
-                            ).to(target_dev)
+                            _ensure_module_device(
+                                NF12Linear(
+                                    nf12_t,
+                                    bias=b_bias_dev,
+                                    row_chunk=int(b_spec.get("row_chunk", 512)),
+                                ),
+                                target_dev,
+                            )
                         )
                     elif b_type == "linear":
                         w_lin = extra.pop(f"{b_key}.weight")
@@ -2191,9 +2246,9 @@ def load_quantized_model(
                             dtype=lin_dt,
                         )
                         with torch.no_grad():
-                            sub_lin.weight.copy_(w_lin.to(device=target_dev, dtype=lin_dt))
+                            sub_lin.weight.copy_(_to_target(w_lin, target_dev, lin_dt))
                             if b_bias_dev is not None and sub_lin.bias is not None:
-                                sub_lin.bias.copy_(b_bias_dev.to(dtype=lin_dt))
+                                sub_lin.bias.copy_(_to_target(b_bias_dev, target_dev, lin_dt))
                         bands_list.append(sub_lin)
 
                 row_bits = torch.empty((out_features,), dtype=torch.int64)
@@ -2218,22 +2273,25 @@ def load_quantized_model(
                     band_prob_mass=[0.0] * len(band_bits),
                     expected_bpw=exp_bpw,
                 )
-                repl_s = BandedLMHeadLinear(
-                    out_features=out_features,
-                    in_features=in_features,
-                    bands=nn.ModuleList(bands_list),
-                    band_bits=band_bits,
-                    band_sizes=band_sizes,
-                    perm=perm,
-                    inv_perm=inv_perm,
-                    plan=plan,
-                ).to(target_dev)
+                repl_s = _ensure_module_device(
+                    BandedLMHeadLinear(
+                        out_features=out_features,
+                        in_features=in_features,
+                        bands=nn.ModuleList(bands_list),
+                        band_bits=band_bits,
+                        band_sizes=band_sizes,
+                        perm=perm,
+                        inv_perm=inv_perm,
+                        plan=plan,
+                    ),
+                    target_dev,
+                )
                 _set_submodule(model, name, repl_s)
 
     double_cls = None
     for name, qm in qms.items():
         bias = extra.pop(f"{name}.bias", None)
-        b_dev = bias.to(device=target_dev, dtype=dtype) if bias is not None else None
+        b_dev = _to_target(bias, target_dev, dtype) if bias is not None else None
         signs_out = extra.pop(f"{name}.signs_out", None)
         svh = extra.pop(f"{name}.svh", None)
         if signs_out is not None:
@@ -2256,24 +2314,28 @@ def load_quantized_model(
                 if b_out_meta is not None
                 else (qm.subspace_dim if qm.subspace_dim in (64, 128) and (qm.out_features % qm.subspace_dim == 0) else None)
             )
-            repl: nn.Module = double_cls(
-                qm,
-                signs_out=signs_out,
-                out_features=orig_out,
-                subspace_dim_out=subspace_dim_out,
-                bias=b_dev,
-                input_already_rotated=(name in rotated_input_layers),
-            ).to(target_dev)
-        else:
-            svh_dev = (
-                svh.to(device=target_dev, dtype=torch.float32) if svh is not None else None
+            repl: nn.Module = _ensure_module_device(
+                double_cls(
+                    qm,
+                    signs_out=signs_out,
+                    out_features=orig_out,
+                    subspace_dim_out=subspace_dim_out,
+                    bias=b_dev,
+                    input_already_rotated=(name in rotated_input_layers),
+                ),
+                target_dev,
             )
-            repl = TrellisLinear(
-                qm,
-                bias=b_dev,
-                svh=svh_dev,
-                input_already_rotated=(name in rotated_input_layers),
-            ).to(target_dev)
+        else:
+            svh_dev = _to_target(svh, target_dev, torch.float32) if svh is not None else None
+            repl = _ensure_module_device(
+                TrellisLinear(
+                    qm,
+                    bias=b_dev,
+                    svh=svh_dev,
+                    input_already_rotated=(name in rotated_input_layers),
+                ),
+                target_dev,
+            )
         _set_submodule(model, name, repl)
 
     # remove_duplicate=False ensures tied weights (such as lm_head.weight) are rebound too.
@@ -2293,7 +2355,7 @@ def load_quantized_model(
                 continue
             t = extra.get("model.embed_tokens.weight")
         if t is None:
-            t = torch.ones(param.shape, dtype=dtype)
+            t = torch.ones(param.shape, dtype=dtype, device=target_dev)
         # Preserve Gemma-4 layer_scalar dtype and float32 state-space decay parameters.
         if "layer_scalar" in pname and t.is_floating_point():
             dt = t.dtype
@@ -2301,7 +2363,7 @@ def load_quantized_model(
             dt = torch.float32
         else:
             dt = dtype
-        new_p = nn.Parameter(t.to(device=target_dev, dtype=dt), requires_grad=False)
+        new_p = nn.Parameter(_to_target(t, target_dev, dt), requires_grad=False)
         parent._parameters[attr] = new_p
         loaded_params[pname] = new_p
 
@@ -2314,7 +2376,7 @@ def load_quantized_model(
         parent_name, attr = bname.rsplit(".", 1) if "." in bname else ("", bname)
         parent = model.get_submodule(parent_name) if parent_name else model
         if t is not None:
-            parent._buffers[attr] = t.to(device=target_dev)
+            parent._buffers[attr] = _to_target(t, target_dev)
         elif attr == "embed_scale" and hasattr(parent, "scalar_embed_scale"):
             parent._buffers[attr] = torch.full(
                 buf.shape, float(parent.scalar_embed_scale), dtype=buf.dtype, device=target_dev

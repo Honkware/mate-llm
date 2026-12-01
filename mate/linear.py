@@ -39,7 +39,7 @@ from ._trellis_dispatch import (
     _parse_dp4a_bits,
     trellis_linear_rotated_fwd,
 )
-from .cptc import is_poly_alu_lut
+from .cptc import IH4_DP4A_MULT, is_poly_alu_lut
 from .quantize import (
     HRQMatrix,
     HRQ_GROUP_SIZE,
@@ -314,10 +314,19 @@ class TrellisLinear(nn.Module):
             )
         else:
             self.register_buffer("svh", None)
-        self._is_poly_alu: bool = is_poly_alu_lut(qm.lut_f32.detach().cpu().numpy())
+        if qm.lut_f32.device.type == "cuda":
+            self._is_poly_alu: bool = (
+                ((int(qm.a1) & 0xFFFF) << 16) | (int(qm.a0) & 0xFFFF)
+            ) == IH4_DP4A_MULT
+        else:
+            self._is_poly_alu = is_poly_alu_lut(qm.lut_f32.detach().cpu().numpy())
         self.register_buffer(
             "op_cfg",
-            torch.tensor([qm.bits, qm.trellis_depth, qm.a0, qm.a1], dtype=torch.int32),
+            torch.tensor(
+                [qm.bits, qm.trellis_depth, qm.a0, qm.a1],
+                dtype=torch.int32,
+                device=qm.packed.device,
+            ),
             persistent=False,
         )
 
@@ -545,7 +554,7 @@ class TrellisLinear(nn.Module):
         ):
             orig_shape = x.shape
             x2d = x.reshape(-1, self.in_features)
-            if x2d.shape[0] <= 16:
+            if x2d.shape[0] >= 1:
                 if self.padded_in > self.in_features:
                     x_in = F.pad(x2d, (0, self.padded_in - self.in_features)).contiguous()
                 else:

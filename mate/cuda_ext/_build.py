@@ -192,7 +192,9 @@ def _parse_arch_list_sm120_targets() -> tuple[bool, list[str]]:
 
 def _extra_cuda_cflags() -> list[str]:
     """Build nvcc flags, adding compute_120a/121a gencode only when targeting sm_120/121."""
-    flags = ["-O3", "--expt-relaxed-constexpr"]
+    flags = ["-O3", "--expt-relaxed-constexpr", "--threads", "0"]
+    if os.name == "nt":
+        flags.extend(["-Xcompiler", "/MP"])
     arch_env_set, sm120_targets = _parse_arch_list_sm120_targets()
     if not arch_env_set and torch.cuda.is_available():
         major, minor = torch.cuda.get_device_capability()
@@ -271,19 +273,50 @@ def _cuda_build_fingerprint(cuda_flags: list[str] | None = None) -> dict[str, st
 
 def _default_max_jobs() -> int:
     cpus = os.cpu_count() or 4
-    mem_cap = cpus
-    try:
-        with open("/proc/meminfo", encoding="ascii") as fh:
-            for line in fh:
-                if line.startswith("MemTotal:"):
-                    kb = int(line.split()[1])
-                    mem_gb = kb // (1024 * 1024)
-                    # Reserve ~4 GB per parallel nvcc process to avoid OOM on large .cu units.
-                    mem_cap = max(2, mem_gb // 4)
-                    break
-    except OSError:
+    mem_gb: float | None = None
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = _MEMORYSTATUSEX()
+            status.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if (
+                ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
+                and status.ullTotalPhys > 0
+            ):
+                mem_gb = status.ullTotalPhys / (1024.0 * 1024.0 * 1024.0)
+        except (AttributeError, OSError, ValueError):
+            mem_gb = None
+    else:
+        try:
+            with open("/proc/meminfo", encoding="ascii") as fh:
+                for line in fh:
+                    if line.startswith("MemTotal:"):
+                        kb = int(line.split()[1])
+                        mem_gb = kb / (1024.0 * 1024.0)
+                        break
+        except OSError:
+            mem_gb = None
+
+    if mem_gb is not None:
+        # Reserve ~2.5 GB per parallel nvcc process to avoid OOM on large .cu units.
+        mem_cap = max(2, int(mem_gb // 2.5))
+    else:
         mem_cap = min(4, cpus)
-    return max(2, min(11, cpus, mem_cap))
+    return max(2, min(16, cpus, mem_cap))
 
 
 def _cache_build_dir() -> Path:

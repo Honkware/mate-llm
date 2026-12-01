@@ -2856,6 +2856,8 @@ class HybridFastDecodeRunner:
         self._greedy_next_token: torch.Tensor | None = None
         self._greedy_has_step_advance: bool = False
         self._greedy_graph_r4_short: bool = False
+        self._pin_tok_bufs: list[torch.Tensor] | None = None
+        self._pin_tok_evs: list[Any] | None = None
         self._m_graphs: dict[int, Any] = {}
         self._m_static_inputs: dict[int, dict[str, torch.Tensor]] = {}
         self._m_static_logits: dict[int, torch.Tensor] = {}
@@ -9343,6 +9345,7 @@ class HybridFastDecodeRunner:
 
         use_fast_graph = (
             active_spec is None
+            and greedy
             and self._engram_engine is None
             and self._pinned_embed_weight is None
         )
@@ -9604,11 +9607,15 @@ class HybridFastDecodeRunner:
             assert active_graph is not None and active_next_tok is not None
             n_steps = max_new_tokens - 1
             self._ensure_sparse_mla_blocks(min(self.max_seq_len, self._seq_len + n_steps))
-            pin_bufs = [
-                torch.empty((1,), dtype=torch.long, pin_memory=True),
-                torch.empty((1,), dtype=torch.long, pin_memory=True),
-            ]
-            evs = [torch.cuda.Event(), torch.cuda.Event()]
+            if self._pin_tok_bufs is None:
+                self._pin_tok_bufs = [
+                    torch.empty((1,), dtype=torch.long, pin_memory=True),
+                    torch.empty((1,), dtype=torch.long, pin_memory=True),
+                ]
+            if self._pin_tok_evs is None:
+                self._pin_tok_evs = [torch.cuda.Event(), torch.cuda.Event()]
+            pin_bufs = self._pin_tok_bufs
+            evs = self._pin_tok_evs
             self._static_token_id.copy_(first_tok_t.view(1, 1), non_blocking=True)
             pos = self._seq_len
             self._static_pos.fill_(pos)
