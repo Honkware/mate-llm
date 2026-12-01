@@ -213,7 +213,14 @@ def _parse_arch_list_sm120_targets() -> tuple[bool, list[str]]:
 
 def _extra_cuda_cflags() -> list[str]:
     """Build nvcc flags, adding compute_120a/121a gencode only when targeting sm_120/121."""
-    flags = ["-O3", "--expt-relaxed-constexpr", "--threads", "0"]
+    env_threads = os.environ.get("MATE_NVCC_THREADS", "").strip()
+    if env_threads.isdigit():
+        nvcc_threads = env_threads
+    else:
+        cpus = os.cpu_count() or 4
+        jobs = max(1, _default_max_jobs())
+        nvcc_threads = str(max(1, min(4, cpus // jobs)))
+    flags = ["-O3", "--expt-relaxed-constexpr", "--threads", nvcc_threads]
     if os.name == "nt":
         flags.extend(["-Xcompiler", "/MP"])
     arch_env_set, sm120_targets = _parse_arch_list_sm120_targets()
@@ -467,7 +474,19 @@ def _cuda_build_fingerprint(
         if p.is_file():
             src_hasher.update(fname.encode("ascii"))
             src_hasher.update(p.read_bytes().replace(b"\r\n", b"\n"))
-    flags_str = " ".join(flags)
+    hash_flags: list[str] = []
+    skip_next = False
+    for f in flags:
+        if skip_next:
+            skip_next = False
+            continue
+        if f == "--threads":
+            skip_next = True
+            continue
+        if f.startswith("--threads="):
+            continue
+        hash_flags.append(f)
+    flags_str = " ".join(hash_flags)
     src_hasher.update(flags_str.encode("ascii"))
     flags_hash = hashlib.sha256(flags_str.encode("ascii")).hexdigest()[:8]
     cuda_ver = str(torch.version.cuda or "nocuda").replace(".", "_")

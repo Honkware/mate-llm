@@ -2075,7 +2075,41 @@ def load_quantized_model(
         }
         if not include_mtp:
             dl_kwargs["ignore_patterns"] = ["*mtp_drafter*"]
-        local_dir = Path(snapshot_download(**dl_kwargs))
+        local_dir = None
+        # Fast-path: probe local HF cache silently first to avoid noisy 0.00B Xet
+        # progress bars and unnecessary HF Hub round-trips when already cached.
+        try:
+            from huggingface_hub.utils import (
+                are_progress_bars_disabled,
+                disable_progress_bars,
+                enable_progress_bars,
+            )
+            _was_disabled = are_progress_bars_disabled()
+            if not _was_disabled:
+                disable_progress_bars()
+            try:
+                _cached = Path(
+                    snapshot_download(
+                        **{**dl_kwargs, "local_files_only": True},
+                    )
+                )
+                if (_cached / "config.json").is_file() and (
+                    (_cached / "mate_index.json").is_file()
+                    or _find_mate_checkpoint_in_dir(
+                        _cached, checkpoint_file=checkpoint_file
+                    )
+                    is not None
+                ):
+                    local_dir = _cached
+            except Exception:
+                local_dir = None
+            finally:
+                if not _was_disabled:
+                    enable_progress_bars()
+        except Exception:
+            local_dir = None
+        if local_dir is None:
+            local_dir = Path(snapshot_download(**dl_kwargs))
 
     is_inkling_slab = (local_dir / "inkling_buffers.safetensors").is_file()
     if not is_inkling_slab:
