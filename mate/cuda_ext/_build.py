@@ -718,6 +718,139 @@ def _jit_compile_module(
     return mod
 
 
+def _mate_package_version() -> str | None:
+    """Resolve installed mate-llm package version (with pyproject.toml fallback)."""
+    try:
+        import importlib.metadata
+        return importlib.metadata.version("mate-llm")
+    except Exception:
+        pass
+    try:
+        pyproject = _PKG_DIR.parent / "pyproject.toml"
+        if pyproject.is_file():
+            for line in pyproject.read_text(encoding="utf-8").splitlines():
+                s = line.strip()
+                if s.startswith("version") and "=" in s:
+                    return s.split("=", 1)[1].strip().strip('"').strip("'")
+    except Exception:
+        pass
+    return None
+
+
+def _prebuilt_core_asset_name(version: str | None = None) -> str | None:
+    """Return the deterministic GitHub Release asset name for mate_cuda_ext_core."""
+    cuda_ver = str(torch.version.cuda or "").strip()
+    if not cuda_ver:
+        return None
+    cu_parts = cuda_ver.split(".")
+    if len(cu_parts) < 2:
+        return None
+    cu_tag = f"cu{cu_parts[0]}{cu_parts[1]}"
+    torch_base = str(torch.__version__).split("+")[0]
+    t_parts = torch_base.split(".")
+    if len(t_parts) < 2:
+        return None
+    torch_tag = f"torch{t_parts[0]}.{t_parts[1]}"
+    py_tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
+    plat = "win_amd64" if os.name == "nt" else "linux_x86_64"
+    ext = "pyd" if os.name == "nt" else "so"
+    if version is None:
+        version = _mate_package_version()
+        if not version:
+            return None
+    return f"mate_cuda_ext_core-{version}-{py_tag}-{plat}-{torch_tag}-{cu_tag}.{ext}"
+
+
+def _try_download_prebuilt_core(build_dir: Path, fp: dict[str, str]) -> Any | None:
+    """Attempt to download a matching prebuilt mate_cuda_ext_core binary from GitHub Releases.
+
+    Returns the loaded extension module on success, or None to fall back to local JIT.
+    Respects MATE_CUDA_NO_PREBUILT=1, MATE_CUDA_FORCE_REBUILD=1, and MATE_OFFLINE=1.
+    """
+    if os.environ.get("MATE_CUDA_FORCE_REBUILD", "").strip() == "1":
+        return None
+    if os.environ.get("MATE_CUDA_NO_PREBUILT", "").strip() == "1":
+        return None
+    if os.environ.get("MATE_OFFLINE", "").strip() == "1" or os.environ.get("HF_HUB_OFFLINE", "").strip() == "1":
+        return None
+
+    mate_ver = _mate_package_version()
+    asset = _prebuilt_core_asset_name(version=mate_ver)
+    if not asset or not mate_ver:
+        return None
+
+    base_url = os.environ.get("MATE_PREBUILT_BASE_URL", "").strip().rstrip("/")
+    if not base_url:
+        repo = os.environ.get("MATE_PREBUILT_REPO", "Honkware/mate-llm").strip()
+        base_url = f"https://github.com/{repo}/releases/download/v{mate_ver}"
+
+    bin_url = f"{base_url}/{asset}"
+    sha_url = f"{bin_url}.sha256"
+
+    import urllib.request
+
+    timeout = float(os.environ.get("MATE_PREBUILT_TIMEOUT", "20"))
+    try:
+        req = urllib.request.Request(bin_url, headers={"User-Agent": "mate-llm-prebuilt"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return None
+            print(
+                f"[mate] Downloading prebuilt core CUDA kernels ({asset})...",
+                file=sys.stderr,
+                flush=True,
+            )
+            data = resp.read()
+        if not data or len(data) < 4096:
+            return None
+    except Exception:
+        return None
+
+    # Verify SHA-256 when companion .sha256 asset is published alongside the binary.
+    try:
+        sha_req = urllib.request.Request(sha_url, headers={"User-Agent": "mate-llm-prebuilt"})
+        with urllib.request.urlopen(sha_req, timeout=min(timeout, 10.0)) as sresp:
+            if getattr(sresp, "status", 200) == 200:
+                expected_sha = sresp.read().decode("utf-8", errors="ignore").strip().split()[0].lower()
+                actual_sha = hashlib.sha256(data).hexdigest().lower()
+                if len(expected_sha) == 64 and actual_sha != expected_sha:
+                    print(
+                        "[mate] Prebuilt CUDA binary SHA-256 mismatch; falling back to local JIT.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return None
+    except Exception:
+        pass
+
+    target_so = build_dir / _CORE_EXT_FILENAME
+    tmp_so = build_dir / f".{_CORE_EXT_FILENAME}.{os.getpid()}.tmp"
+    try:
+        build_dir.mkdir(parents=True, exist_ok=True)
+        tmp_so.write_bytes(data)
+        os.replace(tmp_so, target_so)
+        mod = _load_so_module(target_so, module_name="mate_cuda_ext_core")
+        meta = dict(fp)
+        meta["prebuilt_asset"] = asset
+        (build_dir / "mate_cuda_meta.json").write_text(
+            json.dumps(meta, indent=2), encoding="utf-8"
+        )
+        print("[mate] Prebuilt core CUDA kernels ready.", file=sys.stderr, flush=True)
+        return mod
+    except Exception:
+        try:
+            if tmp_so.exists():
+                tmp_so.unlink()
+        except OSError:
+            pass
+        try:
+            if target_so.exists():
+                target_so.unlink()
+        except OSError:
+            pass
+        return None
+
+
 def _load_core_extension() -> Any:
     cuda_flags = _core_cuda_cflags()
     fp = _core_build_fingerprint(cuda_flags)
@@ -726,6 +859,10 @@ def _load_core_extension() -> Any:
     cached = _try_load_cached_so(build_dir, fp, _CORE_EXT_FILENAME, "mate_cuda_ext_core")
     if cached is not None:
         return cached
+
+    downloaded = _try_download_prebuilt_core(build_dir, fp)
+    if downloaded is not None:
+        return downloaded
 
     if not _CSRC_PATH.is_file() or _find_nvcc() is None:
         raise RuntimeError(

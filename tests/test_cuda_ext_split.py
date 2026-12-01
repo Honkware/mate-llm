@@ -166,3 +166,65 @@ def test_s2b_python_wrappers_forward_optional_dh_args(monkeypatch) -> None:
     assert len(recorded[-1][1]) == 6
     assert recorded[-1][1][4] is dh_gate_up_signs
     assert recorded[-1][1][5] == 128
+
+
+def test_prebuilt_core_asset_name_and_downloader(tmp_path, monkeypatch) -> None:
+    import hashlib
+    import io
+    import types
+    import urllib.request
+    from mate.cuda_ext import _build
+
+    monkeypatch.setattr(_build.torch.version, "cuda", "12.8")
+    monkeypatch.setattr(_build.torch, "__version__", "2.7.0+cu128")
+    asset = _build._prebuilt_core_asset_name(version="0.2.0")
+    assert asset is not None
+    assert asset.startswith("mate_cuda_ext_core-0.2.0-cp")
+    assert "torch2.7-cu128" in asset
+
+    # Respect MATE_CUDA_NO_PREBUILT=1
+    monkeypatch.setenv("MATE_CUDA_NO_PREBUILT", "1")
+    assert _build._try_download_prebuilt_core(tmp_path, {"src_hash": "x"}) is None
+    monkeypatch.delenv("MATE_CUDA_NO_PREBUILT")
+
+    payload = b"M" * 8192
+    good_sha = hashlib.sha256(payload).hexdigest()
+    bad_sha = "0" * 64
+
+    class _FakeResp:
+        def __init__(self, body: bytes) -> None:
+            self.status = 200
+            self._buf = io.BytesIO(body)
+
+        def read(self) -> bytes:
+            return self._buf.read()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    # SHA-256 mismatch must reject cleanly and leave no stray binary
+    def _fake_urlopen_bad(req, timeout=20):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        return _FakeResp(f"{bad_sha}  {asset}\n".encode() if url.endswith(".sha256") else payload)
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen_bad)
+    assert _build._try_download_prebuilt_core(tmp_path / "bad", {"src_hash": "x"}) is None
+    assert not (tmp_path / "bad" / _build._CORE_EXT_FILENAME).exists()
+
+    # Valid SHA-256 downloads atomically, loads module, and writes mate_cuda_meta.json
+    sentinel = types.SimpleNamespace(ok=True)
+
+    def _fake_urlopen_good(req, timeout=20):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        return _FakeResp(f"{good_sha}  {asset}\n".encode() if url.endswith(".sha256") else payload)
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen_good)
+    monkeypatch.setattr(_build, "_load_so_module", lambda path, module_name: sentinel)
+    out_dir = tmp_path / "good"
+    mod = _build._try_download_prebuilt_core(out_dir, {"src_hash": "abc"})
+    assert mod is sentinel
+    assert (out_dir / _build._CORE_EXT_FILENAME).is_file()
+    assert (out_dir / "mate_cuda_meta.json").is_file()

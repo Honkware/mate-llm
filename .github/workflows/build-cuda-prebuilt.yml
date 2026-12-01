@@ -1,0 +1,92 @@
+name: Build Prebuilt CUDA Core Kernels
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach prebuilt binaries to (e.g. v0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-core:
+    name: ${{ matrix.os }} / py${{ matrix.python }} / cu${{ matrix.cuda_tag }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            python: "3.11"
+            cuda_version: "12.8.0"
+            cuda_tag: "128"
+            torch_index: "https://download.pytorch.org/whl/cu128"
+          - os: ubuntu-24.04
+            python: "3.12"
+            cuda_version: "12.8.0"
+            cuda_tag: "128"
+            torch_index: "https://download.pytorch.org/whl/cu128"
+          - os: windows-2022
+            python: "3.11"
+            cuda_version: "12.8.0"
+            cuda_tag: "128"
+            torch_index: "https://download.pytorch.org/whl/cu128"
+          - os: windows-2022
+            python: "3.12"
+            cuda_version: "12.8.0"
+            cuda_tag: "128"
+            torch_index: "https://download.pytorch.org/whl/cu128"
+          - os: windows-2022
+            python: "3.12"
+            cuda_version: "12.6.3"
+            cuda_tag: "126"
+            torch_index: "https://download.pytorch.org/whl/cu126"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install CUDA Toolkit ${{ matrix.cuda_version }}
+        uses: Jimver/cuda-toolkit@v0.2.21
+        with:
+          cuda: ${{ matrix.cuda_version }}
+          sub-packages: '["nvcc", "cudart", "cublas_dev", "curand_dev"]'
+
+      - name: Set up MSVC (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
+
+      - name: Install PyTorch & build dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip ninja setuptools wheel
+          python -m pip install --index-url ${{ matrix.torch_index }} torch
+          python -m pip install --no-deps -e .
+
+      - name: Build prebuilt mate_cuda_ext_core
+        shell: bash
+        env:
+          MAX_JOBS: "4"
+          MATE_NVCC_THREADS: "2"
+        run: |
+          python scripts/build_prebuilt_core.py --out-dir dist/prebuilt
+
+      - name: Upload to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.event.release.tag_name }}
+        run: |
+          gh release upload "$RELEASE_TAG" dist/prebuilt/* --clobber
