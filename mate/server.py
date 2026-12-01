@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import inspect
 import json
 import math
+from pathlib import Path
 import queue
 import sys
 import threading
@@ -6361,7 +6362,7 @@ def _load_model_and_tokenizer(
 
     target_dev = torch.device(device) if device else torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch_dtype = _resolve_dtype(dtype, target_dev)
-    if checkpoint is None and quantize_bits is None:
+    if checkpoint is None:
         from .hf import is_mate_repo, load_quantized_model
 
         if is_mate_repo(resolved_id):

@@ -526,7 +526,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull.add_argument("--json", action="store_true", help="Emit pull result as JSON")
     p_pull.set_defaults(func=_cmd_pull)
 
-    p_ls = sub.add_parser("ls", help="List locally cached Hugging Face and MATE models (100% offline)")
+    p_ls = sub.add_parser("ls", help="List locally cached Hugging Face and MATE models (100%% offline)")
     p_ls.add_argument("--json", action="store_true", help="Emit cached model list as JSON")
     p_ls.set_defaults(func=_cmd_ls)
 

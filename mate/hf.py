@@ -2030,6 +2030,8 @@ def load_quantized_model(
         target_dev = torch.device(device)
 
     cfg = AutoConfig.from_pretrained(str(local_dir), trust_remote_code=trust_remote_code)
+    if getattr(cfg, "quantization_config", None) is not None:
+        cfg.quantization_config = None
     model = _instantiate_meta_causal_lm(cfg, trust_remote_code=trust_remote_code)
     model.eval()
 

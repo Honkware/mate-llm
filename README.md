@@ -16,7 +16,7 @@
 
 ### Install
 
-Requires Python 3.11+ and PyTorch 2.3+. On NVIDIA GPUs with `nvcc` and `ninja`, `mate` JIT-compiles its CUDA extension (`mate/csrc/`) natively with no Mojo dependency. Mojo 1.2+ is optional on CUDA machines and is only needed for CPU SIMD (`mate/libmate.so`).
+Requires Python 3.11+ and PyTorch 2.6+. On NVIDIA GPUs with `nvcc` and `ninja`, `mate` JIT-compiles its CUDA extension (`mate/csrc/`) natively with no Mojo dependency. Mojo 1.2+ is optional on CUDA machines and is only needed for CPU SIMD (`mate/libmate.so`).
 
 ```bash
 pip install "mate-llm[hf]"
@@ -136,7 +136,7 @@ Evaluated on `wikitext-2-raw-v1:test` at `seq_len=2048` (100 windows) against BF
 | NVIDIA Hopper / Ada (`sm_90` / `sm_89`) | Native CUDA (`trellis_gemv_v3`, `r4kv`, `gdn`, `e8_v3`) | CUDA 12.1+, `nvcc`, `ninja` | Full CUDA-Graph decode and compressed KV |
 | NVIDIA Ampere (`sm_80` / `sm_86`) | Native CUDA (`trellis_gemv_v3`, `r4kv`, `e8_v3`) | CUDA 12.1+, `nvcc`, `ninja` | DP4A GEMV and compressed KV |
 | x86-64 AVX-512 VNNI / AVX2 | Mojo 1.2 `mate/libmate.so` (`IH4-VNNI-BiasHoist`) | Mojo 1.2+ | Zero `libmax.so` runtime dependency |
-| Fallback (non-CUDA / CPU) | PyTorch reference | Python 3.11+, PyTorch 2.3+ | Functional fallback for testing and export |
+| Fallback (non-CUDA / CPU) | PyTorch reference | Python 3.11+, PyTorch 2.6+ | Functional fallback for testing and export |
 
 > [!NOTE]
 > ROCm, Metal, and Vulkan backends are not supported yet. On CUDA machines, Mojo 1.2 is optional and only loaded lazily when invoking CPU SIMD kernels.

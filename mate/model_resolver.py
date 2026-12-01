@@ -395,6 +395,8 @@ def _detect_config_quant_format(cfg: dict[str, Any] | None) -> tuple[str, bool]:
     if not isinstance(qcfg, dict):
         return ("bf16", False)
     method = str(qcfg.get("quant_method") or qcfg.get("format") or "").lower()
+    if "mate" in method or "cptc" in method:
+        return ("mate_single", True)
     if "nvfp4" in method or "modelopt" in method:
         return ("native_nvfp4", False)
     if "mxfp4" in method:

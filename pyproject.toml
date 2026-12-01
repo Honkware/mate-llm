@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mate-llm"
-version = "0.1.0"
+version = "0.1.1"
 description = "MATE (Memory-Aligned Trellis Engine): CPTC-TQIR trellis quantization, Trellis-QLoRA training, and compressed KV/MoE kernels in Mojo and CUDA"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=1.26",
-    "torch>=2.3",
+    "torch>=2.6",
     "safetensors>=0.4",
 ]
 
