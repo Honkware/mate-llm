@@ -694,8 +694,6 @@ def estimate_model_from_hf_config(
         dflash_repo = "z-lab/Qwen3-8B-DFlash-b16"
     elif "qwen3-4b" in low_name or "qwen3_4b" in low_name:
         dflash_repo = "z-lab/Qwen3-4B-DFlash-b16"
-    elif "qwen3.8-27b" in low_name or "qwen3_8_27b" in low_name or "qwen3.5-27b" in low_name:
-        dflash_repo = "Qwen/Qwen3.8-27B-DFlash2"
 
     return ModelInfo(
         name=inferred_name,
@@ -822,8 +820,8 @@ def _build_builtin_catalog() -> dict[str, ModelInfo]:
         gdn_conv_kernel=4,
         native_format="bf16",
         has_native_mtp=False,
-        has_dflash_drafter=True,
-        dflash_draft_repo="Qwen/Qwen3.8-27B-DFlash2",
+        has_dflash_drafter=False,
+        dflash_draft_repo="",
         source_hint="catalog",
     )
 

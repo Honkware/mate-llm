@@ -1165,9 +1165,20 @@ class FastDecodeRunner:
         self._draft_bits: int | None = draft_bits
         self._default_draft_router: Any = None
         if draft_model is not None and _DRAFT_MODEL_LOADER is not None:
-            self._default_draft_router = _DRAFT_MODEL_LOADER(
-                draft_model, self, draft_bits=draft_bits
-            )
+            try:
+                self._default_draft_router = _DRAFT_MODEL_LOADER(
+                    draft_model, self, draft_bits=draft_bits
+                )
+            except Exception as exc:
+                import sys
+
+                print(
+                    f"[mate] Warning: could not load draft model {draft_model!r} ({exc}); "
+                    "continuing without speculative drafter.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                self._default_draft_router = None
 
     def _is_screened_head_eligible(self) -> bool:
         if not isinstance(self._lm_head, TrellisLinear):

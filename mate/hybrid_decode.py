@@ -2876,17 +2876,28 @@ class HybridFastDecodeRunner:
         self.draft_bits = draft_bits
         self._draft_router: Any = None
         if draft_model is not None:
-            from .chat_drafters import load_draft_model_router
+            try:
+                from .chat_drafters import load_draft_model_router
 
-            self._draft_router = load_draft_model_router(
-                draft_model,
-                self,
-                draft_bits=draft_bits,
-                max_seq_len=self.max_seq_len,
-            )
-            tap_ids = getattr(self._draft_router, "target_layer_ids", None)
-            if tap_ids is not None:
-                self.set_tap_layers(tap_ids)
+                self._draft_router = load_draft_model_router(
+                    draft_model,
+                    self,
+                    draft_bits=draft_bits,
+                    max_seq_len=self.max_seq_len,
+                )
+                tap_ids = getattr(self._draft_router, "target_layer_ids", None)
+                if tap_ids is not None:
+                    self.set_tap_layers(tap_ids)
+            except Exception as exc:
+                import sys
+
+                print(
+                    f"[mate] Warning: could not load draft model {draft_model!r} ({exc}); "
+                    "continuing without speculative drafter.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                self._draft_router = None
 
     @property
     def cuda_graph_active(self) -> bool:
