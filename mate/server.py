@@ -183,6 +183,7 @@ class RadixPrefixCache:
         enable_frontier_replay: bool = False,
         frontier_checkpoint_stride: int = 4,
         max_ssm_checkpoint_bytes: int = 0,
+        max_ssm_checkpoints: int = 0,
     ) -> None:
         if int(capacity_pages) <= 0:
             raise ValueError(f"capacity_pages must be positive, got {capacity_pages}")
@@ -199,6 +200,10 @@ class RadixPrefixCache:
             raise ValueError(
                 f"max_ssm_checkpoint_bytes must be >= 0, got {max_ssm_checkpoint_bytes}"
             )
+        if int(max_ssm_checkpoints) < 0:
+            raise ValueError(
+                f"max_ssm_checkpoints must be >= 0, got {max_ssm_checkpoints}"
+            )
 
         self.capacity_pages = int(capacity_pages)
         self.chunk_size = int(chunk_size)
@@ -206,6 +211,7 @@ class RadixPrefixCache:
         self.enable_frontier_replay = bool(enable_frontier_replay)
         self.frontier_checkpoint_stride = int(frontier_checkpoint_stride)
         self.max_ssm_checkpoint_bytes = int(max_ssm_checkpoint_bytes)
+        self.max_ssm_checkpoints = int(max_ssm_checkpoints)
 
         self._lock = threading.RLock()
         self._roots: dict[int, _RadixNode] = {}
@@ -222,6 +228,7 @@ class RadixPrefixCache:
         self.matched_prompt_tokens = 0
         self.evicted_pages = 0
         self._ssm_checkpoint_bytes = 0
+        self._ssm_checkpoint_count = 0
         self.frontier_hits = 0
         self.frontier_replay_tokens = 0
 
@@ -248,6 +255,7 @@ class RadixPrefixCache:
         if node.ssm_checkpoint is not None:
             freed = max(0, int(node.ssm_checkpoint_bytes))
             self._ssm_checkpoint_bytes = max(0, self._ssm_checkpoint_bytes - freed)
+            self._ssm_checkpoint_count = max(0, self._ssm_checkpoint_count - 1)
             node.ssm_checkpoint = None
             node.ssm_checkpoint_bytes = 0
             node.is_frontier_checkpoint = False
@@ -344,10 +352,39 @@ class RadixPrefixCache:
             ):
                 target = max(0, self.max_ssm_checkpoint_bytes - nb)
                 self.evict_ssm_checkpoints(target)
+            if (
+                self.max_ssm_checkpoints > 0
+                and self._ssm_checkpoint_count >= self.max_ssm_checkpoints
+            ):
+                self.evict_ssm_checkpoints_to_count(self.max_ssm_checkpoints - 1)
+            self._clock += 1
+            node.last_access = self._clock
             node.ssm_checkpoint = checkpoint
             node.ssm_checkpoint_bytes = nb
             node.is_frontier_checkpoint = bool(is_frontier)
             self._ssm_checkpoint_bytes += nb
+            self._ssm_checkpoint_count += 1
+
+    def evict_ssm_checkpoints_to_count(self, max_count: int) -> int:
+        """Evict oldest unpinned SSM checkpoints until count <= max_count."""
+        target = max(0, int(max_count))
+        evicted = 0
+        with self._lock:
+            if self._ssm_checkpoint_count <= target:
+                return 0
+            candidates = [
+                n for n in self._nodes
+                if n.ssm_checkpoint is not None and n.ref_count == 0
+            ]
+            candidates.sort(
+                key=lambda n: (1 if n.is_frontier_checkpoint else 0, n.last_access, n.depth)
+            )
+            for node in candidates:
+                if self._ssm_checkpoint_count <= target:
+                    break
+                self._clear_node_ssm_checkpoint(node)
+                evicted += 1
+        return evicted
 
     def evict_ssm_checkpoints(self, target_bytes: int) -> int:
         """Evict SSM checkpoints until total bytes <= target_bytes (non-frontier first)."""
@@ -446,6 +483,7 @@ class RadixPrefixCache:
         ``frontier_matched_tokens``, ``replay_tokens = matched_tokens - frontier_matched_tokens``,
         and ``ssm_checkpoint``.
         """
+        chunks = _chunk_tokens(token_ids, self.chunk_size)
         with self._lock:
             match = self.match_prefix(
                 token_ids,
@@ -453,6 +491,32 @@ class RadixPrefixCache:
                 pin=pin,
                 record_stats=record_stats,
             )
+
+            # Check if a prior turn ended mid-chunk (strict prefix of next query chunk)
+            # with an attached SSM/GDN checkpoint.
+            parent_node = match.leaf if match.leaf is not None else self._roots.get(match.provenance_hash)
+            if parent_node is not None and match.matched_pages < len(chunks):
+                next_ch = chunks[match.matched_pages]
+                best_partial: _RadixNode | None = None
+                for ch_key, child in parent_node.children.items():
+                    if (
+                        child.ssm_checkpoint is not None
+                        and 0 < len(ch_key) < len(next_ch)
+                        and next_ch[: len(ch_key)] == ch_key
+                    ):
+                        if best_partial is None or len(ch_key) > best_partial.n_tokens:
+                            best_partial = child
+                if best_partial is not None:
+                    self._clock += 1
+                    best_partial.last_access = self._clock
+                    match.frontier_node = best_partial
+                    match.frontier_matched_tokens = match.matched_tokens + best_partial.n_tokens
+                    match.replay_tokens = 0
+                    match.ssm_checkpoint = best_partial.ssm_checkpoint
+                    if record_stats:
+                        self.frontier_hits += 1
+                    return match
+
             if match.leaf is None:
                 return match
 
@@ -468,6 +532,8 @@ class RadixPrefixCache:
                 cur = cur.parent
 
             if frontier is not None:
+                self._clock += 1
+                frontier.last_access = self._clock
                 frontier_tokens = max(0, match.matched_tokens - skipped_tokens)
                 replay_tokens = skipped_tokens
                 match.frontier_node = frontier
@@ -567,6 +633,7 @@ class RadixPrefixCache:
                 "provenance_namespaces": len(self._roots),
                 "frontier_replay_enabled": self.enable_frontier_replay,
                 "frontier_checkpoint_nodes": frontier_nodes,
+                "ssm_checkpoint_count": self._ssm_checkpoint_count,
                 "ssm_checkpoint_bytes": self._ssm_checkpoint_bytes,
                 "frontier_hits": self.frontier_hits,
                 "frontier_replay_tokens": self.frontier_replay_tokens,
@@ -860,6 +927,32 @@ def create_step_backend(
         return backend
 
     mode = str(backend).strip().lower()
+    if mode in ("auto", "inkling"):
+        try:
+            from .inkling2_exact import Inkling2ExactModel, Inkling2ExactRunner, Inkling2FusedRunner
+
+            if isinstance(model, Inkling2ExactModel):
+                model_dev = _infer_model_device(model)
+                if model_dev.type == "cuda" and torch.cuda.is_available():
+                    try:
+                        return Inkling2FusedRunner(
+                            model,
+                            max_seq_len=max_seq_len,
+                            device=model_dev,
+                        )
+                    except Exception:
+                        pass
+                return Inkling2ExactRunner(
+                    model,
+                    max_seq_len=max_seq_len,
+                    device=model_dev,
+                )
+        except Exception:
+            if mode == "inkling":
+                raise
+        if mode == "inkling":
+            return None
+
     if mode == "auto":
         from .fast_decode import FastDecodeRunner, is_supported_model
         from .hybrid_decode import HybridFastDecodeRunner, is_hybrid_supported_model
@@ -940,8 +1033,170 @@ def create_step_backend(
     if mode in ("hf", "eager"):
         return None
     raise ValueError(
-        f"unsupported backend {backend!r}; expected None, 'auto', 'fast', 'hybrid', 'cpu', 'eager', or EngineStepBackend"
+        f"unsupported backend {backend!r}; expected None, 'auto', 'fast', 'hybrid', 'inkling', 'cpu', 'eager', or EngineStepBackend"
     )
+
+
+def _supports_gdn_prefix_cache(runner: Any) -> bool:
+    """Return True if runner exposes duck-typed GDN checkpoint export/restore hooks."""
+    return (
+        runner is not None
+        and callable(getattr(runner, "export_gdn_checkpoint", None))
+        and callable(getattr(runner, "restore_gdn_checkpoint", None))
+    )
+
+
+def _estimate_checkpoint_bytes(obj: Any) -> int:
+    """Estimate memory footprint in bytes for an exported GDN/SSM checkpoint."""
+    if obj is None:
+        return 0
+    if isinstance(obj, torch.Tensor):
+        return int(obj.numel() * obj.element_size())
+    if isinstance(obj, np.ndarray):
+        return int(obj.nbytes)
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        return len(obj)
+    if isinstance(obj, dict):
+        if "nbytes" in obj and isinstance(obj["nbytes"], (int, float)):
+            return max(0, int(obj["nbytes"]))
+        return sum(_estimate_checkpoint_bytes(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return sum(_estimate_checkpoint_bytes(v) for v in obj)
+    nb = getattr(obj, "nbytes", None)
+    if isinstance(nb, (int, float)):
+        return max(0, int(nb))
+    return 0
+
+
+def _checkpoint_recorded_len(ckpt: Any) -> int | None:
+    """Extract optional prefix/sequence length metadata from a checkpoint if present."""
+    if isinstance(ckpt, dict):
+        for key in ("seq_len", "prefix_len", "pos"):
+            val = ckpt.get(key)
+            if isinstance(val, int):
+                return val
+    else:
+        for attr in ("seq_len", "prefix_len", "pos"):
+            val = getattr(ckpt, attr, None)
+            if isinstance(val, int):
+                return val
+    return None
+
+
+def _export_gdn_checkpoint_safe(runner: Any) -> Any | None:
+    """Safely export a GDN/SSM checkpoint to pinned CPU RAM when supported."""
+    if not _supports_gdn_prefix_cache(runner):
+        return None
+    try:
+        fn = runner.export_gdn_checkpoint
+        params = inspect.signature(fn).parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if "to_cpu_pinned" in params or has_var_kw:
+            return fn(to_cpu_pinned=True)
+        return fn()
+    except Exception:
+        return None
+
+
+def _try_prefill_with_gdn_prefix_cache(
+    runner: Any,
+    prefix_cache: RadixPrefixCache,
+    token_ids: Sequence[int],
+    input_ids: torch.Tensor,
+    provenance: KVProvenance | int,
+    *,
+    min_prefix_tokens: int = 16,
+) -> tuple[torch.Tensor | None, int]:
+    """Attempt to restore a cached GDN/SSM prefix frontier and prefill only the suffix.
+
+    Returns ``(logits_1d, matched_len)`` on hit, or ``(None, 0)`` to fall back to full prefill.
+    """
+    if not _supports_gdn_prefix_cache(runner):
+        return None, 0
+    total_len = len(token_ids)
+    if total_len <= min_prefix_tokens:
+        return None, 0
+
+    try:
+        fm = prefix_cache.match_prefix_frontier(
+            token_ids, provenance, pin=False, record_stats=True
+        )
+        matched_len = int(fm.frontier_matched_tokens)
+        if fm.ssm_checkpoint is None or matched_len < min_prefix_tokens or matched_len >= total_len:
+            return None, 0
+
+        ckpt_len = _checkpoint_recorded_len(fm.ssm_checkpoint)
+        if ckpt_len is not None and ckpt_len != matched_len:
+            return None, 0
+
+        restored = runner.restore_gdn_checkpoint(fm.ssm_checkpoint)
+        if restored is False:
+            return None, 0
+
+        # Ensure KV cache length is aligned to matched_len (fallback if evicted/mismatched).
+        kv_len_val: int | None = None
+        if callable(getattr(runner, "get_kv_len", None)):
+            kv_len_val = int(runner.get_kv_len())
+        elif isinstance(getattr(runner, "kv_seq_len", None), int):
+            kv_len_val = int(runner.kv_seq_len)
+        if kv_len_val is not None:
+            if kv_len_val < matched_len:
+                return None, 0
+            if kv_len_val > matched_len and callable(getattr(runner, "truncate_kv", None)):
+                runner.truncate_kv(matched_len)
+
+        suffix_ids = input_ids[:, matched_len:]
+        prefill_suffix = getattr(runner, "prefill_suffix", None)
+        with torch.no_grad():
+            if callable(prefill_suffix):
+                ps_params = inspect.signature(prefill_suffix).parameters
+                ps_kw: dict[str, Any] = {}
+                if "start_pos" in ps_params:
+                    ps_kw["start_pos"] = matched_len
+                raw = prefill_suffix(suffix_ids, **ps_kw)
+            else:
+                pf_params = inspect.signature(runner.prefill).parameters
+                pf_kw: dict[str, Any] = {}
+                if "start_pos" in pf_params:
+                    pf_kw["start_pos"] = matched_len
+                elif "prefix_len" in pf_params:
+                    pf_kw["prefix_len"] = matched_len
+                if "reset_cache" in pf_params:
+                    pf_kw["reset_cache"] = False
+                raw = runner.prefill(suffix_ids, **pf_kw)
+        return _extract_logits_1d(raw), matched_len
+    except Exception:
+        return None, 0
+
+
+def _save_gdn_prefix_checkpoint(
+    runner: Any,
+    prefix_cache: RadixPrefixCache,
+    token_ids: Sequence[int],
+    provenance: KVProvenance | int,
+    session_id: str,
+) -> bool:
+    """Snapshot runner GDN/SSM state and store it on the matching radix frontier node."""
+    if not _supports_gdn_prefix_cache(runner) or not token_ids:
+        return False
+    ckpt = _export_gdn_checkpoint_safe(runner)
+    if ckpt is None:
+        return False
+    try:
+        leaf = prefix_cache.insert_prefix(
+            token_ids, provenance, session_id=session_id, pin=False
+        )
+        if leaf is None:
+            return False
+        prefix_cache.attach_ssm_checkpoint(
+            leaf,
+            ckpt,
+            nbytes=_estimate_checkpoint_bytes(ckpt),
+            is_frontier=True,
+        )
+        return True
+    except Exception:
+        return False
 
 
 _STREAM_SENTINEL = object()
@@ -1472,6 +1727,18 @@ class ContinuousBatchScheduler:
                 self.prefix_cache.insert_prefix(
                     full_seq, slot.provenance, session_id=slot.session_id, pin=False
                 )
+                if (
+                    self.backend is not None
+                    and _supports_gdn_prefix_cache(self.backend)
+                    and slot.pos > len(slot.prompt_ids)
+                ):
+                    _save_gdn_prefix_checkpoint(
+                        self.backend,
+                        self.prefix_cache,
+                        full_seq[: slot.pos],
+                        slot.provenance,
+                        slot.session_id,
+                    )
         except BaseException as exc:
             if final_error is None:
                 final_error = exc
@@ -1540,9 +1807,27 @@ class ContinuousBatchScheduler:
         input_ids = torch.tensor([slot.prompt_ids], dtype=torch.long, device=device)
 
         if self.backend is not None:
-            _backend_reset(self.backend)
-            with torch.no_grad():
-                logits = _extract_logits_1d(self.backend.prefill(input_ids))
+            logits: torch.Tensor | None = None
+            if _supports_gdn_prefix_cache(self.backend):
+                logits, _ = _try_prefill_with_gdn_prefix_cache(
+                    self.backend,
+                    self.prefix_cache,
+                    slot.prompt_ids,
+                    input_ids,
+                    slot.provenance,
+                )
+            if logits is None:
+                _backend_reset(self.backend)
+                with torch.no_grad():
+                    logits = _extract_logits_1d(self.backend.prefill(input_ids))
+            if _supports_gdn_prefix_cache(self.backend):
+                _save_gdn_prefix_checkpoint(
+                    self.backend,
+                    self.prefix_cache,
+                    slot.prompt_ids,
+                    slot.provenance,
+                    slot.session_id,
+                )
             slot.pos = len(slot.prompt_ids)
             slot.kv_ratio = _backend_kv_ratio(self.backend)
             slot.prefilled = True
@@ -4761,11 +5046,17 @@ class MateEngine:
             draft_model=draft_model,
             draft_bits=draft_bits,
         )
+        eff_frontier_replay = bool(
+            self.enable_frontier_replay or _supports_gdn_prefix_cache(self.step_backend)
+        )
+        self.enable_frontier_replay = eff_frontier_replay
         self.prefix_cache = RadixPrefixCache(
             capacity_pages=prefix_cache_pages,
             chunk_size=chunk_size,
             eviction_policy="rr_evict",
-            enable_frontier_replay=self.enable_frontier_replay,
+            enable_frontier_replay=eff_frontier_replay,
+            max_ssm_checkpoint_bytes=int(1.5 * 1024**3),
+            max_ssm_checkpoints=8,
         )
         self.basin = BasinAdmissionController(
             total_kv_pages=prefix_cache_pages,
@@ -5060,7 +5351,7 @@ class MateEngine:
                 or hasattr(self.step_backend, "generate")
             )
             and (
-                self.speculative in ("auto", "router", "suffix")
+                self.speculative in ("auto", "router", "suffix", "inkling_mtp", "native_mtp")
                 or self.draft_model is not None
             )
         ):
@@ -5081,6 +5372,23 @@ class MateEngine:
                         draft_bits=self.draft_bits,
                         max_seq_len=self.max_seq_len,
                     )
+                elif self.speculative == "inkling_mtp":
+                    attached_drafter = getattr(self.model, "_mate_mtp_drafter", None)
+                    if attached_drafter is not None:
+                        if hasattr(attached_drafter, "propose_route"):
+                            router = attached_drafter
+                        else:
+                            from .inkling_mtp import InklingMtpSpeculatorAdapter
+
+                            router = InklingMtpSpeculatorAdapter(attached_drafter)
+                    else:
+                        from .speculative import _make_default_auto_router
+
+                        router = _make_default_auto_router(
+                            max_verify_len=8,
+                            model=self.model,
+                            device=getattr(self.step_backend, "device", None),
+                        )
                 elif self.speculative == "suffix":
                     from .speculative import UnifiedSpeculatorRouter, UnifiedSpeculatorRouterConfig
 
@@ -6780,6 +7088,71 @@ def _resolve_dtype(dtype: str, device: torch.device) -> torch.dtype:
     return mapping[dtype.lower()]
 
 
+def _is_inkling2_checkpoint_dir(path_or_id: str) -> tuple[bool, Path | None]:
+    """Return (is_inkling2, local_dir) if path_or_id is a local Inkling-2 checkpoint."""
+    p = Path(path_or_id)
+    if not p.is_dir():
+        return False, None
+    if (p / "inkling_buffers.safetensors").is_file():
+        return True, p
+    cfg_path = p / "config.json"
+    if cfg_path.is_file():
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                mtype = str(raw.get("model_type", "")).strip().lower()
+                archs = [str(a).lower() for a in (raw.get("architectures") or ())]
+                if (
+                    mtype in ("inkling2", "inkling_2", "inkling2_loop")
+                    or "inkling2" in mtype
+                    or any("inkling2" in a for a in archs)
+                ):
+                    return True, p
+        except (OSError, ValueError):
+            pass
+    return False, p
+
+
+def _attach_inkling_mtp_if_present(
+    model: Any,
+    local_dir: Path | None,
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> None:
+    """Attach InklingMtpDrafter to model._mate_mtp_drafter if an MTP checkpoint exists."""
+    if local_dir is None or not local_dir.is_dir():
+        return
+    mtp_path: Path | None = None
+    for fname in ("mtp_drafter.safetensors", "mtp.safetensors"):
+        cand = local_dir / fname
+        if cand.is_file():
+            mtp_path = cand
+            break
+    if mtp_path is None:
+        return
+    model._mate_mtp_path = str(mtp_path)
+    try:
+        from safetensors.torch import load_file as _st_load_file
+        from .inkling_mtp import InklingMtpConfig, InklingMtpDrafter
+
+        sd = _st_load_file(str(mtp_path), device=str(device))
+        cfg_obj = getattr(model, "cfg", None) or getattr(model, "config", None)
+        if cfg_obj is not None and hasattr(InklingMtpConfig, "from_target_config"):
+            mtp_cfg = InklingMtpConfig.from_target_config(cfg_obj)
+        else:
+            mtp_cfg = InklingMtpConfig(
+                vocab_size=int(getattr(cfg_obj, "vocab_size", 65536)),
+                hidden_size=int(getattr(cfg_obj, "hidden_size", 2048)),
+            )
+        drafter = InklingMtpDrafter(mtp_cfg).to(device=device, dtype=dtype)
+        drafter.load_mtp_state_dict(sd)
+        drafter.eval()
+        model._mate_mtp_drafter = drafter
+    except Exception:
+        pass
+
+
 def _load_model_and_tokenizer(
     model_id_or_path: str,
     quantize_bits: int | None = None,
@@ -6787,6 +7160,8 @@ def _load_model_and_tokenizer(
     device: str | None = None,
     dtype: str = "auto",
     offline: bool = False,
+    include_mtp: bool = False,
+    speculative: str | bool | None = None,
 ) -> tuple[Any, Any]:
     try:
         from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -6800,23 +7175,58 @@ def _load_model_and_tokenizer(
     local_candidate = Path(str(model_id_or_path)).expanduser()
     resolved_id = str(local_candidate) if local_candidate.exists() else normalize_model_spec(model_id_or_path)
     local_only = is_offline_mode(offline)
+    eff_include_mtp = bool(include_mtp) or (
+        speculative is not None and speculative not in ("off", "none", False)
+    )
 
     target_dev = torch.device(device) if device else torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch_dtype = _resolve_dtype(dtype, target_dev)
+    is_inkling2, local_dir = _is_inkling2_checkpoint_dir(resolved_id)
+
     if checkpoint is None:
         from .hf import is_mate_repo, load_quantized_model
 
         if is_mate_repo(resolved_id, offline=local_only):
-            return load_quantized_model(
-                resolved_id,
-                device=target_dev,
-                dtype=torch_dtype,
-                local_files_only=local_only,
-            )
+            try:
+                return load_quantized_model(
+                    resolved_id,
+                    device=target_dev,
+                    dtype=torch_dtype,
+                    local_files_only=local_only,
+                    include_mtp=eff_include_mtp,
+                )
+            except NotImplementedError:
+                # Inkling-2 slab checkpoints delegate to Inkling2ExactModel below.
+                is_inkling2 = True
 
     load_kwargs: dict[str, Any] = {}
     if local_only:
         load_kwargs["local_files_only"] = True
+    if is_inkling2:
+        load_kwargs["trust_remote_code"] = True
+
+    if is_inkling2:
+        try:
+            from .inkling2_exact import Inkling2ExactModel
+
+            from_pre = getattr(Inkling2ExactModel, "from_pretrained", None)
+            if callable(from_pre):
+                tokenizer = AutoTokenizer.from_pretrained(resolved_id, **load_kwargs)
+                model = from_pre(
+                    resolved_id,
+                    device=target_dev,
+                    dtype=torch_dtype,
+                    local_files_only=local_only,
+                )
+                if eff_include_mtp:
+                    _attach_inkling_mtp_if_present(
+                        model, local_dir, device=target_dev, dtype=torch_dtype
+                    )
+                model.eval()
+                return model, tokenizer
+        except Exception:
+            pass
+
     tokenizer = AutoTokenizer.from_pretrained(resolved_id, **load_kwargs)
     try:
         model = AutoModelForCausalLM.from_pretrained(resolved_id, dtype=torch_dtype, **load_kwargs)
@@ -6841,6 +7251,8 @@ def _load_model_and_tokenizer(
 
         quantize_model(model, policy=RoleQuantPolicy(dense_bits=quantize_bits), mode="mse")
     model.to(target_dev)
+    if is_inkling2 and eff_include_mtp:
+        _attach_inkling_mtp_if_present(model, local_dir, device=target_dev, dtype=torch_dtype)
     model.eval()
     return model, tokenizer
 
@@ -6870,6 +7282,7 @@ def serve_model(
     default_reasoning_effort: str | None = None,
 ) -> None:
     """Load a Hugging Face model (or MATE checkpoint) and serve OpenAI-compatible HTTP endpoints."""
+    include_mtp = speculative not in ("off", "none", False)
     model, tokenizer = _load_model_and_tokenizer(
         model_id_or_path,
         quantize_bits=quantize_bits,
@@ -6877,6 +7290,7 @@ def serve_model(
         device=device,
         dtype=dtype,
         offline=offline,
+        include_mtp=include_mtp,
     )
     if verbose:
         print(

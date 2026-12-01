@@ -2387,6 +2387,14 @@ def load_quantized_model(
     if isinstance(model_meta, dict) and isinstance(model_meta.get("folded_hadamard"), dict):
         model._mate_folded_hadamard = dict(model_meta["folded_hadamard"])
 
+    model._mate_repo_dir = str(local_dir)
+    if include_mtp:
+        for mtp_name in ("mtp_drafter.safetensors", "mtp.safetensors"):
+            mtp_candidate = local_dir / mtp_name
+            if mtp_candidate.is_file():
+                model._mate_mtp_path = str(mtp_candidate)
+                break
+
     tokenizer = AutoTokenizer.from_pretrained(
         str(local_dir), trust_remote_code=trust_remote_code, local_files_only=local_only
     )

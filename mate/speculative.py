@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 import heapq
 import json
 import math
+from pathlib import Path
 import threading
 import time
 from typing import Any, Callable, Iterator, Mapping, Sequence
@@ -21,6 +22,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ._hf_utils import (
+    _apply_partial_rope,
     _cache_kwarg_name,
     _extract_past_kv,
     _get_callable_signature_info,
@@ -811,27 +813,210 @@ class _SlidingWindowKVRing:
         return k_out, v_out
 
 
+_ZERO_CENTERED_NORM_MODEL_TOKENS = (
+    "qwen3_5",
+    "qwen3.5",
+    "qwen3_8",
+    "qwen3.8",
+    "qwen3_next",
+    "qwen4_exp",
+)
+
+
+def _is_zero_centered_norm_model(model_type: str | None) -> bool:
+    """Return True if model_type uses Gemma/Qwen3.5/Qwen3.8 (1.0 + weight) RMSNorm."""
+    mtype = str(model_type or "").strip().lower()
+    return any(tok in mtype for tok in _ZERO_CENTERED_NORM_MODEL_TOKENS)
+
+
+def _cfg_get(cfg: Any, key: str, default: Any = None) -> Any:
+    if cfg is None:
+        return default
+    if isinstance(cfg, Mapping):
+        return cfg.get(key, default)
+    return getattr(cfg, key, default)
+
+
+def _extract_mtp_config_fields(config: Any) -> dict[str, Any]:
+    """Extract normalized MTP architecture fields from a dict or HF PretrainedConfig."""
+    if config is None:
+        return {}
+    text_cfg = _cfg_get(config, "text_config", None)
+    src = text_cfg if text_cfg is not None else config
+
+    model_type = _cfg_get(src, "model_type", None) or _cfg_get(config, "model_type", "")
+    qwen35_norm = _is_zero_centered_norm_model(model_type)
+
+    rope_params = _cfg_get(src, "rope_parameters", None)
+    if not isinstance(rope_params, Mapping):
+        rope_params = _cfg_get(config, "rope_parameters", None)
+    rope_scaling = _cfg_get(src, "rope_scaling", None)
+    if not isinstance(rope_scaling, Mapping):
+        rope_scaling = _cfg_get(config, "rope_scaling", None)
+
+    partial_rotary_factor = _cfg_get(src, "partial_rotary_factor", None)
+    if partial_rotary_factor is None and isinstance(rope_params, Mapping):
+        partial_rotary_factor = rope_params.get("partial_rotary_factor")
+    if partial_rotary_factor is None and isinstance(rope_scaling, Mapping):
+        partial_rotary_factor = rope_scaling.get("partial_rotary_factor")
+
+    rotary_dim = _cfg_get(src, "rotary_dim", None)
+    if rotary_dim is None and isinstance(rope_params, Mapping):
+        rotary_dim = rope_params.get("rotary_dim")
+
+    rope_theta = _cfg_get(src, "rope_theta", None)
+    if rope_theta is None and isinstance(rope_params, Mapping):
+        rope_theta = rope_params.get("rope_theta")
+    if rope_theta is None and isinstance(rope_scaling, Mapping):
+        rope_theta = rope_scaling.get("rope_theta")
+    if rope_theta is None and (
+        partial_rotary_factor is not None or rotary_dim is not None or qwen35_norm
+    ):
+        rope_theta = 1000000.0
+
+    rms_eps = _cfg_get(src, "rms_norm_eps", None)
+    if rms_eps is None:
+        rms_eps = _cfg_get(config, "rms_norm_eps", 1e-6)
+
+    num_heads = _cfg_get(src, "num_attention_heads", None)
+    num_kv_heads = _cfg_get(src, "num_key_value_heads", None)
+    head_dim = _cfg_get(src, "head_dim", None)
+    vocab_size = _cfg_get(src, "vocab_size", None) or _cfg_get(config, "vocab_size", None)
+
+    return {
+        "model_type": str(model_type or ""),
+        "qwen35_norm": bool(qwen35_norm),
+        "rms_eps": float(rms_eps),
+        "num_heads": int(num_heads) if num_heads is not None else None,
+        "num_kv_heads": int(num_kv_heads) if num_kv_heads is not None else None,
+        "head_dim": int(head_dim) if head_dim is not None else None,
+        "partial_rotary_factor": (
+            float(partial_rotary_factor) if partial_rotary_factor is not None else None
+        ),
+        "rotary_dim": int(rotary_dim) if rotary_dim is not None else None,
+        "rope_theta": float(rope_theta) if rope_theta is not None else None,
+        "vocab_size": int(vocab_size) if vocab_size is not None else None,
+    }
+
+
+def _build_mtp_rope_tables(
+    rotary_dim: int,
+    max_seq_len: int,
+    rope_theta: float,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Precompute NeoX-style RoPE cos/sin tables of shape [max_seq_len, rotary_dim]."""
+    inv_freq = 1.0 / (
+        float(rope_theta)
+        ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32, device=device) / float(rotary_dim))
+    )
+    positions = torch.arange(max_seq_len, dtype=torch.float32, device=device)
+    freqs = torch.outer(positions, inv_freq)
+    emb = torch.cat((freqs, freqs), dim=-1)
+    return emb.cos(), emb.sin()
+
+
+class Int4MtpLinear(nn.Module):
+    """Compact symmetric per-row Int4 linear layer (packed uint8 nibbles + bf16/fp16 row scales).
+
+    Reduces BF16 MTP backbone weights by ~4x (e.g. 810 MiB -> ~205 MiB) while staying
+    pure-tensor and CUDA-graph safe on both CPU and CUDA.
+    """
+
+    def __init__(
+        self,
+        qweight: torch.Tensor,
+        qscale: torch.Tensor,
+        in_features: int,
+        out_features: int,
+        bias: torch.Tensor | None = None,
+    ) -> None:
+        super().__init__()
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        self.register_buffer("qweight", qweight.detach().contiguous())
+        self.register_buffer("qscale", qscale.detach().contiguous())
+        if bias is not None:
+            self.register_buffer("bias", bias.detach().clone().contiguous())
+        else:
+            self.bias = None
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return self.qscale.dtype
+
+    @classmethod
+    @torch.no_grad()
+    def from_weight(
+        cls,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> Int4MtpLinear:
+        """Quantize a 2D [out_features, in_features] weight into symmetric per-row Int4."""
+        if weight.ndim != 2:
+            raise ValueError(f"Int4MtpLinear weight must be 2D, got shape {tuple(weight.shape)}")
+        out_features, in_features = int(weight.shape[0]), int(weight.shape[1])
+        scale_dtype = weight.dtype if weight.dtype in (torch.bfloat16, torch.float16) else torch.float32
+        w = weight.detach().float()
+        max_abs = w.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8)
+        scale = max_abs / 7.0
+        q = torch.round(w / scale).clamp(-7.0, 7.0).to(torch.int8)
+        if in_features % 2 != 0:
+            q = F.pad(q, (0, 1), value=0)
+        u = (q + 8).to(torch.uint8)
+        packed = (u[:, 0::2] & 0x0F) | ((u[:, 1::2] & 0x0F) << 4)
+        return cls(
+            qweight=packed.contiguous(),
+            qscale=scale.to(dtype=scale_dtype).contiguous(),
+            in_features=in_features,
+            out_features=out_features,
+            bias=bias,
+        )
+
+    def dequantize(self, dtype: torch.dtype | None = None) -> torch.Tensor:
+        eff_dtype = self.qscale.dtype if dtype is None else dtype
+        lo = (self.qweight & 0x0F).to(torch.int8) - 8
+        hi = ((self.qweight >> 4) & 0x0F).to(torch.int8) - 8
+        unpacked = torch.stack((lo, hi), dim=-1).reshape(self.out_features, -1)
+        if unpacked.shape[1] != self.in_features:
+            unpacked = unpacked[:, : self.in_features]
+        return unpacked.to(dtype=eff_dtype) * self.qscale.to(dtype=eff_dtype)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = self.dequantize(x.dtype)
+        b = None if self.bias is None else self.bias.to(dtype=x.dtype)
+        return F.linear(x, w, b)
+
+
 def _infer_attn_head_layout(
     q_out: int,
     k_out: int,
     num_heads: int | None = None,
     num_kv_heads: int | None = None,
+    head_dim: int | None = None,
 ) -> tuple[int, int, int]:
     """Resolve (num_heads, num_kv_heads, head_dim) from projection dimensions."""
+    if head_dim is not None and head_dim > 0:
+        hd = int(head_dim)
+        nh = int(num_heads) if num_heads is not None else max(1, q_out // hd)
+        nkv = int(num_kv_heads) if num_kv_heads is not None else max(1, k_out // hd)
+        if q_out == nh * hd and k_out == nkv * hd:
+            return nh, nkv, hd
+
     if num_heads is not None and num_kv_heads is not None:
         if q_out % num_heads != 0:
             raise ValueError(f"q_out ({q_out}) must be divisible by num_heads ({num_heads})")
-        head_dim = q_out // num_heads
-        if k_out != num_kv_heads * head_dim:
-            raise ValueError(f"k_out ({k_out}) must equal num_kv_heads * head_dim ({num_kv_heads * head_dim})")
-        return num_heads, num_kv_heads, head_dim
+        hd = q_out // num_heads
+        if k_out != num_kv_heads * hd:
+            raise ValueError(f"k_out ({k_out}) must equal num_kv_heads * head_dim ({num_kv_heads * hd})")
+        return num_heads, num_kv_heads, hd
 
     if num_heads is not None:
-        head_dim = q_out // num_heads
-        kv_h = max(1, k_out // head_dim)
-        return num_heads, kv_h, head_dim
+        hd = q_out // num_heads
+        kv_h = max(1, k_out // hd)
+        return num_heads, kv_h, hd
 
-    for d in (128, 64, 32, 16, 8, 4, 2, 1):
+    for d in (256, 128, 64, 32, 16, 8, 4, 2, 1):
         if q_out % d == 0 and k_out % d == 0:
             nh = q_out // d
             nkv = k_out // d
@@ -841,7 +1026,12 @@ def _infer_attn_head_layout(
 
 
 class _StaticCausalSelfAttn(nn.Module):
-    """Single-layer causal self-attention with compact static KV ring for Native MTP."""
+    """Single-layer causal self-attention with compact static KV ring for Native MTP.
+
+    Supports Qwen3.5/Qwen3.8 features when present: QK-Norm, gated Q-projection
+    (2 * num_heads * head_dim), partial RoPE, zero-centered (1 + w) RMSNorm,
+    optional Int4 weight quantization, and CUDA-graphable 1-step static decode.
+    """
 
     def __init__(
         self,
@@ -855,11 +1045,17 @@ class _StaticCausalSelfAttn(nn.Module):
         v_bias: torch.Tensor | None = None,
         o_bias: torch.Tensor | None = None,
         attn_norm_weight: torch.Tensor | None = None,
+        q_norm_weight: torch.Tensor | None = None,
+        k_norm_weight: torch.Tensor | None = None,
         num_heads: int | None = None,
         num_kv_heads: int | None = None,
+        head_dim: int | None = None,
         max_seq_len: int = 2048,
         rms_eps: float = 1e-6,
         qwen35_norm: bool = False,
+        rope_theta: float | None = None,
+        partial_rotary_factor: float | None = None,
+        rotary_dim: int | None = None,
     ) -> None:
         super().__init__()
         self.register_buffer("q_w", q_proj.detach().clone())
@@ -886,19 +1082,126 @@ class _StaticCausalSelfAttn(nn.Module):
             self.register_buffer("attn_norm_w", attn_norm_weight.detach().clone())
         else:
             self.attn_norm_w = None
+        if q_norm_weight is not None:
+            self.register_buffer("q_norm_w", q_norm_weight.detach().clone())
+        else:
+            self.q_norm_w = None
+        if k_norm_weight is not None:
+            self.register_buffer("k_norm_w", k_norm_weight.detach().clone())
+        else:
+            self.k_norm_w = None
+
+        self.q_q4: Int4MtpLinear | None = None
+        self.k_q4: Int4MtpLinear | None = None
+        self.v_q4: Int4MtpLinear | None = None
+        self.o_q4: Int4MtpLinear | None = None
+        self.quantized_4bit: bool = False
 
         q_out = int(q_proj.shape[0])
         k_out = int(k_proj.shape[0])
+        o_in = int(o_proj.shape[1])
+
+        inferred_hd = head_dim
+        if inferred_hd is None and q_norm_weight is not None and q_norm_weight.ndim == 1:
+            inferred_hd = int(q_norm_weight.shape[0])
+        elif inferred_hd is None and k_norm_weight is not None and k_norm_weight.ndim == 1:
+            inferred_hd = int(k_norm_weight.shape[0])
+
+        # Detect Qwen3.5/Qwen3.8 gated Q-projection: q_proj emits [q, gate] -> 2 * num_heads * head_dim.
+        if q_out == 2 * o_in:
+            self.has_q_gate = True
+            eff_q_out = o_in
+        elif (
+            num_heads is not None
+            and inferred_hd is not None
+            and q_out == 2 * int(num_heads) * int(inferred_hd)
+        ):
+            self.has_q_gate = True
+            eff_q_out = q_out // 2
+        else:
+            self.has_q_gate = False
+            eff_q_out = q_out
+
         self.num_heads, self.num_kv_heads, self.head_dim = _infer_attn_head_layout(
-            q_out, k_out, num_heads=num_heads, num_kv_heads=num_kv_heads
+            eff_q_out, k_out, num_heads=num_heads, num_kv_heads=num_kv_heads, head_dim=inferred_hd
         )
         self.rms_eps = float(rms_eps)
         self.qwen35_norm = bool(qwen35_norm)
-        self.kv_ring = _SlidingWindowKVRing(window_size=max_seq_len)
+        self.max_seq_len = int(max_seq_len)
+        self.kv_ring = _SlidingWindowKVRing(window_size=self.max_seq_len)
+
+        # Partial or full RoPE tables (enabled whenever rotary_dim, partial_rotary_factor, or rope_theta is set).
+        if rotary_dim is not None:
+            eff_rot = int(rotary_dim)
+        elif partial_rotary_factor is not None:
+            eff_rot = int(round(self.head_dim * float(partial_rotary_factor)))
+            eff_rot -= eff_rot % 2
+        elif rope_theta is not None:
+            eff_rot = self.head_dim
+        else:
+            eff_rot = 0
+        eff_rot = max(0, min(self.head_dim, eff_rot))
+        self.rotary_dim = eff_rot
+        self.rope_theta = float(rope_theta) if rope_theta is not None else 1000000.0
+        if self.rotary_dim > 0:
+            cos_t, sin_t = _build_mtp_rope_tables(
+                self.rotary_dim, self.max_seq_len, self.rope_theta, device=q_proj.device
+            )
+            self.register_buffer("rope_cos", cos_t, persistent=False)
+            self.register_buffer("rope_sin", sin_t, persistent=False)
+        else:
+            self.rope_cos = None
+            self.rope_sin = None
 
     @property
     def seq_len(self) -> int:
         return self.kv_ring.seq_len
+
+    def _compute_dtype(self, fallback: torch.dtype) -> torch.dtype:
+        if self.quantized_4bit and self.q_q4 is not None:
+            return self.q_q4.dtype
+        if self.q_w.numel() > 0:
+            return self.q_w.dtype
+        return fallback
+
+    def _proj_q(self, inp: torch.Tensor) -> torch.Tensor:
+        if self.quantized_4bit and self.q_q4 is not None:
+            return self.q_q4(inp)
+        return F.linear(inp, self.q_w, self.q_b)
+
+    def _proj_k(self, inp: torch.Tensor) -> torch.Tensor:
+        if self.quantized_4bit and self.k_q4 is not None:
+            return self.k_q4(inp)
+        return F.linear(inp, self.k_w, self.k_b)
+
+    def _proj_v(self, inp: torch.Tensor) -> torch.Tensor:
+        if self.quantized_4bit and self.v_q4 is not None:
+            return self.v_q4(inp)
+        return F.linear(inp, self.v_w, self.v_b)
+
+    def _proj_o(self, inp: torch.Tensor) -> torch.Tensor:
+        if self.quantized_4bit and self.o_q4 is not None:
+            return self.o_q4(inp)
+        return F.linear(inp, self.o_w, self.o_b)
+
+    @torch.no_grad()
+    def quantize_4bit_(self) -> None:
+        if self.quantized_4bit:
+            return
+        self.q_q4 = Int4MtpLinear.from_weight(self.q_w, self.q_b)
+        self.k_q4 = Int4MtpLinear.from_weight(self.k_w, self.k_b)
+        self.v_q4 = Int4MtpLinear.from_weight(self.v_w, self.v_b)
+        self.o_q4 = Int4MtpLinear.from_weight(self.o_w, self.o_b)
+        empty = torch.empty((0,), dtype=self.q_w.dtype, device=self.q_w.device)
+        self.q_w = empty
+        self.k_w = empty
+        self.v_w = empty
+        self.o_w = empty
+        self.q_b = None
+        self.k_b = None
+        self.v_b = None
+        self.o_b = None
+        self.quantized_4bit = True
 
     def crop(self, new_len: int) -> None:
         self.kv_ring.crop(new_len)
@@ -906,21 +1209,49 @@ class _StaticCausalSelfAttn(nn.Module):
     def reset(self) -> None:
         self.kv_ring.reset()
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        residual = x
+    def _prepare_qkv(
+        self,
+        x: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         h = (
             _rms_norm(x, self.attn_norm_w, eps=self.rms_eps, qwen35_norm=self.qwen35_norm)
             if self.attn_norm_w is not None
             else x
         )
-        inp = h.to(dtype=self.q_w.dtype)
+        inp = h.to(dtype=self._compute_dtype(x.dtype))
         b, s, _ = inp.shape
 
-        q = F.linear(inp, self.q_w, self.q_b).view(b, s, self.num_heads, self.head_dim).transpose(1, 2)
-        k = F.linear(inp, self.k_w, self.k_b).view(b, s, self.num_kv_heads, self.head_dim).transpose(1, 2)
-        v = F.linear(inp, self.v_w, self.v_b).view(b, s, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        q_raw = self._proj_q(inp)
+        gate: torch.Tensor | None = None
+        if self.has_q_gate:
+            q_4d = q_raw.view(b, s, self.num_heads, self.head_dim * 2)
+            q_heads = q_4d[..., : self.head_dim]
+            gate = q_4d[..., self.head_dim :].transpose(1, 2)
+        else:
+            q_heads = q_raw.view(b, s, self.num_heads, self.head_dim)
 
-        prev_valid = self.kv_ring.valid_len
+        k_heads = self._proj_k(inp).view(b, s, self.num_kv_heads, self.head_dim)
+        v_heads = self._proj_v(inp).view(b, s, self.num_kv_heads, self.head_dim)
+
+        if self.q_norm_w is not None:
+            q_heads = _rms_norm(q_heads, self.q_norm_w, eps=self.rms_eps, qwen35_norm=self.qwen35_norm)
+        if self.k_norm_w is not None:
+            k_heads = _rms_norm(k_heads, self.k_norm_w, eps=self.rms_eps, qwen35_norm=self.qwen35_norm)
+
+        return q_heads.transpose(1, 2), k_heads.transpose(1, 2), v_heads.transpose(1, 2), gate
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        residual = x
+        q, k, v, gate = self._prepare_qkv(x)
+        b, _, s, _ = q.shape
+
+        if self.rotary_dim > 0 and self.rope_cos is not None and self.rope_sin is not None:
+            pos_start = self.kv_ring.seq_len
+            pos_ids = (torch.arange(s, device=q.device, dtype=torch.long) + pos_start) % self.max_seq_len
+            cos = self.rope_cos.index_select(0, pos_ids).view(1, 1, s, self.rotary_dim).to(dtype=q.dtype)
+            sin = self.rope_sin.index_select(0, pos_ids).view(1, 1, s, self.rotary_dim).to(dtype=q.dtype)
+            q, k = _apply_partial_rope(q, k, cos, sin)
+
         k_all, v_all = self.kv_ring.update(k, v)
         kv_len = int(k_all.shape[2])
 
@@ -939,9 +1270,51 @@ class _StaticCausalSelfAttn(nn.Module):
             causal_mask = k_pos.unsqueeze(0) <= q_pos.unsqueeze(1)
             attn_out = F.scaled_dot_product_attention(q, k_att, v_att, attn_mask=causal_mask)
 
+        if gate is not None:
+            attn_out = (attn_out.float() * torch.sigmoid(gate.float())).to(dtype=attn_out.dtype)
+
         merged = attn_out.transpose(1, 2).contiguous().view(b, s, self.num_heads * self.head_dim)
-        out = F.linear(merged, self.o_w, self.o_b).to(dtype=residual.dtype)
-        _ = prev_valid
+        out = self._proj_o(merged).to(dtype=residual.dtype)
+        return residual + out
+
+    def forward_static_step(
+        self,
+        x: torch.Tensor,
+        pos_buf: torch.Tensor,
+        k_pos_buf: torch.Tensor,
+    ) -> torch.Tensor:
+        """Static-shape 1-token attention step safe for CUDA graph capture."""
+        residual = x
+        q, k, v, gate = self._prepare_qkv(x)
+        b = int(q.shape[0])
+        pos_mod = torch.remainder(pos_buf, self.max_seq_len)
+
+        if self.rotary_dim > 0 and self.rope_cos is not None and self.rope_sin is not None:
+            cos = self.rope_cos.index_select(0, pos_mod).view(1, 1, 1, self.rotary_dim).to(dtype=q.dtype)
+            sin = self.rope_sin.index_select(0, pos_mod).view(1, 1, 1, self.rotary_dim).to(dtype=q.dtype)
+            q, k = _apply_partial_rope(q, k, cos, sin)
+
+        assert self.kv_ring._k_buf is not None and self.kv_ring._v_buf is not None
+        self.kv_ring._k_buf.index_copy_(2, pos_mod, k)
+        self.kv_ring._v_buf.index_copy_(2, pos_mod, v)
+
+        k_all = self.kv_ring._k_buf
+        v_all = self.kv_ring._v_buf
+        if self.num_heads != self.num_kv_heads:
+            rep = self.num_heads // self.num_kv_heads
+            k_att = k_all.repeat_interleave(rep, dim=1)
+            v_att = v_all.repeat_interleave(rep, dim=1)
+        else:
+            k_att, v_att = k_all, v_all
+
+        attn_mask = (k_pos_buf <= pos_buf).view(1, 1, 1, self.max_seq_len)
+        attn_out = F.scaled_dot_product_attention(q, k_att, v_att, attn_mask=attn_mask)
+
+        if gate is not None:
+            attn_out = (attn_out.float() * torch.sigmoid(gate.float())).to(dtype=attn_out.dtype)
+
+        merged = attn_out.transpose(1, 2).contiguous().view(b, 1, self.num_heads * self.head_dim)
+        out = self._proj_o(merged).to(dtype=residual.dtype)
         return residual + out
 
 
@@ -968,16 +1341,28 @@ class _StateDictMTPLayer(nn.Module):
         o_bias: torch.Tensor | None = None,
         attn_norm_weight: torch.Tensor | None = None,
         mlp_norm_weight: torch.Tensor | None = None,
+        q_norm_weight: torch.Tensor | None = None,
+        k_norm_weight: torch.Tensor | None = None,
         num_heads: int | None = None,
         num_kv_heads: int | None = None,
+        head_dim: int | None = None,
         max_seq_len: int = 2048,
         rms_eps: float = 1e-6,
         qwen35_norm: bool = False,
+        rope_theta: float | None = None,
+        partial_rotary_factor: float | None = None,
+        rotary_dim: int | None = None,
     ) -> None:
         super().__init__()
         self.enorm = nn.Parameter(enorm_weight.detach().clone(), requires_grad=False) if enorm_weight is not None else None
         self.hnorm = nn.Parameter(hnorm_weight.detach().clone(), requires_grad=False) if hnorm_weight is not None else None
-        self.eh_proj = nn.Linear(eh_proj_weight.shape[1], eh_proj_weight.shape[0], bias=eh_proj_bias is not None)
+        self.eh_proj: nn.Module = nn.Linear(
+            eh_proj_weight.shape[1],
+            eh_proj_weight.shape[0],
+            bias=eh_proj_bias is not None,
+            device=eh_proj_weight.device,
+            dtype=eh_proj_weight.dtype,
+        )
         with torch.no_grad():
             self.eh_proj.weight.copy_(eh_proj_weight)
             if eh_proj_bias is not None and self.eh_proj.bias is not None:
@@ -1003,11 +1388,17 @@ class _StateDictMTPLayer(nn.Module):
                 v_bias=v_bias,
                 o_bias=o_bias,
                 attn_norm_weight=attn_norm_weight,
+                q_norm_weight=q_norm_weight,
+                k_norm_weight=k_norm_weight,
                 num_heads=num_heads,
                 num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
                 max_seq_len=max_seq_len,
                 rms_eps=rms_eps,
                 qwen35_norm=qwen35_norm,
+                rope_theta=rope_theta,
+                partial_rotary_factor=partial_rotary_factor,
+                rotary_dim=rotary_dim,
             )
 
         if mlp_norm_weight is not None:
@@ -1022,6 +1413,15 @@ class _StateDictMTPLayer(nn.Module):
     @property
     def kv_seq_len(self) -> int:
         return self.self_attn.seq_len if self.self_attn is not None else 0
+
+    @torch.no_grad()
+    def quantize_4bit_(self) -> None:
+        if isinstance(self.eh_proj, nn.Linear):
+            self.eh_proj = Int4MtpLinear.from_weight(self.eh_proj.weight, self.eh_proj.bias)
+        if self.self_attn is not None:
+            self.self_attn.quantize_4bit_()
+        if self.mlp is not None:
+            self.mlp.quantize_4bit_()
 
     def crop(self, new_len: int) -> None:
         if self.self_attn is not None:
@@ -1042,6 +1442,22 @@ class _StateDictMTPLayer(nn.Module):
                 x = self.mlp(x)
         return x
 
+    def run_decoder_static_step(
+        self,
+        x: torch.Tensor,
+        pos_buf: torch.Tensor,
+        k_pos_buf: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.self_attn is not None:
+            x = self.self_attn.forward_static_step(x, pos_buf, k_pos_buf)
+        if self.mlp is not None:
+            if self.mlp_norm_w is not None:
+                h = _rms_norm(x, self.mlp_norm_w, eps=self.rms_eps, qwen35_norm=self.qwen35_norm)
+                x = x + self.mlp.delta(h)
+            else:
+                x = self.mlp(x)
+        return x
+
 
 class _SwiGLUFFN(nn.Module):
     def __init__(self, gate_w: torch.Tensor, up_w: torch.Tensor, down_w: torch.Tensor) -> None:
@@ -1049,8 +1465,28 @@ class _SwiGLUFFN(nn.Module):
         self.register_buffer("gate_w", gate_w.detach().clone())
         self.register_buffer("up_w", up_w.detach().clone())
         self.register_buffer("down_w", down_w.detach().clone())
+        self.gate_q4: Int4MtpLinear | None = None
+        self.up_q4: Int4MtpLinear | None = None
+        self.down_q4: Int4MtpLinear | None = None
+        self.quantized_4bit: bool = False
+
+    @torch.no_grad()
+    def quantize_4bit_(self) -> None:
+        if self.quantized_4bit:
+            return
+        self.gate_q4 = Int4MtpLinear.from_weight(self.gate_w)
+        self.up_q4 = Int4MtpLinear.from_weight(self.up_w)
+        self.down_q4 = Int4MtpLinear.from_weight(self.down_w)
+        empty = torch.empty((0,), dtype=self.gate_w.dtype, device=self.gate_w.device)
+        self.gate_w = empty
+        self.up_w = empty
+        self.down_w = empty
+        self.quantized_4bit = True
 
     def delta(self, x: torch.Tensor) -> torch.Tensor:
+        if self.quantized_4bit and self.gate_q4 is not None and self.up_q4 is not None and self.down_q4 is not None:
+            inp = x.to(dtype=self.gate_q4.dtype)
+            return self.down_q4(F.silu(self.gate_q4(inp)) * self.up_q4(inp)).to(x.dtype)
         inp = x.to(dtype=self.gate_w.dtype)
         return F.linear(F.silu(F.linear(inp, self.gate_w)) * F.linear(inp, self.up_w), self.down_w).to(x.dtype)
 
@@ -1150,9 +1586,13 @@ def _parse_mtp_state_dict(
     *,
     num_heads: int | None = None,
     num_kv_heads: int | None = None,
+    head_dim: int | None = None,
     max_seq_len: int = 2048,
     rms_eps: float = 1e-6,
     qwen35_norm: bool = False,
+    rope_theta: float | None = None,
+    partial_rotary_factor: float | None = None,
+    rotary_dim: int | None = None,
 ) -> list[nn.Module]:
     grouped: dict[int, dict[str, torch.Tensor]] = {}
     for raw_key, tensor in state_dict.items():
@@ -1168,6 +1608,11 @@ def _parse_mtp_state_dict(
         else:
             idx = 0
             subkey = key
+        # Unwrap Qwen3.5 / Qwen3.8 `layers.0.*` block prefix inside an MTP module.
+        if subkey.startswith("layers."):
+            lparts = subkey.split(".", 2)
+            if len(lparts) == 3 and lparts[1].isdigit():
+                subkey = lparts[2]
         grouped.setdefault(idx, {})[subkey] = tensor
 
     layers: list[nn.Module] = []
@@ -1237,6 +1682,26 @@ def _parse_mtp_state_dict(
         k_b = _first_tensor(sd, ("self_attn.k_proj.bias", "attn.k_proj.bias", "k_proj.bias"))
         v_b = _first_tensor(sd, ("self_attn.v_proj.bias", "attn.v_proj.bias", "v_proj.bias"))
         o_b = _first_tensor(sd, ("self_attn.o_proj.bias", "attn.o_proj.bias", "o_proj.bias"))
+        q_norm_w = _first_tensor(
+            sd,
+            (
+                "self_attn.q_norm.weight",
+                "attn.q_norm.weight",
+                "attention.q_norm.weight",
+                "decoder_layer.self_attn.q_norm.weight",
+                "q_norm.weight",
+            ),
+        )
+        k_norm_w = _first_tensor(
+            sd,
+            (
+                "self_attn.k_norm.weight",
+                "attn.k_norm.weight",
+                "attention.k_norm.weight",
+                "decoder_layer.self_attn.k_norm.weight",
+                "k_norm.weight",
+            ),
+        )
         attn_norm_w = _first_tensor(
             sd,
             (
@@ -1275,11 +1740,17 @@ def _parse_mtp_state_dict(
                 o_bias=o_b,
                 attn_norm_weight=attn_norm_w,
                 mlp_norm_weight=mlp_norm_w,
+                q_norm_weight=q_norm_w,
+                k_norm_weight=k_norm_w,
                 num_heads=num_heads,
                 num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
                 max_seq_len=max_seq_len,
                 rms_eps=rms_eps,
                 qwen35_norm=qwen35_norm,
+                rope_theta=rope_theta,
+                partial_rotary_factor=partial_rotary_factor,
+                rotary_dim=rotary_dim,
             )
         )
     if not layers:
@@ -1288,7 +1759,7 @@ def _parse_mtp_state_dict(
 
 
 class NativeMTPDrafter:
-    """Sequential causal-chain Multi-Token Prediction drafter (DeepSeek-V3, Qwen3.5, MiMo).
+    """Sequential causal-chain Multi-Token Prediction drafter (DeepSeek-V3, Qwen3.5/3.8, MiMo).
 
     Runs the verified causal-chain projection:
       concat([RMSNorm(embed(tok)), RMSNorm(prev_hidden)], dim=-1) -> eh_proj -> layer
@@ -1301,8 +1772,8 @@ class NativeMTPDrafter:
         *,
         mtp_module: nn.Module | Sequence[nn.Module] | None = None,
         mtp_state_dict: Mapping[str, torch.Tensor] | None = None,
-        embed_tokens: nn.Module | torch.Tensor | None = None,
-        lm_head: nn.Module | torch.Tensor | None = None,
+        embed_tokens: nn.Module | torch.Tensor | Callable[[torch.Tensor], torch.Tensor] | None = None,
+        lm_head: nn.Module | torch.Tensor | Callable[[torch.Tensor], torch.Tensor] | None = None,
         fr_spec_head: FRSpecVocabHead | None = None,
         qwen35_norm: bool = False,
         valid_vocab_size: int | None = None,
@@ -1311,6 +1782,11 @@ class NativeMTPDrafter:
         max_seq_len: int = 2048,
         num_heads: int | None = None,
         num_kv_heads: int | None = None,
+        head_dim: int | None = None,
+        rope_theta: float | None = None,
+        partial_rotary_factor: float | None = None,
+        rotary_dim: int | None = None,
+        use_cuda_graph: bool = True,
     ) -> None:
         if mtp_module is None and mtp_state_dict is None:
             mtp_module = _detect_mtp_module(model)
@@ -1320,9 +1796,13 @@ class NativeMTPDrafter:
                 mtp_state_dict,
                 num_heads=num_heads,
                 num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
                 max_seq_len=max_seq_len,
                 rms_eps=rms_eps,
                 qwen35_norm=qwen35_norm,
+                rope_theta=rope_theta,
+                partial_rotary_factor=partial_rotary_factor,
+                rotary_dim=rotary_dim,
             )
         elif mtp_module is not None:
             if isinstance(mtp_module, (nn.ModuleList, list, tuple)):
@@ -1347,7 +1827,21 @@ class NativeMTPDrafter:
         self.valid_vocab_size = valid_vocab_size
         self.rms_eps = float(rms_eps)
         self.pre_norm_hidden = bool(pre_norm_hidden)
+        self.use_cuda_graph = bool(use_cuda_graph)
+        self.quantized_4bit = False
         self._tapped_pre_norm_hidden: torch.Tensor | None = None
+
+        # Optional 1-step CUDA-graph capture state.
+        self._step_graph: Any = None
+        self._cuda_graph_failed: bool = False
+        self._cg_emb_in: torch.Tensor | None = None
+        self._cg_hidden_in: torch.Tensor | None = None
+        self._cg_pos_in: torch.Tensor | None = None
+        self._cg_k_pos: torch.Tensor | None = None
+        self._cg_next_hidden_out: torch.Tensor | None = None
+        self._cg_head_hidden_out: torch.Tensor | None = None
+        self._cg_dtype: torch.dtype | None = None
+        self._cg_device: torch.device | None = None
 
         # Infer full vocabulary size for stochastic rejection sampling.
         if self.fr_spec_head is not None:
@@ -1358,6 +1852,18 @@ class NativeMTPDrafter:
             self.full_vocab_size = int(self.lm_head.weight.shape[0])
         else:
             self.full_vocab_size = valid_vocab_size or 0
+
+    def _invalidate_cuda_graph(self) -> None:
+        self._step_graph = None
+        self._cuda_graph_failed = False
+        self._cg_emb_in = None
+        self._cg_hidden_in = None
+        self._cg_pos_in = None
+        self._cg_k_pos = None
+        self._cg_next_hidden_out = None
+        self._cg_head_hidden_out = None
+        self._cg_dtype = None
+        self._cg_device = None
 
     @property
     def has_kv_cache(self) -> bool:
@@ -1384,6 +1890,32 @@ class NativeMTPDrafter:
             reset_fn = getattr(layer, "reset", None)
             if callable(reset_fn):
                 reset_fn()
+
+    @torch.no_grad()
+    def quantize_backbone_4bit_(self) -> NativeMTPDrafter:
+        """Quantize MTP backbone projections (fc, q/k/v/o, gate/up/down) to symmetric per-row Int4."""
+        self._invalidate_cuda_graph()
+        for layer in self.mtp_layers:
+            if isinstance(layer, _StateDictMTPLayer):
+                layer.quantize_4bit_()
+                continue
+            for attr in ("eh_proj", "fc", "proj", "hidden_proj"):
+                sub = getattr(layer, attr, None)
+                if isinstance(sub, nn.Linear):
+                    setattr(layer, attr, Int4MtpLinear.from_weight(sub.weight, sub.bias))
+            for container_attr, proj_names in (
+                ("self_attn", ("q_proj", "k_proj", "v_proj", "o_proj")),
+                ("mlp", ("gate_proj", "up_proj", "down_proj")),
+            ):
+                container = getattr(layer, container_attr, None)
+                if container is None:
+                    continue
+                for pname in proj_names:
+                    sub = getattr(container, pname, None)
+                    if isinstance(sub, nn.Linear):
+                        setattr(container, pname, Int4MtpLinear.from_weight(sub.weight, sub.bias))
+        self.quantized_4bit = True
+        return self
 
     @contextmanager
     def tap_pre_norm_hidden(self, model: Any) -> Iterator[None]:
@@ -1436,14 +1968,15 @@ class NativeMTPDrafter:
         rms_eps: float | None = None,
         pre_norm_hidden: bool = False,
         max_seq_len: int = 2048,
+        use_cuda_graph: bool = True,
     ) -> NativeMTPDrafter | None:
         if not cls.detect(model):
             return None
         cfg = getattr(model, "config", None)
+        fields = _extract_mtp_config_fields(cfg)
         if qwen35_norm is None:
-            mtype = str(getattr(cfg, "model_type", "")).lower()
-            qwen35_norm = "qwen3_5" in mtype or "qwen3.5" in mtype
-        eps = rms_eps if rms_eps is not None else float(getattr(cfg, "rms_norm_eps", 1e-6))
+            qwen35_norm = bool(fields.get("qwen35_norm", False))
+        eps = rms_eps if rms_eps is not None else float(fields.get("rms_eps", 1e-6))
         return cls(
             model=model,
             fr_spec_head=fr_spec_head,
@@ -1452,16 +1985,104 @@ class NativeMTPDrafter:
             rms_eps=eps,
             pre_norm_hidden=pre_norm_hidden,
             max_seq_len=max_seq_len,
+            use_cuda_graph=use_cuda_graph,
         )
 
-    def _embed(self, token_id: int, device: torch.device) -> torch.Tensor:
+    @classmethod
+    def from_safetensors(
+        cls,
+        path: str | Path,
+        config: Any = None,
+        *,
+        device: torch.device | str = "cuda",
+        dtype: torch.dtype = torch.bfloat16,
+        embed_tokens: nn.Module | torch.Tensor | Callable[[torch.Tensor], torch.Tensor] | None = None,
+        lm_head: nn.Module | torch.Tensor | Callable[[torch.Tensor], torch.Tensor] | None = None,
+        fr_spec_head: FRSpecVocabHead | None = None,
+        quantize_4bit: bool = False,
+        max_seq_len: int = 2048,
+        use_cuda_graph: bool = True,
+        valid_vocab_size: int | None = None,
+        pre_norm_hidden: bool = False,
+    ) -> NativeMTPDrafter:
+        """Load a standalone native MTP safetensors file (e.g. Qwen3.8-27B mtp_drafter.safetensors)."""
+        from safetensors.torch import load_file as st_load_file
+
+        p = Path(path)
+        cfg_json_path: Path | None = None
+        if p.is_dir():
+            cand_drafter = p / "mtp_drafter.safetensors"
+            cand_mtp = p / "mtp.safetensors"
+            weights_path = cand_drafter if cand_drafter.is_file() else cand_mtp
+            cand_cfg = p / "config.json"
+            if cand_cfg.is_file():
+                cfg_json_path = cand_cfg
+        else:
+            weights_path = p
+            cand_cfg = p.parent / "config.json"
+            if cand_cfg.is_file():
+                cfg_json_path = cand_cfg
+
+        if not weights_path.is_file():
+            raise FileNotFoundError(f"MTP safetensors file not found at {weights_path}")
+
+        eff_config = config
+        if eff_config is None and cfg_json_path is not None:
+            try:
+                eff_config = json.loads(cfg_json_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                eff_config = None
+
+        fields = _extract_mtp_config_fields(eff_config)
+        eff_device = torch.device(device)
+        raw_sd = st_load_file(str(weights_path), device="cpu")
+        cast_sd: dict[str, torch.Tensor] = {}
+        for k, v in raw_sd.items():
+            if v.is_floating_point():
+                cast_sd[k] = v.to(device=eff_device, dtype=dtype)
+            else:
+                cast_sd[k] = v.to(device=eff_device)
+
+        eff_valid_vocab = (
+            valid_vocab_size if valid_vocab_size is not None else fields.get("vocab_size")
+        )
+        drafter = cls(
+            mtp_state_dict=cast_sd,
+            embed_tokens=embed_tokens,
+            lm_head=lm_head,
+            fr_spec_head=fr_spec_head,
+            qwen35_norm=bool(fields.get("qwen35_norm", False)),
+            valid_vocab_size=eff_valid_vocab,
+            rms_eps=float(fields.get("rms_eps", 1e-6)),
+            pre_norm_hidden=pre_norm_hidden,
+            max_seq_len=max_seq_len,
+            num_heads=fields.get("num_heads"),
+            num_kv_heads=fields.get("num_kv_heads"),
+            head_dim=fields.get("head_dim"),
+            rope_theta=fields.get("rope_theta"),
+            partial_rotary_factor=fields.get("partial_rotary_factor"),
+            rotary_dim=fields.get("rotary_dim"),
+            use_cuda_graph=use_cuda_graph,
+        )
+        if quantize_4bit:
+            drafter.quantize_backbone_4bit_()
+        return drafter
+
+    def _embed_ids(self, token_ids: torch.Tensor, device: torch.device) -> torch.Tensor:
         if isinstance(self.embed_tokens, torch.Tensor):
             w = self.embed_tokens
-            idx = torch.tensor([[token_id]], dtype=torch.long, device=w.device)
+            idx = token_ids.to(device=w.device, dtype=torch.long)
             return F.embedding(idx, w).to(device=device)
-        emb_dev = _infer_model_device(self.embed_tokens)
-        idx = torch.tensor([[token_id]], dtype=torch.long, device=emb_dev)
+        if isinstance(self.embed_tokens, nn.Module):
+            emb_dev = _infer_model_device(self.embed_tokens)
+            idx = token_ids.to(device=emb_dev, dtype=torch.long)
+            return self.embed_tokens(idx).to(device=device)
+        idx = token_ids.to(device=device, dtype=torch.long)
         return self.embed_tokens(idx).to(device=device)
+
+    def _embed(self, token_id: int, device: torch.device) -> torch.Tensor:
+        idx = torch.tensor([[int(token_id)]], dtype=torch.long)
+        return self._embed_ids(idx, device=device)
 
     def _apply_norm(self, x: torch.Tensor, norm_obj: Any) -> torch.Tensor:
         if norm_obj is None:
@@ -1487,6 +2108,173 @@ class NativeMTPDrafter:
         out = decoder_obj(h)
         return out[0] if isinstance(out, tuple) else out
 
+    @torch.no_grad()
+    def sync_prefill_kv(
+        self,
+        token_ids: torch.Tensor | Sequence[int],
+        hidden_states: torch.Tensor,
+    ) -> None:
+        """Reset and populate internal MTP self-attention KV cache from prefill tokens & hiddens."""
+        self.reset()
+        if isinstance(token_ids, torch.Tensor):
+            ids = token_ids.detach().to(dtype=torch.long)
+            if ids.ndim == 1:
+                ids = ids.unsqueeze(0)
+        else:
+            if not token_ids:
+                return
+            ids = torch.tensor([int(t) for t in token_ids], dtype=torch.long).unsqueeze(0)
+        if ids.numel() == 0:
+            return
+
+        h = hidden_states.detach()
+        if h.ndim == 2:
+            h = h.unsqueeze(0)
+        seq_len = min(int(ids.shape[1]), int(h.shape[1]))
+        if seq_len <= 0:
+            return
+        ids = ids[:, :seq_len]
+        h = h[:, :seq_len, :]
+
+        for layer in self.mtp_layers:
+            layer_dev = _infer_model_device(layer)
+            h_in = h.to(device=layer_dev)
+            emb = self._embed_ids(ids, device=layer_dev).to(dtype=h_in.dtype)
+            enorm = _find_attr(layer, ("enorm", "pre_fc_norm_embedding", "embed_norm", "input_embed_norm"))
+            hnorm = _find_attr(layer, ("hnorm", "pre_fc_norm_hidden", "hidden_norm", "input_hidden_norm"))
+            eh_proj = _find_attr(layer, ("eh_proj", "fc", "proj", "hidden_proj"))
+            if eh_proj is not None:
+                e_normed = self._apply_norm(emb, enorm)
+                h_normed = self._apply_norm(h_in, hnorm)
+                fused = torch.cat([e_normed, h_normed], dim=-1)
+                w_proj = getattr(eh_proj, "weight", None)
+                if isinstance(w_proj, torch.Tensor):
+                    fused = fused.to(dtype=w_proj.dtype)
+                elif isinstance(eh_proj, Int4MtpLinear):
+                    fused = fused.to(dtype=eh_proj.dtype)
+                proj_out = eh_proj(fused)
+                if isinstance(layer, _StateDictMTPLayer):
+                    layer.run_decoder(proj_out)
+                else:
+                    decoder = _find_attr(
+                        layer,
+                        ("layers", "layer", "decoder_layer", "transformer_layer", "block", "mlp"),
+                    )
+                    self._apply_decoder(proj_out, decoder)
+
+    def _run_layer_static_step(
+        self,
+        layer: _StateDictMTPLayer,
+        emb: torch.Tensor,
+        h_in: torch.Tensor,
+        pos_buf: torch.Tensor,
+        k_pos_buf: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        e_normed = self._apply_norm(emb, layer.enorm)
+        h_normed = self._apply_norm(h_in, layer.hnorm)
+        fused = torch.cat([e_normed, h_normed], dim=-1)
+        eh_proj = layer.eh_proj
+        w_proj = getattr(eh_proj, "weight", None)
+        if isinstance(w_proj, torch.Tensor):
+            fused = fused.to(dtype=w_proj.dtype)
+        elif isinstance(eh_proj, Int4MtpLinear):
+            fused = fused.to(dtype=eh_proj.dtype)
+        proj_out = eh_proj(fused)
+        next_hidden = layer.run_decoder_static_step(proj_out, pos_buf, k_pos_buf)
+        head_hidden = self._apply_norm(next_hidden, layer.norm) if layer.norm is not None else next_hidden
+        return next_hidden, head_hidden
+
+    def _capture_step_graph(
+        self,
+        emb_sample: torch.Tensor,
+        h_sample: torch.Tensor,
+    ) -> bool:
+        """Capture a 1-step CUDA graph for single-layer _StateDictMTPLayer decode."""
+        if not self.use_cuda_graph or self._cuda_graph_failed:
+            return False
+        if len(self.mtp_layers) != 1:
+            return False
+        layer = self.mtp_layers[0]
+        if not isinstance(layer, _StateDictMTPLayer):
+            return False
+        device = h_sample.device
+        if device.type != "cuda" or not torch.cuda.is_available():
+            return False
+
+        try:
+            attn = layer.self_attn
+            kv_backup: tuple[int, torch.Tensor, torch.Tensor] | None = None
+            max_seq = attn.max_seq_len if attn is not None else 1
+            if attn is not None:
+                kv_dtype = attn._compute_dtype(h_sample.dtype)
+                if (
+                    attn.kv_ring._k_buf is None
+                    or attn.kv_ring._k_buf.device != device
+                    or attn.kv_ring._k_buf.dtype != kv_dtype
+                    or attn.kv_ring._k_buf.shape != (1, attn.num_kv_heads, max_seq, attn.head_dim)
+                ):
+                    attn.kv_ring._k_buf = torch.zeros(
+                        (1, attn.num_kv_heads, max_seq, attn.head_dim),
+                        device=device,
+                        dtype=kv_dtype,
+                    )
+                    attn.kv_ring._v_buf = torch.zeros(
+                        (1, attn.num_kv_heads, max_seq, attn.head_dim),
+                        device=device,
+                        dtype=kv_dtype,
+                    )
+                    attn.kv_ring._total_len = 0
+                    attn.kv_ring._start_pos = 0
+                scratch_slot = attn.kv_ring.seq_len % max_seq
+                assert attn.kv_ring._k_buf is not None and attn.kv_ring._v_buf is not None
+                kv_backup = (
+                    scratch_slot,
+                    attn.kv_ring._k_buf[:, :, scratch_slot : scratch_slot + 1, :].clone(),
+                    attn.kv_ring._v_buf[:, :, scratch_slot : scratch_slot + 1, :].clone(),
+                )
+
+            emb_buf = torch.empty_like(emb_sample)
+            h_buf = torch.empty_like(h_sample)
+            emb_buf.copy_(emb_sample)
+            h_buf.copy_(h_sample)
+            pos_val = attn.kv_ring.seq_len if attn is not None else 0
+            pos_buf = torch.tensor([pos_val], dtype=torch.long, device=device)
+            k_pos_buf = torch.arange(max_seq, dtype=torch.long, device=device)
+
+            # Warmup on side stream before CUDA graph capture.
+            s = torch.cuda.Stream(device=device)
+            s.wait_stream(torch.cuda.current_stream(device=device))
+            with torch.cuda.stream(s):
+                for _ in range(3):
+                    nh, hh = self._run_layer_static_step(layer, emb_buf, h_buf, pos_buf, k_pos_buf)
+            torch.cuda.current_stream(device=device).wait_stream(s)
+
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                nh_out, hh_out = self._run_layer_static_step(layer, emb_buf, h_buf, pos_buf, k_pos_buf)
+
+            # Restore KV slot touched during warmup/capture so live state is untouched.
+            if attn is not None and kv_backup is not None:
+                slot, k_saved, v_saved = kv_backup
+                assert attn.kv_ring._k_buf is not None and attn.kv_ring._v_buf is not None
+                attn.kv_ring._k_buf[:, :, slot : slot + 1, :].copy_(k_saved)
+                attn.kv_ring._v_buf[:, :, slot : slot + 1, :].copy_(v_saved)
+
+            self._step_graph = graph
+            self._cg_emb_in = emb_buf
+            self._cg_hidden_in = h_buf
+            self._cg_pos_in = pos_buf
+            self._cg_k_pos = k_pos_buf
+            self._cg_next_hidden_out = nh_out
+            self._cg_head_hidden_out = hh_out
+            self._cg_dtype = h_sample.dtype
+            self._cg_device = device
+            return True
+        except Exception:
+            self._invalidate_cuda_graph()
+            self._cuda_graph_failed = True
+            return False
+
     def step_hidden(
         self,
         token_id: int,
@@ -1506,6 +2294,43 @@ class NativeMTPDrafter:
 
         emb = self._embed(token_id, device=layer_dev).to(dtype=h_in.dtype)
 
+        # Fast 1-step CUDA-graph replay for single-layer _StateDictMTPLayer on CUDA.
+        if (
+            self.use_cuda_graph
+            and not self._cuda_graph_failed
+            and layer_dev.type == "cuda"
+            and len(self.mtp_layers) == 1
+            and isinstance(layer, _StateDictMTPLayer)
+            and h_in.shape[0] == 1
+        ):
+            if (
+                self._step_graph is None
+                or self._cg_dtype != h_in.dtype
+                or self._cg_device != layer_dev
+            ):
+                if self._step_graph is not None:
+                    self._invalidate_cuda_graph()
+                self._capture_step_graph(emb, h_in)
+            if (
+                self._step_graph is not None
+                and self._cg_emb_in is not None
+                and self._cg_hidden_in is not None
+                and self._cg_pos_in is not None
+                and self._cg_next_hidden_out is not None
+                and self._cg_head_hidden_out is not None
+            ):
+                attn = layer.self_attn
+                cur_pos = attn.kv_ring.seq_len if attn is not None else 0
+                self._cg_emb_in.copy_(emb)
+                self._cg_hidden_in.copy_(h_in)
+                self._cg_pos_in.fill_(cur_pos)
+                self._step_graph.replay()
+                if attn is not None:
+                    attn.kv_ring._total_len += 1
+                    if attn.kv_ring._total_len - attn.kv_ring._start_pos > attn.kv_ring.window_size:
+                        attn.kv_ring._start_pos = attn.kv_ring._total_len - attn.kv_ring.window_size
+                return self._cg_next_hidden_out.clone(), self._cg_head_hidden_out.clone()
+
         enorm = _find_attr(layer, ("enorm", "pre_fc_norm_embedding", "embed_norm", "input_embed_norm"))
         hnorm = _find_attr(layer, ("hnorm", "pre_fc_norm_hidden", "hidden_norm", "input_hidden_norm"))
         eh_proj = _find_attr(layer, ("eh_proj", "fc", "proj", "hidden_proj"))
@@ -1518,6 +2343,8 @@ class NativeMTPDrafter:
             w_proj = getattr(eh_proj, "weight", None)
             if isinstance(w_proj, torch.Tensor):
                 fused = fused.to(dtype=w_proj.dtype)
+            elif isinstance(eh_proj, Int4MtpLinear):
+                fused = fused.to(dtype=eh_proj.dtype)
             proj_out = eh_proj(fused)
             if isinstance(layer, _StateDictMTPLayer):
                 next_hidden = layer.run_decoder(proj_out)
@@ -1546,11 +2373,13 @@ class NativeMTPDrafter:
         if isinstance(self.lm_head, torch.Tensor):
             w = self.lm_head.to(device=head_hidden.device)
             logits = F.linear(head_hidden.to(dtype=w.dtype), w)
-        else:
+        elif isinstance(self.lm_head, nn.Module):
             head_dev = _infer_model_device(self.lm_head)
             w = getattr(self.lm_head, "weight", None)
             inp = head_hidden.to(device=head_dev, dtype=w.dtype if isinstance(w, torch.Tensor) else head_hidden.dtype)
             logits = self.lm_head(inp)
+        else:
+            logits = self.lm_head(head_hidden)
         return _mask_padding_logits(logits, self.valid_vocab_size)
 
     def propose_with_dists(
@@ -12159,6 +12988,7 @@ __all__ = [
     "FeatureSink",
     "GaaDGrammarDrafter",
     "LosslessVerifyResult",
+    "Int4MtpLinear",
     "NativeMTPDrafter",
     "PEagleMFDConfig",
     "PEagleMFDDrafter",

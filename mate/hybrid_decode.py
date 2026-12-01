@@ -22,6 +22,7 @@ import math
 import os
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Sequence
 
 import torch
@@ -2858,9 +2859,15 @@ class HybridFastDecodeRunner:
         self._greedy_graph_r4_short: bool = False
         self._pin_tok_bufs: list[torch.Tensor] | None = None
         self._pin_tok_evs: list[Any] | None = None
-        self._m_graphs: dict[int, Any] = {}
-        self._m_static_inputs: dict[int, dict[str, torch.Tensor]] = {}
-        self._m_static_logits: dict[int, torch.Tensor] = {}
+        self._m_graphs: dict[tuple[int, bool, tuple[int, ...]], Any] = {}
+        self._m_static_inputs: dict[
+            tuple[int, bool, tuple[int, ...]], dict[str, torch.Tensor]
+        ] = {}
+        self._m_static_logits: dict[tuple[int, bool, tuple[int, ...]], torch.Tensor] = {}
+        self._m_static_taps: dict[
+            tuple[int, bool, tuple[int, ...]],
+            tuple[torch.Tensor | None, tuple[torch.Tensor, ...], torch.Tensor | None],
+        ] = {}
         self._gdn_verify_graphs: dict[tuple[int, bool, bool, tuple[int, ...]], Any] = {}
         self._gdn_verify_static_inputs: dict[
             tuple[int, bool, bool, tuple[int, ...]], dict[str, torch.Tensor]
@@ -2870,10 +2877,15 @@ class HybridFastDecodeRunner:
         ] = {}
         self._gdn_verify_static_taps: dict[
             tuple[int, bool, bool, tuple[int, ...]],
-            tuple[torch.Tensor | None, tuple[torch.Tensor, ...]],
+            tuple[torch.Tensor | None, tuple[torch.Tensor, ...], torch.Tensor | None],
         ] = {}
         self._static_i32_scalars: dict[int, torch.Tensor] = {}
         self._custom_tap_layer_ids: tuple[int, ...] | None = None
+        self._last_hidden_tap: torch.Tensor | None = None
+        self._last_pre_norm_hidden_tap: torch.Tensor | None = None
+        self._last_layer_taps: tuple[torch.Tensor, ...] = ()
+        self._native_mtp_drafter: Any = None
+        self._native_mtp_auto_probed: bool = False
         self.draft_model = draft_model
         self.draft_bits = draft_bits
         self._draft_router: Any = None
@@ -2912,12 +2924,291 @@ class HybridFastDecodeRunner:
 
     @property
     def captured_graph_widths(self) -> list[int]:
-        widths: set[int] = set(self._m_graphs.keys())
+        widths: set[int] = set()
+        for mkey in self._m_graphs.keys():
+            widths.add(mkey[0] if isinstance(mkey, tuple) else int(mkey))
         for gkey in self._gdn_verify_graphs.keys():
             widths.add(gkey[0])
         if self._graph_captured or self._greedy_graph_captured:
             widths.add(1)
         return sorted(widths)
+
+    @property
+    def has_gdn_layers(self) -> bool:
+        """Whether this runner has Gated DeltaNet recurrent layers requiring state checkpointing."""
+        return bool(self._gdn_rec_states)
+
+    @staticmethod
+    def _snapshot_ckpt_tensor(t: torch.Tensor, *, to_cpu_pinned: bool) -> torch.Tensor:
+        if to_cpu_pinned and t.is_cuda:
+            buf = torch.empty(t.shape, dtype=t.dtype, device="cpu", pin_memory=True)
+            buf.copy_(t, non_blocking=False)
+            return buf
+        return t.detach().clone()
+
+    def export_gdn_checkpoint(self, *, to_cpu_pinned: bool = True) -> dict[str, Any]:
+        """Snapshot per-layer GDN recurrent states, conv1d buffers, and sequence metadata.
+
+        When ``to_cpu_pinned=True`` and tensors reside on CUDA, buffers are copied into
+        pinned host RAM so multi-turn prefix checkpoints do not occupy VRAM.
+        """
+        tape_len = int(self._gdn_tape_len)
+        kv_seq_len = (
+            int(self._uniform_kv.seq_len)
+            if self._uniform_kv is not None
+            else (
+                int(self._sparse_r4_kv.seq_len)
+                if self._sparse_r4_kv is not None
+                else (
+                    int(self._mla_fp4_kv.seq_len)
+                    if self._mla_fp4_kv is not None
+                    else int(self._seq_len)
+                )
+            )
+        )
+        ckpt: dict[str, Any] = {
+            "seq_len": int(self._seq_len),
+            "kv_seq_len": kv_seq_len,
+            "has_gdn": bool(self._gdn_rec_states),
+            "num_gdn_layers": len(self._gdn_rec_states),
+            "gdn_ckpt_seq_len": int(self._gdn_ckpt_seq_len),
+            "gdn_tape_len": tape_len,
+            "gdn_conv_seq_len": int(self._gdn_conv_seq_len),
+            "gdn_state_fp8": bool(self.gdn_state_fp8),
+            "gdn_rec_states": {
+                int(k): self._snapshot_ckpt_tensor(v, to_cpu_pinned=to_cpu_pinned)
+                for k, v in self._gdn_rec_states.items()
+            },
+            "gdn_conv_states": {
+                int(k): self._snapshot_ckpt_tensor(v, to_cpu_pinned=to_cpu_pinned)
+                for k, v in self._gdn_conv_states.items()
+            },
+            "gdn_ckpt_conv_states": {
+                int(k): self._snapshot_ckpt_tensor(v, to_cpu_pinned=to_cpu_pinned)
+                for k, v in self._gdn_ckpt_conv_states.items()
+            },
+        }
+        if self._gdn_rec_states_fp8:
+            ckpt["gdn_rec_states_fp8"] = {
+                int(k): self._snapshot_ckpt_tensor(v, to_cpu_pinned=to_cpu_pinned)
+                for k, v in self._gdn_rec_states_fp8.items()
+            }
+        if self._gdn_rec_scales:
+            ckpt["gdn_rec_scales"] = {
+                int(k): self._snapshot_ckpt_tensor(v, to_cpu_pinned=to_cpu_pinned)
+                for k, v in self._gdn_rec_scales.items()
+            }
+        if tape_len > 0:
+            ckpt["gdn_tape_qkv_raw"] = {
+                int(k): self._snapshot_ckpt_tensor(v[:, :tape_len, :], to_cpu_pinned=to_cpu_pinned)
+                for k, v in self._gdn_tape_qkv_raw.items()
+            }
+            ckpt["gdn_tape_qkv"] = {
+                int(k): self._snapshot_ckpt_tensor(v[:, :tape_len, :], to_cpu_pinned=to_cpu_pinned)
+                for k, v in self._gdn_tape_qkv.items()
+            }
+            ckpt["gdn_tape_a"] = {
+                int(k): self._snapshot_ckpt_tensor(v[:, :tape_len, :], to_cpu_pinned=to_cpu_pinned)
+                for k, v in self._gdn_tape_a.items()
+            }
+            ckpt["gdn_tape_b"] = {
+                int(k): self._snapshot_ckpt_tensor(v[:, :tape_len, :], to_cpu_pinned=to_cpu_pinned)
+                for k, v in self._gdn_tape_b.items()
+            }
+        return ckpt
+
+    def restore_gdn_checkpoint(self, ckpt: dict[str, Any]) -> None:
+        """Restore GDN recurrent states and conv1d buffers in-place, preserving CUDA-Graph addresses."""
+        is_cuda = self.device.type == "cuda"
+
+        def _copy_in_place(dst: torch.Tensor, src: torch.Tensor) -> None:
+            nb = bool(is_cuda and src.is_pinned())
+            dst.copy_(src, non_blocking=nb)
+
+        for k, v in ckpt.get("gdn_rec_states", {}).items():
+            _copy_in_place(self._gdn_rec_states[int(k)], v)
+        for k, v in ckpt.get("gdn_rec_states_fp8", {}).items():
+            if int(k) in self._gdn_rec_states_fp8:
+                _copy_in_place(self._gdn_rec_states_fp8[int(k)], v)
+        for k, v in ckpt.get("gdn_rec_scales", {}).items():
+            if int(k) in self._gdn_rec_scales:
+                _copy_in_place(self._gdn_rec_scales[int(k)], v)
+        for k, v in ckpt.get("gdn_conv_states", {}).items():
+            _copy_in_place(self._gdn_conv_states[int(k)], v)
+        ckpt_conv_map = ckpt.get("gdn_ckpt_conv_states")
+        if ckpt_conv_map is not None:
+            for k, v in ckpt_conv_map.items():
+                if int(k) in self._gdn_ckpt_conv_states:
+                    _copy_in_place(self._gdn_ckpt_conv_states[int(k)], v)
+        else:
+            for k, v in ckpt.get("gdn_conv_states", {}).items():
+                if int(k) in self._gdn_ckpt_conv_states:
+                    _copy_in_place(self._gdn_ckpt_conv_states[int(k)], v)
+
+        tape_len = int(ckpt.get("gdn_tape_len", 0))
+        if tape_len > 0:
+            for k, v in ckpt.get("gdn_tape_qkv_raw", {}).items():
+                _copy_in_place(self._gdn_tape_qkv_raw[int(k)][:, :tape_len, :], v)
+            for k, v in ckpt.get("gdn_tape_qkv", {}).items():
+                _copy_in_place(self._gdn_tape_qkv[int(k)][:, :tape_len, :], v)
+            for k, v in ckpt.get("gdn_tape_a", {}).items():
+                _copy_in_place(self._gdn_tape_a[int(k)][:, :tape_len, :], v)
+            for k, v in ckpt.get("gdn_tape_b", {}).items():
+                _copy_in_place(self._gdn_tape_b[int(k)][:, :tape_len, :], v)
+
+        seq_len = int(ckpt.get("seq_len", 0))
+        kv_seq_len = int(ckpt.get("kv_seq_len", seq_len))
+        self._gdn_ckpt_seq_len = int(ckpt.get("gdn_ckpt_seq_len", seq_len - tape_len))
+        self._gdn_tape_len = tape_len
+        self._gdn_conv_seq_len = int(ckpt.get("gdn_conv_seq_len", seq_len))
+        self._seq_len = seq_len
+        if self._uniform_kv is not None:
+            self._uniform_kv.seq_len = kv_seq_len
+        for c in self._het_r4_caches:
+            c.seq_len = min(kv_seq_len, c.max_seq_len)
+        if self._sparse_r4_kv is not None:
+            self._sparse_r4_kv.seq_len = kv_seq_len
+            if hasattr(self._sparse_r4_kv, "seq_lens"):
+                self._sparse_r4_kv.seq_lens.fill_(kv_seq_len)
+            if hasattr(self._sparse_r4_kv, "_host_seq_lens"):
+                self._sparse_r4_kv._host_seq_lens[:] = [kv_seq_len] * len(
+                    self._sparse_r4_kv._host_seq_lens
+                )
+        if self._mla_fp4_kv is not None:
+            self._mla_fp4_kv.seq_len = kv_seq_len
+            if hasattr(self._mla_fp4_kv, "seq_lens"):
+                self._mla_fp4_kv.seq_lens.fill_(kv_seq_len)
+            if hasattr(self._mla_fp4_kv, "_host_seq_lens"):
+                self._mla_fp4_kv._host_seq_lens[:] = [kv_seq_len] * len(
+                    self._mla_fp4_kv._host_seq_lens
+                )
+
+    @staticmethod
+    def _want_pre_norm_hidden(spec: Any) -> bool:
+        """Return True when a speculator or its attached MTP drafter consumes pre-final-norm hidden states."""
+        if spec is None:
+            return False
+        if bool(getattr(spec, "pre_norm_hidden", False)):
+            return True
+        ar_d = getattr(spec, "ar_drafter", None)
+        if ar_d is not None and bool(getattr(ar_d, "pre_norm_hidden", False)):
+            return True
+        mtp_d = getattr(spec, "mtp_drafter", None)
+        if mtp_d is not None and bool(getattr(mtp_d, "pre_norm_hidden", False)):
+            return True
+        return False
+
+    def attach_native_mtp_drafter(
+        self,
+        model_dir: str | Path,
+        *,
+        quantize_4bit: bool = True,
+    ) -> bool:
+        """Load and attach a NativeMTPDrafter from ``mtp_drafter.safetensors`` in ``model_dir``.
+
+        Returns True if the drafter was loaded and wired into ``self._draft_router``,
+        or False if the checkpoint file or ``NativeMTPDrafter.from_safetensors`` is unavailable.
+        """
+        p = Path(model_dir)
+        mtp_path = p if (p.is_file() and p.suffix == ".safetensors") else (p / "mtp_drafter.safetensors")
+        if not mtp_path.is_file():
+            return False
+        try:
+            from .speculative import (
+                NativeMTPDrafter,
+                UnifiedSpeculatorRouter,
+                UnifiedSpeculatorRouterConfig,
+                _default_use_token_recycling_for_device,
+            )
+        except Exception:
+            return False
+        loader = getattr(NativeMTPDrafter, "from_safetensors", None)
+        if not callable(loader):
+            return False
+
+        cand_kwargs: dict[str, Any] = {
+            "model": self.model,
+            "embed_tokens": self._embed_tokens,
+            "lm_head": self._lm_head,
+            "device": self.device,
+            "dtype": self.dtype,
+            "quantize_4bit": bool(quantize_4bit),
+            "max_seq_len": self.max_seq_len,
+            "config": getattr(self.model, "config", None),
+        }
+        call_kwargs: dict[str, Any] = {}
+        try:
+            sig = inspect.signature(loader)
+            has_varkw = any(
+                param.kind == inspect.Parameter.VAR_KEYWORD
+                for param in sig.parameters.values()
+            )
+            for k, v in cand_kwargs.items():
+                if has_varkw or k in sig.parameters:
+                    call_kwargs[k] = v
+        except (TypeError, ValueError):
+            call_kwargs = {
+                "model": self.model,
+                "device": self.device,
+                "quantize_4bit": bool(quantize_4bit),
+            }
+
+        try:
+            drafter = loader(str(mtp_path), **call_kwargs)
+        except Exception as exc:
+            import sys
+
+            print(
+                f"[mate] Warning: failed to load NativeMTPDrafter from {mtp_path} ({exc}); "
+                "continuing without native MTP drafter.",
+                file=sys.stderr,
+                flush=True,
+            )
+            return False
+        if drafter is None:
+            return False
+
+        self._native_mtp_drafter = drafter
+        if self._draft_router is None:
+            self._draft_router = UnifiedSpeculatorRouter(
+                config=UnifiedSpeculatorRouterConfig(
+                    max_verify_len=min(16, max(2, 8)),
+                    use_token_recycling=_default_use_token_recycling_for_device(self.device),
+                    use_tree_verify=True,
+                ),
+                ar_drafter=drafter,
+            )
+        elif hasattr(self._draft_router, "ar_drafter") and self._draft_router.ar_drafter is None:
+            self._draft_router.ar_drafter = drafter
+        return True
+
+    def _maybe_auto_attach_native_mtp(self) -> bool:
+        """Auto-attach NativeMTPDrafter if the model checkpoint directory holds mtp_drafter.safetensors."""
+        if self._native_mtp_drafter is not None:
+            return True
+        if self._native_mtp_auto_probed:
+            return False
+        self._native_mtp_auto_probed = True
+        model = self.model
+        if model is None:
+            return False
+        candidates = (
+            getattr(model, "_mate_repo_dir", None),
+            getattr(getattr(model, "config", None), "_name_or_path", None),
+            getattr(model, "_mate_model_dir", None),
+            getattr(model, "model_dir", None),
+        )
+        for cand in candidates:
+            if not cand:
+                continue
+            try:
+                p = Path(str(cand))
+            except Exception:
+                continue
+            if (p / "mtp_drafter.safetensors").is_file():
+                if self.attach_native_mtp_drafter(p):
+                    return True
+        return False
 
     def attach_offload_engine(
         self,
@@ -7116,7 +7407,15 @@ class HybridFastDecodeRunner:
         *,
         capture_hidden: bool = False,
     ) -> torch.Tensor:
-        """Chunked prefill populating GDN recurrent/conv checkpoints, KV caches, and Engram history."""
+        """Chunked prefill populating GDN recurrent/conv checkpoints, KV caches, and Engram history.
+
+        When ``capture_hidden=True``, populates:
+          - ``self._last_hidden_tap``: post-final-norm hidden states ``(1, seq_len, hidden_size)``.
+          - ``self._last_pre_norm_hidden_tap``: pre-final-norm hidden states ``(1, seq_len, hidden_size)``
+            (before ``self._norm``), used by Qwen3.5/Qwen3.8 ``NativeMTPDrafter`` which applies its own
+            ``pre_fc_norm_hidden``.
+          - ``self._last_layer_taps``: intermediate layer taps at ``self._resolve_tap_layers()``.
+        """
         self.reset_cache()
         ids = input_ids.to(device=self.device, dtype=torch.long)
         if ids.ndim == 1:
@@ -7129,6 +7428,7 @@ class HybridFastDecodeRunner:
         last_logits: torch.Tensor | None = None
         tap_set = self._resolve_tap_layers() if capture_hidden else None
         acc_hidden: list[torch.Tensor] = []
+        acc_pre_norm: list[torch.Tensor] = []
         acc_layer_taps: list[list[torch.Tensor]] | None = None
         with self._transient_prefill_global_kv(seq_len), torch.no_grad():
             for s0 in range(0, seq_len, chunk_size):
@@ -7325,6 +7625,7 @@ class HybridFastDecodeRunner:
                             pending_hyper_sub = None
                         hidden = h_state.mean(dim=2)
                     if capture_hidden:
+                        acc_pre_norm.append(hidden.detach())
                         normed_h = self._norm(hidden)
                         acc_hidden.append(normed_h.detach())
                         if chunk_layer_taps:
@@ -7348,6 +7649,10 @@ class HybridFastDecodeRunner:
             if acc_hidden:
                 self._last_hidden_tap = (
                     acc_hidden[0] if len(acc_hidden) == 1 else torch.cat(acc_hidden, dim=1)
+                )
+            if acc_pre_norm:
+                self._last_pre_norm_hidden_tap = (
+                    acc_pre_norm[0] if len(acc_pre_norm) == 1 else torch.cat(acc_pre_norm, dim=1)
                 )
             if acc_layer_taps is not None:
                 self._last_layer_taps = tuple(
@@ -7394,7 +7699,14 @@ class HybridFastDecodeRunner:
         capture_hidden: bool = False,
         collect_moe_telemetry: bool | None = None,
     ) -> torch.Tensor:
-        """EngineStepBackend.verify_tokens: M=1..16 chain/tree verify via TreeWY GDN + MultiQ R4KV."""
+        """EngineStepBackend.verify_tokens: M=1..16 chain/tree verify via TreeWY GDN + MultiQ R4KV.
+
+        When ``capture_hidden=True``, populates:
+          - ``self._last_hidden_tap``: post-final-norm hidden states ``(1, M, hidden_size)``.
+          - ``self._last_pre_norm_hidden_tap``: pre-final-norm hidden states ``(1, M, hidden_size)``
+            (captured immediately before ``self._norm`` for Qwen3.5/Qwen3.8 ``NativeMTPDrafter``).
+          - ``self._last_layer_taps``: intermediate layer taps at ``self._resolve_tap_layers()``.
+        """
         ids = token_ids.to(device=self.device, dtype=torch.long)
         if ids.ndim == 1:
             ids = ids.unsqueeze(0)
@@ -7408,23 +7720,45 @@ class HybridFastDecodeRunner:
 
         if (
             ancestor_mask is None
-            and not capture_hidden
-            and m in self._m_graphs
             and self._engram_engine is None
             and not self._gdn_rec_states
             and not self._has_mla_or_sparse_qsa
         ):
-            st_in = self._m_static_inputs[m]
-            st_in["token_ids"].copy_(ids)
-            st_in["pos_vec"].copy_(torch.arange(s0, s1, dtype=torch.long, device=self.device))
-            st_in["seq_len_vec"].copy_(torch.arange(s0 + 1, s1 + 1, dtype=torch.long, device=self.device))
-            self._m_graphs[m].replay()
-            self._seq_len = s1
-            if self._uniform_kv is not None:
-                self._uniform_kv.seq_len = s1
-            for c in self._het_r4_caches:
-                c.seq_len = min(s1, c.max_seq_len)
-            return self._m_static_logits[m].clone()
+            cap_h = bool(capture_hidden)
+            tap_sig = tuple(sorted(self._resolve_tap_layers())) if cap_h else ()
+            mkey = (m, cap_h, tap_sig)
+            if (
+                mkey not in self._m_graphs
+                and cap_h
+                and self.use_cuda_graph
+                and m in (1, 2, 4, 6, 8)
+                and m < self.max_seq_len
+            ):
+                self._capture_m_graph(m, capture_hidden=True)
+            if mkey in self._m_graphs:
+                st_in = self._m_static_inputs[mkey]
+                st_in["token_ids"].copy_(ids)
+                st_in["pos_vec"].copy_(torch.arange(s0, s1, dtype=torch.long, device=self.device))
+                st_in["seq_len_vec"].copy_(
+                    torch.arange(s0 + 1, s1 + 1, dtype=torch.long, device=self.device)
+                )
+                self._m_graphs[mkey].replay()
+                self._seq_len = s1
+                if self._uniform_kv is not None:
+                    self._uniform_kv.seq_len = s1
+                for c in self._het_r4_caches:
+                    c.seq_len = min(s1, c.max_seq_len)
+                if cap_h and mkey in self._m_static_taps:
+                    st_final, st_layers, st_pre = self._m_static_taps[mkey]
+                    self._last_hidden_tap = st_final.clone() if st_final is not None else None
+                    self._last_pre_norm_hidden_tap = st_pre.clone() if st_pre is not None else None
+                    if st_layers:
+                        self._last_layer_taps = tuple(t.clone() for t in st_layers)
+                    elif self._last_hidden_tap is not None:
+                        self._last_layer_taps = (self._last_hidden_tap,)
+                    else:
+                        self._last_layer_taps = ()
+                return self._m_static_logits[mkey].clone()
 
         if self._gdn_rec_states:
             if s0 < self._gdn_ckpt_seq_len:
@@ -7440,7 +7774,7 @@ class HybridFastDecodeRunner:
             tape_prefix = 0
 
         if (
-            m >= 2
+            (m >= 2 or capture_hidden)
             and self._can_capture_gdn_verify_graph()
         ):
             r4_short = s0 < 512
@@ -7449,7 +7783,7 @@ class HybridFastDecodeRunner:
             if (m, r4_short, cap_h, tap_sig) in self._gdn_verify_graphs:
                 b_cap = m
             else:
-                b_cap = next((b for b in (2, 4, 8, 16) if b >= m), 16)
+                b_cap = next((b for b in (1, 2, 4, 8, 16) if b >= m), 16)
             if s0 + b_cap <= self.max_seq_len:
                 if tape_prefix + b_cap > self._gdn_tape_cap:
                     self._gdn_tape_len = tape_prefix
@@ -7499,9 +7833,12 @@ class HybridFastDecodeRunner:
                     for c in self._het_r4_caches:
                         c.seq_len = min(s1, c.max_seq_len)
                     if cap_h:
-                        st_final, st_layers = self._gdn_verify_static_taps[gkey]
+                        st_final, st_layers, st_pre = self._gdn_verify_static_taps[gkey]
                         self._last_hidden_tap = (
                             st_final[:, :m, :].clone() if st_final is not None else None
+                        )
+                        self._last_pre_norm_hidden_tap = (
+                            st_pre[:, :m, :].clone() if st_pre is not None else None
                         )
                         if st_layers:
                             self._last_layer_taps = tuple(
@@ -7881,7 +8218,7 @@ class HybridFastDecodeRunner:
                 nw, n_eps, n_off = self._final_norm_params
                 lm_lin = self._lm_head
                 normed_out = torch.empty_like(hidden) if capture_hidden else None
-                lm_i8, lm_sc, _ = cuda_ext.residual_rmsnorm_fwht_i8(
+                lm_i8, lm_sc, pre_norm_res = cuda_ext.residual_rmsnorm_fwht_i8(
                     pending_mlp_out if pending_mlp_out is not None else hidden,
                     hidden if pending_mlp_out is not None else None,
                     nw,
@@ -7893,6 +8230,8 @@ class HybridFastDecodeRunner:
                     normed_out=normed_out,
                 )
                 if capture_hidden and normed_out is not None:
+                    pre_h = pre_norm_res if pending_mlp_out is not None else hidden
+                    self._last_pre_norm_hidden_tap = pre_h.detach()
                     self._last_hidden_tap = normed_out.detach()
                     self._last_layer_taps = tuple(layer_taps) if layer_taps else (self._last_hidden_tap,)
                 logits = lm_lin.forward_from_rotated_i8(lm_i8, lm_sc, out_dtype=hidden.dtype)
@@ -7900,6 +8239,8 @@ class HybridFastDecodeRunner:
                 if pending_mlp_out is not None:
                     hidden = hidden + pending_mlp_out
                     pending_mlp_out = None
+                if capture_hidden:
+                    self._last_pre_norm_hidden_tap = hidden.detach()
                 hidden = self._norm(hidden)
                 if capture_hidden:
                     self._last_hidden_tap = hidden.detach()
@@ -8265,8 +8606,10 @@ class HybridFastDecodeRunner:
         token_ids_2d: torch.Tensor,
         pos_vec: torch.Tensor,
         seq_len_vec: torch.Tensor,
-    ) -> torch.Tensor:
-        """Graph-safe multi-token chain forward pass (M in {2, 4, 6, 8}) for single-stream CUDA Graphs."""
+        capture_hidden: bool = False,
+        tap_set: set[int] | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None, tuple[torch.Tensor, ...], torch.Tensor | None]:
+        """Graph-safe multi-token chain forward pass (M in {1, 2, 4, 6, 8}) for single-stream CUDA Graphs."""
         m = int(token_ids_2d.shape[1])
         hidden = self._lookup_embed(token_ids_2d)
         h_state: torch.Tensor | None = (
@@ -8280,8 +8623,9 @@ class HybridFastDecodeRunner:
         completed_blocks: list[torch.Tensor] = [hidden] if self._has_inkling_block_res else []
         block_count = 0
         pass_mem: dict[int, torch.Tensor] = {}
+        layer_taps: list[torch.Tensor] = []
 
-        for spec_idx, loop_iter in self._exec_schedule:
+        for sched_i, (spec_idx, loop_iter) in enumerate(self._exec_schedule):
             spec = self._specs[spec_idx]
             if not isinstance(spec, _AttnLayerSpec):
                 raise RuntimeError("_decode_step_multi_body supports attention/looped models only")
@@ -8455,17 +8799,23 @@ class HybridFastDecodeRunner:
                 block_count += 1
                 if self._inkling_block_size > 0 and (block_count % self._inkling_block_size) == 0:
                     completed_blocks.append(hidden)
+            if tap_set is not None and sched_i in tap_set:
+                layer_taps.append(hidden.clone())
 
         if h_state is not None:
             if pending_hyper_sub is not None:
                 h_state = h_state + pending_hyper_sub.unsqueeze(2)
             hidden = h_state.mean(dim=2)
 
+        pre_norm_tap: torch.Tensor | None = hidden if capture_hidden else None
         hidden = self._norm(hidden)
+        final_hidden_tap: torch.Tensor | None = hidden if capture_hidden else None
         logits = self._lm_head(hidden)
         if self._final_logit_softcapping is not None:
             cap_v = self._final_logit_softcapping
             logits = torch.tanh(logits / cap_v) * cap_v
+        if capture_hidden:
+            return logits, final_hidden_tap, tuple(layer_taps), pre_norm_tap
         return logits
 
     def _capture_graph(self, r4_short: bool | None = None) -> None:
@@ -9031,6 +9381,7 @@ class HybridFastDecodeRunner:
                 layer_taps.append(hidden.clone())
 
         final_hidden_tap: torch.Tensor | None = None
+        pre_norm_tap: torch.Tensor | None = None
         if (
             isinstance(self._lm_head, _TRELLIS_LIKE)
             and self._final_norm_params is not None
@@ -9039,7 +9390,7 @@ class HybridFastDecodeRunner:
             nw, n_eps, n_off = self._final_norm_params
             lm_lin = self._lm_head
             normed_out = torch.empty_like(hidden) if capture_hidden else None
-            lm_i8, lm_sc, _ = cuda_ext.residual_rmsnorm_fwht_i8(
+            lm_i8, lm_sc, pre_norm_res = cuda_ext.residual_rmsnorm_fwht_i8(
                 pending_mlp_out if pending_mlp_out is not None else hidden,
                 hidden if pending_mlp_out is not None else None,
                 nw,
@@ -9051,11 +9402,14 @@ class HybridFastDecodeRunner:
                 normed_out=normed_out,
             )
             if capture_hidden:
+                pre_norm_tap = pre_norm_res if pending_mlp_out is not None else hidden
                 final_hidden_tap = normed_out
             logits = lm_lin.forward_from_rotated_i8(lm_i8, lm_sc, out_dtype=hidden.dtype)
         else:
             if pending_mlp_out is not None:
                 hidden = hidden + pending_mlp_out
+            if capture_hidden:
+                pre_norm_tap = hidden
             hidden = self._norm(hidden)
             if capture_hidden:
                 final_hidden_tap = hidden
@@ -9063,7 +9417,7 @@ class HybridFastDecodeRunner:
         if self._final_logit_softcapping is not None:
             cap_v = self._final_logit_softcapping
             logits = torch.tanh(logits / cap_v) * cap_v
-        return logits, final_hidden_tap, tuple(layer_taps)
+        return logits, final_hidden_tap, tuple(layer_taps), pre_norm_tap
 
     def _capture_gdn_verify_graph(
         self,
@@ -9079,7 +9433,7 @@ class HybridFastDecodeRunner:
         if (
             gkey in self._gdn_verify_graphs
             or not self._can_capture_gdn_verify_graph()
-            or m_i not in (2, 4, 6, 8, 16)
+            or m_i not in (1, 2, 4, 6, 8, 16)
             or m_i > self.max_seq_len
             or m_i > self._gdn_tape_cap
         ):
@@ -9123,17 +9477,19 @@ class HybridFastDecodeRunner:
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
             with torch.no_grad():
-                logits_out, final_tap_out, layer_taps_out = self._verify_m_gdn_graph_body(
-                    tok_in,
-                    start_pos_t,
-                    pos_in,
-                    mask_in,
-                    parent_in,
-                    tape_len_t,
-                    tape_write_idx,
-                    r4_hint,
-                    capture_hidden=cap_h,
-                    tap_set=tap_set,
+                logits_out, final_tap_out, layer_taps_out, pre_norm_tap_out = (
+                    self._verify_m_gdn_graph_body(
+                        tok_in,
+                        start_pos_t,
+                        pos_in,
+                        mask_in,
+                        parent_in,
+                        tape_len_t,
+                        tape_write_idx,
+                        r4_hint,
+                        capture_hidden=cap_h,
+                        tap_set=tap_set,
+                    )
                 )
         torch.cuda.synchronize(self.device)
 
@@ -9151,25 +9507,40 @@ class HybridFastDecodeRunner:
         }
         self._gdn_verify_static_logits[gkey] = logits_out
         if cap_h:
-            self._gdn_verify_static_taps[gkey] = (final_tap_out, layer_taps_out)
+            self._gdn_verify_static_taps[gkey] = (
+                final_tap_out,
+                layer_taps_out,
+                pre_norm_tap_out,
+            )
         self._restore_mutable_states(saved)
 
-    def _capture_m_graph(self, m: int) -> None:
+    def _capture_m_graph(self, m: int, *, capture_hidden: bool = False) -> None:
         m_i = int(m)
-        if m_i == 1:
+        cap_h = bool(capture_hidden)
+        if m_i == 1 and not cap_h:
             self._capture_graph()
             return
         if not self.use_cuda_graph:
             return
         if self._gdn_rec_states:
-            if self._can_capture_gdn_verify_graph() and m_i in (2, 4, 6, 8, 16):
-                self._capture_gdn_verify_graph(m_i, r4_short=True)
+            if self._can_capture_gdn_verify_graph() and m_i in (1, 2, 4, 6, 8, 16):
+                self._capture_gdn_verify_graph(m_i, r4_short=True, capture_hidden=cap_h)
                 if self.max_seq_len >= 512:
-                    self._capture_gdn_verify_graph(m_i, r4_short=False)
+                    self._capture_gdn_verify_graph(m_i, r4_short=False, capture_hidden=cap_h)
             return
-        if m_i in self._m_graphs:
+        if (
+            self._pinned_embed_weight is not None
+            or self._engram_engine is not None
+            or self._has_mla_or_sparse_qsa
+        ):
             return
-        if m_i not in (2, 4, 6, 8) or m_i >= self.max_seq_len:
+        tap_set = self._resolve_tap_layers() if cap_h else None
+        tap_sig = tuple(sorted(tap_set)) if tap_set is not None else ()
+        mkey = (m_i, cap_h, tap_sig)
+        if mkey in self._m_graphs:
+            return
+        allowed_m = (1, 2, 4, 6, 8) if cap_h else (2, 4, 6, 8)
+        if m_i not in allowed_m or m_i >= self.max_seq_len:
             return
         saved = self._save_mutable_states()
         saved_seq = int(saved["seq_len"])
@@ -9184,22 +9555,35 @@ class HybridFastDecodeRunner:
         with torch.cuda.stream(s):
             for _ in range(2):
                 with torch.no_grad():
-                    self._decode_step_multi_body(tok_in, pos_in, seq_in)
+                    self._decode_step_multi_body(
+                        tok_in, pos_in, seq_in, capture_hidden=cap_h, tap_set=tap_set
+                    )
         torch.cuda.current_stream(self.device).wait_stream(s)
 
         g = torch.cuda.CUDAGraph()
+        final_tap_out: torch.Tensor | None = None
+        layer_taps_out: tuple[torch.Tensor, ...] = ()
+        pre_norm_tap_out: torch.Tensor | None = None
         with torch.cuda.graph(g):
             with torch.no_grad():
-                logits_out = self._decode_step_multi_body(tok_in, pos_in, seq_in)
+                body_out = self._decode_step_multi_body(
+                    tok_in, pos_in, seq_in, capture_hidden=cap_h, tap_set=tap_set
+                )
+                if cap_h:
+                    logits_out, final_tap_out, layer_taps_out, pre_norm_tap_out = body_out  # type: ignore[misc]
+                else:
+                    logits_out = body_out  # type: ignore[assignment]
         torch.cuda.synchronize(self.device)
 
-        self._m_graphs[m_i] = g
-        self._m_static_inputs[m_i] = {
+        self._m_graphs[mkey] = g
+        self._m_static_inputs[mkey] = {
             "token_ids": tok_in,
             "pos_vec": pos_in,
             "seq_len_vec": seq_in,
         }
-        self._m_static_logits[m_i] = logits_out
+        self._m_static_logits[mkey] = logits_out
+        if cap_h:
+            self._m_static_taps[mkey] = (final_tap_out, layer_taps_out, pre_norm_tap_out)
         self._restore_mutable_states(saved)
 
     def capture_cuda_graphs(self, widths: Sequence[int] = (1, 2, 4, 6, 8)) -> list[int]:
@@ -9232,9 +9616,35 @@ class HybridFastDecodeRunner:
         if active_spec is None and speculative is not None:
             if isinstance(speculative, SpeculatorProtocol) or hasattr(speculative, "propose_route"):
                 active_spec = speculative
-            elif speculative in ("auto", "router"):
+            elif speculative in ("auto", "router", "native_mtp", "mtp"):
+                if self._draft_router is None:
+                    self._maybe_auto_attach_native_mtp()
                 if self._draft_router is not None:
                     active_spec = self._draft_router
+                elif speculative in ("native_mtp", "mtp"):
+                    from .speculative import (
+                        NativeMTPDrafter,
+                        UnifiedSpeculatorRouter,
+                        UnifiedSpeculatorRouterConfig,
+                        _default_use_token_recycling_for_device,
+                    )
+
+                    mtp_d = NativeMTPDrafter.from_model(self.model) if self.model is not None else None
+                    if mtp_d is None:
+                        raise ValueError(
+                            f"speculative={speculative!r} requested, but no NativeMTPDrafter "
+                            "weights or mtp_drafter.safetensors checkpoint were found."
+                        )
+                    self._native_mtp_drafter = mtp_d
+                    active_spec = UnifiedSpeculatorRouter(
+                        config=UnifiedSpeculatorRouterConfig(
+                            max_verify_len=min(16, max(2, req_max_draft + 1)),
+                            use_token_recycling=_default_use_token_recycling_for_device(self.device),
+                            use_tree_verify=True,
+                        ),
+                        ar_drafter=mtp_d,
+                    )
+                    self._draft_router = active_spec
                 else:
                     from .speculative import _make_default_auto_router
 
@@ -9369,13 +9779,22 @@ class HybridFastDecodeRunner:
 
         t_dec_start = time.perf_counter()
         if active_spec is not None:
+            want_pre_norm_tap = self._want_pre_norm_hidden(active_spec)
+
+            def _select_hidden_tap() -> torch.Tensor | None:
+                if want_pre_norm_tap:
+                    pre_h = getattr(self, "_last_pre_norm_hidden_tap", None)
+                    if pre_h is not None:
+                        return pre_h
+                return getattr(self, "_last_hidden_tap", None)
+
             active_spec.reset()
             prompt_list = [int(t) for t in ids[0].detach().cpu().tolist()]
             if is_routed_spec:
                 if need_hidden_tap:
                     active_spec.observe_tokens(
                         prompt_list + [first_tok],
-                        hidden=getattr(self, "_last_hidden_tap", None),
+                        hidden=_select_hidden_tap(),
                         target_features=getattr(self, "_last_layer_taps", None),
                         target_visits=getattr(self, "_last_layer_taps", None),
                     )
@@ -9473,7 +9892,7 @@ class HybridFastDecodeRunner:
                     if is_routed_spec and capture_step_tap:
                         active_spec.observe_tokens(
                             [nxt],
-                            hidden=getattr(self, "_last_hidden_tap", None),
+                            hidden=_select_hidden_tap(),
                             target_features=getattr(self, "_last_layer_taps", None),
                             target_visits=getattr(self, "_last_layer_taps", None),
                         )
@@ -9543,7 +9962,7 @@ class HybridFastDecodeRunner:
                         path_t = torch.tensor(
                             ver.accepted_path_indices, dtype=torch.long, device=self.device
                         )
-                        last_h = getattr(self, "_last_hidden_tap", None)
+                        last_h = _select_hidden_tap()
                         layer_taps = getattr(self, "_last_layer_taps", None)
                         kept_h = (
                             last_h.index_select(1, path_t)[:, -1:, :]

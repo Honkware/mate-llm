@@ -37,6 +37,7 @@ VALID_KV_MODES = (
 VALID_SPEC_MODES = (
     "auto",
     "inkling_mtp",
+    "native_mtp",
     "dflash",
     "suffix",
 )
@@ -1121,8 +1122,18 @@ def _model_info_from_resolved(resolved: Any) -> ModelInfo:
             native_format=ckpt.checkpoint_format,
         )
 
+    has_mtp_file = False
+    if resolved.local_path is not None:
+        lp = Path(resolved.local_path)
+        repo_dir = lp if lp.is_dir() else lp.parent
+        if repo_dir.is_dir():
+            has_mtp_file = (repo_dir / "mtp_drafter.safetensors").is_file() or (
+                repo_dir / "mtp.safetensors"
+            ).is_file()
+
     return replace(
         base,
+        has_native_mtp=bool(base.has_native_mtp or has_mtp_file),
         is_prequantized=bool(ckpt.is_prequantized),
         checkpoint_format=str(ckpt.checkpoint_format),
         baked_weight_bytes=ckpt.total_weight_bytes,
@@ -1368,11 +1379,13 @@ def _select_spec_mode(
     if backend == "cpu_mojo":
         return ("suffix", None)
     if model.arch_family == "inkling_loop_moe" or (model.has_native_mtp and "inkling" in model.name.lower()):
-        if free_margin_gb >= 0.5:
+        if free_margin_gb >= 0.4:
             return ("inkling_mtp", None)
         return ("suffix", None)
     if weight_mode == "cptc_offload_3tier":
         return ("suffix", None)
+    if model.has_native_mtp and free_margin_gb >= 0.4:
+        return ("native_mtp", None)
     if model.has_dflash_drafter and free_margin_gb >= 1.5:
         return ("dflash", model.dflash_draft_repo or None)
     if free_margin_gb < 1.25:

@@ -21,6 +21,7 @@ from ._sampling import _logits_to_probs, _sample_from_probs
 from .fast_decode import FastDecodeRunner
 from .hf import quantize_model
 from .speculative import (
+    NativeMTPDrafter,
     UnifiedSpeculatorRouter,
     UnifiedSpeculatorRouterConfig,
     _DraftDistribution,
@@ -2224,8 +2225,81 @@ class SmallModelDrafter:
         return cls(draft_runner, valid_vocab_size=eff_valid_vocab)
 
 
+def _peek_safetensors_keys(weights_path: Path) -> set[str]:
+    try:
+        from safetensors import safe_open
+
+        with safe_open(str(weights_path), framework="pt", device="cpu") as f:
+            return set(f.keys())
+    except Exception:
+        return set()
+
+
+def _is_inkling_mtp_config(cfg: Mapping[str, Any]) -> bool:
+    model_type = str(cfg.get("model_type", "")).strip().lower()
+    text_cfg = cfg.get("text_config")
+    text_mtype = (
+        str(text_cfg.get("model_type", "")).strip().lower()
+        if isinstance(text_cfg, Mapping)
+        else ""
+    )
+    archs = [str(a).lower() for a in (cfg.get("architectures") or [])]
+    if "inkling" in model_type or "inkling" in text_mtype or any("inkling" in a for a in archs):
+        return True
+    mtp_cfg = cfg.get("mtp_config")
+    if isinstance(mtp_cfg, Mapping) and any(
+        k in mtp_cfg for k in ("local_layer_ids", "target_layer_ids", "sliding_window_size")
+    ):
+        return True
+    return False
+
+
 def detect_draft_model_kind(repo_or_path: str | Path) -> str:
-    """Inspect local or HuggingFace config.json and return 'dflash', 'eagle3', or 'small_lm'."""
+    """Inspect local or HuggingFace checkpoint and return drafter kind.
+
+    Returns one of: 'native_mtp', 'inkling_mtp', 'dflash', 'eagle3', or 'small_lm'.
+    """
+    p = Path(repo_or_path)
+    if p.is_file() and p.name in ("mtp_drafter.safetensors", "mtp.safetensors"):
+        cfg: dict[str, Any] = {}
+        cand_cfg = p.parent / "config.json"
+        if cand_cfg.is_file():
+            try:
+                cfg = json.loads(cand_cfg.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                cfg = {}
+        if _is_inkling_mtp_config(cfg):
+            return "inkling_mtp"
+        keys = _peek_safetensors_keys(p)
+        if "mask_embed" in keys:
+            return "inkling_mtp"
+        return "native_mtp"
+
+    if p.is_dir():
+        cand_drafter = p / "mtp_drafter.safetensors"
+        cand_mtp = p / "mtp.safetensors"
+        has_drafter = cand_drafter.is_file()
+        has_mtp = cand_mtp.is_file()
+        if has_drafter or has_mtp:
+            cfg = {}
+            cand_cfg = p / "config.json"
+            if cand_cfg.is_file():
+                try:
+                    cfg = json.loads(cand_cfg.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    cfg = {}
+            if _is_inkling_mtp_config(cfg):
+                return "inkling_mtp"
+            mtp_file = cand_drafter if has_drafter else cand_mtp
+            keys = _peek_safetensors_keys(mtp_file)
+            if "mask_embed" in keys:
+                return "inkling_mtp"
+            if has_drafter or any(
+                k.startswith(("mtp.", "model.mtp.", "nextn.", "model.nextn.")) for k in keys
+            ):
+                return "native_mtp"
+            return "inkling_mtp"
+
     cfg = _read_config_json(repo_or_path)
 
     spec_type = str(cfg.get("speculators_model_type", "")).strip().lower()
@@ -2259,18 +2333,61 @@ def detect_draft_model_kind(repo_or_path: str | Path) -> str:
 
 
 def load_chat_drafter(
-    draft_model: str | Path | HFDFlashDrafter | HFEagle3Drafter | SmallModelDrafter,
+    draft_model: str | Path | HFDFlashDrafter | HFEagle3Drafter | SmallModelDrafter | NativeMTPDrafter | Any,
     target_runner: Any,
     *,
     draft_bits: int | None = None,
     max_seq_len: int | None = None,
     **kwargs: Any,
-) -> HFDFlashDrafter | HFEagle3Drafter | SmallModelDrafter:
-    """Auto-detect and load a DFlash, EAGLE-3, or sibling small-LM chat drafter."""
-    if isinstance(draft_model, (HFDFlashDrafter, HFEagle3Drafter, SmallModelDrafter)):
+) -> HFDFlashDrafter | HFEagle3Drafter | SmallModelDrafter | NativeMTPDrafter | Any:
+    """Auto-detect and load a Native MTP, Inkling MTP, DFlash, EAGLE-3, or sibling small-LM drafter."""
+    from .inkling_mtp import InklingMtpDrafter
+
+    if isinstance(
+        draft_model,
+        (HFDFlashDrafter, HFEagle3Drafter, SmallModelDrafter, NativeMTPDrafter, InklingMtpDrafter),
+    ):
         return draft_model
 
     kind = detect_draft_model_kind(draft_model)
+    if kind == "native_mtp":
+        eff_dev, eff_dtype = _infer_runner_device_dtype(
+            target_runner, kwargs.pop("device", None), kwargs.pop("dtype", None)
+        )
+        embed, lm_head = _resolve_target_embed_and_head(target_runner)
+        eff_max_seq = (
+            int(max_seq_len)
+            if max_seq_len is not None
+            else int(getattr(target_runner, "max_seq_len", 2048))
+        )
+        t_cfg = getattr(getattr(target_runner, "model", None), "config", None)
+        quantize_4bit = bool(kwargs.pop("quantize_4bit", draft_bits == 4))
+        return NativeMTPDrafter.from_safetensors(
+            draft_model,
+            config=kwargs.pop("config", t_cfg),
+            device=eff_dev,
+            dtype=eff_dtype,
+            embed_tokens=kwargs.pop("embed_tokens", embed),
+            lm_head=kwargs.pop("lm_head", lm_head),
+            quantize_4bit=quantize_4bit,
+            max_seq_len=eff_max_seq,
+            **kwargs,
+        )
+    if kind == "inkling_mtp":
+        eff_dev, eff_dtype = _infer_runner_device_dtype(
+            target_runner, kwargs.pop("device", None), kwargs.pop("dtype", None)
+        )
+        embed, lm_head = _resolve_target_embed_and_head(target_runner)
+        quantize_4bit = bool(kwargs.pop("quantize_4bit", draft_bits == 4))
+        return InklingMtpDrafter.from_safetensors(
+            draft_model,
+            embed_weight=kwargs.pop("embed_weight", embed),
+            lm_head=kwargs.pop("lm_head", lm_head),
+            device=eff_dev,
+            dtype=eff_dtype,
+            quantize_4bit=quantize_4bit,
+            **kwargs,
+        )
     if kind == "dflash":
         return HFDFlashDrafter.from_pretrained(
             draft_model,
@@ -2298,7 +2415,7 @@ def load_chat_drafter(
 
 
 def wrap_drafter_in_router(
-    drafter: HFDFlashDrafter | HFEagle3Drafter | SmallModelDrafter,
+    drafter: HFDFlashDrafter | HFEagle3Drafter | SmallModelDrafter | NativeMTPDrafter | Any,
     target_runner: Any = None,
     *,
     config: UnifiedSpeculatorRouterConfig | None = None,
@@ -2306,7 +2423,9 @@ def wrap_drafter_in_router(
     **router_kwargs: Any,
 ) -> UnifiedSpeculatorRouter:
     """Wire a chat drafter into UnifiedSpeculatorRouter and configure target layer taps."""
-    taps = drafter.target_layer_ids
+    from .inkling_mtp import InklingMtpDrafter
+
+    taps = getattr(drafter, "target_layer_ids", None)
     if target_runner is not None and taps:
         set_taps = getattr(target_runner, "set_tap_layers", None)
         if callable(set_taps):
@@ -2317,6 +2436,8 @@ def wrap_drafter_in_router(
             eff_max_m = max(2, int(max_verify_len))
         elif isinstance(drafter, HFDFlashDrafter):
             eff_max_m = max(2, int(drafter.block_size))
+        elif isinstance(drafter, InklingMtpDrafter):
+            eff_max_m = max(2, int(drafter.config.block_size))
         else:
             eff_max_m = 8
         valid_vocab = _infer_target_vocab_size(target_runner)
@@ -2328,7 +2449,7 @@ def wrap_drafter_in_router(
             valid_vocab_size=valid_vocab,
         )
 
-    if isinstance(drafter, HFDFlashDrafter):
+    if isinstance(drafter, (HFDFlashDrafter, InklingMtpDrafter)):
         return UnifiedSpeculatorRouter(config=config, block_drafter=drafter, **router_kwargs)
     return UnifiedSpeculatorRouter(config=config, ar_drafter=drafter, **router_kwargs)
 

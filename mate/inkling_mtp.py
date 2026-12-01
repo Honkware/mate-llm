@@ -1711,11 +1711,18 @@ class InklingMtpDrafter(nn.Module):
         quantize_4bit: bool = False,
         markov_shortlist_k: int = 0,
     ) -> InklingMtpDrafter:
-        """Load pretrained Inkling-2-Mini mtp.safetensors (file path or checkpoint directory)."""
+        """Load pretrained Inkling-2-Mini mtp_drafter.safetensors or mtp.safetensors (file or directory)."""
         p = Path(path)
         cfg_json_path: Path | None = None
         if p.is_dir():
-            weights_path = p / "mtp.safetensors"
+            cand_drafter = p / "mtp_drafter.safetensors"
+            cand_mtp = p / "mtp.safetensors"
+            if cand_drafter.is_file():
+                weights_path = cand_drafter
+            elif cand_mtp.is_file():
+                weights_path = cand_mtp
+            else:
+                weights_path = cand_mtp
             cand_cfg = p / "config.json"
             if cand_cfg.is_file():
                 cfg_json_path = cand_cfg
@@ -1726,7 +1733,9 @@ class InklingMtpDrafter(nn.Module):
                 cfg_json_path = cand_cfg
 
         if not weights_path.is_file():
-            raise FileNotFoundError(f"mtp.safetensors not found at {weights_path}")
+            raise FileNotFoundError(
+                f"Neither mtp_drafter.safetensors nor mtp.safetensors found at {p}"
+            )
 
         mtp_meta: dict[str, Any] = {}
         text_meta: dict[str, Any] = {}
@@ -1785,6 +1794,8 @@ class InklingMtpDrafter(nn.Module):
             drafter.quantize_backbone_4bit_()
         drafter.eval()
         return drafter
+
+    from_pretrained = from_safetensors
 
     def reset(self) -> None:
         """Clear incremental context KV caches and recurrent context history.
