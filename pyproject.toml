@@ -16,14 +16,29 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-hf = ["transformers>=4.45"]
+hf = ["transformers>=4.45", "huggingface_hub>=0.25"]
 dev = ["pytest>=8.0"]
+
+[project.urls]
+Homepage = "https://github.com/Honkware/mate-llm"
+Repository = "https://github.com/Honkware/mate-llm"
+Issues = "https://github.com/Honkware/mate-llm/issues"
 
 [project.scripts]
 mate = "mate.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["mate*"]
+
+[tool.setuptools.package-data]
+mate = [
+    "csrc/*.cu",
+    "csrc/*.cuh",
+    "csrc/runtime/*.hpp",
+    "csrc/runtime/*.cpp",
+    "csrc/runtime/*.cu",
+    "csrc/runtime/CMakeLists.txt",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

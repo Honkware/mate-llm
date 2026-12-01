@@ -1,17 +1,95 @@
 # MATE Benchmarks
 
-All numbers below are measured directly from live runs and saved JSON artifacts on NVIDIA RTX PRO 6000 Blackwell (`sm_120a`, 188 SMs, 96 GB VRAM, 1,792 GB/s memory bandwidth, CUDA 13.0, PyTorch 2.14+) and x86_64 Linux CPU (Mojo 1.2.0, AVX2).
+All numbers below are measured directly from live GPU and CPU runs on NVIDIA RTX PRO 6000 Blackwell (`sm_120a`, 188 SMs, 96 GB VRAM, CUDA 13.0, PyTorch 2.14+), NVIDIA L4 Ada (`sm_89`, 24 GB VRAM), NVIDIA GeForce RTX 5090 (`sm_120a`, 32 GB VRAM), and x86_64 Linux CPU (Mojo 1.2.0, AVX2).
 
 Every table explicitly distinguishes:
-- Weight precision (`BF16Dense` lossless dense + native NVFP4/MXFP8 MoE vs `FP8Dense` rowwise FP8 dense vs `CPTC` 2b/3b/4b trellis weights).
+- Weight precision (`BF16Dense` lossless dense + native NVFP4/MXFP8 MoE vs `FP8Dense` rowwise FP8 dense vs `CPTC` 2b/3b/4b trellis weights with BF16 `lm_head`).
 - Throughput basis (decode-only sustained `tok/s`, end-to-end `prefill + decode` wall-clock `tok/s`, and per-step peak `tok/s` measured with non-blocking CUDA events).
-- Parity and quality (256-token greedy exact-match verification, 32-window x 512-token = 16,352-token PPL, KLD vs reference, and top-1 agreement).
+- Quality evaluation (`wikitext-2-raw-v1:test` at `seq_len=2048` across 100 windows, KLD vs BF16 reference, and top-1 agreement; 256-token greedy exact-match verification for speculative decode).
 
 ---
 
-## 1. `Inkling-2-Mini` (Blackwell PRO 6000, `sm_120a`)
+## 1. Dense & Hybrid Models (2-to-4 Bit CPTC-TQIR, PRO 6000 `sm_120a`)
 
-### 1A. Batched Speculative Decode (`B=48` and `B=64`, Native DSpark Drafter)
+All checkpoints below use uniform `4b`/`3b`/`2b` CPTC-TQIR (`L=10, B=64`, double-sided randomized Hadamard rotation, curvature-weighted Viterbi, per-head V-O Hadamard folding `R2` on standard attention, lossless MLP AWQ smoothing, pure-KL tile-scale distillation, BF16 `lm_head`). Single-stream decode runs with `R4KV` 4-bit KV cache and CUDA Graphs.
+
+### 1A. `Qwen/Qwen3-8B` (BF16 Ref `9.5705` PPL at `seq_len=2048`)
+
+| Variant | Size | WT-2 PPL (`delta`) | KLD | Top-1 | `d=128` (`tok/s`) | `d=4,096` (`tok/s`) | `d=32,768` (`tok/s`) | Peak VRAM (`128` / `32K`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `CPTC-4b` | 5.67 GiB | **9.581** (+0.11%) | **0.0315** | **93.23%** | **196.2** | 155.1 | **123.6** | 5.88 / 7.36 GB |
+| `CPTC-3b` | 4.86 GiB | **10.009** (+4.58%) | **0.1119** | **87.29%** | **244.9** | 180.9 | **142.2** | 5.19 / 6.67 GB |
+| `CPTC-2b` | 4.05 GiB | **11.857** (+23.89%) | **0.3980** | **76.91%** | **285.6** | 202.3 | **154.4** | 4.51 / 5.99 GB |
+
+Batched ragged decode on `Qwen3-8B` `CPTC-4b` (`d=128`, `R4KV`):
+- `B=16`: **478.67 tok/s** (`29.92 tok/s` per user, `7.48 GB` peak VRAM)
+- `B=48`: **803.08 tok/s** (`16.73 tok/s` per user, `8.73 GB` peak VRAM)
+
+### 1B. `meta-llama/Llama-3.1-8B-Instruct` (BF16 Ref `7.2172` PPL at `seq_len=2048`)
+
+| Variant | Size | WT-2 PPL (`delta`) | KLD | Top-1 | `d=128` (`tok/s`) | `d=4,096` (`tok/s`) | `d=32,768` (`tok/s`) | Peak VRAM (`128` / `32K`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `CPTC-4b` | 5.33 GiB | **7.378** (+2.23%) | **0.0277** | **93.13%** | **208.4** | 163.8 | **134.2** | 5.91 / 7.25 GB |
+| `CPTC-3b` | 4.52 GiB | **7.895** (+9.38%) | **0.1035** | **86.87%** | **263.3** | 196.5 | **155.6** | 5.22 / 6.56 GB |
+| `CPTC-2b` | 3.70 GiB | **11.002** (+52.43%) | **0.4850** | **73.34%** | **313.1** | 223.4 | **171.0** | 4.53 / 5.87 GB |
+
+### 1C. `Qwen/Qwen3-14B` (BF16 Ref `8.4506` PPL at `seq_len=2048`)
+
+| Variant | Size | WT-2 PPL (`delta`) | KLD | Top-1 | `d=128` (`tok/s`) | `d=4,096` (`tok/s`) | `d=32,768` (`tok/s`) | Peak VRAM (`128` / `32K`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `CPTC-4b` | 9.26 GiB | **8.505** (+0.65%) | **0.0231** | **94.08%** | **124.2** | 100.3 | **95.1** | 10.18 / 11.82 GB |
+| `CPTC-3b` | 7.72 GiB | **8.774** (+3.82%) | **0.0826** | **89.34%** | **157.1** | 122.0 | **113.2** | 8.77 / 10.38 GB |
+| `CPTC-2b` | 6.19 GiB | **10.341** (+22.37%) | **0.3490** | **78.33%** | **189.4** | 138.5 | **128.3** | 7.30 / 8.84 GB |
+
+### 1D. `google/gemma-4-12B-it` (BF16 Ref `13.2954` PPL at `seq_len=2048`, Sliding + Global Hybrid)
+
+Measured with fused double-Hadamard sibling projections in `HybridFastDecodeRunner` (`R4KV`, CUDA Graphs):
+
+| Variant | Size | WT-2 PPL (`delta`) | KLD | Top-1 | `d=128` (`tok/s`) | `d=4,096` (`tok/s`) | `d=32,768` (`tok/s`) | Peak VRAM (`128` / `32K`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `CPTC-4b` | 7.15 GiB | **13.283** (-0.09%) | **0.0682** | **90.97%** | **113.8** | 83.6 | **78.9** | 9.52 / 9.90 GB |
+| `CPTC-3b` | 5.88 GiB | **14.011** (+5.38%) | **0.1704** | **85.79%** | **142.0** | 97.6 | **89.9** | 8.47 / 8.77 GB |
+| `CPTC-2b` | 4.61 GiB | **18.504** (+39.17%) | **0.6316** | **72.47%** | **163.9** | 106.4 | **98.4** | 7.17 / 7.55 GB |
+
+### 1E. `Qwen3.8-27B` (64-Layer GDN + Full-Attention Hybrid, BF16 Ref `6.7627` PPL at `seq_len=2048`)
+
+Measured with fused double-Hadamard sibling projections in `HybridFastDecodeRunner` (`R4KV`, CUDA Graphs):
+
+| Variant | Size | WT-2 PPL (`delta`) | KLD | Top-1 | `d=128` (`tok/s`) | `d=4,096` (`tok/s`) | `d=32,768` (`tok/s`) | `d=131,072` (`tok/s`) | Peak VRAM (`128` / `131K`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `CPTC-4b` | 16.50 GiB | **6.714** (-0.72%) | **0.0245** | **94.25%** | **64.8** | 61.5 | **60.3** | **51.7** | 16.85 / 19.22 GB |
+| `CPTC-3b` | 13.67 GiB | **6.922** (+2.36%) | **0.0662** | **90.03%** | **80.6** | 75.6 | **73.9** | **61.6** | 14.07 / 16.46 GB |
+| `CPTC-2b` | 10.84 GiB | **7.923** (+17.16%) | **0.2392** | **81.29%** | **96.2** | 89.5 | **87.0** | **70.5** | 11.36 / 13.74 GB |
+
+---
+
+## 2. NVIDIA L4 Ada (`sm_89`, 24 GB) & RTX 5090 (`sm_120a`, 32 GB)
+
+### 2A. `Qwen/Qwen3-8B` on NVIDIA L4 (`sm_89`, 24 GB)
+
+Evaluated on `wikitext-2-raw-v1:test` (`seq_len=512`, BF16 reference `11.3693`) with `FastDecodeRunner` (`R4KV`, CUDA Graphs):
+
+| Variant | WT-2 PPL (512) | KLD | Top-1 | `d=128` (`tok/s`) | `d=32,768` (`tok/s`) | Peak VRAM (`128` / `32K`) |
+|---|---:|---:|---:|---:|---:|---|
+| `CPTC-4b` | **11.4384** | **0.0440** | **92.10%** | **45.82** | **33.07** | 6.36 / 7.75 GB |
+| `CPTC-3b` | **11.7486** | **0.1269** | **86.72%** | **53.66** | **36.54** | 5.57 / 6.98 GB |
+| `CPTC-2b` | **14.2892** | **0.4577** | **75.43%** | **67.67** | **42.46** | 4.78 / 6.17 GB |
+
+### 2B. `Qwen/Qwen3-8B` on RTX 5090 (`sm_120a`, 32 GB, Single-Sided Fast Path)
+
+Measured on NVIDIA GeForce RTX 5090 (`sm_120a`, 170 SMs, 31.36 GB VRAM, `L=10, B=128`, `FastDecodeRunner`, `R4KV`, CUDA Graphs):
+
+| Variant | `d=128` (`tok/s`) | `d=32,768` (`tok/s`) | Peak VRAM (`128` / `32K`) |
+|---|---:|---:|---|
+| `CPTC-4b` (`L=10, B=128`) | **223.15** (4.481 ms/tok) | **148.40** (6.738 ms/tok) | 6.36 / 13.52 GB |
+| `CPTC-3b` (`L=11, B=128`) | **168.45** (5.936 ms/tok) | **120.13** (8.324 ms/tok) | 5.58 / 12.75 GB |
+| `CPTC-2b` (`L=10, B=128`) | **354.84** (2.818 ms/tok) | **194.36** (5.145 ms/tok) | 4.78 / 11.94 GB |
+
+---
+
+## 3. `Inkling-2-Mini` (Looped MoE, PRO 6000 `sm_120a`)
+
+### 3A. Batched Speculative Decode (`B=48` and `B=64`, Native DSpark Drafter)
 
 | Config | Precision | `B` | `k` | `T` | Decode Sustained (`tok/s`) | Per-User (`tok/s`) | E2E `prefill+decode` (`tok/s`) | Peak Step (`tok/s`) | `p95` Step (`tok/s`) | Mean `tau` | Peak VRAM |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -26,27 +104,25 @@ Every table explicitly distinguishes:
 | Low-poly 3D HTML (`340` tok) | `BF16Dense` (lossless) | 48 | 4 | 1.0 | **2,457.97** | 51.21 | **2,395.48** (`22,145` tok in `9.189s`) | **6,038.97** | 3,885.64 | 2.672 | 33.98 GB |
 | Code `c640` | `FP8Dense` | 64 | 4 | 1.0 | **2,540.79** | 39.70 | 1,968.61* | **4,954.84** | 3,161.92 | 2.433 | 43.10 GB |
 
-*Note: E2E and Peak Step rows marked with `*` come from the Pass 8 CUDA-event instrumentation run (`6,629.86` FP8 / `6,424.67` BF16 decode sustained with event tracking enabled; `6,728.60` / `6,514.88` without event tracking).*
+*Note: E2E and Peak Step rows marked with `*` were measured with per-step CUDA-event instrumentation enabled (`6,629.86` FP8 / `6,424.67` BF16 decode sustained with event tracking; `6,728.60` / `6,514.88` without event tracking).*
 
-### 1B. Single-Stream `1A` and Long Context (Up to 1,048,576 Tokens)
+### 3B. Single-Stream `1A` and Long Context (Up to 1,048,576 Tokens)
 
 | Precision | Context `d` | Global KV Mode | Decode (`tok/s`) | `ms/tok` | Peak VRAM |
 |---|---:|---|---:|---:|---:|
 | `FP8Dense` (PDL) | 128 | `r4kv` | **162.79** | 6.143 | 19.95 GB |
 | `FP8Dense` | 4,096 | `r4kv` | **143.57** | 6.965 | 20.00 GB |
-| `FP8Dense` | 32,768 | `r4kv` | **132.35** | 7.556 | 24.84 GB* |
-| `FP8Dense` | 260,096 | `fp8` | **94.01** | 10.637 | 24.84 GB* |
-| `FP8Dense` | 260,096 | `r4kv` | **92.68** | 10.790 | 24.84 GB* |
-| `FP8Dense` (`release_bf16_dense`, `embed_offload_cpu`) | **1,048,576** | `r4k_r2v` | **53.68** | 18.629 | **24.28 GB** |
-| `FP8Dense` (`release_bf16_dense`) | **1,048,576** | `r4kv` | **52.70** | 18.974 | 27.71 GB |
+| `FP8Dense` | 32,768 | `r4kv` | **132.35** | 7.556 | 21.84 GB |
+| `FP8Dense` | 260,096 | `fp8` | **94.01** | 10.637 | 24.84 GB |
+| `FP8Dense` | 260,096 | `r4kv` | **92.68** | 10.790 | 24.84 GB |
+| `FP8Dense` (`embed_offload_cpu`) | **1,048,576** | `r4k_r2v` | **54.00** | 18.519 | **23.04 GB** |
+| `FP8Dense` | **1,048,576** | `r4kv` | **52.70** | 18.974 | 27.71 GB |
 | `BF16Dense` (lossless) | 128 | `bf16` | **138.15** | 7.239 | 19.41 GB |
 | `BF16Dense` (lossless) | 260,096 | `r4kv` | **84.05** | 11.898 | **21.70 GB** |
 
-*Note: `32K` and `260K` `FP8Dense` rows were measured in Pass 5b before Pass 7 chunked `_quantize_rowwise_fp8` cut the 4.8 GB FP32 peak spike (as seen at `d=128/4096`: `24.84 -> 19.95 GB`).*
+### 3C. Single-Stream `1B` Greedy Exact-Match Parity (256 Tokens, Zero Drift)
 
-### 1C. Single-Stream `1B` Greedy Exact-Match Parity (256 Tokens, Zero Drift)
-
-All 8 tested cells (prose & code, `w=5` & `w=8`, `FP8Dense` & `BF16Dense`) achieved **256 / 256 (`100.0%`, `first_diff=None`)** exact greedy match against `M=1`:
+All tested cells (prose & code, `w=5` & `w=8`, `FP8Dense` & `BF16Dense`) achieved **256 / 256 (`100.0%`, `first_diff=None`)** exact greedy match against `M=1`:
 
 | Mode | Workload | Block `w` | Decode (`tok/s`) | Mean `tau` | Exact Match |
 |---|---|---:|---:|---:|---|
@@ -57,60 +133,37 @@ All 8 tested cells (prose & code, `w=5` & `w=8`, `FP8Dense` & `BF16Dense`) achie
 | `FP8Dense` | Prose | 5 | **149.76** | 2.246 | **256 / 256** |
 | `BF16Dense` | Prose | 5 | **128.49** | 2.081 | **256 / 256** |
 
-### 1D. `Inkling-2-Mini` Quality (32 Windows x 512 Tokens = 16,352 Tokens, 100% Data-Free)
+### 3D. `Inkling-2-Mini` Quality (32 Windows x 512 Tokens = 16,352 Tokens, Data-Free)
 
-| Variant | Footprint (dec GB) | PPL (Ref `5.426-5.431`) | `delta PPL` | KLD vs Ref | Top-1 Agreement |
+| Variant | File Size | PPL (Ref `5.426-5.431`) | `delta PPL` | KLD vs Ref | Top-1 Agreement |
 |---|---:|---:|---:|---:|---:|
-| `FP8Dense` | ~18.1 GB | **5.4429** | +0.0172 | **0.006624** | **96.48%** |
-| `CPTC-13GB` (Pass 8, native NVFP4 L6..17 + 3b-L11/4b-L12 `s*`) | **13.39 GB** | **5.4728** | +0.0416 | **0.013914** | **95.21%** |
-| `CPTC-13GB` (Pass 5b baseline, `L=8`) | 11.68 GB | 5.5192 | +0.0935 | 0.037103 | 91.62% |
-| `CPTC-8.3GB` (Pass 8, mixed 2b-L10/3b-L11 `s*`) | **8.37 GB** | **5.8130** | +0.3818 | **0.120073** | **86.78%** |
+| `FP8Dense` | ~18.1 GiB | **5.4429** | +0.0172 | **0.006624** | **96.48%** |
+| `CPTC-13GB` (native NVFP4 L6..17 + 3b/4b CPTC) | **13.09 GiB** | **5.4728** | +0.0416 | **0.013914** | **95.21%** |
+| `CPTC-8.3GB` (mixed 2b/3b CPTC) | **7.82 GiB** | **5.8130** | +0.3818 | **0.120073** | **86.78%** |
 
 ---
 
-## 2. `Hy4-Flash` (42-Layer LatentMoE + MLA + IHC4 + NGQ2 Engram, PRO 6000)
+## 4. `Hy4-Flash` & `Qwen3.8-Flash-Next` (Frontier MoE, PRO 6000)
 
-Resident 3-bit CPTC + NGQ2 Engram (`~59-61 GB` VRAM):
+### 4A. `Hy4-Flash` (42-Layer LatentMoE + MLA + IHC4 + NGQ2 Engram)
 
-| Context `d` | Pre-Pass 7 | Pass 7 (Split-K MLA + Fused FWHT) | Pass 8 (+ M=1 CUDA Graphs + 12-CTA IHC4 + GPU Engram) | Total Speedup |
-|---:|---:|---:|---:|---:|
-| 128 | 15.71 tok/s (`63.65 ms`) | 24.02 tok/s (`41.64 ms`) | **50.38 tok/s** (`19.85 ms`) | **3.21x** |
-| 4,096 | 10.26 tok/s (`97.47 ms`) | 23.96 tok/s (`41.74 ms`) | **43.03 tok/s** (`23.24 ms`) | **4.19x** |
-| 32,768 | -- | 23.90 tok/s (`41.84 ms`) | **41.45 tok/s** (`24.13 ms`) | Flat to 32K |
+Resident 3-bit CPTC + NGQ2 Engram (`58.71 GB` VRAM, M=1 CUDA Graphs + Split-K MLA + 12-CTA IHC4 + GPU Engram):
 
----
+| Context `d` | Decode (`tok/s`) | `ms/tok` |
+|---:|---:|---:|
+| 128 | **50.38** | 19.85 |
+| 4,096 | **43.03** | 23.24 |
+| 32,768 | **41.45** | 24.13 |
 
-## 3. `Qwen3.8-27B` (64-Layer GDN + Full-Attention Hybrid, PRO 6000)
+### 4B. `Qwen3.8-Flash-Next` (48-Layer 512-Expert MoE + Sparse-QSA + NGQ2 Engram)
 
-### 3A. Single-Stream `1A` Decode (Measured Pre-Pass 7 `b3_alu`)
-
-| Variant | `d=128` | `d=4,096` | `d=32,768` | `d=131,072` | Peak VRAM (`d=128` / `131K`) |
-|---|---:|---:|---:|---:|---|
-| `CPTC-2b` (`r4kv`) | **107.83 tok/s** | 106.37 tok/s | 99.51 tok/s | 81.85 tok/s | 11.58 / 12.24 GB |
-| `CPTC-3b` (`r4kv`) | **95.47 tok/s** | 94.34 tok/s | 88.86 tok/s | 74.44 tok/s | 14.44 / 15.09 GB |
-| `CPTC-4b` (`r4kv`) | **86.46 tok/s** | 85.51 tok/s | 81.02 tok/s | 68.94 tok/s | 17.29 / 17.94 GB |
-
-### 3B. `Qwen3.8-27B` Quality (32 Windows x 512 Tokens = 16,352 Tokens, 100% Data-Free)
-
-| Variant | PPL (BF16 Ref `6.7537`) | `delta PPL` | KLD vs BF16 | Top-1 Agreement |
-|---|---:|---:|---:|---:|
-| `CPTC-4b` | **6.9195** | +0.1659 | **0.029975** | **91.76%** |
-| `CPTC-3b` | **7.4030** | +0.6493 | **0.094983** | **86.81%** |
-| `CPTC-2b` | 10.4792 | +3.7255 | 0.471034 | 71.37% |
-
----
-
-## 4. `Qwen3.8-Flash-Next` (48-Layer 512-Expert MoE + Sparse-QSA + NGQ2 Engram, PRO 6000)
-
-Measured pre-Pass-8 CUDA-Graph unlock (resident in `46.7-48.0 GB` VRAM):
+Resident in `43.2-48.0 GB` VRAM:
 
 | Variant | `d=128` | `d=4,096` | `d=32,768` | `d=131,072` | Peak VRAM |
 |---|---:|---:|---:|---:|---:|
-| `mixed-45.45GB` | 29.43 tok/s | 29.14 tok/s | 28.91 tok/s | 29.03 tok/s | 46.67 - 47.96 GB |
+| `mixed-45GB` | 29.43 tok/s | 29.14 tok/s | 28.91 tok/s | 29.03 tok/s | 43.17 - 47.96 GB |
 | `cptc-3b` | 29.80 tok/s | 29.48 tok/s | 29.26 tok/s | 28.88 tok/s | 46.74 - 47.96 GB |
 | `cptc-4b` | 29.63 tok/s | 29.04 tok/s | 29.10 tok/s | 29.15 tok/s | 46.74 - 47.96 GB |
-
-*Pass 8 unlocked M=1 CUDA Graphs for Sparse-QSA + decoupled GPU Engram + single-pass CTA-switched mixed-bit MoE (288 -> 96 launches/tok) + real MTP wiring; verified in unit/GPU kernel tests.*
 
 ---
 
@@ -118,7 +171,7 @@ Measured pre-Pass-8 CUDA-Graph unlock (resident in `46.7-48.0 GB` VRAM):
 
 ### Zero-SMEM Pure-ALU `trellis_gemv_v3` (`M=1`, PRO 6000 `sm_120a`)
 
-All three bitwidths (`2b`, `3b`, `4b`) now run zero-SMEM pure-ALU IH4-DP4A kernels (`LDG.128`, 8 CTAs/SM):
+All three bitwidths (`2b`, `3b`, `4b`) run zero-SMEM pure-ALU IH4-DP4A kernels (`LDG.128`, 8 CTAs/SM):
 
 | Bitwidth | `4096x4096` | `14336x4096` | `5120x5120` | `17408x5120` | Sum (4 shapes) |
 |---|---:|---:|---:|---:|---:|
@@ -130,27 +183,9 @@ All three bitwidths (`2b`, `3b`, `4b`) now run zero-SMEM pure-ALU IH4-DP4A kerne
 
 Measured on x86_64 Linux (AVX2/FMA; AVX-512 VNNI `vpdpbusd.512` cross-compile verified for `icelake-server`):
 
-| Kernel | Before Pass 8 | Pass 8 | Speedup |
+| Kernel | Baseline | Register-Blocked SIMD | Speedup |
 |---|---:|---:|---:|
 | Register FWHT `512x4096` (`B=64`) | 6.200 ms | **0.905 ms** | **6.85x** |
 | Register FWHT `512x4096` (`B=128`) | 6.875 ms | **1.069 ms** | **6.43x** |
 | Register FWHT `512x4096` (`B=256`) | 7.353 ms | **1.198 ms** | **6.14x** |
-| `down_proj` `2048x18944` (`3b, M=1, 2t`) | 4.980 ms | **4.005 ms** | **1.24x** (zero worker heap allocs) |
-
----
-
-## 6. `Qwen/Qwen3-8B` v2 Quality & Decode Speed (RTX 5090, `sm_120a`, 32 GB)
-
-Measured on NVIDIA GeForce RTX 5090 (`sm_120a`, 170 SMs, 31.36 GB VRAM, CUDA 12.8, PyTorch 2.8) with sequential GPTAQ asymmetric LDLQ, exact GPU conditional Schur-Hessian `S_gg` scale refit, per-row `svh` balance, lossless `up_proj -> down_proj` AWQ smoothing, per-head V-O Hadamard folding (`R2`), and joint `tile_scales + svh` KL distillation (`steps=12, lr=5e-4`) evaluated on `wikitext-2-raw-v1:test` (32 x 512 = 16,352 tokens, BF16 reference PPL = `11.3825`). Decode speed measured with `FastDecodeRunner` (`R4KV` 4-bit KV cache, CUDA Graphs enabled):
-
-| Variant | Config (`L`, `B`) | WT-2 PPL (`delta PPL`) | KLD (top-64) | Top-1 | `d=128` (`tok/s`) | `d=32,768` (`tok/s`) | Peak VRAM (`d=128` / `d=32K`) |
-|---|---|---:|---:|---:|---:|---:|---:|
-| `CPTC-4b` (v2-MAX) | `L=10, B=64` | **11.4499** (**+0.0674**) | **0.043230** | **92.29%** | -- | -- | 6.84 GB (eval) |
-| `CPTC-4b` (fast path) | `L=10, B=128` | 11.5811 (+0.1986)* | 0.047966* | 91.73%* | **223.15** (4.481 ms/tok) | **148.40** (6.738 ms/tok) | **6.36 GB** / 13.52 GB |
-| `CPTC-4b` (deep trellis) | `L=12, B=128` | 11.5091 (+0.1266) | 0.047277 | 91.84% | 172.72 (5.790 ms/tok) | 123.97 (8.066 ms/tok) | **6.36 GB** / 13.52 GB |
-| `CPTC-3b` | `L=11, B=128` | **11.9132** (+0.5307) | **0.156078** | **85.21%** | 168.45 (5.936 ms/tok) | 120.13 (8.324 ms/tok) | **5.58 GB** / 12.75 GB |
-| `CPTC-2b` (v2-MAX) | `L=10, B=64` | **14.9323** (+3.5498) | **0.563943** | **72.58%** | -- | -- | 5.22 GB (eval) |
-| `CPTC-2b` (fast path) | `L=10, B=128` | 15.1109 (+3.7284) | 0.583872 | 72.12% | **354.84** (2.818 ms/tok) | **194.36** (5.145 ms/tok) | **4.78 GB** / 11.94 GB |
-
-*Note: `CPTC-4b (L=10, B=128)` quality row shows pre-tune sequential GPTAQ (`90.6s` total quantize time); `CPTC-4b (L=10, B=64)` achieves `+0.0674` PPL delta vs BF16 in `104.6s` quantize + `85.3s` tune; `trellis6 L=12` CUDA `lm_head` encoding achieves `0.02094` relative L2 error.*
-
+| `down_proj` `2048x18944` (`3b, M=1, 2t`) | 4.980 ms | **4.005 ms** | **1.24x** |

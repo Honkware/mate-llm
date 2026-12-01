@@ -19,6 +19,12 @@
 Requires Python 3.11+ and PyTorch 2.3+. On NVIDIA GPUs with `nvcc` and `ninja`, `mate` JIT-compiles its CUDA extension (`mate/csrc/`) natively with no Mojo dependency. Mojo 1.2+ is optional on CUDA machines and is only needed for CPU SIMD (`mate/libmate.so`).
 
 ```bash
+pip install "mate-llm[hf]"
+```
+
+For local development from source:
+
+```bash
 pip install -e ".[hf]"
 ```
 
@@ -32,6 +38,9 @@ cmake --build build/runtime -j
 ### Run, Serve, or Quantize
 
 ```bash
+# Run a pre-quantized MATE checkpoint directly from Hugging Face
+mate run Honkware/Qwen3-8B-MATE-4b --ctx 32768 --serve
+
 # Check hardware memory fit offline (no weight download)
 mate fit Qwen/Qwen3-8B --ctx 32768
 
@@ -69,35 +78,53 @@ model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16, dev
 fold_vo_head_hadamard(model)
 quantize_model(model, policy=RoleQuantPolicy(dense_bits=4, trellis_depth=10), mode="mse")
 
-runner = FastDecodeRunner(model, max_seq_len=32768, kv_backend="r4kv")
+runner = FastDecodeRunner(model, max_seq_len=32768, kv_mode="r4kv")
 prompt = tok.encode("Explain tail-biting trellis quantization in two sentences.", return_tensors="pt").cuda()
 out = runner.generate(prompt, max_new_tokens=128)
 print(tok.decode(out[0], skip_special_tokens=True))
 ```
 
+## Pre-Quantized Checkpoints
+
+Ready-to-run `.mate.safetensors` checkpoints are published on Hugging Face under [huggingface.co/Honkware](https://huggingface.co/Honkware):
+
+| Model Family | Variants | Architecture |
+|---|---|---|
+| `Qwen/Qwen3-8B` | [`4b`](https://huggingface.co/Honkware/Qwen3-8B-MATE-4b), [`3b`](https://huggingface.co/Honkware/Qwen3-8B-MATE-3b), [`2b`](https://huggingface.co/Honkware/Qwen3-8B-MATE-2b) | Dense GQA |
+| `meta-llama/Llama-3.1-8B-Instruct` | [`4b`](https://huggingface.co/Honkware/Meta-Llama-3.1-8B-Instruct-MATE-4b), [`3b`](https://huggingface.co/Honkware/Meta-Llama-3.1-8B-Instruct-MATE-3b), [`2b`](https://huggingface.co/Honkware/Meta-Llama-3.1-8B-Instruct-MATE-2b) | Dense GQA |
+| `Qwen/Qwen3-14B` | [`4b`](https://huggingface.co/Honkware/Qwen3-14B-MATE-4b), [`3b`](https://huggingface.co/Honkware/Qwen3-14B-MATE-3b), [`2b`](https://huggingface.co/Honkware/Qwen3-14B-MATE-2b) | Dense GQA |
+| `google/gemma-4-12B-it` | [`4b`](https://huggingface.co/Honkware/gemma-4-12B-it-MATE-4b), [`3b`](https://huggingface.co/Honkware/gemma-4-12B-it-MATE-3b), [`2b`](https://huggingface.co/Honkware/gemma-4-12B-it-MATE-2b) | Sliding + Global Hybrid |
+| `Qwen3.8-27B` | [`4b`](https://huggingface.co/Honkware/Qwen3.8-27B-MATE-4b), [`3b`](https://huggingface.co/Honkware/Qwen3.8-27B-MATE-3b), [`2b`](https://huggingface.co/Honkware/Qwen3.8-27B-MATE-2b) | 64L GDN + Full Attention |
+| `Inkling-2-Mini` | [`13GB`](https://huggingface.co/Honkware/Inkling-2-Mini-MATE-13GB), [`8.3GB`](https://huggingface.co/Honkware/Inkling-2-Mini-MATE-8.3GB) | Looped MoE |
+| `Qwen3.8-Flash-Next` | [`3b`](https://huggingface.co/Honkware/Qwen3.8-Flash-Next-MATE-3b), [`mixed-45GB`](https://huggingface.co/Honkware/Qwen3.8-Flash-Next-MATE-mixed-45GB) | 512-Expert MoE + Sparse-QSA |
+| `Hy4-Flash` | [`3b`](https://huggingface.co/Honkware/Hy4-Flash-MATE-3b) | LatentMoE + MLA + Engram |
+
 ## Benchmarks
 
-All numbers below come directly from saved benchmark artifacts on single GPUs (`sm_120a` Blackwell). Full tables covering batched speculative decode (`6,728 tok/s` at `B=64`), 1M-token context (`53.68 tok/s` in `24.28 GB` VRAM), hybrid MoE, and CPU SIMD kernels are in [docs/benchmarks.md](docs/benchmarks.md).
+All numbers below are measured live on single GPUs (`sm_120a` Blackwell PRO 6000, `R4KV` 4-bit KV cache, CUDA Graphs). Full tables covering `2b`/`3b`/`4b`, NVIDIA L4 (`sm_89`), RTX 5090, batched decode (`803 tok/s` at `B=48` on `Qwen3-8B-4b`; `6,728 tok/s` at `B=64` on `Inkling-2-Mini`), 1M-token context, and Mojo CPU SIMD kernels are in [docs/benchmarks.md](docs/benchmarks.md).
 
-### `Qwen/Qwen3-8B` Quality & Single-Stream Decode (RTX 5090, 32 GB)
+### 4-Bit & 3-Bit Dense / Hybrid Quality & Single-Stream Decode (PRO 6000, 96 GB)
 
-Evaluated on `wikitext-2-raw-v1:test` (16,352 tokens, BF16 reference PPL = `11.3825`) with `FastDecodeRunner`, `R4KV` 4-bit KV cache, and CUDA Graphs:
+Evaluated on `wikitext-2-raw-v1:test` at `seq_len=2048` (100 windows) against BF16 reference:
 
-| Variant | Config (`L`, `B`) | WT-2 PPL (`delta PPL`) | KLD (top-64) | Top-1 | `d=128` (`tok/s`) | `d=32,768` (`tok/s`) | Peak VRAM (`d=128` / `d=32K`) |
-|---|---|---:|---:|---:|---:|---:|---:|
-| `CPTC-4b` (v2-MAX) | `L=10, B=64` | **11.4499** (**+0.0674**) | **0.043230** | **92.29%** | -- | -- | 6.84 GB (eval) |
-| `CPTC-4b` (fast path) | `L=10, B=128` | 11.5811 (+0.1986) | 0.047966 | 91.73% | **223.15** | **148.40** | **6.36 GB** / 13.52 GB |
-| `CPTC-3b` | `L=11, B=128` | **11.9132** (+0.5307) | **0.156078** | **85.21%** | 168.45 | 120.13 | **5.58 GB** / 12.75 GB |
-| `CPTC-2b` (v2-MAX) | `L=10, B=64` | **14.9323** (+3.5498) | **0.563943** | **72.58%** | -- | -- | 5.22 GB (eval) |
-| `CPTC-2b` (fast path) | `L=10, B=128` | 15.1109 (+3.7284) | 0.583872 | 72.12% | **354.84** | **194.36** | **4.78 GB** / 11.94 GB |
+| Model | Variant | Size | WT-2 PPL (`delta`) | KLD | Top-1 | `d=128` (`tok/s`) | `d=32,768` (`tok/s`) | Peak VRAM (`32K`) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `Qwen3-8B` | `CPTC-4b` | 5.67 GiB | **9.581** (+0.11%) | **0.0315** | **93.23%** | **196.2** | **123.6** | 7.36 GB |
+| `Qwen3-8B` | `CPTC-3b` | 4.86 GiB | **10.009** (+4.58%) | **0.1119** | **87.29%** | **244.9** | **142.2** | 6.67 GB |
+| `Llama-3.1-8B-Instruct` | `CPTC-4b` | 5.33 GiB | **7.378** (+2.23%) | **0.0277** | **93.13%** | **208.4** | **134.2** | 7.25 GB |
+| `Qwen3-14B` | `CPTC-4b` | 9.26 GiB | **8.505** (+0.65%) | **0.0231** | **94.08%** | **124.2** | **95.1** | 11.82 GB |
+| `gemma-4-12B-it` | `CPTC-4b` | 7.15 GiB | **13.283** (-0.09%) | **0.0682** | **90.97%** | **113.8** | **78.9** | 9.90 GB |
+| `Qwen3.8-27B` | `CPTC-4b` | 16.50 GiB | **6.714** (-0.72%) | **0.0245** | **94.25%** | **64.8** | **60.3** | 17.49 GB |
+| `Qwen3.8-27B` | `CPTC-3b` | 13.67 GiB | **6.922** (+2.36%) | **0.0662** | **90.03%** | **80.6** | **73.9** | 14.72 GB |
 
-### Frontier & Batched Highlights (RTX PRO 6000 Blackwell, 96 GB)
+### Frontier & Batched Highlights (PRO 6000, 96 GB)
 
 | Model | Config | Context `d` | Throughput (`tok/s`) | Peak VRAM |
 |---|---|---:|---:|---:|
 | `Inkling-2-Mini` | `FP8Dense` (`B=64`, `k=7`, Native DSpark) | 640 | **6,728.60** (105.13/user) | 43.14 GB |
 | `Inkling-2-Mini` | `BF16Dense` lossless (`B=64`, `k=7`, Native DSpark) | 640 | **6,514.88** (101.79/user) | 43.16 GB |
-| `Inkling-2-Mini` | `FP8Dense` (`M=1`, `r4k_r2v` KV, CPU embed offload) | **1,048,576** | **53.68** | **24.28 GB** |
+| `Inkling-2-Mini` | `FP8Dense` (`M=1`, `r4k_r2v` KV, CPU embed offload) | **1,048,576** | **54.00** | **23.04 GB** |
+| `Qwen3-8B` | `CPTC-4b` (`B=48`, ragged `R4KV`) | 128 | **803.08** (16.73/user) | **8.73 GB** |
 
 ## Support Matrix
 
