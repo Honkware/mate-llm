@@ -33,6 +33,7 @@ from ._hf_utils import (
 from ._protocols import EngineStepBackend
 from ._sampling import (
     _IncrementalDetokenizer,
+    _collect_eos_ids,
     _is_eos,
     _logits_to_probs,
     _sample_next_token,
@@ -734,60 +735,6 @@ def _forward_step(model: Any, input_ids: torch.Tensor, kv_cache: Any) -> Any:
         if (has_var_kw or "input_ids" in param_names)
         else model(input_ids, **kwargs)
     )
-
-
-_CHAT_STOP_SPECIAL_TOKENS: tuple[str, ...] = (
-    "<|endoftext|>",
-    "<|end_of_text|>",
-    "<|im_end|>",
-    "<|im_start|>",
-    "<|eot_id|>",
-    "<|start_header_id|>",
-    "<end_of_turn>",
-    "<turn|>",
-    "<|turn>",
-    "<|turn|>",
-    "<|return|>",
-    "<|end_message|>",
-    "<|content_model_end_sampling|>",
-    "<\uff5chy_EOT\uff5c>",
-)
-
-
-def _collect_eos_ids(tokenizer: Any, model: Any = None) -> set[int] | None:
-    """Collect all EOS and chat turn-end token IDs from tokenizer, generation_config, and config."""
-    ids: set[int] = set()
-
-    def _add(val: Any) -> None:
-        if val is None:
-            return
-        if isinstance(val, (list, tuple, set)):
-            for item in val:
-                if isinstance(item, int) and not isinstance(item, bool) and item >= 0:
-                    ids.add(int(item))
-        elif isinstance(val, int) and not isinstance(val, bool) and val >= 0:
-            ids.add(int(val))
-
-    _add(getattr(tokenizer, "eos_token_id", None))
-    if model is not None:
-        gen_cfg = getattr(model, "generation_config", None)
-        if gen_cfg is not None:
-            _add(getattr(gen_cfg, "eos_token_id", None))
-        cfg = getattr(model, "config", None)
-        if cfg is not None:
-            _add(getattr(cfg, "eos_token_id", None))
-            text_cfg = getattr(cfg, "text_config", None)
-            if text_cfg is not None:
-                _add(getattr(text_cfg, "eos_token_id", None))
-
-    added_enc = getattr(tokenizer, "added_tokens_encoder", None)
-    if isinstance(added_enc, dict):
-        for tok_str in _CHAT_STOP_SPECIAL_TOKENS:
-            tid = added_enc.get(tok_str)
-            if isinstance(tid, int) and tid >= 0:
-                ids.add(int(tid))
-
-    return ids if ids else None
 
 
 def _format_chat_fallback(messages: list[dict[str, Any]]) -> str:

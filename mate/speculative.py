@@ -4373,7 +4373,9 @@ class SpeculativeDecoder:
             and getattr(self.mtp_drafter, "pre_norm_hidden", False)
             and hasattr(self.mtp_drafter, "tap_pre_norm_hidden")
         )
-        eos_id = getattr(self.tokenizer, "eos_token_id", None) if self.tokenizer is not None else None
+        from ._sampling import _collect_eos_ids
+
+        eos_id = _collect_eos_ids(self.tokenizer, getattr(self, "model", None))
         holdback = max((len(s) - 1 for s in stop_seqs), default=0)
 
         def _run_target(ids: torch.Tensor, kv: Any) -> Any:
@@ -5891,7 +5893,9 @@ class SpeculativeEngineDriver:
 
         prompt_list = [int(t) for t in ids[0].detach().cpu().tolist()]
         cur_pos = len(prompt_list)
-        eos_id = getattr(self.tokenizer, "eos_token_id", None) if self.tokenizer is not None else None
+        from ._sampling import _collect_eos_ids
+
+        eos_id = _collect_eos_ids(self.tokenizer, getattr(self, "model", None))
         is_gaad = isinstance(self.speculator, GaaDGrammarDrafter)
 
         self.speculator.reset()

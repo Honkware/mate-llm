@@ -4036,7 +4036,9 @@ class FastDecodeRunner:
 
         input_ids = self._prepare_prompt_ids(prompt_or_ids)
         prompt_tokens = int(input_ids.shape[1])
-        eos_id = getattr(self.tokenizer, "eos_token_id", None) if self.tokenizer is not None else None
+        from ._sampling import _collect_eos_ids
+
+        eos_id = _collect_eos_ids(self.tokenizer, getattr(self, "model", None))
 
         if max_new_tokens <= 0:
             self.kv_cache.reset()

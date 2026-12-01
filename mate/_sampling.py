@@ -160,6 +160,61 @@ def _is_eos(token_id: int, eos_token_id: Any) -> bool:
     return token_id == int(eos_token_id)
 
 
+_CHAT_STOP_SPECIAL_TOKENS: tuple[str, ...] = (
+    "<|endoftext|>",
+    "<|end_of_text|>",
+    "<|im_end|>",
+    "<|im_start|>",
+    "<|eot_id|>",
+    "<|start_header_id|>",
+    "<end_of_turn>",
+    "<turn|>",
+    "<|turn>",
+    "<|turn|>",
+    "<|return|>",
+    "<|end_message|>",
+    "<|content_model_end_sampling|>",
+    "<\uff5chy_EOT\uff5c>",
+)
+
+
+def _collect_eos_ids(tokenizer: Any, model: Any = None) -> set[int] | None:
+    """Collect all EOS and chat turn-end token IDs from tokenizer, generation_config, and config."""
+    ids: set[int] = set()
+
+    def _add(val: Any) -> None:
+        if val is None:
+            return
+        if isinstance(val, (list, tuple, set)):
+            for item in val:
+                if isinstance(item, int) and not isinstance(item, bool) and item >= 0:
+                    ids.add(int(item))
+        elif isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            ids.add(int(val))
+
+    if tokenizer is not None:
+        _add(getattr(tokenizer, "eos_token_id", None))
+    if model is not None:
+        gen_cfg = getattr(model, "generation_config", None)
+        if gen_cfg is not None:
+            _add(getattr(gen_cfg, "eos_token_id", None))
+        cfg = getattr(model, "config", None)
+        if cfg is not None:
+            _add(getattr(cfg, "eos_token_id", None))
+            text_cfg = getattr(cfg, "text_config", None)
+            if text_cfg is not None:
+                _add(getattr(text_cfg, "eos_token_id", None))
+
+    added_enc = getattr(tokenizer, "added_tokens_encoder", None) if tokenizer is not None else None
+    if isinstance(added_enc, dict):
+        for tok_str in _CHAT_STOP_SPECIAL_TOKENS:
+            tid = added_enc.get(tok_str)
+            if isinstance(tid, int) and tid >= 0:
+                ids.add(int(tid))
+
+    return ids if ids else None
+
+
 def _mask_padding_logits(logits: torch.Tensor, valid_vocab_size: int | None) -> torch.Tensor:
     if valid_vocab_size is None or valid_vocab_size >= logits.shape[-1]:
         return logits
