@@ -1166,3 +1166,197 @@ def test_hybrid_gdn_ab_weight_zero_copy_reuse() -> None:
     assert r2._specs[0].ab_weight.data_ptr() == r1._specs[0].ab_weight.data_ptr()
     assert r1.generate(prompt, max_new_tokens=4)["token_ids"] == ref_ids
     assert r2.generate(prompt, max_new_tokens=4)["token_ids"] == ref_ids
+
+
+def _collect_hybrid_step_logits(
+    runner: HybridFastDecodeRunner,
+    prompt: torch.Tensor,
+    n_steps: int,
+) -> tuple[list[torch.Tensor], list[int]]:
+    runner.reset()
+    logits = runner.prefill(prompt)
+    out_logits: list[torch.Tensor] = [logits.detach().float().cpu()]
+    tokens: list[int] = [int(torch.argmax(logits[0], dim=-1).item())]
+    for step in range(n_steps - 1):
+        logits = runner.decode_one(tokens[-1], int(prompt.shape[1]) + step)
+        out_logits.append(logits.detach().float().cpu())
+        tokens.append(int(torch.argmax(logits[0], dim=-1).item()))
+    return out_logits, tokens
+
+
+def test_hybrid_qwen35_double_hadamard_sibling_fusion_parity() -> None:
+    """Fused DoubleHadamardTrellisLinear GDN+Attn+MLP blocks match unfused and HF reference."""
+    from mate.double_hadamard import DoubleHadamardTrellisLinear
+    from mate.fast_decode import _FusedDoubleHadamardProjection
+
+    transformers_q35 = pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+    cfg_mod = pytest.importorskip("transformers.models.qwen3_5.configuration_qwen3_5")
+
+    torch.manual_seed(11)
+    cfg = cfg_mod.Qwen3_5TextConfig(
+        vocab_size=256,
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        layer_types=["linear_attention", "full_attention"],
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=64,
+        linear_value_head_dim=64,
+        linear_conv_kernel_dim=4,
+        partial_rotary_factor=0.25,
+    )
+    model = transformers_q35.Qwen3_5ForCausalLM(cfg).eval()
+
+    # Quantize GDN, attention, and MLP projections to 2D-FWHT with shared sibling seeds.
+    la = model.model.layers[0].linear_attn
+    la.in_proj_qkv = DoubleHadamardTrellisLinear.from_linear(
+        la.in_proj_qkv, bits=3, trellis_depth=10, seed=101, subspace_dim_in=64, subspace_dim_out=64
+    )
+    la.in_proj_z = DoubleHadamardTrellisLinear.from_linear(
+        la.in_proj_z, bits=3, trellis_depth=10, seed=101, subspace_dim_in=64, subspace_dim_out=64
+    )
+    la.out_proj = DoubleHadamardTrellisLinear.from_linear(
+        la.out_proj, bits=3, trellis_depth=10, seed=102, subspace_dim_in=64, subspace_dim_out=64
+    )
+
+    attn = model.model.layers[1].self_attn
+    attn.q_proj = DoubleHadamardTrellisLinear.from_linear(
+        attn.q_proj, bits=3, trellis_depth=10, seed=201, subspace_dim_in=64, subspace_dim_out=64
+    )
+    attn.k_proj = DoubleHadamardTrellisLinear.from_linear(
+        attn.k_proj, bits=3, trellis_depth=10, seed=201, subspace_dim_in=64, subspace_dim_out=64
+    )
+    attn.v_proj = DoubleHadamardTrellisLinear.from_linear(
+        attn.v_proj, bits=3, trellis_depth=10, seed=201, subspace_dim_in=64, subspace_dim_out=64
+    )
+    attn.o_proj = DoubleHadamardTrellisLinear.from_linear(
+        attn.o_proj, bits=3, trellis_depth=10, seed=202, subspace_dim_in=64, subspace_dim_out=64
+    )
+
+    for layer_idx, layer in enumerate(model.model.layers):
+        gu_seed = 300 + layer_idx * 10
+        layer.mlp.gate_proj = DoubleHadamardTrellisLinear.from_linear(
+            layer.mlp.gate_proj, bits=3, trellis_depth=10, seed=gu_seed, subspace_dim_in=64, subspace_dim_out=64
+        )
+        layer.mlp.up_proj = DoubleHadamardTrellisLinear.from_linear(
+            layer.mlp.up_proj, bits=3, trellis_depth=10, seed=gu_seed, subspace_dim_in=64, subspace_dim_out=64
+        )
+        layer.mlp.down_proj = DoubleHadamardTrellisLinear.from_linear(
+            layer.mlp.down_proj, bits=3, trellis_depth=10, seed=gu_seed + 1, subspace_dim_in=64, subspace_dim_out=64
+        )
+
+    runner_fused = HybridFastDecodeRunner(
+        model, max_seq_len=64, kv_mode="fp16", use_cuda_graph=False, fuse_projections=True
+    )
+    runner_unfused = HybridFastDecodeRunner(
+        model, max_seq_len=64, kv_mode="fp16", use_cuda_graph=False, fuse_projections=False
+    )
+
+    gdn_spec, attn_spec = runner_fused._specs
+    assert isinstance(gdn_spec.qkvz_fused, _FusedDoubleHadamardProjection)
+    assert gdn_spec.out_is_trellis is True
+    assert isinstance(gdn_spec.gate_up_fused, _FusedDoubleHadamardProjection)
+    assert gdn_spec.down_is_trellis is True
+    assert isinstance(attn_spec.qkv_fused, _FusedDoubleHadamardProjection)
+    assert attn_spec.o_is_trellis is True
+    assert isinstance(attn_spec.gate_up_fused, _FusedDoubleHadamardProjection)
+    assert attn_spec.down_is_trellis is True
+
+    prompt = torch.tensor([[5, 11, 23, 42, 7, 19]])
+    n_steps = 5
+    fused_logits, fused_tokens = _collect_hybrid_step_logits(runner_fused, prompt, n_steps)
+    unfused_logits, unfused_tokens = _collect_hybrid_step_logits(runner_unfused, prompt, n_steps)
+
+    max_err = max((a - b).abs().max().item() for a, b in zip(fused_logits, unfused_logits))
+    assert max_err < 1e-3, f"Qwen3.5 DoubleHadamard fused vs unfused max_abs_err={max_err:.3e}"
+    assert fused_tokens == unfused_tokens
+
+    with torch.no_grad():
+        ref_ids = model.generate(prompt, max_new_tokens=n_steps, do_sample=False)[0, prompt.shape[1] :].tolist()
+    assert fused_tokens == ref_ids
+
+
+def test_hybrid_gemma4_double_hadamard_sibling_fusion_parity() -> None:
+    """Fused DoubleHadamardTrellisLinear Gemma4 sliding (QKV) + global (k_eq_v QK) + GeGLU parity."""
+    from mate.double_hadamard import DoubleHadamardTrellisLinear
+    from mate.fast_decode import _FusedDoubleHadamardProjection
+
+    transformers_g4 = pytest.importorskip("transformers.models.gemma4_unified.modeling_gemma4_unified")
+    cfg_mod = pytest.importorskip("transformers.models.gemma4_unified.configuration_gemma4_unified")
+
+    torch.manual_seed(13)
+    cfg = cfg_mod.Gemma4UnifiedTextConfig(
+        vocab_size=256,
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        global_head_dim=128,
+        num_global_key_value_heads=1,
+        attention_k_eq_v=True,
+        sliding_window=8,
+        layer_types=["sliding_attention", "full_attention"],
+        final_logit_softcapping=30.0,
+    )
+    model = transformers_g4.Gemma4UnifiedForCausalLM(cfg).eval()
+
+    for layer_idx, layer in enumerate(model.model.layers):
+        attn = layer.self_attn
+        qkv_seed = 400 + layer_idx * 10
+        attn.q_proj = DoubleHadamardTrellisLinear.from_linear(
+            attn.q_proj, bits=3, trellis_depth=10, seed=qkv_seed, subspace_dim_in=64, subspace_dim_out=64
+        )
+        attn.k_proj = DoubleHadamardTrellisLinear.from_linear(
+            attn.k_proj, bits=3, trellis_depth=10, seed=qkv_seed, subspace_dim_in=64, subspace_dim_out=64
+        )
+        if getattr(attn, "v_proj", None) is not None:
+            attn.v_proj = DoubleHadamardTrellisLinear.from_linear(
+                attn.v_proj, bits=3, trellis_depth=10, seed=qkv_seed, subspace_dim_in=64, subspace_dim_out=64
+            )
+        attn.o_proj = DoubleHadamardTrellisLinear.from_linear(
+            attn.o_proj, bits=3, trellis_depth=10, seed=qkv_seed + 1, subspace_dim_in=64, subspace_dim_out=64
+        )
+
+        gu_seed = 500 + layer_idx * 10
+        layer.mlp.gate_proj = DoubleHadamardTrellisLinear.from_linear(
+            layer.mlp.gate_proj, bits=3, trellis_depth=10, seed=gu_seed, subspace_dim_in=64, subspace_dim_out=64
+        )
+        layer.mlp.up_proj = DoubleHadamardTrellisLinear.from_linear(
+            layer.mlp.up_proj, bits=3, trellis_depth=10, seed=gu_seed, subspace_dim_in=64, subspace_dim_out=64
+        )
+        layer.mlp.down_proj = DoubleHadamardTrellisLinear.from_linear(
+            layer.mlp.down_proj, bits=3, trellis_depth=10, seed=gu_seed + 1, subspace_dim_in=64, subspace_dim_out=64
+        )
+
+    runner_fused = HybridFastDecodeRunner(
+        model, max_seq_len=64, kv_mode="fp16", use_cuda_graph=False, fuse_projections=True
+    )
+    runner_unfused = HybridFastDecodeRunner(
+        model, max_seq_len=64, kv_mode="fp16", use_cuda_graph=False, fuse_projections=False
+    )
+
+    for sp in runner_fused._specs:
+        assert isinstance(sp.qkv_fused, _FusedDoubleHadamardProjection)
+        assert sp.o_is_trellis is True
+        assert isinstance(sp.gate_up_fused, _FusedDoubleHadamardProjection)
+        assert sp.down_is_trellis is True
+
+    prompt = torch.tensor([[5, 11, 23, 42, 7, 19, 31, 55, 61, 3]])
+    n_steps = 5
+    fused_logits, fused_tokens = _collect_hybrid_step_logits(runner_fused, prompt, n_steps)
+    unfused_logits, unfused_tokens = _collect_hybrid_step_logits(runner_unfused, prompt, n_steps)
+
+    max_err = max((a - b).abs().max().item() for a, b in zip(fused_logits, unfused_logits))
+    assert max_err < 1e-3, f"Gemma4 DoubleHadamard fused vs unfused max_abs_err={max_err:.3e}"
+    assert fused_tokens == unfused_tokens
+
+    with torch.no_grad():
+        ref_ids = model.generate(prompt, max_new_tokens=n_steps, do_sample=False)[0, prompt.shape[1] :].tolist()
+    assert fused_tokens == ref_ids
+

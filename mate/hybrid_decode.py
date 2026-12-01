@@ -95,8 +95,15 @@ from .cuda_ext._ops_sparse_kv import (
     CSA2_REUSE,
 )
 from .engram import EngramPrefetchEngine, PrefetchHandle
+from .fast_decode import (
+    _FusedDoubleHadamardProjection,
+    _TRELLIS_LIKE,
+    _try_fuse_siblings,
+)
 from .fused_proj import FusedTrellisProjection, cat_or_reuse_contiguous
 from .linear import TrellisLinear, maybe_pack_fp16_tile_scales
+
+_FusedTrellisLike = FusedTrellisProjection | _FusedDoubleHadamardProjection
 from .moe import TrellisMoEBlock
 from .offload_engine import DoorbellOffloadEngine
 from .sparse_kv import MLALatentFP4Cache, SparseR4KVCache
@@ -1050,7 +1057,7 @@ class _MoEBlockSpec:
     deterministic_psr: bool = True
     routed_experts: Sequence[nn.Module] | None = None
     input_signs_in: torch.Tensor | None = None
-    shared_gate_up_fused: FusedTrellisProjection | None = None
+    shared_gate_up_fused: _FusedTrellisLike | None = None
     shared_down_proj: nn.Module | None = None
     shared_act_fn: Any = None
     shared_uses_moe_signs: bool = False
@@ -1429,7 +1436,7 @@ def _extract_moe_spec(
         eff_offload_lid = int(layer_idx)
 
     shared_exp = getattr(mlp, "shared_expert", getattr(mlp, "shared_experts", None))
-    shared_gu_fused: FusedTrellisProjection | None = None
+    shared_gu_fused: _FusedTrellisLike | None = None
     shared_down: nn.Module | None = None
     shared_act: Any = None
     shared_uses_moe_signs = False
@@ -1440,8 +1447,8 @@ def _extract_moe_spec(
         and hasattr(shared_exp, "down_proj")
     ):
         sh_sibs = (shared_exp.gate_proj, shared_exp.up_proj)
-        if FusedTrellisProjection.can_fuse(sh_sibs, require_shared_signs=True):
-            shared_gu_fused = FusedTrellisProjection.from_trellis_linears(sh_sibs)
+        shared_gu_fused = _try_fuse_siblings(sh_sibs)
+        if shared_gu_fused is not None:
             shared_down = shared_exp.down_proj
             shared_act = getattr(shared_exp, "act_fn", F.silu)
             if (
@@ -1506,7 +1513,7 @@ class _GDNLayerSpec:
     in_proj_z: nn.Module
     in_proj_a: nn.Module
     in_proj_b: nn.Module
-    qkvz_fused: FusedTrellisProjection | None
+    qkvz_fused: _FusedTrellisLike | None
     ab_weight: torch.Tensor  # [2 * num_v_heads, hidden_size]
     ab_out_buf: torch.Tensor  # [1, 2 * num_v_heads] pre-allocated M=1 output
     conv_weight: torch.Tensor  # [conv_dim, K]
@@ -1526,7 +1533,7 @@ class _GDNLayerSpec:
     gate_proj: nn.Module | None
     up_proj: nn.Module | None
     down_proj: nn.Module | None
-    gate_up_fused: FusedTrellisProjection | None
+    gate_up_fused: _FusedTrellisLike | None
     act_fn: Any
     is_silu: bool
     down_is_trellis: bool
@@ -1593,7 +1600,7 @@ class _AttnLayerSpec:
     k_proj: nn.Module | None
     v_proj: nn.Module | None
     o_proj: nn.Module
-    qkv_fused: FusedTrellisProjection | None
+    qkv_fused: _FusedTrellisLike | None
     q_norm: nn.Module | None
     k_norm: nn.Module | None
     v_norm: nn.Module | None
@@ -1614,7 +1621,7 @@ class _AttnLayerSpec:
     gate_proj: nn.Module | None
     up_proj: nn.Module | None
     down_proj: nn.Module | None
-    gate_up_fused: FusedTrellisProjection | None
+    gate_up_fused: _FusedTrellisLike | None
     act_fn: Any
     is_silu: bool
     is_gelu_tanh: bool
@@ -2029,7 +2036,7 @@ class HybridFastDecodeRunner:
 
             moe_spec = _extract_moe_spec(layer, idx, self.device, offload_engine=offload_engine)
             mlp = getattr(layer, "mlp", None)
-            gu_fused: FusedTrellisProjection | None = None
+            gu_fused: _FusedTrellisLike | None = None
             gate_proj: nn.Module | None = None
             up_proj: nn.Module | None = None
             down_proj: nn.Module | None = None
@@ -2044,19 +2051,15 @@ class HybridFastDecodeRunner:
                 act_fn = getattr(mlp, "act_fn", F.silu)
                 is_silu = _is_silu_activation(act_fn)
                 is_gelu_tanh = _is_gelu_tanh_activation(act_fn)
-                down_is_trellis = isinstance(down_proj, TrellisLinear)
+                down_is_trellis = isinstance(down_proj, _TRELLIS_LIKE)
                 if fuse_projections and gate_proj is not None and up_proj is not None:
-                    gu_sibs = (gate_proj, up_proj)
-                    if FusedTrellisProjection.can_fuse(gu_sibs, require_shared_signs=True):
-                        gu_fused = FusedTrellisProjection.from_trellis_linears(gu_sibs)
+                    gu_fused = _try_fuse_siblings((gate_proj, up_proj))
 
             if hasattr(layer, "linear_attn"):
                 la = layer.linear_attn
-                qkvz_fused: FusedTrellisProjection | None = None
+                qkvz_fused: _FusedTrellisLike | None = None
                 if fuse_projections:
-                    sibs = (la.in_proj_qkv, la.in_proj_z)
-                    if FusedTrellisProjection.can_fuse(sibs, require_shared_signs=True):
-                        qkvz_fused = FusedTrellisProjection.from_trellis_linears(sibs)
+                    qkvz_fused = _try_fuse_siblings((la.in_proj_qkv, la.in_proj_z))
                 wa_raw = la.in_proj_a.weight
                 wb_raw = la.in_proj_b.weight
                 if (
@@ -2171,7 +2174,7 @@ class HybridFastDecodeRunner:
                         gdn_norm_weight=la.norm.weight.detach().to(device=self.device, dtype=self.dtype).contiguous(),
                         gdn_norm_eps=float(getattr(la.norm, "variance_epsilon", getattr(la.norm, "eps", 1e-6))),
                         out_proj=la.out_proj,
-                        out_is_trellis=isinstance(la.out_proj, TrellisLinear),
+                        out_is_trellis=isinstance(la.out_proj, _TRELLIS_LIKE),
                         num_k_heads=int(la.num_k_heads),
                         num_v_heads=int(la.num_v_heads),
                         head_k_dim=int(la.head_k_dim),
@@ -2228,7 +2231,7 @@ class HybridFastDecodeRunner:
                 )
                 post_attn_p = _extract_rmsnorm_params(layer.post_attention_layernorm)
                 post_ffn_p = _extract_rmsnorm_params(post_ffn) if has_gemma_norms else None
-                o_is_trellis = isinstance(attn.o_proj, TrellisLinear)
+                o_is_trellis = isinstance(attn.o_proj, _TRELLIS_LIKE)
 
                 if is_mla:
                     mla_d_c = int(getattr(attn, "d_c", getattr(attn, "kv_lora_rank", attn.c_kv_proj.out_features)))
@@ -2439,16 +2442,12 @@ class HybridFastDecodeRunner:
                         )
                     cos_c, sin_c = rope_by_key[rkey]
 
-                qkv_fused: FusedTrellisProjection | None = None
+                qkv_fused: _FusedTrellisLike | None = None
                 if fuse_projections:
                     if not k_eq_v and attn.k_proj is not None and attn.v_proj is not None:
-                        sibs = (attn.q_proj, attn.k_proj, attn.v_proj)
-                        if FusedTrellisProjection.can_fuse(sibs, require_shared_signs=True):
-                            qkv_fused = FusedTrellisProjection.from_trellis_linears(sibs)
+                        qkv_fused = _try_fuse_siblings((attn.q_proj, attn.k_proj, attn.v_proj))
                     elif k_eq_v and attn.k_proj is not None:
-                        sibs = (attn.q_proj, attn.k_proj)
-                        if FusedTrellisProjection.can_fuse(sibs, require_shared_signs=True):
-                            qkv_fused = FusedTrellisProjection.from_trellis_linears(sibs)
+                        qkv_fused = _try_fuse_siblings((attn.q_proj, attn.k_proj))
 
                 inkling_fused_in_proj: tuple[torch.Tensor, tuple[int, int, int, int, int]] | None = None
                 if (
@@ -3601,7 +3600,7 @@ class HybridFastDecodeRunner:
                 if (
                     self._use_cuda_fusions
                     and gu_f.has_contiguous_packed
-                    and isinstance(dn_p, TrellisLinear)
+                    and isinstance(dn_p, _TRELLIS_LIKE)
                     and act_fn is F.silu
                     and dn_p.uses_dp4a_i8(x_2d.dtype)
                 ):
@@ -4779,7 +4778,7 @@ class HybridFastDecodeRunner:
             and not self.gdn_state_fp8
             and spec.output_gate_type == "silu"
             and spec.out_is_trellis
-            and isinstance(spec.out_proj, TrellisLinear)
+            and isinstance(spec.out_proj, _TRELLIS_LIKE)
             and spec.head_k_dim == 128
             and spec.head_v_dim == 128
             and spec.out_proj.padded_in == spec.num_v_heads * 128
@@ -4913,7 +4912,7 @@ class HybridFastDecodeRunner:
                     spec.is_gelu_tanh
                     and spec.down_is_trellis
                     and spec.gate_up_fused.has_contiguous_packed
-                    and isinstance(spec.down_proj, TrellisLinear)
+                    and isinstance(spec.down_proj, _TRELLIS_LIKE)
                     and spec.down_proj.uses_dp4a_i8(res2.dtype)
                 ):
                     gu = spec.gate_up_fused.forward_packed_from_rotated_i8(
@@ -4992,7 +4991,7 @@ class HybridFastDecodeRunner:
                 )
             if spec.is_silu and spec.down_is_trellis and spec.gate_up_fused.has_contiguous_packed:
                 down_lin = spec.down_proj
-                assert isinstance(down_lin, TrellisLinear)
+                assert isinstance(down_lin, _TRELLIS_LIKE)
                 if use_gu_i8:
                     gu = spec.gate_up_fused.forward_packed_from_rotated_i8(
                         mlp_i8, mlp_sc, out_dtype=hidden.dtype
@@ -5546,7 +5545,7 @@ class HybridFastDecodeRunner:
                     attn_out = spec.out_proj(gdn_out.unsqueeze(1))
                 elif use_fusions and spec.output_gate_type == "silu":
                     if use_fused_ab:
-                        assert isinstance(spec.out_proj, TrellisLinear)
+                        assert isinstance(spec.out_proj, _TRELLIS_LIKE)
                         assert x_i8_ab is not None and x_sc_ab is not None
                         assert spec.ab_w_rot_i8 is not None and spec.ab_row_sc is not None
                         gdn_i8, gdn_sc = conv1d_gdn_ab_decode_step_fwht_i8(
@@ -5577,7 +5576,7 @@ class HybridFastDecodeRunner:
                             gdn_i8, gdn_sc, out_dtype=hidden.dtype
                         )
                     elif self._spec_uses_fused_conv_gdn(spec):
-                        assert isinstance(spec.out_proj, TrellisLinear)
+                        assert isinstance(spec.out_proj, _TRELLIS_LIKE)
                         assert a_t is not None and b_t is not None
                         gdn_i8, gdn_sc = cuda_ext.conv1d_gdn_decode_step_fwht_i8(
                             qkv_lin.view(1, spec.conv_dim),
@@ -5614,7 +5613,7 @@ class HybridFastDecodeRunner:
                         )
                         if (
                             spec.out_is_trellis
-                            and isinstance(spec.out_proj, TrellisLinear)
+                            and isinstance(spec.out_proj, _TRELLIS_LIKE)
                             and spec.head_k_dim == 128
                             and spec.head_v_dim == 128
                             and spec.out_proj.padded_in == spec.num_v_heads * 128
@@ -6146,7 +6145,7 @@ class HybridFastDecodeRunner:
 
                         can_fuse_o_i8 = (
                             spec.o_is_trellis
-                            and isinstance(spec.o_proj, TrellisLinear)
+                            and isinstance(spec.o_proj, _TRELLIS_LIKE)
                             and spec.o_proj.uses_dp4a_i8(hidden.dtype)
                             and spec.o_proj.padded_in == spec.num_heads * spec.head_dim
                             and spec.o_proj.subspace_dim in (64, 128)
@@ -6155,7 +6154,7 @@ class HybridFastDecodeRunner:
                         )
                         if can_fuse_o_i8:
                             o_lin = spec.o_proj
-                            assert isinstance(o_lin, TrellisLinear)
+                            assert isinstance(o_lin, _TRELLIS_LIKE)
                             use_skip_o_fwht = spec.skip_o_fwht and (attn_gate is None)
                             if self._r4_fused_has_skip_o_fwht:
                                 o_i8, o_sc = r4_cache.fused_qk_norm_rope_pack_and_attend(
@@ -6392,7 +6391,7 @@ class HybridFastDecodeRunner:
 
         if (
             use_fusions
-            and isinstance(self._lm_head, TrellisLinear)
+            and isinstance(self._lm_head, _TRELLIS_LIKE)
             and self._final_norm_params is not None
         ):
             nw, n_eps, n_off = self._final_norm_params
@@ -6429,6 +6428,7 @@ class HybridFastDecodeRunner:
                 if (
                     greedy_argmax_only
                     and self._screened_head_index is not None
+                    and isinstance(lm_lin, TrellisLinear)
                     and lm_lin.bias is None
                     and lm_lin.bits in (2, 3, 4)
                     and lm_lin.trellis_depth <= 10
@@ -6445,6 +6445,7 @@ class HybridFastDecodeRunner:
                     return None, next_tok
                 if (
                     greedy_argmax_only
+                    and isinstance(lm_lin, TrellisLinear)
                     and lm_lin.bias is None
                     and lm_lin.bits in (2, 3, 4, 5, 6)
                     and lm_lin.trellis_depth <= 10
@@ -6990,7 +6991,7 @@ class HybridFastDecodeRunner:
 
                 if (
                     use_fusions
-                    and isinstance(spec.o_proj, TrellisLinear)
+                    and isinstance(spec.o_proj, _TRELLIS_LIKE)
                     and spec.o_proj.uses_dp4a_i8(hidden.dtype)
                     and spec.o_proj.padded_in >= spec.num_heads * spec.head_dim
                     and spec.o_proj.subspace_dim in (64, 128)
@@ -7698,7 +7699,7 @@ class HybridFastDecodeRunner:
                         not use_bole
                         and use_fusions
                         and spec.out_is_trellis
-                        and isinstance(spec.out_proj, TrellisLinear)
+                        and isinstance(spec.out_proj, _TRELLIS_LIKE)
                         and spec.head_k_dim == 128
                         and spec.head_v_dim == 128
                         and spec.out_proj.padded_in == spec.num_v_heads * 128
@@ -7858,7 +7859,7 @@ class HybridFastDecodeRunner:
 
             if (
                 use_fusions
-                and isinstance(self._lm_head, TrellisLinear)
+                and isinstance(self._lm_head, _TRELLIS_LIKE)
                 and self._final_norm_params is not None
                 and self._lm_head.uses_dp4a_i8(hidden.dtype)
             ):
@@ -8796,7 +8797,7 @@ class HybridFastDecodeRunner:
 
                 if (
                     spec.out_is_trellis
-                    and isinstance(spec.out_proj, TrellisLinear)
+                    and isinstance(spec.out_proj, _TRELLIS_LIKE)
                     and spec.head_k_dim == 128
                     and spec.head_v_dim == 128
                     and spec.out_proj.padded_in == spec.num_v_heads * 128
@@ -8991,7 +8992,7 @@ class HybridFastDecodeRunner:
                     attn_out = attn_out * torch.sigmoid(attn_gate_bhsd)
 
                 if (
-                    isinstance(spec.o_proj, TrellisLinear)
+                    isinstance(spec.o_proj, _TRELLIS_LIKE)
                     and spec.o_proj.uses_dp4a_i8(hidden.dtype)
                     and spec.o_proj.padded_in >= spec.num_heads * spec.head_dim
                     and spec.o_proj.subspace_dim in (64, 128)
@@ -9016,7 +9017,7 @@ class HybridFastDecodeRunner:
 
         final_hidden_tap: torch.Tensor | None = None
         if (
-            isinstance(self._lm_head, TrellisLinear)
+            isinstance(self._lm_head, _TRELLIS_LIKE)
             and self._final_norm_params is not None
             and self._lm_head.uses_dp4a_i8(hidden.dtype)
         ):
