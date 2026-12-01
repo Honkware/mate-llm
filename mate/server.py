@@ -5472,7 +5472,12 @@ class MateEngine:
                 )
             return
 
-        if self.speculative is not None and callable(self.model):
+        use_eager_spec = (
+            self.speculative is not None
+            and callable(self.model)
+            and (self.step_backend is None or self.speculative != "auto")
+        )
+        if use_eager_spec:
             from .speculative import SpeculativeConfig, SpeculativeDecoder
 
             decoder = getattr(self, "_spec_decoder", None)
