@@ -506,6 +506,31 @@ class TrellisLinear(nn.Module):
                 x_bias=x_bias, svh=self.svh,
             )
             svh_fused = self.svh is not None
+        elif (
+            2 <= m_rows <= 8
+            and self.bits in (3, 4)
+            and (self.trellis_depth == 10 if self.bits == 3 else self.trellis_depth <= 10)
+            and self._is_poly_alu
+            and self.subspace_dim in (64, 128)
+            and os.environ.get("MATE_FORCE_T2TC", "0") != "1"
+            and getattr(
+                cuda_ext,
+                "has_trellis_gemv_v3_i8_batched_preq",
+                cuda_ext._ops_gemv.has_trellis_gemv_v3_i8_batched_preq,
+            )()
+        ):
+            batched_fn = getattr(
+                cuda_ext,
+                "trellis_gemv_v3_i8_batched_preq",
+                cuda_ext._ops_gemv.trellis_gemv_v3_i8_batched_preq,
+            )
+            y = batched_fn(
+                x2d, x_scales.reshape(m_rows, -1), self.packed, self.tile_scales, self.lut_f32,
+                self.out_features, self.padded_in, self.bits, self.trellis_depth,
+                self.a0, self.a1, self.subspace_dim, out_dtype=out_dtype,
+                x_bias=x_bias, svh=self.svh,
+            )
+            svh_fused = self.svh is not None
         else:
             from ._trellis_dispatch import _DETERMINISTIC_GEMM, _USE_NVFP4_SM120A
 

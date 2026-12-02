@@ -1177,6 +1177,61 @@ def trellis_gemv_v3_i8_preq(
     return y_2d.reshape(*orig_shape[:-1], out_features)
 
 
+def has_trellis_gemv_v3_i8_batched_preq() -> bool:
+    """Return True if the compiled CUDA extension exports batched M=2..8 DP4A INT8 GEMV."""
+    try:
+        ext = get_cuda_ext()
+        return hasattr(ext, "mate_cuda_trellis_gemv_v3_i8_batched_preq") or hasattr(
+            ext, "mate_cuda_trellis_gemv_v3_i8_preq"
+        )
+    except Exception:
+        return False
+
+
+def trellis_gemv_v3_i8_batched_preq(
+    x_i8: torch.Tensor,
+    x_scales: torch.Tensor,
+    packed: torch.Tensor,
+    tile_scales: torch.Tensor,
+    lut_f32: torch.Tensor,
+    out_features: int,
+    padded_in: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    subspace_dim: int = 128,
+    out_dtype: torch.dtype | None = None,
+    residual: torch.Tensor | None = None,
+    x_bias: torch.Tensor | None = None,
+    svh: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Batched M=2..8 DP4A INT8 ALU trellis GEMV from pre-quantized (x_i8, x_scales)."""
+    ext = get_cuda_ext()
+    orig_shape = x_i8.shape
+    x_2d = x_i8.reshape(-1, int(padded_in))
+    m_rows = int(x_2d.shape[0])
+    sc_2d = x_scales.reshape(m_rows, -1)
+    res_2d = None
+    if residual is not None:
+        res_2d = residual if residual.ndim == 2 else residual.reshape(m_rows, int(out_features))
+    xb_2d = None
+    if x_bias is not None:
+        xb_2d = x_bias.reshape(m_rows, -1)
+    code = dtype_to_code(torch.float32 if out_dtype is None else out_dtype)
+    fn = getattr(
+        ext, "mate_cuda_trellis_gemv_v3_i8_batched_preq", ext.mate_cuda_trellis_gemv_v3_i8_preq
+    )
+    y_2d = fn(
+        x_2d, sc_2d, packed, tile_scales, lut_f32,
+        int(out_features), int(padded_in), int(bits), int(trellis_depth),
+        int(a0), int(a1), int(subspace_dim), int(code), res_2d, xb_2d, svh,
+    )
+    if len(orig_shape) <= 2:
+        return y_2d
+    return y_2d.reshape(*orig_shape[:-1], int(out_features))
+
+
 def has_trellis_gemv_v3_i8_argmax_preq() -> bool:
     """Return True if the compiled CUDA extension exports fused greedy argmax GEMV."""
     try:
@@ -2717,6 +2772,7 @@ mate_cuda_swiglu_packed_fwht = swiglu_packed_fwht
 mate_cuda_swiglu_packed_fwht_i8 = swiglu_packed_fwht_i8
 mate_cuda_geglu_packed_fwht_i8 = geglu_packed_fwht_i8
 mate_cuda_trellis_gemv_v3_i8_preq = trellis_gemv_v3_i8_preq
+mate_cuda_trellis_gemv_v3_i8_batched_preq = trellis_gemv_v3_i8_batched_preq
 mate_cuda_trellis_gemv_v3_i8_argmax_preq = trellis_gemv_v3_i8_argmax_preq
 mate_cuda_rmsnorm_fwht = rmsnorm_fwht
 mate_cuda_cptc_encode_tiles = cptc_encode_tiles

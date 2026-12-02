@@ -1781,6 +1781,7 @@ class NativeMTPDrafter:
         mtp_state_dict: Mapping[str, torch.Tensor] | None = None,
         embed_tokens: nn.Module | torch.Tensor | Callable[[torch.Tensor], torch.Tensor] | None = None,
         lm_head: nn.Module | torch.Tensor | Callable[[torch.Tensor], torch.Tensor] | None = None,
+        screened_lm_head: Any = None,
         fr_spec_head: FRSpecVocabHead | None = None,
         qwen35_norm: bool = False,
         valid_vocab_size: int | None = None,
@@ -1826,9 +1827,12 @@ class NativeMTPDrafter:
             raise ValueError("could not resolve embed_tokens from model; pass embed_tokens explicitly")
 
         self.fr_spec_head = fr_spec_head
+        self.screened_lm_head = screened_lm_head
         self.lm_head = lm_head if lm_head is not None else _detect_lm_head(model)
-        if self.fr_spec_head is None and self.lm_head is None:
-            raise ValueError("could not resolve lm_head from model; pass lm_head or fr_spec_head")
+        if self.fr_spec_head is None and self.lm_head is None and self.screened_lm_head is None:
+            raise ValueError(
+                "could not resolve lm_head from model; pass lm_head, screened_lm_head, or fr_spec_head"
+            )
 
         self.qwen35_norm = bool(qwen35_norm)
         self.valid_vocab_size = valid_vocab_size
@@ -1841,10 +1845,16 @@ class NativeMTPDrafter:
         # Optional 1-step CUDA-graph capture state.
         self._step_graph: Any = None
         self._cuda_graph_failed: bool = False
+        self._cg_embed_in_graph: bool = False
+        self._cg_tok_in: torch.Tensor | None = None
         self._cg_emb_in: torch.Tensor | None = None
         self._cg_hidden_in: torch.Tensor | None = None
         self._cg_pos_in: torch.Tensor | None = None
         self._cg_k_pos: torch.Tensor | None = None
+        self._cg_one: torch.Tensor | None = None
+        self._cg_draft_out: torch.Tensor | None = None
+        self._cg_out_logit: torch.Tensor | None = None
+        self._cg_surv_count: torch.Tensor | None = None
         self._cg_next_hidden_out: torch.Tensor | None = None
         self._cg_head_hidden_out: torch.Tensor | None = None
         self._cg_dtype: torch.dtype | None = None
@@ -1857,16 +1867,28 @@ class NativeMTPDrafter:
             self.full_vocab_size = int(self.lm_head.shape[0])
         elif self.lm_head is not None and isinstance(getattr(self.lm_head, "weight", None), torch.Tensor):
             self.full_vocab_size = int(self.lm_head.weight.shape[0])
+        elif self.screened_lm_head is not None and getattr(self.screened_lm_head, "vocab_size", None) is not None:
+            self.full_vocab_size = int(self.screened_lm_head.vocab_size)
+        elif self.screened_lm_head is not None and isinstance(
+            getattr(self.screened_lm_head, "weight", None), torch.Tensor
+        ):
+            self.full_vocab_size = int(self.screened_lm_head.weight.shape[0])
         else:
             self.full_vocab_size = valid_vocab_size or 0
 
     def _invalidate_cuda_graph(self) -> None:
         self._step_graph = None
         self._cuda_graph_failed = False
+        self._cg_embed_in_graph = False
+        self._cg_tok_in = None
         self._cg_emb_in = None
         self._cg_hidden_in = None
         self._cg_pos_in = None
         self._cg_k_pos = None
+        self._cg_one = None
+        self._cg_draft_out = None
+        self._cg_out_logit = None
+        self._cg_surv_count = None
         self._cg_next_hidden_out = None
         self._cg_head_hidden_out = None
         self._cg_dtype = None
@@ -1969,6 +1991,7 @@ class NativeMTPDrafter:
         cls,
         model: Any,
         *,
+        screened_lm_head: Any = None,
         fr_spec_head: FRSpecVocabHead | None = None,
         qwen35_norm: bool | None = None,
         valid_vocab_size: int | None = None,
@@ -1986,6 +2009,7 @@ class NativeMTPDrafter:
         eps = rms_eps if rms_eps is not None else float(fields.get("rms_eps", 1e-6))
         return cls(
             model=model,
+            screened_lm_head=screened_lm_head,
             fr_spec_head=fr_spec_head,
             qwen35_norm=bool(qwen35_norm),
             valid_vocab_size=valid_vocab_size,
@@ -2005,6 +2029,7 @@ class NativeMTPDrafter:
         dtype: torch.dtype = torch.bfloat16,
         embed_tokens: nn.Module | torch.Tensor | Callable[[torch.Tensor], torch.Tensor] | None = None,
         lm_head: nn.Module | torch.Tensor | Callable[[torch.Tensor], torch.Tensor] | None = None,
+        screened_lm_head: Any = None,
         fr_spec_head: FRSpecVocabHead | None = None,
         quantize_4bit: bool = False,
         max_seq_len: int = 2048,
@@ -2057,6 +2082,7 @@ class NativeMTPDrafter:
             mtp_state_dict=cast_sd,
             embed_tokens=embed_tokens,
             lm_head=lm_head,
+            screened_lm_head=screened_lm_head,
             fr_spec_head=fr_spec_head,
             qwen35_norm=bool(fields.get("qwen35_norm", False)),
             valid_vocab_size=eff_valid_vocab,
@@ -2169,6 +2195,89 @@ class NativeMTPDrafter:
                     )
                     self._apply_decoder(proj_out, decoder)
 
+    def _embed_is_on_device(self, device: torch.device) -> bool:
+        if isinstance(self.embed_tokens, torch.Tensor):
+            return self.embed_tokens.device == device
+        if isinstance(self.embed_tokens, nn.Module):
+            return _infer_model_device(self.embed_tokens) == device
+        return False
+
+    def _embed_ids_on_device(self, token_ids: torch.Tensor, target_dtype: torch.dtype) -> torch.Tensor:
+        if isinstance(self.embed_tokens, torch.Tensor):
+            out = F.embedding(token_ids, self.embed_tokens)
+        else:
+            out = self.embed_tokens(token_ids)
+        return out if out.dtype == target_dtype else out.to(dtype=target_dtype)
+
+    def _can_use_screened_lm_head(self) -> bool:
+        if self.fr_spec_head is not None or self.screened_lm_head is None:
+            return False
+        if not callable(getattr(self.screened_lm_head, "forward_argmax", None)):
+            return False
+        if self.valid_vocab_size is not None and self.valid_vocab_size > 0:
+            sv = getattr(self.screened_lm_head, "vocab_size", None)
+            if sv is None:
+                w = getattr(self.screened_lm_head, "weight", None)
+                if isinstance(w, torch.Tensor) and w.ndim >= 1:
+                    sv = int(w.shape[0])
+            if sv is not None and int(sv) > int(self.valid_vocab_size):
+                return False
+        return True
+
+    def _screened_argmax_into(
+        self,
+        head_hidden_2d: torch.Tensor,
+        out_tok_1d: torch.Tensor,
+    ) -> torch.Tensor:
+        assert self.screened_lm_head is not None
+        argmax_fn = self.screened_lm_head.forward_argmax
+        h_in = head_hidden_2d
+        if isinstance(self.screened_lm_head, nn.Module):
+            head_dev = _infer_model_device(self.screened_lm_head)
+            if h_in.device != head_dev:
+                h_in = h_in.to(device=head_dev)
+        use_out = h_in.device == out_tok_1d.device
+        try:
+            if (
+                use_out
+                and self._cg_out_logit is not None
+                and self._cg_surv_count is not None
+                and self._cg_out_logit.device == out_tok_1d.device
+            ):
+                res = argmax_fn(
+                    h_in,
+                    out_tok=out_tok_1d,
+                    out_logit=self._cg_out_logit,
+                    survivor_count_out=self._cg_surv_count,
+                )
+            elif use_out:
+                res = argmax_fn(h_in, out_tok=out_tok_1d)
+            else:
+                res = argmax_fn(h_in)
+        except TypeError:
+            res = argmax_fn(h_in)
+        tok = res[0] if isinstance(res, tuple) else res
+        if not isinstance(tok, torch.Tensor):
+            out_tok_1d.fill_(int(tok))
+            return out_tok_1d
+        tok_1d = tok.reshape(1)
+        if tok_1d.data_ptr() != out_tok_1d.data_ptr() or tok_1d.device != out_tok_1d.device:
+            out_tok_1d.copy_(tok_1d.to(device=out_tok_1d.device, dtype=out_tok_1d.dtype))
+        return out_tok_1d
+
+    def _screened_argmax_token(self, vec_h: torch.Tensor) -> int:
+        assert self.screened_lm_head is not None
+        h_2d = vec_h.reshape(1, -1)
+        if isinstance(self.screened_lm_head, nn.Module):
+            head_dev = _infer_model_device(self.screened_lm_head)
+            if h_2d.device != head_dev:
+                h_2d = h_2d.to(device=head_dev)
+        res = self.screened_lm_head.forward_argmax(h_2d)
+        tok = res[0] if isinstance(res, tuple) else res
+        if isinstance(tok, torch.Tensor):
+            return int(tok.reshape(-1)[0].item())
+        return int(tok)
+
     def _run_layer_static_step(
         self,
         layer: _StateDictMTPLayer,
@@ -2191,10 +2300,22 @@ class NativeMTPDrafter:
         head_hidden = self._apply_norm(next_hidden, layer.norm) if layer.norm is not None else next_hidden
         return next_hidden, head_hidden
 
+    def _run_layer_static_step_tok(
+        self,
+        layer: _StateDictMTPLayer,
+        tok_buf: torch.Tensor,
+        h_in: torch.Tensor,
+        pos_buf: torch.Tensor,
+        k_pos_buf: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        emb = self._embed_ids_on_device(tok_buf, h_in.dtype)
+        return self._run_layer_static_step(layer, emb, h_in, pos_buf, k_pos_buf)
+
     def _capture_step_graph(
         self,
-        emb_sample: torch.Tensor,
+        tok_sample: int,
         h_sample: torch.Tensor,
+        emb_sample: torch.Tensor | None = None,
     ) -> bool:
         """Capture a 1-step CUDA graph for single-layer _StateDictMTPLayer decode."""
         if not self.use_cuda_graph or self._cuda_graph_failed:
@@ -2240,25 +2361,56 @@ class NativeMTPDrafter:
                     attn.kv_ring._v_buf[:, :, scratch_slot : scratch_slot + 1, :].clone(),
                 )
 
-            emb_buf = torch.empty_like(emb_sample)
+            tok_buf = torch.full((1, 1), int(tok_sample), dtype=torch.long, device=device)
+            embed_in_graph = self._embed_is_on_device(device)
+            if (
+                not embed_in_graph
+                and callable(self.embed_tokens)
+                and not isinstance(self.embed_tokens, (torch.Tensor, nn.Module))
+            ):
+                try:
+                    probe = self.embed_tokens(tok_buf)
+                    if isinstance(probe, torch.Tensor) and probe.device == device:
+                        embed_in_graph = True
+                except Exception:
+                    embed_in_graph = False
+
             h_buf = torch.empty_like(h_sample)
-            emb_buf.copy_(emb_sample)
             h_buf.copy_(h_sample)
             pos_val = attn.kv_ring.seq_len if attn is not None else 0
             pos_buf = torch.tensor([pos_val], dtype=torch.long, device=device)
             k_pos_buf = torch.arange(max_seq, dtype=torch.long, device=device)
+            one_buf = torch.ones((1,), dtype=torch.long, device=device)
+            draft_out_buf = torch.empty((16,), dtype=torch.long, device=device)
+            out_logit_buf = torch.empty((1,), dtype=torch.float32, device=device)
+            surv_count_buf = torch.empty((1,), dtype=torch.int32, device=device)
+
+            emb_buf: torch.Tensor | None = None
+            if not embed_in_graph:
+                if emb_sample is None:
+                    emb_sample = self._embed(tok_sample, device=device).to(dtype=h_sample.dtype)
+                emb_buf = torch.empty_like(emb_sample)
+                emb_buf.copy_(emb_sample)
 
             # Warmup on side stream before CUDA graph capture.
             s = torch.cuda.Stream(device=device)
             s.wait_stream(torch.cuda.current_stream(device=device))
             with torch.cuda.stream(s):
                 for _ in range(3):
-                    nh, hh = self._run_layer_static_step(layer, emb_buf, h_buf, pos_buf, k_pos_buf)
+                    if embed_in_graph:
+                        nh, hh = self._run_layer_static_step_tok(layer, tok_buf, h_buf, pos_buf, k_pos_buf)
+                    else:
+                        assert emb_buf is not None
+                        nh, hh = self._run_layer_static_step(layer, emb_buf, h_buf, pos_buf, k_pos_buf)
             torch.cuda.current_stream(device=device).wait_stream(s)
 
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                nh_out, hh_out = self._run_layer_static_step(layer, emb_buf, h_buf, pos_buf, k_pos_buf)
+                if embed_in_graph:
+                    nh_out, hh_out = self._run_layer_static_step_tok(layer, tok_buf, h_buf, pos_buf, k_pos_buf)
+                else:
+                    assert emb_buf is not None
+                    nh_out, hh_out = self._run_layer_static_step(layer, emb_buf, h_buf, pos_buf, k_pos_buf)
 
             # Restore KV slot touched during warmup/capture so live state is untouched.
             if attn is not None and kv_backup is not None:
@@ -2268,10 +2420,16 @@ class NativeMTPDrafter:
                 attn.kv_ring._v_buf[:, :, slot : slot + 1, :].copy_(v_saved)
 
             self._step_graph = graph
+            self._cg_embed_in_graph = embed_in_graph
+            self._cg_tok_in = tok_buf
             self._cg_emb_in = emb_buf
             self._cg_hidden_in = h_buf
             self._cg_pos_in = pos_buf
             self._cg_k_pos = k_pos_buf
+            self._cg_one = one_buf
+            self._cg_draft_out = draft_out_buf
+            self._cg_out_logit = out_logit_buf
+            self._cg_surv_count = surv_count_buf
             self._cg_next_hidden_out = nh_out
             self._cg_head_hidden_out = hh_out
             self._cg_dtype = h_sample.dtype
@@ -2299,8 +2457,6 @@ class NativeMTPDrafter:
         elif h_in.ndim == 3 and h_in.shape[1] > 1:
             h_in = h_in[:, -1:, :]
 
-        emb = self._embed(token_id, device=layer_dev).to(dtype=h_in.dtype)
-
         # Fast 1-step CUDA-graph replay for single-layer _StateDictMTPLayer on CUDA.
         if (
             self.use_cuda_graph
@@ -2317,18 +2473,27 @@ class NativeMTPDrafter:
             ):
                 if self._step_graph is not None:
                     self._invalidate_cuda_graph()
-                self._capture_step_graph(emb, h_in)
+                self._capture_step_graph(token_id, h_in)
             if (
                 self._step_graph is not None
-                and self._cg_emb_in is not None
                 and self._cg_hidden_in is not None
                 and self._cg_pos_in is not None
                 and self._cg_next_hidden_out is not None
                 and self._cg_head_hidden_out is not None
+                and (
+                    (self._cg_embed_in_graph and self._cg_tok_in is not None)
+                    or (not self._cg_embed_in_graph and self._cg_emb_in is not None)
+                )
             ):
                 attn = layer.self_attn
                 cur_pos = attn.kv_ring.seq_len if attn is not None else 0
-                self._cg_emb_in.copy_(emb)
+                if self._cg_embed_in_graph:
+                    assert self._cg_tok_in is not None
+                    self._cg_tok_in.fill_(int(token_id))
+                else:
+                    assert self._cg_emb_in is not None
+                    emb_step = self._embed(token_id, device=layer_dev).to(dtype=h_in.dtype)
+                    self._cg_emb_in.copy_(emb_step)
                 self._cg_hidden_in.copy_(h_in)
                 self._cg_pos_in.fill_(cur_pos)
                 self._step_graph.replay()
@@ -2337,6 +2502,8 @@ class NativeMTPDrafter:
                     if attn.kv_ring._total_len - attn.kv_ring._start_pos > attn.kv_ring.window_size:
                         attn.kv_ring._start_pos = attn.kv_ring._total_len - attn.kv_ring.window_size
                 return self._cg_next_hidden_out.clone(), self._cg_head_hidden_out.clone()
+
+        emb = self._embed(token_id, device=layer_dev).to(dtype=h_in.dtype)
 
         enorm = _find_attr(layer, ("enorm", "pre_fc_norm_embedding", "embed_norm", "input_embed_norm"))
         hnorm = _find_attr(layer, ("hnorm", "pre_fc_norm_hidden", "hidden_norm", "input_hidden_norm"))
@@ -2376,18 +2543,135 @@ class NativeMTPDrafter:
         return next_hidden, next_hidden
 
     def _project_full_logits(self, head_hidden: torch.Tensor) -> torch.Tensor:
-        assert self.lm_head is not None
-        if isinstance(self.lm_head, torch.Tensor):
-            w = self.lm_head.to(device=head_hidden.device)
+        head = self.lm_head if self.lm_head is not None else self.screened_lm_head
+        assert head is not None
+        if isinstance(head, torch.Tensor):
+            w = head.to(device=head_hidden.device)
             logits = F.linear(head_hidden.to(dtype=w.dtype), w)
-        elif isinstance(self.lm_head, nn.Module):
-            head_dev = _infer_model_device(self.lm_head)
-            w = getattr(self.lm_head, "weight", None)
+        elif isinstance(head, nn.Module):
+            head_dev = _infer_model_device(head)
+            w = getattr(head, "weight", None)
             inp = head_hidden.to(device=head_dev, dtype=w.dtype if isinstance(w, torch.Tensor) else head_hidden.dtype)
-            logits = self.lm_head(inp)
+            logits = head(inp)
         else:
-            logits = self.lm_head(head_hidden)
+            logits = head(head_hidden)
         return _mask_padding_logits(logits, self.valid_vocab_size)
+
+    def _run_greedy_graph_loop(
+        self,
+        layer: _StateDictMTPLayer,
+        last_token_id: int,
+        h_in: torch.Tensor,
+        k: int,
+    ) -> tuple[list[int], list[_DraftDistribution]]:
+        """Execute k chained greedy steps on static buffers with a single D2H sync."""
+        assert self._step_graph is not None
+        assert self._cg_tok_in is not None
+        assert self._cg_hidden_in is not None
+        assert self._cg_pos_in is not None
+        assert self._cg_one is not None
+        assert self._cg_next_hidden_out is not None
+        assert self._cg_head_hidden_out is not None
+
+        device = self._cg_tok_in.device
+        if (
+            self._cg_draft_out is None
+            or self._cg_draft_out.shape[0] < k
+            or self._cg_draft_out.device != device
+        ):
+            self._cg_draft_out = torch.empty((max(16, k),), dtype=torch.long, device=device)
+
+        attn = layer.self_attn
+        cur_pos = attn.kv_ring.seq_len if attn is not None else 0
+
+        # Write initial token, hidden state, and position ONCE before the k-step loop.
+        self._cg_tok_in.fill_(int(last_token_id))
+        self._cg_hidden_in.copy_(h_in)
+        self._cg_pos_in.fill_(cur_pos)
+
+        tok_1d = self._cg_tok_in.view(1)
+        head_h_2d = self._cg_head_hidden_out.view(1, -1)
+        use_screened = self._can_use_screened_lm_head()
+
+        for step in range(k):
+            self._step_graph.replay()
+            if use_screened:
+                self._screened_argmax_into(head_h_2d, tok_1d)
+            else:
+                logits = self._project_full_logits(head_h_2d)
+                logits_f32 = logits.reshape(1, -1).to(torch.float32)
+                if logits_f32.device == tok_1d.device:
+                    torch.argmax(logits_f32, dim=-1, out=tok_1d)
+                else:
+                    tok_1d.copy_(torch.argmax(logits_f32, dim=-1))
+            self._cg_draft_out[step : step + 1].copy_(tok_1d)
+            if step + 1 < k:
+                self._cg_hidden_in.copy_(self._cg_next_hidden_out)
+                self._cg_pos_in.add_(self._cg_one)
+
+        if attn is not None:
+            attn.kv_ring._total_len += k
+            if attn.kv_ring._total_len - attn.kv_ring._start_pos > attn.kv_ring.window_size:
+                attn.kv_ring._start_pos = attn.kv_ring._total_len - attn.kv_ring.window_size
+
+        # Single D2H transfer for all k drafted tokens.
+        draft_tokens = [int(t) for t in self._cg_draft_out[:k].tolist()]
+        draft_dists = [
+            _DraftDistribution(token_id=t, prob_of_token=1.0, is_point_mass=True)
+            for t in draft_tokens
+        ]
+        return draft_tokens, draft_dists
+
+    def _propose_greedy_gpu(
+        self,
+        last_token_id: int,
+        last_hidden: torch.Tensor,
+        k: int,
+    ) -> tuple[list[int], list[_DraftDistribution]] | None:
+        """Zero-sync GPU-resident greedy k-step draft loop for single-layer _StateDictMTPLayer."""
+        if k <= 0 or not self.use_cuda_graph or self._cuda_graph_failed:
+            return None
+        if self.fr_spec_head is not None or len(self.mtp_layers) != 1:
+            return None
+        layer = self.mtp_layers[0]
+        if not isinstance(layer, _StateDictMTPLayer):
+            return None
+        layer_dev = _infer_model_device(layer)
+        if layer_dev.type != "cuda":
+            return None
+
+        h_in = last_hidden.detach().to(device=layer_dev)
+        if h_in.ndim == 1:
+            h_in = h_in.view(1, 1, -1)
+        elif h_in.ndim == 2:
+            h_in = h_in[-1:].unsqueeze(0)
+        elif h_in.ndim == 3 and h_in.shape[1] > 1:
+            h_in = h_in[:, -1:, :]
+        if h_in.shape[0] != 1:
+            return None
+
+        if (
+            self._step_graph is None
+            or self._cg_dtype != h_in.dtype
+            or self._cg_device != layer_dev
+        ):
+            if self._step_graph is not None:
+                self._invalidate_cuda_graph()
+            self._capture_step_graph(last_token_id, h_in)
+
+        if (
+            self._step_graph is None
+            or not self._cg_embed_in_graph
+            or self._cg_tok_in is None
+            or self._cg_hidden_in is None
+            or self._cg_pos_in is None
+            or self._cg_one is None
+            or self._cg_next_hidden_out is None
+            or self._cg_head_hidden_out is None
+        ):
+            return None
+
+        return self._run_greedy_graph_loop(layer, int(last_token_id), h_in, k)
 
     def propose_with_dists(
         self,
@@ -2410,6 +2694,12 @@ class NativeMTPDrafter:
         gate_active = adaptive_gate is not None and adaptive_gate.enabled
 
         with torch.no_grad():
+            if temperature <= 0.0 and not gate_active:
+                fast_out = self._propose_greedy_gpu(cur_tok, cur_hidden, k)
+                if fast_out is not None:
+                    return fast_out
+
+            use_screened_greedy = temperature <= 0.0 and not gate_active and self._can_use_screened_lm_head()
             for step in range(k):
                 next_hidden, head_hidden = self.step_hidden(cur_tok, cur_hidden, step_idx=step)
                 vec_h = head_hidden[0, -1, :]
@@ -2438,6 +2728,9 @@ class NativeMTPDrafter:
                             top_token_ids=top_ids,
                             fr_spec_head=self.fr_spec_head,
                         )
+                elif use_screened_greedy:
+                    next_tok = self._screened_argmax_token(vec_h)
+                    dist = _DraftDistribution(token_id=next_tok, prob_of_token=1.0, is_point_mass=True)
                 else:
                     logits = self._project_full_logits(vec_h)
                     if temperature <= 0.0:

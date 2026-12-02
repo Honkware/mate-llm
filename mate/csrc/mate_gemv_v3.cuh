@@ -4825,6 +4825,530 @@ trellis_gemv_v3_i8_b3_alu_kernel(
     v3_pdl_trigger_launch_completion();
 }
 
+// Batched M=2..8 pure-ALU IH4-DP4A helpers and kernels (3-bit and 4-bit):
+// Loads each packed trellis weight tile from HBM once, decodes 8-element uint8 weight
+// vectors once via the exact IH4 ALU identity, and executes M_BATCH dp4a instructions
+// across x_i8[r * padded_in + ...] (r = 0..M_BATCH-1, clamped to m_rows - 1).
+template <int L_DEPTH>
+__device__ __forceinline__ void v3_b4_alu_decode8(
+    uint32_t prev_w,
+    uint32_t cur_w,
+    uint32_t ih4_mult,
+    uint32_t b_off,
+    uint32_t shift_q6,
+    uint32_t shift_q7,
+    uint32_t depth_bits,
+    uint32_t& w_lo,
+    uint32_t& w_hi) {
+    const uint32_t win = v3_funnelshift_r(prev_w, cur_w, b_off);
+    const uint32_t r0 = v3_dp4a_u8u8(v3_bfe_state<0, L_DEPTH>(win, depth_bits) * ih4_mult, 0x40404040u, 128u);
+    const uint32_t r1 = v3_dp4a_u8u8(v3_bfe_state<4, L_DEPTH>(win, depth_bits) * ih4_mult, 0x40404040u, 128u);
+    const uint32_t r2 = v3_dp4a_u8u8(v3_bfe_state<8, L_DEPTH>(win, depth_bits) * ih4_mult, 0x40404040u, 128u);
+    const uint32_t r3 = v3_dp4a_u8u8(v3_bfe_state<12, L_DEPTH>(win, depth_bits) * ih4_mult, 0x40404040u, 128u);
+    const uint32_t p01 = __byte_perm(r0, r1, 0x3251u);
+    const uint32_t p23 = __byte_perm(r2, r3, 0x3251u);
+    w_lo = v3_pack_u16_in_u32_pair(p01, p23);
+
+    const uint32_t r4 = v3_dp4a_u8u8(v3_bfe_state<16, L_DEPTH>(win, depth_bits) * ih4_mult, 0x40404040u, 128u);
+    const uint32_t r5 = v3_dp4a_u8u8(v3_bfe_state<20, L_DEPTH>(win, depth_bits) * ih4_mult, 0x40404040u, 128u);
+    uint32_t q6;
+    if constexpr (L_DEPTH > 0) {
+        q6 = v3_bfe_u32_c<24 - (L_DEPTH - 4), L_DEPTH>(cur_w);
+    } else {
+        q6 = v3_bfe_u32_var(cur_w, shift_q6, depth_bits);
+    }
+    const uint32_t r6 = v3_dp4a_u8u8(q6 * ih4_mult, 0x40404040u, 128u);
+    const uint32_t r7 = v3_dp4a_u8u8((cur_w >> shift_q7) * ih4_mult, 0x40404040u, 128u);
+    const uint32_t p45 = __byte_perm(r4, r5, 0x3251u);
+    const uint32_t p67 = __byte_perm(r6, r7, 0x3251u);
+    w_hi = v3_pack_u16_in_u32_pair(p45, p67);
+}
+
+__device__ __forceinline__ void v3_b3_alu_decode8_win(
+    uint32_t win,
+    uint32_t ih4_mult,
+    uint32_t& w_lo,
+    uint32_t& w_hi) {
+    const uint32_t r0 = v3_dp4a_u8u8(v3_bfe_u32_c<0, 10>(win) * ih4_mult, 0x40404040u, 128u);
+    const uint32_t r1 = v3_dp4a_u8u8(v3_bfe_u32_c<3, 10>(win) * ih4_mult, 0x40404040u, 128u);
+    const uint32_t r2 = v3_dp4a_u8u8(v3_bfe_u32_c<6, 10>(win) * ih4_mult, 0x40404040u, 128u);
+    const uint32_t r3 = v3_dp4a_u8u8(v3_bfe_u32_c<9, 10>(win) * ih4_mult, 0x40404040u, 128u);
+    const uint32_t p01 = __byte_perm(r0, r1, 0x3251u);
+    const uint32_t p23 = __byte_perm(r2, r3, 0x3251u);
+    w_lo = v3_pack_u16_in_u32_pair(p01, p23);
+
+    const uint32_t r4 = v3_dp4a_u8u8(v3_bfe_u32_c<12, 10>(win) * ih4_mult, 0x40404040u, 128u);
+    const uint32_t r5 = v3_dp4a_u8u8(v3_bfe_u32_c<15, 10>(win) * ih4_mult, 0x40404040u, 128u);
+    const uint32_t r6 = v3_dp4a_u8u8(v3_bfe_u32_c<18, 10>(win) * ih4_mult, 0x40404040u, 128u);
+    const uint32_t r7 = v3_dp4a_u8u8(v3_bfe_u32_c<21, 10>(win) * ih4_mult, 0x40404040u, 128u);
+    const uint32_t p45 = __byte_perm(r4, r5, 0x3251u);
+    const uint32_t p67 = __byte_perm(r6, r7, 0x3251u);
+    w_hi = v3_pack_u16_in_u32_pair(p45, p67);
+}
+
+template <int L_DEPTH, bool SCALES_FP16, int M_BATCH, int SUBSPACE_DIM = 128>
+__device__ __forceinline__ void v3_b4_alu_batched_step(
+    uint4 c0,
+    uint32_t prev0,
+    const uint4* xm_u4,
+    int64_t x_row_u4,
+    const float* xsc_ptr,
+    int n_groups,
+    const void* __restrict__ tile_scales,
+    int64_t sc0,
+    int tile_id,
+    int m_rows,
+    uint32_t ih4_mult,
+    uint32_t b_off,
+    uint32_t shift_q6,
+    uint32_t shift_q7,
+    uint32_t depth_bits,
+    float w_scale_mul,
+    float (&acc)[M_BATCH],
+    const int32_t* x_bias_ptr,
+    int64_t x_bias_row_stride,
+    int local_lane) {
+    uint32_t w0_lo, w0_hi, w1_lo, w1_hi;
+    v3_b4_alu_decode8<L_DEPTH>(
+        prev0, c0.x, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, w0_lo, w0_hi);
+    v3_b4_alu_decode8<L_DEPTH>(
+        c0.x, c0.y, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, w1_lo, w1_hi);
+
+    int32_t ia[M_BATCH];
+    int32_t x_sum[M_BATCH];
+    #pragma unroll
+    for (int r = 0; r < M_BATCH; ++r) {
+        const int rm = (r < m_rows) ? r : (m_rows - 1);
+        const uint4 xa = v3_ldg_act_u4(&xm_u4[static_cast<int64_t>(rm) * x_row_u4]);
+        if (x_bias_ptr == nullptr) {
+            int32_t xs_i = v3_dp4a_u8s8(0x01010101u, xa.x, 0);
+            xs_i = v3_dp4a_u8s8(0x01010101u, xa.y, xs_i);
+            xs_i = v3_dp4a_u8s8(0x01010101u, xa.z, xs_i);
+            xs_i = v3_dp4a_u8s8(0x01010101u, xa.w, xs_i);
+            x_sum[r] = xs_i;
+        } else {
+            x_sum[r] = 0;
+        }
+        int32_t acc_i = v3_dp4a_u8s8(w0_lo, xa.x, 0);
+        acc_i = v3_dp4a_u8s8(w0_hi, xa.y, acc_i);
+        acc_i = v3_dp4a_u8s8(w1_lo, xa.z, acc_i);
+        acc_i = v3_dp4a_u8s8(w1_hi, xa.w, acc_i);
+        ia[r] = acc_i;
+    }
+
+    v3_b4_alu_decode8<L_DEPTH>(
+        c0.y, c0.z, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, w0_lo, w0_hi);
+    v3_b4_alu_decode8<L_DEPTH>(
+        c0.z, c0.w, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, w1_lo, w1_hi);
+
+    const float ws = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + tile_id) * w_scale_mul;
+    constexpr int BLOCKS64_PER_GROUP = SUBSPACE_DIM / 64;
+    constexpr int LANES_PER_ROW_32 = SUBSPACE_DIM / 32;
+    const int blk_in_group = (local_lane & (LANES_PER_ROW_32 - 1)) >> 1;
+
+    #pragma unroll
+    for (int r = 0; r < M_BATCH; ++r) {
+        const int rm = (r < m_rows) ? r : (m_rows - 1);
+        const uint4 xb = v3_ldg_act_u4(&xm_u4[static_cast<int64_t>(rm) * x_row_u4 + 1]);
+        int32_t x_bias_r = 0;
+        if (x_bias_ptr != nullptr) {
+            if ((local_lane & 1) == 0) {
+                x_bias_r = v3_ldg_act_i32(
+                    x_bias_ptr + static_cast<int64_t>(rm) * x_bias_row_stride
+                    + tile_id * BLOCKS64_PER_GROUP + blk_in_group);
+            }
+        } else {
+            int32_t xs_i = v3_dp4a_u8s8(0x01010101u, xb.x, x_sum[r]);
+            xs_i = v3_dp4a_u8s8(0x01010101u, xb.y, xs_i);
+            xs_i = v3_dp4a_u8s8(0x01010101u, xb.z, xs_i);
+            xs_i = v3_dp4a_u8s8(0x01010101u, xb.w, xs_i);
+            x_bias_r = -255 * xs_i;
+        }
+        int32_t acc_i = v3_dp4a_u8s8(w0_lo, xb.x, ia[r]);
+        acc_i = v3_dp4a_u8s8(w0_hi, xb.y, acc_i);
+        acc_i = v3_dp4a_u8s8(w1_lo, xb.z, acc_i);
+        acc_i = v3_dp4a_u8s8(w1_hi, xb.w, acc_i);
+        const float s_r = ws * v3_ldg_act_f32(xsc_ptr + static_cast<int64_t>(rm) * n_groups + tile_id);
+        acc[r] = fmaf(static_cast<float>((acc_i << 1) + x_bias_r), s_r, acc[r]);
+    }
+}
+
+template <bool SCALES_FP16, int M_BATCH, int SUBSPACE_DIM = 128>
+__device__ __forceinline__ void v3_b3_alu_batched_step(
+    uint32_t p0,
+    uint32_t w0_0,
+    uint32_t w0_1,
+    uint32_t w0_2,
+    const uint4* xm_u4,
+    int64_t x_row_u4,
+    const float* xsc_ptr,
+    int n_groups,
+    const void* __restrict__ tile_scales,
+    int64_t sc0,
+    int tile_id,
+    int m_rows,
+    uint32_t ih4_mult,
+    float w_scale_mul,
+    float (&acc)[M_BATCH],
+    const int32_t* x_bias_ptr,
+    int64_t x_bias_row_stride,
+    int local_lane) {
+    uint32_t w0_lo, w0_hi, w1_lo, w1_hi;
+    v3_b3_alu_decode8_win(v3_funnelshift_r(p0, w0_0, 25u), ih4_mult, w0_lo, w0_hi);
+    v3_b3_alu_decode8_win(v3_funnelshift_r(w0_0, w0_1, 17u), ih4_mult, w1_lo, w1_hi);
+
+    int32_t ia[M_BATCH];
+    int32_t x_sum[M_BATCH];
+    #pragma unroll
+    for (int r = 0; r < M_BATCH; ++r) {
+        const int rm = (r < m_rows) ? r : (m_rows - 1);
+        const uint4 xa = v3_ldg_act_u4(&xm_u4[static_cast<int64_t>(rm) * x_row_u4]);
+        if (x_bias_ptr == nullptr) {
+            int32_t xs_i = v3_dp4a_u8s8(0x01010101u, xa.x, 0);
+            xs_i = v3_dp4a_u8s8(0x01010101u, xa.y, xs_i);
+            xs_i = v3_dp4a_u8s8(0x01010101u, xa.z, xs_i);
+            xs_i = v3_dp4a_u8s8(0x01010101u, xa.w, xs_i);
+            x_sum[r] = xs_i;
+        } else {
+            x_sum[r] = 0;
+        }
+        int32_t acc_i = v3_dp4a_u8s8(w0_lo, xa.x, 0);
+        acc_i = v3_dp4a_u8s8(w0_hi, xa.y, acc_i);
+        acc_i = v3_dp4a_u8s8(w1_lo, xa.z, acc_i);
+        acc_i = v3_dp4a_u8s8(w1_hi, xa.w, acc_i);
+        ia[r] = acc_i;
+    }
+
+    v3_b3_alu_decode8_win(v3_funnelshift_r(w0_1, w0_2, 9u), ih4_mult, w0_lo, w0_hi);
+    v3_b3_alu_decode8_win(w0_2 >> 1, ih4_mult, w1_lo, w1_hi);
+
+    const float ws = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + tile_id) * w_scale_mul;
+    constexpr int BLOCKS64_PER_GROUP = SUBSPACE_DIM / 64;
+    constexpr int LANES_PER_ROW_32 = SUBSPACE_DIM / 32;
+    const int blk_in_group = (local_lane & (LANES_PER_ROW_32 - 1)) >> 1;
+
+    #pragma unroll
+    for (int r = 0; r < M_BATCH; ++r) {
+        const int rm = (r < m_rows) ? r : (m_rows - 1);
+        const uint4 xb = v3_ldg_act_u4(&xm_u4[static_cast<int64_t>(rm) * x_row_u4 + 1]);
+        int32_t x_bias_r = 0;
+        if (x_bias_ptr != nullptr) {
+            if ((local_lane & 1) == 0) {
+                x_bias_r = v3_ldg_act_i32(
+                    x_bias_ptr + static_cast<int64_t>(rm) * x_bias_row_stride
+                    + tile_id * BLOCKS64_PER_GROUP + blk_in_group);
+            }
+        } else {
+            int32_t xs_i = v3_dp4a_u8s8(0x01010101u, xb.x, x_sum[r]);
+            xs_i = v3_dp4a_u8s8(0x01010101u, xb.y, xs_i);
+            xs_i = v3_dp4a_u8s8(0x01010101u, xb.z, xs_i);
+            xs_i = v3_dp4a_u8s8(0x01010101u, xb.w, xs_i);
+            x_bias_r = -255 * xs_i;
+        }
+        int32_t acc_i = v3_dp4a_u8s8(w0_lo, xb.x, ia[r]);
+        acc_i = v3_dp4a_u8s8(w0_hi, xb.y, acc_i);
+        acc_i = v3_dp4a_u8s8(w1_lo, xb.z, acc_i);
+        acc_i = v3_dp4a_u8s8(w1_hi, xb.w, acc_i);
+        const float s_r = ws * v3_ldg_act_f32(xsc_ptr + static_cast<int64_t>(rm) * n_groups + tile_id);
+        acc[r] = fmaf(static_cast<float>((acc_i << 1) + x_bias_r), s_r, acc[r]);
+    }
+}
+
+template <int SUBSPACE_DIM, bool SCALES_FP16, int M_BATCH, int L_DEPTH = 10>
+__global__ void __launch_bounds__(GEMV_V3_BLOCK_THREADS, (M_BATCH <= 4) ? 8 : 4)
+trellis_gemv_v3_i8_b4_alu_batched_kernel(
+    const uint4* x_i8_u4,
+    const float* x_scales_gmem,
+    const uint4* __restrict__ packed_u4,
+    const void* __restrict__ tile_scales,
+    const float* __restrict__ lut_f32,
+    const void* residual_ptr,
+    void* __restrict__ y_out,
+    int m_rows,
+    int out_features,
+    int padded_in,
+    int trellis_depth,
+    uint32_t ih4_mult,
+    int res_dtype_code,
+    int out_dtype_code,
+    const int32_t* x_bias_gmem = nullptr,
+    const void* __restrict__ svh = nullptr,
+    int svh_dtype_code = 0) {
+    constexpr int TILE_ROWS = 256 / SUBSPACE_DIM;
+    constexpr int LANES_PER_ROW_32 = SUBSPACE_DIM / 32;
+    constexpr int SUBSPACE_U4 = SUBSPACE_DIM >> 4;
+    constexpr int BLOCKS64_PER_GROUP = SUBSPACE_DIM / 64;
+    constexpr int U4_PER_TILE = 8;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+    const int n_groups = padded_in / SUBSPACE_DIM;
+    const int total_blocks = (out_features + TILE_ROWS - 1) / TILE_ROWS;
+    const int64_t x_row_u4 = static_cast<int64_t>(padded_in) >> 4;
+    const int64_t x_bias_row_stride = static_cast<int64_t>(n_groups) * BLOCKS64_PER_GROUP;
+    const int eff_depth = (L_DEPTH > 0) ? L_DEPTH : trellis_depth;
+    const uint32_t depth_bits = static_cast<uint32_t>(eff_depth);
+    const int m_bits = eff_depth - 4;
+    const uint32_t b_off = 32u - static_cast<uint32_t>(m_bits);
+    const uint32_t shift_q6 = 24u - static_cast<uint32_t>(m_bits);
+    const uint32_t shift_q7 = 28u - static_cast<uint32_t>(m_bits);
+
+    const float w_scale_mul = 2.0f * v3_ldg_nc_f32(lut_f32);
+
+    const int tile_id = lane >> 3;
+    const int local = lane & 7;
+    const int prev_in_tile4 = (lane & 24) | ((lane - 1) & 7);
+    const int x_u4_off = (local & (LANES_PER_ROW_32 - 1)) * 2;
+    const int rr_lane = local / LANES_PER_ROW_32;
+    const bool is_row_leader = (lane < 8) && ((lane & (LANES_PER_ROW_32 - 1)) == 0);
+    const uint4* x_u4_base = x_i8_u4 + static_cast<int64_t>(tile_id) * SUBSPACE_U4 + x_u4_off;
+
+    const int stride_p = static_cast<int>(gridDim.x) * GEMV_V3_WARPS_PER_BLOCK;
+    bool pdl_synced = false;
+
+    #pragma unroll 1
+    for (int p0 = static_cast<int>(blockIdx.x) * GEMV_V3_WARPS_PER_BLOCK + w;
+         p0 < total_blocks;
+         p0 += stride_p) {
+        const int64_t base0 = static_cast<int64_t>(p0) * n_groups;
+        const uint4* __restrict__ ptr0 = packed_u4 + base0 * U4_PER_TILE;
+        int64_t sc0 = base0;
+        const float* xsc_ptr = x_scales_gmem;
+        const int32_t* xbias_ptr = x_bias_gmem;
+        const uint4* xm_u4 = x_u4_base;
+        float acc[M_BATCH];
+        #pragma unroll
+        for (int r = 0; r < M_BATCH; ++r) acc[r] = 0.0f;
+        int g = 0;
+
+        if (g + 3 < n_groups) {
+            uint4 c0 = v3_ldg_weight_na_u4(ptr0 + lane);
+            if (!pdl_synced) {
+                v3_pdl_wait_dependents();
+                pdl_synced = true;
+            }
+
+            #pragma unroll 1
+            for (; g + 3 < n_groups; g += 4) {
+                const bool has_next = (g + 7 < n_groups);
+                uint4 n0 = has_next ? v3_ldg_weight_na_u4(ptr0 + 32 + lane) : make_uint4(0u, 0u, 0u, 0u);
+                const uint32_t prev0 = __shfl_sync(0xFFFFFFFFu, c0.w, prev_in_tile4);
+                v3_b4_alu_batched_step<L_DEPTH, SCALES_FP16, M_BATCH, SUBSPACE_DIM>(
+                    c0, prev0, xm_u4, x_row_u4, xsc_ptr, n_groups, tile_scales, sc0,
+                    tile_id, m_rows, ih4_mult, b_off, shift_q6, shift_q7, depth_bits,
+                    w_scale_mul, acc, xbias_ptr, x_bias_row_stride, local);
+                c0 = n0;
+                ptr0 += 32;
+                sc0 += 4;
+                xsc_ptr += 4;
+                if (xbias_ptr != nullptr) xbias_ptr += 4 * BLOCKS64_PER_GROUP;
+                xm_u4 += 4 * SUBSPACE_U4;
+            }
+        } else if (!pdl_synced) {
+            v3_pdl_wait_dependents();
+            pdl_synced = true;
+        }
+
+        for (; g < n_groups; ++g) {
+            const uint4 w0 = (lane < 8) ? v3_ldg_weight_na_u4(ptr0 + lane) : make_uint4(0u, 0u, 0u, 0u);
+            const uint32_t prev0 = __shfl_sync(0xFFFFFFFFu, w0.w, prev_in_tile4);
+            if (tile_id == 0) {
+                v3_b4_alu_batched_step<L_DEPTH, SCALES_FP16, M_BATCH, SUBSPACE_DIM>(
+                    w0, prev0, xm_u4, x_row_u4, xsc_ptr, n_groups, tile_scales, sc0,
+                    0, m_rows, ih4_mult, b_off, shift_q6, shift_q7, depth_bits,
+                    w_scale_mul, acc, xbias_ptr, x_bias_row_stride, local);
+            }
+            ptr0 += 8;
+            sc0 += 1;
+            xsc_ptr += 1;
+            if (xbias_ptr != nullptr) xbias_ptr += BLOCKS64_PER_GROUP;
+            xm_u4 += SUBSPACE_U4;
+        }
+
+        #pragma unroll
+        for (int r = 0; r < M_BATCH; ++r) {
+            acc[r] += __shfl_down_sync(0xFFFFFFFFu, acc[r], 16);
+            acc[r] += __shfl_down_sync(0xFFFFFFFFu, acc[r], 8);
+            #pragma unroll
+            for (int offset = LANES_PER_ROW_32 >> 1; offset >= 1; offset >>= 1) {
+                acc[r] += __shfl_down_sync(0xFFFFFFFFu, acc[r], offset);
+            }
+        }
+        if (is_row_leader) {
+            const int r0 = p0 * TILE_ROWS + rr_lane;
+            if (r0 < out_features) {
+                const float svh_val = (svh != nullptr) ? v3_to_f32_svh(svh, r0, svh_dtype_code) : 1.0f;
+                #pragma unroll
+                for (int r = 0; r < M_BATCH; ++r) {
+                    if (r < m_rows) {
+                        float tot = acc[r];
+                        if (svh != nullptr) tot *= svh_val;
+                        const int64_t out_idx = static_cast<int64_t>(r) * out_features + r0;
+                        if (residual_ptr != nullptr) {
+                            tot += v3_load_typed(residual_ptr, out_idx, res_dtype_code);
+                        }
+                        v3_store_typed(y_out, out_idx, tot, out_dtype_code);
+                    }
+                }
+            }
+        }
+    }
+    if (!pdl_synced) {
+        v3_pdl_wait_dependents();
+    }
+    v3_pdl_trigger_launch_completion();
+}
+
+template <int SUBSPACE_DIM, bool SCALES_FP16, int M_BATCH, int L_DEPTH = 10>
+__global__ void __launch_bounds__(GEMV_V3_BLOCK_THREADS, (M_BATCH <= 4) ? 8 : 4)
+trellis_gemv_v3_i8_b3_alu_batched_kernel(
+    const uint4* x_i8_u4,
+    const float* x_scales_gmem,
+    const uint4* __restrict__ packed_u4,
+    const void* __restrict__ tile_scales,
+    const float* __restrict__ lut_f32,
+    const void* residual_ptr,
+    void* __restrict__ y_out,
+    int m_rows,
+    int out_features,
+    int padded_in,
+    int trellis_depth,
+    uint32_t ih4_mult,
+    int res_dtype_code,
+    int out_dtype_code,
+    const int32_t* x_bias_gmem = nullptr,
+    const void* __restrict__ svh = nullptr,
+    int svh_dtype_code = 0) {
+    (void)trellis_depth;
+    constexpr int TILE_ROWS = 256 / SUBSPACE_DIM;
+    constexpr int LANES_PER_ROW_32 = SUBSPACE_DIM / 32;
+    constexpr int SUBSPACE_U4 = SUBSPACE_DIM >> 4;
+    constexpr int BLOCKS64_PER_GROUP = SUBSPACE_DIM / 64;
+    constexpr int U4_PER_TILE = 6;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+    const int n_groups = padded_in / SUBSPACE_DIM;
+    const int total_blocks = (out_features + TILE_ROWS - 1) / TILE_ROWS;
+    const int64_t x_row_u4 = static_cast<int64_t>(padded_in) >> 4;
+    const int64_t x_bias_row_stride = static_cast<int64_t>(n_groups) * BLOCKS64_PER_GROUP;
+
+    const float w_scale_mul = 2.0f * v3_ldg_nc_f32(lut_f32);
+
+    const int tile_id = lane >> 3;
+    const int local = lane & 7;
+    const int mod4 = local & 3;
+    const int tb = tile_id * 6;
+    const int src_x = tb + ((local * 3 + 2) >> 2);
+    const int src_y = tb + ((local * 3 + 1) >> 2);
+    const int src_z = tb + ((local * 3) >> 2);
+    const int src_w = tb + ((local == 0) ? 5 : (((local * 3) - 1) >> 2));
+
+    const int x_u4_off = (local & (LANES_PER_ROW_32 - 1)) * 2;
+    const int rr_lane = local / LANES_PER_ROW_32;
+    const bool is_row_leader = (lane < 8) && ((lane & (LANES_PER_ROW_32 - 1)) == 0);
+    const uint4* x_u4_base = x_i8_u4 + static_cast<int64_t>(tile_id) * SUBSPACE_U4 + x_u4_off;
+
+    const int stride_p = static_cast<int>(gridDim.x) * GEMV_V3_WARPS_PER_BLOCK;
+    bool pdl_synced = false;
+
+    #pragma unroll 1
+    for (int p0 = static_cast<int>(blockIdx.x) * GEMV_V3_WARPS_PER_BLOCK + w;
+         p0 < total_blocks;
+         p0 += stride_p) {
+        const int64_t base0 = static_cast<int64_t>(p0) * n_groups;
+        const uint4* __restrict__ ptr0 = packed_u4 + base0 * U4_PER_TILE;
+        int64_t sc0 = base0;
+        const float* xsc_ptr = x_scales_gmem;
+        const int32_t* xbias_ptr = x_bias_gmem;
+        const uint4* xm_u4 = x_u4_base;
+        float acc[M_BATCH];
+        #pragma unroll
+        for (int r = 0; r < M_BATCH; ++r) acc[r] = 0.0f;
+        int g = 0;
+
+        if (g + 3 < n_groups) {
+            uint4 c0 = (lane < 24) ? v3_ldg_weight_na_u4(ptr0 + lane) : make_uint4(0u, 0u, 0u, 0u);
+            if (!pdl_synced) {
+                v3_pdl_wait_dependents();
+                pdl_synced = true;
+            }
+
+            #pragma unroll 1
+            for (; g + 3 < n_groups; g += 4) {
+                const bool has_next = (g + 7 < n_groups);
+                uint4 n0 = (has_next && lane < 24)
+                    ? v3_ldg_weight_na_u4(ptr0 + 24 + lane)
+                    : make_uint4(0u, 0u, 0u, 0u);
+                uint32_t p_w, w0_0, w0_1, w0_2;
+                v3_b3_alu_unpack_u4(c0, src_x, src_y, src_z, src_w, mod4, p_w, w0_0, w0_1, w0_2);
+                v3_b3_alu_batched_step<SCALES_FP16, M_BATCH, SUBSPACE_DIM>(
+                    p_w, w0_0, w0_1, w0_2, xm_u4, x_row_u4, xsc_ptr, n_groups, tile_scales, sc0,
+                    tile_id, m_rows, ih4_mult, w_scale_mul, acc, xbias_ptr, x_bias_row_stride, local);
+                c0 = n0;
+                ptr0 += 24;
+                sc0 += 4;
+                xsc_ptr += 4;
+                if (xbias_ptr != nullptr) xbias_ptr += 4 * BLOCKS64_PER_GROUP;
+                xm_u4 += 4 * SUBSPACE_U4;
+            }
+        } else if (!pdl_synced) {
+            v3_pdl_wait_dependents();
+            pdl_synced = true;
+        }
+
+        for (; g < n_groups; ++g) {
+            const uint4 w0 = (lane < 6) ? v3_ldg_weight_na_u4(ptr0 + lane) : make_uint4(0u, 0u, 0u, 0u);
+            uint32_t p_w, w0_0, w0_1, w0_2;
+            v3_b3_alu_unpack_u4(w0, src_x, src_y, src_z, src_w, mod4, p_w, w0_0, w0_1, w0_2);
+            if (tile_id == 0) {
+                v3_b3_alu_batched_step<SCALES_FP16, M_BATCH, SUBSPACE_DIM>(
+                    p_w, w0_0, w0_1, w0_2, xm_u4, x_row_u4, xsc_ptr, n_groups, tile_scales, sc0,
+                    0, m_rows, ih4_mult, w_scale_mul, acc, xbias_ptr, x_bias_row_stride, local);
+            }
+            ptr0 += 6;
+            sc0 += 1;
+            xsc_ptr += 1;
+            if (xbias_ptr != nullptr) xbias_ptr += BLOCKS64_PER_GROUP;
+            xm_u4 += SUBSPACE_U4;
+        }
+
+        #pragma unroll
+        for (int r = 0; r < M_BATCH; ++r) {
+            acc[r] += __shfl_down_sync(0xFFFFFFFFu, acc[r], 16);
+            acc[r] += __shfl_down_sync(0xFFFFFFFFu, acc[r], 8);
+            #pragma unroll
+            for (int offset = LANES_PER_ROW_32 >> 1; offset >= 1; offset >>= 1) {
+                acc[r] += __shfl_down_sync(0xFFFFFFFFu, acc[r], offset);
+            }
+        }
+        if (is_row_leader) {
+            const int r0 = p0 * TILE_ROWS + rr_lane;
+            if (r0 < out_features) {
+                const float svh_val = (svh != nullptr) ? v3_to_f32_svh(svh, r0, svh_dtype_code) : 1.0f;
+                #pragma unroll
+                for (int r = 0; r < M_BATCH; ++r) {
+                    if (r < m_rows) {
+                        float tot = acc[r];
+                        if (svh != nullptr) tot *= svh_val;
+                        const int64_t out_idx = static_cast<int64_t>(r) * out_features + r0;
+                        if (residual_ptr != nullptr) {
+                            tot += v3_load_typed(residual_ptr, out_idx, res_dtype_code);
+                        }
+                        v3_store_typed(y_out, out_idx, tot, out_dtype_code);
+                    }
+                }
+            }
+        }
+    }
+    if (!pdl_synced) {
+        v3_pdl_wait_dependents();
+    }
+    v3_pdl_trigger_launch_completion();
+}
+
 // Pure-ALU IH4-DP4A 2-bit GEMV helpers (L=10, 16 uint32 words = 4 uint4s = 64 B per tile):
 //   - 4-tile warp layout (8 lanes/tile, 32 weights/lane, 0 B LUT SMEM).
 //   - For ROW_UNROLL == 2, lanes 0..15 load row 0 (16 uint4s = 256 B) and lanes 16..31 load
@@ -7613,6 +8137,36 @@ static inline void v3_prefer_b3_alu_carveout_once(cudaStream_t stream) {
     }
 }
 
+template <int SUBSPACE_DIM, bool SCALES_FP16, int M_BATCH, int L_DEPTH>
+static inline void v3_prefer_b4_alu_batched_carveout_once(cudaStream_t stream) {
+    static bool configured = false;
+    if (!configured) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
+            cap == cudaStreamCaptureStatusNone) {
+            cudaFuncSetAttribute(
+                trellis_gemv_v3_i8_b4_alu_batched_kernel<SUBSPACE_DIM, SCALES_FP16, M_BATCH, L_DEPTH>,
+                cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+            configured = true;
+        }
+    }
+}
+
+template <int SUBSPACE_DIM, bool SCALES_FP16, int M_BATCH, int L_DEPTH>
+static inline void v3_prefer_b3_alu_batched_carveout_once(cudaStream_t stream) {
+    static bool configured = false;
+    if (!configured) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
+            cap == cudaStreamCaptureStatusNone) {
+            cudaFuncSetAttribute(
+                trellis_gemv_v3_i8_b3_alu_batched_kernel<SUBSPACE_DIM, SCALES_FP16, M_BATCH, L_DEPTH>,
+                cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+            configured = true;
+        }
+    }
+}
+
 template <int SUBSPACE_DIM, bool SCALES_FP16, int ROW_UNROLL, int K_WARPS, int L_DEPTH>
 static inline void v3_prefer_b2_alu_carveout_once(cudaStream_t stream) {
     static bool configured = false;
@@ -8306,6 +8860,109 @@ static void dispatch_trellis_gemv_v3_i8_bits(
     }
 }
 
+template <int SUBSPACE_DIM, bool SCALES_FP16, int M_BATCH>
+static void dispatch_trellis_gemv_v3_i8_batched_m(
+    int total_blocks,
+    int sm_count,
+    bool use_pdl,
+    uint32_t ih4_mult,
+    const uint4* x_i8_u4,
+    const float* x_scales_gmem,
+    const uint4* packed_u4,
+    const void* tile_scales,
+    const float* lut_f32,
+    const void* res_ptr,
+    void* y_out,
+    int m_rows,
+    int out_features,
+    int padded_in,
+    int bits,
+    int trellis_depth,
+    int res_dtype_code,
+    int out_dtype_code,
+    cudaStream_t stream,
+    const int32_t* x_bias_gmem,
+    const void* svh,
+    int svh_dtype_code) {
+    const int eff_sm = (sm_count > 0) ? sm_count : 58;
+    const int total_ctas = (total_blocks + GEMV_V3_WARPS_PER_BLOCK - 1) / GEMV_V3_WARPS_PER_BLOCK;
+    const int max_occ = (M_BATCH <= 4) ? 8 : 4;
+    const int gx = v3_balanced_persistent_grid(total_ctas, eff_sm, max_occ);
+    const dim3 grid(static_cast<unsigned int>(gx), 1u, 1u);
+    const dim3 block(GEMV_V3_BLOCK_THREADS, 1u, 1u);
+
+    if (bits == 3) {
+        v3_prefer_b3_alu_batched_carveout_once<SUBSPACE_DIM, SCALES_FP16, M_BATCH, 10>(stream);
+        v3_launch_pdl(
+            trellis_gemv_v3_i8_b3_alu_batched_kernel<SUBSPACE_DIM, SCALES_FP16, M_BATCH, 10>,
+            grid, block, 0, stream, use_pdl,
+            x_i8_u4, x_scales_gmem, packed_u4, tile_scales, lut_f32, res_ptr, y_out,
+            m_rows, out_features, padded_in, trellis_depth, ih4_mult,
+            res_dtype_code, out_dtype_code, x_bias_gmem, svh, svh_dtype_code);
+    } else if (trellis_depth == 10) {
+        v3_prefer_b4_alu_batched_carveout_once<SUBSPACE_DIM, SCALES_FP16, M_BATCH, 10>(stream);
+        v3_launch_pdl(
+            trellis_gemv_v3_i8_b4_alu_batched_kernel<SUBSPACE_DIM, SCALES_FP16, M_BATCH, 10>,
+            grid, block, 0, stream, use_pdl,
+            x_i8_u4, x_scales_gmem, packed_u4, tile_scales, lut_f32, res_ptr, y_out,
+            m_rows, out_features, padded_in, trellis_depth, ih4_mult,
+            res_dtype_code, out_dtype_code, x_bias_gmem, svh, svh_dtype_code);
+    } else {
+        v3_prefer_b4_alu_batched_carveout_once<SUBSPACE_DIM, SCALES_FP16, M_BATCH, 0>(stream);
+        v3_launch_pdl(
+            trellis_gemv_v3_i8_b4_alu_batched_kernel<SUBSPACE_DIM, SCALES_FP16, M_BATCH, 0>,
+            grid, block, 0, stream, use_pdl,
+            x_i8_u4, x_scales_gmem, packed_u4, tile_scales, lut_f32, res_ptr, y_out,
+            m_rows, out_features, padded_in, trellis_depth, ih4_mult,
+            res_dtype_code, out_dtype_code, x_bias_gmem, svh, svh_dtype_code);
+    }
+}
+
+template <int SUBSPACE_DIM, bool SCALES_FP16>
+static void dispatch_trellis_gemv_v3_i8_batched(
+    int total_blocks,
+    int sm_count,
+    bool use_pdl,
+    uint32_t ih4_mult,
+    const uint4* x_i8_u4,
+    const float* x_scales_gmem,
+    const uint4* packed_u4,
+    const void* tile_scales,
+    const float* lut_f32,
+    const void* res_ptr,
+    void* y_out,
+    int m_rows,
+    int out_features,
+    int padded_in,
+    int bits,
+    int trellis_depth,
+    int res_dtype_code,
+    int out_dtype_code,
+    cudaStream_t stream,
+    const int32_t* x_bias_gmem,
+    const void* svh,
+    int svh_dtype_code) {
+    if (m_rows <= 2) {
+        dispatch_trellis_gemv_v3_i8_batched_m<SUBSPACE_DIM, SCALES_FP16, 2>(
+            total_blocks, sm_count, use_pdl, ih4_mult,
+            x_i8_u4, x_scales_gmem, packed_u4, tile_scales, lut_f32, res_ptr, y_out,
+            m_rows, out_features, padded_in, bits, trellis_depth,
+            res_dtype_code, out_dtype_code, stream, x_bias_gmem, svh, svh_dtype_code);
+    } else if (m_rows <= 4) {
+        dispatch_trellis_gemv_v3_i8_batched_m<SUBSPACE_DIM, SCALES_FP16, 4>(
+            total_blocks, sm_count, use_pdl, ih4_mult,
+            x_i8_u4, x_scales_gmem, packed_u4, tile_scales, lut_f32, res_ptr, y_out,
+            m_rows, out_features, padded_in, bits, trellis_depth,
+            res_dtype_code, out_dtype_code, stream, x_bias_gmem, svh, svh_dtype_code);
+    } else {
+        dispatch_trellis_gemv_v3_i8_batched_m<SUBSPACE_DIM, SCALES_FP16, 8>(
+            total_blocks, sm_count, use_pdl, ih4_mult,
+            x_i8_u4, x_scales_gmem, packed_u4, tile_scales, lut_f32, res_ptr, y_out,
+            m_rows, out_features, padded_in, bits, trellis_depth,
+            res_dtype_code, out_dtype_code, stream, x_bias_gmem, svh, svh_dtype_code);
+    }
+}
+
 torch::Tensor mate_cuda_trellis_gemv_v3_i8_preq(
     torch::Tensor x_i8,
     torch::Tensor x_scales,
@@ -8349,19 +9006,30 @@ torch::Tensor mate_cuda_trellis_gemv_v3_i8_preq(
     auto scales_c = tile_scales.contiguous();
     auto lut_c = lut_f32.contiguous();
 
+    int64_t m_rows = 1;
+    if (padded_in > 0) {
+        TORCH_CHECK(xi_c.numel() % padded_in == 0, "x_i8 numel must be divisible by padded_in");
+        m_rows = xi_c.numel() / padded_in;
+    } else if (xi_c.dim() >= 2) {
+        m_rows = xi_c.size(0);
+    }
+    TORCH_CHECK(m_rows >= 1, "x_i8 must have at least 1 row");
+
     const c10::ScalarType out_st = v3_code_to_scalar_type(out_dtype_code);
-    auto y_out = torch::empty({1, out_features}, x_i8.options().dtype(out_st));
+    auto y_out = torch::empty({m_rows, out_features}, x_i8.options().dtype(out_st));
     if (out_features == 0 || padded_in == 0) {
         y_out.zero_();
         return y_out;
     }
+    TORCH_CHECK(xs_c.numel() >= m_rows * (padded_in / subspace_dim),
+                "x_scales too small for batch size");
 
     const uint32_t a0_u32 = static_cast<uint32_t>(a0 & 0xFFFF);
     const uint32_t a1_u32 = static_cast<uint32_t>(a1 & 0xFFFF);
     const uint32_t ih4_mult = (a1_u32 << 16) | a0_u32;
     const bool ih4_valid = (ih4_mult == 0x165667B1u);
     // Non-IH4 5-bit/6-bit (or L != 10) must never allocate a 64 KB / 128 KB SMEM pair-LUT.
-    if ((bits == 5 || bits == 6) && (!ih4_valid || trellis_depth != 10)) {
+    if (m_rows == 1 && (bits == 5 || bits == 6) && (!ih4_valid || trellis_depth != 10)) {
         const int64_t n_groups_fb = padded_in / subspace_dim;
         auto x_rot_fb = (xi_c.view({1, n_groups_fb, subspace_dim}).to(torch::kFloat32) *
                          xs_c.view({1, n_groups_fb, 1})).reshape({1, padded_in}).contiguous();
@@ -8385,7 +9053,7 @@ torch::Tensor mate_cuda_trellis_gemv_v3_i8_preq(
         const auto& xb_in = x_bias.value();
         TORCH_CHECK(xb_in.is_cuda(), "x_bias must be a CUDA tensor");
         TORCH_CHECK(xb_in.scalar_type() == torch::kInt32, "x_bias must be int32");
-        TORCH_CHECK(xb_in.numel() >= padded_in / 64, "x_bias too small");
+        TORCH_CHECK(xb_in.numel() >= m_rows * (padded_in / 64), "x_bias too small");
         xb_c = xb_in.contiguous();
         x_bias_ptr = xb_c.data_ptr<int32_t>();
     }
@@ -8410,6 +9078,65 @@ torch::Tensor mate_cuda_trellis_gemv_v3_i8_preq(
     const int eff_sm = (sm_count > 0) ? sm_count : 58;
     const int dev_major = dev_prop->major;
     const bool use_pdl = v3_device_supports_pdl(dev_major);
+
+    if (m_rows > 1) {
+        TORCH_CHECK(
+            m_rows <= 8 && ih4_valid &&
+            ((bits == 3 && trellis_depth == 10) || (bits == 4 && trellis_depth <= 10)),
+            "batched trellis_gemv_v3_i8_preq requires 2 <= M <= 8, IH4 poly-ALU, and "
+            "(bits == 3 with L == 10) or (bits == 4 with L <= 10)");
+        const uint4* packed_u4 =
+            reinterpret_cast<const uint4*>(packed_c.data_ptr<uint8_t>());
+        const uint4* x_i8_u4 =
+            reinterpret_cast<const uint4*>(xi_c.data_ptr<int8_t>());
+        if (subspace_dim == 128) {
+            if (scales_fp16) {
+                dispatch_trellis_gemv_v3_i8_batched<128, true>(
+                    static_cast<int>(total_blocks), sm_count, use_pdl, ih4_mult,
+                    x_i8_u4, xs_c.data_ptr<float>(), packed_u4, scales_c.data_ptr(),
+                    lut_c.data_ptr<float>(), res_ptr, y_out.data_ptr(),
+                    static_cast<int>(m_rows), static_cast<int>(out_features),
+                    static_cast<int>(padded_in), static_cast<int>(bits),
+                    static_cast<int>(trellis_depth), res_dtype_code,
+                    static_cast<int>(out_dtype_code), stream,
+                    x_bias_ptr, svh_ptr, svh_dtype_code);
+            } else {
+                dispatch_trellis_gemv_v3_i8_batched<128, false>(
+                    static_cast<int>(total_blocks), sm_count, use_pdl, ih4_mult,
+                    x_i8_u4, xs_c.data_ptr<float>(), packed_u4, scales_c.data_ptr(),
+                    lut_c.data_ptr<float>(), res_ptr, y_out.data_ptr(),
+                    static_cast<int>(m_rows), static_cast<int>(out_features),
+                    static_cast<int>(padded_in), static_cast<int>(bits),
+                    static_cast<int>(trellis_depth), res_dtype_code,
+                    static_cast<int>(out_dtype_code), stream,
+                    x_bias_ptr, svh_ptr, svh_dtype_code);
+            }
+        } else {
+            if (scales_fp16) {
+                dispatch_trellis_gemv_v3_i8_batched<64, true>(
+                    static_cast<int>(total_blocks), sm_count, use_pdl, ih4_mult,
+                    x_i8_u4, xs_c.data_ptr<float>(), packed_u4, scales_c.data_ptr(),
+                    lut_c.data_ptr<float>(), res_ptr, y_out.data_ptr(),
+                    static_cast<int>(m_rows), static_cast<int>(out_features),
+                    static_cast<int>(padded_in), static_cast<int>(bits),
+                    static_cast<int>(trellis_depth), res_dtype_code,
+                    static_cast<int>(out_dtype_code), stream,
+                    x_bias_ptr, svh_ptr, svh_dtype_code);
+            } else {
+                dispatch_trellis_gemv_v3_i8_batched<64, false>(
+                    static_cast<int>(total_blocks), sm_count, use_pdl, ih4_mult,
+                    x_i8_u4, xs_c.data_ptr<float>(), packed_u4, scales_c.data_ptr(),
+                    lut_c.data_ptr<float>(), res_ptr, y_out.data_ptr(),
+                    static_cast<int>(m_rows), static_cast<int>(out_features),
+                    static_cast<int>(padded_in), static_cast<int>(bits),
+                    static_cast<int>(trellis_depth), res_dtype_code,
+                    static_cast<int>(out_dtype_code), stream,
+                    x_bias_ptr, svh_ptr, svh_dtype_code);
+            }
+        }
+        return y_out;
+    }
+
     const V3B4Mode b4_path = (bits == 5 || bits == 6)
         ? V3B4Mode::ALU
         : ((bits == 4 || bits == 3 || bits == 2)
@@ -8491,6 +9218,29 @@ torch::Tensor mate_cuda_trellis_gemv_v3_i8_preq(
         return y_f32.to(out_st);
     }
     return y_out;
+}
+
+torch::Tensor mate_cuda_trellis_gemv_v3_i8_batched_preq(
+    torch::Tensor x_i8,
+    torch::Tensor x_scales,
+    torch::Tensor packed,
+    torch::Tensor tile_scales,
+    torch::Tensor lut_f32,
+    int64_t out_features,
+    int64_t padded_in,
+    int64_t bits,
+    int64_t trellis_depth,
+    int64_t a0,
+    int64_t a1,
+    int64_t subspace_dim,
+    int64_t out_dtype_code,
+    c10::optional<torch::Tensor> residual = c10::nullopt,
+    c10::optional<torch::Tensor> x_bias = c10::nullopt,
+    c10::optional<torch::Tensor> svh = c10::nullopt) {
+    return mate_cuda_trellis_gemv_v3_i8_preq(
+        std::move(x_i8), std::move(x_scales), std::move(packed), std::move(tile_scales),
+        std::move(lut_f32), out_features, padded_in, bits, trellis_depth, a0, a1,
+        subspace_dim, out_dtype_code, std::move(residual), std::move(x_bias), std::move(svh));
 }
 
 torch::Tensor mate_cuda_trellis_gemv_v3_i8(
