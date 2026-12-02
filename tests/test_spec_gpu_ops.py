@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import math
-from pathlib import Path
 import random
+from pathlib import Path
 
 import pytest
 import torch
@@ -11,9 +11,13 @@ import torch
 from mate.cuda_ext._build import _strip_cpp_comments_and_strings
 from mate.cuda_ext._ops_spec import (
     CppSuffixTrie,
+    dflash2_candidate_selector,
+    dflash2_selector_tree,
     gpu_sample_top_p_min_p,
+    has_dflash2_tree_ops,
     spec_verify_greedy,
     spec_verify_stochastic,
+    two_level_bf16_rescore,
 )
 
 _CSRC_DIR = Path(__file__).resolve().parent.parent / "mate" / "csrc"
@@ -70,6 +74,8 @@ def test_static_cuda_syntax_and_symbols() -> None:
             "mate_cuda_spec_verify_greedy",
             "mate_cuda_spec_verify_stochastic",
             "mate_cuda_gpu_sample_top_p_min_p",
+            "mate_cuda_dflash2_selector_tree",
+            "mate_cuda_two_level_bf16_rescore",
             "MateCppSuffixTrie",
             "register_spec_gpu_ops",
         ),
@@ -80,6 +86,12 @@ def test_static_cuda_syntax_and_symbols() -> None:
             "mate_cuda_spec_verify_greedy",
             "mate_cuda_spec_verify_stochastic",
             "mate_cuda_gpu_sample_top_p_min_p",
+            "mate_cuda_dflash2_selector_tree",
+            "mate_cuda_two_level_bf16_rescore",
+            "dflash2_selector_tree_kernel",
+            "two_level_bf16_rescore_stage1_kernel",
+            "two_level_bf16_rescore_stage2_kernel",
+            "int4_linear_splitk_reduce_kernel",
             "increment_step_counter_kernel",
             "gpu_sample_top_p_min_p_kernel",
             "spec_stochastic_verify_kernel",
@@ -94,6 +106,7 @@ def test_static_cuda_syntax_and_symbols() -> None:
     # Ensure step_counter[0] is never overwritten inside multi-block kernels (only epilogue += 1).
     assert "step_counter[0] =" not in stripped_cu
     assert "step_counter[0] += 1" in stripped_cu
+    assert "sh_x[" not in stripped_cu
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
@@ -382,3 +395,758 @@ def test_cpp_suffix_trie_randomized_crop_exactness() -> None:
         assert live.size() == len(history)
         for max_k in (1, 4, 8):
             assert live.propose(max_k, 2, 16) == ref.propose(max_k, 2, 16)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("id_dtype", [torch.int64, torch.int32])
+def test_dflash2_selector_tree_topology_masks_and_greedy_root_parity(
+    dtype: torch.dtype, id_dtype: torch.dtype
+) -> None:
+    assert isinstance(has_dflash2_tree_ops(), bool)
+
+    k_steps, c_cnt, rank, v_cb, max_nodes = 7, 16, 64, 128, 16
+    gen = torch.Generator()
+    gen.manual_seed(20261202)
+
+    h_proj = torch.randn((k_steps, rank), generator=gen, dtype=torch.float32).to(dtype=dtype)
+    unary = torch.randn((k_steps, c_cnt), generator=gen, dtype=torch.float32).to(dtype=dtype)
+    candidates = torch.randint(0, v_cb, (k_steps, c_cnt), generator=gen, dtype=id_dtype)
+    pred_cb = (torch.randn((v_cb, rank), generator=gen, dtype=torch.float32) * 0.25).to(dtype=dtype)
+    succ_cb = (torch.randn((v_cb, rank), generator=gen, dtype=torch.float32) * 0.25).to(dtype=dtype)
+    anchor = torch.tensor([17], dtype=id_dtype)
+
+    greedy_toks, _, _ = dflash2_candidate_selector(
+        h_proj, unary, candidates, pred_cb, succ_cb, anchor, temperature=0.0
+    )
+
+    out_tokens, out_parent, out_pos, out_mask = dflash2_selector_tree(
+        h_proj,
+        unary,
+        candidates,
+        pred_cb,
+        succ_cb,
+        anchor,
+        tree_temperature=1.25,
+        max_nodes=max_nodes,
+    )
+
+    assert out_tokens.shape == (max_nodes,) and out_tokens.dtype == torch.int64
+    assert out_parent.shape == (max_nodes,) and out_parent.dtype == torch.int32
+    assert out_pos.shape == (max_nodes,) and out_pos.dtype == torch.int32
+    assert out_mask.shape == (max_nodes,) and out_mask.dtype == torch.int32
+
+    toks = out_tokens.tolist()
+    parents = out_parent.tolist()
+    pos_off = out_pos.tolist()
+    masks = out_mask.tolist()
+
+    assert toks[0] == 17
+    assert parents[0] == -1
+    assert pos_off[0] == 0
+    assert masks[0] == 1
+    assert toks[1] == int(greedy_toks[0].item())
+    assert parents[1] == 0
+    assert pos_off[1] == 1
+    assert masks[1] == (1 | (1 << 1))
+
+    for node in range(1, max_nodes):
+        p = parents[node]
+        assert 0 <= p < node
+        assert pos_off[node] == pos_off[p] + 1
+        assert 1 <= pos_off[node] <= k_steps
+        assert masks[node] == (masks[p] | (1 << node))
+
+    # [1, K, ...] 3D inputs and pre-allocated output buffers must match identically.
+    buf_tok = torch.empty((max_nodes,), dtype=torch.int64)
+    buf_par = torch.empty((max_nodes,), dtype=torch.int32)
+    buf_pos = torch.empty((max_nodes,), dtype=torch.int32)
+    buf_msk = torch.empty((max_nodes,), dtype=torch.int32)
+    ret_tok, ret_par, ret_pos, ret_msk = dflash2_selector_tree(
+        h_proj.unsqueeze(0),
+        unary.unsqueeze(0),
+        candidates.unsqueeze(0),
+        pred_cb,
+        succ_cb,
+        anchor,
+        1.25,
+        max_nodes,
+        buf_tok,
+        buf_par,
+        buf_pos,
+        buf_msk,
+    )
+    assert ret_tok is buf_tok and ret_par is buf_par and ret_pos is buf_pos and ret_msk is buf_msk
+    assert torch.equal(buf_tok, out_tokens)
+    assert torch.equal(buf_par, out_parent)
+    assert torch.equal(buf_pos, out_pos)
+    assert torch.equal(buf_msk, out_mask)
+
+
+def test_dflash2_selector_tree_multibranch_tiebreak_and_padding() -> None:
+    k_steps, rank, v_cb = 4, 16, 32
+    h_proj = torch.zeros((k_steps, rank), dtype=torch.float32)
+    pred_cb = torch.zeros((v_cb, rank), dtype=torch.float32)
+    succ_cb = torch.zeros((v_cb, rank), dtype=torch.float32)
+    candidates = torch.tensor(
+        [
+            [10, 11, 12, 13],
+            [20, 21, 22, 23],
+            [30, 31, 32, 33],
+            [40, 41, 42, 43],
+        ],
+        dtype=torch.int64,
+    )
+    # Step 0 has two nearly tied top candidates (10 and 11), while step 1 splits sharply.
+    # Step-0 logprobs for [2.0, 1.99, -20, -20] at T=1.0 are ~[-0.688, -0.698, ...].
+    # Step-1 logprobs for [10.0, -20, -20, -20] have top child delta ~0.0, so node 1's best
+    # child (~-0.688) beats step-0's second branch (~-0.698), and then step-0's second branch
+    # (~-0.698) beats any lower-probability alternative if step 2 splits evenly!
+    unary = torch.tensor(
+        [
+            [2.00, 1.99, -20.0, -20.0],
+            [10.0, -20.0, -20.0, -20.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=torch.float32,
+    )
+    anchor = torch.tensor([5], dtype=torch.int64)
+
+    toks, parents, pos_off, masks = dflash2_selector_tree(
+        h_proj, unary, candidates, pred_cb, succ_cb, anchor, tree_temperature=1.0, max_nodes=8
+    )
+    # Root 0 -> Node 1 (tok 10, pos 1, parent 0) -> Node 2 (tok 20, pos 2, parent 1).
+    # At step 2 (uniform 4-way, logprob = -ln(4) = -1.386), children of node 2 have cum_logp
+    # ~ -0.688 - 1.386 = -2.074, so Node 3 must branch back to step-0 runner-up tok 11 (parent 0)!
+    assert toks[:5].tolist() == [5, 10, 20, 11, 20]
+    assert parents[:5].tolist() == [-1, 0, 1, 0, 3]
+    assert pos_off[:5].tolist() == [0, 1, 2, 1, 2]
+    assert masks[2].item() == (1 | (1 << 1) | (1 << 2))
+    assert masks[3].item() == (1 | (1 << 3))
+    assert masks[4].item() == (1 | (1 << 3) | (1 << 4))
+
+    # Exact tie-break check: equal unary scores must expand in increasing frontier index order.
+    unary_tied = torch.zeros((2, 3), dtype=torch.float32)
+    cands_tied = torch.tensor([[7, 8, 9], [14, 15, 16]], dtype=torch.int64)
+    t_tie, p_tie, pos_tie, _ = dflash2_selector_tree(
+        torch.zeros((2, rank)), unary_tied, cands_tied, pred_cb, succ_cb, anchor, 1.0, 6
+    )
+    # Step-0 children all have -ln(3); their step-1 children have -2*ln(3) < -ln(3), so
+    # nodes 1, 2, 3 must pop step-0 cands [7, 8, 9] in exact index order 0, 1, 2, then
+    # nodes 4, 5 pop node 1's children [14, 15] in order!
+    assert t_tie.tolist() == [5, 7, 8, 9, 14, 15]
+    assert p_tie.tolist() == [-1, 0, 0, 0, 1, 1]
+    assert pos_tie.tolist() == [0, 1, 1, 1, 2, 2]
+
+    # Frontier exhaustion padding check: K=1, C=2 yields only 2 real draft nodes; nodes 3..5 pad.
+    t_pad, p_pad, pos_pad, m_pad = dflash2_selector_tree(
+        torch.zeros((1, rank)),
+        torch.tensor([[3.0, 1.0]], dtype=torch.float32),
+        torch.tensor([[25, 26]], dtype=torch.int64),
+        pred_cb,
+        succ_cb,
+        torch.tensor([99], dtype=torch.int64),  # also exercises anchor >= V_cb safe_pred clamp
+        tree_temperature=1.0,
+        max_nodes=6,
+    )
+    assert t_pad.tolist() == [99, 25, 26, 99, 99, 99]
+    assert p_pad.tolist() == [-1, 0, 0, 0, 0, 0]
+    assert pos_pad.tolist() == [0, 1, 1, 1, 1, 1]
+    for node in range(3, 6):
+        assert int(m_pad[node].item()) == (1 | (1 << node))
+
+
+@pytest.mark.parametrize("h_dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("w_dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("k_dim", [64, 37])
+def test_two_level_bf16_rescore_exact_extra_wins_padding_vocab_softcap_and_ties(
+    h_dtype: torch.dtype, w_dtype: torch.dtype, k_dim: int
+) -> None:
+    m, vocab, c_cnt, e_cnt = 6, 96, 8, 4
+    valid_vocab = 80
+    softcap = 15.0
+
+    gen = torch.Generator()
+    gen.manual_seed(90210 + k_dim)
+    hidden = torch.randn((m, k_dim), generator=gen, dtype=torch.float32).to(dtype=h_dtype)
+    weight = torch.randn((vocab, k_dim), generator=gen, dtype=torch.float32).to(dtype=w_dtype)
+    bias = (torch.randn((vocab,), generator=gen, dtype=torch.float32) * 0.5).to(dtype=w_dtype)
+
+    # Full dense reference over [0, valid_vocab).
+    dense = hidden.to(torch.float32) @ weight.to(torch.float32).t() + bias.to(torch.float32)
+    dense = torch.tanh(dense / softcap) * softcap
+    dense[:, valid_vocab:] = float("-inf")
+    true_argmax = torch.argmax(dense, dim=-1)
+
+    cand_ids = torch.zeros((m, c_cnt), dtype=torch.int64)
+    extra_ids = torch.full((m, e_cnt), -1, dtype=torch.int32)
+
+    # Row 0: true argmax present only in extra_ids (draft child beats INT4 top-C!).
+    # Row 1: true argmax present in cand_ids; extra_ids has out-of-range (>= valid_vocab) and -1.
+    # Row 2: duplicate ID across cand_ids and extra_ids.
+    # Row 3..5: random valid subsets plus true_argmax placed in alternating tables.
+    for row in range(m):
+        win = int(true_argmax[row].item())
+        suboptimal = [i for i in range(valid_vocab) if i != win][: c_cnt + 2]
+        cand_ids[row] = torch.tensor(suboptimal[:c_cnt], dtype=torch.int64)
+        if row == 0:
+            extra_ids[row, 2] = win
+        elif row == 1:
+            cand_ids[row, 5] = win
+            extra_ids[row, 0] = valid_vocab + 3  # huge score in raw weight? masked by valid_vocab!
+            weight_row_boost = hidden[row].to(torch.float32) * 50.0
+            weight.data[valid_vocab + 3] = weight_row_boost.to(dtype=w_dtype)
+        elif row == 2:
+            cand_ids[row, 3] = win
+            extra_ids[row, 1] = win
+        else:
+            extra_ids[row, row % e_cnt] = win
+
+    scratch_scores = torch.empty((m, 32), dtype=torch.float32)
+    scratch_ids = torch.empty((m, 32), dtype=torch.int64)
+    out_argmax = torch.empty((m,), dtype=torch.int64)
+
+    ret = two_level_bf16_rescore(
+        hidden,
+        weight,
+        bias,
+        cand_ids,
+        extra_ids,
+        valid_vocab_size=valid_vocab,
+        softcap=softcap,
+        scratch_scores=scratch_scores,
+        scratch_ids=scratch_ids,
+        out_argmax=out_argmax,
+    )
+    assert ret is out_argmax
+    assert torch.equal(out_argmax, true_argmax)
+
+    # Tie-breaking and all-invalid fallback test:
+    # Row 0 has identical weight/bias rows at IDs 41 and 12 (placed at cand slot 0 = 41, extra slot 0 = 12) -> must pick 12!
+    # Row 1 has all negative / out-of-bounds IDs -> must output 0 cleanly.
+    w_tie = torch.zeros((64, 16), dtype=w_dtype)
+    v_ref = torch.ones((16,), dtype=w_dtype)
+    w_tie[41] = v_ref
+    w_tie[12] = v_ref
+    h_tie = torch.ones((2, 16), dtype=h_dtype)
+    c_tie = torch.tensor([[41, 5], [-1, 60]], dtype=torch.int64)
+    e_tie = torch.tensor([[12, -1], [-5, 63]], dtype=torch.int64)
+    res_tie = two_level_bf16_rescore(
+        h_tie, w_tie, None, c_tie, e_tie, valid_vocab_size=50, softcap=0.0
+    )
+    assert res_tie.tolist() == [12, 0]
+
+
+_GDN_CUH = _CSRC_DIR / "mate_gdn.cuh"
+_GDN_CU = _CSRC_DIR / "mate_gdn.cu"
+
+
+def test_batched_gdn_commit_and_r4kv_compact_cuda_symbols() -> None:
+    _assert_cuda_file_clean(
+        _SPEC_CUH,
+        ("mate_cuda_r4kv_compact_batched",),
+    )
+    _assert_cuda_file_clean(
+        _SPEC_CU,
+        (
+            "r4kv_compact_batched_kernel",
+            "mate_cuda_r4kv_compact_batched",
+        ),
+    )
+    _assert_cuda_file_clean(
+        _GDN_CUH,
+        ("mate_cuda_gdn_treewy_commit_batched",),
+    )
+    stripped_gdn = _assert_cuda_file_clean(
+        _GDN_CU,
+        (
+            "gdn_treewy_commit_batched_128_kernel",
+            "gdn_conv_commit_batched_kernel",
+            "mate_cuda_gdn_treewy_commit_batched",
+            "sh_G0[",
+        ),
+    )
+    assert "sh_G0[i] * sq" in stripped_gdn
+    assert "sh_G0[i] * sk" in stripped_gdn
+
+
+@pytest.mark.parametrize("rate", ["r4v4", "r4v2"])
+def test_static_r4kv_compact_range_wraparound_aliasing_and_fallback(rate: str) -> None:
+    from mate.static_kv import StaticR4KVCache
+
+    max_seq = 12
+    cache = StaticR4KVCache(
+        num_layers=3,
+        n_kv_heads=2,
+        head_dim=64,
+        max_seq_len=max_seq,
+        rate=rate,
+        device="cpu",
+        dtype=torch.bfloat16,
+    )
+
+    def _fill_pattern() -> tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]]:
+        gen = torch.Generator()
+        gen.manual_seed(1234 if rate == "r4v4" else 5678)
+        for idx in range(cache.num_layers):
+            cache.k_packed[idx].copy_(
+                torch.randint(0, 256, cache.k_packed[idx].shape, generator=gen, dtype=torch.uint8)
+            )
+            cache.v_packed[idx].copy_(
+                torch.randint(0, 256, cache.v_packed[idx].shape, generator=gen, dtype=torch.uint8)
+            )
+            cache.k_scales[idx].copy_(
+                torch.randn(cache.k_scales[idx].shape, generator=gen, dtype=torch.float32).to(torch.float16)
+            )
+            cache.v_scales[idx].copy_(
+                torch.randn(cache.v_scales[idx].shape, generator=gen, dtype=torch.float32).to(torch.float16)
+            )
+        return (
+            [t.clone() for t in cache.k_packed],
+            [t.clone() for t in cache.v_packed],
+            [t.clone() for t in cache.k_scales],
+            [t.clone() for t in cache.v_scales],
+        )
+
+    def _check_case(start_pos: int, path_indices: list[int]) -> None:
+        ref_kp, ref_vp, ref_ks, ref_vs = _fill_pattern()
+        cache.seq_len = max_seq
+        cache.compact_range(start_pos, path_indices)
+        assert cache.seq_len == min(start_pos + len(path_indices), max_seq)
+        for idx in range(cache.num_layers):
+            for dst_i, src_i in enumerate(path_indices):
+                d_slot = (start_pos + dst_i) % max_seq
+                s_slot = (start_pos + src_i) % max_seq
+                assert torch.equal(cache.k_packed[idx][:, :, d_slot, :], ref_kp[idx][:, :, s_slot, :])
+                assert torch.equal(cache.v_packed[idx][:, :, d_slot, :], ref_vp[idx][:, :, s_slot, :])
+                assert torch.equal(cache.k_scales[idx][:, :, d_slot, :], ref_ks[idx][:, :, s_slot, :])
+                assert torch.equal(cache.v_scales[idx][:, :, d_slot, :], ref_vs[idx][:, :, s_slot, :])
+
+    # Single move, multi-move, overlapping cycle, wraparound across max_seq_len, and identity.
+    _check_case(2, [0, 4])
+    _check_case(1, [0, 5, 2, 7])
+    _check_case(3, [2, 0, 1])
+    _check_case(max_seq - 2, [0, 3, 1, 4])
+    _check_case(4, [0, 1, 2])
+
+    # Fallback for n_keep > 16.
+    big_cache = StaticR4KVCache(
+        num_layers=2,
+        n_kv_heads=2,
+        head_dim=64,
+        max_seq_len=32,
+        rate=rate,
+        device="cpu",
+        dtype=torch.bfloat16,
+    )
+    gen = torch.Generator()
+    gen.manual_seed(999)
+    for idx in range(2):
+        big_cache.k_packed[idx].copy_(
+            torch.randint(0, 256, big_cache.k_packed[idx].shape, generator=gen, dtype=torch.uint8)
+        )
+        big_cache.v_packed[idx].copy_(
+            torch.randint(0, 256, big_cache.v_packed[idx].shape, generator=gen, dtype=torch.uint8)
+        )
+    ref_big_kp = [t.clone() for t in big_cache.k_packed]
+    ref_big_vp = [t.clone() for t in big_cache.v_packed]
+    big_path = [17 - i for i in range(18)]
+    big_cache.seq_len = 32
+    big_cache.compact_range(4, big_path)
+    assert big_cache.seq_len == 22
+    for idx in range(2):
+        for dst_i, src_i in enumerate(big_path):
+            assert torch.equal(
+                big_cache.k_packed[idx][:, :, 4 + dst_i, :],
+                ref_big_kp[idx][:, :, 4 + src_i, :],
+            )
+            assert torch.equal(
+                big_cache.v_packed[idx][:, :, 4 + dst_i, :],
+                ref_big_vp[idx][:, :, 4 + src_i, :],
+            )
+
+
+class _FakeCudaDevice:
+    type = "cuda"
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _FakeCudaDevice)
+
+
+class _FakeCudaTensor:
+    """Minimal CPU-backed wrapper emulating CUDA tensor metadata for host-side wiring tests."""
+
+    def __init__(self, data: torch.Tensor, device: _FakeCudaDevice | None = None) -> None:
+        self._t = data
+        self.device = device if device is not None else _FakeCudaDevice()
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return self._t.dtype
+
+    @property
+    def shape(self) -> torch.Size:
+        return self._t.shape
+
+    @property
+    def ndim(self) -> int:
+        return self._t.ndim
+
+    def data_ptr(self) -> int:
+        return int(self._t.data_ptr())
+
+    def is_contiguous(self) -> bool:
+        return bool(self._t.is_contiguous())
+
+    def element_size(self) -> int:
+        return int(self._t.element_size())
+
+    def clone(self) -> _FakeCudaTensor:
+        return _FakeCudaTensor(self._t.clone(), self.device)
+
+    def copy_(self, src: _FakeCudaTensor | torch.Tensor, non_blocking: bool = False) -> _FakeCudaTensor:
+        raw = src._t if isinstance(src, _FakeCudaTensor) else src
+        self._t.copy_(raw)
+        return self
+
+    def to(self, *args: object, **kwargs: object) -> _FakeCudaTensor:
+        dtype = kwargs.get("dtype", None)
+        dev = kwargs.get("device", self.device)
+        out_t = self._t.to(dtype=dtype) if dtype is not None else self._t.clone()
+        return _FakeCudaTensor(out_t, dev if isinstance(dev, _FakeCudaDevice) else self.device)
+
+    def view(self, *shape: int) -> _FakeCudaTensor:
+        return _FakeCudaTensor(self._t.view(*shape), self.device)
+
+    def transpose(self, dim0: int, dim1: int) -> _FakeCudaTensor:
+        return _FakeCudaTensor(self._t.transpose(dim0, dim1), self.device)
+
+    def index_select(self, dim: int, index: _FakeCudaTensor | torch.Tensor) -> _FakeCudaTensor:
+        idx = index._t if isinstance(index, _FakeCudaTensor) else index
+        return _FakeCudaTensor(self._t.index_select(dim, idx), self.device)
+
+    def __getitem__(self, item: object) -> _FakeCudaTensor:
+        return _FakeCudaTensor(self._t[item], self.device)
+
+    def __setitem__(self, item: object, value: object) -> None:
+        self._t[item] = value._t if isinstance(value, _FakeCudaTensor) else value
+
+    def tolist(self) -> list:
+        return self._t.tolist()
+
+
+def test_static_r4kv_compact_range_batched_cuda_wiring_and_invalidation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+    import mate.static_kv as static_kv_mod
+
+    fake_dev = _FakeCudaDevice()
+    cache = static_kv_mod.StaticR4KVCache(
+        num_layers=2,
+        n_kv_heads=2,
+        head_dim=64,
+        max_seq_len=16,
+        rate="r4v2",
+        device="cpu",
+        dtype=torch.bfloat16,
+    )
+    cache.device = fake_dev  # type: ignore[assignment]
+    cache.k_packed = [_FakeCudaTensor(t, fake_dev) for t in cache.k_packed]  # type: ignore[assignment]
+    cache.v_packed = [_FakeCudaTensor(t, fake_dev) for t in cache.v_packed]  # type: ignore[assignment]
+    cache.k_scales = [_FakeCudaTensor(t, fake_dev) for t in cache.k_scales]  # type: ignore[assignment]
+    cache.v_scales = [_FakeCudaTensor(t, fake_dev) for t in cache.v_scales]  # type: ignore[assignment]
+
+    real_torch = static_kv_mod.torch
+
+    class _TorchProxy:
+        def __getattr__(self, name: str) -> object:
+            return getattr(real_torch, name)
+
+        def tensor(self, data: object, *args: object, **kwargs: object) -> object:
+            dev = kwargs.pop("device", None)
+            t = real_torch.tensor(data, *args, **kwargs)
+            return _FakeCudaTensor(t, dev) if isinstance(dev, _FakeCudaDevice) else t
+
+        def empty(self, *args: object, **kwargs: object) -> object:
+            dev = kwargs.pop("device", None)
+            kwargs.pop("pin_memory", None)
+            t = real_torch.empty(*args, **kwargs)
+            return _FakeCudaTensor(t, dev) if isinstance(dev, _FakeCudaDevice) else t
+
+    calls: list[tuple] = []
+
+    def _fake_compact_batched(*args: object) -> None:
+        calls.append(args)
+
+    fake_ext = types.SimpleNamespace(mate_cuda_r4kv_compact_batched=_fake_compact_batched)
+    monkeypatch.setattr(static_kv_mod, "torch", _TorchProxy())
+    monkeypatch.setattr(static_kv_mod.cuda_ext, "is_available", lambda: True)
+    monkeypatch.setattr(static_kv_mod.cuda_ext, "get_cuda_ext", lambda: fake_ext)
+
+    cache.seq_len = 14
+    cache.compact_range(5, [0, 3, 2])
+    assert len(calls) == 1
+    assert cache.seq_len == 8
+    (
+        kp_ptrs,
+        vp_ptrs,
+        ks_ptrs,
+        vs_ptrs,
+        dev_path,
+        s0,
+        max_seq_len,
+        n_kv_heads,
+        kp_stride,
+        ks_stride,
+        kp_eb,
+        ks_eb,
+        vp_stride,
+    ) = calls[0]
+    assert kp_ptrs.tolist() == [t.data_ptr() for t in cache.k_packed]
+    assert vp_ptrs.tolist() == [t.data_ptr() for t in cache.v_packed]
+    assert ks_ptrs.tolist() == [t.data_ptr() for t in cache.k_scales]
+    assert vs_ptrs.tolist() == [t.data_ptr() for t in cache.v_scales]
+    assert dev_path.tolist() == [0, 3, 2]
+    assert (s0, max_seq_len, n_kv_heads) == (5, 16, 2)
+    assert (kp_stride, vp_stride, ks_stride, kp_eb, ks_eb) == (32, 16, 2, 1, 2)
+
+    # Second call with unchanged buffers must reuse cached pointer tensors (zero rebuild).
+    first_meta = cache._compact_cuda_meta
+    cache.compact_range(6, [1, 4])
+    assert len(calls) == 2
+    assert cache._compact_cuda_meta is first_meta
+    assert calls[1][4].tolist() == [1, 4]
+
+    # Replacing a layer buffer must invalidate and rebuild pointer arrays.
+    cache.k_packed[1] = _FakeCudaTensor(cache.k_packed[1]._t.clone(), fake_dev)  # type: ignore[index,attr-defined]
+    cache.compact_range(2, [2, 0])
+    assert len(calls) == 3
+    assert cache._compact_cuda_meta is not first_meta
+    assert calls[2][0].tolist() == [t.data_ptr() for t in cache.k_packed]
+
+
+def test_ensure_gdn_commit_graph_batched_wiring_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import contextlib
+    import types
+    import mate.hybrid_decode as hd_mod
+
+    fake_dev = _FakeCudaDevice()
+    real_torch = hd_mod.torch
+
+    class _FakeStream:
+        def __init__(self, device: object = None) -> None:
+            self.device = device
+
+        def wait_stream(self, other: object) -> None:
+            pass
+
+    class _FakeGraph:
+        def __init__(self) -> None:
+            self.replayed = 0
+
+        def replay(self) -> None:
+            self.replayed += 1
+
+    class _FakeCudaNS:
+        @staticmethod
+        def is_available() -> bool:
+            return False
+
+        Stream = _FakeStream
+        CUDAGraph = _FakeGraph
+
+        @staticmethod
+        def current_stream(device: object = None) -> _FakeStream:
+            return _FakeStream(device)
+
+        @staticmethod
+        @contextlib.contextmanager
+        def stream(s: object):
+            yield
+
+        @staticmethod
+        @contextlib.contextmanager
+        def graph(g: object):
+            yield
+
+    class _TorchProxy:
+        cuda = _FakeCudaNS
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(real_torch, name)
+
+        def full(self, *args: object, **kwargs: object) -> _FakeCudaTensor:
+            kwargs.pop("pin_memory", None)
+            dev = kwargs.pop("device", None)
+            t = real_torch.full(*args, **kwargs)
+            return _FakeCudaTensor(t, dev if isinstance(dev, _FakeCudaDevice) else fake_dev)
+
+        def tensor(self, data: object, *args: object, **kwargs: object) -> object:
+            dev = kwargs.pop("device", None)
+            t = real_torch.tensor(data, *args, **kwargs)
+            return _FakeCudaTensor(t, dev) if isinstance(dev, _FakeCudaDevice) else t
+
+        def cat(self, tensors: tuple, dim: int = 0) -> _FakeCudaTensor:
+            raw = [t._t if isinstance(t, _FakeCudaTensor) else t for t in tensors]
+            return _FakeCudaTensor(real_torch.cat(raw, dim=dim), fake_dev)
+
+    def _make_stub_runner(ksz_per_layer: list[int], head_dims: list[int] | None = None) -> hd_mod.HybridFastDecodeRunner:
+        runner = hd_mod.HybridFastDecodeRunner.__new__(hd_mod.HybridFastDecodeRunner)
+        runner._gdn_commit_graph = None
+        runner._gdn_commit_failed = False
+        runner._gdn_commit_host_pack = None
+        runner._gdn_commit_dev_pack = None
+        runner._gdn_commit_ksz_offsets = {}
+        runner._gdn_commit_ptr_bufs = ()
+        runner._gdn_commit_batched = False
+        runner.use_cuda_graph = True
+        runner.device = fake_dev  # type: ignore[assignment]
+        runner.gdn_state_fp8 = False
+        runner._gdn_dual_fp8_fp32 = False
+        runner._gdn_tape_cap = 16
+        runner._gdn_state_mode = 0
+        runner._gdn_rec_states = {}
+        runner._gdn_ckpt_conv_states = {}
+        runner._gdn_tape_qkv = {}
+        runner._gdn_tape_a = {}
+        runner._gdn_tape_b = {}
+        runner._gdn_tape_qkv_raw = {}
+        specs = []
+        nk, nv = 2, 4
+        dims = head_dims if head_dims is not None else [128] * len(ksz_per_layer)
+        for i, (ksz, hd) in enumerate(zip(ksz_per_layer, dims)):
+            qkv_dim = (nk * 2 + nv) * hd
+            sp = hd_mod._GDNLayerSpec.__new__(hd_mod._GDNLayerSpec)
+            sp.layer_idx = i
+            sp.num_k_heads = nk
+            sp.num_v_heads = nv
+            sp.head_k_dim = hd
+            sp.head_v_dim = hd
+            sp.conv_dim = qkv_dim
+            sp.conv_kernel_size = ksz
+            sp.A_log = _FakeCudaTensor(real_torch.zeros((nv,), dtype=real_torch.float32), fake_dev)  # type: ignore[assignment]
+            sp.dt_bias = _FakeCudaTensor(real_torch.zeros((nv,), dtype=real_torch.float32), fake_dev)  # type: ignore[assignment]
+            specs.append(sp)
+            runner._gdn_rec_states[i] = _FakeCudaTensor(
+                real_torch.full((1, nv, hd, hd), float(i + 1), dtype=real_torch.float32), fake_dev
+            )  # type: ignore[assignment]
+            runner._gdn_ckpt_conv_states[i] = _FakeCudaTensor(
+                real_torch.full((1, qkv_dim, ksz), float(i + 2), dtype=real_torch.bfloat16), fake_dev
+            )  # type: ignore[assignment]
+            runner._gdn_tape_qkv[i] = _FakeCudaTensor(
+                real_torch.zeros((1, 16, qkv_dim), dtype=real_torch.bfloat16), fake_dev
+            )  # type: ignore[assignment]
+            runner._gdn_tape_a[i] = _FakeCudaTensor(
+                real_torch.zeros((1, 16, nv), dtype=real_torch.bfloat16), fake_dev
+            )  # type: ignore[assignment]
+            runner._gdn_tape_b[i] = _FakeCudaTensor(
+                real_torch.zeros((1, 16, nv), dtype=real_torch.bfloat16), fake_dev
+            )  # type: ignore[assignment]
+            runner._gdn_tape_qkv_raw[i] = _FakeCudaTensor(
+                real_torch.zeros((1, 16, qkv_dim), dtype=real_torch.bfloat16), fake_dev
+            )  # type: ignore[assignment]
+        runner._specs = specs  # type: ignore[assignment]
+        return runner
+
+    batched_calls: list[tuple] = []
+    per_layer_calls: list[tuple] = []
+
+    def _fake_batched(*args: object) -> None:
+        batched_calls.append(args)
+
+    def _fake_per_layer(*args: object) -> None:
+        per_layer_calls.append(args)
+
+    fake_ext = types.SimpleNamespace(
+        mate_cuda_gdn_treewy_commit_batched=_fake_batched,
+        mate_cuda_gdn_treewy_commit=_fake_per_layer,
+    )
+    monkeypatch.setattr(hd_mod, "torch", _TorchProxy())
+    monkeypatch.setattr(hd_mod.cuda_ext, "is_available", lambda: True)
+    monkeypatch.setattr(hd_mod.cuda_ext, "get_cuda_ext", lambda: fake_ext)
+
+    # Case 1: Uniform 128x128 layers -> must capture batched commit (2 warmups + 1 capture = 3 calls).
+    runner = _make_stub_runner([4, 4])
+    assert runner._ensure_gdn_commit_graph() is True
+    assert runner._gdn_commit_batched is True
+    assert len(runner._gdn_commit_ptr_bufs) == 8
+    assert len(batched_calls) == 3
+    assert len(per_layer_calls) == 0
+    call0 = batched_calls[0]
+    assert call0[0].tolist() == [runner._gdn_tape_qkv[i].data_ptr() for i in range(2)]
+    assert call0[5].tolist() == [runner._gdn_rec_states[i].data_ptr() for i in range(2)]
+    assert call0[8].tolist() == [runner._gdn_ckpt_conv_states[i].data_ptr() for i in range(2)]
+    assert call0[9].tolist() == [runner._gdn_tape_qkv_raw[i].data_ptr() for i in range(2)]
+    assert call0[10].tolist() == [0, 1, 2, 3]
+    assert call0[11:24] == (16, 2, 4, 1024, 4, 0, 2, 2, 2, 0, 0, 0, 2)
+
+    # Case 2: Non-uniform conv_kernel_size -> must fall back to per-layer loop.
+    batched_calls.clear()
+    per_layer_calls.clear()
+    runner_het = _make_stub_runner([4, 6])
+    assert runner_het._ensure_gdn_commit_graph() is True
+    assert runner_het._gdn_commit_batched is False
+    assert runner_het._gdn_commit_ptr_bufs == ()
+    assert len(batched_calls) == 0
+    assert len(per_layer_calls) == 6  # 2 layers * (2 warmups + 1 capture)
+
+    # Case 3: Uniform layers but batched symbol absent -> clean per-layer fallback.
+    batched_calls.clear()
+    per_layer_calls.clear()
+    monkeypatch.setattr(
+        hd_mod.cuda_ext,
+        "get_cuda_ext",
+        lambda: types.SimpleNamespace(mate_cuda_gdn_treewy_commit=_fake_per_layer),
+    )
+    runner_legacy = _make_stub_runner([4, 4])
+    assert runner_legacy._ensure_gdn_commit_graph() is True
+    assert runner_legacy._gdn_commit_batched is False
+    assert len(per_layer_calls) == 6
+
+
+def test_round7_fused_gdn_tape_append_and_4tok_step4_symbols() -> None:
+    _assert_cuda_file_clean(
+        _GDN_CUH,
+        (
+            "append_tape_ab",
+            "write_tape_qkv_opt",
+            "append_tape_raw",
+        ),
+    )
+    stripped_gdn = _assert_cuda_file_clean(
+        _GDN_CU,
+        (
+            "append_tape_raw",
+            "write_tape_qkv_opt",
+            "append_tape_ab",
+            "sh_B + (16 + rg * 4) * 128",
+            "sh_A + (16 + rg * 4) * 128",
+        ),
+    )
+    assert "if (m_tok <= 16)" in stripped_gdn
+    assert "if (!IS_H2_FP8 && m_tok <= 16)" in stripped_gdn
+    assert "for (int i0 = 0; i0 < m_tok; i0 += 4)" in stripped_gdn
+
+    from mate.hybrid_decode import HybridFastDecodeRunner
+
+    def _pybind_stub(*args: object) -> None:
+        pass
+
+    _pybind_stub.__doc__ = (
+        "mate_cuda_conv1d_ring_verify_rollback(x_spec, ..., "
+        "write_tape_qkv_opt: Optional[Tensor] = None, append_tape_raw: bool = False) -> Tensor"
+    )
+    assert HybridFastDecodeRunner._cuda_fn_supports_arg(_pybind_stub, "append_tape_raw") is True
+    assert HybridFastDecodeRunner._cuda_fn_supports_arg(_pybind_stub, "append_tape_ab") is False
+
+    def _py_fn(x: object, append_tape_ab: bool = False) -> None:
+        pass
+
+    assert HybridFastDecodeRunner._cuda_fn_supports_arg(_py_fn, "append_tape_ab") is True
+    assert HybridFastDecodeRunner._cuda_fn_supports_arg(_py_fn, "append_tape_raw") is False
+    assert HybridFastDecodeRunner._cuda_fn_supports_arg(None, "append_tape_ab") is False
+
+
