@@ -507,23 +507,15 @@ class TrellisLinear(nn.Module):
             )
             svh_fused = self.svh is not None
         elif (
-            2 <= m_rows <= 8
+            2 <= m_rows <= 16
             and self.bits in (3, 4)
             and (self.trellis_depth == 10 if self.bits == 3 else self.trellis_depth <= 10)
             and self._is_poly_alu
             and self.subspace_dim in (64, 128)
             and os.environ.get("MATE_FORCE_T2TC", "0") != "1"
-            and getattr(
-                cuda_ext,
-                "has_trellis_gemv_v3_i8_batched_preq",
-                cuda_ext._ops_gemv.has_trellis_gemv_v3_i8_batched_preq,
-            )()
+            and cuda_ext._ops_gemv.has_trellis_gemv_v3_i8_batched_preq()
         ):
-            batched_fn = getattr(
-                cuda_ext,
-                "trellis_gemv_v3_i8_batched_preq",
-                cuda_ext._ops_gemv.trellis_gemv_v3_i8_batched_preq,
-            )
+            batched_fn = cuda_ext._ops_gemv.trellis_gemv_v3_i8_batched_preq
             y = batched_fn(
                 x2d, x_scales.reshape(m_rows, -1), self.packed, self.tile_scales, self.lut_f32,
                 self.out_features, self.padded_in, self.bits, self.trellis_depth,
@@ -579,7 +571,38 @@ class TrellisLinear(nn.Module):
         ):
             orig_shape = x.shape
             x2d = x.reshape(-1, self.in_features)
-            if x2d.shape[0] >= 1:
+            m_rows = int(x2d.shape[0])
+            if m_rows >= 1:
+                if (
+                    type(x) is torch.Tensor
+                    and x.is_cuda
+                    and x.dtype in (torch.float32, torch.float16, torch.bfloat16)
+                    and (
+                        (m_rows == 1 and self.uses_dp4a_i8(x.dtype))
+                        or (
+                            2 <= m_rows <= 16
+                            and not _USE_GEMV_V1
+                            and not _USE_GEMV_V2
+                            and self._is_poly_alu
+                            and self.bits in (3, 4)
+                            and (
+                                self.trellis_depth == 10
+                                if self.bits == 3
+                                else self.trellis_depth <= 10
+                            )
+                            and os.environ.get("MATE_FORCE_T2TC", "0") != "1"
+                        )
+                    )
+                    and cuda_ext._ops_gemv.has_signed_fwht_i8()
+                ):
+                    x_i8, x_sc = cuda_ext._ops_gemv.signed_fwht_i8(
+                        x2d, self.signs_in, self.padded_in, self.subspace_dim
+                    )
+                    return self.forward_from_rotated_i8(
+                        x_i8.reshape(*orig_shape[:-1], self.padded_in),
+                        x_sc,
+                        out_dtype=x.dtype,
+                    )
                 if self.padded_in > self.in_features:
                     x_in = F.pad(x2d, (0, self.padded_in - self.in_features)).contiguous()
                 else:

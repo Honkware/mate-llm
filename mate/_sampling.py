@@ -84,6 +84,44 @@ class _IncrementalDetokenizer:
         self._maybe_slide()
         return delta
 
+    def step_batch(self, token_ids: Sequence[int]) -> str:
+        if not token_ids:
+            return ""
+        if len(token_ids) == 1:
+            return self.step(token_ids[0])
+        self._ids.extend(int(t) for t in token_ids)
+        total_ids = len(self._ids)
+        cur_text = self._decode(self._ids[self._prefix_offset :])
+        if cur_text.endswith("\ufffd"):
+            for trim in (1, 2, 3):
+                end_idx = total_ids - trim
+                if end_idx <= self._read_offset:
+                    break
+                sub_text = self._decode(self._ids[self._prefix_offset : end_idx])
+                if not sub_text.endswith("\ufffd"):
+                    prefix_len = len(self._prefix_text)
+                    if sub_text.startswith(self._prefix_text) or len(sub_text) > prefix_len:
+                        delta = sub_text[prefix_len:]
+                    else:
+                        delta = ""
+                    self._read_offset = end_idx
+                    self._prefix_text = sub_text
+                    self._maybe_slide()
+                    return delta
+            if (total_ids - self._read_offset) < 4:
+                return ""
+
+        prefix_len = len(self._prefix_text)
+        if cur_text.startswith(self._prefix_text) or len(cur_text) > prefix_len:
+            delta = cur_text[prefix_len:]
+        else:
+            delta = ""
+
+        self._read_offset = total_ids
+        self._prefix_text = cur_text
+        self._maybe_slide()
+        return delta
+
     def flush(self) -> str:
         if self._read_offset >= len(self._ids):
             return ""

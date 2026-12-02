@@ -1553,13 +1553,25 @@ class FastDecodeRunner:
             int(dh_subspace_dim),
         )
         if m_tok > 1:
-            return r4_cache.tree_verify_attend(
+            return self._r4kv_multiq_pack_and_attend(
+                r4_cache,
                 layer_idx,
-                q_rot_4d,
-                prefix_len=pos_t,
-                scaling=layer.scaling,
+                layer,
+                q_raw,
+                k_raw,
+                v_raw,
+                pos_t=pos_t,
+                pos_vec=None,
+                m_tok=m_tok,
                 ancestor_mask=None,
-                q_is_rotated=True,
+                qkv_dh_splits=qkv_dh_splits,
+                dh_subspace_dim=dh_subspace_dim,
+                o_signs=o_signs,
+                o_quant_i8=o_quant_i8,
+                o_subspace_dim=o_subspace_dim,
+                skip_o_fwht=skip_o_fwht,
+                keep_f32=keep_f32,
+                seq_len_hint=seq_len_hint,
             )
         eff_seq_hint = r4_cache.max_seq_len if seq_len_hint is None else int(seq_len_hint)
         max_splits, p_out, p_m, p_l = r4_cache._ensure_scratch(layer.num_heads)
@@ -1641,6 +1653,148 @@ class FastDecodeRunner:
             out_4d = out_4d[..., : layer.head_dim]
         return out_4d if keep_f32 else out_4d.to(q_raw.dtype)
 
+    def _r4kv_multiq_pack_and_attend(
+        self,
+        r4_cache: StaticR4KVCache,
+        layer_idx: int,
+        layer: _ExtractedLayer,
+        q_raw: torch.Tensor,
+        k_raw: torch.Tensor,
+        v_raw: torch.Tensor,
+        *,
+        pos_t: torch.Tensor,
+        pos_vec: torch.Tensor | None,
+        m_tok: int,
+        ancestor_mask: torch.Tensor | None = None,
+        qkv_dh_splits: tuple[torch.Tensor, ...] | None = None,
+        dh_subspace_dim: int = 0,
+        o_signs: torch.Tensor | None = None,
+        o_quant_i8: bool = False,
+        o_subspace_dim: int | None = None,
+        skip_o_fwht: bool = False,
+        keep_f32: bool = False,
+        seq_len_hint: int | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        q_nw = layer.q_norm_params[0] if layer.q_norm_params is not None else None
+        k_nw = layer.k_norm_params[0] if layer.k_norm_params is not None else None
+        n_eps = (
+            layer.q_norm_params[1]
+            if layer.q_norm_params is not None
+            else (layer.k_norm_params[1] if layer.k_norm_params is not None else 1e-6)
+        )
+        w_off = (
+            layer.q_norm_params[2]
+            if layer.q_norm_params is not None
+            else (layer.k_norm_params[2] if layer.k_norm_params is not None else 0.0)
+        )
+        bk_opt, _ = r4_cache._active_carrier(layer_idx)
+        q_rot_4d = cuda_ext.qk_norm_rope_r4_pack(
+            q_raw,
+            k_raw,
+            v_raw,
+            q_nw,
+            k_nw,
+            layer.cos_cache,
+            layer.sin_cache,
+            pos_t,
+            r4_cache.k_packed[layer_idx],
+            r4_cache.k_scales[layer_idx],
+            r4_cache.v_packed[layer_idx],
+            r4_cache.v_scales[layer_idx],
+            r4_cache.k_bits,
+            r4_cache.v_bits,
+            norm_eps=n_eps,
+            weight_offset=w_off,
+            rotate_q=True,
+            carrier_bk=bk_opt,
+            q_dh_signs=qkv_dh_splits[0] if qkv_dh_splits is not None else None,
+            k_dh_signs=qkv_dh_splits[1] if qkv_dh_splits is not None else None,
+            v_dh_signs=qkv_dh_splits[2] if qkv_dh_splits is not None else None,
+            dh_subspace_dim=int(dh_subspace_dim) if qkv_dh_splits is not None else 0,
+            rope_pos_vec=pos_vec,
+        )
+        if bk_opt is not None:
+            return r4_cache.tree_verify_attend(
+                layer_idx,
+                q_rot_4d,
+                prefix_len=pos_t,
+                scaling=layer.scaling,
+                ancestor_mask=ancestor_mask,
+                tree_pos=pos_vec if ancestor_mask is not None else None,
+                q_is_rotated=True,
+            )
+        eff_seq_hint = r4_cache.max_seq_len if seq_len_hint is None else int(seq_len_hint)
+        max_splits, p_out, p_m, p_l = r4_cache._ensure_multiq_scratch(layer.num_heads, m_tok)
+        if o_quant_i8 and (o_signs is not None or skip_o_fwht):
+            sub_d = r4_cache.padded_dim if o_subspace_dim is None else int(o_subspace_dim)
+            o_i8, o_sc = r4_cache._ensure_o_i8_scratch(layer.num_heads, sub_d, m_tok=m_tok)
+            cuda_ext.r4kv_multiq_tree_verify(
+                q_rot_4d,
+                r4_cache.k_packed[layer_idx],
+                r4_cache.k_scales[layer_idx],
+                r4_cache.v_packed[layer_idx],
+                r4_cache.v_scales[layer_idx],
+                pos_t,
+                r4_cache.k_bits,
+                r4_cache.v_bits,
+                float(layer.scaling),
+                q_is_rotated=True,
+                tree_mask=ancestor_mask,
+                partial_out=p_out,
+                partial_m=p_m,
+                partial_l=p_l,
+                prefix_len_hint=eff_seq_hint,
+                max_splits=max_splits,
+                o_signs=o_signs,
+                out_i8=o_i8,
+                out_sc=o_sc,
+                skip_o_fwht=skip_o_fwht,
+            )
+            return o_i8, o_sc
+        if o_signs is not None:
+            out = cuda_ext.r4kv_multiq_tree_verify(
+                q_rot_4d,
+                r4_cache.k_packed[layer_idx],
+                r4_cache.k_scales[layer_idx],
+                r4_cache.v_packed[layer_idx],
+                r4_cache.v_scales[layer_idx],
+                pos_t,
+                r4_cache.k_bits,
+                r4_cache.v_bits,
+                float(layer.scaling),
+                q_is_rotated=True,
+                tree_mask=ancestor_mask,
+                partial_out=p_out,
+                partial_m=p_m,
+                partial_l=p_l,
+                prefix_len_hint=eff_seq_hint,
+                max_splits=max_splits,
+                o_signs=o_signs,
+                skip_o_fwht=skip_o_fwht,
+            )
+            return out.view(1, m_tok, layer.num_heads * r4_cache.padded_dim)
+        out = cuda_ext.r4kv_multiq_tree_verify(
+            q_rot_4d,
+            r4_cache.k_packed[layer_idx],
+            r4_cache.k_scales[layer_idx],
+            r4_cache.v_packed[layer_idx],
+            r4_cache.v_scales[layer_idx],
+            pos_t,
+            r4_cache.k_bits,
+            r4_cache.v_bits,
+            float(layer.scaling),
+            q_is_rotated=True,
+            tree_mask=ancestor_mask,
+            partial_out=p_out,
+            partial_m=p_m,
+            partial_l=p_l,
+            prefix_len_hint=eff_seq_hint,
+            max_splits=max_splits,
+        )
+        if r4_cache.padded_dim > layer.head_dim:
+            out = out[..., : layer.head_dim]
+        return out if keep_f32 else out.to(q_raw.dtype)
+
     def _forward_m_step_body(
         self,
         token_ids_2d: torch.Tensor,
@@ -1672,7 +1826,7 @@ class FastDecodeRunner:
             use_fusions
             and isinstance(self.kv_cache, StaticR4KVCache)
             and self.kv_cache.can_use_fused_qk_rope_r4()
-            and (m_tok == 1 or (ancestor_mask is None and m_tok <= 16))
+            and (m_tok == 1 or (m_tok <= 16 and (ancestor_mask is None or ancestor_mask.ndim == 1)))
         )
 
         hidden = hidden_override if hidden_override is not None else self._lookup_embed(token_ids_2d)
@@ -1837,7 +1991,7 @@ class FastDecodeRunner:
             if (
                 can_fuse_qk
                 and isinstance(self.kv_cache, StaticR4KVCache)
-                and m_tok == 1
+                and (m_tok == 1 or (m_tok <= 16 and self.kv_cache._active_carrier(idx)[0] is None))
                 and has_bhsd_fwht
                 and layer.o_is_trellis
                 and layer.head_dim in (64, 128, 256, 512)
@@ -1868,7 +2022,29 @@ class FastDecodeRunner:
                     and layer.gate_up_fused.uses_dp4a_i8(hidden.dtype)
                 )
                 if o_lin.uses_dp4a_i8(hidden.dtype):
-                    if qkv_dh_args is not None:
+                    if m_tok > 1:
+                        o_res = self._r4kv_multiq_pack_and_attend(
+                            self.kv_cache,
+                            idx,
+                            layer,
+                            q_raw,
+                            k_raw,
+                            v_raw,
+                            pos_t=pos_t,
+                            pos_vec=pos_vec,
+                            m_tok=m_tok,
+                            ancestor_mask=ancestor_mask,
+                            qkv_dh_splits=qkv_dh_args[0] if qkv_dh_args is not None else None,
+                            dh_subspace_dim=qkv_dh_args[1] if qkv_dh_args is not None else 0,
+                            o_signs=o_lin.signs_in,
+                            o_quant_i8=True,
+                            o_subspace_dim=o_lin.subspace_dim,
+                            skip_o_fwht=use_skip_o_fwht,
+                            seq_len_hint=r4_seq_len_hint,
+                        )
+                        assert isinstance(o_res, tuple)
+                        o_i8, o_sc = o_res
+                    elif qkv_dh_args is not None:
                         o_res = self._r4kv_pack_and_attend_dh(
                             self.kv_cache,
                             idx,
@@ -1999,7 +2175,26 @@ class FastDecodeRunner:
                     else:
                         attn_out = o_lin.forward_from_rotated_i8(o_i8, o_sc, out_dtype=hidden.dtype)
                 else:
-                    if qkv_dh_args is not None:
+                    if m_tok > 1:
+                        o_rot = self._r4kv_multiq_pack_and_attend(
+                            self.kv_cache,
+                            idx,
+                            layer,
+                            q_raw,
+                            k_raw,
+                            v_raw,
+                            pos_t=pos_t,
+                            pos_vec=pos_vec,
+                            m_tok=m_tok,
+                            ancestor_mask=ancestor_mask,
+                            qkv_dh_splits=qkv_dh_args[0] if qkv_dh_args is not None else None,
+                            dh_subspace_dim=qkv_dh_args[1] if qkv_dh_args is not None else 0,
+                            o_signs=o_lin.signs_in,
+                            o_quant_i8=False,
+                            skip_o_fwht=use_skip_o_fwht,
+                            seq_len_hint=r4_seq_len_hint,
+                        )
+                    elif qkv_dh_args is not None:
                         o_rot = self._r4kv_pack_and_attend_dh(
                             self.kv_cache,
                             idx,
@@ -2116,7 +2311,24 @@ class FastDecodeRunner:
             elif can_fuse_qk:
                 assert isinstance(self.kv_cache, (StaticE8KVCache, StaticR4KVCache))
                 if isinstance(self.kv_cache, StaticR4KVCache):
-                    if qkv_dh_args is not None:
+                    if m_tok > 1:
+                        attn_out = self._r4kv_multiq_pack_and_attend(
+                            self.kv_cache,
+                            idx,
+                            layer,
+                            q_raw,
+                            k_raw,
+                            v_raw,
+                            pos_t=pos_t,
+                            pos_vec=pos_vec,
+                            m_tok=m_tok,
+                            ancestor_mask=ancestor_mask,
+                            qkv_dh_splits=qkv_dh_args[0] if qkv_dh_args is not None else None,
+                            dh_subspace_dim=qkv_dh_args[1] if qkv_dh_args is not None else 0,
+                            keep_f32=(has_bhsd_fwht and layer.o_is_trellis),
+                            seq_len_hint=r4_seq_len_hint,
+                        )
+                    elif qkv_dh_args is not None:
                         attn_out = self._r4kv_pack_and_attend_dh(
                             self.kv_cache,
                             idx,
@@ -2132,7 +2344,7 @@ class FastDecodeRunner:
                             keep_f32=(has_bhsd_fwht and layer.o_is_trellis),
                             seq_len_hint=r4_seq_len_hint,
                         )
-                    elif m_tok == 1:
+                    else:
                         attn_out = self.kv_cache.fused_qk_norm_rope_pack_and_attend(
                             idx,
                             q_raw,
@@ -2147,49 +2359,6 @@ class FastDecodeRunner:
                             scaling=layer.scaling,
                             keep_f32=(has_bhsd_fwht and layer.o_is_trellis),
                             seq_len_hint=r4_seq_len_hint,
-                        )
-                    else:
-                        r4_cache = self.kv_cache
-                        q_nw = layer.q_norm_params[0] if layer.q_norm_params is not None else None
-                        k_nw = layer.k_norm_params[0] if layer.k_norm_params is not None else None
-                        n_eps = (
-                            layer.q_norm_params[1]
-                            if layer.q_norm_params is not None
-                            else (layer.k_norm_params[1] if layer.k_norm_params is not None else 1e-6)
-                        )
-                        w_off = (
-                            layer.q_norm_params[2]
-                            if layer.q_norm_params is not None
-                            else (layer.k_norm_params[2] if layer.k_norm_params is not None else 0.0)
-                        )
-                        bk_opt, _ = r4_cache._active_carrier(idx)
-                        q_rot_4d = cuda_ext.qk_norm_rope_r4_pack(
-                            q_raw.contiguous(),
-                            k_raw.contiguous(),
-                            v_raw.contiguous(),
-                            q_nw,
-                            k_nw,
-                            layer.cos_cache,
-                            layer.sin_cache,
-                            pos_t,
-                            r4_cache.k_packed[idx],
-                            r4_cache.k_scales[idx],
-                            r4_cache.v_packed[idx],
-                            r4_cache.v_scales[idx],
-                            r4_cache.k_bits,
-                            r4_cache.v_bits,
-                            norm_eps=n_eps,
-                            weight_offset=w_off,
-                            rotate_q=True,
-                            carrier_bk=bk_opt,
-                        )
-                        attn_out = r4_cache.tree_verify_attend(
-                            idx,
-                            q_rot_4d,
-                            prefix_len=pos_t,
-                            scaling=layer.scaling,
-                            ancestor_mask=None,
-                            q_is_rotated=True,
                         )
                 else:
                     attn_out = self.kv_cache.fused_qk_norm_rope_pack_and_attend(
@@ -3190,13 +3359,15 @@ class FastDecodeRunner:
 
     def _forward_verify_bucket(
         self,
-        verify_ids: list[int],
+        verify_ids: Sequence[int] | torch.Tensor,
         start_pos: int,
         *,
         capture_hidden: bool = False,
     ) -> torch.Tensor:
         """Run M=2..16 speculative chain verify via bucketed CUDA Graph or single PolyGraph."""
-        m_eff = len(verify_ids)
+        is_dev_tensor = isinstance(verify_ids, torch.Tensor) and verify_ids.device == self.device
+        ids_row = verify_ids.reshape(1, -1) if isinstance(verify_ids, torch.Tensor) else None
+        m_eff = int(ids_row.shape[1]) if ids_row is not None else len(verify_ids)
         want_tap = bool(capture_hidden or self._custom_tap_layers)
         if self.use_polygraph:
             max_m = self._polygraph_max_m
@@ -3207,7 +3378,11 @@ class FastDecodeRunner:
                 or m_eff > max_m
                 or (start_pos + max_m) > self.max_seq_len
             ):
-                verify_t = torch.tensor([verify_ids], dtype=torch.long, device=self.device)
+                verify_t = (
+                    ids_row.to(device=self.device, dtype=torch.long)
+                    if ids_row is not None
+                    else torch.tensor([verify_ids], dtype=torch.long, device=self.device)
+                )
                 return self._forward_range(
                     verify_t, start_pos=start_pos, last_only=False, capture_hidden=want_tap
                 )
@@ -3220,14 +3395,23 @@ class FastDecodeRunner:
             assert self._polygraph_static_pos is not None
             assert self._polygraph_static_seq_len is not None
             assert self._polygraph_static_logits is not None
-            host_ids = self._polygraph_host_ids
-            for j in range(m_eff):
-                host_ids[0, j] = int(verify_ids[j])
-            if m_eff < max_m:
-                host_ids[0, m_eff:].zero_()
-            self._polygraph_static_ids.copy_(
-                host_ids, non_blocking=(self.device.type == "cuda")
-            )
+            if is_dev_tensor:
+                assert ids_row is not None
+                self._polygraph_static_ids[:, :m_eff].copy_(ids_row)
+                if m_eff < max_m:
+                    self._polygraph_static_ids[:, m_eff:].zero_()
+            else:
+                host_ids = self._polygraph_host_ids
+                if ids_row is not None:
+                    host_ids[0, :m_eff].copy_(ids_row[0])
+                else:
+                    for j in range(m_eff):
+                        host_ids[0, j] = int(verify_ids[j])
+                if m_eff < max_m:
+                    host_ids[0, m_eff:].zero_()
+                self._polygraph_static_ids.copy_(
+                    host_ids, non_blocking=(self.device.type == "cuda")
+                )
             self._polygraph_static_pos.fill_(int(start_pos))
             self._polygraph_static_seq_len.fill_(int(start_pos + max_m))
             self._polygraph_verify_graph.replay()
@@ -3246,14 +3430,22 @@ class FastDecodeRunner:
             or m_eff > max_b
             or (start_pos + m_eff) > self.max_seq_len
         ):
-            verify_t = torch.tensor([verify_ids], dtype=torch.long, device=self.device)
+            verify_t = (
+                ids_row.to(device=self.device, dtype=torch.long)
+                if ids_row is not None
+                else torch.tensor([verify_ids], dtype=torch.long, device=self.device)
+            )
             return self._forward_range(
                 verify_t, start_pos=start_pos, last_only=False, capture_hidden=want_tap
             )
 
         bucket_m = 2 if m_eff <= 2 else (4 if m_eff <= 4 else (8 if m_eff <= 8 else 16))
         if (start_pos + bucket_m) > self.max_seq_len:
-            verify_t = torch.tensor([verify_ids], dtype=torch.long, device=self.device)
+            verify_t = (
+                ids_row.to(device=self.device, dtype=torch.long)
+                if ids_row is not None
+                else torch.tensor([verify_ids], dtype=torch.long, device=self.device)
+            )
             return self._forward_range(
                 verify_t, start_pos=start_pos, last_only=False, capture_hidden=want_tap
             )
@@ -3261,14 +3453,23 @@ class FastDecodeRunner:
         if bucket_m not in self._verify_graphs:
             self._capture_verify_graph(bucket_m, start_pos)
 
-        host_ids = self._verify_host_ids[bucket_m]
-        for j in range(m_eff):
-            host_ids[0, j] = int(verify_ids[j])
-        if m_eff < bucket_m:
-            host_ids[0, m_eff:].zero_()
-        self._verify_static_ids[bucket_m].copy_(
-            host_ids, non_blocking=(self.device.type == "cuda")
-        )
+        if is_dev_tensor:
+            assert ids_row is not None
+            self._verify_static_ids[bucket_m][:, :m_eff].copy_(ids_row)
+            if m_eff < bucket_m:
+                self._verify_static_ids[bucket_m][:, m_eff:].zero_()
+        else:
+            host_ids = self._verify_host_ids[bucket_m]
+            if ids_row is not None:
+                host_ids[0, :m_eff].copy_(ids_row[0])
+            else:
+                for j in range(m_eff):
+                    host_ids[0, j] = int(verify_ids[j])
+            if m_eff < bucket_m:
+                host_ids[0, m_eff:].zero_()
+            self._verify_static_ids[bucket_m].copy_(
+                host_ids, non_blocking=(self.device.type == "cuda")
+            )
         self._verify_static_pos[bucket_m].fill_(int(start_pos))
         self._verify_static_seq_len[bucket_m].fill_(int(start_pos + bucket_m))
         self._verify_graphs[bucket_m].replay()
@@ -3351,14 +3552,16 @@ class FastDecodeRunner:
 
     def _forward_verify_tree_bucket(
         self,
-        verify_ids: list[int],
+        verify_ids: Sequence[int] | torch.Tensor,
         start_pos: int,
         ancestor_mask: torch.Tensor,
         *,
         capture_hidden: bool = False,
     ) -> torch.Tensor:
         """Run M=2..16 speculative tree verify via bucketed CUDA Graph (M in {4, 8, 16})."""
-        m_eff = len(verify_ids)
+        is_dev_tensor = isinstance(verify_ids, torch.Tensor) and verify_ids.device == self.device
+        ids_row = verify_ids.reshape(1, -1) if isinstance(verify_ids, torch.Tensor) else None
+        m_eff = int(ids_row.shape[1]) if ids_row is not None else len(verify_ids)
         bucket_m = 4 if m_eff <= 4 else (8 if m_eff <= 8 else 16)
         want_tap = bool(capture_hidden or self._custom_tap_layers)
         if (
@@ -3368,7 +3571,11 @@ class FastDecodeRunner:
             or m_eff > 16
             or (start_pos + bucket_m) > self.max_seq_len
         ):
-            verify_t = torch.tensor([verify_ids], dtype=torch.long, device=self.device)
+            verify_t = (
+                ids_row.to(device=self.device, dtype=torch.long)
+                if ids_row is not None
+                else torch.tensor([verify_ids], dtype=torch.long, device=self.device)
+            )
             return self._forward_range(
                 verify_t,
                 start_pos=start_pos,
@@ -3398,20 +3605,31 @@ class FastDecodeRunner:
 
         max_p = self.max_seq_len - 1
         pad_pos_val = min(max_p, start_pos)
-        host_ids = self._verify_tree_host_ids[bucket_m]
         host_pos_vec = self._verify_tree_host_pos_vec[bucket_m]
         host_mask = self._verify_tree_host_mask[bucket_m]
         for j in range(m_eff):
-            host_ids[0, j] = int(verify_ids[j])
             host_pos_vec[j] = min(max_p, start_pos + depths[j])
             host_mask[j] = int(mask_list[j])
         if m_eff < bucket_m:
-            host_ids[0, m_eff:].zero_()
             host_pos_vec[m_eff:].fill_(pad_pos_val)
             host_mask[m_eff:].fill_(1)
 
         nb = self.device.type == "cuda"
-        self._verify_tree_static_ids[bucket_m].copy_(host_ids, non_blocking=nb)
+        if is_dev_tensor:
+            assert ids_row is not None
+            self._verify_tree_static_ids[bucket_m][:, :m_eff].copy_(ids_row)
+            if m_eff < bucket_m:
+                self._verify_tree_static_ids[bucket_m][:, m_eff:].zero_()
+        else:
+            host_ids = self._verify_tree_host_ids[bucket_m]
+            if ids_row is not None:
+                host_ids[0, :m_eff].copy_(ids_row[0])
+            else:
+                for j in range(m_eff):
+                    host_ids[0, j] = int(verify_ids[j])
+            if m_eff < bucket_m:
+                host_ids[0, m_eff:].zero_()
+            self._verify_tree_static_ids[bucket_m].copy_(host_ids, non_blocking=nb)
         self._verify_tree_static_pos[bucket_m].fill_(int(start_pos))
         self._verify_tree_static_pos_vec[bucket_m].copy_(host_pos_vec, non_blocking=nb)
         self._verify_tree_static_seq_len[bucket_m].fill_(int(start_pos + bucket_m))
@@ -3860,7 +4078,7 @@ class FastDecodeRunner:
         if self.use_polygraph and ancestor_mask is None:
             if graph_tap_ok and 1 <= m_eff <= self._polygraph_max_m:
                 return self._forward_verify_bucket(
-                    [int(t) for t in ids_2d[0].detach().cpu().tolist()],
+                    ids_2d,
                     start_pos=int(start_pos),
                     capture_hidden=bool(capture_hidden),
                 )
@@ -3877,13 +4095,13 @@ class FastDecodeRunner:
                 max_b = 16 if isinstance(self.kv_cache, StaticR4KVCache) else 8
                 if m_eff <= max_b:
                     return self._forward_verify_bucket(
-                        [int(t) for t in ids_2d[0].detach().cpu().tolist()],
+                        ids_2d,
                         start_pos=int(start_pos),
                         capture_hidden=bool(capture_hidden),
                     )
             elif isinstance(self.kv_cache, StaticR4KVCache):
                 return self._forward_verify_tree_bucket(
-                    [int(t) for t in ids_2d[0].detach().cpu().tolist()],
+                    ids_2d,
                     start_pos=int(start_pos),
                     ancestor_mask=ancestor_mask,
                     capture_hidden=bool(capture_hidden),
@@ -4838,7 +5056,21 @@ class FastDecodeRunner:
                             capture_hidden=need_hidden_tap,
                         )
                     else:
-                        v_ids_t = torch.tensor([verify_ids], dtype=torch.long, device=self.device)
+                        n_v = len(verify_ids)
+                        if self.device.type == "cuda" and n_v <= 16:
+                            pin_ids = getattr(self, "_gen_verify_pin_ids", None)
+                            gpu_ids = getattr(self, "_gen_verify_gpu_ids", None)
+                            if pin_ids is None or gpu_ids is None or gpu_ids.device != self.device:
+                                pin_ids = torch.empty((1, 16), dtype=torch.long, pin_memory=True)
+                                gpu_ids = torch.empty((1, 16), dtype=torch.long, device=self.device)
+                                self._gen_verify_pin_ids = pin_ids
+                                self._gen_verify_gpu_ids = gpu_ids
+                            for j in range(n_v):
+                                pin_ids[0, j] = int(verify_ids[j])
+                            v_ids_t = gpu_ids[:, :n_v]
+                            v_ids_t.copy_(pin_ids[:, :n_v], non_blocking=True)
+                        else:
+                            v_ids_t = torch.tensor([verify_ids], dtype=torch.long, device=self.device)
                         verify_logits = self.verify_tokens(
                             v_ids_t,
                             start_pos=cur_pos,
@@ -4881,21 +5113,36 @@ class FastDecodeRunner:
 
                 if committed_toks:
                     if need_hidden_tap:
-                        path_t = torch.tensor(
-                            ver.accepted_path_indices, dtype=torch.long, device=self.device
-                        )
+                        acc_idx = ver.accepted_path_indices
+                        n_keep = len(acc_idx)
                         last_h = getattr(self, "_last_hidden_tap", None)
                         layer_taps = getattr(self, "_last_layer_taps", None)
-                        kept_h = (
-                            last_h.index_select(1, path_t)[:, -1:, :]
-                            if last_h is not None
-                            else None
-                        )
-                        kept_taps = (
-                            tuple(t.index_select(1, path_t) for t in layer_taps)
-                            if layer_taps is not None
-                            else None
-                        )
+                        if n_keep > 0:
+                            last_idx = int(acc_idx[-1])
+                            kept_h = (
+                                last_h[:, last_idx : last_idx + 1, :]
+                                if last_h is not None
+                                else None
+                            )
+                            if layer_taps is not None:
+                                if list(acc_idx) == list(range(n_keep)):
+                                    kept_taps = tuple(t[:, :n_keep, :] for t in layer_taps)
+                                else:
+                                    path_t = torch.tensor(
+                                        acc_idx, dtype=torch.long, device=self.device
+                                    )
+                                    kept_taps = tuple(
+                                        t.index_select(1, path_t) for t in layer_taps
+                                    )
+                            else:
+                                kept_taps = None
+                        else:
+                            kept_h = last_h[:, :0, :] if last_h is not None else None
+                            kept_taps = (
+                                tuple(t[:, :0, :] for t in layer_taps)
+                                if layer_taps is not None
+                                else None
+                            )
                         active_spec.observe_tokens(
                             committed_toks,
                             hidden=kept_h,

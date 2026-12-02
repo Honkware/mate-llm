@@ -6177,7 +6177,31 @@ class MateEngine:
                             )
                     return
 
-                gen_params = inspect.signature(self.step_backend.generate).parameters
+                gen_fn = self.step_backend.generate
+                fn_key = getattr(gen_fn, "__func__", None)
+                sig_cache: dict[Any, tuple[frozenset[str], str | None]] | None = getattr(
+                    type(self), "_step_gen_sig_cache", None
+                )
+                if sig_cache is None:
+                    sig_cache = {}
+                    setattr(type(self), "_step_gen_sig_cache", sig_cache)
+                cache_key = (type(self.step_backend), fn_key) if fn_key is not None else None
+                sig_info = sig_cache.get(cache_key) if cache_key is not None else None
+                if sig_info is None:
+                    raw_params = inspect.signature(gen_fn).parameters
+                    p_names = frozenset(raw_params.keys())
+                    cb_name = next(
+                        (
+                            name
+                            for name in ("on_token", "token_callback", "on_tokens")
+                            if name in p_names
+                        ),
+                        None,
+                    )
+                    sig_info = (p_names, cb_name)
+                    if cache_key is not None and len(sig_cache) < 256:
+                        sig_cache[cache_key] = sig_info
+                gen_params, cb_param = sig_info
                 gen_kw: dict[str, Any] = {
                     "max_new_tokens": int(max_tokens),
                     "temperature": float(temperature),
@@ -6188,10 +6212,6 @@ class MateEngine:
                 if "stop" in gen_params:
                     gen_kw["stop"] = stop
 
-                cb_param = next(
-                    (name for name in ("on_token", "token_callback", "on_tokens") if name in gen_params),
-                    None,
-                )
                 if cb_param is not None:
                     tok_q: queue.Queue[Any] = queue.Queue()
                     done_sentinel = object()
@@ -6223,32 +6243,52 @@ class MateEngine:
                     stopped_by_seq = False
                     matched_stop_seq = None
                     completed_tel = False
+                    saw_done = False
                     try:
-                        while True:
+                        while not saw_done:
                             item = tok_q.get()
                             if item is done_sentinel:
                                 break
+                            batch_items = [item]
+                            while not tok_q.empty():
+                                try:
+                                    nxt_item = tok_q.get_nowait()
+                                except queue.Empty:
+                                    break
+                                if nxt_item is done_sentinel:
+                                    saw_done = True
+                                    break
+                                batch_items.append(nxt_item)
                             if stopped_by_seq:
                                 continue
-                            if isinstance(item, str):
-                                if item:
-                                    if not emitted_first:
+                            batch_tids: list[int] = []
+                            for cur_item in batch_items:
+                                if isinstance(cur_item, str):
+                                    if batch_tids:
+                                        piece = detok.step_batch(batch_tids)
+                                        if piece:
+                                            pending_text += piece
+                                        batch_tids.clear()
+                                    if cur_item:
+                                        if not emitted_first:
+                                            self.telemetry.on_token_emitted(spec_req_id)
+                                            emitted_first = True
+                                        pending_text += cur_item
+                                elif isinstance(cur_item, (list, tuple)):
+                                    for t in cur_item:
+                                        batch_tids.append(int(t))
+                                        streamed_toks += 1
                                         self.telemetry.on_token_emitted(spec_req_id)
                                         emitted_first = True
-                                    pending_text += item
-                            else:
-                                tids = (
-                                    [int(t) for t in item]
-                                    if isinstance(item, (list, tuple))
-                                    else [int(item)]
-                                )
-                                for tid in tids:
+                                else:
+                                    batch_tids.append(int(cur_item))
                                     streamed_toks += 1
                                     self.telemetry.on_token_emitted(spec_req_id)
                                     emitted_first = True
-                                    piece = detok.step(tid)
-                                    if piece:
-                                        pending_text += piece
+                            if batch_tids:
+                                piece = detok.step_batch(batch_tids)
+                                if piece:
+                                    pending_text += piece
 
                             if pending_text:
                                 if stop_seqs:

@@ -477,7 +477,9 @@ class DoubleHadamardTrellisLinear(nn.Module):
         if z.is_cuda and not torch.is_grad_enabled():
             from . import cuda_ext
             if cuda_ext.is_available() and self.subspace_dim_out in (64, 128):
-                y_pad = cuda_ext.signed_fwht(z, self.signs_out, self.subspace_dim_out, inverse=True)
+                y_pad = cuda_ext.signed_fwht(
+                    z, self.signs_out, self.subspace_dim_out, inverse=True, out_dtype=z.dtype
+                )
                 if y_pad.dtype != z.dtype:
                     y_pad = y_pad.to(z.dtype)
                 y = y_pad[..., : self.out_features]
@@ -511,7 +513,7 @@ def _time_forward_ms(
             _ = module(x)
         _sync_device(device)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    return elapsed_ms / float(max(1, iters))
+    return max(elapsed_ms / float(max(1, iters)), 1e-6)
 
 
 def _mse_and_sqnr(ref: torch.Tensor, hat: torch.Tensor) -> tuple[float, float]:

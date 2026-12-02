@@ -5,25 +5,26 @@ while keeping verification batches within M <= 8 tokens.
 """
 from __future__ import annotations
 
-from array import array
-from collections import deque
-from contextlib import contextmanager
-from dataclasses import dataclass, field
 import heapq
 import json
 import math
-from pathlib import Path
+import os
 import threading
 import time
-from typing import Any, Callable, Iterator, Mapping, Sequence
+from array import array
+from collections import deque
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 from ._hf_utils import (
     _apply_partial_rope,
-    _cache_kwarg_name,
     _extract_past_kv,
     _get_callable_signature_info,
     _infer_model_device,
@@ -471,7 +472,7 @@ class FRSpecVocabHead(nn.Module):
     ) -> FRSpecVocabHead:
         if vocab_limit < 1:
             raise ValueError(f"vocab_limit must be >= 1, got {vocab_limit}")
-        w = lm_head if isinstance(lm_head, torch.Tensor) else getattr(lm_head, "weight")
+        w = lm_head if isinstance(lm_head, torch.Tensor) else lm_head.weight
         full_v = int(w.shape[0])
         eff_v = min(full_v, valid_vocab_size) if valid_vocab_size is not None else full_v
 
@@ -492,7 +493,7 @@ class FRSpecVocabHead(nn.Module):
     ) -> FRSpecVocabHead:
         if vocab_limit < 1:
             raise ValueError(f"vocab_limit must be >= 1, got {vocab_limit}")
-        w = lm_head if isinstance(lm_head, torch.Tensor) else getattr(lm_head, "weight")
+        w = lm_head if isinstance(lm_head, torch.Tensor) else lm_head.weight
         full_v = int(w.shape[0])
         eff_v = min(full_v, valid_vocab_size) if valid_vocab_size is not None else full_v
         limit = min(vocab_limit, eff_v)
@@ -732,10 +733,8 @@ class _SlidingWindowKVRing:
 
     def crop(self, new_len: int) -> None:
         target = max(0, int(new_len))
-        if target < self._total_len:
-            self._total_len = target
-        if self._total_len < self._start_pos:
-            self._start_pos = self._total_len
+        self._total_len = min(self._total_len, target)
+        self._start_pos = min(self._start_pos, self._total_len)
 
     def _ensure_buf(self, k: torch.Tensor) -> None:
         b, n_kv, _, d = k.shape
@@ -747,8 +746,8 @@ class _SlidingWindowKVRing:
             or self._k_buf.device != k.device
             or self._k_buf.dtype != k.dtype
         ):
-            self._k_buf = torch.empty((b, n_kv, self.window_size, d), device=k.device, dtype=k.dtype)
-            self._v_buf = torch.empty((b, n_kv, self.window_size, d), device=k.device, dtype=k.dtype)
+            self._k_buf = torch.zeros((b, n_kv, self.window_size, d), device=k.device, dtype=k.dtype)
+            self._v_buf = torch.zeros((b, n_kv, self.window_size, d), device=k.device, dtype=k.dtype)
             self._total_len = 0
             self._start_pos = 0
 
@@ -916,12 +915,137 @@ def _build_mtp_rope_tables(
     return emb.cos(), emb.sin()
 
 
-class Int4MtpLinear(nn.Module):
-    """Compact symmetric per-row Int4 linear layer (packed uint8 nibbles + bf16/fp16 row scales).
+class Int4ScratchWorkspace:
+    """Per-device pre-allocated CUDA scratch buffers for bare-metal INT4 GEMM/GEMV."""
 
-    Reduces BF16 MTP backbone weights by ~4x (e.g. 810 MiB -> ~205 MiB) while staying
-    pure-tensor and CUDA-graph safe on both CPU and CUDA.
-    """
+    __slots__ = (
+        "_retired",
+        "argmax_out",
+        "cta_idx",
+        "cta_vals",
+        "device",
+        "topk_idx_out",
+        "topk_vals_out",
+        "x_q8_u32",
+        "x_scale",
+        "x_sum8",
+    )
+
+    def __init__(
+        self,
+        device: torch.device,
+        *,
+        init_m: int = 32,
+        init_k_pad: int = 32768,
+        init_vocab: int = 262144,
+    ) -> None:
+        self.device = device
+        self._retired: list[torch.Tensor] = []
+        max_groups = max(1, init_k_pad // 32)
+        max_ctas = max(1, (init_vocab + 63) // 64)
+        max_topk_elems = max(init_m * max_ctas, init_m * ((init_vocab + 255) // 256) * 16)
+        self.x_q8_u32 = torch.empty((init_m * (init_k_pad // 4),), dtype=torch.int32, device=device)
+        self.x_scale = torch.empty((init_m * max_groups,), dtype=torch.float32, device=device)
+        self.x_sum8 = torch.empty((init_m * max_groups,), dtype=torch.int32, device=device)
+        self.cta_vals = torch.empty((max_topk_elems,), dtype=torch.float32, device=device)
+        self.cta_idx = torch.empty((max_topk_elems,), dtype=torch.int32, device=device)
+        self.argmax_out = torch.empty((32,), dtype=torch.int64, device=device)
+        self.topk_vals_out = torch.empty((32, 16), dtype=torch.float32, device=device)
+        self.topk_idx_out = torch.empty((32, 16), dtype=torch.int64, device=device)
+
+    def get_buffers(
+        self,
+        m: int,
+        k_pad: int,
+        group_size: int,
+        out_features: int,
+        epilogue_mode: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Return workspace buffers without freeing graph-captured tensors on oversize eager calls."""
+        capturing = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        req_q8 = max(1, m * (k_pad // 4))
+        req_grp = max(1, m * (k_pad // group_size))
+        x_q8 = (
+            self.x_q8_u32
+            if (capturing or self.x_q8_u32.numel() >= req_q8)
+            else torch.empty((req_q8,), dtype=torch.int32, device=self.device)
+        )
+        x_sc = (
+            self.x_scale
+            if (capturing or self.x_scale.numel() >= req_grp)
+            else torch.empty((req_grp,), dtype=torch.float32, device=self.device)
+        )
+        x_s8 = (
+            self.x_sum8
+            if (capturing or self.x_sum8.numel() >= req_grp)
+            else torch.empty((req_grp,), dtype=torch.int32, device=self.device)
+        )
+        if epilogue_mode == 0:
+            if 2 <= m <= 16 and out_features < 16384:
+                split_k = 2 if out_features > 8192 else 4
+                req_lin = max(1, split_k * m * out_features)
+                c_vals_lin = (
+                    self.cta_vals
+                    if (capturing or self.cta_vals.numel() >= req_lin)
+                    else torch.empty((req_lin,), dtype=torch.float32, device=self.device)
+                )
+                return x_q8, x_sc, x_s8, c_vals_lin, None
+            return x_q8, x_sc, x_s8, None, None
+        req_ctas = ((out_features + 63) // 64) if epilogue_mode == 1 else ((out_features + 255) // 256)
+        req_cta_elems = max(1, m * req_ctas * (16 if epilogue_mode == 2 else 1))
+        c_vals = (
+            self.cta_vals
+            if (capturing or self.cta_vals.numel() >= req_cta_elems)
+            else torch.empty((req_cta_elems,), dtype=torch.float32, device=self.device)
+        )
+        c_idx = (
+            self.cta_idx
+            if (capturing or self.cta_idx.numel() >= req_cta_elems)
+            else torch.empty((req_cta_elems,), dtype=torch.int32, device=self.device)
+        )
+        return x_q8, x_sc, x_s8, c_vals, c_idx
+
+    def ensure(self, m: int, k_pad: int, group_size: int, out_features: int, epilogue_mode: int) -> None:
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return
+        req_q8 = max(1, m * (k_pad // 4))
+        if self.x_q8_u32.numel() < req_q8:
+            self._retired.append(self.x_q8_u32)
+            self.x_q8_u32 = torch.empty((req_q8,), dtype=torch.int32, device=self.device)
+        req_grp = max(1, m * (k_pad // group_size))
+        if self.x_scale.numel() < req_grp:
+            self._retired.append(self.x_scale)
+            self.x_scale = torch.empty((req_grp,), dtype=torch.float32, device=self.device)
+        if self.x_sum8.numel() < req_grp:
+            self._retired.append(self.x_sum8)
+            self.x_sum8 = torch.empty((req_grp,), dtype=torch.int32, device=self.device)
+        if epilogue_mode != 0:
+            req_ctas = ((out_features + 63) // 64) if epilogue_mode == 1 else ((out_features + 255) // 256)
+            req_cta_elems = max(1, m * req_ctas * (16 if epilogue_mode == 2 else 1))
+            if self.cta_vals.numel() < req_cta_elems:
+                self._retired.append(self.cta_vals)
+                self.cta_vals = torch.empty((req_cta_elems,), dtype=torch.float32, device=self.device)
+            if self.cta_idx.numel() < req_cta_elems:
+                self._retired.append(self.cta_idx)
+                self.cta_idx = torch.empty((req_cta_elems,), dtype=torch.int32, device=self.device)
+
+
+_INT4_WORKSPACES: dict[torch.device, Int4ScratchWorkspace] = {}
+
+
+def get_int4_scratch_workspace(device: torch.device) -> Int4ScratchWorkspace:
+    dev = torch.device(device)
+    if dev.type == "cuda" and dev.index is None:
+        dev = torch.device("cuda", torch.cuda.current_device())
+    ws = _INT4_WORKSPACES.get(dev)
+    if ws is None:
+        ws = Int4ScratchWorkspace(dev)
+        _INT4_WORKSPACES[dev] = ws
+    return ws
+
+
+class Int4MtpLinear(nn.Module):
+    """Group-32/64/128 32-element half-split INT4 linear layer with fused Argmax/Top-16 epilogues."""
 
     def __init__(
         self,
@@ -930,10 +1054,22 @@ class Int4MtpLinear(nn.Module):
         in_features: int,
         out_features: int,
         bias: torch.Tensor | None = None,
+        *,
+        group_size: int | None = None,
+        out_dtype: torch.dtype | None = None,
     ) -> None:
         super().__init__()
         self.in_features = int(in_features)
         self.out_features = int(out_features)
+        k_pad = int(qweight.shape[1]) * 2
+        if group_size is None:
+            num_g = max(1, int(qscale.shape[1])) if qscale.ndim == 2 else 1
+            inferred_g = k_pad // num_g
+            self.group_size = inferred_g if inferred_g in (32, 64, 128) else 128
+        else:
+            self.group_size = int(group_size)
+        self.k_pad = k_pad
+        self._out_dtype = qscale.dtype if out_dtype is None else out_dtype
         self.register_buffer("qweight", qweight.detach().contiguous())
         self.register_buffer("qscale", qscale.detach().contiguous())
         if bias is not None:
@@ -943,7 +1079,7 @@ class Int4MtpLinear(nn.Module):
 
     @property
     def dtype(self) -> torch.dtype:
-        return self.qscale.dtype
+        return self._out_dtype
 
     @classmethod
     @torch.no_grad()
@@ -951,41 +1087,233 @@ class Int4MtpLinear(nn.Module):
         cls,
         weight: torch.Tensor,
         bias: torch.Tensor | None = None,
+        *,
+        group_size: int = 128,
     ) -> Int4MtpLinear:
-        """Quantize a 2D [out_features, in_features] weight into symmetric per-row Int4."""
+        """Quantize a 2D [out_features, in_features] weight into Group-32/64/128 half-split INT4."""
         if weight.ndim != 2:
             raise ValueError(f"Int4MtpLinear weight must be 2D, got shape {tuple(weight.shape)}")
+        from mate.cuda_ext._ops_spec import pack_int4_half_split
+
         out_features, in_features = int(weight.shape[0]), int(weight.shape[1])
-        scale_dtype = weight.dtype if weight.dtype in (torch.bfloat16, torch.float16) else torch.float32
-        w = weight.detach().float()
-        max_abs = w.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8)
-        scale = max_abs / 7.0
-        q = torch.round(w / scale).clamp(-7.0, 7.0).to(torch.int8)
-        if in_features % 2 != 0:
-            q = F.pad(q, (0, 1), value=0)
-        u = (q + 8).to(torch.uint8)
-        packed = (u[:, 0::2] & 0x0F) | ((u[:, 1::2] & 0x0F) << 4)
+        qweight, qscale, eff_g = pack_int4_half_split(weight, group_size=group_size)
         return cls(
-            qweight=packed.contiguous(),
-            qscale=scale.to(dtype=scale_dtype).contiguous(),
+            qweight=qweight,
+            qscale=qscale,
             in_features=in_features,
             out_features=out_features,
             bias=bias,
+            group_size=eff_g,
+            out_dtype=weight.dtype,
         )
 
     def dequantize(self, dtype: torch.dtype | None = None) -> torch.Tensor:
-        eff_dtype = self.qscale.dtype if dtype is None else dtype
-        lo = (self.qweight & 0x0F).to(torch.int8) - 8
-        hi = ((self.qweight >> 4) & 0x0F).to(torch.int8) - 8
-        unpacked = torch.stack((lo, hi), dim=-1).reshape(self.out_features, -1)
-        if unpacked.shape[1] != self.in_features:
-            unpacked = unpacked[:, : self.in_features]
-        return unpacked.to(dtype=eff_dtype) * self.qscale.to(dtype=eff_dtype)
+        from mate.cuda_ext._ops_spec import unpack_int4_half_split
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        eff_dtype = self._out_dtype if dtype is None else dtype
+        return unpack_int4_half_split(
+            self.qweight,
+            self.qscale,
+            self.in_features,
+            self.group_size,
+            dtype=eff_dtype,
+        )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
+        softcap: float | None = None,
+    ) -> torch.Tensor:
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, self.in_features)
+        m = int(x_2d.shape[0])
+        cap = float(softcap) if (softcap is not None and softcap > 0.0) else 0.0
+
+        if x_2d.is_cuda and self.qweight.is_cuda:
+            from mate.cuda_ext._ops_spec import (
+                INT4_EPI_LINEAR,
+                has_dflash_int4_ops,
+                int4_gemm,
+            )
+
+            if has_dflash_int4_ops():
+                ws = get_int4_scratch_workspace(x_2d.device)
+                x_q8, x_sc, x_s8, c_vals, _ = ws.get_buffers(
+                    m, self.k_pad, self.group_size, self.out_features, INT4_EPI_LINEAR
+                )
+                out_2d = (
+                    out.reshape(m, self.out_features)
+                    if out is not None
+                    else torch.empty((m, self.out_features), dtype=x.dtype, device=x.device)
+                )
+                int4_gemm(
+                    x_2d,
+                    self.qweight,
+                    self.qscale,
+                    self.group_size,
+                    bias=self.bias,
+                    softcap=cap,
+                    epilogue_mode=INT4_EPI_LINEAR,
+                    x_q8_u32=x_q8,
+                    x_scale=x_sc,
+                    x_sum8=x_s8,
+                    cta_vals=c_vals,
+                    out_y=out_2d,
+                )
+                return out_2d.reshape(*orig_shape[:-1], self.out_features)
+
         w = self.dequantize(x.dtype)
-        b = None if self.bias is None else self.bias.to(dtype=x.dtype)
-        return F.linear(x, w, b)
+        b = None if self.bias is None else self.bias.to(device=x.device, dtype=x.dtype)
+        y = F.linear(x_2d, w, b)
+        if cap > 0.0:
+            y = (torch.tanh(y.to(torch.float32) / cap) * cap).to(dtype=x.dtype)
+        if out is not None:
+            out.reshape(m, self.out_features).copy_(y)
+            return out
+        return y.reshape(*orig_shape[:-1], self.out_features)
+
+    def forward_argmax(
+        self,
+        x: torch.Tensor,
+        *,
+        valid_vocab_size: int | None = None,
+        softcap: float | None = None,
+        d2t: torch.Tensor | None = None,
+        out_tok: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        from mate.cuda_ext._ops_spec import (
+            INT4_EPI_ARGMAX,
+            has_dflash_int4_ops,
+            int4_gemm,
+        )
+
+        x_2d = x.reshape(-1, self.in_features)
+        m = int(x_2d.shape[0])
+        cap = float(softcap) if (softcap is not None and softcap > 0.0) else 0.0
+        eff_v = int(valid_vocab_size) if (valid_vocab_size is not None and valid_vocab_size > 0) else 0
+
+        if x_2d.is_cuda and self.qweight.is_cuda and m <= 16 and has_dflash_int4_ops():
+            ws = get_int4_scratch_workspace(x_2d.device)
+            x_q8, x_sc, x_s8, c_vals, c_idx = ws.get_buffers(
+                m, self.k_pad, self.group_size, self.out_features, INT4_EPI_ARGMAX
+            )
+            target_out = out_tok if out_tok is not None else ws.argmax_out[:m]
+            int4_gemm(
+                x_2d,
+                self.qweight,
+                self.qscale,
+                self.group_size,
+                bias=self.bias,
+                softcap=cap,
+                epilogue_mode=INT4_EPI_ARGMAX,
+                valid_vocab_size=eff_v,
+                x_q8_u32=x_q8,
+                x_scale=x_sc,
+                x_sum8=x_s8,
+                cta_vals=c_vals,
+                cta_idx=c_idx,
+                out_idx=target_out,
+                d2t=d2t,
+            )
+            return target_out if out_tok is not None else target_out.clone()
+
+        logits = self.forward(x_2d, softcap=softcap).to(torch.float32)
+        if 0 < eff_v < self.out_features:
+            logits = logits[:, :eff_v]
+        toks = torch.argmax(logits, dim=-1).to(dtype=torch.int64)
+        if d2t is not None and d2t.numel() >= self.out_features:
+            toks = toks + d2t.to(device=toks.device, dtype=torch.int64)[toks]
+        if out_tok is not None:
+            out_tok.view(-1)[:m].copy_(toks.to(dtype=out_tok.dtype))
+            return out_tok
+        return toks
+
+    def forward_topk(
+        self,
+        x: torch.Tensor,
+        k: int = 16,
+        *,
+        valid_vocab_size: int | None = None,
+        softcap: float | None = None,
+        out_vals: torch.Tensor | None = None,
+        out_idx: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        from mate.cuda_ext._ops_spec import (
+            INT4_EPI_TOPK16,
+            has_dflash_int4_ops,
+            int4_gemm,
+        )
+
+        x_2d = x.reshape(-1, self.in_features)
+        m = int(x_2d.shape[0])
+        tk = int(k)
+        cap = float(softcap) if (softcap is not None and softcap > 0.0) else 0.0
+        eff_v = int(valid_vocab_size) if (valid_vocab_size is not None and valid_vocab_size > 0) else 0
+
+        if (
+            x_2d.is_cuda
+            and self.qweight.is_cuda
+            and m <= 16
+            and 1 <= tk <= 16
+            and has_dflash_int4_ops()
+        ):
+            ws = get_int4_scratch_workspace(x_2d.device)
+            x_q8, x_sc, x_s8, c_vals, c_idx = ws.get_buffers(
+                m, self.k_pad, self.group_size, self.out_features, INT4_EPI_TOPK16
+            )
+            tv = (
+                out_vals
+                if out_vals is not None
+                else torch.empty((m, tk), dtype=torch.float32, device=x_2d.device)
+            )
+            ti = (
+                out_idx
+                if out_idx is not None
+                else torch.empty((m, tk), dtype=torch.int64, device=x_2d.device)
+            )
+            int4_gemm(
+                x_2d,
+                self.qweight,
+                self.qscale,
+                self.group_size,
+                bias=self.bias,
+                softcap=cap,
+                epilogue_mode=INT4_EPI_TOPK16,
+                valid_vocab_size=eff_v,
+                top_k=tk,
+                x_q8_u32=x_q8,
+                x_scale=x_sc,
+                x_sum8=x_s8,
+                cta_vals=c_vals,
+                cta_idx=c_idx,
+                out_vals=tv,
+                out_idx=ti,
+            )
+            return tv, ti
+
+        logits = self.forward(x_2d, softcap=softcap).to(torch.float32)
+        lim = eff_v if (0 < eff_v < self.out_features) else self.out_features
+        k_avail = min(tk, lim)
+        vals, idx = torch.topk(logits[:, :lim], k_avail, dim=-1, largest=True, sorted=True)
+        idx = idx.to(dtype=torch.int64)
+        if k_avail < tk:
+            vals = torch.cat(
+                (vals, torch.full((m, tk - k_avail), float("-inf"), dtype=torch.float32, device=x_2d.device)),
+                dim=-1,
+            )
+            idx = torch.cat(
+                (idx, torch.zeros((m, tk - k_avail), dtype=torch.int64, device=x_2d.device)),
+                dim=-1,
+            )
+        if out_vals is not None:
+            out_vals.view(-1)[: m * tk].view(m, tk).copy_(vals)
+            vals = out_vals
+        if out_idx is not None:
+            out_idx.view(-1)[: m * tk].view(m, tk).copy_(idx.to(dtype=out_idx.dtype))
+            idx = out_idx
+        return vals, idx
 
 
 def _infer_attn_head_layout(
@@ -1134,7 +1462,7 @@ class _StaticCausalSelfAttn(nn.Module):
         if rotary_dim is not None:
             eff_rot = int(rotary_dim)
         elif partial_rotary_factor is not None:
-            eff_rot = int(round(self.head_dim * float(partial_rotary_factor)))
+            eff_rot = round(self.head_dim * float(partial_rotary_factor))
             eff_rot -= eff_rot % 2
         elif rope_theta is not None:
             eff_rot = self.head_dim
@@ -1185,13 +1513,13 @@ class _StaticCausalSelfAttn(nn.Module):
         return F.linear(inp, self.o_w, self.o_b)
 
     @torch.no_grad()
-    def quantize_4bit_(self) -> None:
+    def quantize_4bit_(self, group_size: int = 128) -> None:
         if self.quantized_4bit:
             return
-        self.q_q4 = Int4MtpLinear.from_weight(self.q_w, self.q_b)
-        self.k_q4 = Int4MtpLinear.from_weight(self.k_w, self.k_b)
-        self.v_q4 = Int4MtpLinear.from_weight(self.v_w, self.v_b)
-        self.o_q4 = Int4MtpLinear.from_weight(self.o_w, self.o_b)
+        self.q_q4 = Int4MtpLinear.from_weight(self.q_w, self.q_b, group_size=group_size)
+        self.k_q4 = Int4MtpLinear.from_weight(self.k_w, self.k_b, group_size=group_size)
+        self.v_q4 = Int4MtpLinear.from_weight(self.v_w, self.v_b, group_size=group_size)
+        self.o_q4 = Int4MtpLinear.from_weight(self.o_w, self.o_b, group_size=group_size)
         empty = torch.empty((0,), dtype=self.q_w.dtype, device=self.q_w.device)
         self.q_w = empty
         self.k_w = empty
@@ -1276,6 +1604,29 @@ class _StaticCausalSelfAttn(nn.Module):
         merged = attn_out.transpose(1, 2).contiguous().view(b, s, self.num_heads * self.head_dim)
         out = self._proj_o(merged).to(dtype=residual.dtype)
         return residual + out
+
+    def append_kv_only(self, x: torch.Tensor) -> None:
+        """Populate kv_ring keys and values for x without running Q/SDPA/O projections."""
+        h = (
+            _rms_norm(x, self.attn_norm_w, eps=self.rms_eps, qwen35_norm=self.qwen35_norm)
+            if self.attn_norm_w is not None
+            else x
+        )
+        inp = h.to(dtype=self._compute_dtype(x.dtype))
+        b, s, _ = inp.shape
+        k_heads = self._proj_k(inp).view(b, s, self.num_kv_heads, self.head_dim)
+        v_heads = self._proj_v(inp).view(b, s, self.num_kv_heads, self.head_dim)
+        if self.k_norm_w is not None:
+            k_heads = _rms_norm(k_heads, self.k_norm_w, eps=self.rms_eps, qwen35_norm=self.qwen35_norm)
+        k = k_heads.transpose(1, 2)
+        v = v_heads.transpose(1, 2)
+        if self.rotary_dim > 0 and self.rope_cos is not None and self.rope_sin is not None:
+            pos_start = self.kv_ring.seq_len
+            pos_ids = (torch.arange(s, device=k.device, dtype=torch.long) + pos_start) % self.max_seq_len
+            cos = self.rope_cos.index_select(0, pos_ids).view(1, 1, s, self.rotary_dim).to(dtype=k.dtype)
+            sin = self.rope_sin.index_select(0, pos_ids).view(1, 1, s, self.rotary_dim).to(dtype=k.dtype)
+            _, k = _apply_partial_rope(k, k, cos, sin)
+        self.kv_ring.update(k, v)
 
     def forward_static_step(
         self,
@@ -1422,13 +1773,15 @@ class _StateDictMTPLayer(nn.Module):
         return self.self_attn.seq_len if self.self_attn is not None else 0
 
     @torch.no_grad()
-    def quantize_4bit_(self) -> None:
+    def quantize_4bit_(self, group_size: int = 128) -> None:
         if isinstance(self.eh_proj, nn.Linear):
-            self.eh_proj = Int4MtpLinear.from_weight(self.eh_proj.weight, self.eh_proj.bias)
+            self.eh_proj = Int4MtpLinear.from_weight(
+                self.eh_proj.weight, self.eh_proj.bias, group_size=group_size
+            )
         if self.self_attn is not None:
-            self.self_attn.quantize_4bit_()
+            self.self_attn.quantize_4bit_(group_size=group_size)
         if self.mlp is not None:
-            self.mlp.quantize_4bit_()
+            self.mlp.quantize_4bit_(group_size=group_size)
 
     def crop(self, new_len: int) -> None:
         if self.self_attn is not None:
@@ -1472,18 +1825,23 @@ class _SwiGLUFFN(nn.Module):
         self.register_buffer("gate_w", gate_w.detach().clone())
         self.register_buffer("up_w", up_w.detach().clone())
         self.register_buffer("down_w", down_w.detach().clone())
+        self.gate_up_q4: Int4MtpLinear | None = None
         self.gate_q4: Int4MtpLinear | None = None
         self.up_q4: Int4MtpLinear | None = None
         self.down_q4: Int4MtpLinear | None = None
         self.quantized_4bit: bool = False
 
     @torch.no_grad()
-    def quantize_4bit_(self) -> None:
+    def quantize_4bit_(self, group_size: int = 128) -> None:
         if self.quantized_4bit:
             return
-        self.gate_q4 = Int4MtpLinear.from_weight(self.gate_w)
-        self.up_q4 = Int4MtpLinear.from_weight(self.up_w)
-        self.down_q4 = Int4MtpLinear.from_weight(self.down_w)
+        if self.gate_w.shape == self.up_w.shape:
+            fused_w = torch.cat((self.gate_w, self.up_w), dim=0)
+            self.gate_up_q4 = Int4MtpLinear.from_weight(fused_w, group_size=group_size)
+        else:
+            self.gate_q4 = Int4MtpLinear.from_weight(self.gate_w, group_size=group_size)
+            self.up_q4 = Int4MtpLinear.from_weight(self.up_w, group_size=group_size)
+        self.down_q4 = Int4MtpLinear.from_weight(self.down_w, group_size=group_size)
         empty = torch.empty((0,), dtype=self.gate_w.dtype, device=self.gate_w.device)
         self.gate_w = empty
         self.up_w = empty
@@ -1491,9 +1849,14 @@ class _SwiGLUFFN(nn.Module):
         self.quantized_4bit = True
 
     def delta(self, x: torch.Tensor) -> torch.Tensor:
-        if self.quantized_4bit and self.gate_q4 is not None and self.up_q4 is not None and self.down_q4 is not None:
-            inp = x.to(dtype=self.gate_q4.dtype)
-            return self.down_q4(F.silu(self.gate_q4(inp)) * self.up_q4(inp)).to(x.dtype)
+        if self.quantized_4bit and self.down_q4 is not None:
+            if self.gate_up_q4 is not None:
+                inp = x.to(dtype=self.gate_up_q4.dtype)
+                gate, up = self.gate_up_q4(inp).chunk(2, dim=-1)
+                return self.down_q4(F.silu(gate) * up).to(x.dtype)
+            if self.gate_q4 is not None and self.up_q4 is not None:
+                inp = x.to(dtype=self.gate_q4.dtype)
+                return self.down_q4(F.silu(self.gate_q4(inp)) * self.up_q4(inp)).to(x.dtype)
         inp = x.to(dtype=self.gate_w.dtype)
         return F.linear(F.silu(F.linear(inp, self.gate_w)) * F.linear(inp, self.up_w), self.down_w).to(x.dtype)
 
@@ -1840,10 +2203,13 @@ class NativeMTPDrafter:
         self.pre_norm_hidden = bool(pre_norm_hidden)
         self.use_cuda_graph = bool(use_cuda_graph)
         self.quantized_4bit = False
+        self.int4_lm_head: Int4MtpLinear | None = None
         self._tapped_pre_norm_hidden: torch.Tensor | None = None
 
-        # Optional 1-step CUDA-graph capture state.
+        # Optional 1-step and k-step CUDA-graph capture state.
         self._step_graph: Any = None
+        self._k_step_graphs: dict[int, Any] = {}
+        self._cg_pool: Any = None
         self._cuda_graph_failed: bool = False
         self._cg_embed_in_graph: bool = False
         self._cg_tok_in: torch.Tensor | None = None
@@ -1852,6 +2218,9 @@ class NativeMTPDrafter:
         self._cg_pos_in: torch.Tensor | None = None
         self._cg_k_pos: torch.Tensor | None = None
         self._cg_one: torch.Tensor | None = None
+        self._cg_work_tok: torch.Tensor | None = None
+        self._cg_work_hidden: torch.Tensor | None = None
+        self._cg_work_pos: torch.Tensor | None = None
         self._cg_draft_out: torch.Tensor | None = None
         self._cg_out_logit: torch.Tensor | None = None
         self._cg_surv_count: torch.Tensor | None = None
@@ -1876,8 +2245,34 @@ class NativeMTPDrafter:
         else:
             self.full_vocab_size = valid_vocab_size or 0
 
+        if (
+            self.screened_lm_head is None
+            and self.fr_spec_head is None
+            and os.environ.get("MATE_DRAFTER_INT4", "1").strip() != "0"
+        ):
+            head_w = self._dense_lm_head_weight_bias()[0]
+            if (
+                head_w is not None
+                and head_w.is_cuda
+                and (head_w.numel() * head_w.element_size()) >= 64 * 1024 * 1024
+            ):
+                self.quantize_lm_head_4bit_(group_size=128)
+
+    def _dense_lm_head_weight_bias(self) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if isinstance(self.lm_head, torch.Tensor):
+            if self.lm_head.ndim == 2 and self.lm_head.is_floating_point():
+                return self.lm_head, None
+            return None, None
+        if isinstance(self.lm_head, nn.Linear):
+            w = self.lm_head.weight
+            if isinstance(w, torch.Tensor) and w.ndim == 2 and w.is_floating_point():
+                return w, self.lm_head.bias
+        return None, None
+
     def _invalidate_cuda_graph(self) -> None:
         self._step_graph = None
+        self._k_step_graphs.clear()
+        self._cg_pool = None
         self._cuda_graph_failed = False
         self._cg_embed_in_graph = False
         self._cg_tok_in = None
@@ -1886,6 +2281,9 @@ class NativeMTPDrafter:
         self._cg_pos_in = None
         self._cg_k_pos = None
         self._cg_one = None
+        self._cg_work_tok = None
+        self._cg_work_hidden = None
+        self._cg_work_pos = None
         self._cg_draft_out = None
         self._cg_out_logit = None
         self._cg_surv_count = None
@@ -1896,18 +2294,18 @@ class NativeMTPDrafter:
 
     @property
     def has_kv_cache(self) -> bool:
-        return any(getattr(layer, "self_attn", None) is not None for layer in self.mtp_layers)
+        return any(getattr(layer, "self_attn", None) is not None for layer in getattr(self, "mtp_layers", ()))
 
     @property
     def kv_seq_len(self) -> int:
-        for layer in self.mtp_layers:
+        for layer in getattr(self, "mtp_layers", ()):
             if hasattr(layer, "kv_seq_len"):
                 return int(layer.kv_seq_len)
         return 0
 
     def crop(self, new_len: int) -> None:
         """Roll back internal MTP self-attention KV buffers to new_len in O(1)."""
-        for layer in self.mtp_layers:
+        for layer in getattr(self, "mtp_layers", ()):
             crop_fn = getattr(layer, "crop", None)
             if callable(crop_fn):
                 crop_fn(new_len)
@@ -1915,23 +2313,125 @@ class NativeMTPDrafter:
     def reset(self) -> None:
         """Reset internal MTP self-attention KV buffers and tapped hidden state."""
         self._tapped_pre_norm_hidden = None
+        self._kv_len_before_propose = 0
+        self._last_proposed_k = 0
+        self._last_accepted_n = 0
+        self._need_post_accept_kv = False
         for layer in self.mtp_layers:
             reset_fn = getattr(layer, "reset", None)
             if callable(reset_fn):
                 reset_fn()
 
     @torch.no_grad()
-    def quantize_backbone_4bit_(self) -> NativeMTPDrafter:
-        """Quantize MTP backbone projections (fc, q/k/v/o, gate/up/down) to symmetric per-row Int4."""
+    def _append_kv_batch(self, token_ids: Sequence[int], prev_hidden: torch.Tensor) -> None:
+        if not self.has_kv_cache or not token_ids:
+            return
+        layer0 = self.mtp_layers[0]
+        layer_dev = _infer_model_device(layer0)
+        h_in = prev_hidden.detach().to(device=layer_dev)
+        if h_in.ndim == 2:
+            h_in = h_in.unsqueeze(0)
+        n = min(len(token_ids), int(h_in.shape[1]))
+        if n <= 0:
+            return
+        h_in = h_in[:, :n, :]
+        if layer_dev.type == "cuda" and n <= 16:
+            host_buf = getattr(self, "_kv_sync_host", None)
+            if host_buf is None:
+                host_buf = torch.empty((1, 16), dtype=torch.long, pin_memory=True)
+                self._kv_sync_host = host_buf
+            dev_buf = getattr(self, "_kv_sync_dev", None)
+            if dev_buf is None or dev_buf.device != layer_dev:
+                dev_buf = torch.empty((1, 16), dtype=torch.long, device=layer_dev)
+                self._kv_sync_dev = dev_buf
+            for i_tok, tok_v in enumerate(token_ids[:n]):
+                host_buf[0, i_tok] = int(tok_v)
+            idx = dev_buf[:, :n]
+            idx.copy_(host_buf[:, :n], non_blocking=True)
+        else:
+            idx = torch.tensor([list(token_ids[:n])], dtype=torch.long, device=layer_dev)
+        emb = self._embed_ids_on_device(idx, h_in.dtype)
+        enorm = _find_attr(layer0, ("enorm", "pre_fc_norm_embedding", "embed_norm", "input_embed_norm"))
+        hnorm = _find_attr(layer0, ("hnorm", "pre_fc_norm_hidden", "hidden_norm", "input_hidden_norm"))
+        eh_proj = _find_attr(layer0, ("eh_proj", "fc", "proj", "hidden_proj"))
+        if eh_proj is None:
+            return
+        e_normed = self._apply_norm(emb, enorm)
+        h_normed = self._apply_norm(h_in, hnorm)
+        fused = torch.cat([e_normed, h_normed], dim=-1)
+        w_proj = getattr(eh_proj, "weight", None)
+        if isinstance(w_proj, torch.Tensor):
+            fused = fused.to(dtype=w_proj.dtype)
+        elif isinstance(eh_proj, Int4MtpLinear):
+            fused = fused.to(dtype=eh_proj.dtype)
+        proj_out = eh_proj(fused)
+        if len(self.mtp_layers) == 1 and isinstance(layer0, _StateDictMTPLayer):
+            if layer0.self_attn is not None:
+                layer0.self_attn.append_kv_only(proj_out)
+        elif isinstance(layer0, _StateDictMTPLayer):
+            _ = layer0.run_decoder(proj_out)
+        else:
+            decoder = _find_attr(
+                layer0,
+                ("layers", "layer", "decoder_layer", "transformer_layer", "block", "mlp"),
+            )
+            _ = self._apply_decoder(proj_out, decoder)
+
+    def on_accept(self, n_accepted: int) -> None:
+        n_acc = max(0, int(n_accepted))
+        prop_k = int(getattr(self, "_last_proposed_k", 0))
+        kv_base = int(getattr(self, "_kv_len_before_propose", 0))
+        self._last_accepted_n = n_acc
+        if self.has_kv_cache and prop_k > 0:
+            self.crop(kv_base + min(prop_k, 1 + n_acc))
+            self._need_post_accept_kv = n_acc > 0
+        else:
+            self._need_post_accept_kv = False
+        self._last_proposed_k = 0
+
+    def observe_tokens(
+        self,
+        token_ids: Sequence[int],
+        *,
+        hidden: torch.Tensor | None = None,
+        target_features: Any = None,
+    ) -> None:
+        del target_features
+        if not self.has_kv_cache or hidden is None or not token_ids:
+            self._need_post_accept_kv = False
+            return
+        if hidden.ndim == 1:
+            h3 = hidden.view(1, 1, -1)
+        elif hidden.ndim == 2:
+            h3 = hidden.unsqueeze(0)
+        else:
+            h3 = hidden
+        h_len = int(h3.shape[1])
+        ids = [int(t) for t in token_ids]
+        if getattr(self, "_need_post_accept_kv", False):
+            self._need_post_accept_kv = False
+            n_acc = int(getattr(self, "_last_accepted_n", 0))
+            kv_base = int(getattr(self, "_kv_len_before_propose", 0))
+            if n_acc > 0 and h_len >= n_acc + 1 and len(ids) >= n_acc:
+                self.crop(kv_base + 1)
+                self._append_kv_batch(ids[:n_acc], h3[:, :n_acc, :])
+
+    @torch.no_grad()
+    def quantize_backbone_4bit_(self, group_size: int = 128) -> NativeMTPDrafter:
+        """Quantize MTP backbone projections (fc, q/k/v/o, gate/up/down) to Group-32/64/128 INT4."""
         self._invalidate_cuda_graph()
         for layer in self.mtp_layers:
             if isinstance(layer, _StateDictMTPLayer):
-                layer.quantize_4bit_()
+                layer.quantize_4bit_(group_size=group_size)
                 continue
             for attr in ("eh_proj", "fc", "proj", "hidden_proj"):
                 sub = getattr(layer, attr, None)
                 if isinstance(sub, nn.Linear):
-                    setattr(layer, attr, Int4MtpLinear.from_weight(sub.weight, sub.bias))
+                    setattr(
+                        layer,
+                        attr,
+                        Int4MtpLinear.from_weight(sub.weight, sub.bias, group_size=group_size),
+                    )
             for container_attr, proj_names in (
                 ("self_attn", ("q_proj", "k_proj", "v_proj", "o_proj")),
                 ("mlp", ("gate_proj", "up_proj", "down_proj")),
@@ -1942,8 +2442,26 @@ class NativeMTPDrafter:
                 for pname in proj_names:
                     sub = getattr(container, pname, None)
                     if isinstance(sub, nn.Linear):
-                        setattr(container, pname, Int4MtpLinear.from_weight(sub.weight, sub.bias))
+                        setattr(
+                            container,
+                            pname,
+                            Int4MtpLinear.from_weight(sub.weight, sub.bias, group_size=group_size),
+                        )
         self.quantized_4bit = True
+        return self
+
+    @torch.no_grad()
+    def quantize_lm_head_4bit_(self, group_size: int = 128) -> NativeMTPDrafter:
+        """Build a Group-32/64/128 INT4 draft LM-head with fused argmax epilogue."""
+        self._invalidate_cuda_graph()
+        if isinstance(self.lm_head, Int4MtpLinear):
+            self.int4_lm_head = self.lm_head
+            return self
+        head_w, head_b = self._dense_lm_head_weight_bias()
+        if head_w is not None:
+            self.int4_lm_head = Int4MtpLinear.from_weight(
+                head_w, head_b, group_size=group_size
+            )
         return self
 
     @contextmanager
@@ -2067,13 +2585,15 @@ class NativeMTPDrafter:
 
         fields = _extract_mtp_config_fields(eff_config)
         eff_device = torch.device(device)
+        stage_dev = torch.device("cpu") if quantize_4bit else eff_device
         raw_sd = st_load_file(str(weights_path), device="cpu")
         cast_sd: dict[str, torch.Tensor] = {}
         for k, v in raw_sd.items():
             if v.is_floating_point():
-                cast_sd[k] = v.to(device=eff_device, dtype=dtype)
+                cast_sd[k] = v.to(device=stage_dev, dtype=dtype)
             else:
-                cast_sd[k] = v.to(device=eff_device)
+                cast_sd[k] = v.to(device=stage_dev)
+        del raw_sd
 
         eff_valid_vocab = (
             valid_vocab_size if valid_vocab_size is not None else fields.get("vocab_size")
@@ -2097,8 +2617,14 @@ class NativeMTPDrafter:
             rotary_dim=fields.get("rotary_dim"),
             use_cuda_graph=use_cuda_graph,
         )
+        del cast_sd
         if quantize_4bit:
             drafter.quantize_backbone_4bit_()
+            if eff_device.type != "cpu":
+                for layer in drafter.mtp_layers:
+                    layer.to(device=eff_device)
+            if drafter.screened_lm_head is None and drafter.fr_spec_head is None and drafter.int4_lm_head is None:
+                drafter.quantize_lm_head_4bit_()
         return drafter
 
     def _embed_ids(self, token_ids: torch.Tensor, device: torch.device) -> torch.Tensor:
@@ -2311,6 +2837,62 @@ class NativeMTPDrafter:
         emb = self._embed_ids_on_device(tok_buf, h_in.dtype)
         return self._run_layer_static_step(layer, emb, h_in, pos_buf, k_pos_buf)
 
+    def _int4_argmax_into(
+        self,
+        head_hidden_2d: torch.Tensor,
+        out_tok_1d: torch.Tensor,
+    ) -> torch.Tensor:
+        assert self.int4_lm_head is not None
+        h_in = head_hidden_2d
+        head_dev = self.int4_lm_head.qweight.device
+        if h_in.device != head_dev:
+            h_in = h_in.to(device=head_dev)
+        if h_in.device == out_tok_1d.device:
+            self.int4_lm_head.forward_argmax(
+                h_in,
+                valid_vocab_size=self.valid_vocab_size,
+                out_tok=out_tok_1d,
+            )
+            return out_tok_1d
+        tok = self.int4_lm_head.forward_argmax(h_in, valid_vocab_size=self.valid_vocab_size)
+        out_tok_1d.copy_(tok.reshape(1).to(device=out_tok_1d.device, dtype=out_tok_1d.dtype))
+        return out_tok_1d
+
+    def _run_greedy_step_head_into(
+        self,
+        head_h_2d: torch.Tensor,
+        tok_1d: torch.Tensor,
+        *,
+        use_screened: bool,
+    ) -> None:
+        if use_screened:
+            self._screened_argmax_into(head_h_2d, tok_1d)
+            return
+        if self.int4_lm_head is not None:
+            self._int4_argmax_into(head_h_2d, tok_1d)
+            return
+        logits = self._project_full_logits(head_h_2d)
+        logits_f32 = logits.reshape(1, -1).to(torch.float32)
+        if logits_f32.device == tok_1d.device:
+            torch.argmax(logits_f32, dim=-1, out=tok_1d)
+        else:
+            tok_1d.copy_(torch.argmax(logits_f32, dim=-1))
+
+    def _head_is_on_device(self, device: torch.device, *, use_screened: bool) -> bool:
+        if use_screened:
+            if isinstance(self.screened_lm_head, nn.Module):
+                return _infer_model_device(self.screened_lm_head) == device
+            w = getattr(self.screened_lm_head, "weight", None)
+            return isinstance(w, torch.Tensor) and w.device == device
+        if self.int4_lm_head is not None:
+            return self.int4_lm_head.qweight.device == device
+        head = self.lm_head if self.lm_head is not None else self.screened_lm_head
+        if isinstance(head, torch.Tensor):
+            return head.device == device
+        if isinstance(head, nn.Module):
+            return _infer_model_device(head) == device
+        return False
+
     def _capture_step_graph(
         self,
         tok_sample: int,
@@ -2372,7 +2954,7 @@ class NativeMTPDrafter:
                     probe = self.embed_tokens(tok_buf)
                     if isinstance(probe, torch.Tensor) and probe.device == device:
                         embed_in_graph = True
-                except Exception:
+                except (RuntimeError, TypeError, ValueError, AttributeError):
                     embed_in_graph = False
 
             h_buf = torch.empty_like(h_sample)
@@ -2392,20 +2974,23 @@ class NativeMTPDrafter:
                 emb_buf = torch.empty_like(emb_sample)
                 emb_buf.copy_(emb_sample)
 
+            if self._cg_pool is None:
+                self._cg_pool = torch.cuda.graph_pool_handle()
+
             # Warmup on side stream before CUDA graph capture.
             s = torch.cuda.Stream(device=device)
             s.wait_stream(torch.cuda.current_stream(device=device))
             with torch.cuda.stream(s):
                 for _ in range(3):
                     if embed_in_graph:
-                        nh, hh = self._run_layer_static_step_tok(layer, tok_buf, h_buf, pos_buf, k_pos_buf)
+                        self._run_layer_static_step_tok(layer, tok_buf, h_buf, pos_buf, k_pos_buf)
                     else:
                         assert emb_buf is not None
-                        nh, hh = self._run_layer_static_step(layer, emb_buf, h_buf, pos_buf, k_pos_buf)
+                        self._run_layer_static_step(layer, emb_buf, h_buf, pos_buf, k_pos_buf)
             torch.cuda.current_stream(device=device).wait_stream(s)
 
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
+            with torch.cuda.graph(graph, pool=self._cg_pool):
                 if embed_in_graph:
                     nh_out, hh_out = self._run_layer_static_step_tok(layer, tok_buf, h_buf, pos_buf, k_pos_buf)
                 else:
@@ -2435,9 +3020,136 @@ class NativeMTPDrafter:
             self._cg_dtype = h_sample.dtype
             self._cg_device = device
             return True
-        except Exception:
+        except (RuntimeError, TypeError, ValueError, AttributeError):
             self._invalidate_cuda_graph()
             self._cuda_graph_failed = True
+            return False
+
+    def _capture_k_step_graph(
+        self,
+        k: int,
+        tok_sample: int,
+        h_sample: torch.Tensor,
+    ) -> bool:
+        """Capture all k greedy MTP + LM-head steps into a single CUDA graph."""
+        if k <= 0 or k > 16 or not self.use_cuda_graph or self._cuda_graph_failed:
+            return False
+        if len(self.mtp_layers) != 1:
+            return False
+        layer = self.mtp_layers[0]
+        if not isinstance(layer, _StateDictMTPLayer):
+            return False
+        device = h_sample.device
+        if device.type != "cuda" or not torch.cuda.is_available():
+            return False
+
+        if (
+            self._step_graph is None
+            or self._cg_dtype != h_sample.dtype
+            or self._cg_device != device
+        ):
+            if self._step_graph is not None:
+                self._invalidate_cuda_graph()
+            if not self._capture_step_graph(tok_sample, h_sample):
+                return False
+
+        if (
+            not self._cg_embed_in_graph
+            or self._cg_tok_in is None
+            or self._cg_hidden_in is None
+            or self._cg_pos_in is None
+            or self._cg_k_pos is None
+            or self._cg_one is None
+            or self._cg_draft_out is None
+        ):
+            return False
+
+        use_screened = self._can_use_screened_lm_head()
+        if not self._head_is_on_device(device, use_screened=use_screened):
+            return False
+
+        try:
+            attn = layer.self_attn
+            max_seq = attn.max_seq_len if attn is not None else 1
+            pos_val = attn.kv_ring.seq_len if attn is not None else 0
+            saved_slots: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+            if attn is not None:
+                assert attn.kv_ring._k_buf is not None and attn.kv_ring._v_buf is not None
+                for step in range(k):
+                    slot = (pos_val + step) % max_seq
+                    if slot not in saved_slots:
+                        saved_slots[slot] = (
+                            attn.kv_ring._k_buf[:, :, slot : slot + 1, :].clone(),
+                            attn.kv_ring._v_buf[:, :, slot : slot + 1, :].clone(),
+                        )
+
+            if self._cg_work_tok is None or self._cg_work_tok.device != device:
+                self._cg_work_tok = torch.empty((1, 1), dtype=torch.long, device=device)
+            if (
+                self._cg_work_hidden is None
+                or self._cg_work_hidden.device != device
+                or self._cg_work_hidden.dtype != h_sample.dtype
+                or self._cg_work_hidden.shape != h_sample.shape
+            ):
+                self._cg_work_hidden = torch.empty_like(h_sample)
+            if self._cg_work_pos is None or self._cg_work_pos.device != device:
+                self._cg_work_pos = torch.empty((1,), dtype=torch.long, device=device)
+
+            tok_in = self._cg_tok_in
+            h_in_buf = self._cg_hidden_in
+            pos_in = self._cg_pos_in
+            k_pos = self._cg_k_pos
+            one = self._cg_one
+            work_tok = self._cg_work_tok
+            work_h = self._cg_work_hidden
+            work_pos = self._cg_work_pos
+            draft_out = self._cg_draft_out
+
+            tok_in.fill_(int(tok_sample))
+            h_in_buf.copy_(h_sample)
+            pos_in.fill_(pos_val)
+
+            def _run_k_chain() -> None:
+                work_pos.copy_(pos_in)
+                for step in range(k):
+                    cur_tok = tok_in if step == 0 else work_tok
+                    cur_h = h_in_buf if step == 0 else work_h
+                    nh, hh = self._run_layer_static_step_tok(layer, cur_tok, cur_h, work_pos, k_pos)
+                    out_slot = draft_out[step : step + 1]
+                    self._run_greedy_step_head_into(hh.view(1, -1), out_slot, use_screened=use_screened)
+                    if step + 1 < k:
+                        work_tok.copy_(out_slot.view(1, 1))
+                        work_h.copy_(nh)
+                        work_pos.add_(one)
+
+            if self._cg_pool is None:
+                self._cg_pool = torch.cuda.graph_pool_handle()
+
+            s = torch.cuda.Stream(device=device)
+            s.wait_stream(torch.cuda.current_stream(device=device))
+            with torch.cuda.stream(s):
+                for _ in range(3):
+                    _run_k_chain()
+            torch.cuda.current_stream(device=device).wait_stream(s)
+
+            k_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(k_graph, pool=self._cg_pool):
+                _run_k_chain()
+
+            if attn is not None and saved_slots:
+                assert attn.kv_ring._k_buf is not None and attn.kv_ring._v_buf is not None
+                for slot, (k_saved, v_saved) in saved_slots.items():
+                    attn.kv_ring._k_buf[:, :, slot : slot + 1, :].copy_(k_saved)
+                    attn.kv_ring._v_buf[:, :, slot : slot + 1, :].copy_(v_saved)
+
+            self._k_step_graphs[k] = k_graph
+            return True
+        except (RuntimeError, TypeError, ValueError, AttributeError):
+            if attn is not None and saved_slots:
+                assert attn.kv_ring._k_buf is not None and attn.kv_ring._v_buf is not None
+                for slot, (k_saved, v_saved) in saved_slots.items():
+                    attn.kv_ring._k_buf[:, :, slot : slot + 1, :].copy_(k_saved)
+                    attn.kv_ring._v_buf[:, :, slot : slot + 1, :].copy_(v_saved)
             return False
 
     def step_hidden(
@@ -2595,15 +3307,7 @@ class NativeMTPDrafter:
 
         for step in range(k):
             self._step_graph.replay()
-            if use_screened:
-                self._screened_argmax_into(head_h_2d, tok_1d)
-            else:
-                logits = self._project_full_logits(head_h_2d)
-                logits_f32 = logits.reshape(1, -1).to(torch.float32)
-                if logits_f32.device == tok_1d.device:
-                    torch.argmax(logits_f32, dim=-1, out=tok_1d)
-                else:
-                    tok_1d.copy_(torch.argmax(logits_f32, dim=-1))
+            self._run_greedy_step_head_into(head_h_2d, tok_1d, use_screened=use_screened)
             self._cg_draft_out[step : step + 1].copy_(tok_1d)
             if step + 1 < k:
                 self._cg_hidden_in.copy_(self._cg_next_hidden_out)
@@ -2651,12 +3355,41 @@ class NativeMTPDrafter:
             return None
 
         if (
-            self._step_graph is None
-            or self._cg_dtype != h_in.dtype
-            or self._cg_device != layer_dev
+            self._step_graph is not None
+            and (self._cg_dtype != h_in.dtype or self._cg_device != layer_dev)
         ):
-            if self._step_graph is not None:
-                self._invalidate_cuda_graph()
+            self._invalidate_cuda_graph()
+
+        # Single-graph k-step replay (1 graph replay + 1 .tolist() for all k steps).
+        if 1 <= k <= 16:
+            k_graph = self._k_step_graphs.get(k)
+            if k_graph is None and self._capture_k_step_graph(k, int(last_token_id), h_in):
+                k_graph = self._k_step_graphs.get(k)
+            if (
+                k_graph is not None
+                and self._cg_tok_in is not None
+                and self._cg_hidden_in is not None
+                and self._cg_pos_in is not None
+                and self._cg_draft_out is not None
+            ):
+                attn = layer.self_attn
+                cur_pos = attn.kv_ring.seq_len if attn is not None else 0
+                self._cg_tok_in.fill_(int(last_token_id))
+                self._cg_hidden_in.copy_(h_in)
+                self._cg_pos_in.fill_(cur_pos)
+                k_graph.replay()
+                if attn is not None:
+                    attn.kv_ring._total_len += k
+                    if attn.kv_ring._total_len - attn.kv_ring._start_pos > attn.kv_ring.window_size:
+                        attn.kv_ring._start_pos = attn.kv_ring._total_len - attn.kv_ring.window_size
+                draft_tokens = [int(t) for t in self._cg_draft_out[:k].tolist()]
+                draft_dists = [
+                    _DraftDistribution(token_id=t, prob_of_token=1.0, is_point_mass=True)
+                    for t in draft_tokens
+                ]
+                return draft_tokens, draft_dists
+
+        if self._step_graph is None:
             self._capture_step_graph(last_token_id, h_in)
 
         if (
@@ -2685,8 +3418,11 @@ class NativeMTPDrafter:
     ) -> tuple[list[int], list[_DraftDistribution]]:
         """Run up to k recursive MTP steps, returning draft tokens and their sampling distributions."""
         if k <= 0:
+            self._last_proposed_k = 0
             return [], []
 
+        self._kv_len_before_propose = self.kv_seq_len
+        self._need_post_accept_kv = False
         draft_tokens: list[int] = []
         draft_dists: list[_DraftDistribution] = []
         cur_tok = int(last_token_id)
@@ -2697,9 +3433,16 @@ class NativeMTPDrafter:
             if temperature <= 0.0 and not gate_active:
                 fast_out = self._propose_greedy_gpu(cur_tok, cur_hidden, k)
                 if fast_out is not None:
+                    self._last_proposed_k = len(fast_out[0])
                     return fast_out
 
             use_screened_greedy = temperature <= 0.0 and not gate_active and self._can_use_screened_lm_head()
+            use_int4_greedy = (
+                temperature <= 0.0
+                and not gate_active
+                and not use_screened_greedy
+                and self.int4_lm_head is not None
+            )
             for step in range(k):
                 next_hidden, head_hidden = self.step_hidden(cur_tok, cur_hidden, step_idx=step)
                 vec_h = head_hidden[0, -1, :]
@@ -2731,6 +3474,13 @@ class NativeMTPDrafter:
                 elif use_screened_greedy:
                     next_tok = self._screened_argmax_token(vec_h)
                     dist = _DraftDistribution(token_id=next_tok, prob_of_token=1.0, is_point_mass=True)
+                elif use_int4_greedy and self.int4_lm_head is not None:
+                    tok_t = self.int4_lm_head.forward_argmax(
+                        vec_h.reshape(1, -1),
+                        valid_vocab_size=self.valid_vocab_size,
+                    )
+                    next_tok = int(tok_t.reshape(-1)[0].item())
+                    dist = _DraftDistribution(token_id=next_tok, prob_of_token=1.0, is_point_mass=True)
                 else:
                     logits = self._project_full_logits(vec_h)
                     if temperature <= 0.0:
@@ -2757,6 +3507,7 @@ class NativeMTPDrafter:
                 cur_tok = next_tok
                 cur_hidden = next_hidden
 
+        self._last_proposed_k = len(draft_tokens)
         return draft_tokens, draft_dists
 
     def propose(
@@ -2995,14 +3746,12 @@ class FeatureSink(nn.Module):
     def crop(self, new_len: int) -> None:
         """Roll back ring logical length to new_len in O(1)."""
         target = max(0, int(new_len))
-        if target < self._total_len:
-            self._total_len = target
-        if self._total_len < self._start_pos:
-            self._start_pos = self._total_len
+        self._total_len = min(self._total_len, target)
+        self._start_pos = min(self._start_pos, self._total_len)
 
     def extract_features(self, target_features: Any) -> torch.Tensor:
         """Normalize raw model output / layer hidden states into [B, M, len(target_layer_ids) * H]."""
-        if hasattr(target_features, "hidden_states") and getattr(target_features, "hidden_states") is not None:
+        if hasattr(target_features, "hidden_states") and target_features.hidden_states is not None:
             target_features = target_features.hidden_states
 
         expected_in = len(self.target_layer_ids) * self.hidden_size
@@ -3526,7 +4275,7 @@ class BilinearPathSelector(nn.Module):
         top_ids, top_unary, pair_scores = self.score_transitions(
             logits, hidden_states, candidate_vocab_ids=candidate_vocab_ids
         )
-        seq_len, k = int(top_ids.shape[0]), int(top_ids.shape[1])
+        seq_len = int(top_ids.shape[0])
         if seq_len == 0:
             empty_ids = torch.empty((0,), dtype=torch.long, device=top_ids.device)
             return empty_ids, pair_scores, torch.zeros((), dtype=torch.float32, device=top_ids.device)
@@ -4736,7 +5485,7 @@ class DSparkBucketScheduler:
             if 1 not in resolved_sps:
                 resolved_sps[1] = max(resolved_sps.values()) if resolved_sps else 100.0
         else:
-            resolved_buckets = tuple(sorted(set(int(b) for b in buckets) | {1}))
+            resolved_buckets = tuple(sorted({int(b) for b in buckets} | {1}))
             # Default conservative relative throughput profile if caller has not profiled yet.
             default_rel = {1: 100.0, 2: 96.0, 4: 90.0, 8: 75.0}
             resolved_sps = {m: default_rel.get(m, 100.0 / (1.0 + 0.05 * (m - 1))) for m in resolved_buckets}
@@ -6557,8 +7306,7 @@ class GaaDGrammarDrafter:
             self._id_to_piece[tid] = piece
             if piece not in self._piece_to_id:
                 self._piece_to_id[piece] = tid
-            if len(piece) > self._max_piece_len:
-                self._max_piece_len = len(piece)
+            self._max_piece_len = max(self._max_piece_len, len(piece))
 
     @classmethod
     def from_fsm(
@@ -7306,6 +8054,59 @@ def _tree_all_point_mass(tree: SpeculativeTree) -> bool:
     return True
 
 
+class _GreedyVerifyScratch:
+    """Per-device static buffers for zero-alloc greedy speculative verification."""
+
+    __slots__ = (
+        "device",
+        "draft_ids_flat",
+        "max_k",
+        "out_n_acc",
+        "out_next",
+        "out_tokens_flat",
+        "pair_gpu",
+        "scratch_argmax_flat",
+        "seq_lens",
+    )
+
+    def __init__(self, device: torch.device, max_k: int = 32) -> None:
+        cap = max(32, int(max_k))
+        self.device = device
+        self.max_k = cap
+        self.draft_ids_flat = torch.empty((cap,), dtype=torch.int64, device=device)
+        self.seq_lens = torch.zeros((1,), dtype=torch.int32, device=device)
+        self.out_tokens_flat = torch.empty((cap + 1,), dtype=torch.int64, device=device)
+        self.out_n_acc = torch.empty((1,), dtype=torch.int32, device=device)
+        self.out_next = torch.empty((1,), dtype=torch.int64, device=device)
+        self.scratch_argmax_flat = torch.empty((cap + 1,), dtype=torch.int64, device=device)
+        self.pair_gpu = torch.empty((2,), dtype=torch.int64, device=device)
+
+    def ensure(self, k: int) -> None:
+        if k <= self.max_k:
+            return
+        cap = max(self.max_k * 2, int(k))
+        self.max_k = cap
+        self.draft_ids_flat = torch.empty((cap,), dtype=torch.int64, device=self.device)
+        self.out_tokens_flat = torch.empty((cap + 1,), dtype=torch.int64, device=self.device)
+        self.scratch_argmax_flat = torch.empty((cap + 1,), dtype=torch.int64, device=self.device)
+
+
+_GREEDY_VERIFY_SCRATCH: dict[torch.device, _GreedyVerifyScratch] = {}
+
+
+def _get_greedy_verify_scratch(device: torch.device, k: int) -> _GreedyVerifyScratch:
+    dev = torch.device(device)
+    if dev.type == "cuda" and dev.index is None:
+        dev = torch.device("cuda", torch.cuda.current_device())
+    ws = _GREEDY_VERIFY_SCRATCH.get(dev)
+    if ws is None:
+        ws = _GreedyVerifyScratch(dev, max_k=k)
+        _GREEDY_VERIFY_SCRATCH[dev] = ws
+    else:
+        ws.ensure(k)
+    return ws
+
+
 def lossless_verify_chain(
     target_logits: torch.Tensor,
     draft_tokens: Sequence[int],
@@ -7362,19 +8163,25 @@ def lossless_verify_chain(
                 from mate.cuda_ext._ops_spec import has_spec_gpu_ops, spec_verify_greedy
 
                 if has_spec_gpu_ops():
-                    d_ids = torch.tensor(
-                        [[int(x) for x in draft_tokens]],
-                        dtype=torch.int64,
-                        device=sub.device,
+                    ws = _get_greedy_verify_scratch(sub.device, k)
+                    d_ids = ws.draft_ids_flat[:k].view(1, k)
+                    d_ids[0].copy_(torch.tensor([int(x) for x in draft_tokens], dtype=torch.int64))
+                    ws.seq_lens.zero_()
+                    out_toks = ws.out_tokens_flat[: k + 1].view(1, k + 1)
+                    scratch_argmax = ws.scratch_argmax_flat[: k + 1].view(1, k + 1)
+                    spec_verify_greedy(
+                        sub.detach().unsqueeze(0),
+                        d_ids,
+                        ws.seq_lens,
+                        out_tokens=out_toks,
+                        out_n_accepted=ws.out_n_acc,
+                        out_next_token=ws.out_next,
+                        scratch_argmax=scratch_argmax,
                     )
-                    seq_t = torch.zeros((1,), dtype=torch.int32, device=sub.device)
-                    out_toks, out_n_acc, out_next = spec_verify_greedy(
-                        sub.detach().unsqueeze(0), d_ids, seq_t
-                    )
-                    # Single packed 2-element D2H transfer instead of two sequential .item() syncs.
-                    pair = torch.stack(
-                        (out_n_acc[0].to(dtype=torch.int64), out_next[0]), dim=0
-                    ).cpu().tolist()
+                    # Single packed 2-element D2H transfer with zero GPU tensor allocations.
+                    ws.pair_gpu[0] = ws.out_n_acc[0]
+                    ws.pair_gpu[1] = ws.out_next[0]
+                    pair = ws.pair_gpu.cpu().tolist()
                     n_acc = int(pair[0])
                     next_tok = int(pair[1])
                     acc_list = [int(draft_tokens[i]) for i in range(n_acc)]
@@ -7387,7 +8194,7 @@ def lossless_verify_chain(
                         n_accepted=n_acc,
                         emitted_tokens=emitted,
                     )
-            except Exception:
+            except (RuntimeError, TypeError, ValueError, AttributeError, OSError, ImportError):
                 pass
         argm = torch.argmax(sub.detach(), dim=-1).cpu().tolist()
         for i in range(k):
@@ -8555,7 +9362,7 @@ class DSparkDrafter(nn.Module):
 
     def extract_visit_taps(self, target_visits: Any) -> torch.Tensor:
         """Tap logical visits [5, 23, 41, 48] (or fallback indices) and fuse into [B, S, H]."""
-        if hasattr(target_visits, "hidden_states") and getattr(target_visits, "hidden_states") is not None:
+        if hasattr(target_visits, "hidden_states") and target_visits.hidden_states is not None:
             target_visits = target_visits.hidden_states
 
         h = self.config.hidden_size
@@ -8577,7 +9384,7 @@ class DSparkDrafter(nn.Module):
                     f"DSpark target_visits last dim {int(t.shape[-1])} incompatible with hidden_size {h}"
                 )
         elif isinstance(target_visits, Mapping):
-            avail_keys = sorted(int(k) for k in target_visits.keys())
+            avail_keys = sorted(int(k) for k in target_visits)
             if not avail_keys:
                 raise ValueError("DSpark target_visits mapping is empty")
             taps: list[torch.Tensor] = []
@@ -8603,7 +9410,7 @@ class DSparkDrafter(nn.Module):
                     idx = vid - 1
                 else:
                     # Proportionally map visit indices [5, 23, 41, 48] into shorter test models.
-                    idx = min(n_avail - 1, max(0, int(round((vid / max(1, max(self.config.tap_visit_indices))) * (n_avail - 1)))))
+                    idx = min(n_avail - 1, max(0, round((vid / max(1, max(self.config.tap_visit_indices))) * (n_avail - 1))))
                 v_t = target_visits[idx]
                 taps.append(v_t.unsqueeze(0) if v_t.ndim == 2 else v_t)
             cat_h = torch.cat(taps, dim=-1)
@@ -9712,7 +10519,7 @@ class DFly2Drafter(nn.Module):
 class _SAMAutomaton:
     """Online Suffix Automaton supporting O(1) amortized append and O(1) cursor transition."""
 
-    __slots__ = ("next", "link", "length", "end_pos", "tokens", "last", "cur_state", "cur_len", "max_tokens")
+    __slots__ = ("cur_len", "cur_state", "end_pos", "last", "length", "link", "max_tokens", "next", "tokens")
 
     def __init__(self, max_tokens: int = 131072) -> None:
         self.max_tokens = max(256, int(max_tokens))
@@ -10049,7 +10856,7 @@ class AgSpecIndex:
         draft, match_len = self.sam.propose(history, max_draft=eff_cap)
         if not draft:
             return [], 0
-        scaled_k = min(len(draft), eff_cap, max(1, int(round(self.alpha * match_len))))
+        scaled_k = min(len(draft), eff_cap, max(1, round(self.alpha * match_len)))
         return draft[:scaled_k], match_len
 
 
@@ -10329,7 +11136,7 @@ class TokenRecyclingSpeculator:
             succs = self.get_successors(token_ids[u], prev_token_id=p_u)
             if not succs:
                 continue
-            width_lim = max(1, int(round(float(w0) / float(sp_idx + 1))))
+            width_lim = max(1, round(float(w0) / float(sp_idx + 1)))
             if sp_idx == 1:
                 width_lim = max(2, width_lim)
             seen_u = sibling_sets.setdefault(u, set())
@@ -10715,7 +11522,7 @@ class AdaptiveMBudgetConfig:
     min_drafts: int = 1
 
     def __post_init__(self) -> None:
-        clean = tuple(sorted(set(int(m) for m in self.allowed_m) | {1}))
+        clean = tuple(sorted({int(m) for m in self.allowed_m} | {1}))
         if any(m < 1 for m in clean):
             raise ValueError(f"all allowed_m entries must be >= 1, got {self.allowed_m}")
         self.allowed_m = clean
@@ -11050,14 +11857,15 @@ def _try_mojo_suffix_propose(history: Sequence[int], max_draft: int) -> tuple[li
         return None
     try:
         import numpy as np
+
         from ._bridge import cpu_suffix_propose
-    except Exception:
+    except (ImportError, OSError, RuntimeError, AttributeError):
         return None
 
     try:
         arr = np.asarray(history, dtype=np.int32)
         out = cpu_suffix_propose(arr, max_draft=int(max_draft))
-    except Exception:
+    except (RuntimeError, OSError, TypeError, ValueError):
         return None
     if out.size == 0:
         return [], 0
@@ -11091,6 +11899,7 @@ class UnifiedSpeculatorRouterConfig:
 
     use_mojo_suffix: bool = True
     use_sam_suffix: bool = True
+    enable_tier1_suffix: bool = True
     use_token_recycling: bool = True
     token_recycling_top_k: int = 8
     token_recycling_max_nodes: int = 8
@@ -11132,6 +11941,7 @@ class RoutedProposal:
     verify_m: int
     neural_bypassed: bool = False
     tree: SpeculativeTree | None = None
+    gpu_tree: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
     skip_draft_kv_update: bool = False
     predicted_experts: dict[int, list[int]] | None = None
     verifier_mode: str = "auto"
@@ -11180,7 +11990,7 @@ class UnifiedSpeculatorRouter:
             if agspec_index is not None
             else (
                 SAMSpeculator(min_match_len=self.config.suffix_min_match_len)
-                if self.config.use_sam_suffix
+                if (self.config.enable_tier1_suffix and self.config.use_sam_suffix)
                 else None
             )
         )
@@ -11216,13 +12026,14 @@ class UnifiedSpeculatorRouter:
         self.total_drafted: int = 0
         self.total_accepted: int = 0
         self._cpp_suffix_trie: Any | None = None
-        try:
-            from mate.cuda_ext._ops_spec import CppSuffixTrie, has_cpp_suffix_trie
+        if self.config.enable_tier1_suffix:
+            try:
+                from mate.cuda_ext._ops_spec import CppSuffixTrie, has_cpp_suffix_trie
 
-            if has_cpp_suffix_trie():
-                self._cpp_suffix_trie = CppSuffixTrie()
-        except Exception:
-            self._cpp_suffix_trie = None
+                if has_cpp_suffix_trie():
+                    self._cpp_suffix_trie = CppSuffixTrie()
+            except (ImportError, OSError, RuntimeError, AttributeError, ValueError):
+                self._cpp_suffix_trie = None
         self._async_lock = threading.Lock()
         self._async_thread: threading.Thread | None = None
         self._async_cached: tuple[int, list[int], float, str] | None = None
@@ -11309,7 +12120,11 @@ class UnifiedSpeculatorRouter:
 
     def prefetch_tier1_async(self, expected_next_token: int, max_draft: int) -> None:
         """Optionally pre-run Tier 1 lookup on a host CPU thread while GPU target verifies."""
-        if not self.config.enable_async_tier1 or max_draft <= 0:
+        if (
+            not self.config.enable_tier1_suffix
+            or not self.config.enable_async_tier1
+            or max_draft <= 0
+        ):
             return
         self._join_async_tier1()
         hist_snap = list(self._history)
@@ -11364,15 +12179,21 @@ class UnifiedSpeculatorRouter:
         ids = [int(t) for t in token_ids]
         if ids:
             self._history.extend(ids)
-            if self._cpp_suffix_trie is not None:
-                self._cpp_suffix_trie.observe(ids)
-            self.suffix_speculator.update(ids)
-            if self.agspec_index is not None:
-                self.agspec_index.observe_tokens(ids)
-            elif self.sam_speculator is not None:
-                self.sam_speculator.observe_tokens(ids)
+            if self.config.enable_tier1_suffix or self.agspec_index is not None:
+                if self._cpp_suffix_trie is not None:
+                    self._cpp_suffix_trie.observe(ids)
+                if self._cpp_suffix_trie is None or self.config.suffix_session_memory:
+                    self.suffix_speculator.update(ids)
+                if self.agspec_index is not None:
+                    self.agspec_index.observe_tokens(ids)
+                elif self.sam_speculator is not None:
+                    self.sam_speculator.observe_tokens(ids)
         if hidden is not None:
-            self._last_hidden = hidden
+            self._last_hidden = (
+                hidden[:, -1:, :]
+                if (hidden.ndim == 3 and hidden.shape[1] > 1)
+                else hidden
+            )
         if self.block_drafter is not None:
             self._forward_observe_to_drafter(self.block_drafter, ids, hidden, target_features)
         if isinstance(self.ar_drafter, DSparkDrafter):
@@ -11426,7 +12247,7 @@ class UnifiedSpeculatorRouter:
             if cpp_draft:
                 est_ml = max(
                     self.config.suffix_min_match_len,
-                    int(round(len(cpp_draft) / max(0.5, self.config.suffix_alpha))),
+                    round(len(cpp_draft) / max(0.5, self.config.suffix_alpha)),
                 )
                 conf = 1.0 - math.exp(-float(est_ml) / 2.5)
                 return cpp_draft, conf, "suffix_cpp"
@@ -11455,7 +12276,7 @@ class UnifiedSpeculatorRouter:
         if py_draft:
             est_match = max(
                 self.config.suffix_min_match_len,
-                int(round(len(py_draft) / max(0.5, self.config.suffix_alpha))),
+                round(len(py_draft) / max(0.5, self.config.suffix_alpha)),
             )
             conf = 1.0 - math.exp(-float(est_match) / 2.5)
             return py_draft, conf, "suffix_py"
@@ -11870,6 +12691,7 @@ class UnifiedSpeculatorRouter:
         target_visits: Any = None,
         target_block_indices: torch.Tensor | Sequence[int] | None = None,
         use_tree: bool | None = None,
+        allow_gpu_tree: bool = False,
         rng: torch.Generator | None = None,
         tier_cost_summary: Mapping[str, float] | None = None,
         expert_predictor: Callable[[Sequence[int]], dict[int, list[int]]] | None = None,
@@ -11919,7 +12741,7 @@ class UnifiedSpeculatorRouter:
         )
         suf_k = max(0, suf_m - 1)
         has_neural = (self.block_drafter is not None) or (self.ar_drafter is not None)
-        if suf_k > 0:
+        if (self.config.enable_tier1_suffix or self.agspec_index is not None) and suf_k > 0:
             suf_draft: list[int] = []
             suf_conf = 0.0
             suf_src = "none"
@@ -12111,16 +12933,65 @@ class UnifiedSpeculatorRouter:
                             offload_prefetch_cb=offload_prefetch_cb,
                         )
             else:
-                if is_parallel_fixed_block:
-                    blk_cap = fixed_block_k_cap
-                else:
-                    max_cfg_k = max(1, self.config.max_verify_len - 1)
-                    blk_cap = min(k_budget, max_cfg_k)
                 src_name = str(
                     getattr(self.block_drafter, "name", None)
                     or getattr(self.block_drafter, "source_name", None)
                     or type(self.block_drafter).__name__.lower()
                 )
+                if want_tree and temperature <= 0.0 and max_m_cap >= 4:
+                    tree_nodes = min(16, max_m_cap)
+                    if allow_gpu_tree and callable(getattr(self.block_drafter, "propose_tree_gpu", None)):
+                        gpu_tree = self.block_drafter.propose_tree_gpu(
+                            int(last_token), max_nodes=tree_nodes
+                        )
+                        if gpu_tree is not None and int(gpu_tree[0].shape[0]) >= 2:
+                            n_tot = int(gpu_tree[0].shape[0])
+                            self._last_tier = 2
+                            self._last_source = f"{src_name}_tree"
+                            self._last_k = n_tot - 1
+                            self.tier_counts[2] += 1
+                            return RoutedProposal(
+                                tier=2,
+                                source=f"{src_name}_tree",
+                                draft_tokens=[],
+                                draft_dists=[],
+                                confidences=[],
+                                verify_m=n_tot,
+                                gpu_tree=gpu_tree,
+                                verifier_mode=self.config.verifier_mode,
+                            )
+                    if callable(getattr(self.block_drafter, "propose_tree", None)):
+                        ext_tree = self.block_drafter.propose_tree(
+                            int(last_token), max_nodes=tree_nodes
+                        )
+                        if ext_tree is not None and ext_tree.num_draft_nodes > 0:
+                            self._last_tier = 2
+                            self._last_source = f"{src_name}_tree"
+                            self._last_k = ext_tree.num_draft_nodes
+                            self.tier_counts[2] += 1
+                            return self._finalize_proposal(
+                                RoutedProposal(
+                                    tier=2,
+                                    source=f"{src_name}_tree",
+                                    draft_tokens=list(ext_tree.token_ids[1:]),
+                                    draft_dists=[
+                                        d if d is not None else _DraftDistribution(t, 1.0, is_point_mass=True)
+                                        for t, d in zip(ext_tree.token_ids[1:], ext_tree.node_dists[1:])
+                                    ],
+                                    confidences=[1.0] * ext_tree.num_draft_nodes,
+                                    verify_m=ext_tree.num_nodes,
+                                    tree=ext_tree,
+                                ),
+                                anchor_tok=int(last_token),
+                                expert_predictor=expert_predictor,
+                                tier_cost_summary=tier_cost_summary,
+                                offload_prefetch_cb=offload_prefetch_cb,
+                            )
+                if is_parallel_fixed_block:
+                    blk_cap = fixed_block_k_cap
+                else:
+                    max_cfg_k = max(1, self.config.max_verify_len - 1)
+                    blk_cap = min(k_budget, max_cfg_k)
                 d_ids, d_dists, d_confs = self._invoke_duck_drafter(
                     self.block_drafter,
                     last_token=int(last_token),
@@ -12409,12 +13280,55 @@ class UnifiedSpeculatorRouter:
             if callable(getattr(self.block_drafter, "on_accept", None)):
                 self.block_drafter.on_accept(n_acc)
         elif self._last_tier == 3 and self.ar_drafter is not None:
-            if isinstance(self.ar_drafter, (DSparkDrafter, DFly2Drafter)):
-                self.ar_drafter.on_accept(n_acc)
-            elif callable(getattr(self.ar_drafter, "on_accept", None)):
+            if isinstance(self.ar_drafter, (DSparkDrafter, DFly2Drafter)) or callable(getattr(self.ar_drafter, "on_accept", None)):
                 self.ar_drafter.on_accept(n_acc)
             elif isinstance(self.ar_drafter, NativeMTPDrafter) and callable(getattr(self.ar_drafter, "crop", None)):
                 self.ar_drafter.crop(new_seq_len)
+
+    def record_verified_path(
+        self,
+        n_accepted: int,
+        accepted_path_indices: Sequence[int],
+        *,
+        target_kv_len_before: int = 0,
+        unique_experts_observed: int | None = None,
+        cold_misses_observed: int | None = None,
+        conv1d_specs: Sequence[torch.Tensor] | None = None,
+        gdn_tree_inputs: Sequence[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
+        rollback_snapshot: dict[str, Any] | None = None,
+    ) -> int:
+        accepted_steps = len(accepted_path_indices) if accepted_path_indices else (1 + int(n_accepted))
+        new_kv_len = int(target_kv_len_before) + accepted_steps
+        self.on_verify(
+            int(n_accepted),
+            new_kv_len,
+            unique_experts_observed=unique_experts_observed,
+            cold_misses_observed=cold_misses_observed,
+        )
+        # Keep duck-typed neural drafter KV caches aligned with the target's accepted prefix.
+        for drafter in (self.block_drafter, self.ar_drafter):
+            if drafter is None:
+                continue
+            if isinstance(drafter, (DFlash2Drafter, DSpineB16Drafter, DSparkDrafter, DFly2Drafter)):
+                continue
+            if isinstance(drafter, NativeMTPDrafter) and self._last_tier == 3:
+                continue
+            crop_fn = getattr(drafter, "crop", None)
+            if callable(crop_fn):
+                crop_fn(new_kv_len)
+            else:
+                rollback_fn = getattr(drafter, "rollback", None)
+                if callable(rollback_fn):
+                    rollback_fn(new_kv_len)
+        if self.rollback_manager is not None:
+            self.rollback_manager.on_verify(
+                target_kv_len=new_kv_len,
+                accepted_path_indices=list(accepted_path_indices),
+                conv1d_specs=conv1d_specs,
+                gdn_tree_inputs=gdn_tree_inputs,
+                snapshot=rollback_snapshot,
+            )
+        return new_kv_len
 
     def verify_and_update(
         self,
@@ -12468,37 +13382,16 @@ class UnifiedSpeculatorRouter:
                 use_block_verify=self.config.use_block_verify,
             )
 
-        accepted_steps = len(ver.accepted_path_indices) if ver.accepted_path_indices else (1 + ver.n_accepted)
-        new_kv_len = int(target_kv_len_before) + accepted_steps
-        self.on_verify(
+        self.record_verified_path(
             ver.n_accepted,
-            new_kv_len,
+            ver.accepted_path_indices,
+            target_kv_len_before=target_kv_len_before,
             unique_experts_observed=unique_experts_observed,
             cold_misses_observed=cold_misses_observed,
+            conv1d_specs=conv1d_specs,
+            gdn_tree_inputs=gdn_tree_inputs,
+            rollback_snapshot=rollback_snapshot,
         )
-        # Keep duck-typed neural drafter KV caches aligned with the target's accepted prefix.
-        for drafter in (self.block_drafter, self.ar_drafter):
-            if drafter is None:
-                continue
-            if isinstance(drafter, (DFlash2Drafter, DSpineB16Drafter, DSparkDrafter, DFly2Drafter)):
-                continue
-            if isinstance(drafter, NativeMTPDrafter) and self._last_tier == 3:
-                continue
-            crop_fn = getattr(drafter, "crop", None)
-            if callable(crop_fn):
-                crop_fn(new_kv_len)
-            else:
-                rollback_fn = getattr(drafter, "rollback", None)
-                if callable(rollback_fn):
-                    rollback_fn(new_kv_len)
-        if self.rollback_manager is not None:
-            self.rollback_manager.on_verify(
-                target_kv_len=new_kv_len,
-                accepted_path_indices=ver.accepted_path_indices,
-                conv1d_specs=conv1d_specs,
-                gdn_tree_inputs=gdn_tree_inputs,
-                snapshot=rollback_snapshot,
-            )
         return ver
 
     def generate_with_model(
@@ -12732,14 +13625,7 @@ class UnifiedSpeculatorRouter:
         }
 
 
-# ---------------------------------------------------------------------------
-# Vegas Collect-2-Query 100% Lossless Sparse Self-Speculative Drafter
-#   arXiv:2602.07223: Collect phase records top-k KV pages from target full-KV
-#   attention scores/norms; 2-Query phase amortizes sparse-KV page refresh over
-#   2 query steps (uniting recent local window + collected top-k pages) and
-#   drafts tokens verified 100% losslessly via lossless_verify_chain/tree.
-#   Plugs directly into UnifiedSpeculatorRouter.self_spec_drafter (Tier 2.5).
-# ---------------------------------------------------------------------------
+# Vegas Collect-2-Query lossless sparse self-speculative drafter (arXiv:2602.07223).
 
 
 @dataclass(slots=True)
@@ -12980,12 +13866,7 @@ class VegasSelfSpecDrafter:
         return draft_tokens, draft_dists, confidences
 
 
-# ---------------------------------------------------------------------------
-# U36: P-EAGLE / MFD (Parallel EAGLE + Masked Feature Diffusion) Block Drafter
-#   Reuses FeatureSink, DFlash2DraftBlock, and _project_shared_lm_head to
-#   perform parallel multi-step EAGLE feature conditioning + one-pass MFD
-#   block-diffusion denoising. Plugs into UnifiedSpeculatorRouter Tier 2.
-# ---------------------------------------------------------------------------
+# P-EAGLE / MFD block-diffusion drafter for UnifiedSpeculatorRouter Tier 2.
 
 
 @dataclass(slots=True)
@@ -13287,8 +14168,8 @@ __all__ = [
     "FRSpecVocabHead",
     "FeatureSink",
     "GaaDGrammarDrafter",
-    "LosslessVerifyResult",
     "Int4MtpLinear",
+    "LosslessVerifyResult",
     "NativeMTPDrafter",
     "PEagleMFDConfig",
     "PEagleMFDDrafter",
@@ -13338,13 +14219,13 @@ def _default_use_token_recycling_for_device(device: torch.device | str | int | N
     if dev is None:
         try:
             dev = torch.cuda.current_device()
-        except Exception:
+        except (RuntimeError, AssertionError):
             dev = 0
     try:
         props = torch.cuda.get_device_properties(dev)
         sm_count = int(getattr(props, "multi_processor_count", 0))
         return sm_count < 100
-    except Exception:
+    except (RuntimeError, AssertionError, ValueError, TypeError):
         return True
 
 
@@ -13366,7 +14247,7 @@ def _make_default_auto_router(
     if eff_device is None and model is not None:
         try:
             eff_device = _infer_model_device(model)
-        except Exception:
+        except (RuntimeError, AttributeError, TypeError, ValueError):
             eff_device = None
 
     eff_tr = (
@@ -13380,12 +14261,13 @@ def _make_default_auto_router(
     if model is not None:
         try:
             ar_drafter = NativeMTPDrafter.from_model(model)
-        except Exception:
+        except (RuntimeError, AttributeError, TypeError, ValueError):
             ar_drafter = None
 
     return UnifiedSpeculatorRouter(
         config=UnifiedSpeculatorRouterConfig(
             max_verify_len=min(16, max(2, int(max_verify_len))),
+            enable_tier1_suffix=(ar_drafter is None),
             use_token_recycling=eff_tr,
             use_tree_verify=eff_tree,
         ),
@@ -13393,6 +14275,6 @@ def _make_default_auto_router(
     )
 
 
-from . import fast_decode as _fd  # noqa: E402
+from . import fast_decode as _fd
 
 _fd.register_auto_router_factory(_make_default_auto_router)

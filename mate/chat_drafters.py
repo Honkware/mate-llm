@@ -6,25 +6,37 @@ drafters with O(1) KV rollback and lossless draft distributions.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 import json
 import math
+import os
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 from ._policy import RoleQuantPolicy
 from ._sampling import _logits_to_probs, _sample_from_probs
+from .cuda_ext._ops_spec import (
+    DFLASH_ATTN_SPLITS,
+    dflash2_candidate_selector,
+    dflash2_grouped_dynamic_conv,
+    dflash_gqa_attn,
+    dflash_rope_kv_append,
+)
 from .fast_decode import FastDecodeRunner
 from .hf import quantize_model
 from .speculative import (
+    Int4MtpLinear,
     NativeMTPDrafter,
+    SpeculativeTree,
     UnifiedSpeculatorRouter,
     UnifiedSpeculatorRouterConfig,
     _DraftDistribution,
+    _build_tree_ancestor_masks,
 )
 
 
@@ -40,7 +52,7 @@ def build_target_layer_ids(num_target_layers: int, num_draft_layers: int) -> lis
         return [min(num_target_layers - 1, max(0, i)) for i in range(num_draft_layers)]
     span = end - start
     return [
-        int(round(start + (i * span) / float(num_draft_layers - 1)))
+        round(start + (i * span) / float(num_draft_layers - 1))
         for i in range(num_draft_layers)
     ]
 
@@ -80,11 +92,42 @@ class _RMSNorm(nn.Module):
 class _SwiGLUMLP(nn.Module):
     def __init__(self, hidden_size: int, intermediate_size: int, bias: bool = False) -> None:
         super().__init__()
-        self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=bias)
-        self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=bias)
-        self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=bias)
+        self.gate_proj: nn.Module = nn.Linear(hidden_size, intermediate_size, bias=bias)
+        self.up_proj: nn.Module = nn.Linear(hidden_size, intermediate_size, bias=bias)
+        self.down_proj: nn.Module = nn.Linear(intermediate_size, hidden_size, bias=bias)
+        self.gate_up_q4: Int4MtpLinear | None = None
+
+    @torch.no_grad()
+    def quantize_int4_(self, group_size: int = 128) -> None:
+        if (
+            isinstance(self.gate_proj, nn.Linear)
+            and isinstance(self.up_proj, nn.Linear)
+            and self.gate_proj.bias is None
+            and self.up_proj.bias is None
+            and self.gate_proj.weight.shape == self.up_proj.weight.shape
+        ):
+            fused_w = torch.cat((self.gate_proj.weight, self.up_proj.weight), dim=0)
+            self.gate_up_q4 = Int4MtpLinear.from_weight(fused_w, group_size=group_size)
+            self.gate_proj = nn.Identity()
+            self.up_proj = nn.Identity()
+        else:
+            if isinstance(self.gate_proj, nn.Linear):
+                self.gate_proj = Int4MtpLinear.from_weight(
+                    self.gate_proj.weight, self.gate_proj.bias, group_size=group_size
+                )
+            if isinstance(self.up_proj, nn.Linear):
+                self.up_proj = Int4MtpLinear.from_weight(
+                    self.up_proj.weight, self.up_proj.bias, group_size=group_size
+                )
+        if isinstance(self.down_proj, nn.Linear):
+            self.down_proj = Int4MtpLinear.from_weight(
+                self.down_proj.weight, self.down_proj.bias, group_size=group_size
+            )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.gate_up_q4 is not None:
+            gate, up = self.gate_up_q4(x).chunk(2, dim=-1)
+            return self.down_proj(F.silu(gate) * up)
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
@@ -229,6 +272,8 @@ def _infer_target_hidden_size(target_runner: Any) -> int | None:
 def _module_device(mod: nn.Module | torch.Tensor) -> torch.device:
     if isinstance(mod, torch.Tensor):
         return mod.device
+    if isinstance(mod, Int4MtpLinear):
+        return mod.qweight.device
     w = getattr(mod, "weight", None)
     if isinstance(w, torch.Tensor):
         return w.device
@@ -244,6 +289,8 @@ def _module_device(mod: nn.Module | torch.Tensor) -> torch.device:
 
 def _module_dtype(mod: nn.Module | torch.Tensor, fallback: torch.dtype) -> torch.dtype:
     if isinstance(mod, torch.Tensor):
+        return mod.dtype
+    if isinstance(mod, Int4MtpLinear):
         return mod.dtype
     w = getattr(mod, "weight", None)
     if isinstance(w, torch.Tensor) and w.is_floating_point():
@@ -547,6 +594,47 @@ def _load_weights_dict(repo_or_path: str | Path) -> dict[str, torch.Tensor]:
     raise FileNotFoundError(f"no supported weight files found in HF repo {repo_id!r}")
 
 
+def _drafter_int4_enabled() -> bool:
+    return os.environ.get("MATE_DRAFTER_INT4", "1").strip() != "0"
+
+
+def _parameter_bytes(module: nn.Module) -> int:
+    seen: set[int] = set()
+    total = 0
+    for p in module.parameters():
+        ptr = p.data_ptr()
+        if ptr not in seen:
+            seen.add(ptr)
+            total += p.numel() * p.element_size()
+    return total
+
+
+def _dense_lm_head_weight_bias_from(
+    lm_head: nn.Module | torch.Tensor | None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    if isinstance(lm_head, torch.Tensor):
+        if lm_head.ndim == 2 and lm_head.is_floating_point():
+            return lm_head, None
+        return None, None
+    if isinstance(lm_head, nn.Linear):
+        w = lm_head.weight
+        if isinstance(w, torch.Tensor) and w.ndim == 2 and w.is_floating_point():
+            return w, lm_head.bias
+    return None, None
+
+
+def _lm_head_bytes(lm_head: nn.Module | torch.Tensor | None) -> int:
+    w, b = _dense_lm_head_weight_bias_from(lm_head)
+    if w is None:
+        if isinstance(lm_head, nn.Module):
+            return _parameter_bytes(lm_head)
+        return 0
+    total = w.numel() * w.element_size()
+    if isinstance(b, torch.Tensor):
+        total += b.numel() * b.element_size()
+    return total
+
+
 def _maybe_quantize_drafter(
     module: nn.Module,
     draft_bits: int | None,
@@ -591,6 +679,11 @@ class DFlashHFConfig:
     has_final_norm: bool = True
     vocab_size: int | None = None
     rope_scaling: dict[str, Any] | None = None
+    conv_kernel_size: int | None = None
+    conv_group_size: int | None = None
+    selector_rank: int | None = None
+    selector_top_k: int | None = None
+    sliding_window: int | None = None
 
     @classmethod
     def from_dict(
@@ -668,6 +761,12 @@ class DFlashHFConfig:
         raw_rs = base.get("rope_scaling")
         rope_scaling = dict(raw_rs) if isinstance(raw_rs, Mapping) else None
 
+        def _opt_int(key: str) -> int | None:
+            val = df_cfg.get(key, base.get(key))
+            return int(val) if val is not None else None
+
+        sliding_window = _opt_int("sliding_window") if base.get("use_sliding_window", False) else None
+
         return cls(
             hidden_size=hidden_size,
             intermediate_size=intermediate_size,
@@ -687,6 +786,11 @@ class DFlashHFConfig:
             has_final_norm=bool(base.get("has_final_norm", True)),
             vocab_size=eff_vocab,
             rope_scaling=rope_scaling,
+            conv_kernel_size=_opt_int("conv_kernel_size"),
+            conv_group_size=_opt_int("conv_group_size"),
+            selector_rank=_opt_int("selector_rank"),
+            selector_top_k=_opt_int("selector_top_k"),
+            sliding_window=sliding_window,
         )
 
 
@@ -708,6 +812,9 @@ class Qwen3DFlashAttention(nn.Module):
         )
         self.o_proj = nn.Linear(
             self.num_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
+        )
+        self.sliding_window: int | None = (
+            int(config.sliding_window) if config.sliding_window is not None and config.sliding_window > 0 else None
         )
         self.q_norm: _RMSNorm | None = (
             _RMSNorm(self.head_dim, eps=config.rms_norm_eps) if config.qk_norm else None
@@ -742,7 +849,10 @@ class Qwen3DFlashAttention(nn.Module):
         if target_ctx is not None and ctx_len > 0:
             # Keep quantized TrellisLinear batches <= 16 so they stay on the fused GEMV/GEMM kernel.
             fuse_kv_in = (
-                (isinstance(self.k_proj, nn.Linear) and isinstance(self.v_proj, nn.Linear))
+                (
+                    isinstance(self.k_proj, (nn.Linear, Int4MtpLinear))
+                    and isinstance(self.v_proj, (nn.Linear, Int4MtpLinear))
+                )
                 or (total_new <= 16)
             )
             if fuse_kv_in:
@@ -774,8 +884,9 @@ class Qwen3DFlashAttention(nn.Module):
             v_cat if v_cat.dtype == v_cache.dtype else v_cat.to(dtype=v_cache.dtype)
         )
 
-        k_all = k_cache[:, :, :end_pos, :]
-        v_all = v_cache[:, :, :end_pos, :]
+        win_start = max(0, end_pos - self.sliding_window) if self.sliding_window is not None else 0
+        k_all = k_cache[:, :, win_start:end_pos, :]
+        v_all = v_cache[:, :, win_start:end_pos, :]
         if k_all.dtype != q.dtype:
             k_all = k_all.to(dtype=q.dtype)
         if v_all.dtype != q.dtype:
@@ -793,6 +904,355 @@ class Qwen3DFlashAttention(nn.Module):
         attn_out = attn_out.transpose(1, 2).reshape(1, block_len, self.num_heads * self.head_dim)
         return self.o_proj(attn_out)
 
+    def forward_static(
+        self,
+        h_norm: torch.Tensor,
+        target_ctx_pad: torch.Tensor,
+        *,
+        cos_cache: torch.Tensor,
+        sin_cache: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        state_i32: torch.Tensor,
+        max_ctx: int,
+        partial_out: torch.Tensor | None = None,
+        partial_m: torch.Tensor | None = None,
+        partial_l: torch.Tensor | None = None,
+        attn_out_buf: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        block_len = int(h_norm.shape[1])
+        total_kv = int(max_ctx) + block_len
+
+        q = self.q_proj(h_norm).view(1, block_len, self.num_heads, self.head_dim)
+        if self.q_norm is not None:
+            q = self.q_norm(q)
+        q = q.transpose(1, 2)
+
+        fuse_kv_in = (
+            isinstance(self.k_proj, (nn.Linear, Int4MtpLinear))
+            and isinstance(self.v_proj, (nn.Linear, Int4MtpLinear))
+        ) or (total_kv <= 16)
+        if fuse_kv_in:
+            kv_in = torch.cat((target_ctx_pad, h_norm), dim=1)
+            k_cat = self.k_proj(kv_in)
+            v_cat = self.v_proj(kv_in)
+        else:
+            k_cat = torch.cat((self.k_proj(target_ctx_pad), self.k_proj(h_norm)), dim=1)
+            v_cat = torch.cat((self.v_proj(target_ctx_pad), self.v_proj(h_norm)), dim=1)
+
+        k_cat = k_cat.view(1, total_kv, self.num_kv_heads, self.head_dim)
+        if self.k_norm is not None:
+            k_cat = self.k_norm(k_cat)
+        k_cat = k_cat.transpose(1, 2)
+        v_cat = v_cat.view(1, total_kv, self.num_kv_heads, self.head_dim).transpose(1, 2)
+
+        dflash_rope_kv_append(
+            q,
+            k_cat,
+            v_cat,
+            cos_cache,
+            sin_cache,
+            k_cache,
+            v_cache,
+            state_i32,
+            max_ctx,
+        )
+        attn_merged = dflash_gqa_attn(
+            q,
+            k_cache,
+            v_cache,
+            state_i32,
+            scale=self.scaling,
+            sliding_window=self.sliding_window or 0,
+            partial_out=partial_out,
+            partial_m=partial_m,
+            partial_l=partial_l,
+            out=attn_out_buf,
+        )
+        return self.o_proj(attn_merged)
+
+
+def _grouped_dynamic_convolve(
+    hidden: torch.Tensor,
+    dynamic: torch.Tensor,
+    base: torch.Tensor,
+    group_size: int,
+    *,
+    tap_idx: int = 0,
+    residual: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return dflash2_grouped_dynamic_conv(
+        hidden,
+        dynamic,
+        base,
+        group_size,
+        tap_idx=tap_idx,
+        residual=residual,
+    )
+
+
+class _GroupedDynamicCausalConv(nn.Module):
+    """DFlash 2 two-tap grouped dynamic causal convolution (pre/post sublayer)."""
+
+    def __init__(self, hidden_size: int, kernel_size: int, group_size: int) -> None:
+        super().__init__()
+        self.kernel_size = int(kernel_size)
+        self.group_size = int(group_size)
+        groups = hidden_size // self.group_size
+        self.base_kernel = nn.Parameter(torch.empty(2, self.kernel_size, hidden_size))
+        self.kernel_projection = nn.Linear(hidden_size, 2 * self.kernel_size * groups, bias=False)
+
+    def prepare(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        groups = hidden.shape[-1] // self.group_size
+        dynamic = self.kernel_projection(hidden).view(
+            *hidden.shape[:-1], 2, self.kernel_size, groups
+        )
+        out0 = dflash2_grouped_dynamic_conv(
+            hidden,
+            dynamic,
+            self.base_kernel,
+            self.group_size,
+            tap_idx=0,
+        )
+        return out0, dynamic[..., 1, :, :]
+
+    def finish(
+        self,
+        hidden: torch.Tensor,
+        dynamic: torch.Tensor,
+        *,
+        residual: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        tap = 1 if (self.base_kernel.ndim == 3 and dynamic.ndim == 5) else 0
+        base = self.base_kernel if dynamic.ndim == 5 else self.base_kernel[1]
+        return dflash2_grouped_dynamic_conv(
+            hidden,
+            dynamic,
+            base,
+            self.group_size,
+            tap_idx=tap,
+            residual=residual,
+        )
+
+
+class _DFlash2CandidateSelector(nn.Module):
+    """DFlash 2 bilinear candidate path selector over top-k unary draft logits."""
+
+    def __init__(self, vocab_size: int, hidden_size: int, rank: int, top_k: int) -> None:
+        super().__init__()
+        self.top_k = int(top_k)
+        self.predecessor_codebook = nn.Embedding(int(vocab_size), int(rank))
+        self.successor_codebook = nn.Embedding(int(vocab_size), int(rank))
+        self.hidden_projection = nn.Linear(int(hidden_size), int(rank), bias=False)
+        self._rng_seed: int = 0x517CC1B727220A95
+        self._scratch_dev: torch.device | None = None
+        self._anchor_buf: torch.Tensor | None = None
+        self._anchor_cpu: torch.Tensor = torch.zeros((1,), dtype=torch.int64)
+        self._step_counter: torch.Tensor | None = None
+        self._out_tokens: torch.Tensor | None = None
+        self._out_probs: torch.Tensor | None = None
+        self._out_sub_probs: torch.Tensor | None = None
+        self._u_rand_buf: torch.Tensor | None = None
+        self._packed_out: torch.Tensor | None = None
+
+    def _ensure_scratch(self, device: torch.device, k_steps: int, c_cnt: int) -> None:
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return
+        k_cap = max(16, int(k_steps))
+        c_cap = max(16, int(c_cnt))
+        if (
+            self._scratch_dev != device
+            or self._anchor_buf is None
+            or self._step_counter is None
+            or self._out_tokens is None
+            or self._out_tokens.shape[0] < k_cap
+            or self._out_sub_probs is None
+            or self._out_sub_probs.shape[0] < k_cap
+            or self._out_sub_probs.shape[1] < c_cap
+        ):
+            self._scratch_dev = device
+            self._anchor_buf = torch.zeros((1,), dtype=torch.int64, device=device)
+            self._step_counter = torch.zeros((1,), dtype=torch.int64, device=device)
+            self._out_tokens = torch.empty((k_cap,), dtype=torch.int64, device=device)
+            self._out_probs = torch.empty((k_cap,), dtype=torch.float32, device=device)
+            self._out_sub_probs = torch.empty((k_cap, c_cap), dtype=torch.float32, device=device)
+            self._u_rand_buf = torch.empty((k_cap,), dtype=torch.float32, device=device)
+            self._packed_out = torch.empty((2, k_cap), dtype=torch.float64, device=device)
+
+    def select_tensors(
+        self,
+        hidden: torch.Tensor,
+        unary: torch.Tensor,
+        candidates: torch.Tensor,
+        anchor_id_buf: torch.Tensor,
+        *,
+        temperature: float = 0.0,
+        u_rand: torch.Tensor | None = None,
+        out_tokens: torch.Tensor | None = None,
+        out_probs: torch.Tensor | None = None,
+        out_sub_probs: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        k_steps = int(hidden.shape[1]) if hidden.ndim == 3 else int(hidden.shape[0])
+        c_cnt = int(unary.shape[-1])
+        self._ensure_scratch(hidden.device, k_steps, c_cnt)
+        h_proj = self.hidden_projection(hidden)
+        tok_out = out_tokens if out_tokens is not None else self._out_tokens[:k_steps]  # type: ignore[index]
+        prob_out = out_probs if out_probs is not None else self._out_probs[:k_steps]  # type: ignore[index]
+        sub_out = (
+            out_sub_probs
+            if out_sub_probs is not None
+            else self._out_sub_probs[:k_steps, :c_cnt].contiguous()  # type: ignore[index]
+        )
+        return dflash2_candidate_selector(
+            h_proj,
+            unary,
+            candidates,
+            self.predecessor_codebook.weight,
+            self.successor_codebook.weight,
+            anchor_id_buf,
+            temperature=temperature,
+            u_rand=u_rand,
+            seed=self._rng_seed,
+            step_counter=self._step_counter,
+            out_tokens=tok_out,
+            out_probs=prob_out,
+            out_sub_probs=sub_out,
+        )
+
+    def select_tree_tensors(
+        self,
+        hidden: torch.Tensor,
+        unary: torch.Tensor,
+        candidates: torch.Tensor,
+        anchor_id_buf: torch.Tensor,
+        *,
+        tree_temperature: float = 1.25,
+        max_nodes: int = 16,
+        out_tokens: torch.Tensor,
+        out_parent_idx: torch.Tensor,
+        out_pos_offsets: torch.Tensor,
+        out_mask_bits: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        from .cuda_ext._ops_spec import dflash2_selector_tree
+
+        h_proj = self.hidden_projection(hidden)
+        return dflash2_selector_tree(
+            h_proj,
+            unary,
+            candidates,
+            self.predecessor_codebook.weight,
+            self.successor_codebook.weight,
+            anchor_id_buf,
+            tree_temperature=float(tree_temperature),
+            max_nodes=int(max_nodes),
+            out_tokens=out_tokens,
+            out_parent_idx=out_parent_idx,
+            out_pos_offsets=out_pos_offsets,
+            out_mask_bits=out_mask_bits,
+        )
+
+    def select_from_topk(
+        self,
+        hidden: torch.Tensor,
+        unary: torch.Tensor,
+        candidates: torch.Tensor,
+        anchor_id: int,
+        *,
+        temperature: float = 0.0,
+        rng: torch.Generator | None = None,
+    ) -> tuple[list[int], list[_DraftDistribution], list[float]]:
+        k_steps = int(hidden.shape[1])
+        if k_steps <= 0:
+            return [], [], []
+        c_cnt = int(unary.shape[-1])
+        dev = hidden.device
+        self._ensure_scratch(dev, k_steps, c_cnt)
+        assert self._anchor_buf is not None
+        assert self._out_tokens is not None
+        assert self._out_probs is not None
+        assert self._out_sub_probs is not None
+        assert self._u_rand_buf is not None
+        assert self._packed_out is not None
+
+        self._anchor_cpu[0] = int(anchor_id)
+        self._anchor_buf.copy_(self._anchor_cpu)
+
+        u_rand: torch.Tensor | None = None
+        if temperature > 0.0 and rng is not None:
+            gen_dev = rng.device if hasattr(rng, "device") else torch.device("cpu")
+            u_cpu = torch.rand((k_steps,), generator=rng, dtype=torch.float32, device=gen_dev)
+            u_rand = self._u_rand_buf[:k_steps]
+            u_rand.copy_(u_cpu)
+
+        sub_view = (
+            self._out_sub_probs[:k_steps]
+            if self._out_sub_probs.shape[1] == c_cnt
+            else torch.empty((k_steps, c_cnt), dtype=torch.float32, device=dev)
+        )
+        tok_out, prob_out, sub_out = self.select_tensors(
+            hidden,
+            unary,
+            candidates,
+            self._anchor_buf,
+            temperature=temperature,
+            u_rand=u_rand,
+            out_tokens=self._out_tokens[:k_steps],
+            out_probs=self._out_probs[:k_steps],
+            out_sub_probs=sub_view,
+        )
+
+        if temperature <= 0.0:
+            path_tokens = [int(t) for t in tok_out.tolist()]
+            dists = [
+                _DraftDistribution(token_id=t, prob_of_token=1.0, is_point_mass=True)
+                for t in path_tokens
+            ]
+            return path_tokens, dists, [1.0] * k_steps
+
+        self._packed_out[0, :k_steps].copy_(tok_out.to(torch.float64))
+        self._packed_out[1, :k_steps].copy_(prob_out.to(torch.float64))
+        packed_rows = self._packed_out[:, :k_steps].tolist()
+        path_tokens = [int(t) for t in packed_rows[0]]
+        confs = [float(p) for p in packed_rows[1]]
+        cand_2d = candidates[0] if candidates.ndim == 3 else candidates
+        sub_saved = sub_out.clone()
+        dists = [
+            _DraftDistribution(
+                token_id=path_tokens[pos],
+                prob_of_token=confs[pos],
+                sub_probs=sub_saved[pos],
+                top_token_ids=cand_2d[pos],
+                is_point_mass=False,
+            )
+            for pos in range(k_steps)
+        ]
+        return path_tokens, dists, confs
+
+    def select(
+        self,
+        hidden: torch.Tensor,
+        logits: torch.Tensor,
+        anchor_id: int,
+        *,
+        temperature: float = 0.0,
+        valid_vocab_size: int | None = None,
+        rng: torch.Generator | None = None,
+    ) -> tuple[list[int], list[_DraftDistribution], list[float]]:
+        # hidden: [1, K, H], logits: [1, K, V]
+        logits_eff = logits
+        if valid_vocab_size is not None and 0 < int(valid_vocab_size) < int(logits.shape[-1]):
+            logits_eff = logits[:, :, : int(valid_vocab_size)]
+        eff_k = min(self.top_k, int(logits_eff.shape[-1]))
+        unary, candidates = torch.topk(logits_eff, eff_k, dim=-1, largest=True, sorted=True)
+        return self.select_from_topk(
+            hidden,
+            unary,
+            candidates,
+            anchor_id,
+            temperature=temperature,
+            rng=rng,
+        )
+
 
 class Qwen3DFlashDecoderLayer(nn.Module):
     def __init__(self, config: DFlashHFConfig) -> None:
@@ -801,6 +1261,16 @@ class Qwen3DFlashDecoderLayer(nn.Module):
         self.post_attention_layernorm = _RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.self_attn = Qwen3DFlashAttention(config)
         self.mlp = _SwiGLUMLP(config.hidden_size, config.intermediate_size, bias=False)
+        if config.conv_kernel_size is not None and config.conv_group_size is not None:
+            self.attention_conv: _GroupedDynamicCausalConv | None = _GroupedDynamicCausalConv(
+                config.hidden_size, config.conv_kernel_size, config.conv_group_size
+            )
+            self.mlp_conv: _GroupedDynamicCausalConv | None = _GroupedDynamicCausalConv(
+                config.hidden_size, config.conv_kernel_size, config.conv_group_size
+            )
+        else:
+            self.attention_conv = None
+            self.mlp_conv = None
 
     def forward(
         self,
@@ -817,6 +1287,9 @@ class Qwen3DFlashDecoderLayer(nn.Module):
     ) -> torch.Tensor:
         residual = hidden_states
         h_norm = self.input_layernorm(hidden_states)
+        attn_kernel = None
+        if self.attention_conv is not None:
+            h_norm, attn_kernel = self.attention_conv.prepare(h_norm)
         attn_out = self.self_attn(
             h_norm,
             target_ctx,
@@ -828,9 +1301,71 @@ class Qwen3DFlashDecoderLayer(nn.Module):
             v_cache=v_cache,
             cache_len=cache_len,
         )
-        hidden_states = residual + attn_out
+        if attn_kernel is not None and self.attention_conv is not None:
+            hidden_states = self.attention_conv.finish(attn_out, attn_kernel, residual=residual)
+        else:
+            hidden_states = residual + attn_out
         residual = hidden_states
-        hidden_states = residual + self.mlp(self.post_attention_layernorm(hidden_states))
+        m_in = self.post_attention_layernorm(hidden_states)
+        mlp_kernel = None
+        if self.mlp_conv is not None:
+            m_in, mlp_kernel = self.mlp_conv.prepare(m_in)
+        mlp_out = self.mlp(m_in)
+        if mlp_kernel is not None and self.mlp_conv is not None:
+            hidden_states = self.mlp_conv.finish(mlp_out, mlp_kernel, residual=residual)
+        else:
+            hidden_states = residual + mlp_out
+        return hidden_states
+
+    def forward_static(
+        self,
+        hidden_states: torch.Tensor,
+        target_ctx_pad: torch.Tensor,
+        *,
+        cos_cache: torch.Tensor,
+        sin_cache: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        state_i32: torch.Tensor,
+        max_ctx: int,
+        partial_out: torch.Tensor | None = None,
+        partial_m: torch.Tensor | None = None,
+        partial_l: torch.Tensor | None = None,
+        attn_out_buf: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        residual = hidden_states
+        h_norm = self.input_layernorm(hidden_states)
+        attn_kernel = None
+        if self.attention_conv is not None:
+            h_norm, attn_kernel = self.attention_conv.prepare(h_norm)
+        attn_out = self.self_attn.forward_static(
+            h_norm,
+            target_ctx_pad,
+            cos_cache=cos_cache,
+            sin_cache=sin_cache,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            state_i32=state_i32,
+            max_ctx=max_ctx,
+            partial_out=partial_out,
+            partial_m=partial_m,
+            partial_l=partial_l,
+            attn_out_buf=attn_out_buf,
+        )
+        if attn_kernel is not None and self.attention_conv is not None:
+            hidden_states = self.attention_conv.finish(attn_out, attn_kernel, residual=residual)
+        else:
+            hidden_states = residual + attn_out
+        residual = hidden_states
+        m_in = self.post_attention_layernorm(hidden_states)
+        mlp_kernel = None
+        if self.mlp_conv is not None:
+            m_in, mlp_kernel = self.mlp_conv.prepare(m_in)
+        mlp_out = self.mlp(m_in)
+        if mlp_kernel is not None and self.mlp_conv is not None:
+            hidden_states = self.mlp_conv.finish(mlp_out, mlp_kernel, residual=residual)
+        else:
+            hidden_states = residual + mlp_out
         return hidden_states
 
 
@@ -865,13 +1400,15 @@ class HFDFlashDrafter(nn.Module):
         self._final_logit_softcapping = final_logit_softcapping
         self.valid_vocab_size = valid_vocab_size if valid_vocab_size is not None else config.vocab_size
 
-        # Store shared target modules outside _modules so state_dict stays lightweight.
+        # Store shared target modules and optional INT4 draft head outside _modules so state_dict stays unchanged.
         object.__setattr__(self, "_shared_embed_tokens", embed_tokens)
         object.__setattr__(self, "_shared_lm_head", lm_head)
+        object.__setattr__(self, "_draft_int4_lm_head", None)
+        self.quantized_int4: bool = False
 
         t_hidden = config.target_hidden_size if config.target_hidden_size is not None else config.hidden_size
         self._fc_in_dim = len(config.target_layer_ids) * int(t_hidden)
-        self.fc = nn.Linear(self._fc_in_dim, config.hidden_size, bias=False)
+        self.fc: nn.Module = nn.Linear(self._fc_in_dim, config.hidden_size, bias=False)
         self.hidden_norm = _RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.layers = nn.ModuleList(
             [Qwen3DFlashDecoderLayer(config) for _ in range(config.num_hidden_layers)]
@@ -881,6 +1418,46 @@ class HFDFlashDrafter(nn.Module):
             if config.has_final_norm
             else nn.Identity()
         )
+        vocab_sz = self.valid_vocab_size or config.vocab_size
+        if (
+            config.selector_rank is not None
+            and config.selector_top_k is not None
+            and vocab_sz is not None
+        ):
+            self.candidate_selector: _DFlash2CandidateSelector | None = _DFlash2CandidateSelector(
+                vocab_size=int(vocab_sz),
+                hidden_size=config.hidden_size,
+                rank=config.selector_rank,
+                top_k=config.selector_top_k,
+            )
+        else:
+            self.candidate_selector = None
+
+        pin_host = torch.cuda.is_available()
+        self._propose_graph: Any = None
+        self._propose_graphs: dict[tuple[int, float], Any] = {}
+        self._tree_graphs: dict[tuple[int, int, float], Any] = {}
+        self._cg_pool: Any = None
+        self._cuda_graph_failed: bool = False
+        self._cg_state_i32: torch.Tensor | None = None
+        self._cg_state_cpu: torch.Tensor = torch.zeros((2,), dtype=torch.int32, pin_memory=pin_host)
+        self._cg_anchor_buf: torch.Tensor | None = None
+        self._cg_anchor_cpu: torch.Tensor = torch.zeros((1,), dtype=torch.int64, pin_memory=pin_host)
+        self._cg_raw_ctx_buf: torch.Tensor | None = None
+        self._cg_attn_partial_out: torch.Tensor | None = None
+        self._cg_attn_partial_m: torch.Tensor | None = None
+        self._cg_attn_partial_l: torch.Tensor | None = None
+        self._cg_attn_out_buf: torch.Tensor | None = None
+        self._cg_unary_buf: torch.Tensor | None = None
+        self._cg_cand_buf: torch.Tensor | None = None
+        self._cg_out_tokens: torch.Tensor | None = None
+        self._cg_out_probs: torch.Tensor | None = None
+        self._cg_out_sub_probs: torch.Tensor | None = None
+        self._cg_packed_out: torch.Tensor | None = None
+        self._cg_tree_tokens: torch.Tensor | None = None
+        self._cg_tree_pos_off: torch.Tensor | None = None
+        self._cg_tree_mask_bits: torch.Tensor | None = None
+        self._cg_tree_parent: torch.Tensor | None = None
 
         eff_dev = torch.device(device) if device is not None else _module_device(embed_tokens)
         eff_dtype = dtype if dtype is not None else _module_dtype(embed_tokens, torch.float32)
@@ -896,7 +1473,32 @@ class HFDFlashDrafter(nn.Module):
         self.total_proposed: int = 0
         self.total_accepted: int = 0
 
+    def _invalidate_propose_graph(self) -> None:
+        self._propose_graph = None
+        self._propose_graphs.clear()
+        self._tree_graphs.clear()
+        self._cg_pool = None
+        self._cuda_graph_failed = False
+        self._cg_state_i32 = None
+        self._cg_anchor_buf = None
+        self._cg_raw_ctx_buf = None
+        self._cg_attn_partial_out = None
+        self._cg_attn_partial_m = None
+        self._cg_attn_partial_l = None
+        self._cg_attn_out_buf = None
+        self._cg_unary_buf = None
+        self._cg_cand_buf = None
+        self._cg_out_tokens = None
+        self._cg_out_probs = None
+        self._cg_out_sub_probs = None
+        self._cg_packed_out = None
+        self._cg_tree_tokens = None
+        self._cg_tree_pos_off = None
+        self._cg_tree_mask_bits = None
+        self._cg_tree_parent = None
+
     def _init_static_buffers(self, device: torch.device, dtype: torch.dtype) -> None:
+        self._invalidate_propose_graph()
         cos_t, sin_t = _build_rope_tables(
             head_dim=self.config.head_dim,
             max_seq_len=self._kv_capacity,
@@ -934,6 +1536,378 @@ class HFDFlashDrafter(nn.Module):
             self._device = w.device
             self._dtype = w.dtype
             self._init_static_buffers(w.device, w.dtype)
+            q4_head = object.__getattribute__(self, "_draft_int4_lm_head")
+            if isinstance(q4_head, Int4MtpLinear) and q4_head.qweight.device != w.device:
+                object.__setattr__(self, "_draft_int4_lm_head", q4_head.to(device=w.device))
+
+    @torch.no_grad()
+    def _build_draft_int4_lm_head(self, group_size: int = 128) -> Int4MtpLinear | None:
+        lm_head = self.lm_head_module
+        if isinstance(lm_head, Int4MtpLinear):
+            q4 = lm_head if lm_head.qweight.device == self._device else lm_head.to(device=self._device)
+            object.__setattr__(self, "_draft_int4_lm_head", q4)
+            self._invalidate_propose_graph()
+            return q4
+        w, b = _dense_lm_head_weight_bias_from(lm_head)
+        if w is None:
+            return None
+        w_dev = w if w.device == self._device else w.to(device=self._device)
+        b_dev = None if b is None else (b if b.device == self._device else b.to(device=self._device))
+        q4 = Int4MtpLinear.from_weight(w_dev, b_dev, group_size=group_size)
+        object.__setattr__(self, "_draft_int4_lm_head", q4)
+        self._invalidate_propose_graph()
+        return q4
+
+    @torch.no_grad()
+    def quantize_int4_(
+        self,
+        group_size: int = 128,
+        quantize_lm_head: bool = True,
+    ) -> HFDFlashDrafter:
+        """Quantize DFlash backbone (with fused gate_up_q4) and attach _draft_int4_lm_head."""
+        self._ensure_kv_device_dtype()
+        self._invalidate_propose_graph()
+        if isinstance(self.fc, nn.Linear):
+            self.fc = Int4MtpLinear.from_weight(self.fc.weight, self.fc.bias, group_size=group_size)
+        for layer in self.layers:
+            assert isinstance(layer, Qwen3DFlashDecoderLayer)
+            attn = layer.self_attn
+            for pname in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                sub = getattr(attn, pname)
+                if isinstance(sub, nn.Linear):
+                    setattr(
+                        attn,
+                        pname,
+                        Int4MtpLinear.from_weight(sub.weight, sub.bias, group_size=group_size),
+                    )
+            layer.mlp.quantize_int4_(group_size=group_size)
+        if quantize_lm_head:
+            self._build_draft_int4_lm_head(group_size=group_size)
+        self.quantized_int4 = True
+        return self
+
+    def _selector_eff_c(self) -> int:
+        if self.candidate_selector is None:
+            return 16
+        cb_vocab = int(self.candidate_selector.predecessor_codebook.num_embeddings)
+        lim = (
+            min(cb_vocab, int(self.valid_vocab_size))
+            if (self.valid_vocab_size is not None and self.valid_vocab_size > 0)
+            else cb_vocab
+        )
+        return max(1, min(self.candidate_selector.top_k, lim))
+
+    def _ensure_graph_buffers(self) -> None:
+        dev = self._device
+        dtype = self._dtype
+        eff_c = self._selector_eff_c()
+        if self._cg_state_i32 is not None and self._cg_state_i32.device == dev:
+            return
+        req_meta = DFLASH_ATTN_SPLITS * self.config.num_attention_heads * self.block_size
+        self._cg_state_i32 = torch.zeros((2,), dtype=torch.int32, device=dev)
+        self._cg_anchor_buf = torch.zeros((1,), dtype=torch.int64, device=dev)
+        self._cg_raw_ctx_buf = torch.zeros(
+            (1, self.block_size, self._fc_in_dim), dtype=dtype, device=dev
+        )
+        self._cg_attn_partial_out = torch.empty(
+            (req_meta * self.config.head_dim,), dtype=torch.float32, device=dev
+        )
+        self._cg_attn_partial_m = torch.empty((req_meta,), dtype=torch.float32, device=dev)
+        self._cg_attn_partial_l = torch.empty((req_meta,), dtype=torch.float32, device=dev)
+        self._cg_attn_out_buf = torch.empty(
+            (1, self.block_size, self.config.num_attention_heads * self.config.head_dim),
+            dtype=dtype,
+            device=dev,
+        )
+        self._cg_unary_buf = torch.empty((self.block_size, eff_c), dtype=torch.float32, device=dev)
+        self._cg_cand_buf = torch.empty((self.block_size, eff_c), dtype=torch.int64, device=dev)
+        self._cg_out_tokens = torch.empty((self.block_size,), dtype=torch.int64, device=dev)
+        self._cg_out_probs = torch.empty((self.block_size,), dtype=torch.float32, device=dev)
+        self._cg_out_sub_probs = torch.empty((self.block_size, eff_c), dtype=torch.float32, device=dev)
+        self._cg_packed_out = torch.empty((2, self.block_size), dtype=torch.float64, device=dev)
+        self._cg_tree_tokens = torch.empty((16,), dtype=torch.int64, device=dev)
+        self._cg_tree_pos_off = torch.empty((16,), dtype=torch.int32, device=dev)
+        self._cg_tree_mask_bits = torch.empty((16,), dtype=torch.int32, device=dev)
+        self._cg_tree_parent = torch.empty((16,), dtype=torch.int32, device=dev)
+        if self.candidate_selector is not None:
+            self.candidate_selector._ensure_scratch(dev, self.block_size, eff_c)
+
+    def _run_static_backbone(self, k_eff: int) -> torch.Tensor:
+        assert self._cg_state_i32 is not None
+        assert self._cg_anchor_buf is not None
+        assert self._cg_raw_ctx_buf is not None
+        self._block_ids_buf.narrow(1, 0, 1).copy_(self._cg_anchor_buf.view(1, 1))
+        target_ctx_pad = self.hidden_norm(self.fc(self._cg_raw_ctx_buf))
+        h = _call_shared_embed(
+            self.embed_tokens_module,
+            self._block_ids_buf,
+            device=self._device,
+            dtype=self._dtype,
+        )
+        for idx, layer in enumerate(self.layers):
+            assert isinstance(layer, Qwen3DFlashDecoderLayer)
+            h = layer.forward_static(
+                h,
+                target_ctx_pad,
+                cos_cache=self._cos_cache,
+                sin_cache=self._sin_cache,
+                k_cache=self._k_cache[idx],
+                v_cache=self._v_cache[idx],
+                state_i32=self._cg_state_i32,
+                max_ctx=self.block_size,
+                partial_out=self._cg_attn_partial_out,
+                partial_m=self._cg_attn_partial_m,
+                partial_l=self._cg_attn_partial_l,
+                attn_out_buf=self._cg_attn_out_buf,
+            )
+        return self.norm(h[:, 1 : 1 + k_eff, :])
+
+    def _run_static_propose_body(self, k_eff: int, temperature: float) -> int:
+        assert self._cg_anchor_buf is not None
+        assert self._cg_unary_buf is not None
+        assert self._cg_cand_buf is not None
+        assert self._cg_out_tokens is not None
+        assert self._cg_out_probs is not None
+        assert self._cg_out_sub_probs is not None
+        assert self._cg_packed_out is not None
+
+        h_out = self._run_static_backbone(k_eff)
+        q4_head: Int4MtpLinear | None = object.__getattribute__(self, "_draft_int4_lm_head")
+
+        if self.candidate_selector is not None:
+            eff_c = int(self._cg_unary_buf.shape[1])
+            unary_view = self._cg_unary_buf[:k_eff]
+            cand_view = self._cg_cand_buf[:k_eff]
+            if q4_head is not None and eff_c <= 16:
+                q4_head.forward_topk(
+                    h_out.reshape(k_eff, -1),
+                    k=eff_c,
+                    valid_vocab_size=self.valid_vocab_size,
+                    softcap=self._final_logit_softcapping,
+                    out_vals=unary_view,
+                    out_idx=cand_view,
+                )
+            else:
+                logits_3d = _call_shared_lm_head(
+                    self.lm_head_module,
+                    h_out,
+                    softcap=self._final_logit_softcapping,
+                )
+                logits_2d = logits_3d[0]
+                if self.valid_vocab_size is not None and 0 < int(self.valid_vocab_size) < int(logits_2d.shape[-1]):
+                    logits_2d = logits_2d[:, : int(self.valid_vocab_size)]
+                u_tmp, c_tmp = torch.topk(
+                    logits_2d.to(torch.float32), eff_c, dim=-1, largest=True, sorted=True
+                )
+                unary_view.copy_(u_tmp)
+                cand_view.copy_(c_tmp)
+
+            self.candidate_selector.select_tensors(
+                h_out,
+                unary_view,
+                cand_view,
+                self._cg_anchor_buf,
+                temperature=temperature,
+                out_tokens=self._cg_out_tokens[:k_eff],
+                out_probs=self._cg_out_probs[:k_eff],
+                out_sub_probs=self._cg_out_sub_probs[:k_eff],
+            )
+            if temperature > 0.0:
+                self._cg_packed_out[0, :k_eff].copy_(self._cg_out_tokens[:k_eff].to(torch.float64))
+                self._cg_packed_out[1, :k_eff].copy_(self._cg_out_probs[:k_eff].to(torch.float64))
+            return eff_c
+
+        if q4_head is not None:
+            q4_head.forward_argmax(
+                h_out.reshape(k_eff, -1),
+                valid_vocab_size=self.valid_vocab_size,
+                softcap=self._final_logit_softcapping,
+                out_tok=self._cg_out_tokens[:k_eff],
+            )
+        else:
+            logits_2d = _call_shared_lm_head(
+                self.lm_head_module,
+                h_out,
+                softcap=self._final_logit_softcapping,
+            )[0]
+            if self.valid_vocab_size is not None and 0 < int(self.valid_vocab_size) < int(logits_2d.shape[-1]):
+                logits_2d = logits_2d[:, : int(self.valid_vocab_size)]
+            torch.argmax(logits_2d, dim=-1, out=self._cg_out_tokens[:k_eff])
+        return 0
+
+    def _run_static_tree_body(self, k_eff: int, max_nodes: int, tree_temperature: float) -> None:
+        assert self.candidate_selector is not None
+        assert self._cg_anchor_buf is not None
+        assert self._cg_unary_buf is not None
+        assert self._cg_cand_buf is not None
+        assert self._cg_tree_tokens is not None
+        assert self._cg_tree_pos_off is not None
+        assert self._cg_tree_mask_bits is not None
+        assert self._cg_tree_parent is not None
+
+        h_out = self._run_static_backbone(k_eff)
+        q4_head: Int4MtpLinear | None = object.__getattribute__(self, "_draft_int4_lm_head")
+        eff_c = int(self._cg_unary_buf.shape[1])
+        unary_view = self._cg_unary_buf[:k_eff]
+        cand_view = self._cg_cand_buf[:k_eff]
+        if q4_head is not None and eff_c <= 16:
+            q4_head.forward_topk(
+                h_out.reshape(k_eff, -1),
+                k=eff_c,
+                valid_vocab_size=self.valid_vocab_size,
+                softcap=self._final_logit_softcapping,
+                out_vals=unary_view,
+                out_idx=cand_view,
+            )
+        else:
+            logits_3d = _call_shared_lm_head(
+                self.lm_head_module,
+                h_out,
+                softcap=self._final_logit_softcapping,
+            )
+            logits_2d = logits_3d[0]
+            if self.valid_vocab_size is not None and 0 < int(self.valid_vocab_size) < int(logits_2d.shape[-1]):
+                logits_2d = logits_2d[:, : int(self.valid_vocab_size)]
+            u_tmp, c_tmp = torch.topk(
+                logits_2d.to(torch.float32), eff_c, dim=-1, largest=True, sorted=True
+            )
+            unary_view.copy_(u_tmp)
+            cand_view.copy_(c_tmp)
+
+        self.candidate_selector.select_tree_tensors(
+            h_out,
+            unary_view,
+            cand_view,
+            self._cg_anchor_buf,
+            tree_temperature=tree_temperature,
+            max_nodes=max_nodes,
+            out_tokens=self._cg_tree_tokens[:max_nodes],
+            out_parent_idx=self._cg_tree_parent[:max_nodes],
+            out_pos_offsets=self._cg_tree_pos_off[:max_nodes],
+            out_mask_bits=self._cg_tree_mask_bits[:max_nodes],
+        )
+
+    def _can_use_propose_graph(self, ctx_len: int, cache_len: int, temperature: float, rng: torch.Generator | None) -> bool:
+        if self._device.type != "cuda" or not torch.cuda.is_available() or self._cuda_graph_failed:
+            return False
+        if os.environ.get("MATE_DRAFTER_CUDA_GRAPH", "1").strip() == "0":
+            return False
+        if rng is not None or self.block_size > 16:
+            return False
+        if not (0 <= ctx_len <= self.block_size):
+            return False
+        if cache_len + ctx_len + self.block_size > self._kv_capacity:
+            return False
+        if self.candidate_selector is None and temperature > 0.0:
+            return False
+        if _module_device(self.embed_tokens_module) != self._device:
+            return False
+        q4_head: Int4MtpLinear | None = object.__getattribute__(self, "_draft_int4_lm_head")
+        if q4_head is not None:
+            return q4_head.qweight.device == self._device
+        return _module_device(self.lm_head_module) == self._device
+
+    def _capture_propose_graph(
+        self,
+        k_eff: int,
+        temperature: float,
+        cache_len: int,
+        ctx_len: int,
+    ) -> Any:
+        key = (int(k_eff), 0.0 if temperature <= 0.0 else float(temperature))
+        self._ensure_graph_buffers()
+        dev = self._device
+        span_end = cache_len + ctx_len + self.block_size
+        saved_kv = [
+            (
+                kc[:, :, cache_len:span_end, :].clone(),
+                vc[:, :, cache_len:span_end, :].clone(),
+            )
+            for kc, vc in zip(self._k_cache, self._v_cache)
+        ]
+        saved_step: int | None = None
+        if self.candidate_selector is not None and self.candidate_selector._step_counter is not None:
+            saved_step = int(self.candidate_selector._step_counter[0].item())
+
+        try:
+            if self._cg_pool is None:
+                self._cg_pool = torch.cuda.graph_pool_handle()
+            s = torch.cuda.Stream(device=dev)
+            s.wait_stream(torch.cuda.current_stream(device=dev))
+            with torch.cuda.stream(s):
+                for _ in range(3):
+                    self._run_static_propose_body(k_eff, temperature)
+            torch.cuda.current_stream(device=dev).wait_stream(s)
+
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, pool=self._cg_pool):
+                self._run_static_propose_body(k_eff, temperature)
+
+            for (kc, vc), (ks, vs) in zip(zip(self._k_cache, self._v_cache), saved_kv):
+                kc[:, :, cache_len:span_end, :].copy_(ks)
+                vc[:, :, cache_len:span_end, :].copy_(vs)
+            if saved_step is not None and self.candidate_selector is not None and self.candidate_selector._step_counter is not None:
+                self.candidate_selector._step_counter.fill_(saved_step)
+
+            self._propose_graphs[key] = graph
+            self._propose_graph = graph
+            return graph
+        except (RuntimeError, TypeError, ValueError, AttributeError):
+            for (kc, vc), (ks, vs) in zip(zip(self._k_cache, self._v_cache), saved_kv):
+                kc[:, :, cache_len:span_end, :].copy_(ks)
+                vc[:, :, cache_len:span_end, :].copy_(vs)
+            if saved_step is not None and self.candidate_selector is not None and self.candidate_selector._step_counter is not None:
+                self.candidate_selector._step_counter.fill_(saved_step)
+            self._invalidate_propose_graph()
+            self._cuda_graph_failed = True
+            return None
+
+    def _capture_tree_graph(
+        self,
+        k_eff: int,
+        max_nodes: int,
+        tree_temperature: float,
+        cache_len: int,
+        ctx_len: int,
+    ) -> Any:
+        key = (int(k_eff), int(max_nodes), round(float(tree_temperature), 4))
+        self._ensure_graph_buffers()
+        dev = self._device
+        span_end = cache_len + ctx_len + self.block_size
+        saved_kv = [
+            (
+                kc[:, :, cache_len:span_end, :].clone(),
+                vc[:, :, cache_len:span_end, :].clone(),
+            )
+            for kc, vc in zip(self._k_cache, self._v_cache)
+        ]
+        try:
+            if self._cg_pool is None:
+                self._cg_pool = torch.cuda.graph_pool_handle()
+            s = torch.cuda.Stream(device=dev)
+            s.wait_stream(torch.cuda.current_stream(device=dev))
+            with torch.cuda.stream(s):
+                for _ in range(3):
+                    self._run_static_tree_body(k_eff, max_nodes, tree_temperature)
+            torch.cuda.current_stream(device=dev).wait_stream(s)
+
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, pool=self._cg_pool):
+                self._run_static_tree_body(k_eff, max_nodes, tree_temperature)
+
+            for (kc, vc), (ks, vs) in zip(zip(self._k_cache, self._v_cache), saved_kv):
+                kc[:, :, cache_len:span_end, :].copy_(ks)
+                vc[:, :, cache_len:span_end, :].copy_(vs)
+
+            self._tree_graphs[key] = graph
+            return graph
+        except (RuntimeError, TypeError, ValueError, AttributeError):
+            for (kc, vc), (ks, vs) in zip(zip(self._k_cache, self._v_cache), saved_kv):
+                kc[:, :, cache_len:span_end, :].copy_(ks)
+                vc[:, :, cache_len:span_end, :].copy_(vs)
+            self._invalidate_propose_graph()
+            self._cuda_graph_failed = True
+            return None
 
     @property
     def target_layer_ids(self) -> tuple[int, ...]:
@@ -1058,6 +2032,62 @@ class HFDFlashDrafter(nn.Module):
                 self._last_proposed_k = 0
                 return [], [], []
 
+        if self._can_use_propose_graph(ctx_len, cache_len, temperature, rng):
+            self._ensure_graph_buffers()
+            assert self._cg_state_i32 is not None
+            assert self._cg_anchor_buf is not None
+            assert self._cg_raw_ctx_buf is not None
+            nb_copy = self._device.type == "cuda"
+            self._cg_state_cpu[0] = int(cache_len)
+            self._cg_state_cpu[1] = int(ctx_len)
+            self._cg_state_i32.copy_(self._cg_state_cpu, non_blocking=nb_copy)
+            self._cg_anchor_cpu[0] = int(last_token)
+            self._cg_anchor_buf.copy_(self._cg_anchor_cpu, non_blocking=nb_copy)
+            if raw_ctx is not None and ctx_len > 0:
+                self._cg_raw_ctx_buf[:, :ctx_len, :].copy_(raw_ctx)
+
+            key = (int(k_eff), 0.0 if temperature <= 0.0 else float(temperature))
+            graph = self._propose_graphs.get(key)
+            if graph is None:
+                graph = self._capture_propose_graph(k_eff, temperature, cache_len, ctx_len)
+            else:
+                self._propose_graph = graph
+
+            if graph is not None:
+                assert self._cg_out_tokens is not None
+                assert self._cg_out_sub_probs is not None
+                assert self._cg_cand_buf is not None
+                assert self._cg_packed_out is not None
+                graph.replay()
+                self._pending_target_hidden.clear()
+                self._cache_len = start
+
+                if self.candidate_selector is None or temperature <= 0.0:
+                    draft_tokens = [int(t) for t in self._cg_out_tokens[:k_eff].tolist()]
+                    draft_dists = [
+                        _DraftDistribution(token_id=t, prob_of_token=1.0, is_point_mass=True)
+                        for t in draft_tokens
+                    ]
+                    confidences = [1.0] * k_eff
+                else:
+                    packed_rows = self._cg_packed_out[:, :k_eff].tolist()
+                    draft_tokens = [int(t) for t in packed_rows[0]]
+                    confidences = [float(p) for p in packed_rows[1]]
+                    sub_saved = self._cg_out_sub_probs[:k_eff].clone()
+                    cand_saved = self._cg_cand_buf[:k_eff].clone()
+                    draft_dists = [
+                        _DraftDistribution(
+                            token_id=draft_tokens[pos],
+                            prob_of_token=confidences[pos],
+                            sub_probs=sub_saved[pos],
+                            top_token_ids=cand_saved[pos],
+                            is_point_mass=False,
+                        )
+                        for pos in range(k_eff)
+                    ]
+                self._last_proposed_k = len(draft_tokens)
+                return draft_tokens, draft_dists, confidences
+
         target_ctx: torch.Tensor | None = None
         if raw_ctx is not None and ctx_len > 0:
             target_ctx = self.hidden_norm(self.fc(raw_ctx))
@@ -1096,22 +2126,263 @@ class HFDFlashDrafter(nn.Module):
         self._cache_len = start
 
         h_out = self.norm(h[:, 1 : 1 + k_eff, :])
-        draft_logits = _call_shared_lm_head(
-            self.lm_head_module,
-            h_out,
-            softcap=self._final_logit_softcapping,
-        )[0]
-
-        draft_tokens, draft_dists, confidences = _sample_batch_tokens_and_dists(
-            draft_logits,
-            temperature=temperature,
-            top_p=top_p,
-            valid_vocab_size=self.valid_vocab_size,
-            rng=rng,
-        )
+        q4_head: Int4MtpLinear | None = object.__getattribute__(self, "_draft_int4_lm_head")
+        if q4_head is not None and self.candidate_selector is not None and self._selector_eff_c() <= 16 and k_eff <= 16:
+            eff_c = self._selector_eff_c()
+            unary_2d, cand_2d = q4_head.forward_topk(
+                h_out.reshape(k_eff, -1),
+                k=eff_c,
+                valid_vocab_size=self.valid_vocab_size,
+                softcap=self._final_logit_softcapping,
+            )
+            draft_tokens, draft_dists, confidences = self.candidate_selector.select_from_topk(
+                h_out,
+                unary_2d.unsqueeze(0),
+                cand_2d.unsqueeze(0),
+                last_token,
+                temperature=temperature,
+                rng=rng,
+            )
+        elif q4_head is not None and self.candidate_selector is None and temperature <= 0.0 and k_eff <= 16:
+            tok_t = q4_head.forward_argmax(
+                h_out.reshape(k_eff, -1),
+                valid_vocab_size=self.valid_vocab_size,
+                softcap=self._final_logit_softcapping,
+            )
+            draft_tokens = [int(t) for t in tok_t.tolist()]
+            draft_dists = [
+                _DraftDistribution(token_id=t, prob_of_token=1.0, is_point_mass=True)
+                for t in draft_tokens
+            ]
+            confidences = [1.0] * k_eff
+        else:
+            draft_logits_3d = _call_shared_lm_head(
+                self.lm_head_module,
+                h_out,
+                softcap=self._final_logit_softcapping,
+            )
+            if self.candidate_selector is not None:
+                draft_tokens, draft_dists, confidences = self.candidate_selector.select(
+                    h_out,
+                    draft_logits_3d,
+                    last_token,
+                    temperature=temperature,
+                    valid_vocab_size=self.valid_vocab_size,
+                    rng=rng,
+                )
+            else:
+                draft_tokens, draft_dists, confidences = _sample_batch_tokens_and_dists(
+                    draft_logits_3d[0],
+                    temperature=temperature,
+                    top_p=top_p,
+                    valid_vocab_size=self.valid_vocab_size,
+                    rng=rng,
+                )
 
         self._last_proposed_k = len(draft_tokens)
         return draft_tokens, draft_dists, confidences
+
+    @torch.no_grad()
+    def propose_tree_gpu(
+        self,
+        last_token: int,
+        *,
+        max_nodes: int = 16,
+        tree_temperature: float | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """Zero-host-sync GPU verify tree proposal returning (tokens, pos_offsets, mask_bits, parent_idx)."""
+        if self.candidate_selector is None:
+            return None
+        self._ensure_kv_device_dtype()
+        n_nodes = min(16, max(2, int(max_nodes)))
+        k_eff = min(self.block_size - 1, n_nodes - 1)
+        if k_eff <= 0:
+            self._last_proposed_k = 0
+            return None
+        eff_temp = (
+            float(tree_temperature)
+            if tree_temperature is not None
+            else float(os.environ.get("MATE_DFLASH2_TREE_TEMP", "1.25"))
+        )
+
+        if self._pending_target_hidden:
+            raw_ctx = (
+                self._pending_target_hidden[0]
+                if len(self._pending_target_hidden) == 1
+                else torch.cat(self._pending_target_hidden, dim=1)
+            )
+            ctx_len = int(raw_ctx.shape[1])
+        else:
+            raw_ctx = None
+            ctx_len = 0
+
+        cache_len = self._cache_len
+        start = cache_len + ctx_len
+        if start > self.max_seq_len:
+            overflow = start - self.max_seq_len
+            if raw_ctx is not None and ctx_len > overflow:
+                raw_ctx = raw_ctx[:, : ctx_len - overflow, :]
+                ctx_len = int(raw_ctx.shape[1])
+                start = cache_len + ctx_len
+            else:
+                self._pending_target_hidden.clear()
+                self._last_proposed_k = 0
+                return None
+
+        self._ensure_graph_buffers()
+        assert self._cg_anchor_buf is not None
+        assert self._cg_tree_tokens is not None
+        assert self._cg_tree_pos_off is not None
+        assert self._cg_tree_mask_bits is not None
+        assert self._cg_tree_parent is not None
+        nb_copy = self._device.type == "cuda"
+
+        if self._can_use_propose_graph(ctx_len, cache_len, 0.0, None):
+            assert self._cg_state_i32 is not None
+            assert self._cg_raw_ctx_buf is not None
+            self._cg_state_cpu[0] = int(cache_len)
+            self._cg_state_cpu[1] = int(ctx_len)
+            self._cg_state_i32.copy_(self._cg_state_cpu, non_blocking=nb_copy)
+            self._cg_anchor_cpu[0] = int(last_token)
+            self._cg_anchor_buf.copy_(self._cg_anchor_cpu, non_blocking=nb_copy)
+            if raw_ctx is not None and ctx_len > 0:
+                self._cg_raw_ctx_buf[:, :ctx_len, :].copy_(raw_ctx)
+
+            key = (int(k_eff), int(n_nodes), round(eff_temp, 4))
+            graph = self._tree_graphs.get(key)
+            if graph is None:
+                graph = self._capture_tree_graph(k_eff, n_nodes, eff_temp, cache_len, ctx_len)
+            if graph is not None:
+                graph.replay()
+                self._pending_target_hidden.clear()
+                self._cache_len = start
+                self._last_proposed_k = k_eff
+                return (
+                    self._cg_tree_tokens[:n_nodes],
+                    self._cg_tree_pos_off[:n_nodes],
+                    self._cg_tree_mask_bits[:n_nodes],
+                    self._cg_tree_parent[:n_nodes],
+                )
+
+        target_ctx: torch.Tensor | None = None
+        if raw_ctx is not None and ctx_len > 0:
+            target_ctx = self.hidden_norm(self.fc(raw_ctx))
+
+        self._cg_anchor_cpu[0] = int(last_token)
+        self._cg_anchor_buf.copy_(self._cg_anchor_cpu, non_blocking=nb_copy)
+        self._block_ids_buf.narrow(1, 0, 1).copy_(self._cg_anchor_buf.view(1, 1))
+        h = _call_shared_embed(
+            self.embed_tokens_module,
+            self._block_ids_buf,
+            device=self._device,
+            dtype=self._dtype,
+        )
+
+        end_pos = start + self.block_size
+        cos_k = self._cos_cache[cache_len:end_pos].view(1, 1, ctx_len + self.block_size, self.config.head_dim)
+        sin_k = self._sin_cache[cache_len:end_pos].view(1, 1, ctx_len + self.block_size, self.config.head_dim)
+        if cos_k.dtype != h.dtype:
+            cos_k = cos_k.to(h.dtype)
+            sin_k = sin_k.to(h.dtype)
+        cos_q = cos_k[:, :, ctx_len:, :]
+        sin_q = sin_k[:, :, ctx_len:, :]
+
+        for idx, layer in enumerate(self.layers):
+            h = layer(
+                h,
+                target_ctx,
+                cos_q=cos_q,
+                sin_q=sin_q,
+                cos_k=cos_k,
+                sin_k=sin_k,
+                k_cache=self._k_cache[idx],
+                v_cache=self._v_cache[idx],
+                cache_len=cache_len,
+            )
+
+        self._pending_target_hidden.clear()
+        self._cache_len = start
+
+        h_out = self.norm(h[:, 1 : 1 + k_eff, :])
+        q4_head: Int4MtpLinear | None = object.__getattribute__(self, "_draft_int4_lm_head")
+        eff_c = self._selector_eff_c()
+        if q4_head is not None and eff_c <= 16 and k_eff <= 16:
+            unary_2d, cand_2d = q4_head.forward_topk(
+                h_out.reshape(k_eff, -1),
+                k=eff_c,
+                valid_vocab_size=self.valid_vocab_size,
+                softcap=self._final_logit_softcapping,
+            )
+        else:
+            logits_2d = _call_shared_lm_head(
+                self.lm_head_module,
+                h_out,
+                softcap=self._final_logit_softcapping,
+            )[0]
+            if self.valid_vocab_size is not None and 0 < int(self.valid_vocab_size) < int(logits_2d.shape[-1]):
+                logits_2d = logits_2d[:, : int(self.valid_vocab_size)]
+            unary_2d, cand_2d = torch.topk(
+                logits_2d.to(torch.float32), eff_c, dim=-1, largest=True, sorted=True
+            )
+
+        self.candidate_selector.select_tree_tensors(
+            h_out,
+            unary_2d,
+            cand_2d,
+            self._cg_anchor_buf,
+            tree_temperature=eff_temp,
+            max_nodes=n_nodes,
+            out_tokens=self._cg_tree_tokens[:n_nodes],
+            out_parent_idx=self._cg_tree_parent[:n_nodes],
+            out_pos_offsets=self._cg_tree_pos_off[:n_nodes],
+            out_mask_bits=self._cg_tree_mask_bits[:n_nodes],
+        )
+        self._last_proposed_k = k_eff
+        return (
+            self._cg_tree_tokens[:n_nodes],
+            self._cg_tree_pos_off[:n_nodes],
+            self._cg_tree_mask_bits[:n_nodes],
+            self._cg_tree_parent[:n_nodes],
+        )
+
+    @torch.no_grad()
+    def propose_tree(
+        self,
+        last_token: int,
+        *,
+        max_nodes: int = 16,
+        tree_temperature: float | None = None,
+    ) -> SpeculativeTree | None:
+        gpu_tree = self.propose_tree_gpu(
+            last_token, max_nodes=max_nodes, tree_temperature=tree_temperature
+        )
+        if gpu_tree is None:
+            return None
+        tok_t, pos_t, _, par_t = gpu_tree
+        toks = [int(x) for x in tok_t.detach().cpu().tolist()]
+        parents = [int(x) for x in par_t.detach().cpu().tolist()]
+        depths = [int(x) for x in pos_t.detach().cpu().tolist()]
+        n = len(toks)
+        children: list[list[int]] = [[] for _ in range(n)]
+        for idx in range(1, n):
+            p = parents[idx]
+            if 0 <= p < n:
+                children[p].append(idx)
+        anc, sanc = _build_tree_ancestor_masks(parents, device=self._device)
+        dists: list[_DraftDistribution | None] = [None] + [
+            _DraftDistribution(token_id=toks[i], prob_of_token=1.0, is_point_mass=True)
+            for i in range(1, n)
+        ]
+        return SpeculativeTree(
+            token_ids=toks,
+            parent_indices=parents,
+            depths=depths,
+            scores=[0.0] * n,
+            children=children,
+            ancestor_mask=anc,
+            strict_ancestor_mask=sanc,
+            node_dists=dists,
+        )
 
     @classmethod
     def from_pretrained(
@@ -1134,10 +2405,12 @@ class HFDFlashDrafter(nn.Module):
                 if nk.startswith(prefix):
                     nk = nk[len(prefix) :]
                     break
+            if nk in ("candidate_selector.predecessor_codebook", "candidate_selector.successor_codebook"):
+                nk = f"{nk}.weight"
             cleaned[nk] = v
 
         has_norm = "norm.weight" in cleaned
-        has_qk_norm = any(k.endswith(".q_norm.weight") or k.endswith(".k_norm.weight") for k in cleaned)
+        has_qk_norm = any(k.endswith((".q_norm.weight", ".k_norm.weight")) for k in cleaned)
         has_attn_bias = any(k.endswith(".q_proj.bias") for k in cleaned)
 
         cfg = DFlashHFConfig.from_dict(
@@ -1170,19 +2443,43 @@ class HFDFlashDrafter(nn.Module):
         )
         softcap = getattr(target_runner, "_final_logit_softcapping", None)
 
+        raw_bytes = sum(v.numel() * v.element_size() for v in cleaned.values())
+        use_auto_int4 = (
+            draft_bits is None
+            and eff_dev.type == "cuda"
+            and _drafter_int4_enabled()
+            and (raw_bytes + _lm_head_bytes(lm_head)) >= 256 * 1024 * 1024
+        )
+        init_dev = torch.device("cpu") if use_auto_int4 else eff_dev
+
         drafter = cls(
             cfg,
             embed_tokens=embed,
             lm_head=lm_head,
             max_seq_len=eff_max_seq,
-            device=eff_dev,
+            device=init_dev,
             dtype=eff_dtype,
             final_logit_softcapping=softcap,
             valid_vocab_size=cfg.vocab_size,
         )
-        load_sd = {k: v.to(device=eff_dev, dtype=eff_dtype) for k, v in cleaned.items()}
-        drafter.load_state_dict(load_sd, strict=False)
-        _maybe_quantize_drafter(drafter, draft_bits)
+        drafter.load_state_dict(cleaned, strict=False)
+        del cleaned, raw_sd
+        if use_auto_int4:
+            # Quantize 3.5 GB backbone on CPU (~0.89 GB INT4) before moving to CUDA,
+            # then quantize the shared lm_head in 8192-row chunks directly on CUDA.
+            drafter.quantize_int4_(group_size=128, quantize_lm_head=False)
+            drafter.to(device=eff_dev)
+            drafter._ensure_kv_device_dtype()
+            drafter._build_draft_int4_lm_head(group_size=128)
+        elif draft_bits is not None:
+            _maybe_quantize_drafter(drafter, draft_bits)
+            if (
+                eff_dev.type == "cuda"
+                and _drafter_int4_enabled()
+                and int(draft_bits) in (2, 3, 4)
+                and _lm_head_bytes(lm_head) >= 64 * 1024 * 1024
+            ):
+                drafter._build_draft_int4_lm_head(group_size=128)
         return drafter.eval()
 
 
@@ -1481,6 +2778,8 @@ class HFEagle3Drafter(nn.Module):
         self._kv_capacity = self.max_seq_len + 32
 
         object.__setattr__(self, "_shared_embed_tokens", shared_embed_tokens)
+        object.__setattr__(self, "_draft_int4_lm_head", None)
+        self.quantized_int4: bool = False
         if own_embed_tokens or shared_embed_tokens is None:
             self.embed_tokens: nn.Embedding | None = nn.Embedding(
                 config.target_vocab_size, config.hidden_size
@@ -1493,7 +2792,7 @@ class HFEagle3Drafter(nn.Module):
         self.fc_norm: nn.Module | None = (
             _RMSNorm(self._fc_in_dim, eps=config.rms_norm_eps) if config.has_fc_norm else None
         )
-        self.fc = nn.Linear(self._fc_in_dim, config.hidden_size, bias=False)
+        self.fc: nn.Module = nn.Linear(self._fc_in_dim, config.hidden_size, bias=False)
         self.layers = nn.ModuleList([Eagle3DecoderLayer(config)])
         self.norm = _RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.lm_head = nn.Linear(config.hidden_size, config.draft_vocab_size, bias=False)
@@ -1555,6 +2854,47 @@ class HFEagle3Drafter(nn.Module):
             self._device = w.device
             self._dtype = w.dtype
             self._init_static_buffers(w.device, w.dtype)
+            q4_head = object.__getattribute__(self, "_draft_int4_lm_head")
+            if isinstance(q4_head, Int4MtpLinear) and q4_head.qweight.device != w.device:
+                object.__setattr__(self, "_draft_int4_lm_head", q4_head.to(device=w.device))
+
+    @torch.no_grad()
+    def _build_draft_int4_lm_head(self, group_size: int = 128) -> Int4MtpLinear | None:
+        w, b = _dense_lm_head_weight_bias_from(self.lm_head)
+        if w is None:
+            return None
+        w_dev = w if w.device == self._device else w.to(device=self._device)
+        b_dev = None if b is None else (b if b.device == self._device else b.to(device=self._device))
+        q4 = Int4MtpLinear.from_weight(w_dev, b_dev, group_size=group_size)
+        object.__setattr__(self, "_draft_int4_lm_head", q4)
+        return q4
+
+    @torch.no_grad()
+    def quantize_int4_(
+        self,
+        group_size: int = 128,
+        quantize_lm_head: bool = True,
+    ) -> HFEagle3Drafter:
+        """Quantize EAGLE-3 backbone (with fused gate_up_q4) and attach _draft_int4_lm_head."""
+        self._ensure_kv_device_dtype()
+        if isinstance(self.fc, nn.Linear):
+            self.fc = Int4MtpLinear.from_weight(self.fc.weight, self.fc.bias, group_size=group_size)
+        for layer in self.layers:
+            assert isinstance(layer, Eagle3DecoderLayer)
+            attn = layer.self_attn
+            for pname in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                sub = getattr(attn, pname)
+                if isinstance(sub, nn.Linear):
+                    setattr(
+                        attn,
+                        pname,
+                        Int4MtpLinear.from_weight(sub.weight, sub.bias, group_size=group_size),
+                    )
+            layer.mlp.quantize_int4_(group_size=group_size)
+        if quantize_lm_head:
+            self._build_draft_int4_lm_head(group_size=group_size)
+        self.quantized_int4 = True
+        return self
 
     @property
     def target_layer_ids(self) -> tuple[int, ...]:
@@ -1773,10 +3113,29 @@ class HFEagle3Drafter(nn.Module):
             self._last_proposed_k = 0
             return [], [], []
 
-        draft_to_target = self.draft_to_target_ids(device=self._device)
         spec_pos = saved_committed
+        q4_head: Int4MtpLinear | None = object.__getattribute__(self, "_draft_int4_lm_head")
 
-        if temperature <= 0.0:
+        if temperature <= 0.0 and q4_head is not None:
+            out_buf = torch.empty((k_eff,), dtype=torch.long, device=self._device)
+            for step in range(k_eff):
+                q4_head.forward_argmax(
+                    self.norm(cur_hidden).reshape(1, -1),
+                    d2t=self.d2t,
+                    out_tok=out_buf[step : step + 1],
+                )
+                if step + 1 < k_eff:
+                    emb_next = self._embed_tensor(out_buf[step : step + 1].view(1, 1))
+                    cur_hidden = self._run_layer(emb_next, cur_hidden, start_pos=spec_pos)
+                    spec_pos += 1
+            draft_tokens = [int(t) for t in out_buf.tolist()]
+            draft_dists = [
+                _DraftDistribution(token_id=t, prob_of_token=1.0, is_point_mass=True)
+                for t in draft_tokens
+            ]
+            confidences = [1.0] * len(draft_tokens)
+        elif temperature <= 0.0:
+            draft_to_target = self.draft_to_target_ids(device=self._device)
             target_id_ts: list[torch.Tensor] = []
             for step in range(k_eff):
                 draft_logits = self.lm_head(self.norm(cur_hidden))[0, 0, :]
@@ -1794,6 +3153,7 @@ class HFEagle3Drafter(nn.Module):
             ]
             confidences = [1.0] * len(draft_tokens)
         else:
+            draft_to_target = self.draft_to_target_ids(device=self._device)
             draft_tokens = []
             draft_dists = []
             confidences = []
@@ -1856,7 +3216,7 @@ class HFEagle3Drafter(nn.Module):
             target_hidden_size=_infer_target_hidden_size(target_runner),
             target_vocab_size=_infer_target_vocab_size(target_runner),
         )
-        cfg.qk_norm = any(k.endswith(".q_norm.weight") or k.endswith(".k_norm.weight") for k in cleaned)
+        cfg.qk_norm = any(k.endswith((".q_norm.weight", ".k_norm.weight")) for k in cleaned)
         cfg.attention_bias = any(k.endswith(".q_proj.bias") for k in cleaned)
         cfg.has_fc_norm = "fc_norm.weight" in cleaned
 
@@ -1878,7 +3238,7 @@ class HFEagle3Drafter(nn.Module):
                     n_tgt = _infer_target_num_layers(target_runner) or 36
                     cfg.target_layer_ids = tuple(build_target_layer_ids(n_tgt, n_taps))
 
-        shared_embed, _ = _resolve_target_embed_and_head(target_runner)
+        shared_embed, shared_lm_head = _resolve_target_embed_and_head(target_runner)
         has_own_embed = "embed_tokens.weight" in cleaned
         eff_dev, eff_dtype = _infer_runner_device_dtype(target_runner, device, dtype)
         eff_max_seq = (
@@ -1907,7 +3267,23 @@ class HFEagle3Drafter(nn.Module):
             else:
                 load_sd[k] = v.to(device=eff_dev, dtype=eff_dtype)
         drafter.load_state_dict(load_sd, strict=False)
-        _maybe_quantize_drafter(drafter, draft_bits)
+        if draft_bits is None:
+            total_bytes = _parameter_bytes(drafter) + _lm_head_bytes(shared_lm_head)
+            if (
+                eff_dev.type == "cuda"
+                and _drafter_int4_enabled()
+                and total_bytes >= 256 * 1024 * 1024
+            ):
+                drafter.quantize_int4_(group_size=128, quantize_lm_head=True)
+        else:
+            _maybe_quantize_drafter(drafter, draft_bits)
+            if (
+                eff_dev.type == "cuda"
+                and _drafter_int4_enabled()
+                and int(draft_bits) in (2, 3, 4)
+                and _lm_head_bytes(drafter.lm_head) >= 64 * 1024 * 1024
+            ):
+                drafter._build_draft_int4_lm_head(group_size=128)
         return drafter.eval()
 
 
@@ -1983,13 +3359,11 @@ class SmallModelDrafter:
             return False
         if not callable(getattr(self.draft_runner, "decode_step_m1_greedy", None)):
             return False
-        if (
+        return not (
             self.valid_vocab_size is not None
             and self._draft_vocab_size is not None
             and int(self.valid_vocab_size) < int(self._draft_vocab_size)
-        ):
-            return False
-        return True
+        )
 
     def _prepare_desired_prefix(self, last_token: int) -> list[int] | None:
         tok_i = int(last_token)
@@ -2231,7 +3605,7 @@ def _peek_safetensors_keys(weights_path: Path) -> set[str]:
 
         with safe_open(str(weights_path), framework="pt", device="cpu") as f:
             return set(f.keys())
-    except Exception:
+    except (OSError, RuntimeError, ValueError, ImportError):
         return set()
 
 
@@ -2247,11 +3621,10 @@ def _is_inkling_mtp_config(cfg: Mapping[str, Any]) -> bool:
     if "inkling" in model_type or "inkling" in text_mtype or any("inkling" in a for a in archs):
         return True
     mtp_cfg = cfg.get("mtp_config")
-    if isinstance(mtp_cfg, Mapping) and any(
-        k in mtp_cfg for k in ("local_layer_ids", "target_layer_ids", "sliding_window_size")
-    ):
-        return True
-    return False
+    return bool(
+        isinstance(mtp_cfg, Mapping)
+        and any(k in mtp_cfg for k in ("local_layer_ids", "target_layer_ids", "sliding_window_size"))
+    )
 
 
 def detect_draft_model_kind(repo_or_path: str | Path) -> str:
@@ -2432,8 +3805,19 @@ def wrap_drafter_in_router(
             set_taps(taps)
 
     if config is None:
+        is_dflash2_tree = (
+            isinstance(drafter, HFDFlashDrafter)
+            and drafter.candidate_selector is not None
+            and os.environ.get("MATE_DFLASH2_TREE", "1").strip() != "0"
+        )
         if max_verify_len is not None:
             eff_max_m = max(2, int(max_verify_len))
+        elif is_dflash2_tree:
+            env_nodes = os.environ.get("MATE_DFLASH2_TREE_NODES", "").strip()
+            if env_nodes.isdigit():
+                eff_max_m = max(2, min(16, int(env_nodes)))
+            else:
+                eff_max_m = max(8, int(drafter.block_size))
         elif isinstance(drafter, HFDFlashDrafter):
             eff_max_m = max(2, int(drafter.block_size))
         elif isinstance(drafter, InklingMtpDrafter):
@@ -2443,8 +3827,9 @@ def wrap_drafter_in_router(
         valid_vocab = _infer_target_vocab_size(target_runner)
         config = UnifiedSpeculatorRouterConfig(
             max_verify_len=eff_max_m,
+            enable_tier1_suffix=False,
             use_token_recycling=False,
-            use_tree_verify=False,
+            use_tree_verify=is_dflash2_tree,
             enable_dloop=False,
             valid_vocab_size=valid_vocab,
         )
@@ -2470,7 +3855,7 @@ def load_draft_model_router(
 
 _load_draft_model_router = load_draft_model_router
 
-from . import fast_decode as _fd  # noqa: E402
+from . import fast_decode as _fd
 
 if hasattr(_fd, "register_draft_model_loader"):
     _fd.register_draft_model_loader(load_draft_model_router)

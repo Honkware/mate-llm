@@ -58,6 +58,14 @@ def quantize_rotated_group_i8(
     subspace_dim: int = _DEFAULT_SUBSPACE_DIM,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-group symmetric INT8 quantization of [M, padded_in] FWHT-rotated activations."""
+    if (
+        type(x_rot2d) is torch.Tensor
+        and x_rot2d.is_cuda
+        and subspace_dim in (64, 128)
+        and x_rot2d.dtype in (torch.float32, torch.float16, torch.bfloat16)
+        and cuda_ext._ops_gemv.has_quantize_rotated_i8()
+    ):
+        return cuda_ext._ops_gemv.quantize_rotated_i8(x_rot2d, subspace_dim=subspace_dim)
     batch_m, padded_in = int(x_rot2d.shape[0]), int(x_rot2d.shape[1])
     n_groups = padded_in // subspace_dim
     xg = x_rot2d.reshape(batch_m, n_groups, subspace_dim)
@@ -65,7 +73,7 @@ def quantize_rotated_group_i8(
     scales = torch.where(amax > 1e-8, amax * (1.0 / 127.0), torch.ones_like(amax))
     inv_scales = torch.where(amax > 1e-8, 127.0 / amax.clamp(min=1e-8), torch.zeros_like(amax))
     xq = torch.round(xg * inv_scales).clamp(-127.0, 127.0).to(torch.int8)
-    return xq.reshape(batch_m, padded_in).contiguous(), scales.squeeze(-1).contiguous()
+    return xq.reshape(batch_m, padded_in).contiguous(), scales.squeeze(-1).to(torch.float32).contiguous()
 
 
 def _get_gemv_cfg(

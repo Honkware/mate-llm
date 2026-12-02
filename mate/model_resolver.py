@@ -487,7 +487,7 @@ def inspect_local_checkpoint(path: str | Path) -> tuple[dict[str, Any] | None, C
         if mate_idx is not None:
             return cfg, _spec_from_mate_index(mate_idx)
 
-        mate_files = sorted(p.glob("*.mate.safetensors"))
+        mate_files = sorted(f for f in p.glob("*.mate.safetensors") if f.is_file())
         if mate_files:
             chosen = p / "model.mate.safetensors" if (p / "model.mate.safetensors").is_file() else mate_files[0]
             header = read_safetensors_header_local(chosen)
@@ -497,7 +497,7 @@ def inspect_local_checkpoint(path: str | Path) -> tuple[dict[str, Any] | None, C
             spec.is_prequantized = True
             return cfg, spec
 
-        sf_files = sorted(p.glob("*.safetensors"))
+        sf_files = sorted(f for f in p.glob("*.safetensors") if f.is_file())
         if sf_files:
             first_header = read_safetensors_header_local(sf_files[0])
             first_info = inspect_safetensors_header(first_header, source=str(sf_files[0]))
@@ -520,7 +520,7 @@ def inspect_local_checkpoint(path: str | Path) -> tuple[dict[str, Any] | None, C
                 total_weight_bytes=total_bytes if total_bytes > 0 else None,
             )
 
-        ggufs = sorted(p.glob("*.gguf"))
+        ggufs = sorted(f for f in p.glob("*.gguf") if f.is_file())
         if ggufs:
             kv = read_gguf_header_local(ggufs[0])
             gguf_cfg = cfg if cfg is not None else _gguf_kv_to_config_dict(kv)
@@ -533,8 +533,16 @@ def inspect_local_checkpoint(path: str | Path) -> tuple[dict[str, Any] | None, C
             )
 
         if cfg is not None:
+            idx_data = _load_json_if_file(p / "model.safetensors.index.json")
+            total_bytes = 0
+            if idx_data and isinstance(idx_data.get("metadata"), dict) and idx_data["metadata"].get("total_size"):
+                total_bytes = int(idx_data["metadata"]["total_size"])
             q_fmt, is_preq = _detect_config_quant_format(cfg)
-            return cfg, CheckpointSpec(checkpoint_format=q_fmt, is_prequantized=is_preq)
+            return cfg, CheckpointSpec(
+                checkpoint_format=q_fmt,
+                is_prequantized=is_preq,
+                total_weight_bytes=total_bytes if total_bytes > 0 else None,
+            )
 
         raise FileNotFoundError(f"no config.json, mate_index.json, safetensors, or gguf found at {p}")
 
@@ -748,16 +756,20 @@ def resolve_model_target(
     # Stage 2: local Hugging Face cache (100% offline, zero network).
     cached_dir = _probe_hf_cache_dir(repo_id)
     if cached_dir is not None:
-        cfg, ckpt = inspect_local_checkpoint(cached_dir)
-        return ResolvedModelTarget(
-            raw_spec=raw_str,
-            canonical_target=repo_id,
-            source_kind="hf_cache",
-            local_path=cached_dir,
-            config_dict=cfg,
-            checkpoint=ckpt,
-            from_alias=from_alias,
-        )
+        try:
+            cfg, ckpt = inspect_local_checkpoint(cached_dir)
+        except FileNotFoundError:
+            cached_dir = None
+        else:
+            return ResolvedModelTarget(
+                raw_spec=raw_str,
+                canonical_target=repo_id,
+                source_kind="hf_cache",
+                local_path=cached_dir,
+                config_dict=cfg,
+                checkpoint=ckpt,
+                from_alias=from_alias,
+            )
 
     # Stage 3: online metadata-only fetch (strictly blocked in offline mode).
     if is_offline_mode(offline):

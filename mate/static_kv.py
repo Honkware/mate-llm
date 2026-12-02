@@ -1392,6 +1392,11 @@ class StaticR4KVCache:
         self._scratch_by_q: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         self._o_i8_scratch: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
         self._prefill_fast_kv: tuple[int, int, torch.Tensor, torch.Tensor] | None = None
+        self._compact_cuda_key: Any = None
+        self._compact_cuda_meta: tuple[Any, ...] | None = None
+        self._compact_host_ring: torch.Tensor | None = None
+        self._compact_host_cursor: int = 0
+        self._compact_dev_path: torch.Tensor | None = None
 
     def set_rope_inv_freq(self, inv_freq: torch.Tensor) -> None:
         self.rope_inv_freq = inv_freq.to(device=self.device, dtype=torch.float32).contiguous()
@@ -1453,20 +1458,178 @@ class StaticR4KVCache:
         else:
             self.seq_len = max(0, min(self.seq_len, int(new_len)))
 
+    def _try_compact_range_cuda(
+        self, s0: int, path_indices: list[int] | tuple[int, ...]
+    ) -> bool:
+        n_keep = len(path_indices)
+        if (
+            self.device.type != "cuda"
+            or n_keep <= 0
+            or n_keep > 16
+            or self.num_layers <= 0
+            or self.n_kv_heads <= 0
+            or self.max_seq_len <= 0
+            or not cuda_ext.is_available()
+        ):
+            return False
+        compact_fn = getattr(cuda_ext.get_cuda_ext(), "mate_cuda_r4kv_compact_batched", None)
+        if compact_fn is None:
+            return False
+        if (
+            len(self.k_packed) != self.num_layers
+            or len(self.v_packed) != self.num_layers
+            or len(self.k_scales) != self.num_layers
+            or len(self.v_scales) != self.num_layers
+        ):
+            return False
+
+        key = (
+            tuple(t.data_ptr() for t in self.k_packed),
+            tuple(t.data_ptr() for t in self.v_packed),
+            tuple(t.data_ptr() for t in self.k_scales),
+            tuple(t.data_ptr() for t in self.v_scales),
+        )
+        meta = self._compact_cuda_meta
+        if key != self._compact_cuda_key or meta is None:
+            kp0 = self.k_packed[0]
+            vp0 = self.v_packed[0]
+            ks0 = self.k_scales[0]
+            vs0 = self.v_scales[0]
+            kp_eb = int(kp0.element_size())
+            vp_eb = int(vp0.element_size())
+            ks_eb = int(ks0.element_size())
+            vs_eb = int(vs0.element_size())
+            if (
+                kp0.ndim != 4
+                or vp0.ndim != 4
+                or ks0.ndim != 4
+                or vs0.ndim != 4
+                or kp_eb != vp_eb
+                or kp_eb not in (1, 2, 4)
+                or ks_eb != vs_eb
+                or ks_eb not in (2, 4)
+                or int(ks0.shape[3]) != int(vs0.shape[3])
+            ):
+                self._compact_cuda_key = None
+                self._compact_cuda_meta = None
+                return False
+            kp_stride = int(kp0.shape[3])
+            vp_stride = int(vp0.shape[3])
+            ks_stride = int(ks0.shape[3])
+            exp_kp = (1, self.n_kv_heads, self.max_seq_len, kp_stride)
+            exp_vp = (1, self.n_kv_heads, self.max_seq_len, vp_stride)
+            exp_ks = (1, self.n_kv_heads, self.max_seq_len, ks_stride)
+            for idx in range(self.num_layers):
+                kp = self.k_packed[idx]
+                vp = self.v_packed[idx]
+                ks = self.k_scales[idx]
+                vs = self.v_scales[idx]
+                if (
+                    kp.device != self.device
+                    or vp.device != self.device
+                    or ks.device != self.device
+                    or vs.device != self.device
+                    or not (
+                        kp.is_contiguous()
+                        and vp.is_contiguous()
+                        and ks.is_contiguous()
+                        and vs.is_contiguous()
+                    )
+                    or tuple(kp.shape) != exp_kp
+                    or tuple(vp.shape) != exp_vp
+                    or tuple(ks.shape) != exp_ks
+                    or tuple(vs.shape) != exp_ks
+                    or int(kp.element_size()) != kp_eb
+                    or int(vp.element_size()) != kp_eb
+                    or int(ks.element_size()) != ks_eb
+                    or int(vs.element_size()) != ks_eb
+                ):
+                    self._compact_cuda_key = None
+                    self._compact_cuda_meta = None
+                    return False
+
+            kp_ptrs = torch.tensor(key[0], dtype=torch.int64, device=self.device)
+            vp_ptrs = torch.tensor(key[1], dtype=torch.int64, device=self.device)
+            ks_ptrs = torch.tensor(key[2], dtype=torch.int64, device=self.device)
+            vs_ptrs = torch.tensor(key[3], dtype=torch.int64, device=self.device)
+            meta = (
+                kp_ptrs,
+                vp_ptrs,
+                ks_ptrs,
+                vs_ptrs,
+                kp_stride,
+                vp_stride,
+                ks_stride,
+                kp_eb,
+                ks_eb,
+            )
+            self._compact_cuda_key = key
+            self._compact_cuda_meta = meta
+
+        if self._compact_host_ring is None:
+            self._compact_host_ring = torch.empty(
+                (8, 16), dtype=torch.int32, pin_memory=torch.cuda.is_available()
+            )
+            self._compact_host_cursor = 0
+        if self._compact_dev_path is None or self._compact_dev_path.device != self.device:
+            self._compact_dev_path = torch.empty((16,), dtype=torch.int32, device=self.device)
+
+        slot = self._compact_host_cursor
+        self._compact_host_cursor = (slot + 1) & 7
+        host_row = self._compact_host_ring[slot]
+        for j in range(n_keep):
+            host_row[j] = int(path_indices[j])
+        dev_path = self._compact_dev_path[:n_keep]
+        dev_path.copy_(host_row[:n_keep], non_blocking=True)
+
+        kp_ptrs, vp_ptrs, ks_ptrs, vs_ptrs, kp_stride, vp_stride, ks_stride, kp_eb, ks_eb = meta
+        compact_fn(
+            kp_ptrs,
+            vp_ptrs,
+            ks_ptrs,
+            vs_ptrs,
+            dev_path,
+            s0,
+            self.max_seq_len,
+            self.n_kv_heads,
+            kp_stride,
+            ks_stride,
+            kp_eb,
+            ks_eb,
+            vp_stride,
+        )
+        return True
+
     def compact_range(self, start_pos: int, path_indices: list[int] | tuple[int, ...]) -> None:
         """Compact accepted topological tree KV slots into contiguous [start_pos : start_pos + L]."""
         s0 = int(start_pos)
         n_keep = len(path_indices)
         if n_keep > 0 and list(path_indices) != list(range(n_keep)):
-            for dst_i, src_i in enumerate(path_indices):
-                if dst_i != src_i:
-                    d_slot = (s0 + dst_i) % self.max_seq_len
-                    s_slot = (s0 + int(src_i)) % self.max_seq_len
+            if not self._try_compact_range_cuda(s0, path_indices):
+                moves = [
+                    ((s0 + dst_i) % self.max_seq_len, (s0 + int(src_i)) % self.max_seq_len)
+                    for dst_i, src_i in enumerate(path_indices)
+                    if dst_i != int(src_i)
+                ]
+                if len(moves) == 1:
+                    d_slot, s_slot = moves[0]
                     for idx in range(self.num_layers):
                         self.k_packed[idx][:, :, d_slot, :].copy_(self.k_packed[idx][:, :, s_slot, :])
                         self.v_packed[idx][:, :, d_slot, :].copy_(self.v_packed[idx][:, :, s_slot, :])
                         self.k_scales[idx][:, :, d_slot, :].copy_(self.k_scales[idx][:, :, s_slot, :])
                         self.v_scales[idx][:, :, d_slot, :].copy_(self.v_scales[idx][:, :, s_slot, :])
+                elif moves:
+                    dst_t = torch.tensor([m[0] for m in moves], dtype=torch.long, device=self.device)
+                    src_t = torch.tensor([m[1] for m in moves], dtype=torch.long, device=self.device)
+                    for idx in range(self.num_layers):
+                        kp = self.k_packed[idx]
+                        vp = self.v_packed[idx]
+                        ks = self.k_scales[idx]
+                        vs = self.v_scales[idx]
+                        kp.index_copy_(2, dst_t, kp.index_select(2, src_t))
+                        vp.index_copy_(2, dst_t, vp.index_select(2, src_t))
+                        ks.index_copy_(2, dst_t, ks.index_select(2, src_t))
+                        vs.index_copy_(2, dst_t, vs.index_select(2, src_t))
         self.crop(min(s0 + n_keep, self.max_seq_len))
 
     def can_use_fused_qk_rope_r4(self) -> bool:
@@ -1497,16 +1660,56 @@ class StaticR4KVCache:
             self._scratch_by_q[n_q_heads] = entry
         return max_splits, entry[0], entry[1], entry[2]
 
+    def _ensure_multiq_scratch(
+        self, n_q_heads: int, m_tok: int
+    ) -> tuple[int, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        if self.max_seq_len < 512:
+            return 1, None, None, None
+        sm_count = getattr(self, "_sm_count", None)
+        if sm_count is None:
+            if self.device.type == "cuda":
+                props = torch.cuda.get_device_properties(self.device)
+                sm_count = int(getattr(props, "multi_processor_count", 58))
+            else:
+                sm_count = 58
+            self._sm_count = sm_count
+        target_ctas = (sm_count * 4) if self.max_seq_len >= 8192 else (sm_count * 2)
+        max_splits = max(1, min(384, target_ctas // max(1, int(n_q_heads))))
+        if max_splits <= 1:
+            return 1, None, None, None
+        key = (int(n_q_heads), int(m_tok))
+        entry = self._scratch_by_q.get(key)
+        if entry is None:
+            p_out = torch.empty(
+                (1, int(n_q_heads), int(m_tok), max_splits, self.padded_dim),
+                dtype=torch.float16,
+                device=self.device,
+            )
+            p_m = torch.empty(
+                (1, int(n_q_heads), int(m_tok), max_splits),
+                dtype=torch.float32,
+                device=self.device,
+            )
+            p_l = torch.empty(
+                (1, int(n_q_heads), int(m_tok), max_splits),
+                dtype=torch.float32,
+                device=self.device,
+            )
+            entry = (p_out, p_m, p_l)
+            self._scratch_by_q[key] = entry
+        return max_splits, entry[0], entry[1], entry[2]
+
     def _ensure_o_i8_scratch(
-        self, n_q_heads: int, sub_d: int
+        self, n_q_heads: int, sub_d: int, m_tok: int = 1
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        key = (int(n_q_heads), int(sub_d))
+        m_i = int(m_tok)
+        key = (int(n_q_heads), int(sub_d)) if m_i == 1 else (int(n_q_heads), int(sub_d), m_i)
         entry = self._o_i8_scratch.get(key)
         if entry is None:
             total_d = int(n_q_heads) * self.padded_dim
             n_groups = total_d // int(sub_d)
-            o_i8 = torch.empty((1, 1, total_d), dtype=torch.int8, device=self.device)
-            o_sc = torch.empty((1, 1, n_groups), dtype=torch.float32, device=self.device)
+            o_i8 = torch.empty((1, m_i, total_d), dtype=torch.int8, device=self.device)
+            o_sc = torch.empty((1, m_i, n_groups), dtype=torch.float32, device=self.device)
             entry = (o_i8, o_sc)
             self._o_i8_scratch[key] = entry
         return entry
