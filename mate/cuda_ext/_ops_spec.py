@@ -1165,6 +1165,11 @@ def int4_gemm(
                 cta_idx = torch.empty((req_elems,), dtype=torch.int32, device=dev)
 
         x_in = x if x.stride(1) == 1 else x.contiguous()
+        d2t_in = (
+            None
+            if d2t is None
+            else (d2t if (d2t.is_cuda and d2t.device == dev and d2t.is_contiguous()) else d2t.to(device=dev).contiguous())
+        )
         ext = get_cuda_ext()
         ext.mate_cuda_int4_gemm(
             x_in,
@@ -1184,7 +1189,7 @@ def int4_gemm(
             out_y,
             out_vals,
             out_idx,
-            d2t,
+            d2t_in,
         )
         if epi == INT4_EPI_LINEAR:
             assert out_y is not None
@@ -1229,6 +1234,8 @@ def int4_gemm(
     tk = int(top_k)
     k_avail = min(tk, eff_valid)
     vals, idx = torch.topk(z[:, :eff_valid], k_avail, dim=-1, largest=True, sorted=True)
+    if d2t is not None and d2t.numel() >= n:
+        idx = idx + d2t.to(device=idx.device, dtype=torch.int64)[idx]
     if k_avail < tk:
         pad_v = torch.full((m, tk - k_avail), float("-inf"), dtype=torch.float32, device=dev)
         pad_fill = -1 if tk > 16 else 0
@@ -1938,6 +1945,85 @@ def two_level_bf16_rescore(
     return out_argmax
 
 
+def has_r4kv_compact_batched_op() -> bool:
+    """Return True if the compiled CUDA extension exports mate_cuda_r4kv_compact_batched."""
+    if not is_available():
+        return False
+    try:
+        ext = get_cuda_ext()
+    except (RuntimeError, OSError, ImportError, AttributeError, ValueError):
+        return False
+    return hasattr(ext, "mate_cuda_r4kv_compact_batched")
+
+
+def has_r4kv_compact_batched_n_keep_dev() -> bool:
+    """Return True if mate_cuda_r4kv_compact_batched accepts optional n_keep_dev."""
+    if not has_r4kv_compact_batched_op():
+        return False
+    try:
+        fn = getattr(get_cuda_ext(), "mate_cuda_r4kv_compact_batched", None)
+    except (RuntimeError, OSError, ImportError, AttributeError, ValueError):
+        return False
+    return fn is not None and "n_keep_dev" in (getattr(fn, "__doc__", "") or "")
+
+
+def r4kv_compact_batched(
+    kp_ptrs: torch.Tensor,
+    vp_ptrs: torch.Tensor,
+    ks_ptrs: torch.Tensor,
+    vs_ptrs: torch.Tensor,
+    path_idx: torch.Tensor,
+    start_pos: int,
+    max_seq_len: int,
+    n_kv_heads: int,
+    kp_stride_elem: int,
+    ks_stride_elem: int,
+    kp_elem_bytes: int,
+    ks_elem_bytes: int,
+    vp_stride_elem: int = -1,
+    *,
+    n_keep_dev: torch.Tensor | None = None,
+) -> None:
+    """Batched all-layers alias-safe R4KV compaction with optional GPU-resident n_keep_dev."""
+    if n_keep_dev is not None:
+        if n_keep_dev.dtype != torch.int32 or n_keep_dev.numel() < 1:
+            raise ValueError("n_keep_dev must be int32 with >= 1 element")
+    ext = get_cuda_ext()
+    if n_keep_dev is not None:
+        ext.mate_cuda_r4kv_compact_batched(
+            kp_ptrs,
+            vp_ptrs,
+            ks_ptrs,
+            vs_ptrs,
+            path_idx,
+            int(start_pos),
+            int(max_seq_len),
+            int(n_kv_heads),
+            int(kp_stride_elem),
+            int(ks_stride_elem),
+            int(kp_elem_bytes),
+            int(ks_elem_bytes),
+            int(vp_stride_elem),
+            n_keep_dev=n_keep_dev,
+        )
+    else:
+        ext.mate_cuda_r4kv_compact_batched(
+            kp_ptrs,
+            vp_ptrs,
+            ks_ptrs,
+            vs_ptrs,
+            path_idx,
+            int(start_pos),
+            int(max_seq_len),
+            int(n_kv_heads),
+            int(kp_stride_elem),
+            int(ks_stride_elem),
+            int(kp_elem_bytes),
+            int(ks_elem_bytes),
+            int(vp_stride_elem),
+        )
+
+
 def has_gather_layer_taps_op() -> bool:
     """Return True if the compiled CUDA extension exports mate_cuda_gather_layer_taps."""
     if not is_available():
@@ -1956,11 +2042,14 @@ def gather_layer_taps(
     out_ctx_buf: torch.Tensor,
     *,
     tap_ptrs_i64: torch.Tensor | None = None,
+    n_keep_dev: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Single-launch gather + concat of target layer taps into out_ctx_buf[0, :n_keep, :].
 
     Reads ``layer_taps[t][0, path_idx[k], :]`` and writes directly into
     ``out_ctx_buf[0, k, t * H : (t + 1) * H]`` (or 2D ``out_ctx_buf[k, ...]``).
+    When ``n_keep_dev`` (int32[1]) is provided, ``n_keep`` serves as the launch upper bound
+    and only slots ``k < n_keep_dev[0]`` are written.
     Dispatches to ``mate_cuda_gather_layer_taps`` on CUDA when inputs are uniform
     contiguous bfloat16/float16/float32 tensors; otherwise runs an exact PyTorch fallback.
     """
@@ -1968,6 +2057,8 @@ def gather_layer_taps(
     n_taps = len(layer_taps)
     if k_cnt < 0:
         raise ValueError(f"n_keep must be >= 0, got {k_cnt}")
+    if n_keep_dev is not None and (n_keep_dev.dtype != torch.int32 or n_keep_dev.numel() < 1):
+        raise ValueError("n_keep_dev must be int32 with >= 1 element")
     if k_cnt == 0 or n_taps == 0:
         return out_ctx_buf
     if path_idx.numel() < k_cnt:
@@ -1996,6 +2087,7 @@ def gather_layer_taps(
         and path_idx.is_cuda
         and path_idx.is_contiguous()
         and path_idx.dtype == torch.int32
+        and (n_keep_dev is None or (n_keep_dev.is_cuda and n_keep_dev.is_contiguous()))
         and _use_direct_ext()
         and has_gather_layer_taps_op()
     ):
@@ -2029,6 +2121,21 @@ def gather_layer_taps(
                     device=dev,
                 )
             ext = get_cuda_ext()
+            if n_keep_dev is not None:
+                try:
+                    ext.mate_cuda_gather_layer_taps(
+                        tap_ptrs_i64,
+                        path_idx,
+                        k_cnt,
+                        n_taps,
+                        hidden_dim,
+                        out_ctx_buf,
+                        n_keep_dev=n_keep_dev,
+                    )
+                    return out_ctx_buf
+                except TypeError:
+                    # Old .so ignores negative path_idx slots written by tree_accept.
+                    pass
             ext.mate_cuda_gather_layer_taps(
                 tap_ptrs_i64,
                 path_idx,
@@ -2039,8 +2146,15 @@ def gather_layer_taps(
             )
             return out_ctx_buf
 
-    idx_l = path_idx.reshape(-1)[:k_cnt].to(dtype=torch.long)
+    eff_k = k_cnt
+    if n_keep_dev is not None:
+        eff_k = max(0, min(k_cnt, int(n_keep_dev.view(-1)[0].item())))
+    if eff_k == 0:
+        return out_ctx_buf
+
+    idx_l = path_idx.reshape(-1)[:eff_k].to(dtype=torch.long)
     out_view = out_ctx_buf[0] if out_ctx_buf.ndim == 3 else out_ctx_buf
+    has_neg = bool((idx_l < 0).any().item())
     for t_i, tap in enumerate(layer_taps):
         t3 = tap.unsqueeze(0) if tap.ndim == 2 else tap
         if t3.ndim != 3 or int(t3.shape[0]) != 1 or int(t3.shape[2]) != hidden_dim:
@@ -2048,10 +2162,20 @@ def gather_layer_taps(
                 f"layer_taps[{t_i}] shape {tuple(tap.shape)} incompatible with hidden_dim={hidden_dim}"
             )
         idx_dev = idx_l if idx_l.device == t3.device else idx_l.to(device=t3.device)
-        sel = t3[0].index_select(0, idx_dev)
-        if sel.device != out_ctx_buf.device or sel.dtype != out_ctx_buf.dtype:
-            sel = sel.to(device=out_ctx_buf.device, dtype=out_ctx_buf.dtype)
-        out_view[:k_cnt, t_i * hidden_dim : (t_i + 1) * hidden_dim].copy_(sel)
+        if has_neg:
+            for k_i in range(eff_k):
+                src_i = int(idx_dev[k_i].item())
+                if src_i < 0:
+                    continue
+                row = t3[0, src_i]
+                if row.device != out_ctx_buf.device or row.dtype != out_ctx_buf.dtype:
+                    row = row.to(device=out_ctx_buf.device, dtype=out_ctx_buf.dtype)
+                out_view[k_i, t_i * hidden_dim : (t_i + 1) * hidden_dim].copy_(row)
+        else:
+            sel = t3[0].index_select(0, idx_dev)
+            if sel.device != out_ctx_buf.device or sel.dtype != out_ctx_buf.dtype:
+                sel = sel.to(device=out_ctx_buf.device, dtype=out_ctx_buf.dtype)
+            out_view[:eff_k, t_i * hidden_dim : (t_i + 1) * hidden_dim].copy_(sel)
     return out_ctx_buf
 
 
@@ -2321,11 +2445,16 @@ def tree_accept(
     out_acc_path_i32: torch.Tensor | None = None,
     out_emitted_i64: torch.Tensor | None = None,
     out_meta_i64: torch.Tensor | None = None,
+    out_packed_i64: torch.Tensor | None = None,
+    out_n_keep_i32: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Single-warp zero-host-sync GPU speculative tree acceptance walk with exact CPU fallback.
 
     Returns ``(out_acc_path_i32, out_emitted_i64, out_meta_i64)`` where
     ``out_meta_i64 = [n_keep, n_acc (n_keep - 1), next_root_tok]``.
+    When ``out_packed_i64`` (int64[>= 3 + 2*m_tok]) is provided, populates
+    ``[meta[0..2], emitted[0..m_tok-1], acc_path[0..m_tok-1]]`` in-place.
+    When ``out_n_keep_i32`` (int32[>= 1]) is provided, writes ``n_keep`` into slot 0.
     """
     m = int(tree_tokens.numel()) if m_tok is None else int(m_tok)
     if not (1 <= m <= 32):
@@ -2358,6 +2487,16 @@ def tree_accept(
     elif out_meta_i64.dtype != torch.int64 or out_meta_i64.numel() < 3:
         raise ValueError("out_meta_i64 must be int64 with >= 3 elements")
 
+    need_packed = 3 + 2 * m
+    if out_packed_i64 is not None and (
+        out_packed_i64.dtype != torch.int64 or out_packed_i64.numel() < need_packed
+    ):
+        raise ValueError(f"out_packed_i64 must be int64 with >= {need_packed} elements")
+    if out_n_keep_i32 is not None and (
+        out_n_keep_i32.dtype != torch.int32 or out_n_keep_i32.numel() < 1
+    ):
+        raise ValueError("out_n_keep_i32 must be int32 with >= 1 element")
+
     if (
         tree_tokens.is_cuda
         and tree_parent.is_cuda
@@ -2368,14 +2507,51 @@ def tree_accept(
         and out_acc_path_i32.is_contiguous()
         and out_emitted_i64.is_contiguous()
         and out_meta_i64.is_contiguous()
+        and (out_packed_i64 is None or (out_packed_i64.is_cuda and out_packed_i64.is_contiguous()))
+        and (out_n_keep_i32 is None or (out_n_keep_i32.is_cuda and out_n_keep_i32.is_contiguous()))
         and _use_direct_ext()
         and has_tree_accept_op()
     ):
         ext = get_cuda_ext()
+        tok_c = tree_tokens.contiguous()
+        par_c = tree_parent.contiguous()
+        argm_c = verify_argmax.contiguous()
+        if out_packed_i64 is not None or out_n_keep_i32 is not None:
+            try:
+                ext.mate_cuda_tree_accept(
+                    tok_c,
+                    par_c,
+                    argm_c,
+                    m,
+                    out_acc_path_i32,
+                    out_emitted_i64,
+                    out_meta_i64,
+                    out_packed_i64=out_packed_i64,
+                    out_n_keep_i32=out_n_keep_i32,
+                )
+                return out_acc_path_i32, out_emitted_i64, out_meta_i64
+            except TypeError:
+                ext.mate_cuda_tree_accept(
+                    tok_c,
+                    par_c,
+                    argm_c,
+                    m,
+                    out_acc_path_i32,
+                    out_emitted_i64,
+                    out_meta_i64,
+                )
+                if out_packed_i64 is not None:
+                    p_view = out_packed_i64.view(-1)
+                    p_view[:3].copy_(out_meta_i64.view(-1)[:3])
+                    p_view[3 : 3 + m].copy_(out_emitted_i64.view(-1)[:m])
+                    p_view[3 + m : 3 + 2 * m].copy_(out_acc_path_i32.view(-1)[:m])
+                if out_n_keep_i32 is not None:
+                    out_n_keep_i32.view(-1)[:1].copy_(out_meta_i64.view(-1)[:1])
+                return out_acc_path_i32, out_emitted_i64, out_meta_i64
         ext.mate_cuda_tree_accept(
-            tree_tokens.contiguous(),
-            tree_parent.contiguous(),
-            verify_argmax.contiguous(),
+            tok_c,
+            par_c,
+            argm_c,
             m,
             out_acc_path_i32,
             out_emitted_i64,
@@ -2421,6 +2597,13 @@ def tree_accept(
     out_meta_i64.view(-1)[:3].copy_(
         torch.tensor([n_keep, n_acc, next_root_tok], dtype=torch.int64, device=dev)
     )
+    if out_packed_i64 is not None:
+        packed_vals = [n_keep, n_acc, next_root_tok] + emit_padded + acc_padded
+        out_packed_i64.view(-1)[:need_packed].copy_(
+            torch.tensor(packed_vals, dtype=torch.int64, device=dev)
+        )
+    if out_n_keep_i32 is not None:
+        out_n_keep_i32.view(-1)[:1].copy_(torch.tensor([n_keep], dtype=torch.int32, device=dev))
     return out_acc_path_i32, out_emitted_i64, out_meta_i64
 
 
@@ -2460,6 +2643,8 @@ __all__ = [
     "has_int4_rescore_topk_op",
     "has_ostinato_spec_ops",
     "has_polygraph_ops",
+    "has_r4kv_compact_batched_n_keep_dev",
+    "has_r4kv_compact_batched_op",
     "has_rmsnorm_op",
     "has_spec_gpu_ops",
     "has_tree_accept_op",
@@ -2469,6 +2654,7 @@ __all__ = [
     "pack_int4_half_split",
     "polygraph_tile_guard_copy",
     "polygraph_update_plan",
+    "r4kv_compact_batched",
     "rmsnorm",
     "spec_verify_greedy",
     "spec_verify_stochastic",

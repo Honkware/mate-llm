@@ -3041,6 +3041,120 @@ def conv1d_ring_commit(
     )
 
 
+def has_gdn_treewy_commit_batched() -> bool:
+    """Return True if the compiled CUDA extension exports mate_cuda_gdn_treewy_commit_batched."""
+    try:
+        ext = get_cuda_ext()
+    except Exception:
+        return False
+    return hasattr(ext, "mate_cuda_gdn_treewy_commit_batched")
+
+
+def has_gdn_treewy_commit_batched_n_keep_dev() -> bool:
+    """Return True if mate_cuda_gdn_treewy_commit_batched accepts optional n_keep_dev."""
+    try:
+        fn = getattr(get_cuda_ext(), "mate_cuda_gdn_treewy_commit_batched", None)
+    except Exception:
+        return False
+    return fn is not None and "n_keep_dev" in (getattr(fn, "__doc__", "") or "")
+
+
+def gdn_treewy_commit_batched(
+    qkv_ptrs: torch.Tensor,
+    a_ptrs: torch.Tensor,
+    b_ptrs: torch.Tensor,
+    alog_ptrs: torch.Tensor,
+    dt_ptrs: torch.Tensor,
+    state_ptrs: torch.Tensor,
+    scale_ptrs_opt: Optional[torch.Tensor],
+    accept_path_t: torch.Tensor,
+    conv_ckpt_ptrs_opt: Optional[torch.Tensor],
+    tape_raw_ptrs_opt: Optional[torch.Tensor],
+    conv_idx_opt: Optional[torch.Tensor],
+    m_tok: int,
+    num_k_heads: int,
+    num_v_heads: int,
+    qkv_dim: int,
+    conv_kernel_size: int,
+    state_mode: int,
+    qkv_dtype: int,
+    a_dtype: int,
+    b_dtype: int,
+    alog_dtype: int,
+    dt_dtype: int,
+    scale_dtype: int = 0,
+    conv_dtype: int = 2,
+    pace_clip_alpha: float = 0.0,
+    pos_base: int = 0,
+    *,
+    n_keep_dev: Optional[torch.Tensor] = None,
+) -> None:
+    """Batched all-layers GDN 128x128 state + Conv1D commit with optional GPU-resident n_keep_dev."""
+    if n_keep_dev is not None:
+        if n_keep_dev.dtype != torch.int32 or n_keep_dev.numel() < 1:
+            raise ValueError("n_keep_dev must be int32 with >= 1 element")
+    ext = get_cuda_ext()
+    if n_keep_dev is not None:
+        ext.mate_cuda_gdn_treewy_commit_batched(
+            qkv_ptrs,
+            a_ptrs,
+            b_ptrs,
+            alog_ptrs,
+            dt_ptrs,
+            state_ptrs,
+            scale_ptrs_opt,
+            accept_path_t,
+            conv_ckpt_ptrs_opt,
+            tape_raw_ptrs_opt,
+            conv_idx_opt,
+            int(m_tok),
+            int(num_k_heads),
+            int(num_v_heads),
+            int(qkv_dim),
+            int(conv_kernel_size),
+            int(state_mode),
+            int(qkv_dtype),
+            int(a_dtype),
+            int(b_dtype),
+            int(alog_dtype),
+            int(dt_dtype),
+            int(scale_dtype),
+            int(conv_dtype),
+            float(pace_clip_alpha),
+            int(pos_base),
+            n_keep_dev=n_keep_dev,
+        )
+    else:
+        ext.mate_cuda_gdn_treewy_commit_batched(
+            qkv_ptrs,
+            a_ptrs,
+            b_ptrs,
+            alog_ptrs,
+            dt_ptrs,
+            state_ptrs,
+            scale_ptrs_opt,
+            accept_path_t,
+            conv_ckpt_ptrs_opt,
+            tape_raw_ptrs_opt,
+            conv_idx_opt,
+            int(m_tok),
+            int(num_k_heads),
+            int(num_v_heads),
+            int(qkv_dim),
+            int(conv_kernel_size),
+            int(state_mode),
+            int(qkv_dtype),
+            int(a_dtype),
+            int(b_dtype),
+            int(alog_dtype),
+            int(dt_dtype),
+            int(scale_dtype),
+            int(conv_dtype),
+            float(pace_clip_alpha),
+            int(pos_base),
+        )
+
+
 # Direct C++-name aliases for callers matching kernel names verbatim
 mate_cuda_conv1d_gdn_decode_step_fwht_i8 = conv1d_gdn_decode_step_fwht_i8
 mate_cuda_conv1d_gdn_ab_decode_step_fwht_i8 = conv1d_gdn_ab_decode_step_fwht_i8
@@ -3054,6 +3168,7 @@ mate_cuda_gdn_decode_step_h2fp8 = gdn_decode_step_h2fp8
 mate_cuda_gdn_treewy_verify = gdn_treewy_verify
 mate_cuda_gdn_bole_tree_verify = gdn_bole_tree_verify
 mate_cuda_gdn_treewy_commit = gdn_treewy_commit
+mate_cuda_gdn_treewy_commit_batched = gdn_treewy_commit_batched
 mate_cuda_conv1d_ring_verify_rollback = conv1d_ring_verify_rollback
 mate_cuda_conv1d_ring_commit = conv1d_ring_commit
 

@@ -1165,7 +1165,10 @@ def test_round8_dflash2_cuda_symbols_and_splitk8() -> None:
             "cudaFuncAttributePreferredSharedMemoryCarveout",
         ),
     )
-    assert "__launch_bounds__(kInt4Threads, (EPI_MODE == 0) ? 4 : 2)" in stripped_spec
+    assert (
+        "__launch_bounds__(kInt4Threads, 4)" in stripped_spec
+        or "__launch_bounds__(kInt4Threads, (EPI_MODE == 0) ? 4 : 2)" in stripped_spec
+    )
     assert "split_k = 8;" in stripped_spec
     assert "if (split_k == 8)" in stripped_spec
 
@@ -1811,5 +1814,206 @@ def test_tree_accept_exact_parity_with_hybrid_decode_walk(
         assert ge[nk:].tolist() == [-1] * (m_t - nk)
 
 
+def test_resolve_draft_core_vocab_size_defaults_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mate.chat_drafters import _resolve_draft_core_vocab_size
+
+    monkeypatch.delenv("MATE_DRAFT_CORE_VOCAB", raising=False)
+    assert _resolve_draft_core_vocab_size(32000) == 0
+    assert _resolve_draft_core_vocab_size(110000) == 0
+    assert _resolve_draft_core_vocab_size(110001) == 98304
+    assert _resolve_draft_core_vocab_size(128256) == 98304
+    assert _resolve_draft_core_vocab_size(151936) == 98304
+    assert _resolve_draft_core_vocab_size(248320) == 98304
+    assert _resolve_draft_core_vocab_size(256000) == 98304
+
+    for off_val in ("0", "false", "False", "off", "OFF", "none"):
+        monkeypatch.setenv("MATE_DRAFT_CORE_VOCAB", off_val)
+        assert _resolve_draft_core_vocab_size(248320) == 0
+
+    monkeypatch.setenv("MATE_DRAFT_CORE_VOCAB", "65536")
+    assert _resolve_draft_core_vocab_size(151936) == 65536
+    assert _resolve_draft_core_vocab_size(65536) == 0
+    assert _resolve_draft_core_vocab_size(32000) == 0
+
+    monkeypatch.setenv("MATE_DRAFT_CORE_VOCAB", "not_a_number")
+    assert _resolve_draft_core_vocab_size(248320) == 98304
+    assert _resolve_draft_core_vocab_size(64000) == 0
 
 
+def test_int4_mtp_linear_prune_core_vocab_parity_d2t_and_full_q4() -> None:
+    from mate.chat_drafters import Int4MtpLinear
+    from mate.cuda_ext._ops_spec import INT4_EPI_TOPK16, int4_gemm
+
+    gen = torch.Generator()
+    gen.manual_seed(20261203)
+    vocab, hidden = 256, 128
+    weight = (torch.randn((vocab, hidden), generator=gen, dtype=torch.float32) * 0.25).to(torch.bfloat16)
+    bias = (torch.randn((vocab,), generator=gen, dtype=torch.float32) * 0.1).to(torch.bfloat16)
+    full_q4 = Int4MtpLinear.from_weight(weight, bias, group_size=64)
+
+    # 1. Identity prefix slice (no high extras -> d2t is None and zero-copy view).
+    pruned_id = full_q4.prune_core_vocab(64)
+    assert pruned_id.out_features == 64
+    assert pruned_id.d2t is None
+    assert pruned_id.full_q4 is full_q4
+    assert pruned_id.qweight.data_ptr() == full_q4.qweight.data_ptr()
+    assert pruned_id.qscale.data_ptr() == full_q4.qscale.data_ptr()
+
+    # 2. High special/EOS IDs + boundary ID that shifts prefix_len (fixed-point test).
+    # V_core = 64, extras = [5, 61, 150, 240, 255]:
+    # 61 must remain included alongside [150, 240, 255] -> prefix [0..59] (60 rows) + [61, 150, 240, 255].
+    extras = [255, 5, 150, 61, 240, 255, -1, 999]
+    pruned = full_q4.prune_core_vocab(64, extra_token_ids=extras)
+    assert pruned.out_features == 64
+    assert pruned.full_q4 is full_q4
+    assert pruned.d2t is not None
+    expected_keep = list(range(60)) + [61, 150, 240, 255]
+    actual_keep = (torch.arange(64, dtype=torch.int64) + pruned.d2t).tolist()
+    assert actual_keep == expected_keep
+
+    # Exact logit parity across all kept rows against full_q4.
+    x = torch.randn((4, hidden), generator=gen, dtype=torch.float32).to(torch.bfloat16)
+    full_logits = full_q4.forward(x).to(torch.float32)
+    pruned_logits = pruned.forward(x).to(torch.float32)
+    keep_t = torch.tensor(expected_keep, dtype=torch.long)
+    assert torch.allclose(pruned_logits, full_logits[:, keep_t], atol=1e-5, rtol=1e-5)
+
+    # Force high special tokens (240 and 255) to win top-1 and top-2; verify argmax + topk d2t remapping.
+    x_eos = torch.stack(
+        [
+            weight[240].to(torch.float32),
+            weight[255].to(torch.float32),
+            weight[61].to(torch.float32),
+            weight[12].to(torch.float32),
+        ],
+        dim=0,
+    ).to(torch.bfloat16)
+    x_eos_logits = full_q4.forward(x_eos).to(torch.float32)[:, keep_t]
+    exp_vals, exp_local_idx = torch.topk(x_eos_logits, 4, dim=-1, largest=True, sorted=True)
+    exp_global_idx = keep_t[exp_local_idx]
+
+    got_argmax = pruned.forward_argmax(x_eos, valid_vocab_size=vocab)
+    assert got_argmax.tolist() == exp_global_idx[:, 0].tolist()
+    assert got_argmax[0].item() == 240
+    assert got_argmax[1].item() == 255
+    assert got_argmax[2].item() == 61
+
+    got_vals, got_idx = pruned.forward_topk(x_eos, k=4, valid_vocab_size=vocab)
+    assert torch.allclose(got_vals, exp_vals, atol=1e-4, rtol=1e-4)
+    assert got_idx.tolist() == exp_global_idx.tolist()
+
+    # Direct int4_gemm INT4_EPI_TOPK16 with d2t matches exact fp32 reference over kept rows.
+    from mate.cuda_ext._ops_spec import _int4_gemm_ref_logits
+
+    ref_f32_full = _int4_gemm_ref_logits(
+        x_eos, full_q4.qweight, full_q4.qscale, full_q4.group_size, full_q4.bias, 0.0
+    )
+    exp_f32_vals, exp_f32_local = torch.topk(ref_f32_full[:, keep_t], 4, dim=-1, largest=True, sorted=True)
+    exp_f32_global = keep_t[exp_f32_local]
+    g_vals, g_idx = int4_gemm(
+        x_eos,
+        pruned.qweight,
+        pruned.qscale,
+        pruned.group_size,
+        bias=pruned.bias,
+        epilogue_mode=INT4_EPI_TOPK16,
+        valid_vocab_size=vocab,
+        top_k=4,
+        d2t=pruned.d2t,
+    )
+    assert torch.allclose(g_vals, exp_f32_vals, atol=1e-5, rtol=1e-5)
+    assert g_idx.tolist() == exp_f32_global.tolist()
+
+    # from_weight_core_vocab helper and .to(...) preservation.
+    pruned2 = Int4MtpLinear.from_weight_core_vocab(
+        weight, bias, group_size=64, core_vocab_size=64, extra_token_ids=[240, 255]
+    )
+    assert pruned2.out_features == 64
+    assert pruned2.d2t is not None
+    assert pruned2.full_q4.out_features == vocab
+    moved = pruned2.to(device="cpu")
+    assert moved.d2t is not None and moved.d2t.device.type == "cpu"
+    assert moved.full_q4.qweight.device.type == "cpu"
+
+
+def test_tree_accept_packed_and_n_keep_dev_plumbing(monkeypatch: pytest.MonkeyPatch) -> None:
+    import mate.cuda_ext._ops_gdn as ops_gdn
+    import mate.cuda_ext._ops_spec as ops_spec
+
+    # 1. CPU fallback populates out_packed_i64 and out_n_keep_i32 identically to meta/emitted/acc_path.
+    toks = torch.tensor([5, 10, 10, 20, 30, 40, 10], dtype=torch.int64)
+    pars = torch.tensor([-1, 0, 0, 0, 1, 2, 9], dtype=torch.int32)
+    argm = torch.tensor([10, 30, 40, 77, 88, 99, 11], dtype=torch.int64)
+    m_t = len(toks)
+    acc = torch.empty((m_t,), dtype=torch.int32)
+    emit = torch.empty((m_t,), dtype=torch.int64)
+    meta = torch.empty((3,), dtype=torch.int64)
+    packed = torch.empty((3 + 2 * m_t,), dtype=torch.int64)
+    n_keep_i32 = torch.empty((1,), dtype=torch.int32)
+
+    ops_spec.tree_accept(
+        toks,
+        pars,
+        argm,
+        m_t,
+        out_acc_path_i32=acc,
+        out_emitted_i64=emit,
+        out_meta_i64=meta,
+        out_packed_i64=packed,
+        out_n_keep_i32=n_keep_i32,
+    )
+    assert meta.tolist() == [3, 2, 88]
+    assert int(n_keep_i32[0].item()) == 3
+    assert packed[:3].tolist() == meta.tolist()
+    assert packed[3 : 3 + m_t].tolist() == emit.tolist()
+    assert packed[3 + m_t : 3 + 2 * m_t].tolist() == acc.tolist()
+
+    # 2. gather_layer_taps respects n_keep_dev upper bound and leaves tail slots untouched.
+    taps = (
+        torch.arange(4 * 3, dtype=torch.float32).view(1, 4, 3),
+        torch.arange(100, 100 + 4 * 3, dtype=torch.float32).view(1, 4, 3),
+    )
+    path_idx = torch.tensor([0, 3, -1, -1], dtype=torch.int32)
+    n_keep_dev = torch.tensor([2], dtype=torch.int32)
+    out_buf = torch.full((1, 4, 6), -99.0, dtype=torch.float32)
+    ops_spec.gather_layer_taps(taps, path_idx, 4, out_buf, n_keep_dev=n_keep_dev)
+    assert torch.equal(out_buf[0, 0, :3], taps[0][0, 0])
+    assert torch.equal(out_buf[0, 0, 3:], taps[1][0, 0])
+    assert torch.equal(out_buf[0, 1, :3], taps[0][0, 3])
+    assert torch.equal(out_buf[0, 1, 3:], taps[1][0, 3])
+    assert torch.all(out_buf[0, 2:] == -99.0)
+
+    # 3. r4kv_compact_batched and gdn_treewy_commit_batched only pass n_keep_dev when provided.
+    recorded_r4: list[dict[str, object]] = []
+    recorded_gdn: list[dict[str, object]] = []
+
+    class _DummyExt:
+        def mate_cuda_r4kv_compact_batched(self, *args: object, **kwargs: object) -> None:
+            recorded_r4.append({"n_args": len(args), "kwargs": dict(kwargs)})
+
+        def mate_cuda_gdn_treewy_commit_batched(self, *args: object, **kwargs: object) -> None:
+            recorded_gdn.append({"n_args": len(args), "kwargs": dict(kwargs)})
+
+    dummy_ext = _DummyExt()
+    monkeypatch.setattr(ops_spec, "get_cuda_ext", lambda: dummy_ext)
+    monkeypatch.setattr(ops_gdn, "get_cuda_ext", lambda: dummy_ext)
+
+    z_i64 = torch.zeros((1,), dtype=torch.int64)
+    z_i32 = torch.zeros((4,), dtype=torch.int32)
+    ops_spec.r4kv_compact_batched(z_i64, z_i64, z_i64, z_i64, z_i32, 0, 16, 2, 32, 8, 1, 2)
+    ops_spec.r4kv_compact_batched(
+        z_i64, z_i64, z_i64, z_i64, z_i32, 0, 16, 2, 32, 8, 1, 2, n_keep_dev=n_keep_dev
+    )
+    assert recorded_r4[0]["kwargs"] == {}
+    assert recorded_r4[1]["kwargs"] == {"n_keep_dev": n_keep_dev}
+
+    ops_gdn.gdn_treewy_commit_batched(
+        z_i64, z_i64, z_i64, z_i64, z_i64, z_i64, None, z_i32, None, None, None,
+        16, 2, 4, 1024, 4, 0, 2, 2, 2, 0, 0,
+    )
+    ops_gdn.gdn_treewy_commit_batched(
+        z_i64, z_i64, z_i64, z_i64, z_i64, z_i64, None, z_i32, None, None, None,
+        16, 2, 4, 1024, 4, 0, 2, 2, 2, 0, 0, n_keep_dev=n_keep_dev,
+    )
+    assert recorded_gdn[0]["kwargs"] == {}
+    assert recorded_gdn[1]["kwargs"] == {"n_keep_dev": n_keep_dev}

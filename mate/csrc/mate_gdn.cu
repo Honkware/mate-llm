@@ -5155,6 +5155,7 @@ gdn_treewy_commit_batched_128_kernel(
     const int64_t* __restrict__ state_ptrs,
     const int64_t* __restrict__ scale_ptrs,
     const int32_t* __restrict__ accept_path_t,
+    const int32_t* __restrict__ n_keep_dev,
     int num_layers,
     int m_tok,
     int accept_stride,
@@ -5213,16 +5214,24 @@ gdn_treewy_commit_batched_128_kernel(
     __shared__ float sh_beta;
 
     if (tid == 0) {
-        sh_neg_exp_alog = -expf(gdn_load_typed(A_log, hv, alog_dtype));
-        sh_dt_val = gdn_load_typed(dt_bias, hv, dt_dtype);
-        const int lim = (accept_stride < 32) ? accept_stride : 32;
-        int alen = 0;
-        for (int k = 0; k < lim; ++k) {
-            const int node = accept_path_t[k];
-            if (node < 0 || node >= m_tok) break;
-            sh_accept[alen++] = node;
+        const int eff_n_keep = (n_keep_dev != nullptr) ? __ldg(n_keep_dev) : accept_stride;
+        if (eff_n_keep <= 0) {
+            sh_accept_len = 0;
+        } else {
+            sh_neg_exp_alog = -expf(gdn_load_typed(A_log, hv, alog_dtype));
+            sh_dt_val = gdn_load_typed(dt_bias, hv, dt_dtype);
+            int lim = (accept_stride < 32) ? accept_stride : 32;
+            if (eff_n_keep < lim) {
+                lim = eff_n_keep;
+            }
+            int alen = 0;
+            for (int k = 0; k < lim; ++k) {
+                const int node = accept_path_t[k];
+                if (node < 0 || node >= m_tok) break;
+                sh_accept[alen++] = node;
+            }
+            sh_accept_len = alen;
         }
-        sh_accept_len = alen;
     }
     __syncthreads();
     const int alen = sh_accept_len;
@@ -5429,6 +5438,9 @@ gdn_conv_commit_batched_kernel(
     const int64_t* __restrict__ conv_ckpt_ptrs,
     const int64_t* __restrict__ tape_raw_ptrs,
     const int32_t* __restrict__ conv_idx,
+    const int32_t* __restrict__ accept_path_t,
+    const int32_t* __restrict__ n_keep_dev,
+    int accept_stride,
     int num_layers,
     int qkv_dim,
     int ksz,
@@ -5437,6 +5449,17 @@ gdn_conv_commit_batched_kernel(
     const int c = static_cast<int>(blockIdx.y) * 256 + static_cast<int>(threadIdx.x);
     if (layer >= num_layers || c >= qkv_dim || ksz <= 0 || ksz > 8) {
         return;
+    }
+
+    int eff_n_keep = accept_stride;
+    if (n_keep_dev != nullptr) {
+        eff_n_keep = __ldg(n_keep_dev);
+        if (eff_n_keep <= 0) {
+            return;
+        }
+        if (eff_n_keep > accept_stride) {
+            eff_n_keep = accept_stride;
+        }
     }
 
     T* __restrict__ ckpt =
@@ -5449,7 +5472,18 @@ gdn_conv_commit_batched_kernel(
     #pragma unroll
     for (int t = 0; t < 8; ++t) {
         if (t < ksz) {
-            const int idx = conv_idx[t];
+            int idx = -1;
+            if (n_keep_dev != nullptr) {
+                const int logical = eff_n_keep - ksz + t;
+                if (logical < 0) {
+                    idx = ksz + logical;
+                } else {
+                    const int node = accept_path_t[logical];
+                    idx = (node >= 0 && node < m_tok) ? (ksz + node) : -1;
+                }
+            } else if (conv_idx != nullptr) {
+                idx = conv_idx[t];
+            }
             if (idx >= 0 && idx < ksz) {
                 vals[t] = ckpt[ckpt_base + idx];
             } else {
@@ -6986,7 +7020,7 @@ void mate_cuda_gdn_treewy_commit(
         state_mode, pace_clip_alpha, 0);
 }
 
-void mate_cuda_gdn_treewy_commit_batched(
+static void mate_cuda_gdn_treewy_commit_batched_impl(
     torch::Tensor qkv_ptrs,
     torch::Tensor a_ptrs,
     torch::Tensor b_ptrs,
@@ -7012,7 +7046,8 @@ void mate_cuda_gdn_treewy_commit_batched(
     int64_t scale_dtype,
     int64_t conv_dtype,
     double pace_clip_alpha,
-    int64_t pos_base) {
+    int64_t pos_base,
+    c10::optional<torch::Tensor> n_keep_dev) {
     TORCH_CHECK(qkv_ptrs.is_cuda() && a_ptrs.is_cuda() && b_ptrs.is_cuda() &&
                 alog_ptrs.is_cuda() && dt_ptrs.is_cuda() && state_ptrs.is_cuda() &&
                 accept_path_t.is_cuda(),
@@ -7029,6 +7064,15 @@ void mate_cuda_gdn_treewy_commit_batched(
                 "gdn_treewy_commit_batched pointer arrays must be int64");
     TORCH_CHECK(accept_path_t.is_contiguous() && accept_path_t.scalar_type() == torch::kInt32,
                 "gdn_treewy_commit_batched accept_path_t must be contiguous int32");
+
+    const int32_t* n_keep_dev_ptr = nullptr;
+    if (n_keep_dev.has_value() && n_keep_dev.value().defined() && n_keep_dev.value().numel() > 0) {
+        const auto& nkd = n_keep_dev.value();
+        TORCH_CHECK(nkd.is_cuda() && nkd.is_contiguous() &&
+                    nkd.scalar_type() == torch::kInt32 && nkd.numel() >= 1,
+                    "gdn_treewy_commit_batched n_keep_dev must be contiguous CUDA int32[>= 1]");
+        n_keep_dev_ptr = nkd.data_ptr<int32_t>();
+    }
 
     const int64_t num_layers = qkv_ptrs.numel();
     TORCH_CHECK(a_ptrs.numel() == num_layers && b_ptrs.numel() == num_layers &&
@@ -7083,6 +7127,7 @@ void mate_cuda_gdn_treewy_commit_batched(
             state_ptrs.data_ptr<int64_t>(),
             scale_ptrs_raw,
             accept_path_t.data_ptr<int32_t>(),
+            n_keep_dev_ptr,
             static_cast<int>(num_layers),
             static_cast<int>(m_tok),
             static_cast<int>(accept_stride),
@@ -7107,6 +7152,7 @@ void mate_cuda_gdn_treewy_commit_batched(
             state_ptrs.data_ptr<int64_t>(),
             nullptr,
             accept_path_t.data_ptr<int32_t>(),
+            n_keep_dev_ptr,
             static_cast<int>(num_layers),
             static_cast<int>(m_tok),
             static_cast<int>(accept_stride),
@@ -7131,6 +7177,7 @@ void mate_cuda_gdn_treewy_commit_batched(
             state_ptrs.data_ptr<int64_t>(),
             nullptr,
             accept_path_t.data_ptr<int32_t>(),
+            n_keep_dev_ptr,
             static_cast<int>(num_layers),
             static_cast<int>(m_tok),
             static_cast<int>(accept_stride),
@@ -7148,21 +7195,27 @@ void mate_cuda_gdn_treewy_commit_batched(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
     if (conv_ckpt_ptrs_opt.has_value() && conv_ckpt_ptrs_opt.value().defined() && conv_kernel_size > 0) {
-        TORCH_CHECK(tape_raw_ptrs_opt.has_value() && tape_raw_ptrs_opt.value().defined() &&
-                    conv_idx_opt.has_value() && conv_idx_opt.value().defined(),
-                    "tape_raw_ptrs_opt and conv_idx_opt are required when conv_ckpt_ptrs_opt is provided");
+        TORCH_CHECK(tape_raw_ptrs_opt.has_value() && tape_raw_ptrs_opt.value().defined(),
+                    "tape_raw_ptrs_opt is required when conv_ckpt_ptrs_opt is provided");
         const auto& ckpt_ptrs = conv_ckpt_ptrs_opt.value();
         const auto& raw_ptrs = tape_raw_ptrs_opt.value();
-        const auto& c_idx = conv_idx_opt.value();
         TORCH_CHECK(ckpt_ptrs.is_cuda() && ckpt_ptrs.is_contiguous() &&
                     ckpt_ptrs.scalar_type() == torch::kInt64 && ckpt_ptrs.numel() == num_layers,
                     "conv_ckpt_ptrs must be contiguous CUDA int64[num_layers]");
         TORCH_CHECK(raw_ptrs.is_cuda() && raw_ptrs.is_contiguous() &&
                     raw_ptrs.scalar_type() == torch::kInt64 && raw_ptrs.numel() == num_layers,
                     "tape_raw_ptrs must be contiguous CUDA int64[num_layers]");
-        TORCH_CHECK(c_idx.is_cuda() && c_idx.is_contiguous() &&
-                    c_idx.scalar_type() == torch::kInt32 && c_idx.numel() >= conv_kernel_size,
-                    "conv_idx must be contiguous CUDA int32[>= ksz]");
+        const int32_t* conv_idx_ptr = nullptr;
+        if (conv_idx_opt.has_value() && conv_idx_opt.value().defined()) {
+            const auto& c_idx = conv_idx_opt.value();
+            TORCH_CHECK(c_idx.is_cuda() && c_idx.is_contiguous() &&
+                        c_idx.scalar_type() == torch::kInt32 && c_idx.numel() >= conv_kernel_size,
+                        "conv_idx must be contiguous CUDA int32[>= ksz]");
+            conv_idx_ptr = c_idx.data_ptr<int32_t>();
+        } else {
+            TORCH_CHECK(n_keep_dev_ptr != nullptr,
+                        "conv_idx_opt or n_keep_dev is required when conv_ckpt_ptrs_opt is provided");
+        }
         TORCH_CHECK(conv_kernel_size >= 1 && conv_kernel_size <= 8,
                     "conv_kernel_size must be in [1, 8]");
         const int64_t eff_qkv_dim =
@@ -7175,7 +7228,10 @@ void mate_cuda_gdn_treewy_commit_batched(
             gdn_conv_commit_batched_kernel<float><<<conv_grid, 256, 0, stream>>>(
                 ckpt_ptrs.data_ptr<int64_t>(),
                 raw_ptrs.data_ptr<int64_t>(),
-                c_idx.data_ptr<int32_t>(),
+                conv_idx_ptr,
+                accept_path_t.data_ptr<int32_t>(),
+                n_keep_dev_ptr,
+                static_cast<int>(accept_stride),
                 static_cast<int>(num_layers),
                 static_cast<int>(eff_qkv_dim),
                 static_cast<int>(conv_kernel_size),
@@ -7184,7 +7240,10 @@ void mate_cuda_gdn_treewy_commit_batched(
             gdn_conv_commit_batched_kernel<__half><<<conv_grid, 256, 0, stream>>>(
                 ckpt_ptrs.data_ptr<int64_t>(),
                 raw_ptrs.data_ptr<int64_t>(),
-                c_idx.data_ptr<int32_t>(),
+                conv_idx_ptr,
+                accept_path_t.data_ptr<int32_t>(),
+                n_keep_dev_ptr,
+                static_cast<int>(accept_stride),
                 static_cast<int>(num_layers),
                 static_cast<int>(eff_qkv_dim),
                 static_cast<int>(conv_kernel_size),
@@ -7193,7 +7252,10 @@ void mate_cuda_gdn_treewy_commit_batched(
             gdn_conv_commit_batched_kernel<__nv_bfloat16><<<conv_grid, 256, 0, stream>>>(
                 ckpt_ptrs.data_ptr<int64_t>(),
                 raw_ptrs.data_ptr<int64_t>(),
-                c_idx.data_ptr<int32_t>(),
+                conv_idx_ptr,
+                accept_path_t.data_ptr<int32_t>(),
+                n_keep_dev_ptr,
+                static_cast<int>(accept_stride),
                 static_cast<int>(num_layers),
                 static_cast<int>(eff_qkv_dim),
                 static_cast<int>(conv_kernel_size),
@@ -7203,6 +7265,63 @@ void mate_cuda_gdn_treewy_commit_batched(
         }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
+}
+
+void mate_cuda_gdn_treewy_commit_batched(
+    torch::Tensor qkv_ptrs,
+    torch::Tensor a_ptrs,
+    torch::Tensor b_ptrs,
+    torch::Tensor alog_ptrs,
+    torch::Tensor dt_ptrs,
+    torch::Tensor state_ptrs,
+    c10::optional<torch::Tensor> scale_ptrs_opt,
+    torch::Tensor accept_path_t,
+    c10::optional<torch::Tensor> conv_ckpt_ptrs_opt,
+    c10::optional<torch::Tensor> tape_raw_ptrs_opt,
+    c10::optional<torch::Tensor> conv_idx_opt,
+    int64_t m_tok,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t qkv_dim,
+    int64_t conv_kernel_size,
+    int64_t state_mode,
+    int64_t qkv_dtype,
+    int64_t a_dtype,
+    int64_t b_dtype,
+    int64_t alog_dtype,
+    int64_t dt_dtype,
+    int64_t scale_dtype,
+    int64_t conv_dtype,
+    double pace_clip_alpha,
+    int64_t pos_base) {
+    mate_cuda_gdn_treewy_commit_batched_impl(
+        std::move(qkv_ptrs),
+        std::move(a_ptrs),
+        std::move(b_ptrs),
+        std::move(alog_ptrs),
+        std::move(dt_ptrs),
+        std::move(state_ptrs),
+        std::move(scale_ptrs_opt),
+        std::move(accept_path_t),
+        std::move(conv_ckpt_ptrs_opt),
+        std::move(tape_raw_ptrs_opt),
+        std::move(conv_idx_opt),
+        m_tok,
+        num_k_heads,
+        num_v_heads,
+        qkv_dim,
+        conv_kernel_size,
+        state_mode,
+        qkv_dtype,
+        a_dtype,
+        b_dtype,
+        alog_dtype,
+        dt_dtype,
+        scale_dtype,
+        conv_dtype,
+        pace_clip_alpha,
+        pos_base,
+        c10::nullopt);
 }
 
 void mate_cuda_conv1d_ring_commit(
@@ -10491,7 +10610,7 @@ void register_gdn_ops(pybind11::module_& m) {
           pybind11::arg("state_mode") = -1,
           pybind11::arg("pace_clip_alpha") = 0.0,
           pybind11::arg("pos_base") = 0);
-    m.def("mate_cuda_gdn_treewy_commit_batched", &mate_cuda_gdn_treewy_commit_batched,
+    m.def("mate_cuda_gdn_treewy_commit_batched", &mate_cuda_gdn_treewy_commit_batched_impl,
           "Batched all-layers in-place GDN 128x128 state + alias-safe Conv1D commit",
           pybind11::arg("qkv_ptrs"),
           pybind11::arg("a_ptrs"),
@@ -10518,7 +10637,8 @@ void register_gdn_ops(pybind11::module_& m) {
           pybind11::arg("scale_dtype") = 0,
           pybind11::arg("conv_dtype") = 2,
           pybind11::arg("pace_clip_alpha") = 0.0,
-          pybind11::arg("pos_base") = 0);
+          pybind11::arg("pos_base") = 0,
+          pybind11::arg("n_keep_dev") = c10::nullopt);
     m.def("mate_cuda_gdn_dual_commit_fp32_to_fp8", &mate_cuda_gdn_dual_commit_fp32_to_fp8,
           "ReplaySSM dual-precision commit to FP32 master + H2-FP8 read shadow refresh",
           pybind11::arg("qkv_tree"),

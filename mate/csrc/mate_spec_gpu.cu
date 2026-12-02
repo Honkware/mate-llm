@@ -2233,6 +2233,86 @@ __device__ __forceinline__ void warp_select_top16_from_256(
     }
 }
 
+__device__ __forceinline__ void warp_merge_top16_from_64(
+    const float* __restrict__ s_pass_row,
+    int32_t pass_row_base,
+    int32_t eff_valid,
+    bool has_prev,
+    const float* prev_vals_16,
+    const int32_t* prev_idx_16,
+    int lane,
+    bool write_final,
+    float* out_vals_16,
+    int32_t* out_idx_16) {
+    float rv[3];
+    int32_t ri[3];
+    const int32_t r0 = pass_row_base + lane;
+    const int32_t r1 = pass_row_base + 32 + lane;
+    if (r0 < eff_valid) {
+        rv[0] = s_pass_row[lane];
+        ri[0] = r0;
+    } else {
+        rv[0] = -FLT_MAX;
+        ri[0] = INT32_MAX;
+    }
+    if (r1 < eff_valid) {
+        rv[1] = s_pass_row[32 + lane];
+        ri[1] = r1;
+    } else {
+        rv[1] = -FLT_MAX;
+        ri[1] = INT32_MAX;
+    }
+    if (has_prev && lane < 16) {
+        rv[2] = prev_vals_16[lane];
+        ri[2] = prev_idx_16[lane];
+    } else {
+        rv[2] = -FLT_MAX;
+        ri[2] = INT32_MAX;
+    }
+
+    float picked_v = -FLT_MAX;
+    int32_t picked_i = INT32_MAX;
+    #pragma unroll
+    for (int k_it = 0; k_it < 16; ++k_it) {
+        float best_v = rv[0];
+        int32_t best_i = ri[0];
+        int best_u = 0;
+        if (rv[1] > best_v || (rv[1] == best_v && ri[1] < best_i)) {
+            best_v = rv[1];
+            best_i = ri[1];
+            best_u = 1;
+        }
+        if (rv[2] > best_v || (rv[2] == best_v && ri[2] < best_i)) {
+            best_v = rv[2];
+            best_i = ri[2];
+            best_u = 2;
+        }
+        float win_v = best_v;
+        int32_t win_i = best_i;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, win_v, off);
+            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, win_i, off);
+            if (ov > win_v || (ov == win_v && oi < win_i)) {
+                win_v = ov;
+                win_i = oi;
+            }
+        }
+        if (win_i < INT32_MAX && ri[best_u] == win_i) {
+            rv[best_u] = -FLT_MAX;
+            ri[best_u] = INT32_MAX;
+        }
+        if (lane == k_it) {
+            picked_v = win_v;
+            picked_i = win_i;
+        }
+    }
+    if (lane < 16) {
+        out_vals_16[lane] = picked_v;
+        out_idx_16[lane] = (write_final && picked_i >= INT32_MAX) ? -1 : picked_i;
+    }
+}
+
 // Sub-kernel A1: per-group symmetric INT8 activation quantization + 8*sum(qx).
 template <int G, typename XType>
 __global__ void __launch_bounds__(256) quantize_act_int8_group_kernel(
@@ -2515,7 +2595,7 @@ __device__ __forceinline__ void transpose_4x4_u32_quad(
 // Sub-kernel A3: M >= 2 Swap-AB mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 + dp4a fallback.
 // Reads x_q8_u32, x_scale, and x_sum8 directly via L1/L2 __ldg with zero inner barriers.
 template <int G, int N_TILES, int EPI_MODE>
-__global__ void __launch_bounds__(kInt4Threads, (EPI_MODE == 0) ? 4 : 2) int4_gemm_imma_kernel(
+__global__ void __launch_bounds__(kInt4Threads, 4) int4_gemm_imma_kernel(
     const uint32_t* __restrict__ x_q8_u32,
     const float* __restrict__ x_scale,
     const int32_t* __restrict__ x_sum8,
@@ -2545,7 +2625,10 @@ __global__ void __launch_bounds__(kInt4Threads, (EPI_MODE == 0) ? 4 : 2) int4_ge
 
     __shared__ float s_arg_v[(EPI_MODE == 1) ? 4 : 1][(EPI_MODE == 1) ? M_TILE : 1];
     __shared__ int32_t s_arg_i[(EPI_MODE == 1) ? 4 : 1][(EPI_MODE == 1) ? M_TILE : 1];
-    __shared__ float s_topk_logits[(EPI_MODE == 2) ? M_TILE : 1][(EPI_MODE == 2) ? 256 : 1];
+    // Per-pass 64-logit staging + running top-16 keeps EPI_MODE==2 SMEM at 6 KB (M=16) / 3 KB (M=8).
+    __shared__ float s_pass_logits[(EPI_MODE == 2) ? M_TILE : 1][(EPI_MODE == 2) ? 64 : 1];
+    __shared__ float s_top_v[(EPI_MODE == 2) ? M_TILE : 1][(EPI_MODE == 2) ? 16 : 1];
+    __shared__ int32_t s_top_i[(EPI_MODE == 2) ? M_TILE : 1][(EPI_MODE == 2) ? 16 : 1];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int wid = tid >> 5;
@@ -2598,6 +2681,31 @@ __global__ void __launch_bounds__(kInt4Threads, (EPI_MODE == 0) ? 4 : 2) int4_ge
             acc[nt][3] = 0.0f;
         }
 
+        const uint32_t* w_lo_row = (r_lo < N)
+            ? (w_u32_base + static_cast<int64_t>(r_lo) * w_row_u32_stride)
+            : nullptr;
+        const uint32_t* w_hi_row = (r_hi < N)
+            ? (w_u32_base + static_cast<int64_t>(r_hi) * w_row_u32_stride)
+            : nullptr;
+        const uint4* w_lo_u4 = (w_lo_row != nullptr)
+            ? (reinterpret_cast<const uint4*>(w_lo_row) + tid_in_grp)
+            : nullptr;
+        const uint4* w_hi_u4 = (w_hi_row != nullptr)
+            ? (reinterpret_cast<const uint4*>(w_hi_row) + tid_in_grp)
+            : nullptr;
+        const int64_t qsc_lo_base = static_cast<int64_t>(r_lo) * num_groups;
+        const int64_t qsc_hi_base = static_cast<int64_t>(r_hi) * num_groups;
+
+        uint4 q_lo_cur = make_uint4(0u, 0u, 0u, 0u);
+        uint4 q_hi_cur = make_uint4(0u, 0u, 0u, 0u);
+        if constexpr (BLOCKS32_PER_GROUP == 4) {
+            if (g_start < g_end) {
+                const int64_t g0_u4 = static_cast<int64_t>(g_start) * 4;
+                q_lo_cur = (w_lo_u4 != nullptr) ? __ldg(w_lo_u4 + g0_u4) : make_uint4(0u, 0u, 0u, 0u);
+                q_hi_cur = (w_hi_u4 != nullptr) ? __ldg(w_hi_u4 + g0_u4) : make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+
         for (int32_t g = g_start; g < g_end; ++g) {
             int32_t tmp[N_TILES][4];
             #pragma unroll
@@ -2608,31 +2716,26 @@ __global__ void __launch_bounds__(kInt4Threads, (EPI_MODE == 0) ? 4 : 2) int4_ge
                 tmp[nt][3] = 0;
             }
 
-            const uint32_t* w_lo_ptr = (r_lo < N)
-                ? (w_u32_base + static_cast<int64_t>(r_lo) * w_row_u32_stride + g * BLOCKS32_PER_GROUP * 4)
-                : nullptr;
-            const uint32_t* w_hi_ptr = (r_hi < N)
-                ? (w_u32_base + static_cast<int64_t>(r_hi) * w_row_u32_stride + g * BLOCKS32_PER_GROUP * 4)
-                : nullptr;
-
+            uint4 q_lo_next = make_uint4(0u, 0u, 0u, 0u);
+            uint4 q_hi_next = make_uint4(0u, 0u, 0u, 0u);
             uint32_t w_lo_arr[BLOCKS32_PER_GROUP];
             uint32_t w_hi_arr[BLOCKS32_PER_GROUP];
             if constexpr (BLOCKS32_PER_GROUP == 4) {
-                const uint4 q_lo = (w_lo_ptr != nullptr)
-                    ? reinterpret_cast<const uint4*>(w_lo_ptr)[tid_in_grp]
-                    : make_uint4(0u, 0u, 0u, 0u);
-                const uint4 q_hi = (w_hi_ptr != nullptr)
-                    ? reinterpret_cast<const uint4*>(w_hi_ptr)[tid_in_grp]
-                    : make_uint4(0u, 0u, 0u, 0u);
+                if (g + 1 < g_end) {
+                    const int64_t gn_u4 = static_cast<int64_t>(g + 1) * 4;
+                    q_lo_next = (w_lo_u4 != nullptr) ? __ldg(w_lo_u4 + gn_u4) : make_uint4(0u, 0u, 0u, 0u);
+                    q_hi_next = (w_hi_u4 != nullptr) ? __ldg(w_hi_u4 + gn_u4) : make_uint4(0u, 0u, 0u, 0u);
+                }
                 transpose_4x4_u32_quad(
-                    q_lo, tid_in_grp, w_lo_arr[0], w_lo_arr[1], w_lo_arr[2], w_lo_arr[3]);
+                    q_lo_cur, tid_in_grp, w_lo_arr[0], w_lo_arr[1], w_lo_arr[2], w_lo_arr[3]);
                 transpose_4x4_u32_quad(
-                    q_hi, tid_in_grp, w_hi_arr[0], w_hi_arr[1], w_hi_arr[2], w_hi_arr[3]);
+                    q_hi_cur, tid_in_grp, w_hi_arr[0], w_hi_arr[1], w_hi_arr[2], w_hi_arr[3]);
             } else {
+                const int64_t g_w_off = static_cast<int64_t>(g) * BLOCKS32_PER_GROUP * 4 + tid_in_grp;
                 #pragma unroll
                 for (int blk = 0; blk < BLOCKS32_PER_GROUP; ++blk) {
-                    w_lo_arr[blk] = (w_lo_ptr != nullptr) ? w_lo_ptr[blk * 4 + tid_in_grp] : 0u;
-                    w_hi_arr[blk] = (w_hi_ptr != nullptr) ? w_hi_ptr[blk * 4 + tid_in_grp] : 0u;
+                    w_lo_arr[blk] = (w_lo_row != nullptr) ? __ldg(w_lo_row + g_w_off + blk * 4) : 0u;
+                    w_hi_arr[blk] = (w_hi_row != nullptr) ? __ldg(w_hi_row + g_w_off + blk * 4) : 0u;
                 }
             }
 
@@ -2694,10 +2797,10 @@ __global__ void __launch_bounds__(kInt4Threads, (EPI_MODE == 0) ? 4 : 2) int4_ge
             }
 
             const float w_sc_lo = (r_lo < N)
-                ? load_typed_f32(qscale, static_cast<int64_t>(r_lo) * num_groups + g, qscale_dtype_code)
+                ? load_typed_f32(qscale, qsc_lo_base + g, qscale_dtype_code)
                 : 0.0f;
             const float w_sc_hi = (r_hi < N)
-                ? load_typed_f32(qscale, static_cast<int64_t>(r_hi) * num_groups + g, qscale_dtype_code)
+                ? load_typed_f32(qscale, qsc_hi_base + g, qscale_dtype_code)
                 : 0.0f;
 
             #pragma unroll
@@ -2714,6 +2817,11 @@ __global__ void __launch_bounds__(kInt4Threads, (EPI_MODE == 0) ? 4 : 2) int4_ge
                 acc[nt][1] = fmaf(static_cast<float>(tmp[nt][1] - s8_1), w_sc_lo * xs1, acc[nt][1]);
                 acc[nt][2] = fmaf(static_cast<float>(tmp[nt][2] - s8_0), w_sc_hi * xs0, acc[nt][2]);
                 acc[nt][3] = fmaf(static_cast<float>(tmp[nt][3] - s8_1), w_sc_hi * xs1, acc[nt][3]);
+            }
+
+            if constexpr (BLOCKS32_PER_GROUP == 4) {
+                q_lo_cur = q_lo_next;
+                q_hi_cur = q_hi_next;
             }
         }
 
@@ -2827,35 +2935,41 @@ __global__ void __launch_bounds__(kInt4Threads, (EPI_MODE == 0) ? 4 : 2) int4_ge
                     cta_idx[out_off] = (fi < INT32_MAX) ? fi : 0;
                 }
             } else if constexpr (EPI_MODE == 2) {
-                const int loc_lo = pass * 64 + wid * 16 + group_id;
+                const int loc_lo = wid * 16 + group_id;
                 const int loc_hi = loc_lo + 8;
                 #pragma unroll
                 for (int nt = 0; nt < N_TILES; ++nt) {
                     const int m0 = nt * 8 + 2 * tid_in_grp;
                     const int m1 = m0 + 1;
-                    s_topk_logits[m0][loc_lo] = (r_lo < eff_valid_vocab) ? acc[nt][0] : -FLT_MAX;
-                    s_topk_logits[m1][loc_lo] = (r_lo < eff_valid_vocab) ? acc[nt][1] : -FLT_MAX;
-                    s_topk_logits[m0][loc_hi] = (r_hi < eff_valid_vocab) ? acc[nt][2] : -FLT_MAX;
-                    s_topk_logits[m1][loc_hi] = (r_hi < eff_valid_vocab) ? acc[nt][3] : -FLT_MAX;
+                    s_pass_logits[m0][loc_lo] = (r_lo < eff_valid_vocab) ? acc[nt][0] : -FLT_MAX;
+                    s_pass_logits[m1][loc_lo] = (r_lo < eff_valid_vocab) ? acc[nt][1] : -FLT_MAX;
+                    s_pass_logits[m0][loc_hi] = (r_hi < eff_valid_vocab) ? acc[nt][2] : -FLT_MAX;
+                    s_pass_logits[m1][loc_hi] = (r_hi < eff_valid_vocab) ? acc[nt][3] : -FLT_MAX;
                 }
-            }
-        }
-    }
-
-    if constexpr (EPI_MODE == 2) {
-        __syncthreads();
-        for (int m_loc = wid; m_loc < M_TILE; m_loc += 4) {
-            const int32_t m_glob = m_base + m_loc;
-            if (m_glob < M) {
-                const int64_t out_base =
-                    (static_cast<int64_t>(m_glob) * num_ctas + cta_idx_x) * 16;
-                warp_select_top16_from_256(
-                    s_topk_logits[m_loc],
-                    cta_row_base,
-                    eff_valid_vocab,
-                    lane,
-                    cta_vals + out_base,
-                    cta_idx + out_base);
+                __syncthreads();
+                const int32_t pass_row_base = cta_row_base + pass * 64;
+                const bool is_last_pass = (pass == NUM_PASSES - 1);
+                for (int m_loc = wid; m_loc < M_TILE; m_loc += 4) {
+                    const int32_t m_glob = m_base + m_loc;
+                    if (m_glob < M) {
+                        const int64_t out_base =
+                            (static_cast<int64_t>(m_glob) * num_ctas + cta_idx_x) * 16;
+                        warp_merge_top16_from_64(
+                            s_pass_logits[m_loc],
+                            pass_row_base,
+                            eff_valid_vocab,
+                            pass > 0,
+                            s_top_v[m_loc],
+                            s_top_i[m_loc],
+                            lane,
+                            is_last_pass,
+                            is_last_pass ? (cta_vals + out_base) : s_top_v[m_loc],
+                            is_last_pass ? (cta_idx + out_base) : s_top_i[m_loc]);
+                    }
+                }
+                if (!is_last_pass) {
+                    __syncthreads();
+                }
             }
         }
     }
@@ -2964,6 +3078,7 @@ __global__ void __launch_bounds__(256) int4_argmax_stage2_kernel(
 __global__ void __launch_bounds__(256) int4_topk16_stage2_kernel(
     const float* __restrict__ cta_top_vals,
     const int32_t* __restrict__ cta_top_idx,
+    const int64_t* __restrict__ d2t,
     int32_t M,
     int32_t total_cands,
     int32_t top_k,
@@ -3057,11 +3172,11 @@ __global__ void __launch_bounds__(256) int4_topk16_stage2_kernel(
             if (lane == 0) {
                 const int64_t out_pos = static_cast<int64_t>(m) * top_k + k_it;
                 out_vals[out_pos] = wv;
-                store_id_out(
-                    out_idx,
-                    out_pos,
-                    (wi < INT64_MAX && wi >= 0) ? wi : 0,
-                    out_is_i32);
+                int64_t chosen = (wi < INT64_MAX && wi >= 0) ? wi : 0;
+                if (d2t != nullptr) {
+                    chosen += d2t[chosen];
+                }
+                store_id_out(out_idx, out_pos, chosen, out_is_i32);
                 s_win_tid = wtid;
             }
         }
@@ -3082,6 +3197,7 @@ __device__ __forceinline__ uint32_t float_to_ordered_u32(float v) {
 __global__ void __launch_bounds__(256) int4_topk_radix_stage2_kernel(
     const float* __restrict__ cta_top_vals,
     const int32_t* __restrict__ cta_top_idx,
+    const int64_t* __restrict__ d2t,
     int32_t M,
     int32_t total_cands,
     int32_t top_k,
@@ -3197,7 +3313,11 @@ __global__ void __launch_bounds__(256) int4_topk_radix_stage2_kernel(
             if (static_cast<int32_t>(pos) < top_k) {
                 const int64_t out_pos = static_cast<int64_t>(m) * top_k + static_cast<int32_t>(pos);
                 out_vals[out_pos] = val;
-                store_id_out(out_idx, out_pos, static_cast<int64_t>(idx), out_is_i32);
+                int64_t chosen = static_cast<int64_t>(idx);
+                if (d2t != nullptr) {
+                    chosen += d2t[chosen];
+                }
+                store_id_out(out_idx, out_pos, chosen, out_is_i32);
             }
         }
     }
@@ -3216,7 +3336,11 @@ __global__ void __launch_bounds__(256) int4_topk_radix_stage2_kernel(
                     const int64_t out_pos =
                         static_cast<int64_t>(m) * top_k + static_cast<int32_t>(base_eq + slot);
                     out_vals[out_pos] = val;
-                    store_id_out(out_idx, out_pos, static_cast<int64_t>(idx), out_is_i32);
+                    int64_t chosen = static_cast<int64_t>(idx);
+                    if (d2t != nullptr) {
+                        chosen += d2t[chosen];
+                    }
+                    store_id_out(out_idx, out_pos, chosen, out_is_i32);
                 }
             }
         }
@@ -3233,7 +3357,7 @@ __global__ void __launch_bounds__(256) int4_topk_radix_stage2_kernel(
     }
 }
 
-template <int G, int N_TILES>
+template <int G, int N_TILES, int EPI_MODE>
 static inline void int4_imma_prefer_l1_carveout_once(cudaStream_t stream) {
     static bool configured = false;
     if (!configured) {
@@ -3241,8 +3365,9 @@ static inline void int4_imma_prefer_l1_carveout_once(cudaStream_t stream) {
         if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
             cap == cudaStreamCaptureStatusNone) {
             cudaFuncSetAttribute(
-                int4_gemm_imma_kernel<G, N_TILES, 0>,
+                int4_gemm_imma_kernel<G, N_TILES, EPI_MODE>,
                 cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+            cudaGetLastError();
             configured = true;
         }
     }
@@ -3328,7 +3453,7 @@ void launch_int4_gemm_for_group(
         if (epilogue_mode == kInt4EpiLinear) {
             num_ctas = (N + 63) / 64;
             dim3 grid(static_cast<unsigned int>(num_ctas), 1u, static_cast<unsigned int>(split_k));
-            int4_imma_prefer_l1_carveout_once<G, 1>(stream);
+            int4_imma_prefer_l1_carveout_once<G, 1, 0>(stream);
             int4_gemm_imma_kernel<G, 1, 0><<<grid, kInt4Threads, 0, stream>>>(
                 x_q8_ptr, x_sc_ptr, x_sum8_ptr, qweight.data_ptr<uint8_t>(),
                 qscale.data_ptr(), qscale_code, bias_ptr, bias_code,
@@ -3337,6 +3462,7 @@ void launch_int4_gemm_for_group(
         } else if (epilogue_mode == kInt4EpiArgmax) {
             num_ctas = (N + 63) / 64;
             dim3 grid(static_cast<unsigned int>(num_ctas), 1u);
+            int4_imma_prefer_l1_carveout_once<G, 1, 1>(stream);
             int4_gemm_imma_kernel<G, 1, 1><<<grid, kInt4Threads, 0, stream>>>(
                 x_q8_ptr, x_sc_ptr, x_sum8_ptr, qweight.data_ptr<uint8_t>(),
                 qscale.data_ptr(), qscale_code, bias_ptr, bias_code,
@@ -3345,6 +3471,7 @@ void launch_int4_gemm_for_group(
         } else {
             num_ctas = (N + 255) / 256;
             dim3 grid(static_cast<unsigned int>(num_ctas), 1u);
+            int4_imma_prefer_l1_carveout_once<G, 1, 2>(stream);
             int4_gemm_imma_kernel<G, 1, 2><<<grid, kInt4Threads, 0, stream>>>(
                 x_q8_ptr, x_sc_ptr, x_sum8_ptr, qweight.data_ptr<uint8_t>(),
                 qscale.data_ptr(), qscale_code, bias_ptr, bias_code,
@@ -3356,7 +3483,7 @@ void launch_int4_gemm_for_group(
         if (epilogue_mode == kInt4EpiLinear) {
             num_ctas = (N + 63) / 64;
             dim3 grid(static_cast<unsigned int>(num_ctas), m_blocks, static_cast<unsigned int>(split_k));
-            int4_imma_prefer_l1_carveout_once<G, 2>(stream);
+            int4_imma_prefer_l1_carveout_once<G, 2, 0>(stream);
             int4_gemm_imma_kernel<G, 2, 0><<<grid, kInt4Threads, 0, stream>>>(
                 x_q8_ptr, x_sc_ptr, x_sum8_ptr, qweight.data_ptr<uint8_t>(),
                 qscale.data_ptr(), qscale_code, bias_ptr, bias_code,
@@ -3365,6 +3492,7 @@ void launch_int4_gemm_for_group(
         } else if (epilogue_mode == kInt4EpiArgmax) {
             num_ctas = (N + 63) / 64;
             dim3 grid(static_cast<unsigned int>(num_ctas), 1u);
+            int4_imma_prefer_l1_carveout_once<G, 2, 1>(stream);
             int4_gemm_imma_kernel<G, 2, 1><<<grid, kInt4Threads, 0, stream>>>(
                 x_q8_ptr, x_sc_ptr, x_sum8_ptr, qweight.data_ptr<uint8_t>(),
                 qscale.data_ptr(), qscale_code, bias_ptr, bias_code,
@@ -3373,6 +3501,7 @@ void launch_int4_gemm_for_group(
         } else {
             num_ctas = (N + 255) / 256;
             dim3 grid(static_cast<unsigned int>(num_ctas), 1u);
+            int4_imma_prefer_l1_carveout_once<G, 2, 2>(stream);
             int4_gemm_imma_kernel<G, 2, 2><<<grid, kInt4Threads, 0, stream>>>(
                 x_q8_ptr, x_sc_ptr, x_sum8_ptr, qweight.data_ptr<uint8_t>(),
                 qscale.data_ptr(), qscale_code, bias_ptr, bias_code,
@@ -3397,11 +3526,11 @@ void launch_int4_gemm_for_group(
     } else if (epilogue_mode == kInt4EpiTopK16) {
         if (top_k <= 16) {
             int4_topk16_stage2_kernel<<<static_cast<unsigned int>(M), 256, 0, stream>>>(
-                cta_vals_ptr, cta_idx_ptr, M, num_ctas * 16, top_k,
+                cta_vals_ptr, cta_idx_ptr, d2t_ptr, M, num_ctas * 16, top_k,
                 out_vals_ptr, out_idx_ptr, out_idx_is_i32);
         } else {
             int4_topk_radix_stage2_kernel<<<static_cast<unsigned int>(M), 256, 0, stream>>>(
-                cta_vals_ptr, cta_idx_ptr, M, num_ctas * 16, top_k,
+                cta_vals_ptr, cta_idx_ptr, d2t_ptr, M, num_ctas * 16, top_k,
                 out_vals_ptr, out_idx_ptr, out_idx_is_i32);
         }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -4464,13 +4593,6 @@ void mate_cuda_int4_gemm(
                         "out_vals must be contiguous float32 CUDA tensor of size >= M");
             out_vals_ptr = ov.data_ptr<float>();
         }
-        if (d2t_opt.has_value() && d2t_opt->defined() && d2t_opt->numel() > 0) {
-            const auto& d2t = *d2t_opt;
-            TORCH_CHECK(d2t.is_cuda() && d2t.scalar_type() == torch::kInt64 &&
-                            d2t.is_contiguous() && d2t.numel() >= N,
-                        "d2t must be contiguous int64 CUDA tensor of size >= N");
-            d2t_ptr = d2t.data_ptr<int64_t>();
-        }
     } else {
         TORCH_CHECK(out_vals_opt.has_value() && out_vals_opt->defined() &&
                         out_idx_opt.has_value() && out_idx_opt->defined(),
@@ -4486,6 +4608,14 @@ void mate_cuda_int4_gemm(
         out_vals_ptr = ov.data_ptr<float>();
         out_idx_is_i32 = (oi.scalar_type() == torch::kInt32);
         out_idx_ptr = oi.data_ptr();
+    }
+    if (epilogue_mode != kInt4EpiLinear &&
+        d2t_opt.has_value() && d2t_opt->defined() && d2t_opt->numel() > 0) {
+        const auto& d2t = *d2t_opt;
+        TORCH_CHECK(d2t.is_cuda() && d2t.scalar_type() == torch::kInt64 &&
+                        d2t.is_contiguous() && d2t.numel() >= N,
+                    "d2t must be contiguous int64 CUDA tensor of size >= N");
+        d2t_ptr = d2t.data_ptr<int64_t>();
     }
 
     int64_t split_k = 1;
@@ -5337,6 +5467,7 @@ __global__ void __launch_bounds__(128, 4) r4kv_compact_batched_kernel(
     const int64_t* __restrict__ ks_ptrs,
     const int64_t* __restrict__ vs_ptrs,
     const int32_t* __restrict__ path_idx,
+    const int32_t* __restrict__ n_keep_dev,
     int num_layers,
     int n_kv_heads,
     int n_keep,
@@ -5349,7 +5480,11 @@ __global__ void __launch_bounds__(128, 4) r4kv_compact_batched_kernel(
     int ks_elem_bytes) {
     const int cta = static_cast<int>(blockIdx.x);
     const int total_ctas = num_layers * n_kv_heads;
-    if (cta >= total_ctas || n_keep <= 0 || n_keep > 16 || max_seq_len <= 0) {
+    int eff_n_keep = (n_keep_dev != nullptr) ? __ldg(n_keep_dev) : n_keep;
+    if (eff_n_keep < 0) eff_n_keep = 0;
+    if (eff_n_keep > 16) eff_n_keep = 16;
+    if (n_keep_dev != nullptr && eff_n_keep > n_keep) eff_n_keep = n_keep;
+    if (cta >= total_ctas || eff_n_keep <= 0 || max_seq_len <= 0) {
         return;
     }
 
@@ -5360,7 +5495,7 @@ __global__ void __launch_bounds__(128, 4) r4kv_compact_batched_kernel(
 
     __shared__ int32_t s_src_slots[16];
     __shared__ int32_t s_dst_slots[16];
-    if (tid < n_keep) {
+    if (tid < eff_n_keep) {
         const int64_t src_pos = start_pos + static_cast<int64_t>(path_idx[tid]);
         const int64_t dst_pos = start_pos + static_cast<int64_t>(tid);
         int64_t s_mod = src_pos % max_seq_len;
@@ -5380,16 +5515,16 @@ __global__ void __launch_bounds__(128, 4) r4kv_compact_batched_kernel(
     const int64_t head_slot_base = static_cast<int64_t>(head) * max_seq_len;
     r4kv_compact_head_slots_dispatch(
         kp_base, head_slot_base * kp_stride_elem,
-        s_src_slots, s_dst_slots, n_keep, kp_stride_elem, kp_elem_bytes, tid, bdim);
+        s_src_slots, s_dst_slots, eff_n_keep, kp_stride_elem, kp_elem_bytes, tid, bdim);
     r4kv_compact_head_slots_dispatch(
         vp_base, head_slot_base * vp_stride_elem,
-        s_src_slots, s_dst_slots, n_keep, vp_stride_elem, kp_elem_bytes, tid, bdim);
+        s_src_slots, s_dst_slots, eff_n_keep, vp_stride_elem, kp_elem_bytes, tid, bdim);
     r4kv_compact_head_slots_dispatch(
         ks_base, head_slot_base * ks_stride_elem,
-        s_src_slots, s_dst_slots, n_keep, ks_stride_elem, ks_elem_bytes, tid, bdim);
+        s_src_slots, s_dst_slots, eff_n_keep, ks_stride_elem, ks_elem_bytes, tid, bdim);
     r4kv_compact_head_slots_dispatch(
         vs_base, head_slot_base * ks_stride_elem,
-        s_src_slots, s_dst_slots, n_keep, ks_stride_elem, ks_elem_bytes, tid, bdim);
+        s_src_slots, s_dst_slots, eff_n_keep, ks_stride_elem, ks_elem_bytes, tid, bdim);
 }
 
 }  // namespace
@@ -5407,7 +5542,8 @@ void mate_cuda_r4kv_compact_batched(
     int64_t ks_stride_elem,
     int64_t kp_elem_bytes,
     int64_t ks_elem_bytes,
-    int64_t vp_stride_elem) {
+    int64_t vp_stride_elem,
+    c10::optional<torch::Tensor> n_keep_dev) {
     TORCH_CHECK(kp_ptrs.is_cuda() && vp_ptrs.is_cuda() &&
                 ks_ptrs.is_cuda() && vs_ptrs.is_cuda() && path_idx.is_cuda(),
                 "mate_cuda_r4kv_compact_batched inputs must be CUDA tensors");
@@ -5422,14 +5558,25 @@ void mate_cuda_r4kv_compact_batched(
     TORCH_CHECK(path_idx.scalar_type() == torch::kInt32,
                 "mate_cuda_r4kv_compact_batched path_idx must be int32");
 
+    const int32_t* n_keep_dev_ptr = nullptr;
+    if (n_keep_dev.has_value() && n_keep_dev->defined() && n_keep_dev->numel() > 0) {
+        const auto& nkd = *n_keep_dev;
+        TORCH_CHECK(nkd.is_cuda() && nkd.is_contiguous() &&
+                        nkd.scalar_type() == torch::kInt32 && nkd.numel() >= 1,
+                    "mate_cuda_r4kv_compact_batched n_keep_dev must be contiguous CUDA int32[>= 1]");
+        n_keep_dev_ptr = nkd.data_ptr<int32_t>();
+    }
+
     const int64_t num_layers = kp_ptrs.numel();
     TORCH_CHECK(vp_ptrs.numel() == num_layers &&
                 ks_ptrs.numel() == num_layers &&
                 vs_ptrs.numel() == num_layers,
                 "mate_cuda_r4kv_compact_batched pointer arrays must have equal length num_layers");
     const int64_t n_keep = path_idx.numel();
-    TORCH_CHECK(n_keep >= 0 && n_keep <= 16,
-                "mate_cuda_r4kv_compact_batched requires 0 <= n_keep <= 16");
+    if (n_keep_dev_ptr == nullptr) {
+        TORCH_CHECK(n_keep >= 0 && n_keep <= 16,
+                    "mate_cuda_r4kv_compact_batched requires 0 <= n_keep <= 16");
+    }
     if (num_layers == 0 || n_kv_heads <= 0 || n_keep == 0) {
         return;
     }
@@ -5440,6 +5587,7 @@ void mate_cuda_r4kv_compact_batched(
     TORCH_CHECK(ks_elem_bytes == 2 || ks_elem_bytes == 4,
                 "mate_cuda_r4kv_compact_batched ks_elem_bytes must be 2 or 4");
 
+    const int max_keep = (n_keep > 16) ? 16 : static_cast<int>(n_keep);
     const int64_t eff_vp_stride = (vp_stride_elem >= 0) ? vp_stride_elem : kp_stride_elem;
     c10::cuda::CUDAGuard device_guard(kp_ptrs.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
@@ -5451,9 +5599,10 @@ void mate_cuda_r4kv_compact_batched(
         ks_ptrs.data_ptr<int64_t>(),
         vs_ptrs.data_ptr<int64_t>(),
         path_idx.data_ptr<int32_t>(),
+        n_keep_dev_ptr,
         static_cast<int>(num_layers),
         static_cast<int>(n_kv_heads),
-        static_cast<int>(n_keep),
+        max_keep,
         start_pos,
         max_seq_len,
         kp_stride_elem,
@@ -5469,6 +5618,7 @@ namespace {
 __global__ void __launch_bounds__(256, 4) gather_layer_taps_kernel(
     const int64_t* __restrict__ tap_ptrs_i64,
     const int32_t* __restrict__ path_idx_i32,
+    const int32_t* __restrict__ n_keep_dev,
     int32_t n_keep,
     int32_t n_taps,
     int64_t row_bytes,
@@ -5476,7 +5626,9 @@ __global__ void __launch_bounds__(256, 4) gather_layer_taps_kernel(
     uint8_t* __restrict__ out_bytes) {
     const int32_t k = static_cast<int32_t>(blockIdx.x);
     const int32_t t = static_cast<int32_t>(blockIdx.y);
-    if (k >= n_keep || t >= n_taps) return;
+    int32_t eff_n_keep = (n_keep_dev != nullptr) ? __ldg(n_keep_dev) : n_keep;
+    if (eff_n_keep > n_keep) eff_n_keep = n_keep;
+    if (eff_n_keep <= 0 || k >= eff_n_keep || t >= n_taps) return;
 
     const int32_t src_idx = __ldg(path_idx_i32 + k);
     if (src_idx < 0) return;
@@ -5528,7 +5680,8 @@ void mate_cuda_gather_layer_taps(
     int64_t n_keep,
     int64_t n_taps,
     int64_t hidden_dim,
-    torch::Tensor out_ctx_buf) {
+    torch::Tensor out_ctx_buf,
+    c10::optional<torch::Tensor> n_keep_dev) {
     TORCH_CHECK(tap_ptrs_i64.is_cuda() && path_idx_i32.is_cuda() && out_ctx_buf.is_cuda(),
                 "mate_cuda_gather_layer_taps inputs must be CUDA tensors");
     TORCH_CHECK(tap_ptrs_i64.is_contiguous() && path_idx_i32.is_contiguous() &&
@@ -5544,6 +5697,16 @@ void mate_cuda_gather_layer_taps(
                 "mate_cuda_gather_layer_taps out_ctx_buf must be bfloat16, float16, or float32");
     TORCH_CHECK(n_keep >= 0 && n_taps >= 0 && hidden_dim >= 0,
                 "mate_cuda_gather_layer_taps requires non-negative sizes");
+
+    const int32_t* n_keep_dev_ptr = nullptr;
+    if (n_keep_dev.has_value() && n_keep_dev->defined() && n_keep_dev->numel() > 0) {
+        const auto& nkd = *n_keep_dev;
+        TORCH_CHECK(nkd.is_cuda() && nkd.is_contiguous() &&
+                        nkd.scalar_type() == torch::kInt32 && nkd.numel() >= 1,
+                    "mate_cuda_gather_layer_taps n_keep_dev must be contiguous CUDA int32[>= 1]");
+        n_keep_dev_ptr = nkd.data_ptr<int32_t>();
+    }
+
     if (n_keep == 0 || n_taps == 0 || hidden_dim == 0) {
         return;
     }
@@ -5573,6 +5736,7 @@ void mate_cuda_gather_layer_taps(
     gather_layer_taps_kernel<<<grid, 256, 0, stream>>>(
         tap_ptrs_i64.data_ptr<int64_t>(),
         path_idx_i32.data_ptr<int32_t>(),
+        n_keep_dev_ptr,
         static_cast<int32_t>(n_keep),
         static_cast<int32_t>(n_taps),
         row_bytes,
@@ -6107,7 +6271,9 @@ __global__ void __launch_bounds__(32) tree_accept_kernel(
     int32_t m_tok,
     int32_t* __restrict__ out_acc_path_i32,
     int64_t* __restrict__ out_emitted_i64,
-    int64_t* __restrict__ out_meta_i64) {
+    int64_t* __restrict__ out_meta_i64,
+    int64_t* __restrict__ out_packed_i64,
+    int32_t* __restrict__ out_n_keep_i32) {
     const int lane = static_cast<int>(threadIdx.x);
     const bool in_range = (lane < m_tok);
 
@@ -6118,6 +6284,9 @@ __global__ void __launch_bounds__(32) tree_accept_kernel(
 
     if (lane == 0) {
         out_acc_path_i32[0] = 0;
+        if (out_packed_i64 != nullptr) {
+            out_packed_i64[3 + m_tok] = 0;
+        }
     }
 
     int cur_node = 0;
@@ -6132,6 +6301,9 @@ __global__ void __launch_bounds__(32) tree_accept_kernel(
 
         if (lane == 0) {
             out_emitted_i64[step] = pred_tok;
+            if (out_packed_i64 != nullptr) {
+                out_packed_i64[3 + step] = pred_tok;
+            }
         }
         last_emitted = pred_tok;
         step += 1;
@@ -6139,6 +6311,9 @@ __global__ void __launch_bounds__(32) tree_accept_kernel(
         if (matched_child >= 0) {
             if (lane == 0) {
                 out_acc_path_i32[step] = matched_child;
+                if (out_packed_i64 != nullptr) {
+                    out_packed_i64[3 + m_tok + step] = static_cast<int64_t>(matched_child);
+                }
             }
             cur_node = matched_child;
         } else {
@@ -6150,11 +6325,23 @@ __global__ void __launch_bounds__(32) tree_accept_kernel(
     if (in_range && lane >= n_keep) {
         out_acc_path_i32[lane] = -1;
         out_emitted_i64[lane] = -1;
+        if (out_packed_i64 != nullptr) {
+            out_packed_i64[3 + lane] = -1;
+            out_packed_i64[3 + m_tok + lane] = -1;
+        }
     }
     if (lane == 0) {
         out_meta_i64[0] = static_cast<int64_t>(n_keep);
         out_meta_i64[1] = static_cast<int64_t>(n_keep - 1);
         out_meta_i64[2] = last_emitted;
+        if (out_packed_i64 != nullptr) {
+            out_packed_i64[0] = static_cast<int64_t>(n_keep);
+            out_packed_i64[1] = static_cast<int64_t>(n_keep - 1);
+            out_packed_i64[2] = last_emitted;
+        }
+        if (out_n_keep_i32 != nullptr) {
+            out_n_keep_i32[0] = static_cast<int32_t>(n_keep);
+        }
     }
 }
 
@@ -6353,7 +6540,9 @@ void mate_cuda_tree_accept(
     int64_t m_tok,
     torch::Tensor out_acc_path_i32,
     torch::Tensor out_emitted_i64,
-    torch::Tensor out_meta_i64) {
+    torch::Tensor out_meta_i64,
+    c10::optional<torch::Tensor> out_packed_i64,
+    c10::optional<torch::Tensor> out_n_keep_i32) {
     TORCH_CHECK(tree_tokens.is_cuda() && tree_parent.is_cuda() && verify_argmax.is_cuda() &&
                     out_acc_path_i32.is_cuda() && out_emitted_i64.is_cuda() && out_meta_i64.is_cuda(),
                 "mate_cuda_tree_accept tensors must be CUDA tensors");
@@ -6379,6 +6568,23 @@ void mate_cuda_tree_accept(
                     verify_argmax.numel() >= m_tok,
                 "input tensors must have >= m_tok elements");
 
+    int64_t* packed_ptr = nullptr;
+    if (out_packed_i64.has_value() && out_packed_i64->defined() && out_packed_i64->numel() > 0) {
+        const auto& pk = *out_packed_i64;
+        TORCH_CHECK(pk.is_cuda() && pk.is_contiguous() &&
+                        pk.scalar_type() == torch::kInt64 && pk.numel() >= 3 + 2 * m_tok,
+                    "out_packed_i64 must be contiguous CUDA int64 with >= 3 + 2 * m_tok elements");
+        packed_ptr = pk.data_ptr<int64_t>();
+    }
+    int32_t* n_keep_ptr = nullptr;
+    if (out_n_keep_i32.has_value() && out_n_keep_i32->defined() && out_n_keep_i32->numel() > 0) {
+        const auto& nk = *out_n_keep_i32;
+        TORCH_CHECK(nk.is_cuda() && nk.is_contiguous() &&
+                        nk.scalar_type() == torch::kInt32 && nk.numel() >= 1,
+                    "out_n_keep_i32 must be contiguous CUDA int32 with >= 1 element");
+        n_keep_ptr = nk.data_ptr<int32_t>();
+    }
+
     const bool tok_is_i32 = (tree_tokens.scalar_type() == torch::kInt32);
     const bool par_is_i32 = (tree_parent.scalar_type() == torch::kInt32);
     const bool argm_is_i32 = (verify_argmax.scalar_type() == torch::kInt32);
@@ -6396,7 +6602,9 @@ void mate_cuda_tree_accept(
         static_cast<int32_t>(m_tok),
         out_acc_path_i32.data_ptr<int32_t>(),
         out_emitted_i64.data_ptr<int64_t>(),
-        out_meta_i64.data_ptr<int64_t>());
+        out_meta_i64.data_ptr<int64_t>(),
+        packed_ptr,
+        n_keep_ptr);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -6609,7 +6817,8 @@ void register_spec_gpu_ops(pybind11::module_& m) {
         pybind11::arg("ks_stride_elem"),
         pybind11::arg("kp_elem_bytes"),
         pybind11::arg("ks_elem_bytes"),
-        pybind11::arg("vp_stride_elem") = -1);
+        pybind11::arg("vp_stride_elem") = -1,
+        pybind11::arg("n_keep_dev") = c10::nullopt);
     m.def(
         "mate_cuda_gather_layer_taps",
         &mate_cuda_gather_layer_taps,
@@ -6619,7 +6828,8 @@ void register_spec_gpu_ops(pybind11::module_& m) {
         pybind11::arg("n_keep"),
         pybind11::arg("n_taps"),
         pybind11::arg("hidden_dim"),
-        pybind11::arg("out_ctx_buf"));
+        pybind11::arg("out_ctx_buf"),
+        pybind11::arg("n_keep_dev") = c10::nullopt);
     m.def(
         "mate_cuda_int4_rescore_topk",
         &mate_cuda_int4_rescore_topk,
@@ -6656,7 +6866,9 @@ void register_spec_gpu_ops(pybind11::module_& m) {
         pybind11::arg("m_tok"),
         pybind11::arg("out_acc_path_i32"),
         pybind11::arg("out_emitted_i64"),
-        pybind11::arg("out_meta_i64"));
+        pybind11::arg("out_meta_i64"),
+        pybind11::arg("out_packed_i64") = c10::nullopt,
+        pybind11::arg("out_n_keep_i32") = c10::nullopt);
     pybind11::class_<MateCppSuffixTrie>(m, "MateCppSuffixTrie")
         .def(pybind11::init<>())
         .def("reset", &MateCppSuffixTrie::reset)

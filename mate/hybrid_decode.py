@@ -2969,6 +2969,7 @@ class HybridFastDecodeRunner:
                 self._has_fused_conv_gdn_ab_dh = False
         _res_norm_params = inspect.signature(cuda_ext.residual_rmsnorm_fwht_i8).parameters
         self._res_rmsnorm_i8_has_dh = "dh_out_signs" in _res_norm_params
+        self._res_rmsnorm_i8_has_x_bias = "return_x_bias" in _res_norm_params
         self._res_rmsnorm_i8_dh_sub_kw: str | None = (
             "dh_subspace_dim"
             if "dh_subspace_dim" in _res_norm_params
@@ -2976,6 +2977,7 @@ class HybridFastDecodeRunner:
         )
         _swiglu_params = inspect.signature(cuda_ext.swiglu_packed_fwht_i8).parameters
         self._swiglu_packed_i8_has_dh = "dh_out_signs" in _swiglu_params
+        self._swiglu_packed_i8_has_x_bias = "return_x_bias" in _swiglu_params
         self._swiglu_packed_i8_dh_sub_kw: str | None = (
             "dh_subspace_dim"
             if "dh_subspace_dim" in _swiglu_params
@@ -3089,8 +3091,17 @@ class HybridFastDecodeRunner:
         self._gdn_commit_ksz_offsets: dict[int, int] = {}
         self._gdn_commit_ptr_bufs: tuple[torch.Tensor, ...] = ()
         self._gdn_commit_batched: bool = False
+        self._gdn_commit_batched_cfg: tuple[int, ...] = ()
+        self._gdn_commit_dev_graph: Any = None
+        self._gdn_commit_dev_failed: bool = False
+        self._gdn_commit_dev_keys: tuple[int, int] | None = None
+        self._r4_compact_meta_cache: dict[int, tuple[Any, Any]] = {}
         self._tree_sync_gpu: torch.Tensor | None = None
         self._tree_accept_bufs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        self._tree_accept_n_keep_i32: torch.Tensor | None = None
+        self._tree_accept_packed_gpu: torch.Tensor | None = None
+        self._tree_accept_packed_host: torch.Tensor | None = None
+        self._tree_accept_event: Any = None
         self._static_i32_scalars: dict[int, torch.Tensor] = {}
         self._custom_tap_layer_ids: tuple[int, ...] | None = None
         self._last_hidden_tap: torch.Tensor | None = None
@@ -4186,6 +4197,7 @@ class HybridFastDecodeRunner:
             self._gdn_commit_ksz_offsets = ksz_offsets
             self._gdn_commit_ptr_bufs = batched_ptr_bufs
             self._gdn_commit_batched = use_batched
+            self._gdn_commit_batched_cfg = batched_cfg
             self._gdn_commit_graph = g
             return True
         except (RuntimeError, TypeError, ValueError, AttributeError):
@@ -4195,6 +4207,350 @@ class HybridFastDecodeRunner:
                 self._gdn_ckpt_conv_states[idx].copy_(c_bak)
             self._gdn_commit_failed = True
             return False
+
+    def _ensure_gdn_commit_dev_graph(
+        self, acc_path_buf: torch.Tensor, n_keep_buf: torch.Tensor
+    ) -> bool:
+        keys = (int(acc_path_buf.data_ptr()), int(n_keep_buf.data_ptr()))
+        if self._gdn_commit_dev_graph is not None and self._gdn_commit_dev_keys == keys:
+            return True
+        if (
+            self._gdn_commit_dev_failed
+            or acc_path_buf.dtype != torch.int32
+            or acc_path_buf.numel() < 16
+            or n_keep_buf.dtype != torch.int32
+            or n_keep_buf.numel() < 1
+            or not self._ensure_gdn_commit_graph()
+            or not self._gdn_commit_batched
+            or not self._gdn_commit_ptr_bufs
+            or not self._gdn_commit_batched_cfg
+        ):
+            return False
+        from .cuda_ext import _ops_gdn as _ops_gdn_mod
+
+        if not _ops_gdn_mod.has_gdn_treewy_commit_batched_n_keep_dev():
+            return False
+
+        gdn_specs = [sp for sp in self._specs if isinstance(sp, _GDNLayerSpec)]
+        if not gdn_specs:
+            return False
+
+        (
+            qkv_ptrs,
+            a_ptrs,
+            b_ptrs,
+            alog_ptrs,
+            dt_ptrs,
+            state_ptrs,
+            conv_ckpt_ptrs,
+            tape_raw_ptrs,
+        ) = self._gdn_commit_ptr_bufs
+        (
+            nk0,
+            nv0,
+            qkv_dim0,
+            ksz0,
+            smode,
+            qkv_code,
+            a_code,
+            b_code,
+            alog_code,
+            dt_code,
+            conv_code,
+        ) = self._gdn_commit_batched_cfg
+
+        # Preserve live tree_accept outputs in acc_path_buf / n_keep_buf across graph capture.
+        saved_acc = acc_path_buf[:16].clone()
+        saved_nk = n_keep_buf[:1].clone()
+        saved_rec = {sp.layer_idx: self._gdn_rec_states[sp.layer_idx].clone() for sp in gdn_specs}
+        saved_conv = {sp.layer_idx: self._gdn_ckpt_conv_states[sp.layer_idx].clone() for sp in gdn_specs}
+
+        acc_path_buf[:16].fill_(-1)
+        acc_path_buf[0] = 0
+        n_keep_buf[0] = 1
+        path_view = acc_path_buf[:16].view(1, 16)
+        nk_view = n_keep_buf[:1]
+
+        def _body_dev() -> None:
+            _ops_gdn_mod.gdn_treewy_commit_batched(
+                qkv_ptrs,
+                a_ptrs,
+                b_ptrs,
+                alog_ptrs,
+                dt_ptrs,
+                state_ptrs,
+                None,
+                path_view,
+                conv_ckpt_ptrs,
+                tape_raw_ptrs,
+                None,
+                16,
+                nk0,
+                nv0,
+                qkv_dim0,
+                ksz0,
+                smode,
+                qkv_code,
+                a_code,
+                b_code,
+                alog_code,
+                dt_code,
+                0,
+                conv_code,
+                0.0,
+                0,
+                n_keep_dev=nk_view,
+            )
+
+        try:
+            s = torch.cuda.Stream(device=self.device)
+            s.wait_stream(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(s):
+                for _ in range(2):
+                    with torch.no_grad():
+                        _body_dev()
+            torch.cuda.current_stream(self.device).wait_stream(s)
+
+            g_dev = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_dev):
+                with torch.no_grad():
+                    _body_dev()
+
+            for idx, r_bak in saved_rec.items():
+                self._gdn_rec_states[idx].copy_(r_bak)
+            for idx, c_bak in saved_conv.items():
+                self._gdn_ckpt_conv_states[idx].copy_(c_bak)
+            acc_path_buf[:16].copy_(saved_acc)
+            n_keep_buf[:1].copy_(saved_nk)
+
+            self._gdn_commit_dev_graph = g_dev
+            self._gdn_commit_dev_keys = keys
+            return True
+        except (RuntimeError, TypeError, ValueError, AttributeError):
+            for idx, r_bak in saved_rec.items():
+                self._gdn_rec_states[idx].copy_(r_bak)
+            for idx, c_bak in saved_conv.items():
+                self._gdn_ckpt_conv_states[idx].copy_(c_bak)
+            acc_path_buf[:16].copy_(saved_acc)
+            n_keep_buf[:1].copy_(saved_nk)
+            self._gdn_commit_dev_failed = True
+            return False
+
+    def _get_r4_compact_meta(self, cache: Any) -> tuple[Any, ...] | None:
+        if (
+            cache is None
+            or getattr(cache, "device", None) != self.device
+            or not hasattr(cache, "k_packed")
+            or not hasattr(cache, "v_packed")
+            or not hasattr(cache, "k_scales")
+            or not hasattr(cache, "v_scales")
+        ):
+            return None
+        num_layers = int(getattr(cache, "num_layers", 0))
+        n_kv_heads = int(getattr(cache, "n_kv_heads", 0))
+        max_seq = int(getattr(cache, "max_seq_len", 0))
+        if (
+            num_layers <= 0
+            or n_kv_heads <= 0
+            or max_seq <= 0
+            or len(cache.k_packed) != num_layers
+            or len(cache.v_packed) != num_layers
+            or len(cache.k_scales) != num_layers
+            or len(cache.v_scales) != num_layers
+        ):
+            return None
+
+        key = (
+            tuple(t.data_ptr() for t in cache.k_packed),
+            tuple(t.data_ptr() for t in cache.v_packed),
+            tuple(t.data_ptr() for t in cache.k_scales),
+            tuple(t.data_ptr() for t in cache.v_scales),
+        )
+        cid = id(cache)
+        cached = self._r4_compact_meta_cache.get(cid)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+
+        kp0 = cache.k_packed[0]
+        vp0 = cache.v_packed[0]
+        ks0 = cache.k_scales[0]
+        vs0 = cache.v_scales[0]
+        kp_eb = int(kp0.element_size())
+        vp_eb = int(vp0.element_size())
+        ks_eb = int(ks0.element_size())
+        vs_eb = int(vs0.element_size())
+        if (
+            kp0.ndim != 4
+            or vp0.ndim != 4
+            or ks0.ndim != 4
+            or vs0.ndim != 4
+            or kp_eb != vp_eb
+            or kp_eb not in (1, 2, 4)
+            or ks_eb != vs_eb
+            or ks_eb not in (2, 4)
+            or int(ks0.shape[3]) != int(vs0.shape[3])
+        ):
+            return None
+        kp_stride = int(kp0.shape[3])
+        vp_stride = int(vp0.shape[3])
+        ks_stride = int(ks0.shape[3])
+        exp_kp = (1, n_kv_heads, max_seq, kp_stride)
+        exp_vp = (1, n_kv_heads, max_seq, vp_stride)
+        exp_ks = (1, n_kv_heads, max_seq, ks_stride)
+        for idx in range(num_layers):
+            kp = cache.k_packed[idx]
+            vp = cache.v_packed[idx]
+            ks = cache.k_scales[idx]
+            vs = cache.v_scales[idx]
+            if (
+                kp.device != self.device
+                or vp.device != self.device
+                or ks.device != self.device
+                or vs.device != self.device
+                or not (
+                    kp.is_contiguous()
+                    and vp.is_contiguous()
+                    and ks.is_contiguous()
+                    and vs.is_contiguous()
+                )
+                or tuple(kp.shape) != exp_kp
+                or tuple(vp.shape) != exp_vp
+                or tuple(ks.shape) != exp_ks
+                or tuple(vs.shape) != exp_ks
+                or int(kp.element_size()) != kp_eb
+                or int(vp.element_size()) != kp_eb
+                or int(ks.element_size()) != ks_eb
+                or int(vs.element_size()) != ks_eb
+            ):
+                return None
+
+        meta = (
+            torch.tensor(key[0], dtype=torch.int64, device=self.device),
+            torch.tensor(key[1], dtype=torch.int64, device=self.device),
+            torch.tensor(key[2], dtype=torch.int64, device=self.device),
+            torch.tensor(key[3], dtype=torch.int64, device=self.device),
+            kp_stride,
+            vp_stride,
+            ks_stride,
+            kp_eb,
+            ks_eb,
+            max_seq,
+            n_kv_heads,
+        )
+        self._r4_compact_meta_cache[cid] = (key, meta)
+        return meta
+
+    def _try_enqueue_compact_kv_path_dev(
+        self,
+        start_pos: int,
+        acc_path_buf: torch.Tensor,
+        n_keep_buf: torch.Tensor,
+        m_tok: int,
+    ) -> bool:
+        """Enqueue GPU-direct R4KV compaction + GDN commit before host sync."""
+        s0 = int(start_pos)
+        m = int(m_tok)
+        if (
+            self.device.type != "cuda"
+            or m <= 0
+            or m > 16
+            or self._het_k_bufs
+            or self._het_v_bufs
+            or self._dyn_conv4_k_rings
+            or self._dyn_conv4_v_rings
+        ):
+            return False
+
+        from .cuda_ext import _ops_spec as _ops_spec_mod
+
+        r4_metas: list[tuple[Any, ...]] = []
+        caches_to_check: list[Any] = []
+        if self._uniform_kv is not None:
+            caches_to_check.append(self._uniform_kv)
+        caches_to_check.extend(self._het_r4_caches)
+        if caches_to_check:
+            if not _ops_spec_mod.has_r4kv_compact_batched_n_keep_dev():
+                return False
+            for c in caches_to_check:
+                meta = self._get_r4_compact_meta(c)
+                if meta is None:
+                    return False
+                r4_metas.append(meta)
+
+        has_gdn = bool(self._gdn_rec_states)
+        if has_gdn:
+            if (
+                s0 != self._gdn_ckpt_seq_len
+                or self._gdn_ckpt_dirty_from_m1
+                or not self._ensure_gdn_commit_dev_graph(acc_path_buf, n_keep_buf)
+            ):
+                return False
+
+        path_slice = acc_path_buf[:m]
+        nk_slice = n_keep_buf[:1]
+        for (
+            kp_ptrs,
+            vp_ptrs,
+            ks_ptrs,
+            vs_ptrs,
+            kp_stride,
+            vp_stride,
+            ks_stride,
+            kp_eb,
+            ks_eb,
+            max_seq,
+            n_kv_heads,
+        ) in r4_metas:
+            _ops_spec_mod.r4kv_compact_batched(
+                kp_ptrs,
+                vp_ptrs,
+                ks_ptrs,
+                vs_ptrs,
+                path_slice,
+                s0,
+                max_seq,
+                n_kv_heads,
+                kp_stride,
+                ks_stride,
+                kp_eb,
+                ks_eb,
+                vp_stride,
+                n_keep_dev=nk_slice,
+            )
+        if has_gdn:
+            assert self._gdn_commit_dev_graph is not None
+            self._gdn_commit_dev_graph.replay()
+        return True
+
+    def _finish_compact_kv_path_dev(self, start_pos: int, acc_idx: Sequence[int]) -> None:
+        """Update host-side KV/GDN metadata after a GPU-direct compact+commit finishes."""
+        s0 = int(start_pos)
+        p_list = [int(i) for i in acc_idx]
+        n_keep = len(p_list)
+        target = s0 + n_keep
+        if self._engram_token_history:
+            if n_keep > 0 and p_list != list(range(n_keep)):
+                base_hist = self._engram_token_history[:s0]
+                tail_src = self._engram_token_history[s0:]
+                kept_tail = [tail_src[i] for i in p_list if 0 <= i < len(tail_src)]
+                self._engram_token_history = base_hist + kept_tail
+            del self._engram_token_history[target:]
+        if self._gdn_rec_states:
+            self._gdn_ckpt_seq_len = target
+            self._gdn_tape_len = 0
+            if self._verify_graph_uses_corrx0():
+                self._gdn_conv_dirty_from_ckpt = True
+            else:
+                self._restore_gdn_conv_from_ckpt(0)
+        self._seq_len = target
+        if self._uniform_kv is not None:
+            self._uniform_kv.crop(target)
+        for c in self._het_r4_caches:
+            c.crop(min(target, c.max_seq_len))
+        if self._sparse_r4_kv is not None:
+            self._sparse_r4_kv.crop(target)
+        if self._mla_fp4_kv is not None:
+            self._mla_fp4_kv.crop(target)
 
     def _commit_gdn_path_fast(self, start_pos: int, p_list: list[int]) -> bool:
         n_keep = len(p_list)
@@ -5899,9 +6255,24 @@ class HybridFastDecodeRunner:
                 kwargs["normed_out"] = normed_out
             if self._res_rmsnorm_i8_dh_sub_kw is not None:
                 kwargs[self._res_rmsnorm_i8_dh_sub_kw] = dh_info[1]
+            if self._res_rmsnorm_i8_has_x_bias:
+                kwargs["return_x_bias"] = True
             return cuda_ext.residual_rmsnorm_fwht_i8(x, residual, weight, signs_in, **kwargs)
         if dh_info is not None:
             x = _finish_dh_tensor(x, dh_info[0], dh_info[1])
+        if self._res_rmsnorm_i8_has_x_bias:
+            return cuda_ext.residual_rmsnorm_fwht_i8(
+                x,
+                residual,
+                weight,
+                signs_in,
+                eps=eps,
+                padded_in=padded_in,
+                subspace_dim=subspace_dim,
+                weight_offset=weight_offset,
+                normed_out=normed_out,
+                return_x_bias=True,
+            )
         return cuda_ext.residual_rmsnorm_fwht_i8(
             x,
             residual,
@@ -5931,9 +6302,19 @@ class HybridFastDecodeRunner:
             }
             if self._swiglu_packed_i8_dh_sub_kw is not None:
                 kwargs[self._swiglu_packed_i8_dh_sub_kw] = dh_info[1]
+            if self._swiglu_packed_i8_has_x_bias:
+                kwargs["return_x_bias"] = True
             return cuda_ext.swiglu_packed_fwht_i8(gate_up, signs_in, **kwargs)
         if dh_info is not None:
             gate_up = _finish_dh_tensor(gate_up, dh_info[0], dh_info[1])
+        if self._swiglu_packed_i8_has_x_bias:
+            return cuda_ext.swiglu_packed_fwht_i8(
+                gate_up,
+                signs_in,
+                padded_in=padded_in,
+                subspace_dim=subspace_dim,
+                return_x_bias=True,
+            )
         return cuda_ext.swiglu_packed_fwht_i8(
             gate_up,
             signs_in,
@@ -6841,7 +7222,7 @@ class HybridFastDecodeRunner:
                             pending_mlp_dh = None
                         else:
                             x_i8, x_sc, x_bias, _ = _unpack_residual_rmsnorm_fwht_i8_result(
-                                cuda_ext.residual_rmsnorm_fwht_i8(
+                                self._call_residual_rmsnorm_fwht_i8_dh(
                                     hidden,
                                     None,
                                     nw,
@@ -6959,7 +7340,7 @@ class HybridFastDecodeRunner:
                         pending_mlp_dh = None
                     else:
                         x_i8, x_sc, x_bias, _ = _unpack_residual_rmsnorm_fwht_i8_result(
-                            cuda_ext.residual_rmsnorm_fwht_i8(
+                            self._call_residual_rmsnorm_fwht_i8_dh(
                                 hidden,
                                 None,
                                 nw,
@@ -7688,7 +8069,7 @@ class HybridFastDecodeRunner:
                                 pending_mlp_dh = None
                             else:
                                 x_i8, x_sc, x_bias, _ = _unpack_residual_rmsnorm_fwht_i8_result(
-                                    cuda_ext.residual_rmsnorm_fwht_i8(
+                                    self._call_residual_rmsnorm_fwht_i8_dh(
                                         hidden,
                                         None,
                                         nw,
@@ -8399,7 +8780,7 @@ class HybridFastDecodeRunner:
             ):
                 nw, n_eps, n_off = spec.in_norm_params
                 qkv_i8, qkv_sc, qkv_x_bias, _ = _unpack_residual_rmsnorm_fwht_i8_result(
-                    cuda_ext.residual_rmsnorm_fwht_i8(
+                    self._call_residual_rmsnorm_fwht_i8_dh(
                         hidden,
                         None,
                         nw,
@@ -9538,7 +9919,7 @@ class HybridFastDecodeRunner:
                         h_norm = torch.empty_like(hidden)
                         if pending_mlp_out is not None:
                             x_i8, x_sc, x_bias, hidden_new = _unpack_residual_rmsnorm_fwht_i8_result(
-                                cuda_ext.residual_rmsnorm_fwht_i8(
+                                self._call_residual_rmsnorm_fwht_i8_dh(
                                     pending_mlp_out,
                                     hidden,
                                     nw,
@@ -9555,7 +9936,7 @@ class HybridFastDecodeRunner:
                             pending_mlp_out = None
                         else:
                             x_i8, x_sc, x_bias, _ = _unpack_residual_rmsnorm_fwht_i8_result(
-                                cuda_ext.residual_rmsnorm_fwht_i8(
+                                self._call_residual_rmsnorm_fwht_i8_dh(
                                     hidden,
                                     None,
                                     nw,
@@ -9586,7 +9967,7 @@ class HybridFastDecodeRunner:
                         h_norm = torch.empty_like(hidden)
                         if pending_mlp_out is not None:
                             x_i8, x_sc, x_bias, hidden_new = _unpack_residual_rmsnorm_fwht_i8_result(
-                                cuda_ext.residual_rmsnorm_fwht_i8(
+                                self._call_residual_rmsnorm_fwht_i8_dh(
                                     pending_mlp_out,
                                     hidden,
                                     nw,
@@ -9603,7 +9984,7 @@ class HybridFastDecodeRunner:
                             pending_mlp_out = None
                         else:
                             x_i8, x_sc, x_bias, _ = _unpack_residual_rmsnorm_fwht_i8_result(
-                                cuda_ext.residual_rmsnorm_fwht_i8(
+                                self._call_residual_rmsnorm_fwht_i8_dh(
                                     hidden,
                                     None,
                                     nw,
@@ -9881,7 +10262,7 @@ class HybridFastDecodeRunner:
                 lm_lin = self._lm_head
                 normed_out = torch.empty_like(hidden) if capture_hidden else None
                 lm_i8, lm_sc, lm_x_bias, pre_norm_res = _unpack_residual_rmsnorm_fwht_i8_result(
-                    cuda_ext.residual_rmsnorm_fwht_i8(
+                    self._call_residual_rmsnorm_fwht_i8_dh(
                         pending_mlp_out if pending_mlp_out is not None else hidden,
                         hidden if pending_mlp_out is not None else None,
                         nw,
@@ -10770,7 +11151,7 @@ class HybridFastDecodeRunner:
                         pending_mlp_dh = None
                     else:
                         x_i8, x_sc, x_bias, _ = _unpack_residual_rmsnorm_fwht_i8_result(
-                            cuda_ext.residual_rmsnorm_fwht_i8(
+                            self._call_residual_rmsnorm_fwht_i8_dh(
                                 hidden,
                                 None,
                                 nw,
@@ -10819,7 +11200,7 @@ class HybridFastDecodeRunner:
                         pending_mlp_dh = None
                     else:
                         x_i8, x_sc, x_bias, _ = _unpack_residual_rmsnorm_fwht_i8_result(
-                            cuda_ext.residual_rmsnorm_fwht_i8(
+                            self._call_residual_rmsnorm_fwht_i8_dh(
                                 hidden,
                                 None,
                                 nw,
@@ -11145,7 +11526,7 @@ class HybridFastDecodeRunner:
                         pending_mlp_dh = None
                     else:
                         qkv_i8, qkv_sc, qkv_x_bias, _ = _unpack_residual_rmsnorm_fwht_i8_result(
-                            cuda_ext.residual_rmsnorm_fwht_i8(
+                            self._call_residual_rmsnorm_fwht_i8_dh(
                                 hidden,
                                 None,
                                 nw,
@@ -11631,6 +12012,10 @@ class HybridFastDecodeRunner:
                 q4 = getattr(dr, attr_n, None)
                 if q4 is None:
                     continue
+                if getattr(q4, "d2t", None) is not None or int(getattr(q4, "out_features", 0)) != target_v:
+                    full_cand = getattr(q4, "full_q4", None)
+                    if full_cand is not None:
+                        q4 = full_cand
                 qw = getattr(q4, "qweight", None)
                 if (
                     qw is not None
@@ -11645,12 +12030,17 @@ class HybridFastDecodeRunner:
                 break
         if q4_found is None and self._two_level_q4_head is not None:
             q4 = self._two_level_q4_head
+            if getattr(q4, "d2t", None) is not None or int(getattr(q4, "out_features", 0)) != target_v:
+                full_cand = getattr(q4, "full_q4", None)
+                if full_cand is not None:
+                    q4 = full_cand
             qw = getattr(q4, "qweight", None)
             if (
                 qw is not None
                 and qw.device == self.device
                 and int(getattr(q4, "out_features", 0)) == target_v
                 and int(getattr(q4, "in_features", 0)) == target_k
+                and getattr(q4, "d2t", None) is None
             ):
                 q4_found = q4
         if q4_found is None:
@@ -11846,8 +12236,13 @@ class HybridFastDecodeRunner:
         two_level_scratch: dict[str, Any] | None = None
         if two_level_info is not None:
             q4_head, valid_v = two_level_info
-            if os.environ.get("MATE_TWO_LEVEL_USE_SCREENED", "0").strip() != "1":
-                q4_head = getattr(q4_head, "full_q4", q4_head)
+            target_v_lm = int(self._lm_head.weight.shape[0]) if isinstance(self._lm_head, nn.Linear) else 0
+            if (
+                getattr(q4_head, "d2t", None) is not None
+                or (target_v_lm > 0 and int(getattr(q4_head, "out_features", 0)) != target_v_lm)
+                or os.environ.get("MATE_TWO_LEVEL_USE_SCREENED", "0").strip() != "1"
+            ):
+                q4_head = getattr(q4_head, "full_q4", None) or q4_head
             from .speculative import get_int4_scratch_workspace
             from .cuda_ext._ops_spec import INT4_EPI_TOPK16
 
@@ -12660,6 +13055,8 @@ class HybridFastDecodeRunner:
                         and (gpu_tree_prop is not None or routed_prop.tree is None)
                     ):
                         gpu_acc_path_i32: torch.Tensor | None = None
+                        did_gpu_direct_compact = False
+                        did_gpu_direct_taps = False
                         if gpu_tree_prop is not None:
                             tok_g, _, _, par_g = gpu_tree_prop
                             m_t = int(tok_g.shape[0])
@@ -12686,6 +13083,41 @@ class HybridFastDecodeRunner:
                                     )
                                     self._tree_accept_bufs = ta_bufs
                                 acc_p_g, emit_g, meta_g = ta_bufs
+                                n_keep_g_i32 = self._tree_accept_n_keep_i32
+                                if n_keep_g_i32 is None or n_keep_g_i32.device != self.device:
+                                    n_keep_g_i32 = torch.empty(
+                                        (1,), dtype=torch.int32, device=self.device
+                                    )
+                                    self._tree_accept_n_keep_i32 = n_keep_g_i32
+                                need_sync_n = 3 + 2 * m_t
+                                packed_g = self._tree_accept_packed_gpu
+                                if (
+                                    packed_g is None
+                                    or packed_g.device != self.device
+                                    or packed_g.numel() < need_sync_n
+                                ):
+                                    packed_g = torch.empty(
+                                        (max(67, need_sync_n),),
+                                        dtype=torch.long,
+                                        device=self.device,
+                                    )
+                                    self._tree_accept_packed_gpu = packed_g
+                                host_packed_pinned = self._tree_accept_packed_host
+                                if (
+                                    host_packed_pinned is None
+                                    or host_packed_pinned.numel() < need_sync_n
+                                ):
+                                    host_packed_pinned = torch.empty(
+                                        (max(67, need_sync_n),),
+                                        dtype=torch.long,
+                                        pin_memory=True,
+                                    )
+                                    self._tree_accept_packed_host = host_packed_pinned
+                                ev_accept = self._tree_accept_event
+                                if ev_accept is None:
+                                    ev_accept = torch.cuda.Event()
+                                    self._tree_accept_event = ev_accept
+
                                 _ops_spec_mod.tree_accept(
                                     tok_g,
                                     par_g,
@@ -12694,22 +13126,37 @@ class HybridFastDecodeRunner:
                                     out_acc_path_i32=acc_p_g[:m_t],
                                     out_emitted_i64=emit_g[:m_t],
                                     out_meta_i64=meta_g,
+                                    out_packed_i64=packed_g[:need_sync_n],
+                                    out_n_keep_i32=n_keep_g_i32,
                                 )
-                                sync_buf = self._tree_sync_gpu
-                                need_sync_n = 3 + 2 * m_t
+                                host_packed_pinned[:need_sync_n].copy_(
+                                    packed_g[:need_sync_n], non_blocking=True
+                                )
+                                ev_accept.record()
+
+                                # Overlap GPU-direct KV/GDN commit and DFlash tap gather with D2H wait.
+                                did_gpu_direct_compact = self._try_enqueue_compact_kv_path_dev(
+                                    start_p, acc_p_g, n_keep_g_i32, m_t
+                                )
                                 if (
-                                    sync_buf is None
-                                    or sync_buf.device != self.device
-                                    or sync_buf.numel() < need_sync_n
+                                    capture_step_tap
+                                    and direct_dflash_drafter is not None
+                                    and m_t <= int(getattr(direct_dflash_drafter, "block_size", 0))
                                 ):
-                                    sync_buf = torch.empty(
-                                        (max(67, need_sync_n),), dtype=torch.long, device=self.device
-                                    )
-                                    self._tree_sync_gpu = sync_buf
-                                sync_buf[:3].copy_(meta_g)
-                                sync_buf[3 : 3 + m_t].copy_(emit_g[:m_t])
-                                sync_buf[3 + m_t : 3 + 2 * m_t].copy_(acc_p_g[:m_t])
-                                flat_vals = sync_buf[:need_sync_n].tolist()
+                                    _pre_taps = getattr(self, "_last_layer_taps", None)
+                                    if _pre_taps is not None:
+                                        did_gpu_direct_taps = bool(
+                                            direct_dflash_drafter.observe_direct_from_taps(
+                                                _pre_taps,
+                                                acc_p_g[:m_t],
+                                                m_t,
+                                                n_keep_dev=n_keep_g_i32,
+                                                defer_ctx_len_update=True,
+                                            )
+                                        )
+
+                                ev_accept.synchronize()
+                                flat_vals = host_packed_pinned[:need_sync_n].tolist()
                                 n_keep_g = int(flat_vals[0])
                                 n_acc = int(flat_vals[1])
                                 next_tok = int(flat_vals[2])
@@ -12784,7 +13231,10 @@ class HybridFastDecodeRunner:
                             acc_idx,
                             target_kv_len_before=start_p,
                         )
-                        self.compact_kv_path(start_p, acc_idx)
+                        if did_gpu_direct_compact:
+                            self._finish_compact_kv_path_dev(start_p, acc_idx)
+                        else:
+                            self.compact_kv_path(start_p, acc_idx)
                         hit_eos = False
                         for tok in emitted:
                             if _is_eos(tok, eos_id):
@@ -12815,7 +13265,11 @@ class HybridFastDecodeRunner:
                                 else:
                                     kept_h = None
                                 used_direct_taps = False
-                                if (
+                                if did_gpu_direct_taps:
+                                    assert direct_dflash_drafter is not None
+                                    direct_dflash_drafter.commit_direct_ctx_len(n_keep)
+                                    used_direct_taps = True
+                                elif (
                                     direct_dflash_drafter is not None
                                     and layer_taps is not None
                                     and n_keep <= int(getattr(direct_dflash_drafter, "block_size", 0))

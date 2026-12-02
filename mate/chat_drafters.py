@@ -135,6 +135,334 @@ def _resolve_draft_head_screen_k(vocab_size: int) -> int:
     return max(16, min(256, req, int(vocab_size)))
 
 
+def _resolve_draft_core_vocab_size(vocab_size: int) -> int:
+    """Resolve core-vocab row count for draft INT4 lm_head pruning from MATE_DRAFT_CORE_VOCAB.
+
+    Defaults to 98304 when vocab_size > 110000 and 0 (disabled) otherwise.
+    Set MATE_DRAFT_CORE_VOCAB=0 to disable pruning completely.
+    """
+    v = int(vocab_size)
+    if v <= 0:
+        return 0
+    raw = os.environ.get("MATE_DRAFT_CORE_VOCAB")
+    if raw is None or raw.strip() == "":
+        return 98304 if v > 110000 else 0
+    norm = raw.strip()
+    if norm in ("0", "false", "False", "off", "OFF", "none", "None"):
+        return 0
+    try:
+        req = int(norm)
+    except ValueError:
+        return 98304 if v > 110000 else 0
+    if req <= 0 or req >= v:
+        return 0
+    return req
+
+
+def _collect_special_token_ids(
+    target_runner: Any = None,
+    config: Any = None,
+    tokenizer: Any = None,
+) -> tuple[int, ...]:
+    """Collect valid special/EOS/BOS/PAD/mask token IDs from tokenizer and model configs."""
+    ids: set[int] = set()
+
+    def _add_val(val: Any) -> None:
+        if val is None or isinstance(val, bool):
+            return
+        if isinstance(val, int):
+            if val >= 0:
+                ids.add(int(val))
+            return
+        if isinstance(val, (list, tuple, set)):
+            for item in val:
+                if isinstance(item, int) and not isinstance(item, bool) and item >= 0:
+                    ids.add(int(item))
+
+    sources: list[Any] = []
+    if tokenizer is not None:
+        sources.append(tokenizer)
+    if target_runner is not None:
+        tok = getattr(target_runner, "tokenizer", None)
+        if tok is not None:
+            sources.append(tok)
+        model = getattr(target_runner, "model", None)
+        if model is not None:
+            m_cfg = getattr(model, "config", None)
+            if m_cfg is not None:
+                sources.append(m_cfg)
+                t_cfg = getattr(m_cfg, "text_config", None)
+                if t_cfg is not None and t_cfg is not m_cfg:
+                    sources.append(t_cfg)
+            g_cfg = getattr(model, "generation_config", None)
+            if g_cfg is not None:
+                sources.append(g_cfg)
+    if config is not None:
+        sources.append(config)
+
+    for src in sources:
+        for attr in ("eos_token_id", "bos_token_id", "pad_token_id", "mask_token_id", "all_special_ids"):
+            _add_val(getattr(src, attr, None))
+
+    return tuple(sorted(ids))
+
+
+def _install_int4_core_vocab_support() -> None:
+    """Attach d2t remapping and lossless core-vocab row pruning onto Int4MtpLinear."""
+    if getattr(Int4MtpLinear, "_mate_core_vocab_installed", False):
+        return
+
+    orig_init = Int4MtpLinear.__init__
+    orig_forward_argmax = Int4MtpLinear.forward_argmax
+    orig_to = Int4MtpLinear.to
+
+    def _init_with_d2t(
+        self: Int4MtpLinear,
+        qweight: torch.Tensor,
+        qscale: torch.Tensor,
+        in_features: int,
+        out_features: int,
+        bias: torch.Tensor | None = None,
+        *,
+        group_size: int | None = None,
+        out_dtype: torch.dtype | None = None,
+        d2t: torch.Tensor | None = None,
+    ) -> None:
+        orig_init(
+            self,
+            qweight,
+            qscale,
+            in_features,
+            out_features,
+            bias,
+            group_size=group_size,
+            out_dtype=out_dtype,
+        )
+        d2t_buf = None if d2t is None else d2t.detach().to(device=self.qweight.device, dtype=torch.int64).contiguous()
+        self.register_buffer("d2t", d2t_buf)
+
+    def _forward_argmax_with_d2t(
+        self: Int4MtpLinear,
+        x: torch.Tensor,
+        *,
+        valid_vocab_size: int | None = None,
+        softcap: float | None = None,
+        d2t: torch.Tensor | None = None,
+        out_tok: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        eff_d2t = d2t if d2t is not None else getattr(self, "d2t", None)
+        return orig_forward_argmax(
+            self,
+            x,
+            valid_vocab_size=valid_vocab_size,
+            softcap=softcap,
+            d2t=eff_d2t,
+            out_tok=out_tok,
+        )
+
+    def _forward_topk_with_d2t(
+        self: Int4MtpLinear,
+        x: torch.Tensor,
+        k: int = 16,
+        *,
+        valid_vocab_size: int | None = None,
+        softcap: float | None = None,
+        d2t: torch.Tensor | None = None,
+        out_vals: torch.Tensor | None = None,
+        out_idx: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        eff_d2t = d2t if d2t is not None else getattr(self, "d2t", None)
+        x_2d = x.reshape(-1, self.in_features)
+        m = int(x_2d.shape[0])
+        tk = int(k)
+        cap = float(softcap) if (softcap is not None and softcap > 0.0) else 0.0
+        eff_v = int(valid_vocab_size) if (valid_vocab_size is not None and valid_vocab_size > 0) else 0
+
+        if (
+            x_2d.is_cuda
+            and self.qweight.is_cuda
+            and m <= 16
+            and 1 <= tk <= 16
+            and has_dflash_int4_ops()
+        ):
+            ws = get_int4_scratch_workspace(x_2d.device)
+            x_q8, x_sc, x_s8, c_vals, c_idx = ws.get_buffers(
+                m, self.k_pad, self.group_size, self.out_features, INT4_EPI_TOPK16
+            )
+            tv = (
+                out_vals
+                if out_vals is not None
+                else torch.empty((m, tk), dtype=torch.float32, device=x_2d.device)
+            )
+            ti = (
+                out_idx
+                if out_idx is not None
+                else torch.empty((m, tk), dtype=torch.int64, device=x_2d.device)
+            )
+            int4_gemm(
+                x_2d,
+                self.qweight,
+                self.qscale,
+                self.group_size,
+                bias=self.bias,
+                softcap=cap,
+                epilogue_mode=INT4_EPI_TOPK16,
+                valid_vocab_size=eff_v,
+                top_k=tk,
+                x_q8_u32=x_q8,
+                x_scale=x_sc,
+                x_sum8=x_s8,
+                cta_vals=c_vals,
+                cta_idx=c_idx,
+                out_vals=tv,
+                out_idx=ti,
+                d2t=eff_d2t,
+            )
+            return tv, ti
+
+        logits = self.forward(x_2d, softcap=softcap).to(torch.float32)
+        lim = eff_v if (0 < eff_v < self.out_features) else self.out_features
+        k_avail = min(tk, lim)
+        vals, idx = torch.topk(logits[:, :lim], k_avail, dim=-1, largest=True, sorted=True)
+        idx = idx.to(dtype=torch.int64)
+        if eff_d2t is not None and eff_d2t.numel() >= self.out_features:
+            idx = idx + eff_d2t.to(device=idx.device, dtype=torch.int64)[idx]
+        if k_avail < tk:
+            vals = torch.cat(
+                (vals, torch.full((m, tk - k_avail), float("-inf"), dtype=torch.float32, device=x_2d.device)),
+                dim=-1,
+            )
+            idx = torch.cat(
+                (idx, torch.zeros((m, tk - k_avail), dtype=torch.int64, device=x_2d.device)),
+                dim=-1,
+            )
+        if out_vals is not None:
+            out_vals.view(-1)[: m * tk].view(m, tk).copy_(vals)
+            vals = out_vals
+        if out_idx is not None:
+            out_idx.view(-1)[: m * tk].view(m, tk).copy_(idx.to(dtype=out_idx.dtype))
+            idx = out_idx
+        return vals, idx
+
+    @torch.no_grad()
+    def _prune_core_vocab(
+        self: Int4MtpLinear,
+        core_vocab_size: int,
+        extra_token_ids: Sequence[int] = (),
+        *,
+        max_vocab_size: int | None = None,
+    ) -> Int4MtpLinear:
+        """Create a row-pruned Int4MtpLinear keeping V_core prefix + extra_token_ids.
+
+        Preserves ``pruned.full_q4 = self`` so target verification can always unwrap
+        to the exact full vocabulary. Uses a zero-copy slice when ``keep_ids == arange(V_core)``.
+        """
+        eff_full_v = (
+            min(int(self.out_features), int(max_vocab_size))
+            if (max_vocab_size is not None and int(max_vocab_size) > 0)
+            else int(self.out_features)
+        )
+        v_core = int(core_vocab_size)
+        if v_core <= 0 or v_core >= eff_full_v:
+            return self
+
+        extras_sorted = sorted(
+            {int(tid) for tid in extra_token_ids if 0 <= int(tid) < eff_full_v}
+        )
+        if len(extras_sorted) >= v_core:
+            keep_list = extras_sorted[:v_core]
+            is_identity = keep_list == list(range(v_core))
+        else:
+            prefix_len = v_core
+            while True:
+                hi_ids = [tid for tid in extras_sorted if tid >= prefix_len]
+                new_prefix_len = v_core - len(hi_ids)
+                if new_prefix_len == prefix_len:
+                    break
+                prefix_len = new_prefix_len
+            keep_list = list(range(prefix_len)) + hi_ids
+            is_identity = len(hi_ids) == 0
+
+        dev = self.qweight.device
+        if is_identity:
+            qw_pruned = self.qweight[:v_core]
+            qs_pruned = self.qscale[:v_core]
+            b_pruned = None if self.bias is None else self.bias[:v_core]
+            d2t_t: torch.Tensor | None = None
+        else:
+            keep_t = torch.tensor(keep_list, dtype=torch.int64, device=dev)
+            qw_pruned = self.qweight.index_select(0, keep_t).contiguous()
+            qs_pruned = self.qscale.index_select(0, keep_t).contiguous()
+            b_pruned = (
+                None
+                if self.bias is None
+                else self.bias.index_select(0, keep_t.to(device=self.bias.device)).contiguous()
+            )
+            d2t_t = (keep_t - torch.arange(v_core, dtype=torch.int64, device=dev)).contiguous()
+
+        pruned = Int4MtpLinear(
+            qweight=qw_pruned,
+            qscale=qs_pruned,
+            in_features=self.in_features,
+            out_features=v_core,
+            bias=b_pruned,
+            group_size=self.group_size,
+            out_dtype=self.dtype,
+            d2t=d2t_t,  # type: ignore[call-arg]
+        )
+        pruned.full_q4 = self  # type: ignore[attr-defined]
+        return pruned
+
+    @classmethod
+    @torch.no_grad()
+    def _from_weight_core_vocab(
+        cls: type[Int4MtpLinear],
+        weight: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        *,
+        group_size: int = 128,
+        core_vocab_size: int = 0,
+        extra_token_ids: Sequence[int] = (),
+        max_vocab_size: int | None = None,
+    ) -> Int4MtpLinear:
+        full_q4 = cls.from_weight(weight, bias, group_size=group_size)
+        if int(core_vocab_size) > 0:
+            return full_q4.prune_core_vocab(  # type: ignore[attr-defined]
+                int(core_vocab_size),
+                extra_token_ids=extra_token_ids,
+                max_vocab_size=max_vocab_size,
+            )
+        return full_q4
+
+    def _to_with_d2t_and_full(self: Int4MtpLinear, *args: Any, **kwargs: Any) -> Int4MtpLinear:
+        moved = orig_to(self, *args, **kwargs)
+        target_dev = moved.qweight.device
+        cur_d2t = getattr(moved, "d2t", None)
+        if isinstance(cur_d2t, torch.Tensor) and cur_d2t.device != target_dev:
+            new_d2t = cur_d2t.to(device=target_dev)
+            if "d2t" in moved._buffers:
+                moved._buffers["d2t"] = new_d2t
+            else:
+                moved.d2t = new_d2t  # type: ignore[attr-defined]
+        full_q4 = getattr(moved, "full_q4", None)
+        if isinstance(full_q4, nn.Module) and full_q4 is not moved:
+            fq_w = getattr(full_q4, "qweight", None)
+            if isinstance(fq_w, torch.Tensor) and fq_w.device != target_dev:
+                full_q4.to(device=target_dev)
+        return moved
+
+    Int4MtpLinear.__init__ = _init_with_d2t  # type: ignore[method-assign]
+    Int4MtpLinear.forward_argmax = _forward_argmax_with_d2t  # type: ignore[method-assign]
+    Int4MtpLinear.forward_topk = _forward_topk_with_d2t  # type: ignore[method-assign]
+    Int4MtpLinear.prune_core_vocab = _prune_core_vocab  # type: ignore[attr-defined]
+    Int4MtpLinear.from_weight_core_vocab = _from_weight_core_vocab  # type: ignore[attr-defined]
+    Int4MtpLinear.to = _to_with_d2t_and_full  # type: ignore[method-assign]
+    Int4MtpLinear._mate_core_vocab_installed = True  # type: ignore[attr-defined]
+
+
+_install_int4_core_vocab_support()
+
+
 @torch.no_grad()
 def _compute_chunked_svd_basis(
     *,
@@ -1920,6 +2248,7 @@ class HFDFlashDrafter(nn.Module):
         dtype: torch.dtype | None = None,
         final_logit_softcapping: float | None = None,
         valid_vocab_size: int | None = None,
+        special_token_ids: Sequence[int] = (),
     ) -> None:
         super().__init__()
         self.config = config
@@ -1929,6 +2258,9 @@ class HFDFlashDrafter(nn.Module):
         self._kv_capacity = self.max_seq_len + self.block_size
         self._final_logit_softcapping = final_logit_softcapping
         self.valid_vocab_size = valid_vocab_size if valid_vocab_size is not None else config.vocab_size
+        self._special_token_ids: tuple[int, ...] = tuple(
+            sorted({int(t) for t in special_token_ids if int(t) >= 0})
+        )
 
         # Store shared target modules and optional INT4 draft head outside _modules so state_dict stays unchanged.
         object.__setattr__(self, "_shared_embed_tokens", embed_tokens)
@@ -2092,15 +2424,28 @@ class HFDFlashDrafter(nn.Module):
         if isinstance(lm_head, Int4MtpLinear):
             q4 = lm_head if lm_head.qweight.device == self._device else lm_head.to(device=self._device)
             svd_rank = _resolve_draft_head_svd_rank(q4.out_features, q4.in_features)
-            head: Int4MtpLinear | ScreenedInt4DraftHead = (
-                ScreenedInt4DraftHead.from_int4_linear(
+            if svd_rank > 0:
+                head: Int4MtpLinear | ScreenedInt4DraftHead = ScreenedInt4DraftHead.from_int4_linear(
                     q4,
                     svd_rank=svd_rank,
                     screen_k=_resolve_draft_head_screen_k(q4.out_features),
                 )
-                if svd_rank > 0
-                else q4
-            )
+            else:
+                eff_v = (
+                    int(self.valid_vocab_size)
+                    if (self.valid_vocab_size is not None and 0 < int(self.valid_vocab_size) <= q4.out_features)
+                    else int(q4.out_features)
+                )
+                core_v = _resolve_draft_core_vocab_size(eff_v)
+                head = (
+                    q4.prune_core_vocab(  # type: ignore[attr-defined]
+                        core_v,
+                        extra_token_ids=self._special_token_ids,
+                        max_vocab_size=eff_v,
+                    )
+                    if core_v > 0
+                    else q4
+                )
             object.__setattr__(self, "_draft_int4_lm_head", head)
             self._invalidate_propose_graph()
             return head
@@ -2119,7 +2464,22 @@ class HFDFlashDrafter(nn.Module):
                 screen_k=_resolve_draft_head_screen_k(int(w_dev.shape[0])),
             )
         else:
-            head = Int4MtpLinear.from_weight(w_dev, b_dev, group_size=group_size)
+            full_q4 = Int4MtpLinear.from_weight(w_dev, b_dev, group_size=group_size)
+            eff_v = (
+                int(self.valid_vocab_size)
+                if (self.valid_vocab_size is not None and 0 < int(self.valid_vocab_size) <= full_q4.out_features)
+                else int(full_q4.out_features)
+            )
+            core_v = _resolve_draft_core_vocab_size(eff_v)
+            head = (
+                full_q4.prune_core_vocab(  # type: ignore[attr-defined]
+                    core_v,
+                    extra_token_ids=self._special_token_ids,
+                    max_vocab_size=eff_v,
+                )
+                if core_v > 0
+                else full_q4
+            )
         object.__setattr__(self, "_draft_int4_lm_head", head)
         self._invalidate_propose_graph()
         return head
@@ -2613,12 +2973,19 @@ class HFDFlashDrafter(nn.Module):
             self._flush_direct_ctx_to_pending()
             self._pending_target_hidden.append(cat)
 
+    def commit_direct_ctx_len(self, n_keep: int) -> None:
+        """Advance _direct_ctx_len after a deferred GPU-direct observe_direct_from_taps call."""
+        self._direct_ctx_len += max(0, int(n_keep))
+
     @torch.no_grad()
     def observe_direct_from_taps(
         self,
         layer_taps: Sequence[torch.Tensor],
         path_idx_dev: torch.Tensor,
         n_keep: int,
+        *,
+        n_keep_dev: torch.Tensor | None = None,
+        defer_ctx_len_update: bool = False,
     ) -> bool:
         """Gather target layer taps directly into _cg_raw_ctx_buf in a single launch."""
         k = int(n_keep)
@@ -2680,8 +3047,12 @@ class HFDFlashDrafter(nn.Module):
             k,
             dst_buf,
             tap_ptrs_i64=tap_ptrs_i64,
+            n_keep_dev=n_keep_dev,
         )
-        self._direct_ctx_len += k
+        if n_keep_dev is None:
+            self._direct_ctx_len += k
+        elif not defer_ctx_len_update:
+            self._direct_ctx_len += max(0, min(k, int(n_keep_dev.view(-1)[0].item())))
         return True
 
     def ingest_target_features(self, target_features: Any) -> None:
@@ -3206,6 +3577,7 @@ class HFDFlashDrafter(nn.Module):
         )
         init_dev = torch.device("cpu") if use_auto_int4 else eff_dev
 
+        special_ids = _collect_special_token_ids(target_runner, cfg)
         drafter = cls(
             cfg,
             embed_tokens=embed,
@@ -3215,6 +3587,7 @@ class HFDFlashDrafter(nn.Module):
             dtype=eff_dtype,
             final_logit_softcapping=softcap,
             valid_vocab_size=cfg.vocab_size,
+            special_token_ids=special_ids,
         )
         drafter.load_state_dict(cleaned, strict=False)
         del cleaned, raw_sd

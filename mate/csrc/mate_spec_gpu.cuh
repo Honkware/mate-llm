@@ -245,7 +245,8 @@ void mate_cuda_r4kv_compact_batched(
     int64_t ks_stride_elem,
     int64_t kp_elem_bytes,
     int64_t ks_elem_bytes,
-    int64_t vp_stride_elem = -1);
+    int64_t vp_stride_elem = -1,
+    c10::optional<torch::Tensor> n_keep_dev = c10::nullopt);
 
 // Single-launch zero-allocation gather + concat of target layer taps into out_ctx_buf.
 // Reads src = tap_ptrs_i64[t][0, path_idx_i32[k], :] and writes
@@ -257,7 +258,8 @@ void mate_cuda_gather_layer_taps(
     int64_t n_keep,
     int64_t n_taps,
     int64_t hidden_dim,
-    torch::Tensor out_ctx_buf);
+    torch::Tensor out_ctx_buf,
+    c10::optional<torch::Tensor> n_keep_dev = c10::nullopt);
 
 // Exact full-K INT4 candidate rescore + sorted Top-K (top_k <= 16) over C <= 256 candidates.
 // CUDA-Graph safe with pre-allocated scratch_scores [M, >= C] and scratch_ids [M, >= C].
@@ -289,6 +291,8 @@ void mate_cuda_rmsnorm(
 //   out_acc_path_i32 [>= m_tok]: accepted node indices [0, c1, c2, ...], -1 padded.
 //   out_emitted_i64  [>= m_tok]: emitted tokens including bonus/correction token, -1 padded.
 //   out_meta_i64     [>= 3]:     [n_keep, n_acc (n_keep - 1), next_root_tok].
+//   out_packed_i64   [>= 3 + 2 * m_tok] (optional): packed [meta, emitted, acc_path].
+//   out_n_keep_i32   [>= 1] (optional): scalar int32 n_keep for GPU-side consumers.
 void mate_cuda_tree_accept(
     torch::Tensor tree_tokens,
     torch::Tensor tree_parent,
@@ -296,7 +300,9 @@ void mate_cuda_tree_accept(
     int64_t m_tok,
     torch::Tensor out_acc_path_i32,
     torch::Tensor out_emitted_i64,
-    torch::Tensor out_meta_i64);
+    torch::Tensor out_meta_i64,
+    c10::optional<torch::Tensor> out_packed_i64 = c10::nullopt,
+    c10::optional<torch::Tensor> out_n_keep_i32 = c10::nullopt);
 
 void register_spec_gpu_ops(pybind11::module_& m);
 
