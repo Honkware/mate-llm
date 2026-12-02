@@ -182,7 +182,31 @@ static inline bool nvfp4_use_pdl(int dev_idx) {
     return nvfp4_device_cc_major(dev_idx) >= 12;
 }
 
+static inline int nvfp4_device_cc_minor(int dev_idx) {
+    static std::mutex cc_min_mu;
+    static std::unordered_map<int, int> cc_minor_cache;
+    {
+        std::lock_guard<std::mutex> lock(cc_min_mu);
+        auto it = cc_minor_cache.find(dev_idx);
+        if (it != cc_minor_cache.end()) {
+            return it->second;
+        }
+    }
+    int minor = 0;
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev_idx);
+    {
+        std::lock_guard<std::mutex> lock(cc_min_mu);
+        cc_minor_cache[dev_idx] = minor;
+    }
+    return minor;
+}
+
 static inline bool nvfp4_use_sm120a_mma(int dev_idx) {
+#if !defined(MATE_ARCH_SM120A) && !defined(__CUDA_ARCH_FEAT_SM120_ALL) && \
+    !defined(__CUDA_ARCH_FEAT_SM121_ALL) && !defined(__CUDA_ARCH_FAMILY_SPECIFIC__)
+    (void)dev_idx;
+    return false;
+#else
     static const int env_override = []() -> int {
         const char* env = std::getenv("MATE_NVFP4_MOE_SM120A_MMA");
         if (env == nullptr || env[0] == '\0') {
@@ -193,7 +217,8 @@ static inline bool nvfp4_use_sm120a_mma(int dev_idx) {
     if (env_override == 0) {
         return false;
     }
-    return nvfp4_device_cc_major(dev_idx) >= 12;
+    return nvfp4_device_cc_major(dev_idx) == 12 && nvfp4_device_cc_minor(dev_idx) == 0;
+#endif
 }
 
 __device__ __forceinline__ void nvfp4_pdl_wait_dependents() {
@@ -549,7 +574,7 @@ __device__ __forceinline__ void cp_async_wait_group() {
     defined(CUDART_VERSION) && (CUDART_VERSION >= 12080) && \
     (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL) || \
      defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_SPECIFIC__) || \
-     defined(__CUDA_ARCH_FAMILY_SPECIFIC__) || defined(MATE_ARCH_SM120A))
+     defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
 #define MATE_NVFP4_HAS_PTX_E2M1 1
 #else
 #define MATE_NVFP4_HAS_PTX_E2M1 0
@@ -568,8 +593,7 @@ __device__ __forceinline__ void cp_async_wait_group() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && \
     defined(CUDART_VERSION) && (CUDART_VERSION >= 12080) && \
     (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL) || \
-     defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__) || \
-     defined(MATE_ARCH_SM120A))
+     defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
 #define MATE_NVFP4_HAS_SM120A_MMA 1
 #else
 #define MATE_NVFP4_HAS_SM120A_MMA 0

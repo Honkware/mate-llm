@@ -17,6 +17,7 @@ from .stream_parser import (
     ToolCallDelta,
     ToolCallEnd,
     ToolCallStart,
+    detect_prompt_thinking_state,
 )
 
 
@@ -60,6 +61,7 @@ class TranslatedAnthropicRequest:
     stream: bool = False
     enable_thinking: bool | None = None
     thinking_budget_tokens: int | None = None
+    reasoning_effort: str | None = None
     tenant_id: str = ""
     adapter_id: str = ""
     session_id: str | None = None
@@ -307,6 +309,25 @@ def translate_anthropic_request(
     stream = bool(body.get("stream", False))
     enable_thinking, thinking_budget_tokens = _parse_thinking_config(body.get("thinking"))
 
+    reasoning_effort: str | None = None
+    raw_output_cfg = body.get("output_config")
+    if isinstance(raw_output_cfg, dict) and raw_output_cfg.get("effort") is not None:
+        eff_val = str(raw_output_cfg["effort"]).strip().lower()
+        if eff_val in ("off", "disabled", "none"):
+            reasoning_effort = "none"
+            if enable_thinking is None:
+                enable_thinking = False
+        elif eff_val == "max":
+            reasoning_effort = "xhigh"
+            if enable_thinking is None:
+                enable_thinking = True
+        elif eff_val in ("minimal", "low", "medium", "high", "xhigh"):
+            reasoning_effort = eff_val
+            if enable_thinking is None:
+                enable_thinking = True
+    if enable_thinking is False and reasoning_effort is None:
+        reasoning_effort = "none"
+
     system_text = _parse_system_field(body.get("system"))
 
     raw_tools = body.get("tools")
@@ -350,6 +371,7 @@ def translate_anthropic_request(
         stream=stream,
         enable_thinking=enable_thinking,
         thinking_budget_tokens=thinking_budget_tokens,
+        reasoning_effort=reasoning_effort,
         tenant_id=tenant_id,
         adapter_id=adapter_id,
         session_id=session_id,
@@ -481,6 +503,8 @@ def _render_prompt(engine: Any, req: TranslatedAnthropicRequest) -> str:
         kwargs: dict[str, Any] = {}
         if req.enable_thinking is not None and (has_var_kw or "enable_thinking" in params):
             kwargs["enable_thinking"] = req.enable_thinking
+        if req.reasoning_effort is not None and (has_var_kw or "reasoning_effort" in params):
+            kwargs["reasoning_effort"] = req.reasoning_effort
         if kwargs:
             return fmt(req.messages, **kwargs)
     except (ValueError, TypeError):
@@ -718,11 +742,13 @@ def handle_anthropic_messages(
         session_id=req.session_id,
     )
 
+    start_in_thinking, initial_think_tag = detect_prompt_thinking_state(prompt)
     parser = StreamParser(
         parse_thinking=(req.enable_thinking is not False),
         parse_tool_calls=True,
         parse_fenced_tool_calls=True,
-        start_in_thinking=prompt.rstrip().endswith("<think>"),
+        start_in_thinking=start_in_thinking,
+        initial_think_tag=initial_think_tag,
         call_id_factory=_make_anthropic_call_id,
     )
     events = parser.feed(str(res.get("text", "")))
@@ -781,11 +807,13 @@ def stream_anthropic_messages(
         cache_creation_input_tokens=cache_creation_input_tokens,
     )
 
+    start_in_thinking, initial_think_tag = detect_prompt_thinking_state(prompt)
     parser = StreamParser(
         parse_thinking=(req.enable_thinking is not False),
         parse_tool_calls=True,
         parse_fenced_tool_calls=True,
-        start_in_thinking=prompt.rstrip().endswith("<think>"),
+        start_in_thinking=start_in_thinking,
+        initial_think_tag=initial_think_tag,
         call_id_factory=_make_anthropic_call_id,
     )
     budget_enforcer = ThinkingBudgetEnforcer(req.thinking_budget_tokens)

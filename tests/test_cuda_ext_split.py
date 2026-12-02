@@ -229,3 +229,85 @@ def test_prebuilt_core_asset_name_and_downloader(tmp_path, monkeypatch) -> None:
     assert mod is sentinel
     assert (out_dir / _build._CORE_EXT_FILENAME).is_file()
     assert (out_dir / "mate_cuda_meta.json").is_file()
+
+
+def test_multiarch_gencodes_and_bundled_wheel_support(tmp_path, monkeypatch) -> None:
+    import hashlib
+    import sys
+    import types
+    from zipfile import ZipFile
+
+    # 1) Multi-arch TORCH_CUDA_ARCH_LIST with 12.0+PTX must emit ALL arches explicitly
+    #    (so PyTorch cpp_extension never drops sm_80/86/89/90 when compute_120a is added).
+    monkeypatch.setattr(_build.torch.version, "cuda", "12.8")
+    monkeypatch.setenv("TORCH_CUDA_ARCH_LIST", "8.0;8.6;8.9;9.0;12.0+PTX")
+    flags = _build._extra_cuda_cflags()
+    assert "arch=compute_80,code=sm_80" in flags
+    assert "arch=compute_86,code=sm_86" in flags
+    assert "arch=compute_89,code=sm_89" in flags
+    assert "arch=compute_90,code=sm_90" in flags
+    assert "arch=compute_120,code=sm_120" in flags
+    assert "arch=compute_120,code=compute_120" in flags
+    assert "arch=compute_120a,code=sm_120a" in flags
+    assert "-DMATE_ARCH_SM120A=1" in flags
+
+    # CUDA 12.6 must NOT emit sm_120a even if 12.0 is omitted
+    monkeypatch.setattr(_build.torch.version, "cuda", "12.6")
+    monkeypatch.setenv("TORCH_CUDA_ARCH_LIST", "8.0;8.6;8.9;9.0+PTX")
+    flags_126 = _build._extra_cuda_cflags()
+    assert "arch=compute_90,code=compute_90" in flags_126
+    assert "-DMATE_ARCH_SM120A=1" not in flags_126
+
+    # 2) PEP 440 +local wheel version suffix is stripped for release tag & asset names
+    monkeypatch.setattr(_build.torch.version, "cuda", "12.8")
+    monkeypatch.setattr(_build.torch, "__version__", "2.8.1+cu128")
+    asset = _build._prebuilt_core_asset_name(version="0.2.0+cu128.torch2.8")
+    assert asset is not None
+    assert asset.startswith("mate_cuda_ext_core-0.2.0-cp")
+    assert "+cu128" not in asset
+    assert "torch2.8-cu128" in asset
+
+    frontier_asset = _build._prebuilt_frontier_asset_name(version="0.2.0+cu128.torch2.8")
+    assert frontier_asset is not None
+    assert frontier_asset.startswith("mate_cuda_ext_frontier-0.2.0-cp")
+
+    # 3) Bundled AOT wheel modules are detected by _has_prebuilt_so() without nvcc
+    monkeypatch.delenv("MATE_CUDA_FORCE_REBUILD", raising=False)
+    monkeypatch.setattr(_build, "_has_bundled_module", lambda name: name == "mate.cuda_ext.mate_cuda_ext_core")
+    assert _build._has_prebuilt_so() is True
+
+    # 4) is_available() without nvcc succeeds when prebuilt HEAD probe returns True
+    monkeypatch.setattr(_build, "_has_prebuilt_so", lambda: False)
+    monkeypatch.setattr(_build, "_find_nvcc", lambda: None)
+    monkeypatch.setattr(_build, "_EXT_MOD", None)
+    monkeypatch.setattr(_build, "_EXT_BUILD_FAILED", False)
+    monkeypatch.setattr(_build, "_IS_AVAILABLE_CACHE", None)
+    monkeypatch.setattr(_build.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(_build, "_probe_prebuilt_core_available", lambda: True)
+    assert _build.is_available() is True
+
+    monkeypatch.setattr(_build, "_IS_AVAILABLE_CACHE", None)
+    monkeypatch.setattr(_build, "_probe_prebuilt_core_available", lambda: False)
+    assert _build.is_available() is False
+
+    # 5) extract_prebuilt_from_wheel extracts core + frontier + matching sha256 from a wheel zip
+    sys.path.insert(0, str(_build._PKG_DIR.parent / "scripts"))
+    import extract_prebuilt_from_wheel as extractor
+
+    whl = tmp_path / "mate_llm-0.2.0+cu128.torch2.8-cp312-cp312-win_amd64.whl"
+    core_bytes = b"CORE" * 2048
+    frontier_bytes = b"FRNT" * 2048
+    with ZipFile(whl, "w") as zf:
+        zf.writestr("mate/cuda_ext/mate_cuda_ext_core.cp312-win_amd64.pyd", core_bytes)
+        zf.writestr("mate/cuda_ext/mate_cuda_ext_frontier.cp312-win_amd64.pyd", frontier_bytes)
+
+    out_dir = tmp_path / "prebuilt"
+    written = extractor.extract_from_wheel(whl, out_dir, version="0.2.0")
+    assert len(written) == 4
+    core_out = out_dir / asset
+    assert core_out.read_bytes() == core_bytes
+    assert (out_dir / f"{asset}.sha256").read_text(encoding="utf-8").startswith(
+        hashlib.sha256(core_bytes).hexdigest()
+    )
+    assert (out_dir / frontier_asset).read_bytes() == frontier_bytes
+    assert types.SimpleNamespace(ok=True).ok is True

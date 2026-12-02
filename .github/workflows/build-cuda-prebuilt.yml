@@ -1,4 +1,4 @@
-name: Build Prebuilt CUDA Core Kernels
+name: Build Precompiled CUDA Wheels & Binaries
 
 on:
   release:
@@ -6,48 +6,132 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to attach prebuilt binaries to (e.g. v0.2.0)"
+        description: "GitHub Release tag to attach wheels and prebuilt binaries to (e.g. v0.2.0)"
         required: true
         type: string
+      target:
+        description: "Matrix subset to build"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - linux
+          - windows
+          - smoke
 
 permissions:
   contents: write
 
 jobs:
-  build-core:
-    name: ${{ matrix.os }} / py${{ matrix.python }} / cu${{ matrix.cuda_tag }}
+  define-matrix:
+    name: Define build matrix
+    runs-on: ubuntu-22.04
+    outputs:
+      matrix: ${{ steps.set_matrix.outputs.matrix }}
+    steps:
+      - id: set_matrix
+        shell: python
+        run: |
+          import json
+          import os
+
+          target = "${{ github.event.inputs.target || 'all' }}"
+          combos = []
+
+          # CUDA 12.8 multi-arch wheels (Ampere, Ada, Hopper, Blackwell sm_120a + PTX)
+          cu128_specs = [
+              ("3.11", "2.8"),
+              ("3.12", "2.7"),
+              ("3.12", "2.8"),
+              ("3.12", "2.9"),
+              ("3.13", "2.8"),
+              ("3.13", "2.9"),
+          ]
+          for runner_os in ("ubuntu-22.04", "windows-2022"):
+              for pyver, torch_mm in cu128_specs:
+                  combos.append(
+                      {
+                          "os": runner_os,
+                          "python": pyver,
+                          "torch_mm": torch_mm,
+                          "cuda_version": "12.8.1",
+                          "cuda_tag": "128",
+                          "torch_index": "https://download.pytorch.org/whl/cu128",
+                          "arch_list": "8.0;8.6;8.9;9.0;12.0+PTX",
+                      }
+                  )
+
+          # CUDA 12.6 multi-arch wheels (PyTorch 2.6 / 2.7 users on CUDA 12.6)
+          cu126_specs = [
+              ("3.11", "2.6"),
+              ("3.12", "2.6"),
+              ("3.12", "2.7"),
+          ]
+          for runner_os in ("ubuntu-22.04", "windows-2022"):
+              for pyver, torch_mm in cu126_specs:
+                  combos.append(
+                      {
+                          "os": runner_os,
+                          "python": pyver,
+                          "torch_mm": torch_mm,
+                          "cuda_version": "12.6.3",
+                          "cuda_tag": "126",
+                          "torch_index": "https://download.pytorch.org/whl/cu126",
+                          "arch_list": "8.0;8.6;8.9;9.0+PTX",
+                      }
+                  )
+
+          if target == "linux":
+              combos = [c for c in combos if c["os"] == "ubuntu-22.04"]
+          elif target == "windows":
+              combos = [c for c in combos if c["os"] == "windows-2022"]
+          elif target == "smoke":
+              combos = [
+                  {
+                      "os": "ubuntu-22.04",
+                      "python": "3.12",
+                      "torch_mm": "2.8",
+                      "cuda_version": "12.8.1",
+                      "cuda_tag": "128",
+                      "torch_index": "https://download.pytorch.org/whl/cu128",
+                      "arch_list": "8.0;8.6;8.9;9.0;12.0+PTX",
+                  },
+                  {
+                      "os": "windows-2022",
+                      "python": "3.12",
+                      "torch_mm": "2.8",
+                      "cuda_version": "12.8.1",
+                      "cuda_tag": "128",
+                      "torch_index": "https://download.pytorch.org/whl/cu128",
+                      "arch_list": "8.0;8.6;8.9;9.0;12.0+PTX",
+                  },
+              ]
+
+          print(f"Building {len(combos)} wheel matrix jobs:")
+          for c in combos:
+              print(f"  {c['os']} py{c['python']} torch{c['torch_mm']} cu{c['cuda_tag']}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write("matrix=" + json.dumps({"include": combos}) + "\n")
+
+  build-wheels:
+    name: ${{ matrix.os }} / py${{ matrix.python }} / torch${{ matrix.torch_mm }} / cu${{ matrix.cuda_tag }}
+    needs: define-matrix
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            python: "3.11"
-            cuda_version: "12.8.0"
-            cuda_tag: "128"
-            torch_index: "https://download.pytorch.org/whl/cu128"
-          - os: ubuntu-24.04
-            python: "3.12"
-            cuda_version: "12.8.0"
-            cuda_tag: "128"
-            torch_index: "https://download.pytorch.org/whl/cu128"
-          - os: windows-2022
-            python: "3.11"
-            cuda_version: "12.8.0"
-            cuda_tag: "128"
-            torch_index: "https://download.pytorch.org/whl/cu128"
-          - os: windows-2022
-            python: "3.12"
-            cuda_version: "12.8.0"
-            cuda_tag: "128"
-            torch_index: "https://download.pytorch.org/whl/cu128"
-          - os: windows-2022
-            python: "3.12"
-            cuda_version: "12.6.3"
-            cuda_tag: "126"
-            torch_index: "https://download.pytorch.org/whl/cu126"
+      matrix: ${{ fromJSON(needs.define-matrix.outputs.matrix) }}
 
     steps:
+      - name: Free disk space (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -57,10 +141,11 @@ jobs:
           python-version: ${{ matrix.python }}
 
       - name: Install CUDA Toolkit ${{ matrix.cuda_version }}
-        uses: Jimver/cuda-toolkit@v0.2.21
+        uses: Jimver/cuda-toolkit@v0.2.35
         with:
           cuda: ${{ matrix.cuda_version }}
-          sub-packages: '["nvcc", "cudart", "cublas_dev", "curand_dev"]'
+          method: network
+          sub-packages: '["nvcc", "cudart", "cublas_dev", "cusparse_dev", "cusolver_dev", "curand_dev"]'
 
       - name: Set up MSVC (Windows)
         if: runner.os == 'Windows'
@@ -68,25 +153,119 @@ jobs:
         with:
           arch: amd64
 
-      - name: Install PyTorch & build dependencies
+      - name: Install pinned PyTorch & build toolchain
         shell: bash
         run: |
-          python -m pip install --upgrade pip ninja setuptools wheel
-          python -m pip install --index-url ${{ matrix.torch_index }} torch
-          python -m pip install --no-deps -e .
+          python -m pip install --upgrade pip ninja setuptools wheel packaging
+          python -m pip install --index-url ${{ matrix.torch_index }} "torch==${{ matrix.torch_mm }}.*"
+          python -c "import torch; print('Installed torch:', torch.__version__, 'CUDA:', torch.version.cuda)"
 
-      - name: Build prebuilt mate_cuda_ext_core
+      - name: Pin wheel torch ABI metadata
+        shell: bash
+        run: |
+          python - <<'PY'
+          import re
+          from pathlib import Path
+          import torch
+
+          base_torch = str(torch.__version__).split("+")[0]
+          parts = base_torch.split(".")
+          torch_mm = f"{parts[0]}.{parts[1]}"
+          p = Path("pyproject.toml")
+          text = p.read_text(encoding="utf-8")
+          patched, n = re.subn(
+              r'"torch>=2\.6"',
+              f'"torch=={torch_mm}.*"',
+              text,
+              count=1,
+          )
+          if n != 1:
+              raise SystemExit(f"Expected 1 torch>=2.6 dependency in pyproject.toml, patched {n}")
+          p.write_text(patched, encoding="utf-8")
+          print(f"Pinned pyproject.toml torch dependency to torch=={torch_mm}.*")
+          PY
+
+      - name: Build ExLlama-style precompiled wheel (core + frontier)
         shell: bash
         env:
-          MAX_JOBS: "4"
+          MATE_BUILD_CUDA_EXT: "1"
+          MATE_WHEEL_LOCAL_VERSION: "+cu${{ matrix.cuda_tag }}.torch${{ matrix.torch_mm }}"
+          TORCH_CUDA_ARCH_LIST: "${{ matrix.arch_list }}"
+          MAX_JOBS: "2"
           MATE_NVCC_THREADS: "2"
+          DISTUTILS_USE_SDK: "1"
         run: |
-          python scripts/build_prebuilt_core.py --out-dir dist/prebuilt
+          mkdir -p dist/wheels dist/prebuilt
+          python -m pip wheel --no-build-isolation --no-deps --verbose . -w dist/wheels
+          ls -lh dist/wheels
 
-      - name: Upload to GitHub Release
+      - name: Extract standalone prebuilt binaries + SHA-256
+        shell: bash
+        run: |
+          python scripts/extract_prebuilt_from_wheel.py --wheel-dir dist/wheels --out-dir dist/prebuilt
+          ls -lh dist/prebuilt
+
+      - name: Smoke-test precompiled wheel import (no JIT)
+        shell: bash
+        run: |
+          python -m pip install --force-reinstall --no-deps dist/wheels/*.whl
+          python - <<'PY'
+          import os, sys, tempfile
+          os.environ["MATE_CUDA_NO_PREBUILT"] = "1"
+          os.chdir(tempfile.gettempdir())
+          import torch
+          import mate.cuda_ext._build as _build
+          import mate.cuda_ext.mate_cuda_ext_core as core_ext
+          import mate.cuda_ext.mate_cuda_ext_frontier as frontier_ext
+
+          assert _build._has_bundled_module("mate.cuda_ext.mate_cuda_ext_core")
+          assert _build._has_bundled_module("mate.cuda_ext.mate_cuda_ext_frontier")
+          assert hasattr(core_ext, "mate_cuda_signed_fwht")
+          assert hasattr(frontier_ext, "mate_cuda_moe_route_topk")
+          print("Wheel smoke-test PASSED:", core_ext.__file__, frontier_ext.__file__)
+          PY
+
+      - name: Upload job artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.os }}-py${{ matrix.python }}-torch${{ matrix.torch_mm }}-cu${{ matrix.cuda_tag }}
+          path: |
+            dist/wheels/*.whl
+            dist/prebuilt/*
+          retention-days: 7
+
+  publish-release:
+    name: Publish wheels & prebuilt binaries to GitHub Release
+    needs: build-wheels
+    if: always() && (github.event_name == 'release' || github.event.inputs.tag != '')
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download all built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          pattern: dist-*
+          merge-multiple: true
+
+      - name: Upload assets to GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.event.inputs.tag || github.event.release.tag_name }}
         run: |
-          gh release upload "$RELEASE_TAG" dist/prebuilt/* --clobber
+          shopt -s nullglob
+          FILES=(release-assets/wheels/*.whl release-assets/prebuilt/*)
+          if [ ${#FILES[@]} -eq 0 ]; then
+            echo "ERROR: No wheel or prebuilt artifacts were produced." >&2
+            exit 1
+          fi
+          echo "Uploading ${#FILES[@]} files to release ${RELEASE_TAG}:"
+          ls -lh "${FILES[@]}"
+          for attempt in 1 2 3; do
+            if gh release upload "$RELEASE_TAG" "${FILES[@]}" --clobber; then
+              exit 0
+            fi
+            echo "Upload attempt $attempt failed; retrying in 10s..."
+            sleep 10
+          done
+          exit 1

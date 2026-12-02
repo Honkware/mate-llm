@@ -749,7 +749,7 @@ private:
             return;
         }
 
-        if (c.path == "/v1/models") {
+        if (c.path == "/v1/models" || c.path == "/compatible-mode/v1/models") {
             if (c.method != "GET") {
                 send_immediate(c, http_json_response(405, "Method Not Allowed", "{\"error\":\"method not allowed\"}", "Allow: GET, OPTIONS\r\n"));
                 return;
@@ -758,13 +758,15 @@ private:
             std::ostringstream oss;
             oss << "{\"object\":\"list\",\"data\":[{\"id\":\"" << json::escape(backend_.model_name())
                 << "\",\"object\":\"model\",\"created\":" << now_s
-                << ",\"owned_by\":\"mate\"}]}";
+                << ",\"owned_by\":\"mate\",\"api_styles\":[\"openai\",\"qwen\",\"dashscope\",\"anthropic\"]}]}";
             send_immediate(c, http_json_response(200, "OK", oss.str()));
             return;
         }
 
         if (c.path == "/v1/chat/completions" ||
+            c.path == "/compatible-mode/v1/chat/completions" ||
             c.path == "/v1/completions" ||
+            c.path == "/compatible-mode/v1/completions" ||
             c.path == "/v1/messages") {
             if (c.method != "POST") {
                 send_immediate(c, http_json_response(405, "Method Not Allowed", "{\"error\":\"method not allowed\"}", "Allow: POST, OPTIONS\r\n"));
@@ -775,9 +777,9 @@ private:
                 send_immediate(c, http_json_response(400, "Bad Request", "{\"error\":\"invalid JSON body\"}"));
                 return;
             }
-            if (c.path == "/v1/chat/completions") {
+            if (c.path == "/v1/chat/completions" || c.path == "/compatible-mode/v1/chat/completions") {
                 handle_chat_completions(c, root);
-            } else if (c.path == "/v1/completions") {
+            } else if (c.path == "/v1/completions" || c.path == "/compatible-mode/v1/completions") {
                 handle_completions(c, root);
             } else {
                 handle_anthropic_messages(c, root);

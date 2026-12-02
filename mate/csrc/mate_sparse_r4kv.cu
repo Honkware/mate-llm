@@ -219,7 +219,7 @@ __device__ __forceinline__ __half2 sparse_ldg_half2(const __half2* __restrict__ 
 #define MATE_SPARSE_SM120A_FMA_EXP2 MATE_USE_FMA_EXP2
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && \
     (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL) || \
-     defined(__CUDA_ARCH_FAMILY_SPECIFIC__) || defined(MATE_ARCH_SM120A))
+     defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
 #define MATE_SPARSE_SM120A_FMA_EXP2 1
 #else
 #define MATE_SPARSE_SM120A_FMA_EXP2 0

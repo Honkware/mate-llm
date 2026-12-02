@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 import uuid
 
 import numpy as np
@@ -44,6 +44,7 @@ from ._sampling import (
 )
 from .anthropic_api import (
     AnthropicRequestError,
+    ThinkingBudgetEnforcer,
     count_anthropic_tokens,
     format_tools_system_prompt,
     handle_anthropic_messages,
@@ -60,6 +61,7 @@ from .stream_parser import (
     ToolCallDelta,
     ToolCallEnd,
     ToolCallStart,
+    detect_prompt_thinking_state,
 )
 
 
@@ -1526,6 +1528,149 @@ def _infer_vocab_size(engine: Any) -> int:
                 if isinstance(v, int) and v > 0:
                     return int(v)
     return 0
+
+
+_SUPPORTED_API_STYLES: tuple[str, ...] = (
+    "openai",
+    "qwen",
+    "dashscope",
+    "anthropic",
+    "responses",
+    "gemini",
+    "ollama",
+)
+
+_SUPPORTED_THINKING_PARAMS: tuple[str, ...] = (
+    "enable_thinking",
+    "thinking_budget",
+    "reasoning_effort",
+    "thinking",
+    "think",
+    "reasoning",
+    "thinking_config",
+    "chat_template_kwargs",
+)
+
+
+def _infer_model_api_profile(engine: Any) -> dict[str, Any]:
+    """Infer model family, thinking capabilities, and exposed API styles."""
+    model_name = str(getattr(engine, "model_name", "") or "")
+    name_low = model_name.lower()
+
+    model_type = ""
+    model = getattr(engine, "model", None)
+    if model is not None:
+        cfg = getattr(model, "config", None) or getattr(model, "cfg", None)
+        if cfg is not None:
+            model_type = str(getattr(cfg, "model_type", "") or "").lower()
+
+    tok = getattr(engine, "tokenizer", None)
+    chat_template = str(getattr(tok, "chat_template", "") or "")
+    tmpl_low = chat_template.lower()
+
+    if "qwen" in name_low or "qwq" in name_low or "qwen" in model_type:
+        family = "qwen"
+        native_style = "qwen"
+    elif "gemma" in name_low or "gemini" in name_low or "gemma" in model_type:
+        family = "gemma"
+        native_style = "gemini"
+    elif "deepseek" in name_low or "deepseek" in model_type:
+        family = "deepseek"
+        native_style = "openai"
+    elif "inkling" in name_low or "inkling" in model_type:
+        family = "inkling"
+        native_style = "openai"
+    elif "hy4" in name_low or "hunyuan" in name_low or "hunyuan" in model_type:
+        family = "hy4"
+        native_style = "openai"
+    elif "llama" in name_low or "llama" in model_type:
+        family = "llama"
+        native_style = "openai"
+    elif "claude" in name_low:
+        family = "anthropic"
+        native_style = "anthropic"
+    else:
+        family = "generic"
+        native_style = "openai"
+
+    if "<|channel>thought" in chat_template or (
+        family == "gemma" and ("gemma-4" in name_low or "gemma4" in name_low)
+    ):
+        thinking_tags = ["<|channel>thought", "<channel|>"]
+    elif "<|thought|>" in chat_template:
+        thinking_tags = ["<|thought|>", "<|/thought|>"]
+    elif "<thought>" in chat_template:
+        thinking_tags = ["<thought>", "</thought>"]
+    elif "<|begin_of_thought|>" in chat_template:
+        thinking_tags = ["<|begin_of_thought|>", "<|end_of_thought|>"]
+    elif "<|channel|>analysis<|message|>" in chat_template:
+        thinking_tags = ["<|channel|>analysis<|message|>", "<|end|>"]
+    else:
+        thinking_tags = ["<think>", "</think>"]
+
+    template_has_thinking = any(
+        marker in tmpl_low
+        for marker in (
+            "enable_thinking",
+            "reasoning_effort",
+            "<think>",
+            "<|channel>thought",
+            "<thought>",
+            "<|thought|>",
+            "<thinking>",
+            "<|begin_of_thought|>",
+        )
+    )
+    name_is_thinking_model = any(
+        tok_hint in name_low
+        for tok_hint in (
+            "qwen3",
+            "qwen-3",
+            "qwq",
+            "gemma-4",
+            "gemma4",
+            "deepseek-r1",
+            "deepseek-reasoner",
+            "inkling",
+            "hy4",
+            "thinking",
+            "reason",
+            "r1",
+            "o1",
+            "o3",
+            "gpt-oss",
+        )
+    )
+    supports_thinking = bool(template_has_thinking or name_is_thinking_model)
+
+    return {
+        "family": family,
+        "native_api_style": native_style,
+        "api_styles": list(_SUPPORTED_API_STYLES),
+        "supports_thinking": supports_thinking,
+        "thinking_tags": thinking_tags,
+        "supported_parameters": [
+            "temperature",
+            "top_p",
+            "top_k",
+            "min_p",
+            "max_tokens",
+            "max_completion_tokens",
+            "stop",
+            "seed",
+            "tools",
+            "tool_choice",
+            "response_format",
+            *_SUPPORTED_THINKING_PARAMS,
+        ],
+        "capabilities": {
+            "completion": True,
+            "chat": True,
+            "tools": True,
+            "thinking": supports_thinking,
+            "reasoning": supports_thinking,
+        },
+    }
 
 
 def _build_fsm_from_response_format(
@@ -5654,6 +5799,13 @@ class MateEngine:
                 eff_enable_thinking = self.default_enable_thinking
             if eff_reasoning_effort == "none" and eff_enable_thinking is None:
                 eff_enable_thinking = False
+            elif (
+                eff_reasoning_effort in ("minimal", "low", "medium", "high", "xhigh")
+                and eff_enable_thinking is None
+            ):
+                eff_enable_thinking = True
+            elif eff_enable_thinking is False and eff_reasoning_effort is None:
+                eff_reasoning_effort = "none"
 
             extra_kw: dict[str, Any] = {}
             if (
@@ -6971,7 +7123,14 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
 
     def _check_auth(self, path: str) -> bool:
         expected = getattr(self.server, "api_key", None)
-        if not expected or not path.startswith("/v1/"):
+        protected_prefixes = (
+            "/v1/",
+            "/compatible-mode/v1/",
+            "/api/v1/",
+            "/v1beta/",
+            "/api/",
+        )
+        if not expected or not path.startswith(protected_prefixes):
             return True
         provided: str | None = None
         auth_header = self.headers.get("Authorization") if self.headers else None
@@ -6980,9 +7139,16 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
             if len(parts) == 2 and parts[0].lower() == "bearer":
                 provided = parts[1].strip()
         if provided is None and self.headers:
-            x_key = self.headers.get("x-api-key")
-            if isinstance(x_key, str) and x_key.strip():
-                provided = x_key.strip()
+            for header_name in ("x-api-key", "x-goog-api-key"):
+                x_key = self.headers.get(header_name)
+                if isinstance(x_key, str) and x_key.strip():
+                    provided = x_key.strip()
+                    break
+        if provided is None:
+            qs = parse_qs(urlsplit(self.path).query)
+            q_keys = qs.get("key")
+            if q_keys and q_keys[0].strip():
+                provided = q_keys[0].strip()
         if provided is None or not hmac.compare_digest(provided, str(expected)):
             self._send_error_json(401, "invalid or missing API key", err_type="authentication_error")
             return False
@@ -6994,8 +7160,12 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
             "Authorization",
             "X-Tenant-Id",
             "x-api-key",
+            "x-goog-api-key",
             "anthropic-version",
             "anthropic-beta",
+            "X-DashScope-SSE",
+            "X-DashScope-Async",
+            "X-DashScope-DataInspection",
         ]
         req_headers = self.headers.get("Access-Control-Request-Headers") if self.headers else None
         if req_headers:
@@ -7323,6 +7493,209 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                 out[k] = params[k]
         return out
 
+    def _parse_thinking_controls(self, body: dict[str, Any]) -> dict[str, Any] | None:
+        """Parse thinking/reasoning controls across OpenAI, Qwen/DashScope, Anthropic, Gemini, and Ollama styles."""
+        merged: dict[str, Any] = dict(body)
+        raw_extra = body.get("extra_body")
+        if raw_extra is not None:
+            if not isinstance(raw_extra, dict):
+                self._send_error_json(400, "field 'extra_body' must be an object")
+                return None
+            for ek, ev in raw_extra.items():
+                if ek not in merged or merged[ek] is None:
+                    merged[ek] = ev
+
+        def _norm_effort(raw_val: Any, field_name: str) -> tuple[bool, str | None]:
+            if not isinstance(raw_val, str):
+                self._send_error_json(
+                    400,
+                    f"field '{field_name}' must be one of 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'auto'",
+                )
+                return False, None
+            val = raw_val.strip().lower()
+            if val in ("off", "disabled", "none"):
+                return True, "none"
+            if val == "max":
+                return True, "xhigh"
+            if val in ("minimal", "low", "medium", "high", "xhigh", "auto"):
+                return True, val
+            self._send_error_json(
+                400,
+                f"field '{field_name}' must be one of 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'auto'",
+            )
+            return False, None
+
+        enable_thinking: bool | None = None
+        reasoning_effort: str | None = None
+        thinking_budget: int | None = None
+        include_thoughts: bool = True
+        chat_template_kwargs: dict[str, Any] | None = None
+
+        raw_ctk = merged.get("chat_template_kwargs")
+        if raw_ctk is not None:
+            if not isinstance(raw_ctk, dict):
+                self._send_error_json(400, "field 'chat_template_kwargs' must be an object")
+                return None
+            chat_template_kwargs = dict(raw_ctk)
+            if "enable_thinking" in chat_template_kwargs and chat_template_kwargs["enable_thinking"] is not None:
+                if not isinstance(chat_template_kwargs["enable_thinking"], bool):
+                    self._send_error_json(
+                        400, "field 'chat_template_kwargs.enable_thinking' must be a boolean"
+                    )
+                    return None
+                enable_thinking = chat_template_kwargs["enable_thinking"]
+            if "reasoning_effort" in chat_template_kwargs and chat_template_kwargs["reasoning_effort"] is not None:
+                ok, eff = _norm_effort(
+                    chat_template_kwargs["reasoning_effort"], "chat_template_kwargs.reasoning_effort"
+                )
+                if not ok:
+                    return None
+                reasoning_effort = eff
+
+        raw_thinking_cfg = merged.get("thinking_config", merged.get("thinkingConfig"))
+        if raw_thinking_cfg is not None:
+            if not isinstance(raw_thinking_cfg, dict):
+                self._send_error_json(400, "field 'thinking_config' must be an object")
+                return None
+            raw_cfg_budget = raw_thinking_cfg.get(
+                "thinking_budget", raw_thinking_cfg.get("thinkingBudget")
+            )
+            if raw_cfg_budget is not None:
+                if isinstance(raw_cfg_budget, bool) or not isinstance(raw_cfg_budget, int):
+                    self._send_error_json(400, "field 'thinking_config.thinkingBudget' must be an integer")
+                    return None
+                if raw_cfg_budget == 0:
+                    enable_thinking = False
+                    thinking_budget = 0
+                elif raw_cfg_budget > 0:
+                    enable_thinking = True
+                    thinking_budget = int(raw_cfg_budget)
+                else:
+                    enable_thinking = True
+            raw_cfg_level = raw_thinking_cfg.get(
+                "thinking_level", raw_thinking_cfg.get("thinkingLevel")
+            )
+            if raw_cfg_level is not None:
+                ok, eff = _norm_effort(raw_cfg_level, "thinking_config.thinkingLevel")
+                if not ok:
+                    return None
+                reasoning_effort = eff
+            raw_inc = raw_thinking_cfg.get(
+                "include_thoughts", raw_thinking_cfg.get("includeThoughts")
+            )
+            if isinstance(raw_inc, bool):
+                include_thoughts = raw_inc
+
+        raw_reasoning = merged.get("reasoning")
+        if raw_reasoning is not None:
+            if isinstance(raw_reasoning, bool):
+                enable_thinking = raw_reasoning
+            elif isinstance(raw_reasoning, dict):
+                if raw_reasoning.get("effort") is not None:
+                    ok, eff = _norm_effort(raw_reasoning["effort"], "reasoning.effort")
+                    if not ok:
+                        return None
+                    reasoning_effort = eff
+                if raw_reasoning.get("enabled") is not None:
+                    if not isinstance(raw_reasoning["enabled"], bool):
+                        self._send_error_json(400, "field 'reasoning.enabled' must be a boolean")
+                        return None
+                    enable_thinking = raw_reasoning["enabled"]
+                if raw_reasoning.get("max_tokens") is not None:
+                    rmax = raw_reasoning["max_tokens"]
+                    if isinstance(rmax, bool) or not isinstance(rmax, int) or rmax < 0:
+                        self._send_error_json(
+                            400, "field 'reasoning.max_tokens' must be a non-negative integer"
+                        )
+                        return None
+                    thinking_budget = int(rmax)
+                    if enable_thinking is None:
+                        enable_thinking = thinking_budget > 0
+                if isinstance(raw_reasoning.get("exclude"), bool) and raw_reasoning["exclude"]:
+                    include_thoughts = False
+            else:
+                self._send_error_json(400, "field 'reasoning' must be an object or boolean")
+                return None
+
+        raw_thinking = merged.get("thinking")
+        if raw_thinking is not None:
+            if isinstance(raw_thinking, bool):
+                enable_thinking = raw_thinking
+            elif isinstance(raw_thinking, dict):
+                tt = str(raw_thinking.get("type", "enabled")).strip().lower()
+                if tt in ("disabled", "none", "off"):
+                    enable_thinking = False
+                elif tt in ("enabled", "adaptive", "auto"):
+                    enable_thinking = True
+                else:
+                    self._send_error_json(
+                        400,
+                        f"unsupported thinking.type {tt!r}; expected 'enabled', 'adaptive', or 'disabled'",
+                    )
+                    return None
+                raw_bt = raw_thinking.get("budget_tokens")
+                if raw_bt is not None:
+                    if isinstance(raw_bt, bool) or not isinstance(raw_bt, int) or raw_bt < 0:
+                        self._send_error_json(
+                            400, "field 'thinking.budget_tokens' must be a non-negative integer"
+                        )
+                        return None
+                    thinking_budget = int(raw_bt)
+            else:
+                self._send_error_json(400, "field 'thinking' must be an object or boolean")
+                return None
+
+        raw_think = merged.get("think")
+        if raw_think is not None:
+            if isinstance(raw_think, bool):
+                enable_thinking = raw_think
+            elif isinstance(raw_think, str):
+                ok, eff = _norm_effort(raw_think, "think")
+                if not ok:
+                    return None
+                reasoning_effort = eff
+            else:
+                self._send_error_json(400, "field 'think' must be a boolean or effort string")
+                return None
+
+        raw_reasoning_effort = merged.get("reasoning_effort")
+        if raw_reasoning_effort is not None:
+            ok, eff = _norm_effort(raw_reasoning_effort, "reasoning_effort")
+            if not ok:
+                return None
+            reasoning_effort = eff
+
+        raw_enable_thinking = merged.get("enable_thinking")
+        if raw_enable_thinking is not None:
+            if not isinstance(raw_enable_thinking, bool):
+                self._send_error_json(400, "field 'enable_thinking' must be a boolean")
+                return None
+            enable_thinking = raw_enable_thinking
+
+        raw_budget = merged.get("thinking_budget")
+        if raw_budget is not None:
+            if isinstance(raw_budget, bool) or not isinstance(raw_budget, int) or raw_budget < 0:
+                self._send_error_json(400, "field 'thinking_budget' must be a non-negative integer")
+                return None
+            thinking_budget = int(raw_budget)
+            if enable_thinking is None:
+                enable_thinking = thinking_budget > 0
+
+        if reasoning_effort == "none" and enable_thinking is None:
+            enable_thinking = False
+        elif reasoning_effort in ("minimal", "low", "medium", "high", "xhigh") and enable_thinking is None:
+            enable_thinking = True
+        elif enable_thinking is False and reasoning_effort is None:
+            reasoning_effort = "none"
+
+        return {
+            "enable_thinking": enable_thinking,
+            "reasoning_effort": reasoning_effort,
+            "thinking_budget": thinking_budget,
+            "include_thoughts": include_thoughts,
+            "chat_template_kwargs": chat_template_kwargs,
+        }
+
     def _normalize_chat_messages(self, raw_messages: Any) -> list[dict[str, Any]] | None:
         if not isinstance(raw_messages, list) or not raw_messages:
             self._send_error_json(400, "field 'messages' must be a non-empty list")
@@ -7426,6 +7799,7 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
             total_slots = int(getattr(sched, "max_batch_size", 1) or 1)
             tok = getattr(engine, "tokenizer", None)
             chat_template = getattr(tok, "chat_template", None) or ""
+            profile = _infer_model_api_profile(engine)
             self._send_json(
                 200,
                 {
@@ -7433,6 +7807,10 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                     "total_slots": total_slots,
                     "model_alias": engine.model_name,
                     "chat_template": chat_template,
+                    "api_style": profile["native_api_style"],
+                    "api_styles": profile["api_styles"],
+                    "capabilities": profile["capabilities"],
+                    "supported_parameters": profile["supported_parameters"],
                 },
             )
             return
@@ -7442,9 +7820,10 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
         if path == "/v1/stats":
             self._send_json(200, engine.stats())
             return
-        if path == "/v1/models":
+        if path in ("/v1/models", "/compatible-mode/v1/models"):
             n_ctx = int(getattr(engine, "max_seq_len", 4096) or 4096)
             n_vocab = _infer_vocab_size(engine)
+            profile = _infer_model_api_profile(engine)
             self._send_json(
                 200,
                 {
@@ -7457,6 +7836,12 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                             "owned_by": "mate",
                             "max_model_len": n_ctx,
                             "context_length": n_ctx,
+                            "api_style": profile["native_api_style"],
+                            "api_styles": profile["api_styles"],
+                            "family": profile["family"],
+                            "thinking_tags": profile["thinking_tags"],
+                            "capabilities": profile["capabilities"],
+                            "supported_parameters": profile["supported_parameters"],
                             "meta": {
                                 "n_ctx": n_ctx,
                                 "n_vocab": n_vocab,
@@ -7466,17 +7851,37 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                 },
             )
             return
+        if path == "/v1beta/models" or path.startswith("/v1beta/models/"):
+            self._handle_gemini_models(path)
+            return
+        if path == "/api/tags":
+            self._handle_ollama_tags()
+            return
         self._send_error_json(404, f"unknown route: {path}")
 
     def do_POST(self) -> None:
         path = urlsplit(self.path).path
         if not self._check_auth(path):
             return
-        if path == "/v1/completions":
+        if path in ("/v1/completions", "/compatible-mode/v1/completions"):
             self._handle_completions()
             return
-        if path == "/v1/chat/completions":
+        if path in ("/v1/chat/completions", "/compatible-mode/v1/chat/completions"):
             self._handle_chat_completions()
+            return
+        if path == "/api/v1/services/aigc/text-generation/generation":
+            self._handle_dashscope_generation()
+            return
+        if path.startswith("/v1beta/models/") and (
+            path.endswith(":generateContent") or path.endswith(":streamGenerateContent")
+        ):
+            self._handle_gemini_generate(path)
+            return
+        if path == "/api/chat":
+            self._handle_ollama_chat()
+            return
+        if path == "/api/show":
+            self._handle_ollama_show()
             return
         if path == "/v1/messages":
             self._handle_anthropic_messages()
@@ -7551,17 +7956,8 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
         if tools is not None and not isinstance(tools, list):
             self._send_error_json(400, "field 'tools' must be a list or null")
             return
-        enable_thinking = body.get("enable_thinking")
-        if enable_thinking is not None and not isinstance(enable_thinking, bool):
-            self._send_error_json(400, "field 'enable_thinking' must be a boolean")
-            return
-        reasoning_effort = body.get("reasoning_effort")
-        if reasoning_effort is not None and not isinstance(reasoning_effort, str):
-            self._send_error_json(400, "field 'reasoning_effort' must be a string")
-            return
-        chat_template_kwargs = body.get("chat_template_kwargs")
-        if chat_template_kwargs is not None and not isinstance(chat_template_kwargs, dict):
-            self._send_error_json(400, "field 'chat_template_kwargs' must be an object")
+        thinking_ctrl = self._parse_thinking_controls(body)
+        if thinking_ctrl is None:
             return
         engine = self.server.engine
         format_chat_fn = getattr(engine, "format_chat", None)
@@ -7569,9 +7965,9 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
             prompt = format_chat_fn(
                 messages,
                 tools=tools,
-                enable_thinking=enable_thinking,
-                reasoning_effort=reasoning_effort,
-                chat_template_kwargs=chat_template_kwargs,
+                enable_thinking=thinking_ctrl["enable_thinking"],
+                reasoning_effort=thinking_ctrl["reasoning_effort"],
+                chat_template_kwargs=thinking_ctrl["chat_template_kwargs"],
             )
         else:
             prompt = _format_chat_fallback(messages)
@@ -7652,12 +8048,17 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
         prompt = _get(parsed, "prompt")
         if prompt is None:
             if isinstance(messages, list) and messages:
-                prompt = engine.format_chat(
-                    messages,
-                    tools=_get(parsed, "tools"),
-                    enable_thinking=_get(parsed, "enable_thinking"),
-                    reasoning_effort=_get(parsed, "reasoning_effort"),
-                )
+                fmt_kw: dict[str, Any] = {
+                    "tools": _get(parsed, "tools"),
+                    "enable_thinking": _get(parsed, "enable_thinking"),
+                    "reasoning_effort": _get(parsed, "reasoning_effort"),
+                }
+                ctk = _get(parsed, "chat_template_kwargs")
+                if ctk is not None:
+                    fmt_p, fmt_vkw = _get_callable_signature_info(engine.format_chat)
+                    if fmt_vkw or "chat_template_kwargs" in fmt_p:
+                        fmt_kw["chat_template_kwargs"] = ctk
+                prompt = engine.format_chat(messages, **fmt_kw)
             else:
                 raw_in = _get(parsed, "input", body.get("input", ""))
                 prompt = raw_in if isinstance(raw_in, str) else json.dumps(raw_in)
@@ -7673,6 +8074,8 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
         stream = bool(_get(parsed, "stream", body.get("stream", False)))
         model_id = str(_get(parsed, "model") or engine.model_name)
         tenant_id = str(_get(parsed, "tenant_id") or self.headers.get("X-Tenant-Id") or "")
+        thinking_budget = _get(parsed, "thinking_budget")
+        start_in_thinking, initial_think_tag = detect_prompt_thinking_state(prompt)
 
         if not stream:
             try:
@@ -7685,11 +8088,13 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                     tenant_id=tenant_id,
                 )
                 parser = StreamParser(
-                    start_in_thinking=prompt.rstrip().endswith("<think>"),
+                    start_in_thinking=start_in_thinking,
+                    initial_think_tag=initial_think_tag,
                     call_id_factory=lambda _idx: f"call_{uuid.uuid4().hex[:24]}",
                 )
                 events = parser.feed(str(res.get("text", "")))
                 events.extend(parser.flush())
+                budget_enforcer = ThinkingBudgetEnforcer(thinking_budget)
                 text_parts: list[str] = []
                 think_parts: list[str] = []
                 tool_calls_out: list[dict[str, Any]] = []
@@ -7697,7 +8102,9 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                     if isinstance(ev, TextDelta):
                         text_parts.append(ev.text)
                     elif isinstance(ev, ThinkDelta):
-                        think_parts.append(ev.text)
+                        if not budget_enforcer.exceeded:
+                            think_parts.append(ev.text)
+                            budget_enforcer.consume_reasoning(ev.text, n_tokens=max(1, len(ev.text.split())))
                     elif isinstance(ev, ToolCallEnd):
                         tool_calls_out.append(
                             {
@@ -7734,9 +8141,11 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
         try:
             emitter = ResponsesStreamEmitter(model=model_id)
             parser = StreamParser(
-                start_in_thinking=prompt.rstrip().endswith("<think>"),
+                start_in_thinking=start_in_thinking,
+                initial_think_tag=initial_think_tag,
                 call_id_factory=lambda _idx: f"call_{uuid.uuid4().hex[:24]}",
             )
+            budget_enforcer = ThinkingBudgetEnforcer(thinking_budget)
             gen = engine.stream_generate(
                 prompt,
                 max_tokens=max_tokens,
@@ -7768,14 +8177,22 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                         else:
                             self._write_sse(ev)
 
+            def _filter_budget(pevs: list[Any]) -> list[Any]:
+                kept: list[Any] = []
+                for pev in pevs:
+                    if isinstance(pev, ThinkDelta):
+                        if not pev.text or budget_enforcer.exceeded:
+                            continue
+                        think_parts_s.append(pev.text)
+                        budget_enforcer.consume_reasoning(pev.text, n_tokens=1)
+                    kept.append(pev)
+                return kept
+
             def _process_chunk(chunk: Any) -> None:
                 nonlocal last_chunk
                 last_chunk = chunk
                 if chunk.text:
-                    pevs = parser.feed(chunk.text)
-                    for pev in pevs:
-                        if isinstance(pev, ThinkDelta) and pev.text:
-                            think_parts_s.append(pev.text)
+                    pevs = _filter_budget(parser.feed(chunk.text))
                     _emit_events(emitter.feed_stream_events(pevs))
 
             _emit_events(emitter.start())
@@ -7783,10 +8200,7 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                 _process_chunk(first_chunk)
                 for chunk in gen:
                     _process_chunk(chunk)
-            flushed_evs = parser.flush()
-            for pev in flushed_evs:
-                if isinstance(pev, ThinkDelta) and pev.text:
-                    think_parts_s.append(pev.text)
+            flushed_evs = _filter_budget(parser.flush())
             _emit_events(emitter.feed_stream_events(flushed_evs))
             in_tok = int(getattr(last_chunk, "prompt_tokens", 0) or 0) if last_chunk else 0
             out_tok = int(getattr(last_chunk, "completion_tokens", 0) or 0) if last_chunk else 0
@@ -8123,41 +8537,14 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
         top_p = parsed_params["top_p"]
         stop = parsed_params["stop"]
 
-        raw_reasoning_effort = body.get("reasoning_effort")
-        reasoning_effort: str | None = None
-        if raw_reasoning_effort is not None:
-            if not isinstance(raw_reasoning_effort, str) or raw_reasoning_effort.lower() not in (
-                "none",
-                "low",
-                "medium",
-                "high",
-                "xhigh",
-            ):
-                self._send_error_json(
-                    400,
-                    "field 'reasoning_effort' must be one of 'none', 'low', 'medium', 'high', 'xhigh'",
-                )
-                return
-            reasoning_effort = raw_reasoning_effort.lower()
-
-        raw_enable_thinking = body.get("enable_thinking")
-        enable_thinking: bool | None = None
-        if raw_enable_thinking is not None:
-            if not isinstance(raw_enable_thinking, bool):
-                self._send_error_json(400, "field 'enable_thinking' must be a boolean")
-                return
-            enable_thinking = raw_enable_thinking
-
-        raw_chat_template_kwargs = body.get("chat_template_kwargs")
-        chat_template_kwargs: dict[str, Any] | None = None
-        if raw_chat_template_kwargs is not None:
-            if not isinstance(raw_chat_template_kwargs, dict):
-                self._send_error_json(400, "field 'chat_template_kwargs' must be an object")
-                return
-            chat_template_kwargs = dict(raw_chat_template_kwargs)
-
-        if reasoning_effort == "none" and enable_thinking is None:
-            enable_thinking = False
+        thinking_ctrl = self._parse_thinking_controls(body)
+        if thinking_ctrl is None:
+            return
+        reasoning_effort: str | None = thinking_ctrl["reasoning_effort"]
+        enable_thinking: bool | None = thinking_ctrl["enable_thinking"]
+        thinking_budget: int | None = thinking_ctrl["thinking_budget"]
+        include_thoughts: bool = bool(thinking_ctrl["include_thoughts"])
+        chat_template_kwargs: dict[str, Any] | None = thinking_ctrl["chat_template_kwargs"]
 
         engine = self.server.engine
         model_id = str(body.get("model") or engine.model_name)
@@ -8177,20 +8564,32 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
 
         rendered_prompt: str | None = None
         start_in_thinking = False
+        initial_think_tag: str | None = None
         used_native_tools = False
         format_chat_fn = getattr(engine, "format_chat", None)
         tokenizer = getattr(engine, "tokenizer", None)
         apply_tmpl_fn = getattr(tokenizer, "apply_chat_template", None) if tokenizer is not None else None
+
+        eff_enable_thinking = (
+            enable_thinking
+            if enable_thinking is not None
+            else getattr(engine, "default_enable_thinking", None)
+        )
+        eff_reasoning_effort = (
+            reasoning_effort
+            if reasoning_effort is not None
+            else getattr(engine, "default_reasoning_effort", None)
+        )
 
         if effective_tools and callable(apply_tmpl_fn):
             # Try native tokenizer.apply_chat_template(..., tools=...) first; fall back
             # to format_tools_system_prompt() if TypeError or if template ignores tools.
             try:
                 base_kw: dict[str, Any] = dict(chat_template_kwargs or {})
-                if enable_thinking is not None:
-                    base_kw["enable_thinking"] = enable_thinking
-                if reasoning_effort is not None:
-                    base_kw["reasoning_effort"] = reasoning_effort
+                if eff_enable_thinking is not None:
+                    base_kw["enable_thinking"] = eff_enable_thinking
+                if eff_reasoning_effort is not None:
+                    base_kw["reasoning_effort"] = eff_reasoning_effort
                 t_params, t_var_kw = _get_callable_signature_info(apply_tmpl_fn)
                 filtered_base = {
                     k: v
@@ -8214,7 +8613,9 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                     )
                     if rendered_with_tools != rendered_without_tools:
                         rendered_prompt = rendered_with_tools
-                        start_in_thinking = rendered_prompt.rstrip().endswith("<think>")
+                        start_in_thinking, initial_think_tag = detect_prompt_thinking_state(
+                            rendered_prompt
+                        )
                         used_native_tools = True
             except TypeError:
                 used_native_tools = False
@@ -8245,10 +8646,13 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                 rendered = format_chat_fn(messages, **fmt_kwargs)
                 if isinstance(rendered, str):
                     rendered_prompt = rendered
-                    start_in_thinking = rendered_prompt.rstrip().endswith("<think>")
+                    start_in_thinking, initial_think_tag = detect_prompt_thinking_state(
+                        rendered_prompt
+                    )
             except Exception:
                 rendered_prompt = None
                 start_in_thinking = False
+                initial_think_tag = None
 
         def _filter_chat_kwargs(fn: Any) -> dict[str, Any]:
             c_params, c_var_kw = _get_callable_signature_info(fn)
@@ -8293,10 +8697,12 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                 return
             parser = StreamParser(
                 start_in_thinking=start_in_thinking,
+                initial_think_tag=initial_think_tag,
                 call_id_factory=call_id_fn,
             )
             events = parser.feed(res["text"])
             events.extend(parser.flush())
+            budget_enforcer = ThinkingBudgetEnforcer(thinking_budget)
             text_parts: list[str] = []
             think_parts: list[str] = []
             tool_calls_out: list[dict[str, Any]] = []
@@ -8304,7 +8710,11 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                 if isinstance(ev, TextDelta):
                     text_parts.append(ev.text)
                 elif isinstance(ev, ThinkDelta):
-                    think_parts.append(ev.text)
+                    if not budget_enforcer.exceeded:
+                        think_parts.append(ev.text)
+                        budget_enforcer.consume_reasoning(
+                            ev.text, n_tokens=max(1, len(ev.text.split()))
+                        )
                 elif isinstance(ev, ToolCallEnd):
                     tool_calls_out.append(
                         {
@@ -8319,7 +8729,7 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
 
             msg_payload: dict[str, Any] = {"role": "assistant", "content": "".join(text_parts)}
             think_text = "".join(think_parts)
-            if think_text:
+            if think_text and include_thoughts:
                 msg_payload["reasoning_content"] = think_text
             finish_reason = res["finish_reason"]
             if tool_calls_out:
@@ -8411,8 +8821,10 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
         final_mate_stats_payload: dict[str, Any] | None = None
         parser = StreamParser(
             start_in_thinking=start_in_thinking,
+            initial_think_tag=initial_think_tag,
             call_id_factory=call_id_fn,
         )
+        budget_enforcer = ThinkingBudgetEnforcer(thinking_budget)
 
         def _emit_chat_events(parsed_events: list[Any]) -> None:
             nonlocal sent_role, saw_tool_calls
@@ -8421,8 +8833,11 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                 if isinstance(ev, TextDelta) and ev.text:
                     delta = {"content": ev.text}
                 elif isinstance(ev, ThinkDelta) and ev.text:
-                    stream_think_parts.append(ev.text)
-                    delta = {"reasoning_content": ev.text}
+                    if not budget_enforcer.exceeded:
+                        stream_think_parts.append(ev.text)
+                        budget_enforcer.consume_reasoning(ev.text, n_tokens=1)
+                        if include_thoughts:
+                            delta = {"reasoning_content": ev.text}
                 elif isinstance(ev, ToolCallStart):
                     saw_tool_calls = True
                     delta = {
@@ -8543,6 +8958,852 @@ class _MateRequestHandler(BaseHTTPRequestHandler):
                     }
                 )
             self._write_sse("[DONE]")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            if hasattr(gen, "close"):
+                gen.close()
+
+    def _render_provider_prompt(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+        enable_thinking: bool | None = None,
+        reasoning_effort: str | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
+    ) -> tuple[str, bool, str | None]:
+        """Render messages via engine.format_chat and detect multi-model initial thinking state."""
+        engine = self.server.engine
+        msgs = [dict(m) for m in messages]
+        suppress_tools = isinstance(tool_choice, str) and tool_choice.strip().lower() == "none"
+        eff_tools = tools if (isinstance(tools, list) and tools and not suppress_tools) else None
+
+        format_chat_fn = getattr(engine, "format_chat", None)
+        rendered_prompt: str | None = None
+        if eff_tools:
+            tokenizer = getattr(engine, "tokenizer", None)
+            apply_tmpl_fn = (
+                getattr(tokenizer, "apply_chat_template", None) if tokenizer is not None else None
+            )
+            eff_et = (
+                enable_thinking
+                if enable_thinking is not None
+                else getattr(engine, "default_enable_thinking", None)
+            )
+            eff_re = (
+                reasoning_effort
+                if reasoning_effort is not None
+                else getattr(engine, "default_reasoning_effort", None)
+            )
+            if callable(apply_tmpl_fn):
+                try:
+                    base_kw: dict[str, Any] = dict(chat_template_kwargs or {})
+                    if eff_et is not None:
+                        base_kw["enable_thinking"] = eff_et
+                    if eff_re is not None:
+                        base_kw["reasoning_effort"] = eff_re
+                    t_params, t_var_kw = _get_callable_signature_info(apply_tmpl_fn)
+                    filtered = {
+                        k: v
+                        for k, v in base_kw.items()
+                        if k not in ("tokenize", "add_generation_prompt", "tools")
+                        and (t_var_kw or k in t_params)
+                    }
+                    with_t = apply_tmpl_fn(
+                        msgs, tools=eff_tools, tokenize=False, add_generation_prompt=True, **filtered
+                    )
+                    if isinstance(with_t, str):
+                        without_t = apply_tmpl_fn(
+                            msgs, tokenize=False, add_generation_prompt=True, **filtered
+                        )
+                        if with_t != without_t:
+                            rendered_prompt = with_t
+                except Exception:
+                    rendered_prompt = None
+            if rendered_prompt is None:
+                tool_prompt = format_tools_system_prompt(eff_tools, tool_choice)
+                if tool_prompt:
+                    if msgs and msgs[0].get("role") == "system":
+                        existing = str(msgs[0].get("content", ""))
+                        msgs[0]["content"] = f"{existing}\n\n{tool_prompt}" if existing else tool_prompt
+                    else:
+                        msgs.insert(0, {"role": "system", "content": tool_prompt})
+
+        if rendered_prompt is None and callable(format_chat_fn):
+            fmt_params, fmt_var_kw = _get_callable_signature_info(format_chat_fn)
+            fmt_kw: dict[str, Any] = {}
+            if enable_thinking is not None and (fmt_var_kw or "enable_thinking" in fmt_params):
+                fmt_kw["enable_thinking"] = enable_thinking
+            if reasoning_effort is not None and (fmt_var_kw or "reasoning_effort" in fmt_params):
+                fmt_kw["reasoning_effort"] = reasoning_effort
+            if chat_template_kwargs is not None and (
+                fmt_var_kw or "chat_template_kwargs" in fmt_params
+            ):
+                fmt_kw["chat_template_kwargs"] = chat_template_kwargs
+            rendered = format_chat_fn(msgs, **fmt_kw)
+            if isinstance(rendered, str):
+                rendered_prompt = rendered
+
+        if rendered_prompt is None:
+            rendered_prompt = _format_chat_fallback(msgs)
+        start_in_thinking, initial_think_tag = detect_prompt_thinking_state(rendered_prompt)
+        return rendered_prompt, start_in_thinking, initial_think_tag
+
+    def _handle_dashscope_generation(self) -> None:
+        """Native Qwen / DashScope API: POST /api/v1/services/aigc/text-generation/generation."""
+        body = self._read_json_body()
+        if body is None:
+            return
+        raw_input = body.get("input")
+        if not isinstance(raw_input, dict):
+            self._send_error_json(400, "field 'input' must be an object")
+            return
+        raw_params = body.get("parameters")
+        if raw_params is None:
+            params_obj: dict[str, Any] = {}
+        elif isinstance(raw_params, dict):
+            params_obj = dict(raw_params)
+        else:
+            self._send_error_json(400, "field 'parameters' must be an object")
+            return
+
+        # Merge top-level and parameters thinking/sampling controls so both styles work.
+        merged_params = dict(params_obj)
+        for k in (
+            "enable_thinking",
+            "thinking_budget",
+            "reasoning_effort",
+            "thinking",
+            "chat_template_kwargs",
+            "max_tokens",
+            "temperature",
+            "top_p",
+            "top_k",
+            "stop",
+            "seed",
+            "repetition_penalty",
+            "presence_penalty",
+            "frequency_penalty",
+            "tools",
+            "tool_choice",
+        ):
+            if k not in merged_params and k in body:
+                merged_params[k] = body[k]
+
+        parsed_params = self._parse_sampling_params(merged_params)
+        if parsed_params is None:
+            return
+        thinking_ctrl = self._parse_thinking_controls(merged_params)
+        if thinking_ctrl is None:
+            return
+
+        engine = self.server.engine
+        raw_messages = raw_input.get("messages")
+        if raw_messages is not None:
+            messages = self._normalize_chat_messages(raw_messages)
+            if messages is None:
+                return
+            prompt, start_in_thinking, initial_think_tag = self._render_provider_prompt(
+                messages,
+                tools=merged_params.get("tools"),
+                tool_choice=merged_params.get("tool_choice"),
+                enable_thinking=thinking_ctrl["enable_thinking"],
+                reasoning_effort=thinking_ctrl["reasoning_effort"],
+                chat_template_kwargs=thinking_ctrl["chat_template_kwargs"],
+            )
+        elif isinstance(raw_input.get("prompt"), str):
+            prompt = raw_input["prompt"]
+            start_in_thinking, initial_think_tag = detect_prompt_thinking_state(prompt)
+        else:
+            self._send_error_json(400, "field 'input.messages' or 'input.prompt' is required")
+            return
+
+        sse_hdr = str(self.headers.get("X-DashScope-SSE") or "").strip().lower()
+        accept_hdr = str(self.headers.get("Accept") or "").strip().lower()
+        stream = bool(
+            params_obj.get("stream", body.get("stream", False))
+            or sse_hdr == "enable"
+            or "text/event-stream" in accept_hdr
+        )
+        incremental_output = bool(params_obj.get("incremental_output", False))
+        include_thoughts = bool(thinking_ctrl["include_thoughts"])
+        thinking_budget = thinking_ctrl["thinking_budget"]
+        tenant_id = str(body.get("tenant_id") or self.headers.get("X-Tenant-Id") or "")
+        req_id = uuid.uuid4().hex
+        call_id_fn = lambda _idx: f"call_{uuid.uuid4().hex[:24]}"
+        tokenizer = getattr(engine, "tokenizer", None)
+
+        if not stream:
+            try:
+                res = engine.generate(
+                    prompt,
+                    max_tokens=parsed_params["max_tokens"],
+                    temperature=parsed_params["temperature"],
+                    top_p=parsed_params["top_p"],
+                    stop=parsed_params["stop"],
+                    tenant_id=tenant_id,
+                    **self._filter_engine_sampling_kwargs(engine.generate, parsed_params),
+                )
+            except Exception as exc:
+                self._send_error_json(500, f"internal server error: {exc}", err_type="api_error")
+                return
+            parser = StreamParser(
+                start_in_thinking=start_in_thinking,
+                initial_think_tag=initial_think_tag,
+                call_id_factory=call_id_fn,
+            )
+            events = parser.feed(str(res.get("text", "")))
+            events.extend(parser.flush())
+            budget_enforcer = ThinkingBudgetEnforcer(thinking_budget)
+            text_parts: list[str] = []
+            think_parts: list[str] = []
+            tool_calls_out: list[dict[str, Any]] = []
+            for ev in events:
+                if isinstance(ev, TextDelta):
+                    text_parts.append(ev.text)
+                elif isinstance(ev, ThinkDelta):
+                    if not budget_enforcer.exceeded:
+                        think_parts.append(ev.text)
+                        budget_enforcer.consume_reasoning(
+                            ev.text, n_tokens=max(1, len(ev.text.split()))
+                        )
+                elif isinstance(ev, ToolCallEnd):
+                    tool_calls_out.append(
+                        {
+                            "id": ev.id,
+                            "type": "function",
+                            "function": {"name": ev.name, "arguments": ev.raw_arguments},
+                        }
+                    )
+            think_text = "".join(think_parts)
+            content_text = "".join(text_parts)
+            msg_out: dict[str, Any] = {"role": "assistant", "content": content_text}
+            if think_text and include_thoughts:
+                msg_out["reasoning_content"] = think_text
+            if tool_calls_out:
+                msg_out["tool_calls"] = tool_calls_out
+            finish_reason = "tool_calls" if tool_calls_out else str(res.get("finish_reason") or "stop")
+            reasoning_tokens = int(res.get("reasoning_tokens", 0) or 0)
+            if think_text and reasoning_tokens == 0:
+                reasoning_tokens = len(_encode_tokens_safe(tokenizer, think_text)) or len(
+                    think_text.split()
+                )
+            self._send_json(
+                200,
+                {
+                    "request_id": req_id,
+                    "output": {
+                        "choices": [{"finish_reason": finish_reason, "message": msg_out}],
+                    },
+                    "usage": {
+                        "input_tokens": int(res.get("prompt_tokens", 0) or 0),
+                        "output_tokens": int(res.get("completion_tokens", 0) or 0),
+                        "total_tokens": int(res.get("total_tokens", 0) or 0),
+                        "output_tokens_details": {"reasoning_tokens": reasoning_tokens},
+                    },
+                },
+            )
+            return
+
+        try:
+            gen = engine.stream_generate(
+                prompt,
+                max_tokens=parsed_params["max_tokens"],
+                temperature=parsed_params["temperature"],
+                top_p=parsed_params["top_p"],
+                stop=parsed_params["stop"],
+                tenant_id=tenant_id,
+                **self._filter_engine_sampling_kwargs(engine.stream_generate, parsed_params),
+            )
+            first_chunk = next(gen, None)
+        except Exception as exc:
+            self._send_error_json(500, f"internal server error: {exc}", err_type="api_error")
+            return
+
+        self._start_sse()
+        parser = StreamParser(
+            start_in_thinking=start_in_thinking,
+            initial_think_tag=initial_think_tag,
+            call_id_factory=call_id_fn,
+        )
+        budget_enforcer = ThinkingBudgetEnforcer(thinking_budget)
+        acc_text: list[str] = []
+        acc_think: list[str] = []
+        seq_id = 0
+
+        def _emit_ds_frame(
+            *,
+            content_val: str,
+            think_val: str,
+            finish_reason: str,
+            in_tok: int,
+            out_tok: int,
+        ) -> None:
+            nonlocal seq_id
+            seq_id += 1
+            msg_out: dict[str, Any] = {"role": "assistant", "content": content_val}
+            if think_val and include_thoughts:
+                msg_out["reasoning_content"] = think_val
+            payload = {
+                "request_id": req_id,
+                "output": {
+                    "choices": [{"finish_reason": finish_reason, "message": msg_out}],
+                },
+                "usage": {
+                    "input_tokens": in_tok,
+                    "output_tokens": out_tok,
+                    "total_tokens": in_tok + out_tok,
+                },
+            }
+            self.wfile.write(
+                f"id:{seq_id}\nevent:result\n:HTTP_STATUS/200\ndata:{json.dumps(payload, ensure_ascii=False)}\n\n".encode(
+                    "utf-8"
+                )
+            )
+            self.wfile.flush()
+
+        def _process_ds_chunk(chunk: Any) -> None:
+            delta_text: list[str] = []
+            delta_think: list[str] = []
+            if chunk.text:
+                for ev in parser.feed(chunk.text):
+                    if isinstance(ev, TextDelta) and ev.text:
+                        delta_text.append(ev.text)
+                        acc_text.append(ev.text)
+                    elif isinstance(ev, ThinkDelta) and ev.text:
+                        if not budget_enforcer.exceeded:
+                            delta_think.append(ev.text)
+                            acc_think.append(ev.text)
+                            budget_enforcer.consume_reasoning(ev.text, n_tokens=1)
+            if chunk.finish_reason is not None:
+                for ev in parser.flush():
+                    if isinstance(ev, TextDelta) and ev.text:
+                        delta_text.append(ev.text)
+                        acc_text.append(ev.text)
+                    elif isinstance(ev, ThinkDelta) and ev.text:
+                        if not budget_enforcer.exceeded:
+                            delta_think.append(ev.text)
+                            acc_think.append(ev.text)
+                            budget_enforcer.consume_reasoning(ev.text, n_tokens=1)
+            in_tok = int(getattr(chunk, "prompt_tokens", 0) or 0)
+            out_tok = int(getattr(chunk, "completion_tokens", 0) or 0)
+            if delta_text or delta_think or chunk.finish_reason is not None:
+                c_out = "".join(delta_text) if incremental_output else "".join(acc_text)
+                t_out = "".join(delta_think) if incremental_output else "".join(acc_think)
+                fr = str(chunk.finish_reason) if chunk.finish_reason is not None else "null"
+                _emit_ds_frame(
+                    content_val=c_out,
+                    think_val=t_out,
+                    finish_reason=fr,
+                    in_tok=in_tok,
+                    out_tok=out_tok,
+                )
+
+        try:
+            if first_chunk is not None:
+                _process_ds_chunk(first_chunk)
+                for chunk in gen:
+                    _process_ds_chunk(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            if hasattr(gen, "close"):
+                gen.close()
+
+    def _handle_gemini_models(self, path: str) -> None:
+        """Gemini / Gemma API style: GET /v1beta/models and /v1beta/models/{model}."""
+        engine = self.server.engine
+        n_ctx = int(getattr(engine, "max_seq_len", 4096) or 4096)
+        profile = _infer_model_api_profile(engine)
+        model_entry = {
+            "name": f"models/{engine.model_name}",
+            "displayName": engine.model_name,
+            "inputTokenLimit": n_ctx,
+            "outputTokenLimit": min(8192, n_ctx),
+            "supportedGenerationMethods": ["generateContent", "streamGenerateContent"],
+            "thinking": profile["supports_thinking"],
+        }
+        if path == "/v1beta/models":
+            self._send_json(200, {"models": [model_entry]})
+            return
+        self._send_json(200, model_entry)
+
+    def _handle_gemini_generate(self, path: str) -> None:
+        """Gemini / Gemma API style: POST /v1beta/models/{model}:generateContent / :streamGenerateContent."""
+        body = self._read_json_body()
+        if body is None:
+            return
+        is_stream = path.endswith(":streamGenerateContent")
+        raw_contents = body.get("contents")
+        if not isinstance(raw_contents, list) or not raw_contents:
+            self._send_error_json(400, "field 'contents' must be a non-empty list")
+            return
+
+        messages: list[dict[str, Any]] = []
+        sys_inst = body.get("systemInstruction", body.get("system_instruction"))
+        if isinstance(sys_inst, dict):
+            sys_parts = [
+                str(p.get("text", ""))
+                for p in (sys_inst.get("parts") or [])
+                if isinstance(p, dict) and isinstance(p.get("text"), str)
+            ]
+            if any(sys_parts):
+                messages.append({"role": "system", "content": "\n".join(sys_parts)})
+        elif isinstance(sys_inst, str) and sys_inst:
+            messages.append({"role": "system", "content": sys_inst})
+
+        for item in raw_contents:
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role", "user")).strip().lower()
+            if role == "model":
+                role = "assistant"
+            parts = item.get("parts")
+            text_chunks: list[str] = []
+            if isinstance(parts, list):
+                for p in parts:
+                    if isinstance(p, str):
+                        text_chunks.append(p)
+                    elif isinstance(p, dict) and isinstance(p.get("text"), str) and not p.get("thought"):
+                        text_chunks.append(p["text"])
+            messages.append({"role": role, "content": "\n".join(text_chunks)})
+
+        gen_cfg = body.get("generationConfig", body.get("generation_config"))
+        if not isinstance(gen_cfg, dict):
+            gen_cfg = {}
+
+        sampling_in: dict[str, Any] = {}
+        if "maxOutputTokens" in gen_cfg:
+            sampling_in["max_tokens"] = gen_cfg["maxOutputTokens"]
+        elif "max_output_tokens" in gen_cfg:
+            sampling_in["max_tokens"] = gen_cfg["max_output_tokens"]
+        if "temperature" in gen_cfg:
+            sampling_in["temperature"] = gen_cfg["temperature"]
+        if "topP" in gen_cfg:
+            sampling_in["top_p"] = gen_cfg["topP"]
+        elif "top_p" in gen_cfg:
+            sampling_in["top_p"] = gen_cfg["top_p"]
+        if "topK" in gen_cfg:
+            sampling_in["top_k"] = gen_cfg["topK"]
+        elif "top_k" in gen_cfg:
+            sampling_in["top_k"] = gen_cfg["top_k"]
+        if "stopSequences" in gen_cfg:
+            sampling_in["stop"] = gen_cfg["stopSequences"]
+        elif "stop_sequences" in gen_cfg:
+            sampling_in["stop"] = gen_cfg["stop_sequences"]
+
+        parsed_params = self._parse_sampling_params(sampling_in)
+        if parsed_params is None:
+            return
+
+        think_in: dict[str, Any] = {}
+        if "thinkingConfig" in gen_cfg:
+            think_in["thinkingConfig"] = gen_cfg["thinkingConfig"]
+        elif "thinking_config" in gen_cfg:
+            think_in["thinking_config"] = gen_cfg["thinking_config"]
+        for k in ("enable_thinking", "thinking_budget", "reasoning_effort", "thinking", "chat_template_kwargs"):
+            if k in body:
+                think_in[k] = body[k]
+        thinking_ctrl = self._parse_thinking_controls(think_in)
+        if thinking_ctrl is None:
+            return
+
+        prompt, start_in_thinking, initial_think_tag = self._render_provider_prompt(
+            messages,
+            enable_thinking=thinking_ctrl["enable_thinking"],
+            reasoning_effort=thinking_ctrl["reasoning_effort"],
+            chat_template_kwargs=thinking_ctrl["chat_template_kwargs"],
+        )
+
+        engine = self.server.engine
+        include_thoughts = bool(thinking_ctrl["include_thoughts"])
+        thinking_budget = thinking_ctrl["thinking_budget"]
+        tenant_id = str(body.get("tenant_id") or self.headers.get("X-Tenant-Id") or "")
+        tokenizer = getattr(engine, "tokenizer", None)
+
+        if not is_stream:
+            try:
+                res = engine.generate(
+                    prompt,
+                    max_tokens=parsed_params["max_tokens"],
+                    temperature=parsed_params["temperature"],
+                    top_p=parsed_params["top_p"],
+                    stop=parsed_params["stop"],
+                    tenant_id=tenant_id,
+                    **self._filter_engine_sampling_kwargs(engine.generate, parsed_params),
+                )
+            except Exception as exc:
+                self._send_error_json(500, f"internal server error: {exc}", err_type="api_error")
+                return
+            parser = StreamParser(
+                start_in_thinking=start_in_thinking,
+                initial_think_tag=initial_think_tag,
+            )
+            events = parser.feed(str(res.get("text", "")))
+            events.extend(parser.flush())
+            budget_enforcer = ThinkingBudgetEnforcer(thinking_budget)
+            text_parts: list[str] = []
+            think_parts: list[str] = []
+            for ev in events:
+                if isinstance(ev, TextDelta):
+                    text_parts.append(ev.text)
+                elif isinstance(ev, ThinkDelta):
+                    if not budget_enforcer.exceeded:
+                        think_parts.append(ev.text)
+                        budget_enforcer.consume_reasoning(
+                            ev.text, n_tokens=max(1, len(ev.text.split()))
+                        )
+            think_text = "".join(think_parts)
+            content_text = "".join(text_parts)
+            out_parts: list[dict[str, Any]] = []
+            if think_text and include_thoughts:
+                out_parts.append({"text": think_text, "thought": True})
+            out_parts.append({"text": content_text})
+            in_tok = int(res.get("prompt_tokens", 0) or 0)
+            out_tok = int(res.get("completion_tokens", 0) or 0)
+            thought_tok = int(res.get("reasoning_tokens", 0) or 0)
+            if think_text and thought_tok == 0:
+                thought_tok = len(_encode_tokens_safe(tokenizer, think_text)) or len(
+                    think_text.split()
+                )
+            fr = "MAX_TOKENS" if res.get("finish_reason") == "length" else "STOP"
+            self._send_json(
+                200,
+                {
+                    "candidates": [
+                        {
+                            "content": {"role": "model", "parts": out_parts},
+                            "finishReason": fr,
+                            "index": 0,
+                        }
+                    ],
+                    "usageMetadata": {
+                        "promptTokenCount": in_tok,
+                        "candidatesTokenCount": out_tok,
+                        "thoughtsTokenCount": thought_tok,
+                        "totalTokenCount": in_tok + out_tok,
+                    },
+                },
+            )
+            return
+
+        try:
+            gen = engine.stream_generate(
+                prompt,
+                max_tokens=parsed_params["max_tokens"],
+                temperature=parsed_params["temperature"],
+                top_p=parsed_params["top_p"],
+                stop=parsed_params["stop"],
+                tenant_id=tenant_id,
+                **self._filter_engine_sampling_kwargs(engine.stream_generate, parsed_params),
+            )
+            first_chunk = next(gen, None)
+        except Exception as exc:
+            self._send_error_json(500, f"internal server error: {exc}", err_type="api_error")
+            return
+
+        self._start_sse()
+        parser = StreamParser(
+            start_in_thinking=start_in_thinking,
+            initial_think_tag=initial_think_tag,
+        )
+        budget_enforcer = ThinkingBudgetEnforcer(thinking_budget)
+        stream_think_parts: list[str] = []
+
+        def _emit_gem_chunk(chunk: Any) -> None:
+            parts_out: list[dict[str, Any]] = []
+            if chunk.text:
+                for ev in parser.feed(chunk.text):
+                    if isinstance(ev, ThinkDelta) and ev.text:
+                        if not budget_enforcer.exceeded:
+                            stream_think_parts.append(ev.text)
+                            budget_enforcer.consume_reasoning(ev.text, n_tokens=1)
+                            if include_thoughts:
+                                parts_out.append({"text": ev.text, "thought": True})
+                    elif isinstance(ev, TextDelta) and ev.text:
+                        parts_out.append({"text": ev.text})
+            if chunk.finish_reason is not None:
+                for ev in parser.flush():
+                    if isinstance(ev, ThinkDelta) and ev.text:
+                        if not budget_enforcer.exceeded:
+                            stream_think_parts.append(ev.text)
+                            budget_enforcer.consume_reasoning(ev.text, n_tokens=1)
+                            if include_thoughts:
+                                parts_out.append({"text": ev.text, "thought": True})
+                    elif isinstance(ev, TextDelta) and ev.text:
+                        parts_out.append({"text": ev.text})
+            if parts_out or chunk.finish_reason is not None:
+                cand: dict[str, Any] = {
+                    "content": {"role": "model", "parts": parts_out or [{"text": ""}]},
+                    "index": 0,
+                }
+                payload: dict[str, Any] = {"candidates": [cand]}
+                if chunk.finish_reason is not None:
+                    cand["finishReason"] = (
+                        "MAX_TOKENS" if chunk.finish_reason == "length" else "STOP"
+                    )
+                    in_tok = int(getattr(chunk, "prompt_tokens", 0) or 0)
+                    out_tok = int(getattr(chunk, "completion_tokens", 0) or 0)
+                    think_s = "".join(stream_think_parts)
+                    thought_tok = int(getattr(chunk, "reasoning_tokens", 0) or 0)
+                    if think_s and thought_tok == 0:
+                        thought_tok = len(_encode_tokens_safe(tokenizer, think_s)) or len(
+                            think_s.split()
+                        )
+                    payload["usageMetadata"] = {
+                        "promptTokenCount": in_tok,
+                        "candidatesTokenCount": out_tok,
+                        "thoughtsTokenCount": thought_tok,
+                        "totalTokenCount": in_tok + out_tok,
+                    }
+                self._write_sse(payload)
+
+        try:
+            if first_chunk is not None:
+                _emit_gem_chunk(first_chunk)
+                for chunk in gen:
+                    _emit_gem_chunk(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            if hasattr(gen, "close"):
+                gen.close()
+
+    def _handle_ollama_tags(self) -> None:
+        """Ollama API style: GET /api/tags."""
+        engine = self.server.engine
+        profile = _infer_model_api_profile(engine)
+        self._send_json(
+            200,
+            {
+                "models": [
+                    {
+                        "name": engine.model_name,
+                        "model": engine.model_name,
+                        "details": {
+                            "family": profile["family"],
+                            "format": "mate",
+                        },
+                    }
+                ]
+            },
+        )
+
+    def _handle_ollama_show(self) -> None:
+        """Ollama API style: POST /api/show."""
+        body = self._read_json_body(allow_empty=True)
+        if body is None:
+            return
+        engine = self.server.engine
+        profile = _infer_model_api_profile(engine)
+        tok = getattr(engine, "tokenizer", None)
+        caps = ["completion", "tools"]
+        if profile["supports_thinking"]:
+            caps.append("thinking")
+        self._send_json(
+            200,
+            {
+                "template": str(getattr(tok, "chat_template", "") or ""),
+                "capabilities": caps,
+                "details": {
+                    "family": profile["family"],
+                    "format": "mate",
+                },
+                "model_info": {
+                    "general.architecture": profile["family"],
+                    "context_length": int(getattr(engine, "max_seq_len", 4096) or 4096),
+                },
+            },
+        )
+
+    def _handle_ollama_chat(self) -> None:
+        """Ollama API style: POST /api/chat (supports think: bool | effort string)."""
+        body = self._read_json_body()
+        if body is None:
+            return
+        messages = self._normalize_chat_messages(body.get("messages"))
+        if messages is None:
+            return
+        opts = body.get("options") if isinstance(body.get("options"), dict) else {}
+        sampling_in: dict[str, Any] = {}
+        if "num_predict" in opts:
+            sampling_in["max_tokens"] = opts["num_predict"]
+        elif "max_tokens" in body:
+            sampling_in["max_tokens"] = body["max_tokens"]
+        for opt_k, mate_k in (
+            ("temperature", "temperature"),
+            ("top_p", "top_p"),
+            ("top_k", "top_k"),
+            ("min_p", "min_p"),
+            ("seed", "seed"),
+            ("stop", "stop"),
+            ("repeat_penalty", "repetition_penalty"),
+            ("presence_penalty", "presence_penalty"),
+            ("frequency_penalty", "frequency_penalty"),
+        ):
+            if opt_k in opts:
+                sampling_in[mate_k] = opts[opt_k]
+            elif mate_k in body:
+                sampling_in[mate_k] = body[mate_k]
+        parsed_params = self._parse_sampling_params(sampling_in)
+        if parsed_params is None:
+            return
+        thinking_ctrl = self._parse_thinking_controls(body)
+        if thinking_ctrl is None:
+            return
+
+        prompt, start_in_thinking, initial_think_tag = self._render_provider_prompt(
+            messages,
+            tools=body.get("tools"),
+            tool_choice=body.get("tool_choice"),
+            enable_thinking=thinking_ctrl["enable_thinking"],
+            reasoning_effort=thinking_ctrl["reasoning_effort"],
+            chat_template_kwargs=thinking_ctrl["chat_template_kwargs"],
+        )
+
+        engine = self.server.engine
+        model_id = str(body.get("model") or engine.model_name)
+        stream = bool(body.get("stream", True))
+        include_thoughts = bool(thinking_ctrl["include_thoughts"])
+        thinking_budget = thinking_ctrl["thinking_budget"]
+        tenant_id = str(body.get("tenant_id") or self.headers.get("X-Tenant-Id") or "")
+        call_id_fn = lambda _idx: f"call_{uuid.uuid4().hex[:24]}"
+
+        if not stream:
+            try:
+                res = engine.generate(
+                    prompt,
+                    max_tokens=parsed_params["max_tokens"],
+                    temperature=parsed_params["temperature"],
+                    top_p=parsed_params["top_p"],
+                    stop=parsed_params["stop"],
+                    tenant_id=tenant_id,
+                    **self._filter_engine_sampling_kwargs(engine.generate, parsed_params),
+                )
+            except Exception as exc:
+                self._send_error_json(500, f"internal server error: {exc}", err_type="api_error")
+                return
+            parser = StreamParser(
+                start_in_thinking=start_in_thinking,
+                initial_think_tag=initial_think_tag,
+                call_id_factory=call_id_fn,
+            )
+            events = parser.feed(str(res.get("text", "")))
+            events.extend(parser.flush())
+            budget_enforcer = ThinkingBudgetEnforcer(thinking_budget)
+            text_parts: list[str] = []
+            think_parts: list[str] = []
+            tool_calls_out: list[dict[str, Any]] = []
+            for ev in events:
+                if isinstance(ev, TextDelta):
+                    text_parts.append(ev.text)
+                elif isinstance(ev, ThinkDelta):
+                    if not budget_enforcer.exceeded:
+                        think_parts.append(ev.text)
+                        budget_enforcer.consume_reasoning(
+                            ev.text, n_tokens=max(1, len(ev.text.split()))
+                        )
+                elif isinstance(ev, ToolCallEnd):
+                    tool_calls_out.append(
+                        {"function": {"name": ev.name, "arguments": ev.arguments}}
+                    )
+            msg_out: dict[str, Any] = {"role": "assistant", "content": "".join(text_parts)}
+            think_text = "".join(think_parts)
+            if think_text and include_thoughts:
+                msg_out["thinking"] = think_text
+            if tool_calls_out:
+                msg_out["tool_calls"] = tool_calls_out
+            self._send_json(
+                200,
+                {
+                    "model": model_id,
+                    "message": msg_out,
+                    "done": True,
+                    "done_reason": str(res.get("finish_reason") or "stop"),
+                    "prompt_eval_count": int(res.get("prompt_tokens", 0) or 0),
+                    "eval_count": int(res.get("completion_tokens", 0) or 0),
+                },
+            )
+            return
+
+        try:
+            gen = engine.stream_generate(
+                prompt,
+                max_tokens=parsed_params["max_tokens"],
+                temperature=parsed_params["temperature"],
+                top_p=parsed_params["top_p"],
+                stop=parsed_params["stop"],
+                tenant_id=tenant_id,
+                **self._filter_engine_sampling_kwargs(engine.stream_generate, parsed_params),
+            )
+            first_chunk = next(gen, None)
+        except Exception as exc:
+            self._send_error_json(500, f"internal server error: {exc}", err_type="api_error")
+            return
+
+        self.send_response(200)
+        self._send_cors_headers()
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+        parser = StreamParser(
+            start_in_thinking=start_in_thinking,
+            initial_think_tag=initial_think_tag,
+            call_id_factory=call_id_fn,
+        )
+        budget_enforcer = ThinkingBudgetEnforcer(thinking_budget)
+
+        def _write_ndjson(obj: dict[str, Any]) -> None:
+            self.wfile.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+            self.wfile.flush()
+
+        def _emit_ol_events(evs: list[Any]) -> None:
+            for ev in evs:
+                if isinstance(ev, TextDelta) and ev.text:
+                    _write_ndjson(
+                        {
+                            "model": model_id,
+                            "message": {"role": "assistant", "content": ev.text},
+                            "done": False,
+                        }
+                    )
+                elif isinstance(ev, ThinkDelta) and ev.text:
+                    if not budget_enforcer.exceeded:
+                        budget_enforcer.consume_reasoning(ev.text, n_tokens=1)
+                        if include_thoughts:
+                            _write_ndjson(
+                                {
+                                    "model": model_id,
+                                    "message": {"role": "assistant", "content": "", "thinking": ev.text},
+                                    "done": False,
+                                }
+                            )
+
+        def _process_ol_chunk(chunk: Any) -> None:
+            if chunk.text:
+                _emit_ol_events(parser.feed(chunk.text))
+            if chunk.finish_reason is not None:
+                _emit_ol_events(parser.flush())
+                _write_ndjson(
+                    {
+                        "model": model_id,
+                        "message": {"role": "assistant", "content": ""},
+                        "done": True,
+                        "done_reason": str(chunk.finish_reason),
+                        "prompt_eval_count": int(getattr(chunk, "prompt_tokens", 0) or 0),
+                        "eval_count": int(getattr(chunk, "completion_tokens", 0) or 0),
+                    }
+                )
+
+        try:
+            if first_chunk is not None:
+                _process_ol_chunk(first_chunk)
+                for chunk in gen:
+                    _process_ol_chunk(chunk)
         except (BrokenPipeError, ConnectionResetError):
             pass
         finally:

@@ -241,8 +241,29 @@ def parse_responses_request(
             raise ResponsesRequestError("field 'top_p' must be a number")
         top_p = float(raw_top_p)
 
+    merged_body: dict[str, Any] = dict(body)
+    raw_extra_body = body.get("extra_body")
+    if isinstance(raw_extra_body, dict):
+        for ek, ev in raw_extra_body.items():
+            if ek not in merged_body or merged_body[ek] is None:
+                merged_body[ek] = ev
+
     reasoning_effort: str | None = None
-    raw_reasoning = body.get("reasoning")
+    enable_thinking: bool | None = None
+    thinking_budget: int | None = None
+    chat_template_kwargs: dict[str, Any] | None = None
+
+    raw_ctk = merged_body.get("chat_template_kwargs")
+    if raw_ctk is not None:
+        if not isinstance(raw_ctk, dict):
+            raise ResponsesRequestError("field 'chat_template_kwargs' must be an object")
+        chat_template_kwargs = dict(raw_ctk)
+        if isinstance(chat_template_kwargs.get("enable_thinking"), bool):
+            enable_thinking = chat_template_kwargs["enable_thinking"]
+        if isinstance(chat_template_kwargs.get("reasoning_effort"), str):
+            reasoning_effort = chat_template_kwargs["reasoning_effort"].strip().lower()
+
+    raw_reasoning = merged_body.get("reasoning")
     if raw_reasoning is not None:
         if not isinstance(raw_reasoning, dict):
             raise ResponsesRequestError("field 'reasoning' must be an object")
@@ -250,7 +271,53 @@ def parse_responses_request(
         if effort is not None:
             if not isinstance(effort, str) or not effort.strip():
                 raise ResponsesRequestError("field 'reasoning.effort' must be a non-empty string")
-            reasoning_effort = effort.strip().lower()
+            eff_norm = effort.strip().lower()
+            if eff_norm in ("off", "disabled"):
+                eff_norm = "none"
+            elif eff_norm == "max":
+                eff_norm = "xhigh"
+            reasoning_effort = eff_norm
+        r_enabled = raw_reasoning.get("enabled")
+        if isinstance(r_enabled, bool):
+            enable_thinking = r_enabled
+        r_max = raw_reasoning.get("max_tokens")
+        if isinstance(r_max, int) and not isinstance(r_max, bool) and r_max >= 0:
+            thinking_budget = int(r_max)
+
+    raw_enable = merged_body.get("enable_thinking")
+    if raw_enable is not None:
+        if not isinstance(raw_enable, bool):
+            raise ResponsesRequestError("field 'enable_thinking' must be a boolean")
+        enable_thinking = raw_enable
+
+    raw_thinking = merged_body.get("thinking")
+    if raw_thinking is not None:
+        if isinstance(raw_thinking, bool):
+            enable_thinking = raw_thinking
+        elif isinstance(raw_thinking, dict):
+            tt = str(raw_thinking.get("type", "enabled")).strip().lower()
+            if tt in ("disabled", "none", "off"):
+                enable_thinking = False
+            elif tt in ("enabled", "adaptive"):
+                enable_thinking = True
+            bt = raw_thinking.get("budget_tokens")
+            if isinstance(bt, int) and not isinstance(bt, bool) and bt >= 0:
+                thinking_budget = int(bt)
+
+    raw_budget = merged_body.get("thinking_budget")
+    if raw_budget is not None:
+        if isinstance(raw_budget, bool) or not isinstance(raw_budget, int) or raw_budget < 0:
+            raise ResponsesRequestError("field 'thinking_budget' must be a non-negative integer")
+        thinking_budget = int(raw_budget)
+        if enable_thinking is None:
+            enable_thinking = thinking_budget > 0
+
+    if reasoning_effort == "none" and enable_thinking is None:
+        enable_thinking = False
+    elif reasoning_effort in ("minimal", "low", "medium", "high", "xhigh") and enable_thinking is None:
+        enable_thinking = True
+    elif enable_thinking is False and reasoning_effort is None:
+        reasoning_effort = "none"
 
     tools: list[dict[str, Any]] = []
     raw_tools = body.get("tools")
@@ -273,6 +340,9 @@ def parse_responses_request(
         "temperature": temperature,
         "top_p": top_p,
         "reasoning_effort": reasoning_effort,
+        "enable_thinking": enable_thinking,
+        "thinking_budget": thinking_budget,
+        "chat_template_kwargs": chat_template_kwargs,
         "tools": tools,
         "tool_choice": tool_choice,
         "response_format": response_format,

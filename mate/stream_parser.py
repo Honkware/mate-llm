@@ -78,10 +78,46 @@ class _State(Enum):
 
 _THINK_OPEN = "<think>"
 _THINK_CLOSE = "</think>"
+_THINK_TAG_PAIRS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("<think>", ("</think>",)),
+    ("<|channel>thought", ("<channel|>",)),
+    ("<thought>", ("</thought>",)),
+    ("<|thought|>", ("<|/thought|>", "</|thought|>")),
+    ("<thinking>", ("</thinking>",)),
+    ("<|begin_of_thought|>", ("<|end_of_thought|>",)),
+    ("<|channel|>analysis<|message|>", ("<|end|>",)),
+)
+_THINK_OPEN_TO_CLOSE: dict[str, tuple[str, ...]] = dict(_THINK_TAG_PAIRS)
+_THINK_OPEN_DELIMS: tuple[str, ...] = tuple(open_tag for open_tag, _ in _THINK_TAG_PAIRS)
+_DEFAULT_START_THINK_CLOSES: tuple[str, ...] = (
+    "</think>",
+    "<channel|>",
+    "</thought>",
+    "<|/thought|>",
+    "</|thought|>",
+    "</thinking>",
+    "<|end_of_thought|>",
+)
 _TOOL_OPEN = "<tool_call>"
 _TOOL_CLOSE = "</tool_call>"
 _FENCE_MARK = "```"
 _ALLOWED_FENCE_LANGS = frozenset(("", "json", "tool_call", "tool", "function_call"))
+
+
+def detect_prompt_thinking_state(prompt: str) -> tuple[bool, str | None]:
+    """Return ``(start_in_thinking, matched_open_tag)`` for a rendered prompt.
+
+    Recognizes Qwen/DeepSeek ``<think>``, Gemma 4 ``<|channel>thought``,
+    ``<thought>``, ``<|thought|>``, ``<thinking>``, ``<|begin_of_thought|>``,
+    and Harmony ``<|channel|>analysis<|message|>``.
+    """
+    stripped = prompt.rstrip()
+    if not stripped:
+        return False, None
+    for open_tag, _ in _THINK_TAG_PAIRS:
+        if stripped.endswith(open_tag):
+            return True, open_tag
+    return False, None
 
 # Fast-path matcher for streaming JSON arguments inside <tool_call> when "name"
 # precedes an object-valued "arguments" (or "parameters") field.
@@ -113,7 +149,11 @@ def _find_earliest_delimiter(text: str, delimiters: tuple[str, ...]) -> tuple[in
     best_delim = ""
     for delim in delimiters:
         idx = text.find(delim)
-        if idx != -1 and (best_idx == -1 or idx < best_idx):
+        if idx != -1 and (
+            best_idx == -1
+            or idx < best_idx
+            or (idx == best_idx and len(delim) > len(best_delim))
+        ):
             best_idx = idx
             best_delim = delim
     if best_idx == -1:
@@ -209,12 +249,14 @@ class StreamParser:
         parse_tool_calls: bool = True,
         parse_fenced_tool_calls: bool = True,
         start_in_thinking: bool = False,
+        initial_think_tag: str | None = None,
         call_id_factory: Callable[[int], str] | None = None,
     ) -> None:
         self.parse_thinking = bool(parse_thinking)
         self.parse_tool_calls = bool(parse_tool_calls)
         self.parse_fenced_tool_calls = bool(parse_fenced_tool_calls)
         self.start_in_thinking = bool(start_in_thinking)
+        self.initial_think_tag = initial_think_tag
         self._call_id_factory = call_id_factory or _default_call_id
         self._utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.reset()
@@ -223,6 +265,14 @@ class StreamParser:
         self._state = (
             _State.THINK if (self.start_in_thinking and self.parse_thinking) else _State.TEXT
         )
+        if self._state is _State.THINK:
+            self._active_think_close: tuple[str, ...] = (
+                _THINK_OPEN_TO_CLOSE.get(self.initial_think_tag, _DEFAULT_START_THINK_CLOSES)
+                if self.initial_think_tag is not None
+                else _DEFAULT_START_THINK_CLOSES
+            )
+        else:
+            self._active_think_close = (_THINK_CLOSE,)
         self._buf = ""
         self._next_tool_index = 0
         self._utf8_decoder.reset()
@@ -260,7 +310,7 @@ class StreamParser:
     def _text_open_delimiters(self) -> tuple[str, ...]:
         delims: list[str] = []
         if self.parse_thinking:
-            delims.append(_THINK_OPEN)
+            delims.extend(_THINK_OPEN_DELIMS)
         if self.parse_tool_calls:
             delims.append(_TOOL_OPEN)
             if self.parse_fenced_tool_calls:
@@ -269,8 +319,8 @@ class StreamParser:
 
     def _think_close_delimiters(self) -> tuple[str, ...]:
         if self.parse_tool_calls:
-            return (_THINK_CLOSE, _TOOL_OPEN)
-        return (_THINK_CLOSE,)
+            return (*self._active_think_close, _TOOL_OPEN)
+        return self._active_think_close
 
     def _alloc_tool_call(self) -> tuple[int, str]:
         idx = self._next_tool_index
@@ -407,7 +457,8 @@ class StreamParser:
                     if idx > 0:
                         events.append(TextDelta(self._buf[:idx]))
                     self._buf = self._buf[idx + len(delim) :]
-                    if delim == _THINK_OPEN:
+                    if delim in _THINK_OPEN_TO_CLOSE:
+                        self._active_think_close = _THINK_OPEN_TO_CLOSE[delim]
                         self._state = _State.THINK
                     elif delim == _TOOL_OPEN:
                         self._reset_tool_state()
@@ -432,7 +483,7 @@ class StreamParser:
                     if idx > 0:
                         events.append(ThinkDelta(self._buf[:idx]))
                     self._buf = self._buf[idx + len(delim) :]
-                    if delim == _THINK_CLOSE:
+                    if delim in self._active_think_close:
                         self._state = _State.TEXT
                     else:
                         self._reset_tool_state()
@@ -624,6 +675,7 @@ def parse_text(
     parse_tool_calls: bool = True,
     parse_fenced_tool_calls: bool = True,
     start_in_thinking: bool = False,
+    initial_think_tag: str | None = None,
     call_id_factory: Callable[[int], str] | None = None,
 ) -> ParsedStreamResult:
     """Convenience helper that runs StreamParser over a complete string."""
@@ -632,6 +684,7 @@ def parse_text(
         parse_tool_calls=parse_tool_calls,
         parse_fenced_tool_calls=parse_fenced_tool_calls,
         start_in_thinking=start_in_thinking,
+        initial_think_tag=initial_think_tag,
         call_id_factory=call_id_factory,
     )
     events = parser.feed(text)

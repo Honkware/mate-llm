@@ -132,6 +132,30 @@ def _bundled_prebuilt_candidates() -> tuple[Path, ...]:
     )
 
 
+def _has_bundled_module(module_name: str) -> bool:
+    """Return True when an AOT-compiled extension submodule is bundled inside the wheel."""
+    if os.environ.get("MATE_CUDA_FORCE_REBUILD", "").strip() == "1":
+        return False
+    try:
+        spec = importlib.util.find_spec(module_name)
+        if spec is None or not spec.origin:
+            return False
+        origin = str(spec.origin)
+        return origin.endswith((".pyd", ".so")) and Path(origin).is_file()
+    except Exception:
+        return False
+
+
+def _try_import_bundled_module(module_name: str) -> Any | None:
+    """Import an AOT-compiled extension submodule bundled inside a precompiled wheel."""
+    if not _has_bundled_module(module_name):
+        return None
+    try:
+        return importlib.import_module(module_name)
+    except Exception:
+        return None
+
+
 def _expected_cache_build_dir(fp: dict[str, str], prefix: str = "mate_cuda") -> Path:
     base = Path(os.environ.get("MATE_CUDA_EXT_CACHE", str(_DEFAULT_CACHE_DIR)))
     return base / f"{prefix}_t{fp['torch']}_cu{fp['cuda']}_{fp['arch']}_{fp['flags_hash']}"
@@ -149,6 +173,9 @@ def _has_prebuilt_so() -> bool:
                 return True
         except OSError:
             pass
+
+    if not _is_monolithic_by_env() and _has_bundled_module("mate.cuda_ext.mate_cuda_ext_core"):
+        return True
 
     for cand in _bundled_prebuilt_candidates():
         try:
@@ -176,8 +203,32 @@ def _has_prebuilt_so() -> bool:
     return False
 
 
+def _probe_prebuilt_core_available() -> bool:
+    """Check whether a matching prebuilt core binary exists on GitHub Releases (fast HEAD)."""
+    if os.environ.get("MATE_CUDA_EXT_PREBUILT", "").strip():
+        return False
+    if os.environ.get("MATE_CUDA_FORCE_REBUILD", "").strip() == "1":
+        return False
+    if os.environ.get("MATE_CUDA_NO_PREBUILT", "").strip() == "1":
+        return False
+    if os.environ.get("MATE_OFFLINE", "").strip() == "1" or os.environ.get("HF_HUB_OFFLINE", "").strip() == "1":
+        return False
+    url = _prebuilt_module_url("mate_cuda_ext_core")
+    if not url:
+        return False
+    import urllib.request
+
+    timeout = min(float(os.environ.get("MATE_PREBUILT_TIMEOUT", "20")), 5.0)
+    try:
+        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "mate-llm-prebuilt"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return getattr(resp, "status", 200) == 200
+    except Exception:
+        return False
+
+
 def is_available() -> bool:
-    """Return True when CUDA device and either a prebuilt .so or nvcc toolchain are ready."""
+    """Return True when CUDA device and either a prebuilt .so, downloadable prebuilt, or nvcc are ready."""
     global _IS_AVAILABLE_CACHE
     if _is_disabled_by_env():
         return False
@@ -190,7 +241,11 @@ def is_available() -> bool:
     if not bool(torch.cuda.is_available()) or getattr(torch.version, "hip", None) is not None:
         _IS_AVAILABLE_CACHE = False
         return False
-    avail = _has_prebuilt_so() or (_CSRC_PATH.is_file() and _find_nvcc() is not None)
+    avail = (
+        _has_prebuilt_so()
+        or (_CSRC_PATH.is_file() and _find_nvcc() is not None)
+        or _probe_prebuilt_core_available()
+    )
     _IS_AVAILABLE_CACHE = avail
     return avail
 
@@ -214,8 +269,59 @@ def _parse_arch_list_sm120_targets() -> tuple[bool, list[str]]:
     return True, targets
 
 
+def _parse_arch_list_gencodes() -> tuple[bool, list[str], bool]:
+    """Parse TORCH_CUDA_ARCH_LIST into explicit -gencode flags and whether sm_120a/121a is targeted.
+
+    Emitting explicit -gencode flags for EVERY architecture in TORCH_CUDA_ARCH_LIST
+    when 12.0/12.1 is present prevents PyTorch's _get_cuda_arch_flags() from silently
+    discarding non-120a architectures when it sees any '-gencode arch=...' flag.
+    """
+    raw = os.environ.get("TORCH_CUDA_ARCH_LIST", "").strip()
+    if not raw:
+        return False, [], False
+    cu_ver = str(torch.version.cuda or "").strip()
+    cu_parts = cu_ver.split(".")
+    cu_mm = (int(cu_parts[0]), int(cu_parts[1])) if len(cu_parts) >= 2 and cu_parts[0].isdigit() and cu_parts[1].isdigit() else (12, 8)
+
+    gencodes: list[str] = []
+    seen: set[str] = set()
+    has_sm120a = False
+
+    def _add(spec: str) -> None:
+        if spec not in seen:
+            seen.add(spec)
+            gencodes.extend(["-gencode", spec])
+
+    for token in raw.replace(",", " ").replace(";", " ").split():
+        cleaned = token.strip()
+        if not cleaned:
+            continue
+        want_ptx = cleaned.endswith("+PTX")
+        if want_ptx:
+            cleaned = cleaned[:-4]
+        explicit_a = cleaned.endswith("a")
+        if explicit_a:
+            cleaned = cleaned[:-1]
+        parts = cleaned.split(".")
+        if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+            continue
+        arch_num = f"{parts[0]}{parts[1]}"
+        if explicit_a:
+            _add(f"arch=compute_{arch_num}a,code=sm_{arch_num}a")
+            if arch_num in ("120", "121"):
+                has_sm120a = True
+        else:
+            _add(f"arch=compute_{arch_num},code=sm_{arch_num}")
+            if want_ptx:
+                _add(f"arch=compute_{arch_num},code=compute_{arch_num}")
+            if arch_num in ("120", "121") and cu_mm >= (12, 8):
+                _add(f"arch=compute_{arch_num}a,code=sm_{arch_num}a")
+                has_sm120a = True
+    return True, gencodes, has_sm120a
+
+
 def _extra_cuda_cflags() -> list[str]:
-    """Build nvcc flags, adding compute_120a/121a gencode only when targeting sm_120/121."""
+    """Build nvcc flags, adding compute_120a/121a gencode safely for single- and multi-arch builds."""
     env_threads = os.environ.get("MATE_NVCC_THREADS", "").strip()
     if env_threads.isdigit():
         nvcc_threads = env_threads
@@ -224,19 +330,20 @@ def _extra_cuda_cflags() -> list[str]:
         jobs = max(1, _default_max_jobs())
         nvcc_threads = str(max(1, min(4, cpus // jobs)))
     flags = ["-O3", "--expt-relaxed-constexpr", "--threads", nvcc_threads]
-    if os.name == "nt":
+    if os.name == "nt" and os.environ.get("MATE_CUDA_NO_MP", "").strip() != "1":
         flags.extend(["-Xcompiler", "/MP"])
-    arch_env_set, sm120_targets = _parse_arch_list_sm120_targets()
-    if not arch_env_set and torch.cuda.is_available():
+    arch_env_set, explicit_gencodes, has_sm120a = _parse_arch_list_gencodes()
+    if arch_env_set:
+        if explicit_gencodes:
+            flags.extend(explicit_gencodes)
+        if has_sm120a:
+            flags.append("-DMATE_ARCH_SM120A=1")
+    elif torch.cuda.is_available():
         major, minor = torch.cuda.get_device_capability()
         if (major, minor) == (12, 0):
-            sm120_targets = ["120"]
+            flags.extend(["-gencode", "arch=compute_120a,code=sm_120a", "-DMATE_ARCH_SM120A=1"])
         elif (major, minor) == (12, 1):
-            sm120_targets = ["121"]
-    if sm120_targets:
-        for sm in sm120_targets:
-            flags.extend(["-gencode", f"arch=compute_{sm}a,code=sm_{sm}a"])
-        flags.append("-DMATE_ARCH_SM120A=1")
+            flags.extend(["-gencode", "arch=compute_121a,code=sm_121a", "-DMATE_ARCH_SM120A=1"])
     return flags
 
 
@@ -710,10 +817,22 @@ def _jit_compile_module(
 
 
 def _mate_package_version() -> str | None:
-    """Resolve installed mate-llm package version (with pyproject.toml fallback)."""
+    """Resolve base mate-llm package version (stripping any PEP 440 +local wheel tag)."""
     try:
         import importlib.metadata
-        return importlib.metadata.version("mate-llm")
+
+        ver = importlib.metadata.version("mate-llm")
+        if ver:
+            return ver.split("+", 1)[0].strip()
+    except Exception:
+        pass
+    try:
+        version_py = _PKG_DIR / "_version.py"
+        if version_py.is_file():
+            for line in version_py.read_text(encoding="utf-8").splitlines():
+                s = line.strip()
+                if s.startswith("__version__") and "=" in s:
+                    return s.split("=", 1)[1].strip().strip('"').strip("'").split("+", 1)[0]
     except Exception:
         pass
     try:
@@ -722,14 +841,17 @@ def _mate_package_version() -> str | None:
             for line in pyproject.read_text(encoding="utf-8").splitlines():
                 s = line.strip()
                 if s.startswith("version") and "=" in s:
-                    return s.split("=", 1)[1].strip().strip('"').strip("'")
+                    return s.split("=", 1)[1].strip().strip('"').strip("'").split("+", 1)[0]
     except Exception:
         pass
     return None
 
 
-def _prebuilt_core_asset_name(version: str | None = None) -> str | None:
-    """Return the deterministic GitHub Release asset name for mate_cuda_ext_core."""
+def _prebuilt_module_asset_name(
+    module_name: str,
+    version: str | None = None,
+) -> str | None:
+    """Return the deterministic GitHub Release asset name for a prebuilt CUDA module."""
     cuda_ver = str(torch.version.cuda or "").strip()
     if not cuda_ver:
         return None
@@ -749,11 +871,42 @@ def _prebuilt_core_asset_name(version: str | None = None) -> str | None:
         version = _mate_package_version()
         if not version:
             return None
-    return f"mate_cuda_ext_core-{version}-{py_tag}-{plat}-{torch_tag}-{cu_tag}.{ext}"
+    else:
+        version = str(version).split("+", 1)[0].strip()
+    return f"{module_name}-{version}-{py_tag}-{plat}-{torch_tag}-{cu_tag}.{ext}"
 
 
-def _try_download_prebuilt_core(build_dir: Path, fp: dict[str, str]) -> Any | None:
-    """Attempt to download a matching prebuilt mate_cuda_ext_core binary from GitHub Releases.
+def _prebuilt_core_asset_name(version: str | None = None) -> str | None:
+    """Return the deterministic GitHub Release asset name for mate_cuda_ext_core."""
+    return _prebuilt_module_asset_name("mate_cuda_ext_core", version=version)
+
+
+def _prebuilt_frontier_asset_name(version: str | None = None) -> str | None:
+    """Return the deterministic GitHub Release asset name for mate_cuda_ext_frontier."""
+    return _prebuilt_module_asset_name("mate_cuda_ext_frontier", version=version)
+
+
+def _prebuilt_module_url(module_name: str, version: str | None = None) -> str | None:
+    mate_ver = (
+        str(version).split("+", 1)[0].strip() if version is not None else _mate_package_version()
+    )
+    asset = _prebuilt_module_asset_name(module_name, version=mate_ver)
+    if not asset or not mate_ver:
+        return None
+    base_url = os.environ.get("MATE_PREBUILT_BASE_URL", "").strip().rstrip("/")
+    if not base_url:
+        repo = os.environ.get("MATE_PREBUILT_REPO", "Honkware/mate-llm").strip()
+        base_url = f"https://github.com/{repo}/releases/download/v{mate_ver}"
+    return f"{base_url}/{asset}"
+
+
+def _try_download_prebuilt_module(
+    module_name: str,
+    ext_filename: str,
+    build_dir: Path,
+    fp: dict[str, str],
+) -> Any | None:
+    """Attempt to download a matching prebuilt CUDA extension binary from GitHub Releases.
 
     Returns the loaded extension module on success, or None to fall back to local JIT.
     Respects MATE_CUDA_NO_PREBUILT=1, MATE_CUDA_FORCE_REBUILD=1, and MATE_OFFLINE=1.
@@ -766,16 +919,10 @@ def _try_download_prebuilt_core(build_dir: Path, fp: dict[str, str]) -> Any | No
         return None
 
     mate_ver = _mate_package_version()
-    asset = _prebuilt_core_asset_name(version=mate_ver)
-    if not asset or not mate_ver:
+    asset = _prebuilt_module_asset_name(module_name, version=mate_ver)
+    bin_url = _prebuilt_module_url(module_name, version=mate_ver)
+    if not asset or not bin_url:
         return None
-
-    base_url = os.environ.get("MATE_PREBUILT_BASE_URL", "").strip().rstrip("/")
-    if not base_url:
-        repo = os.environ.get("MATE_PREBUILT_REPO", "Honkware/mate-llm").strip()
-        base_url = f"https://github.com/{repo}/releases/download/v{mate_ver}"
-
-    bin_url = f"{base_url}/{asset}"
     sha_url = f"{bin_url}.sha256"
 
     import urllib.request
@@ -787,7 +934,7 @@ def _try_download_prebuilt_core(build_dir: Path, fp: dict[str, str]) -> Any | No
             if getattr(resp, "status", 200) != 200:
                 return None
             print(
-                f"[mate] Downloading prebuilt core CUDA kernels ({asset})...",
+                f"[mate] Downloading prebuilt CUDA kernels ({asset})...",
                 file=sys.stderr,
                 flush=True,
             )
@@ -806,7 +953,7 @@ def _try_download_prebuilt_core(build_dir: Path, fp: dict[str, str]) -> Any | No
                 actual_sha = hashlib.sha256(data).hexdigest().lower()
                 if len(expected_sha) == 64 and actual_sha != expected_sha:
                     print(
-                        "[mate] Prebuilt CUDA binary SHA-256 mismatch; falling back to local JIT.",
+                        f"[mate] Prebuilt CUDA binary SHA-256 mismatch for {asset}; falling back to local JIT.",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -814,19 +961,19 @@ def _try_download_prebuilt_core(build_dir: Path, fp: dict[str, str]) -> Any | No
     except Exception:
         pass
 
-    target_so = build_dir / _CORE_EXT_FILENAME
-    tmp_so = build_dir / f".{_CORE_EXT_FILENAME}.{os.getpid()}.tmp"
+    target_so = build_dir / ext_filename
+    tmp_so = build_dir / f".{ext_filename}.{os.getpid()}.tmp"
     try:
         build_dir.mkdir(parents=True, exist_ok=True)
         tmp_so.write_bytes(data)
         os.replace(tmp_so, target_so)
-        mod = _load_so_module(target_so, module_name="mate_cuda_ext_core")
+        mod = _load_so_module(target_so, module_name=module_name)
         meta = dict(fp)
         meta["prebuilt_asset"] = asset
         (build_dir / "mate_cuda_meta.json").write_text(
             json.dumps(meta, indent=2), encoding="utf-8"
         )
-        print("[mate] Prebuilt core CUDA kernels ready.", file=sys.stderr, flush=True)
+        print(f"[mate] Prebuilt {module_name} ready.", file=sys.stderr, flush=True)
         return mod
     except Exception:
         try:
@@ -842,8 +989,24 @@ def _try_download_prebuilt_core(build_dir: Path, fp: dict[str, str]) -> Any | No
         return None
 
 
+def _try_download_prebuilt_core(build_dir: Path, fp: dict[str, str]) -> Any | None:
+    """Attempt to download a matching prebuilt mate_cuda_ext_core binary from GitHub Releases."""
+    return _try_download_prebuilt_module("mate_cuda_ext_core", _CORE_EXT_FILENAME, build_dir, fp)
+
+
+def _try_download_prebuilt_frontier(build_dir: Path, fp: dict[str, str]) -> Any | None:
+    """Attempt to download a matching prebuilt mate_cuda_ext_frontier binary from GitHub Releases."""
+    return _try_download_prebuilt_module(
+        "mate_cuda_ext_frontier", _FRONTIER_EXT_FILENAME, build_dir, fp
+    )
+
+
 def _load_core_extension() -> Any:
     with _CORE_LOCK:
+        bundled = _try_import_bundled_module("mate.cuda_ext.mate_cuda_ext_core")
+        if bundled is not None:
+            return bundled
+
         cuda_flags = _core_cuda_cflags()
         fp = _core_build_fingerprint(cuda_flags)
         build_dir = _core_cache_build_dir(fp)
@@ -881,6 +1044,11 @@ def _load_frontier_extension() -> Any:
         if _FRONTIER_BUILD_FAILED:
             raise RuntimeError(f"mate CUDA frontier extension build previously failed: {_LAST_ERROR}")
 
+        bundled = _try_import_bundled_module("mate.cuda_ext.mate_cuda_ext_frontier")
+        if bundled is not None:
+            _FRONTIER_MOD = bundled
+            return _FRONTIER_MOD
+
         cuda_flags = _extra_cuda_cflags()
         fp = _frontier_build_fingerprint(cuda_flags)
         build_dir = _frontier_cache_build_dir(fp)
@@ -890,6 +1058,11 @@ def _load_frontier_extension() -> Any:
         )
         if cached is not None:
             _FRONTIER_MOD = cached
+            return _FRONTIER_MOD
+
+        downloaded = _try_download_prebuilt_frontier(build_dir, fp)
+        if downloaded is not None:
+            _FRONTIER_MOD = downloaded
             return _FRONTIER_MOD
 
         if not _FRONTIER_CSRC_PATH.is_file() or _find_nvcc() is None:

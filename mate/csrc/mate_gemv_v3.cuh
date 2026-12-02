@@ -36,7 +36,7 @@
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && \
     (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL) || \
-     defined(__CUDA_ARCH_FAMILY_SPECIFIC__) || defined(MATE_ARCH_SM120A))
+     defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
 #define MATE_V3_HAS_SM120A_PTX 1
 #else
 #define MATE_V3_HAS_SM120A_PTX 0
@@ -15275,7 +15275,7 @@ torch::Tensor mate_cuda_trellis_gemm_t2tc(
     bool use_two_term_fp4 = false;
     bool use_split_e2m1 = false;
 #if MATE_V3_ENABLE_SM120A_KERNELS
-    if (dev_prop->major >= 12 && trellis_depth <= 10 &&
+    if (dev_prop->major == 12 && dev_prop->minor == 0 && trellis_depth <= 10 &&
         (bits == 2 || bits == 3 || bits == 4) && fp4_act_mode >= 0) {
         if (fp4_act_mode == 3) {
             launch_nvfp4 = true;
