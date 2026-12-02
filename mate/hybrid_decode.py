@@ -3169,7 +3169,7 @@ class HybridFastDecodeRunner:
         self,
         model_dir: str | Path,
         *,
-        quantize_4bit: bool = True,
+        quantize_4bit: bool | None = None,
     ) -> bool:
         """Load and attach a NativeMTPDrafter from ``mtp_drafter.safetensors`` in ``model_dir``.
 
@@ -3193,14 +3193,28 @@ class HybridFastDecodeRunner:
         if not callable(loader):
             return False
 
+        if quantize_4bit is None:
+            # Prefer native BF16 (direct cuBLAS GEMV, zero dequant temp buffers) when
+            # >= 1.5 GB free VRAM is available; use compact Int4 only under tight VRAM.
+            use_q4 = False
+            if self.device.type == "cuda" and torch.cuda.is_available():
+                try:
+                    free_bytes, _ = torch.cuda.mem_get_info(self.device)
+                    use_q4 = free_bytes < int(1.5 * 1024**3)
+                except Exception:
+                    use_q4 = False
+        else:
+            use_q4 = bool(quantize_4bit)
+
+        mtp_max_seq = min(int(self.max_seq_len), 2048)
         cand_kwargs: dict[str, Any] = {
             "model": self.model,
             "embed_tokens": self._embed_tokens,
             "lm_head": self._lm_head,
             "device": self.device,
             "dtype": self.dtype,
-            "quantize_4bit": bool(quantize_4bit),
-            "max_seq_len": self.max_seq_len,
+            "quantize_4bit": use_q4,
+            "max_seq_len": mtp_max_seq,
             "config": getattr(self.model, "config", None),
         }
         call_kwargs: dict[str, Any] = {}
@@ -3217,7 +3231,7 @@ class HybridFastDecodeRunner:
             call_kwargs = {
                 "model": self.model,
                 "device": self.device,
-                "quantize_4bit": bool(quantize_4bit),
+                "quantize_4bit": use_q4,
             }
 
         try:
@@ -3249,9 +3263,9 @@ class HybridFastDecodeRunner:
             self._draft_router.ar_drafter = drafter
         import sys as _sys
 
-        q_label = "Int4" if quantize_4bit else "BF16"
+        q_label = "Int4" if use_q4 else "BF16"
         print(
-            f"[mate] Attached NativeMTPDrafter ({q_label}) from {mtp_path.name}.",
+            f"[mate] Attached NativeMTPDrafter ({q_label}, ctx={mtp_max_seq}) from {mtp_path.name}.",
             file=_sys.stderr,
             flush=True,
         )

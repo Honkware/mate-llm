@@ -1300,15 +1300,22 @@ class _StaticCausalSelfAttn(nn.Module):
 
         k_all = self.kv_ring._k_buf
         v_all = self.kv_ring._v_buf
-        if self.num_heads != self.num_kv_heads:
-            rep = self.num_heads // self.num_kv_heads
-            k_att = k_all.repeat_interleave(rep, dim=1)
-            v_att = v_all.repeat_interleave(rep, dim=1)
-        else:
-            k_att, v_att = k_all, v_all
-
         attn_mask = (k_pos_buf <= pos_buf).view(1, 1, 1, self.max_seq_len)
-        attn_out = F.scaled_dot_product_attention(q, k_att, v_att, attn_mask=attn_mask)
+        if self.num_heads != self.num_kv_heads:
+            try:
+                attn_out = F.scaled_dot_product_attention(
+                    q, k_all, v_all, attn_mask=attn_mask, enable_gqa=True
+                )
+            except TypeError:
+                rep = self.num_heads // self.num_kv_heads
+                attn_out = F.scaled_dot_product_attention(
+                    q,
+                    k_all.repeat_interleave(rep, dim=1),
+                    v_all.repeat_interleave(rep, dim=1),
+                    attn_mask=attn_mask,
+                )
+        else:
+            attn_out = F.scaled_dot_product_attention(q, k_all, v_all, attn_mask=attn_mask)
 
         if gate is not None:
             attn_out = (attn_out.float() * torch.sigmoid(gate.float())).to(dtype=attn_out.dtype)

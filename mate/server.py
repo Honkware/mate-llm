@@ -5441,6 +5441,16 @@ class MateEngine:
             draft_model=self.draft_model,
             draft_bits=self.draft_bits,
         )
+        if (
+            self.step_backend is not None
+            and self.speculative in ("auto", "router", "native_mtp", "mtp")
+            and self.draft_model is None
+            and hasattr(self.step_backend, "_maybe_auto_attach_native_mtp")
+        ):
+            try:
+                self.step_backend._maybe_auto_attach_native_mtp()
+            except Exception:
+                pass
         eff_frontier_replay = bool(
             self.enable_frontier_replay or _supports_gdn_prefix_cache(self.step_backend)
         )
