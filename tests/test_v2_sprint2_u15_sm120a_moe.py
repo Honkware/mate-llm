@@ -215,7 +215,9 @@ def test_u15_sm120a_guard_and_ptx_mma_helpers() -> None:
     assert "__CUDA_ARCH_FEAT_SM121_ALL" in guard_txt
     assert "__CUDA_ARCH_SPECIFIC__" in guard_txt
     assert "__CUDA_ARCH_FAMILY_SPECIFIC__" in guard_txt
-    assert "MATE_ARCH_SM120A" in guard_txt
+    # Global MATE_ARCH_SM120A must stay host-only so multi-arch compute_120 PTX passes compile.
+    assert "MATE_ARCH_SM120A" not in guard_txt
+    assert "defined(MATE_ARCH_SM120A)" in src
 
     # Verify mma_m16n8k64_nvf4_sm120a PTX and guard.
     nvf4_body = _extract_function_body(src, r"void\s+mma_m16n8k64_nvf4_sm120a\s*\([^)]*\)")

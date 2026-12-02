@@ -169,6 +169,31 @@ jobs:
           python -m pip install --index-url ${{ matrix.torch_index }} "torch==${{ matrix.torch_mm }}.*"
           python -c "import torch; print('Installed torch:', torch.__version__, 'CUDA:', torch.version.cuda)"
 
+      - name: Patch PyTorch Windows compiled_autograd.h for nvcc C2872
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          python - <<'PY'
+          import re
+          from pathlib import Path
+          import torch
+
+          hdr = (
+              Path(torch.__file__).resolve().parent
+              / "include"
+              / "torch"
+              / "csrc"
+              / "dynamo"
+              / "compiled_autograd.h"
+          )
+          if hdr.is_file():
+              src = hdr.read_text(encoding="utf-8")
+              patched = re.sub(r"(?<!:)\bstd::", "::std::", src)
+              if patched != src:
+                  hdr.write_text(patched, encoding="utf-8")
+                  print(f"Patched {hdr} for Windows nvcc C2872 std ambiguity")
+          PY
+
       - name: Pin wheel torch ABI metadata
         shell: bash
         run: |

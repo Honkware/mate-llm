@@ -317,7 +317,8 @@ def test_mate_sparse_r4kv_source_fa4_exp2_and_blasst_vskip() -> None:
     assert "MATE_SPARSE_SM120A_FMA_EXP2" in src
     assert "defined(MATE_USE_FMA_EXP2)" in src
     assert "defined(__CUDA_ARCH_FEAT_SM120_ALL)" in src
-    assert "defined(MATE_ARCH_SM120A)" in src
+    assert "defined(__CUDA_ARCH_SPECIFIC__)" in src
+    assert "defined(__CUDA_ARCH_FAMILY_SPECIFIC__)" in src
 
     exp_m = re.search(
         r"__device__ __forceinline__ float sparse_fast_exp2f\(float x\)\s*\{(.*?)\n\}",
