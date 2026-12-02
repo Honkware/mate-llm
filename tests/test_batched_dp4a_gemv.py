@@ -66,8 +66,31 @@ def test_cuda_source_syntax_and_batched_symbols():
     v3_text = (csrc_dir / "mate_gemv_v3.cuh").read_text(encoding="ascii")
     assert "trellis_gemv_v3_i8_b3_alu_batched_kernel" in v3_text
     assert "trellis_gemv_v3_i8_b4_alu_batched_kernel" in v3_text
+    assert "trellis_gemv_v3_i8_b3_alu_streamk_batched_kernel" in v3_text
+    assert "trellis_gemv_v3_i8_b4_alu_streamk_batched_kernel" in v3_text
+    assert "v3_get_streamk_batched_workspace" in v3_text
+    assert "v3_prefer_b3_alu_streamk_batched_carveout_once" in v3_text
+    assert "v3_prefer_b4_alu_streamk_batched_carveout_once" in v3_text
+    assert "v3_batched_streamk_requested" in v3_text
+    assert "MATE_BATCHED_KERNEL" in v3_text
     assert "mate_cuda_trellis_gemv_v3_i8_batched_preq" in v3_text
     assert "dispatch_trellis_gemv_v3_i8_batched" in v3_text
+
+    # Stream-K batched kernels must remain zero-SMEM and zero-__syncthreads.
+    sk_b3_start = v3_text.index("trellis_gemv_v3_i8_b3_alu_streamk_batched_kernel(")
+    sk_b3_end = v3_text.index("trellis_gemv_v3_i8_b4_lut1k_kernel(")
+    sk_b3_body = v3_text[sk_b3_start:sk_b3_end]
+    assert "__syncthreads" not in sk_b3_body
+    assert "__shared__" not in sk_b3_body
+    assert "v3_ldg_weight_na_u4(ptr0 + lane)" in sk_b3_body
+
+    sk_b4_start = v3_text.index("trellis_gemv_v3_i8_b4_alu_streamk_batched_kernel(")
+    sk_b4_body = v3_text[sk_b4_start:sk_b3_start]
+    assert "__syncthreads" not in sk_b4_body
+    assert "__shared__" not in sk_b4_body
+
+    t2tc_text = (csrc_dir / "mate_t2tc.cu").read_text(encoding="ascii")
+    assert "mate_cuda_trellis_gemv_v3_i8_batched_preq" in t2tc_text
 
     imma_text = (csrc_dir / "mate_imma_m8.cuh").read_text(encoding="ascii")
     assert "imma_prefer_l1_carveout_once" in imma_text
@@ -101,6 +124,26 @@ def test_cuda_source_syntax_and_batched_symbols():
     assert "sh_pair_lut" not in coal_body
     assert "__syncthreads" not in coal_body
     assert "sh_w[IMMA_M8_WARPS_PER_BLOCK][4][100]" in coal_body
+
+    # Round-10 Stream-K 384B coalesced IMMA kernel and persistent workspace checks.
+    assert "trellis_ih4_imma_streamk_b3_s64_kernel" in imma_text
+    assert "ImmaStreamKWorkspace" in imma_text
+    assert "imma_get_streamk_workspace" in imma_text
+    assert "imma_streamk_prefer_l1_carveout_once" in imma_text
+    assert "imma_streamk_enabled" in imma_text
+    assert "dispatch_imma_streamk_b3_s64" in imma_text
+    assert "MATE_IMMA_STREAMK" in imma_text
+
+    sk_imma_start = imma_text.index("trellis_ih4_imma_streamk_b3_s64_kernel(")
+    sk_imma_end = imma_text.index("imma_streamk_prefer_l1_carveout_once(")
+    sk_imma_body = imma_text[sk_imma_start:sk_imma_end]
+    assert "uint4 w[2][4][30];" in sk_imma_body
+    assert "float red[4][16][M_CAP];" in sk_imma_body
+    assert "v3_ldg_weight_na_u4(ptr_w + lane)" in sk_imma_body
+    assert "v3_ldg_weight_na_u4(ptr_w + 24 + lane)" in sk_imma_body
+    assert "imma_compute_group_step<" in sk_imma_body
+    assert "atomicExch(&streamk_count[q_idx], 0)" in sk_imma_body
+    assert "atomicExch(quad_slot + e, 0.0f)" in sk_imma_body
 
 
 @pytest.mark.parametrize("bits", [3, 4])
@@ -284,7 +327,7 @@ def test_batched_preq_wrapper_shapes(monkeypatch):
 
 @pytest.mark.parametrize("bits", [3, 4])
 @pytest.mark.parametrize("subspace_dim", [64, 128])
-@pytest.mark.parametrize("m_rows", [2, 4, 8, 12, 16, 17])
+@pytest.mark.parametrize("m_rows", [2, 4, 5, 8, 12, 16, 17])
 def test_ops_gemv_imma_m16_routing(
     monkeypatch, bits: int, subspace_dim: int, m_rows: int
 ):
@@ -341,6 +384,7 @@ def test_ops_gemv_imma_m16_routing(
     lut = torch.ones((1,), dtype=torch.float32)
 
     monkeypatch.delenv("MATE_USE_IMMA_M8", raising=False)
+    monkeypatch.delenv("MATE_BATCHED_KERNEL", raising=False)
     y_batched_default = _ops_gemv.trellis_gemv_v3_i8_batched_preq(
         x_i8, x_sc, packed, tile_sc, lut,
         out_features=out_features, padded_in=padded_in,
@@ -348,9 +392,12 @@ def test_ops_gemv_imma_m16_routing(
         subspace_dim=subspace_dim, out_dtype=torch.bfloat16,
     )
     assert y_batched_default.shape == (1, m_rows, out_features)
-    expected_default = (
-        f"imma:{m_rows}:{bits}:{subspace_dim}" if 5 <= m_rows <= 16 else f"dp4a:{m_rows}"
-    )
+    if bits == 3 and subspace_dim == 128 and m_rows <= 8:
+        expected_default = f"dp4a:{m_rows}"
+    else:
+        expected_default = (
+            f"imma:{m_rows}:{bits}:{subspace_dim}" if 5 <= m_rows <= 16 else f"dp4a:{m_rows}"
+        )
     assert calls == [expected_default]
     calls.clear()
 
@@ -808,3 +855,435 @@ def test_batched_preq_forwards_x_bias_to_imma(
     assert len(seen) == 1
     assert seen[0][0] == 15
     assert seen[0][1] is None
+
+
+@pytest.mark.parametrize("bits", [3, 4])
+@pytest.mark.parametrize("m_rows", [2, 4, 8, 16])
+def test_batched_kernel_env_dispatch(monkeypatch, bits: int, m_rows: int):
+    """Verify MATE_BATCHED_KERNEL=streamk|imma|batched and MATE_USE_IMMA_M8=1|0 dispatch."""
+    calls: list[str] = []
+
+    def fake_imma(*args):
+        calls.append(f"imma:{args[0].shape[0]}:{args[7]}")
+        return torch.zeros((args[0].shape[0], args[5]), dtype=torch.bfloat16)
+
+    def fake_batched(*args):
+        calls.append(f"streamk_or_batched:{args[0].shape[0]}:{args[7]}")
+        return torch.zeros((args[0].shape[0], args[5]), dtype=torch.bfloat16)
+
+    def fake_t2tc_cpp(*args):
+        calls.append(f"t2tc:{args[0].shape[0]}")
+        return torch.zeros((args[0].shape[0], args[6]), dtype=torch.bfloat16)
+
+    fake_ext = SimpleNamespace(
+        mate_cuda_trellis_ih4_imma_m8=fake_imma,
+        mate_cuda_trellis_gemv_v3_i8_batched_preq=fake_batched,
+        mate_cuda_trellis_gemv_v3_i8_preq=fake_batched,
+        mate_cuda_trellis_gemm_t2tc=fake_t2tc_cpp,
+    )
+    monkeypatch.delenv("MATE_FORCE_T2TC", raising=False)
+    monkeypatch.setattr(_ops_gemv, "get_cuda_ext", lambda: fake_ext)
+    monkeypatch.setattr(_ops_gemv, "_use_direct_ext", lambda: True)
+    monkeypatch.setattr(_ops_gemv, "_device_is_sm80_plus", lambda _dev: True)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _self: True))
+
+    padded_in = 256
+    out_features = 128
+    subspace_dim = 64
+    n_groups = padded_in // subspace_dim
+    a0 = IH4_DP4A_MULT & 0xFFFF
+    a1 = (IH4_DP4A_MULT >> 16) & 0xFFFF
+
+    x_i8 = torch.zeros((m_rows, padded_in), dtype=torch.int8)
+    x_sc = torch.ones((m_rows, n_groups), dtype=torch.float32)
+    packed = torch.zeros((64,), dtype=torch.uint8)
+    tile_sc = torch.ones((64,), dtype=torch.float16)
+    lut = torch.ones((1,), dtype=torch.float32)
+
+    def call_batched():
+        return _ops_gemv.trellis_gemv_v3_i8_batched_preq(
+            x_i8, x_sc, packed, tile_sc, lut,
+            out_features=out_features, padded_in=padded_in,
+            bits=bits, trellis_depth=10, a0=a0, a1=a1,
+            subspace_dim=subspace_dim, out_dtype=torch.bfloat16,
+        )
+
+    # 1. MATE_BATCHED_KERNEL=streamk forces batched Stream-K path for both 3-bit and 4-bit.
+    monkeypatch.delenv("MATE_USE_IMMA_M8", raising=False)
+    monkeypatch.setenv("MATE_BATCHED_KERNEL", "streamk")
+    call_batched()
+    assert calls == [f"streamk_or_batched:{m_rows}:{bits}"]
+    calls.clear()
+
+    # 2. MATE_BATCHED_KERNEL=batched forces legacy non-Stream-K DP4A path (handled in C++).
+    monkeypatch.setenv("MATE_BATCHED_KERNEL", "batched")
+    call_batched()
+    assert calls == [f"streamk_or_batched:{m_rows}:{bits}"]
+    calls.clear()
+
+    # 3. MATE_BATCHED_KERNEL=imma forces IMMA path across M=2..16.
+    monkeypatch.setenv("MATE_BATCHED_KERNEL", "imma")
+    call_batched()
+    assert calls == [f"imma:{m_rows}:{bits}"]
+    calls.clear()
+
+    # 4. Explicit MATE_USE_IMMA_M8=1 overrides MATE_BATCHED_KERNEL=streamk for A/B benchmarking.
+    monkeypatch.setenv("MATE_BATCHED_KERNEL", "streamk")
+    monkeypatch.setenv("MATE_USE_IMMA_M8", "1")
+    call_batched()
+    assert calls == [f"imma:{m_rows}:{bits}"]
+    calls.clear()
+
+    # 5. Explicit MATE_USE_IMMA_M8=0 routes to batched path when MATE_BATCHED_KERNEL unset.
+    monkeypatch.delenv("MATE_BATCHED_KERNEL", raising=False)
+    monkeypatch.setenv("MATE_USE_IMMA_M8", "0")
+    call_batched()
+    assert calls == [f"streamk_or_batched:{m_rows}:{bits}"]
+    calls.clear()
+
+    # 6. Default trellis_gemm_t2tc routes 3-bit s=64 M=2..4 to batched Stream-K,
+    #    3-bit s=64 M=5..16 to Stream-K IMMA, and 3-bit s=128 M=2..8 to batched Stream-K.
+    monkeypatch.delenv("MATE_USE_IMMA_M8", raising=False)
+    monkeypatch.delenv("MATE_BATCHED_KERNEL", raising=False)
+    _ops_gemv.trellis_gemm_t2tc(
+        x_i8, x_sc, packed, tile_sc, lut,
+        out_features=out_features, padded_in=padded_in,
+        bits=bits, trellis_depth=10, a0=a0, a1=a1,
+        subspace_dim=64, out_dtype=torch.bfloat16,
+    )
+    expected_t2tc_s64 = (
+        f"streamk_or_batched:{m_rows}:3" if (bits == 3 and m_rows <= 4) else f"imma:{m_rows}:{bits}"
+    )
+    assert calls == [expected_t2tc_s64]
+    calls.clear()
+
+    x_sc_128 = torch.ones((m_rows, padded_in // 128), dtype=torch.float32)
+    _ops_gemv.trellis_gemm_t2tc(
+        x_i8, x_sc_128, packed, tile_sc, lut,
+        out_features=out_features, padded_in=padded_in,
+        bits=bits, trellis_depth=10, a0=a0, a1=a1,
+        subspace_dim=128, out_dtype=torch.bfloat16,
+    )
+    expected_t2tc_s128 = (
+        f"streamk_or_batched:{m_rows}:3" if (bits == 3 and m_rows <= 8) else f"imma:{m_rows}:{bits}"
+    )
+    assert calls == [expected_t2tc_s128]
+
+
+@pytest.mark.parametrize(
+    ("out_features", "n_groups", "subspace_dim", "m_rows", "sm_count"),
+    [
+        # Small-N Qwen3.8-27B shapes on RTX 5090 (170 SMs): heavy boundary splitting.
+        (5120, 80, 64, 4, 170),
+        (1024, 80, 64, 8, 170),
+        (5120, 40, 128, 16, 170),
+        # Non-power-of-2 / odd total_blocks / n_groups % 4 != 0 / tail out_features.
+        (103, 13, 64, 3, 58),
+        (75, 7, 128, 6, 32),
+        (17, 5, 64, 12, 16),
+        (64, 2, 128, 2, 58),
+    ],
+)
+def test_streamk_batched_partition_and_counter_equivalence(
+    out_features: int,
+    n_groups: int,
+    subspace_dim: int,
+    m_rows: int,
+    sm_count: int,
+):
+    """Verify Stream-K batched unit partitioning, boundary accumulation, and self-resetting counters."""
+    tile_rows = 256 // subspace_dim
+    total_blocks = (out_features + tile_rows - 1) // tile_rows
+    units_per_tile = (n_groups + 3) >> 2
+    total_units = total_blocks * units_per_tile
+    m_batch = 4 if m_rows <= 4 else (8 if m_rows <= 8 else 16)
+    occ_ctas = 6 if m_batch <= 8 else 4
+    warps_per_block = 4
+
+    max_ctas = total_units // warps_per_block
+    assert max_ctas >= 1
+    gx = sm_count * occ_ctas
+    if gx > max_ctas:
+        gx = (max_ctas // sm_count) * sm_count if max_ctas >= sm_count else max_ctas
+    gx = max(gx, 1)
+    num_warps = gx * warps_per_block
+    assert num_warps <= total_units
+
+    gen = torch.Generator().manual_seed(out_features * 13 + n_groups * 7 + m_rows)
+    # Per-group tile contributions: shape [total_blocks, tile_rows, n_groups, m_rows]
+    group_contribs = torch.randn(
+        (total_blocks, tile_rows, n_groups, m_rows), generator=gen, dtype=torch.float32
+    )
+    svh = torch.randn((out_features,), generator=gen, dtype=torch.float32)
+    residual = torch.randn((m_rows, out_features), generator=gen, dtype=torch.float32)
+
+    ref_full = group_contribs.sum(dim=2).reshape(total_blocks * tile_rows, m_rows)[:out_features].t()
+    ref_out = ref_full * svh.unsqueeze(0) + residual
+
+    # Persistent double-buffered scratch workspace across 3 consecutive launches (slots 0, 1, 0).
+    accum_ws = [
+        torch.zeros((total_blocks, tile_rows, m_batch), dtype=torch.float32),
+        torch.zeros((total_blocks, tile_rows, m_batch), dtype=torch.float32),
+    ]
+    count_ws = [
+        [0] * total_blocks,
+        [0] * total_blocks,
+    ]
+
+    for launch_idx in range(3):
+        slot = launch_idx & 1
+        accum_slot = accum_ws[slot]
+        count_slot = count_ws[slot]
+        y_out = torch.full((m_rows, out_features), float("nan"), dtype=torch.float32)
+        covered = [[0] * n_groups for _ in range(total_blocks)]
+        write_count = [0] * out_features
+
+        # Run warps in reversed order on odd launches to stress atomic arrival orderings.
+        warp_order = range(num_warps - 1, -1, -1) if (launch_idx & 1) else range(num_warps)
+        for wid in warp_order:
+            u0 = (total_units * wid) // num_warps
+            u1 = (total_units * (wid + 1)) // num_warps
+            assert u0 < u1
+            tile_idx = u0 // units_per_tile
+            tile_u0 = tile_idx * units_per_tile
+            u = u0
+            while u < u1:
+                tile_u1 = tile_u0 + units_per_tile
+                seg_u1 = u1 if u1 < tile_u1 else tile_u1
+                g_start = (u - tile_u0) * 4
+                g_end = min((seg_u1 - tile_u0) * 4, n_groups)
+                assert g_start < g_end
+                for g in range(g_start, g_end):
+                    covered[tile_idx][g] += 1
+
+                # Partial sum across [g_start, g_end) for all TILE_ROWS x m_rows.
+                partial = group_contribs[tile_idx, :, g_start:g_end, :].sum(dim=1)
+                is_full_tile = (u == tile_u0) and (seg_u1 == tile_u1)
+                if is_full_tile:
+                    for rr in range(tile_rows):
+                        r0 = tile_idx * tile_rows + rr
+                        if r0 < out_features:
+                            y_out[:, r0] = partial[rr] * svh[r0] + residual[:, r0]
+                            write_count[r0] += 1
+                else:
+                    first_w = (num_warps * (tile_u0 + 1) - 1) // total_units
+                    last_w = (num_warps * tile_u1 - 1) // total_units
+                    expected_parts = last_w - first_w + 1
+                    assert expected_parts >= 2
+                    for rr in range(tile_rows):
+                        r0 = tile_idx * tile_rows + rr
+                        if r0 < out_features:
+                            accum_slot[tile_idx, rr, :m_rows] += partial[rr]
+                    prev = count_slot[tile_idx]
+                    count_slot[tile_idx] = prev + 1
+                    is_last = prev == expected_parts - 1
+                    if is_last:
+                        count_slot[tile_idx] = 0
+                        for rr in range(tile_rows):
+                            r0 = tile_idx * tile_rows + rr
+                            if r0 < out_features:
+                                tot = accum_slot[tile_idx, rr, :m_rows].clone()
+                                accum_slot[tile_idx, rr, :m_rows] = 0.0
+                                y_out[:, r0] = tot * svh[r0] + residual[:, r0]
+                                write_count[r0] += 1
+
+                u = seg_u1
+                tile_idx += 1
+                tile_u0 = tile_u1
+
+        # Every (tile, g) computed exactly once, every row written exactly once, scratch reset to 0.
+        assert all(all(c == 1 for c in row) for row in covered)
+        assert all(w == 1 for w in write_count)
+        assert all(c == 0 for c in count_slot)
+        assert torch.equal(accum_slot, torch.zeros_like(accum_slot))
+        assert torch.allclose(y_out, ref_out, atol=1e-4, rtol=1e-4)
+
+
+def test_imma_streamk_b3_s64_smem_transpose_and_zero_bank_conflicts():
+    """Verify 4-warp 384B coalesced ping-pong SMEM transpose matches imma_compute_group_step with 0 bank conflicts."""
+    u4_per_tile = 6
+    smem_stride = 30
+
+    # 1. Verify zero bank conflicts across all 3 active 8-lane quarter-warps (0..7, 8..15, 16..23)
+    #    on both STS.128 writes (sh.w[buf][w][lane]) and transposed LDS.128 reads (sh.w[buf][ld_t][w*6 + ld_u4]).
+    for w in range(4):
+        for q_start in (0, 8, 16):
+            write_banks = [(w * smem_stride + lane) % 8 for lane in range(q_start, q_start + 8)]
+            assert len(set(write_banks)) == 8
+            read_banks = [
+                ((lane // u4_per_tile) * smem_stride + w * u4_per_tile + (lane % u4_per_tile)) % 8
+                for lane in range(q_start, q_start + 8)
+            ]
+            assert len(set(read_banks)) == 8
+
+    # 2. Verify bit-exact equivalence between 4-warp ping-pong coalesced load/transpose and
+    #    direct per-group loads across full 4-group chunks and partial tails (rem = 1, 2, 3, 4, 7).
+    for n_groups in (1, 2, 3, 4, 7, 10):
+        total_blocks = 5  # Test clamping when p_base + w >= total_blocks
+        packed_u4 = [
+            [[(blk * 1000 + g * 10 + u) for u in range(u4_per_tile)] for g in range(n_groups)]
+            for blk in range(total_blocks)
+        ]
+        for q_idx in range(2):
+            p_base = q_idx * 4
+            sh_w = [[[0] * smem_stride for _ in range(4)] for _ in range(2)]
+            buf_idx = 0
+            for g in range(0, n_groups, 4):
+                rem = min(4, n_groups - g)
+                lim = 24 if rem >= 4 else rem * u4_per_tile
+                # 4 warps each load 1 contiguous tile slice of `rem` groups (384 B when rem == 4).
+                for w in range(4):
+                    p_w = min(p_base + w, total_blocks - 1)
+                    for lane in range(24):
+                        if lane < lim:
+                            grp_off = lane // u4_per_tile
+                            u4_off = lane % u4_per_tile
+                            sh_w[buf_idx][w][lane] = packed_u4[p_w][g + grp_off][u4_off]
+                        else:
+                            sh_w[buf_idx][w][lane] = 0
+                # After __syncthreads(), warp w reads group g + w across all 4 tiles in imma_compute_group_step layout.
+                for w in range(4):
+                    g_w = g + w
+                    if g_w < n_groups:
+                        for lane in range(24):
+                            ld_t = lane // u4_per_tile
+                            ld_u4 = lane % u4_per_tile
+                            got = sh_w[buf_idx][ld_t][w * u4_per_tile + ld_u4]
+                            p_expected = min(p_base + ld_t, total_blocks - 1)
+                            expected = packed_u4[p_expected][g_w][ld_u4]
+                            assert got == expected
+                buf_idx ^= 1
+
+
+@pytest.mark.parametrize(
+    ("out_features", "n_groups", "m_rows", "sm_count"),
+    [
+        # Real Qwen3.8-27B / Gemma4 3-bit s=64 shapes on RTX 5090 (170 SMs) and RTX 4090 (128 SMs).
+        (5120, 80, 8, 170),
+        (5120, 80, 16, 170),
+        (1024, 80, 5, 170),
+        (5120, 80, 12, 128),
+        # Tail out_features (not multiple of 16), tail n_groups (not multiple of 4), small SM counts.
+        (103, 13, 6, 58),
+        (17, 5, 11, 16),
+        (15, 3, 2, 16),
+        (32, 1, 9, 8),
+    ],
+)
+def test_imma_streamk_b3_s64_partition_and_counter_equivalence(
+    out_features: int,
+    n_groups: int,
+    m_rows: int,
+    sm_count: int,
+):
+    """Verify CTA-level Stream-K IMMA quad partitioning, 4-warp sh.red reduction, and self-resetting scratch."""
+    total_quads = (out_features + 15) // 16
+    units_per_quad = (n_groups + 3) >> 2
+    total_units = total_quads * units_per_quad
+    n_tiles = 1 if m_rows <= 8 else 2
+    m_cap = n_tiles * 8
+    occ_ctas = 6 if m_rows <= 8 else 4
+
+    num_ctas = sm_count * occ_ctas
+    if num_ctas > total_units:
+        num_ctas = (total_units // sm_count) * sm_count if total_units >= sm_count else total_units
+    num_ctas = max(num_ctas, 1)
+    assert 1 <= num_ctas <= total_units
+
+    gen = torch.Generator().manual_seed(out_features * 17 + n_groups * 11 + m_rows)
+    # Per-group contributions: [total_quads, 16, n_groups, m_rows]
+    group_contribs = torch.randn(
+        (total_quads, 16, n_groups, m_rows), generator=gen, dtype=torch.float32
+    )
+    svh = torch.randn((out_features,), generator=gen, dtype=torch.float32)
+    residual = torch.randn((m_rows, out_features), generator=gen, dtype=torch.float32)
+
+    ref_full = group_contribs.sum(dim=2).reshape(total_quads * 16, m_rows)[:out_features].t()
+    ref_out = ref_full * svh.unsqueeze(0) + residual
+
+    # Persistent double-buffered [2, total_quads * 256] fp32 + [2, total_quads] int32 workspace.
+    accum_ws = [
+        torch.zeros((total_quads, 16 * m_cap), dtype=torch.float32),
+        torch.zeros((total_quads, 16 * m_cap), dtype=torch.float32),
+    ]
+    count_ws = [
+        [0] * total_quads,
+        [0] * total_quads,
+    ]
+
+    for launch_idx in range(3):
+        slot = launch_idx & 1
+        accum_slot = accum_ws[slot]
+        count_slot = count_ws[slot]
+        y_out = torch.full((m_rows, out_features), float("nan"), dtype=torch.float32)
+        covered = [[0] * n_groups for _ in range(total_quads)]
+        write_count = [0] * out_features
+
+        cta_order = range(num_ctas - 1, -1, -1) if (launch_idx & 1) else range(num_ctas)
+        for cta_id in cta_order:
+            u0 = (total_units * cta_id) // num_ctas
+            u1 = (total_units * (cta_id + 1)) // num_ctas
+            assert u0 < u1
+            q_idx = u0 // units_per_quad
+            quad_u0 = q_idx * units_per_quad
+            u = u0
+            while u < u1:
+                quad_u1 = quad_u0 + units_per_quad
+                seg_u1 = u1 if u1 < quad_u1 else quad_u1
+                g_start = (u - quad_u0) * 4
+                g_end = min((seg_u1 - quad_u0) * 4, n_groups)
+                assert g_start < g_end
+
+                # Model 4 warps each accumulating g = g_start + 4*k + w into sh.red[w][16][m_cap].
+                sh_red = torch.zeros((4, 16, m_cap), dtype=torch.float32)
+                for g in range(g_start, g_end, 4):
+                    for w in range(4):
+                        g_w = g + w
+                        if g_w < g_end:
+                            covered[q_idx][g_w] += 1
+                            sh_red[w, :, :m_rows] += group_contribs[q_idx, :, g_w, :]
+
+                cta_sum = sh_red.sum(dim=0)  # [16, m_cap]
+                row_base = q_idx * 16
+                is_full_quad = (u == quad_u0) and (seg_u1 == quad_u1)
+                if is_full_quad:
+                    for r_loc in range(16):
+                        row = row_base + r_loc
+                        if row < out_features:
+                            y_out[:, row] = cta_sum[r_loc, :m_rows] * svh[row] + residual[:, row]
+                            write_count[row] += 1
+                else:
+                    first_cta = (num_ctas * (quad_u0 + 1) - 1) // total_units
+                    last_cta = (num_ctas * quad_u1 - 1) // total_units
+                    expected_parts = last_cta - first_cta + 1
+                    assert expected_parts >= 2
+                    for r_loc in range(16):
+                        row = row_base + r_loc
+                        if row < out_features:
+                            base_e = r_loc * m_cap
+                            accum_slot[q_idx, base_e : base_e + m_rows] += cta_sum[r_loc, :m_rows]
+                    prev = count_slot[q_idx]
+                    count_slot[q_idx] = prev + 1
+                    is_last = prev == expected_parts - 1
+                    if is_last:
+                        count_slot[q_idx] = 0
+                        for r_loc in range(16):
+                            row = row_base + r_loc
+                            if row < out_features:
+                                base_e = r_loc * m_cap
+                                tot = accum_slot[q_idx, base_e : base_e + m_rows].clone()
+                                accum_slot[q_idx, base_e : base_e + m_rows] = 0.0
+                                y_out[:, row] = tot * svh[row] + residual[:, row]
+                                write_count[row] += 1
+
+                u = seg_u1
+                q_idx += 1
+                quad_u0 = quad_u1
+
+        assert all(all(c == 1 for c in row) for row in covered)
+        assert all(wc == 1 for wc in write_count)
+        assert all(c == 0 for c in count_slot)
+        assert torch.equal(accum_slot, torch.zeros_like(accum_slot))
+        assert torch.allclose(y_out, ref_out, atol=1e-4, rtol=1e-4)
+
+

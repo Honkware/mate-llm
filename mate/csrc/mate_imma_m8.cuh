@@ -7,9 +7,12 @@
 #include "mate_gemv_v3.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <mutex>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -1901,6 +1904,510 @@ static inline bool imma_coal_enabled() {
     return env != nullptr && env[0] == '1' && env[1] == '\0';
 }
 
+static inline bool imma_streamk_enabled() {
+    const char* env = std::getenv("MATE_IMMA_STREAMK");
+    if (env != nullptr && env[0] == '0' && env[1] == '\0') {
+        return false;
+    }
+    return true;
+}
+
+static constexpr int IMMA_STREAMK_NUM_SLOTS = 2;
+
+// Persistent per-device double-buffered Stream-K IMMA scratch workspace:
+//   - Allocated once (floor 2048 quads = 4 MB fp32 accum + 16 KB int32 counters)
+//     and grown on demand outside CUDA Graph capture (zero per-call alloc).
+//   - Two alternating slots keep adjacent PDL-overlapped launches race-free.
+//   - Every boundary tile-quad resets its own accum floats and int32 counter via atomicExch.
+struct ImmaStreamKWorkspace {
+    torch::Tensor accum;
+    torch::Tensor count;
+    std::vector<torch::Tensor> retired;
+    int64_t cap_quads = 0;
+};
+
+struct ImmaStreamKWorkspacePtrs {
+    float* accum = nullptr;
+    int32_t* count = nullptr;
+    int64_t accum_slot_stride = 0;
+    int64_t count_slot_stride = 0;
+};
+
+static inline int imma_next_streamk_slot() {
+    static std::atomic<uint32_t> s_slot{0};
+    return static_cast<int>(s_slot.fetch_add(1u, std::memory_order_relaxed) & 1u);
+}
+
+static inline ImmaStreamKWorkspacePtrs imma_get_streamk_workspace(
+    int dev_idx,
+    int64_t req_quads,
+    cudaStream_t stream) {
+    static std::mutex ws_mu;
+    static std::unordered_map<int, ImmaStreamKWorkspace> ws_map;
+    if (dev_idx < 0) {
+        cudaGetDevice(&dev_idx);
+    }
+    std::lock_guard<std::mutex> lock(ws_mu);
+    auto& ws = ws_map[dev_idx];
+    if (req_quads <= ws.cap_quads) {
+        ImmaStreamKWorkspacePtrs ptrs;
+        ptrs.accum = ws.accum.data_ptr<float>();
+        ptrs.count = ws.count.data_ptr<int32_t>();
+        ptrs.accum_slot_stride = ws.cap_quads * 256LL;
+        ptrs.count_slot_stride = ws.cap_quads;
+        return ptrs;
+    }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess ||
+        cap != cudaStreamCaptureStatusNone) {
+        return ImmaStreamKWorkspacePtrs{};
+    }
+    int64_t new_quads = (ws.cap_quads > 0) ? ws.cap_quads : 4096LL;
+    while (new_quads < req_quads) {
+        new_quads = (new_quads < (1LL << 30)) ? (new_quads * 2LL) : req_quads;
+    }
+    if (ws.accum.defined()) {
+        ws.retired.push_back(ws.accum);
+    }
+    if (ws.count.defined()) {
+        ws.retired.push_back(ws.count);
+    }
+    auto dev_opts = torch::TensorOptions().device(
+        torch::kCUDA, static_cast<c10::DeviceIndex>(dev_idx));
+    ws.accum = torch::zeros(
+        {IMMA_STREAMK_NUM_SLOTS, new_quads * 256LL}, dev_opts.dtype(torch::kFloat32));
+    ws.count = torch::zeros(
+        {IMMA_STREAMK_NUM_SLOTS, new_quads}, dev_opts.dtype(torch::kInt32));
+    ws.cap_quads = new_quads;
+
+    ImmaStreamKWorkspacePtrs ptrs;
+    ptrs.accum = ws.accum.data_ptr<float>();
+    ptrs.count = ws.count.data_ptr<int32_t>();
+    ptrs.accum_slot_stride = ws.cap_quads * 256LL;
+    ptrs.count_slot_stride = ws.cap_quads;
+    return ptrs;
+}
+
+// Kernel 1d: trellis_ih4_imma_streamk_b3_s64_kernel
+//   - Stream-K 384-byte contiguous coalesced LDG.128 + Swap-AB m16n8k32 IMMA
+//     for 3-bit L=10 subspace_dim=64, M=2..16 (zero split-K reduce kernel).
+//   - 1 CTA (128 threads = 4 warps) cooperates on 1 tile-quad (4 tiles = 16 rows):
+//       * Warp w loads 4 consecutive K-groups (24 uint4s = 384 B contiguous) of tile p0+w
+//         into ping-pong SMEM sh.w[buf][w][0..23] with register double-buffered prefetch.
+//       * After 1 __syncthreads() per 4 K-groups, warp w transposes and computes group g+w
+//         across all 4 tiles via imma_compute_group_step<64, 3, ..., 10, N_TILES, HAS_X_BIAS>.
+//       * Stride 30 (= 24 + 6 = 6 mod 8) eliminates all SMEM bank conflicts on both
+//         STS.128 writes and transposed LDS.128 reads (3,844 B at N_TILES=1, 4,100 B at N_TILES=2).
+template <
+    bool W_SCALES_FP16,
+    int N_TILES = 1,
+    bool HAS_X_BIAS = false,
+    int MIN_BLOCKS = (N_TILES == 1) ? 6 : 4>
+__global__ void __launch_bounds__(IMMA_M8_BLOCK_THREADS, MIN_BLOCKS)
+trellis_ih4_imma_streamk_b3_s64_kernel(
+    const int8_t* __restrict__ x_rot_i8,
+    const void* __restrict__ x_scales,
+    const int32_t* __restrict__ x_bias_ptr,
+    const uint32_t* __restrict__ packed_u32,
+    const void* __restrict__ tile_scales,
+    const float* __restrict__ lut_f32,
+    const void* __restrict__ residual_ptr,
+    const void* __restrict__ svh_ptr,
+    void* __restrict__ y_out,
+    float* __restrict__ streamk_accum,
+    int32_t* __restrict__ streamk_count,
+    int batch_m,
+    int out_features,
+    int padded_in,
+    uint32_t ih4_mult,
+    int x_scales_dtype_code,
+    int res_dtype_code,
+    int svh_dtype_code,
+    int out_dtype_code,
+    int total_quads,
+    int units_per_quad) {
+    static_assert(N_TILES == 1 || N_TILES == 2, "N_TILES must be 1 or 2");
+
+    constexpr int SUBSPACE_DIM = 64;
+    constexpr int TILE_ROWS = 4;
+    constexpr int U4_PER_TILE = 6;
+    constexpr int M_CAP = N_TILES * IMMA_M8_TILE;
+    constexpr int M_SHIFT = (N_TILES == 1) ? 3 : 4;
+
+    __shared__ __align__(16) union {
+        uint4 w[2][4][30];
+        float red[4][16][M_CAP];
+    } sh;
+    __shared__ int sh_is_last;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+    const int group_id = lane >> 2;
+    const int tid_in_grp = lane & 3;
+
+    const int64_t num_ctas = static_cast<int64_t>(gridDim.x);
+    const int64_t cta_id = static_cast<int64_t>(blockIdx.x);
+    const int64_t total_units =
+        static_cast<int64_t>(total_quads) * static_cast<int64_t>(units_per_quad);
+    const int u0 = static_cast<int>((total_units * cta_id) / num_ctas);
+    const int u1 = static_cast<int>((total_units * (cta_id + 1)) / num_ctas);
+    if (u0 >= u1) {
+        mate_v3::v3_pdl_wait_dependents();
+        mate_v3::v3_pdl_trigger_launch_completion();
+        return;
+    }
+
+    const int n_groups = padded_in / SUBSPACE_DIM;
+    const int padded_in_u32 = padded_in >> 2;
+    const int total_blocks = (out_features + TILE_ROWS - 1) / TILE_ROWS;
+    const float w_scale_mul = 2.0f * mate_v3::v3_ldg_nc_f32(lut_f32);
+
+    const int t_lo = group_id >> 2;
+    const int t_hi = t_lo + 2;
+    const int rr = group_id & 3;
+    const int ld_t = (lane < 24) ? (lane / U4_PER_TILE) : 0;
+    const int ld_u4 = (lane < 24) ? (lane - ld_t * U4_PER_TILE) : 0;
+
+    const uint4* packed_u4 = reinterpret_cast<const uint4*>(packed_u32);
+    const uint32_t* x_u32 = reinterpret_cast<const uint32_t*>(x_rot_i8);
+    const int64_t out_stride_m = static_cast<int64_t>(out_features);
+
+    int q_idx = u0 / units_per_quad;
+    int quad_u0 = q_idx * units_per_quad;
+    bool pdl_synced = false;
+
+    #pragma unroll 1
+    for (int u = u0; u < u1; ) {
+        const int quad_u1 = quad_u0 + units_per_quad;
+        const int seg_u1 = (u1 < quad_u1) ? u1 : quad_u1;
+        const int g_start = (u - quad_u0) * 4;
+        int g_end = (seg_u1 - quad_u0) * 4;
+        if (g_end > n_groups) {
+            g_end = n_groups;
+        }
+
+        const int row_base = q_idx * 16;
+        const int p_base = q_idx * 4;
+        const int r_lo = row_base + group_id;
+        const int r_hi = row_base + group_id + 8;
+        const int p_lo =
+            (p_base + t_lo < total_blocks) ? (p_base + t_lo) : (total_blocks - 1);
+        const int p_hi =
+            (p_base + t_hi < total_blocks) ? (p_base + t_hi) : (total_blocks - 1);
+        const int p_w =
+            (p_base + w < total_blocks) ? (p_base + w) : (total_blocks - 1);
+
+        const uint4* ptr_w =
+            packed_u4 + (static_cast<int64_t>(p_w) * n_groups + g_start) * U4_PER_TILE;
+
+        float acc[N_TILES][4];
+        #pragma unroll
+        for (int nt = 0; nt < N_TILES; ++nt) {
+            acc[nt][0] = 0.0f;
+            acc[nt][1] = 0.0f;
+            acc[nt][2] = 0.0f;
+            acc[nt][3] = 0.0f;
+        }
+
+        const int rem0 = g_end - g_start;
+        const int lim0 = (rem0 >= 4) ? 24 : (rem0 * U4_PER_TILE);
+        uint4 c_cur = (lane < lim0)
+            ? mate_v3::v3_ldg_weight_na_u4(ptr_w + lane)
+            : make_uint4(0u, 0u, 0u, 0u);
+
+        if (!pdl_synced) {
+            mate_v3::v3_pdl_wait_dependents();
+            pdl_synced = true;
+        }
+
+        int buf_idx = 0;
+        #pragma unroll 1
+        for (int g = g_start; g < g_end; g += 4) {
+            if (lane < 24) {
+                sh.w[buf_idx][w][lane] = c_cur;
+            }
+            uint4 c_next = make_uint4(0u, 0u, 0u, 0u);
+            const int g_next = g + 4;
+            if (g_next < g_end) {
+                const int rem_next = g_end - g_next;
+                const int lim_next = (rem_next >= 4) ? 24 : (rem_next * U4_PER_TILE);
+                if (lane < lim_next) {
+                    c_next = mate_v3::v3_ldg_weight_na_u4(ptr_w + 24 + lane);
+                }
+            }
+            __syncthreads();
+
+            const int g_w = g + w;
+            if (g_w < g_end) {
+                const uint4 grp_c = (lane < 24)
+                    ? sh.w[buf_idx][ld_t][w * U4_PER_TILE + ld_u4]
+                    : make_uint4(0u, 0u, 0u, 0u);
+                imma_compute_group_step<
+                    64, 3, W_SCALES_FP16, 10, N_TILES, HAS_X_BIAS>(
+                    g_w,
+                    grp_c,
+                    grp_c,
+                    x_u32,
+                    x_scales,
+                    x_bias_ptr,
+                    tile_scales,
+                    batch_m,
+                    out_features,
+                    padded_in_u32,
+                    n_groups,
+                    group_id,
+                    tid_in_grp,
+                    r_lo,
+                    r_hi,
+                    p_lo,
+                    p_hi,
+                    t_lo,
+                    t_hi,
+                    rr,
+                    ih4_mult,
+                    0u,
+                    0u,
+                    10u,
+                    w_scale_mul,
+                    x_scales_dtype_code,
+                    acc);
+            }
+
+            c_cur = c_next;
+            ptr_w += 24;
+            buf_idx ^= 1;
+        }
+
+        // Wait for all warps to finish reading sh.w before aliasing sh.red.
+        __syncthreads();
+
+        #pragma unroll
+        for (int nt = 0; nt < N_TILES; ++nt) {
+            const int m0 = nt * IMMA_M8_TILE + 2 * tid_in_grp;
+            sh.red[w][group_id][m0] = acc[nt][0];
+            sh.red[w][group_id][m0 + 1] = acc[nt][1];
+            sh.red[w][group_id + 8][m0] = acc[nt][2];
+            sh.red[w][group_id + 8][m0 + 1] = acc[nt][3];
+        }
+        __syncthreads();
+
+        const bool is_full_quad = (u == quad_u0) && (seg_u1 == quad_u1);
+        if (is_full_quad) {
+            #pragma unroll
+            for (int e = tid; e < 16 * M_CAP; e += IMMA_M8_BLOCK_THREADS) {
+                const int r_loc = e >> M_SHIFT;
+                const int m_loc = e & (M_CAP - 1);
+                const int row = row_base + r_loc;
+                if (row < out_features && m_loc < batch_m) {
+                    float tot = sh.red[0][r_loc][m_loc] +
+                                sh.red[1][r_loc][m_loc] +
+                                sh.red[2][r_loc][m_loc] +
+                                sh.red[3][r_loc][m_loc];
+                    if (svh_ptr != nullptr) {
+                        tot *= mate_v3::v3_to_f32_svh(svh_ptr, row, svh_dtype_code);
+                    }
+                    const int64_t out_idx =
+                        static_cast<int64_t>(m_loc) * out_stride_m + row;
+                    if (residual_ptr != nullptr) {
+                        tot += mate_v3::v3_load_typed(
+                            residual_ptr, out_idx, res_dtype_code);
+                    }
+                    mate_v3::v3_store_typed(y_out, out_idx, tot, out_dtype_code);
+                }
+            }
+        } else {
+            const int64_t first_cta =
+                (num_ctas * (static_cast<int64_t>(quad_u0) + 1) - 1) / total_units;
+            const int64_t last_cta =
+                (num_ctas * static_cast<int64_t>(quad_u1) - 1) / total_units;
+            const int expected_parts = static_cast<int>(last_cta - first_cta + 1);
+            float* quad_slot =
+                streamk_accum + static_cast<int64_t>(q_idx) * (16 * M_CAP);
+
+            #pragma unroll
+            for (int e = tid; e < 16 * M_CAP; e += IMMA_M8_BLOCK_THREADS) {
+                const int r_loc = e >> M_SHIFT;
+                const int m_loc = e & (M_CAP - 1);
+                const int row = row_base + r_loc;
+                if (row < out_features && m_loc < batch_m) {
+                    const float tot = sh.red[0][r_loc][m_loc] +
+                                      sh.red[1][r_loc][m_loc] +
+                                      sh.red[2][r_loc][m_loc] +
+                                      sh.red[3][r_loc][m_loc];
+                    atomicAdd(quad_slot + e, tot);
+                }
+            }
+            __threadfence();
+            __syncthreads();
+
+            if (tid == 0) {
+                const int prev = atomicAdd(&streamk_count[q_idx], 1);
+                const int last = (prev == expected_parts - 1) ? 1 : 0;
+                if (last) {
+                    atomicExch(&streamk_count[q_idx], 0);
+                }
+                sh_is_last = last;
+            }
+            __syncthreads();
+
+            if (sh_is_last) {
+                #pragma unroll
+                for (int e = tid; e < 16 * M_CAP; e += IMMA_M8_BLOCK_THREADS) {
+                    const int r_loc = e >> M_SHIFT;
+                    const int m_loc = e & (M_CAP - 1);
+                    const int row = row_base + r_loc;
+                    if (row < out_features && m_loc < batch_m) {
+                        float tot = atomicExch(quad_slot + e, 0.0f);
+                        if (svh_ptr != nullptr) {
+                            tot *= mate_v3::v3_to_f32_svh(
+                                svh_ptr, row, svh_dtype_code);
+                        }
+                        const int64_t out_idx =
+                            static_cast<int64_t>(m_loc) * out_stride_m + row;
+                        if (residual_ptr != nullptr) {
+                            tot += mate_v3::v3_load_typed(
+                                residual_ptr, out_idx, res_dtype_code);
+                        }
+                        mate_v3::v3_store_typed(
+                            y_out, out_idx, tot, out_dtype_code);
+                    }
+                }
+            }
+        }
+
+        u = seg_u1;
+        ++q_idx;
+        quad_u0 = quad_u1;
+        if (u < u1) {
+            __syncthreads();
+        }
+    }
+
+    if (!pdl_synced) {
+        mate_v3::v3_pdl_wait_dependents();
+    }
+    mate_v3::v3_pdl_trigger_launch_completion();
+}
+
+template <bool W_SCALES_FP16, int N_TILES, bool HAS_X_BIAS, int MIN_BLOCKS>
+static inline void imma_streamk_prefer_l1_carveout_once(cudaStream_t stream) {
+    static bool configured = false;
+    if (!configured) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
+            cap == cudaStreamCaptureStatusNone) {
+            cudaFuncSetAttribute(
+                trellis_ih4_imma_streamk_b3_s64_kernel<
+                    W_SCALES_FP16, N_TILES, HAS_X_BIAS, MIN_BLOCKS>,
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                25);
+            cudaGetLastError();
+            configured = true;
+        }
+    }
+}
+
+template <bool W_SCALES_FP16, int N_TILES>
+static inline void launch_imma_streamk_b3_s64_xbias(
+    dim3 grid,
+    bool use_pdl,
+    cudaStream_t stream,
+    const int8_t* x_rot_i8,
+    const void* x_scales,
+    const int32_t* x_bias_ptr,
+    const uint32_t* packed_u32,
+    const void* tile_scales,
+    const float* lut_f32,
+    const void* res_ptr,
+    const void* svh_ptr,
+    void* y_out,
+    float* streamk_accum,
+    int32_t* streamk_count,
+    int batch_m,
+    int out_features,
+    int padded_in,
+    uint32_t ih4_mult,
+    int x_scales_dtype_code,
+    int res_dtype_code,
+    int svh_dtype_code,
+    int out_dtype_code,
+    int total_quads,
+    int units_per_quad) {
+    constexpr int SK_MIN_BLOCKS = (N_TILES == 1) ? 6 : 4;
+    const dim3 block(IMMA_M8_BLOCK_THREADS);
+    if (x_bias_ptr != nullptr) {
+        imma_streamk_prefer_l1_carveout_once<
+            W_SCALES_FP16, N_TILES, true, SK_MIN_BLOCKS>(stream);
+        mate_v3::v3_launch_pdl(
+            trellis_ih4_imma_streamk_b3_s64_kernel<
+                W_SCALES_FP16, N_TILES, true, SK_MIN_BLOCKS>,
+            grid, block, 0, stream, use_pdl,
+            x_rot_i8, x_scales, x_bias_ptr, packed_u32, tile_scales, lut_f32,
+            res_ptr, svh_ptr, y_out, streamk_accum, streamk_count,
+            batch_m, out_features, padded_in, ih4_mult,
+            x_scales_dtype_code, res_dtype_code, svh_dtype_code, out_dtype_code,
+            total_quads, units_per_quad);
+    } else {
+        imma_streamk_prefer_l1_carveout_once<
+            W_SCALES_FP16, N_TILES, false, SK_MIN_BLOCKS>(stream);
+        mate_v3::v3_launch_pdl(
+            trellis_ih4_imma_streamk_b3_s64_kernel<
+                W_SCALES_FP16, N_TILES, false, SK_MIN_BLOCKS>,
+            grid, block, 0, stream, use_pdl,
+            x_rot_i8, x_scales, x_bias_ptr, packed_u32, tile_scales, lut_f32,
+            res_ptr, svh_ptr, y_out, streamk_accum, streamk_count,
+            batch_m, out_features, padded_in, ih4_mult,
+            x_scales_dtype_code, res_dtype_code, svh_dtype_code, out_dtype_code,
+            total_quads, units_per_quad);
+    }
+}
+
+template <bool W_SCALES_FP16>
+static inline void dispatch_imma_streamk_b3_s64(
+    dim3 grid,
+    bool use_pdl,
+    cudaStream_t stream,
+    const int8_t* x_rot_i8,
+    const void* x_scales,
+    const int32_t* x_bias_ptr,
+    const uint32_t* packed_u32,
+    const void* tile_scales,
+    const float* lut_f32,
+    const void* res_ptr,
+    const void* svh_ptr,
+    void* y_out,
+    float* streamk_accum,
+    int32_t* streamk_count,
+    int batch_m,
+    int out_features,
+    int padded_in,
+    uint32_t ih4_mult,
+    int x_scales_dtype_code,
+    int res_dtype_code,
+    int svh_dtype_code,
+    int out_dtype_code,
+    int total_quads,
+    int units_per_quad) {
+    if (batch_m <= 8) {
+        launch_imma_streamk_b3_s64_xbias<W_SCALES_FP16, 1>(
+            grid, use_pdl, stream,
+            x_rot_i8, x_scales, x_bias_ptr, packed_u32, tile_scales, lut_f32,
+            res_ptr, svh_ptr, y_out, streamk_accum, streamk_count,
+            batch_m, out_features, padded_in, ih4_mult,
+            x_scales_dtype_code, res_dtype_code, svh_dtype_code, out_dtype_code,
+            total_quads, units_per_quad);
+    } else {
+        launch_imma_streamk_b3_s64_xbias<W_SCALES_FP16, 2>(
+            grid, use_pdl, stream,
+            x_rot_i8, x_scales, x_bias_ptr, packed_u32, tile_scales, lut_f32,
+            res_ptr, svh_ptr, y_out, streamk_accum, streamk_count,
+            batch_m, out_features, padded_in, ih4_mult,
+            x_scales_dtype_code, res_dtype_code, svh_dtype_code, out_dtype_code,
+            total_quads, units_per_quad);
+    }
+}
+
 template <int SUBSPACE_DIM, int BITS, bool W_SCALES_FP16, int L_DEPTH, int N_TILES>
 static inline void launch_imma_m8_kernel_xbias(
     dim3 grid,
@@ -2235,6 +2742,79 @@ inline torch::Tensor mate_cuda_trellis_ih4_imma_m8(
         (dev_prop->multiProcessorCount > 0) ? dev_prop->multiProcessorCount : 58;
     const bool use_pdl = mate_v3::v3_device_supports_pdl(dev_prop->major);
 
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const uint32_t ih4_mult =
+        (static_cast<uint32_t>(a1 & 0xFFFF) << 16) |
+        static_cast<uint32_t>(a0 & 0xFFFF);
+    const uint32_t* pk_ptr = reinterpret_cast<const uint32_t*>(pk_c.data_ptr());
+
+    if (bits == 3 &&
+        subspace_dim == 64 &&
+        trellis_depth == 10 &&
+        batch_m >= 2 && batch_m <= 16 &&
+        !imma_pairlut_enabled() &&
+        !imma_coal_enabled() &&
+        imma_streamk_enabled()) {
+        const int64_t total_quads = (out_features + 15) / 16;
+        const int64_t units_per_quad = (n_groups + 3) >> 2;
+        const int64_t total_units = total_quads * units_per_quad;
+        if (total_quads > 0 && units_per_quad > 0 &&
+            total_units <= 0x7FFFFFFFLL) {
+            const int dev_idx = static_cast<int>(xi_c.device().index());
+            const ImmaStreamKWorkspacePtrs ws =
+                imma_get_streamk_workspace(dev_idx, total_quads, stream);
+            if (ws.accum != nullptr && ws.count != nullptr) {
+                const int occ_ctas = (batch_m <= 8) ? 6 : 4;
+                int num_ctas = sm_count * occ_ctas;
+                if (static_cast<int64_t>(num_ctas) > total_units) {
+                    const int max_ctas = static_cast<int>(total_units);
+                    num_ctas = (max_ctas >= sm_count)
+                        ? ((max_ctas / sm_count) * sm_count)
+                        : max_ctas;
+                }
+                if (num_ctas < 1) {
+                    num_ctas = 1;
+                }
+                const int slot = imma_next_streamk_slot();
+                float* accum_slot =
+                    ws.accum + static_cast<int64_t>(slot) * ws.accum_slot_stride;
+                int32_t* count_slot =
+                    ws.count + static_cast<int64_t>(slot) * ws.count_slot_stride;
+                const dim3 sk_grid(static_cast<unsigned int>(num_ctas), 1u, 1u);
+                if (w_scales_fp16) {
+                    dispatch_imma_streamk_b3_s64<true>(
+                        sk_grid, use_pdl, stream,
+                        xi_c.data_ptr<int8_t>(), xs_c.data_ptr(), x_bias_ptr,
+                        pk_ptr, ts_c.data_ptr(),
+                        lut_c.data_ptr<float>(), res_ptr, svh_ptr,
+                        y_out.data_ptr(),
+                        accum_slot, count_slot,
+                        static_cast<int>(batch_m), static_cast<int>(out_features),
+                        static_cast<int>(padded_in), ih4_mult,
+                        x_scales_dtype_code, res_dtype_code, svh_dtype_code,
+                        static_cast<int>(out_dtype_code),
+                        static_cast<int>(total_quads),
+                        static_cast<int>(units_per_quad));
+                } else {
+                    dispatch_imma_streamk_b3_s64<false>(
+                        sk_grid, use_pdl, stream,
+                        xi_c.data_ptr<int8_t>(), xs_c.data_ptr(), x_bias_ptr,
+                        pk_ptr, ts_c.data_ptr(),
+                        lut_c.data_ptr<float>(), res_ptr, svh_ptr,
+                        y_out.data_ptr(),
+                        accum_slot, count_slot,
+                        static_cast<int>(batch_m), static_cast<int>(out_features),
+                        static_cast<int>(padded_in), ih4_mult,
+                        x_scales_dtype_code, res_dtype_code, svh_dtype_code,
+                        static_cast<int>(out_dtype_code),
+                        static_cast<int>(total_quads),
+                        static_cast<int>(units_per_quad));
+                }
+                return y_out;
+            }
+        }
+    }
+
     const int64_t grid_n = (out_features + 63) / 64;
     int split_k = 1;
     if (grid_n < static_cast<int64_t>(sm_count) * 3 && n_groups >= 16) {
@@ -2259,11 +2839,6 @@ inline torch::Tensor mate_cuda_trellis_ih4_imma_m8(
         partials_ptr = partials_buf.data_ptr<float>();
     }
 
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-    const uint32_t ih4_mult =
-        (static_cast<uint32_t>(a1 & 0xFFFF) << 16) |
-        static_cast<uint32_t>(a0 & 0xFFFF);
-    const uint32_t* pk_ptr = reinterpret_cast<const uint32_t*>(pk_c.data_ptr());
     const dim3 grid(
         static_cast<unsigned int>(grid_n),
         1u,

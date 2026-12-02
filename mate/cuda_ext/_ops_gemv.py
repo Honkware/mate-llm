@@ -1603,10 +1603,20 @@ def trellis_gemv_v3_i8_batched_preq(
     has_dp4a_batched = hasattr(ext, "mate_cuda_trellis_gemv_v3_i8_batched_preq") or hasattr(
         ext, "mate_cuda_trellis_gemv_v3_i8_preq"
     )
+    batched_kernel_env = os.environ.get("MATE_BATCHED_KERNEL", "").strip().lower()
     imma_env = os.environ.get("MATE_USE_IMMA_M8", "").strip()
-    if imma_env == "1":
+    is_b3_s128_streamk_default = (
+        bits == 3
+        and trellis_depth == 10
+        and subspace_dim == 128
+        and 2 <= m_rows <= 8
+        and ih4_mult == _IH4_DP4A_MULT
+    )
+    if imma_env == "1" or batched_kernel_env == "imma":
         prefer_imma = True
-    elif imma_env == "0" and has_dp4a_batched:
+    elif (imma_env == "0" or batched_kernel_env in ("streamk", "batched")) and has_dp4a_batched:
+        prefer_imma = False
+    elif is_b3_s128_streamk_default and has_dp4a_batched:
         prefer_imma = False
     else:
         prefer_imma = (m_rows >= 5) or (not has_dp4a_batched)
@@ -1983,6 +1993,51 @@ def trellis_gemm_t2tc(
         and _device_is_sm80_plus(x_2d.device)
     ):
         ext = get_cuda_ext()
+        has_dp4a_batched = hasattr(ext, "mate_cuda_trellis_gemv_v3_i8_batched_preq") or hasattr(
+            ext, "mate_cuda_trellis_gemv_v3_i8_preq"
+        )
+        batched_kernel_env = os.environ.get("MATE_BATCHED_KERNEL", "").strip().lower()
+        imma_env = os.environ.get("MATE_USE_IMMA_M8", "").strip()
+        if imma_env == "1" or batched_kernel_env == "imma":
+            prefer_imma = True
+        elif (imma_env == "0" or batched_kernel_env in ("streamk", "batched")) and has_dp4a_batched:
+            prefer_imma = False
+        elif (
+            bits == 3
+            and trellis_depth == 10
+            and ((subspace_dim == 64 and m_rows <= 4) or (subspace_dim == 128 and m_rows <= 8))
+            and has_dp4a_batched
+        ):
+            prefer_imma = False
+        else:
+            prefer_imma = True
+        if not prefer_imma and has_dp4a_batched:
+            fn = getattr(
+                ext,
+                "mate_cuda_trellis_gemv_v3_i8_batched_preq",
+                ext.mate_cuda_trellis_gemv_v3_i8_preq,
+            )
+            y_2d = fn(
+                x_2d,
+                xs_2d,
+                packed_u32,
+                tile_scales,
+                lut_f32,
+                int(out_features),
+                int(padded_in),
+                int(bits),
+                int(trellis_depth),
+                int(a0),
+                int(a1),
+                int(subspace_dim),
+                int(code),
+                res_2d,
+                None,
+                None,
+            )
+            if len(orig_shape) == 2:
+                return y_2d
+            return y_2d.reshape(*orig_shape[:-1], int(out_features))
         if hasattr(ext, "mate_cuda_trellis_ih4_imma_m8"):
             if _use_direct_ext():
                 y_2d = ext.mate_cuda_trellis_ih4_imma_m8(
