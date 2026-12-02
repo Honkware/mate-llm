@@ -35,21 +35,22 @@ def _check_balanced_delimiters(path: Path) -> None:
 def test_r4kv_blackwell_splitk_merge_guard_and_min_tokens() -> None:
     src = R4KV_CU.read_text(encoding="utf-8")
 
-    # Verify Blackwell (eff_sm >= 100) restores the parallel-merge gate.
+    # Verify Blackwell (dev_major >= 12 / is_blackwell) restores the parallel-merge gate.
+    assert "const bool is_blackwell = (dev_major >= 12);" in src
     m = re.search(
-        r"else if \(eff_sm >= 100\)\s*\{([^}]*)\}",
+        r"else if \(is_blackwell\)\s*\{([^}]*)\}",
         src,
         re.DOTALL,
     )
-    assert m is not None, "Missing eff_sm >= 100 single_launch_merge branch"
+    assert m is not None, "Missing is_blackwell single_launch_merge branch"
     blk = m.group(1)
     assert "num_splits <= 16" in blk
     assert "max_g_cnt <= 2" in blk
     assert "total_tiles <= R4_SPLIT_DONE_SLOTS" in blk
 
     # Verify Blackwell enforces >= 512 tokens per split.
-    assert "min_tok_per_split = (eff_sm >= 100) ? 512" in src
-    assert "if (eff_sm >= 100 && min_tok_per_split < 512)" in src
+    assert "min_tok_per_split = is_blackwell ? 512" in src
+    assert "if (is_blackwell && min_tok_per_split < 512)" in src
 
     # Model the Blackwell split-count formula for Qwen3-8B at d=32K on PRO 6000 (188 SMs).
     eff_sm = 188

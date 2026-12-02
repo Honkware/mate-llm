@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes
 from pathlib import Path
+import shutil
 import subprocess
 
 import numpy as np
@@ -13,7 +14,7 @@ from mate.cptc import CPTCCodebook, make_codebook
 from mate.quantize import CPTCTQIRCodec
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-MOJO_BIN = REPO_ROOT / ".venv" / "bin" / "mojo"
+MOJO_BIN = Path(shutil.which("mojo") or str(REPO_ROOT / ".venv/bin/mojo"))
 MOJO_DIR = REPO_ROOT / "mojo"
 ABI_MOJO = MOJO_DIR / "abi.mojo"
 

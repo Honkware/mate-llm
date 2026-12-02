@@ -195,11 +195,11 @@ def test_hybrid_gdn_qwen38_27b_bitwidth_and_state() -> None:
     assert p16.weight_mode == "cptc_3b"
     assert p16.offload_tier == "none"
 
-    # 24 GB L4 and 32 GB 5090 fit 4b CPTC resident with DFlash drafter.
+    # 24 GB L4 and 32 GB 5090 fit 4b CPTC resident with native MTP drafter.
     p24 = plan_model_fit(model, HW_24GB_L4, target_ctx=8192)
     assert p24.weight_mode == "cptc_4b"
     assert p24.offload_tier == "none"
-    assert p24.spec_mode == "dflash"
+    assert p24.spec_mode == "native_mtp"
     assert p24.gdn_state_gb > 0.0
 
     p32_q = plan_model_fit(model, HW_32GB_5090, target_ctx=8192, prefer_quality=True)

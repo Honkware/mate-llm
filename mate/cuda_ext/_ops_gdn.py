@@ -1582,6 +1582,7 @@ def gdn_treewy_verify_ref(
     state_mode: int = -1,
     norm_eps: float = 1e-6,
     pace_clip_alpha: float = 0.0,
+    output_gate_type: str = "silu",
 ) -> torch.Tensor:
     """Closed-form single-pass TreeWY + Bole DeltaNet tree verifier (pure PyTorch reference).
 
@@ -1710,7 +1711,14 @@ def gdn_treewy_verify_ref(
         # Fused RMSNormGated(O_i, z_i)
         o_norm = o_raw * torch.rsqrt((o_raw * o_raw).mean(dim=-1, keepdim=True) + float(norm_eps))
         z_n = z_tree[b_idx].to(torch.float32).view(n_nodes, hv, dv).transpose(0, 1)  # [H_v, N, D_v]
-        o_gated = o_norm * nw_f32.view(1, 1, dv) * torch.nn.functional.silu(z_n)
+        gate_kind = str(output_gate_type).strip().lower()
+        if gate_kind == "sigmoid":
+            z_gate = torch.sigmoid(z_n)
+        elif gate_kind in ("silu", "swish"):
+            z_gate = torch.nn.functional.silu(z_n)
+        else:
+            raise ValueError(f"unsupported GDN output_gate_type: {output_gate_type!r}")
+        o_gated = o_norm * nw_f32.view(1, 1, dv) * z_gate
         out_f32[b_idx].copy_(o_gated.transpose(0, 1).reshape(n_nodes, val_dim))
 
         # 7. Optional single-pass in-place commit of accepted path using closed-form U.
@@ -2323,6 +2331,7 @@ def gdn_treewy_verify(
     state_mode: int = -1,
     norm_eps: float = 1e-6,
     pace_clip_alpha: float = 0.0,
+    output_gate_type: str = "silu",
 ) -> torch.Tensor:
     """Single-pass closed-form TreeWY + Bole GDN tree verifier (N <= 32, optional path commit)."""
     if parent_idx_t is None:
@@ -2330,7 +2339,8 @@ def gdn_treewy_verify(
             raise ValueError("either parent_idx_t or strict_ancestor_mask_t must be provided")
         parent_idx_t = ancestor_mask_to_parent_idx(strict_ancestor_mask_t)
 
-    if not state_ckpt.is_cuda:
+    gate_kind = str(output_gate_type).strip().lower()
+    if (not state_ckpt.is_cuda) or gate_kind not in ("silu", "swish"):
         return gdn_treewy_verify_ref(
             qkv_tree=qkv_tree,
             z_tree=z_tree,
@@ -2354,6 +2364,7 @@ def gdn_treewy_verify(
             state_mode=int(state_mode),
             norm_eps=float(norm_eps),
             pace_clip_alpha=float(pace_clip_alpha),
+            output_gate_type=output_gate_type,
         )
     if _use_direct_ext() or accept_path_opt is not None:
         return get_cuda_ext().mate_cuda_gdn_treewy_verify(
@@ -2546,6 +2557,7 @@ def gdn_bole_tree_verify_ref(
     norm_eps: float = 1e-6,
     pace_clip_alpha: float = 0.0,
     neumann_max_depth: int = 8,
+    output_gate_type: str = "silu",
 ) -> torch.Tensor:
     """Pure-PyTorch exact Bole value-tiled finite-Neumann GDN tree/forest verifier.
 
@@ -2738,7 +2750,14 @@ def gdn_bole_tree_verify_ref(
 
         o_norm = o_raw * torch.rsqrt((o_raw * o_raw).mean(dim=-1, keepdim=True) + float(norm_eps))
         z_n = z_2d[n_start:n_end].to(torch.float32).view(n_tok, hv, dv).transpose(0, 1)
-        o_gated = o_norm * nw_f32.view(1, 1, dv) * torch.nn.functional.silu(z_n)
+        gate_kind = str(output_gate_type).strip().lower()
+        if gate_kind == "sigmoid":
+            z_gate = torch.sigmoid(z_n)
+        elif gate_kind in ("silu", "swish"):
+            z_gate = torch.nn.functional.silu(z_n)
+        else:
+            raise ValueError(f"unsupported GDN output_gate_type: {output_gate_type!r}")
+        o_gated = o_norm * nw_f32.view(1, 1, dv) * z_gate
         out_f32[n_start:n_end].copy_(o_gated.transpose(0, 1).reshape(n_tok, val_dim))
 
         # 5. Optional in-place commit of accept_path:
@@ -2904,6 +2923,7 @@ def gdn_bole_tree_verify(
     norm_eps: float = 1e-6,
     pace_clip_alpha: float = 0.0,
     neumann_max_depth: int = 8,
+    output_gate_type: str = "silu",
 ) -> torch.Tensor:
     """Bole value-tiled finite-Neumann GDN tree/forest verifier (N_tree <= 64, b_v=32).
 
@@ -2911,7 +2931,8 @@ def gdn_bole_tree_verify(
     available on CUDA, and falls back to exact pure-PyTorch ``gdn_bole_tree_verify_ref``
     on CPU or when the CUDA extension is unavailable.
     """
-    if not state_ckpt.is_cuda or not has_gdn_bole_tree_verify():
+    gate_kind = str(output_gate_type).strip().lower()
+    if (not state_ckpt.is_cuda) or (not has_gdn_bole_tree_verify()) or gate_kind not in ("silu", "swish"):
         return gdn_bole_tree_verify_ref(
             qkv_forest=qkv_forest,
             z_forest=z_forest,
@@ -2937,6 +2958,7 @@ def gdn_bole_tree_verify(
             norm_eps=float(norm_eps),
             pace_clip_alpha=float(pace_clip_alpha),
             neumann_max_depth=int(neumann_max_depth),
+            output_gate_type=output_gate_type,
         )
     if _use_direct_ext() or accept_path_opt is not None:
         return get_cuda_ext().mate_cuda_gdn_bole_tree_verify(

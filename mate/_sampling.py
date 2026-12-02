@@ -99,13 +99,16 @@ class _IncrementalDetokenizer:
 
 
 class OnlineLoopDetector:
-    """Rolling-window detector for consecutive span loops and single-token stuttering."""
+    """Rolling-window detector for span loops, template loops, and single-token stuttering."""
 
     __slots__ = (
         "_min_span",
         "_max_span",
         "_max_repeats",
         "_single_token_limit",
+        "_template_ngram",
+        "_template_max_hits",
+        "_template_window",
         "_cap",
         "_buf",
         "_last_tok",
@@ -115,14 +118,20 @@ class OnlineLoopDetector:
     def __init__(
         self,
         min_span: int = 8,
-        max_span: int = 64,
-        max_repeats: int = 4,
+        max_span: int = 256,
+        max_repeats: int = 3,
+        template_ngram: int = 6,
+        template_max_hits: int = 8,
+        template_window: int = 512,
     ) -> None:
         self._min_span = max(1, int(min_span))
         self._max_span = max(self._min_span, int(max_span))
         self._max_repeats = max(2, int(max_repeats))
         self._single_token_limit = 32
-        self._cap = self._max_span * self._max_repeats + 16
+        self._template_ngram = max(4, int(template_ngram))
+        self._template_max_hits = max(3, int(template_max_hits))
+        self._template_window = max(64, int(template_window))
+        self._cap = max(self._max_span * self._max_repeats + 16, self._template_window + 16)
         self._buf: list[int] = []
         self._last_tok: int | None = None
         self._single_run = 0
@@ -151,16 +160,35 @@ class OnlineLoopDetector:
         n = len(buf)
         k = self._max_repeats
         max_l = min(self._max_span, n // k)
-        if max_l < self._min_span:
-            return False
+        if max_l >= self._min_span:
+            last_idx = n - 1
+            for span in range(self._min_span, max_l + 1):
+                if buf[last_idx - span] != tok:
+                    continue
+                if buf[n - k * span : n - span] == buf[n - (k - 1) * span : n]:
+                    return True
 
-        last_idx = n - 1
-        for span in range(self._min_span, max_l + 1):
-            if buf[last_idx - span] != tok:
-                continue
-            if buf[n - k * span : n - span] == buf[n - (k - 1) * span : n]:
-                return True
+        # Template-loop check: catch repetitive bullet/clause templates where only 1-2 words vary
+        # (e.g. "- That the entire field of X is a social construct" repeated 8+ times in 512 tokens).
+        ng = self._template_ngram
+        if n >= ng * self._template_max_hits:
+            needle = buf[n - ng : n]
+            win_start = max(0, n - self._template_window)
+            hits = 0
+            limit = n - ng + 1
+            first_tok = needle[0]
+            pos = win_start
+            while pos < limit:
+                if buf[pos] == first_tok and buf[pos : pos + ng] == needle:
+                    hits += 1
+                    if hits >= self._template_max_hits:
+                        return True
+                    pos += ng
+                else:
+                    pos += 1
         return False
+
+    update = push
 
 
 _GPU_SAMPLE_STEP: dict[int, torch.Tensor] = {}

@@ -3754,6 +3754,13 @@ class InklingRaggedBatchBackend:
             kv.v_scales = [slab[slab_idx : slab_idx + 1] for slab in self._v_scales_slabs]
             kv.carrier_enabled = False
             kv.dual_res_q = False
+            kv._layer_allow_key_centering = list(
+                getattr(
+                    self.runner._uniform_kv,
+                    "_layer_allow_key_centering",
+                    [True] * self._num_kv_layers,
+                )
+            )
             kv.rope_inv_freq = None
             kv.carrier_bk = []
             kv._carrier_valid = [False] * self._num_kv_layers

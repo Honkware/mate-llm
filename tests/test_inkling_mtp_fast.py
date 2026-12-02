@@ -852,9 +852,10 @@ def test_fp8_lm_head_dispatch_and_fallback(
     out_disp_mod = _apply_lm_head_valid(lin_fp8, h_in, valid_vocab_size=valid_v)
     assert torch.allclose(out_disp_tuple, ref_no_bias, atol=1e-5, rtol=1e-5)
     assert torch.allclose(out_disp_mod, ref_with_bias, atol=1e-5, rtol=1e-5)
+    pad_v = ((valid_v + 15) // 16) * 16
     assert calls == [
-        ((6, hidden_size), (valid_v, hidden_size), (valid_v,), False),
-        ((6, hidden_size), (valid_v, hidden_size), (valid_v,), True),
+        ((6, hidden_size), (pad_v, hidden_size), (pad_v,), False),
+        ((6, hidden_size), (pad_v, hidden_size), (pad_v,), True),
     ]
 
     # 3) End-to-end InklingMtpDrafter with pure (w_fp8, w_scale) tuple folds Markov head and matches eager.

@@ -8239,6 +8239,7 @@ class HybridFastDecodeRunner:
                     if (
                         not use_bole
                         and use_fusions
+                        and spec.output_gate_type == "silu"
                         and spec.out_is_trellis
                         and isinstance(spec.out_proj, _TRELLIS_LIKE)
                         and spec.head_k_dim == 128
@@ -8295,6 +8296,7 @@ class HybridFastDecodeRunner:
                             state_mode=self._gdn_state_mode,
                             norm_eps=spec.gdn_norm_eps,
                             pace_clip_alpha=self.pace_clip_alpha,
+                            output_gate_type=spec.output_gate_type,
                         )
                         attn_out = spec.out_proj(gdn_out)
                     else:
@@ -8320,6 +8322,7 @@ class HybridFastDecodeRunner:
                             state_mode=self._gdn_state_mode,
                             norm_eps=spec.gdn_norm_eps,
                             pace_clip_alpha=self.pace_clip_alpha,
+                            output_gate_type=spec.output_gate_type,
                         )
                         attn_out = spec.out_proj(gdn_out)
 
@@ -9364,7 +9367,8 @@ class HybridFastDecodeRunner:
                 tb = self._gdn_tape_b[idx]
 
                 if (
-                    spec.out_is_trellis
+                    spec.output_gate_type == "silu"
+                    and spec.out_is_trellis
                     and isinstance(spec.out_proj, _TRELLIS_LIKE)
                     and spec.head_k_dim == 128
                     and spec.head_v_dim == 128
@@ -9420,6 +9424,7 @@ class HybridFastDecodeRunner:
                         state_mode=self._gdn_state_mode,
                         norm_eps=spec.gdn_norm_eps,
                         pace_clip_alpha=self.pace_clip_alpha,
+                        output_gate_type=spec.output_gate_type,
                     )
                     attn_out = spec.out_proj(gdn_out)
 

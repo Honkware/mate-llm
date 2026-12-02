@@ -2847,13 +2847,19 @@ def test_run_inkling_fused_batch_gpu_track_step_peak_and_e2e() -> None:
 def test_pass8_track_b_cuda_static_hygiene() -> None:
     """Verify Pass 8 Track B CUDA kernels (softcap-gumbel, 512T verify, R4K_R2V, PDL) and ASCII/delimiter hygiene."""
     inkling_raw = _INKLING_CU.read_bytes()
+    inkling_cuh_path = _INKLING_CU.with_suffix(".cuh")
+    inkling_cuh_raw = inkling_cuh_path.read_bytes()
     spec_path = _REPO_ROOT / "mate" / "csrc" / "mate_spec_gpu.cu"
     spec_raw = spec_path.read_bytes()
     assert not [b for b in inkling_raw if b >= 128]
+    assert not [b for b in inkling_cuh_raw if b >= 128]
     assert not [b for b in spec_raw if b >= 128]
     inkling_cu = inkling_raw.decode("ascii")
+    inkling_cuh = inkling_cuh_raw.decode("ascii")
+    inkling_src = inkling_cuh + "\n" + inkling_cu
     spec_cu = spec_raw.decode("ascii")
     _check_balanced_delimiters(inkling_cu)
+    _check_balanced_delimiters(inkling_cuh)
     _check_balanced_delimiters(spec_cu)
 
     for sym in (
@@ -2879,7 +2885,7 @@ def test_pass8_track_b_cuda_static_hygiene() -> None:
         "cudaLaunchAttributeProgrammaticStreamSerialization",
         "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)",
     ):
-        assert sym in inkling_cu, f"expected Pass 8 symbol {sym} missing from mate_inkling_engine.cu"
+        assert sym in inkling_src, f"expected Pass 8 symbol {sym} missing from mate_inkling_engine.{{cuh,cu}}"
 
 
 def test_release_bf16_dense_lossless_rebinds_views_and_reuses_second_runner() -> None:

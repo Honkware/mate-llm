@@ -244,7 +244,9 @@ def test_openai_server_endpoints_and_sse_streaming():
         # GET /health
         status, health = _http_json(f"{base_url}/health")
         assert status == 200
-        assert health == {"status": "ok", "model": "mate-test-3b", "backend": "mate"}
+        assert health["status"] == "ok"
+        assert health["model"] == "mate-test-3b"
+        assert health["backend"] == "mate"
 
         # GET /v1/models
         status, models = _http_json(f"{base_url}/v1/models")

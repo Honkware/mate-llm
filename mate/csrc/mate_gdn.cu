@@ -7864,7 +7864,7 @@ __device__ __forceinline__ float gdn_sanitize_finite(float x) {
 
 static constexpr int GDN_DELTALOG_MAX_STEPS = 32;
 
-__global__ void deltalog_cursor_inc_kernel(int32_t* __restrict__ cursor, int max_log_len) {
+__global__ void __launch_bounds__(32) deltalog_cursor_inc_kernel(int32_t* __restrict__ cursor, int max_log_len) {
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         int cur = cursor[0];
         if (cur < 0) cur = 0;
@@ -7874,7 +7874,7 @@ __global__ void deltalog_cursor_inc_kernel(int32_t* __restrict__ cursor, int max
     }
 }
 
-__global__ void deltalog_cursor_reset_kernel(int32_t* __restrict__ cursor) {
+__global__ void __launch_bounds__(32) deltalog_cursor_reset_kernel(int32_t* __restrict__ cursor) {
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         cursor[0] = 0;
     }

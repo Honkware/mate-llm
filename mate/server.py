@@ -1559,7 +1559,7 @@ def _make_loop_detector(loop_detect: bool) -> Any:
 def _loop_detector_triggered(detector: Any, token_id: int) -> bool:
     if detector is None:
         return False
-    for method_name in ("update", "feed", "observe", "step", "check"):
+    for method_name in ("push", "update", "feed", "observe", "step", "check"):
         fn = getattr(detector, method_name, None)
         if callable(fn):
             res = fn(int(token_id))

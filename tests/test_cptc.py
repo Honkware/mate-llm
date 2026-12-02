@@ -108,7 +108,8 @@ def test_cuda_cptc_encode_kernel_optimal_scale_and_depth_cap_in_source():
     src = cu_path.read_text(encoding="utf-8")
     assert "cptc_encode_tiles_kernel_impl" in src
     assert "trellis_depth >= bits && trellis_depth <= 12" in src
-    assert "n_surv <= 256" in src
+    assert "max_surv = (bits <= 4) ? 256 : 128" in src
+    assert "n_surv <= max_surv" in src
     assert "dot_wu / dot_uu" in src
     assert "dot_uu > 1e-12f" in src
     assert "__shared__ float sh_sv[1024]" not in src

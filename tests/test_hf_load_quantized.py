@@ -200,6 +200,8 @@ def test_server_loader_autodetects_self_contained_mate_dir(tmp_path: Path) -> No
 def test_load_quantized_model_rejects_file_path(tmp_path: Path) -> None:
     dummy = tmp_path / "model.mate.safetensors"
     dummy.write_bytes(b"")
-    assert is_mate_repo(dummy) is False
+    # is_mate_repo recognizes standalone .mate.safetensors files for `mate run`,
+    # while load_quantized_model still rejects standalone file paths.
+    assert is_mate_repo(dummy) is True
     with pytest.raises(ValueError, match="Expected a directory or HF repo id"):
         load_quantized_model(dummy, device="cpu")
