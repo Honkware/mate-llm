@@ -1,5 +1,6 @@
 #pragma once
 
+#include <c10/util/Optional.h>
 #include <torch/extension.h>
 
 #include <cstdint>
@@ -8,11 +9,17 @@
 
 namespace mate_spec_gpu {
 
+constexpr int64_t kInt4EpiLinear = 0;
+constexpr int64_t kInt4EpiArgmax = 1;
+constexpr int64_t kInt4EpiTopK16 = 2;
+constexpr int64_t kDFlashAttnSplits = 16;
+
 // Zero-host-sync GPU greedy speculative verification for B>=1 and draft width K>=1.
 // Inputs:
-//   target_logits: [B, K+1, V] float32/bfloat16/float16 CUDA tensor
-//   draft_ids:     [B, K] int32 or int64 CUDA tensor
-//   seq_lens:      [B] int32 CUDA tensor (updated in-place: seq_lens[b] += 1 + n_accepted[b])
+//   target_logits:  [B, K+1, V] float32/bfloat16/float16 CUDA tensor
+//   draft_ids:      [B, K] int32 or int64 CUDA tensor
+//   seq_lens:       [B] int32 CUDA tensor (updated in-place: seq_lens[b] += 1 + n_accepted[b])
+//   scratch_argmax: optional pre-allocated [>= B*(K+1)] int64 CUDA tensor
 // Outputs (written in-place, CUDA-Graph-safe, zero host sync):
 //   out_tokens:     [B, K+1] int64 CUDA tensor (valid prefix is [0 .. n_accepted[b]])
 //   out_n_accepted: [B] int32 CUDA tensor (number of accepted draft tokens in [0..K])
@@ -23,7 +30,8 @@ void mate_cuda_spec_verify_greedy(
     torch::Tensor seq_lens,
     torch::Tensor out_tokens,
     torch::Tensor out_n_accepted,
-    torch::Tensor out_next_token);
+    torch::Tensor out_next_token,
+    c10::optional<torch::Tensor> scratch_argmax = c10::nullopt);
 
 // Zero-host-sync GPU lossless stochastic rejection sampling (Leviathan/Chen) for B>=1, K>=1.
 // Inputs:
@@ -121,6 +129,123 @@ void mate_cuda_damoe_select_switch_bucket(
     torch::Tensor active_experts,
     int64_t total_experts,
     torch::Tensor out_bucket);
+
+// Group-32/64/128 32-element half-split INT4 linear + fused Top-16 / Argmax epilogue.
+// 100% CUDA-Graph-capture safe when pre-allocated workspace tensors are supplied.
+void mate_cuda_int4_gemm(
+    torch::Tensor x,
+    torch::Tensor qweight,
+    torch::Tensor qscale,
+    int64_t group_size,
+    c10::optional<torch::Tensor> bias_opt,
+    double softcap,
+    int64_t epilogue_mode,
+    int64_t valid_vocab_size,
+    int64_t top_k,
+    torch::Tensor x_q8_u32,
+    torch::Tensor x_scale,
+    torch::Tensor x_sum8,
+    c10::optional<torch::Tensor> cta_vals_opt,
+    c10::optional<torch::Tensor> cta_idx_opt,
+    c10::optional<torch::Tensor> out_y_opt,
+    c10::optional<torch::Tensor> out_vals_opt,
+    c10::optional<torch::Tensor> out_idx_opt,
+    c10::optional<torch::Tensor> d2t_opt = c10::nullopt);
+
+// Fused DFlash2 grouped dynamic causal conv (+ optional residual add) in FP32 registers.
+void mate_cuda_dflash2_grouped_dynamic_conv(
+    torch::Tensor hidden,
+    torch::Tensor dyn,
+    torch::Tensor base_kernel,
+    int64_t group_size,
+    int64_t tap_idx,
+    c10::optional<torch::Tensor> residual_opt,
+    torch::Tensor out);
+
+// Single-CTA (<<<1, 128>>>) zero-sync DFlash2 candidate path selector.
+void mate_cuda_dflash2_candidate_selector(
+    torch::Tensor h_proj,
+    torch::Tensor unary_logits,
+    torch::Tensor candidates,
+    torch::Tensor pred_codebook,
+    torch::Tensor succ_codebook,
+    torch::Tensor anchor_id_buf,
+    double temperature,
+    c10::optional<torch::Tensor> u_rand_opt,
+    int64_t seed,
+    c10::optional<torch::Tensor> step_counter_opt,
+    torch::Tensor out_tokens,
+    torch::Tensor out_probs,
+    torch::Tensor out_sub_probs);
+
+// Static CUDA-Graph half-split RoPE + valid-context/block KV cache writer for HFDFlashDrafter.
+void mate_cuda_dflash_rope_kv_append(
+    torch::Tensor q,
+    torch::Tensor k_cat,
+    torch::Tensor v_cat,
+    torch::Tensor cos_cache,
+    torch::Tensor sin_cache,
+    torch::Tensor k_cache,
+    torch::Tensor v_cache,
+    torch::Tensor state_i32,
+    int64_t max_ctx);
+
+// Split-KV (NUM_SPLITS=16) static CUDA-Graph non-causal GQA attention for HFDFlashDrafter.
+void mate_cuda_dflash_gqa_attn(
+    torch::Tensor q,
+    torch::Tensor k_cache,
+    torch::Tensor v_cache,
+    torch::Tensor state_i32,
+    double scale,
+    int64_t sliding_window,
+    torch::Tensor partial_out,
+    torch::Tensor partial_m,
+    torch::Tensor partial_l,
+    torch::Tensor out);
+
+// Single-CTA (<<<1, 128>>>) best-first DFlash2 lattice verify tree builder.
+void mate_cuda_dflash2_selector_tree(
+    torch::Tensor h_proj,
+    torch::Tensor unary_logits,
+    torch::Tensor candidates,
+    torch::Tensor pred_codebook,
+    torch::Tensor succ_codebook,
+    torch::Tensor anchor_id_buf,
+    double tree_temperature,
+    int64_t max_nodes,
+    torch::Tensor out_tokens,
+    torch::Tensor out_parent_idx,
+    torch::Tensor out_pos_offsets,
+    torch::Tensor out_mask_bits);
+
+// Two-level exact BF16/FP16 candidate rescore over INT4 top-k + draft tree IDs.
+void mate_cuda_two_level_bf16_rescore(
+    torch::Tensor hidden,
+    torch::Tensor weight,
+    c10::optional<torch::Tensor> bias_opt,
+    torch::Tensor cand_ids,
+    c10::optional<torch::Tensor> extra_ids_opt,
+    int64_t valid_vocab_size,
+    double softcap,
+    torch::Tensor scratch_scores,
+    torch::Tensor scratch_ids,
+    torch::Tensor out_argmax);
+
+// Batched all-layers alias-safe R4KV slot compaction in a single CUDA launch.
+void mate_cuda_r4kv_compact_batched(
+    torch::Tensor kp_ptrs,
+    torch::Tensor vp_ptrs,
+    torch::Tensor ks_ptrs,
+    torch::Tensor vs_ptrs,
+    torch::Tensor path_idx,
+    int64_t start_pos,
+    int64_t max_seq_len,
+    int64_t n_kv_heads,
+    int64_t kp_stride_elem,
+    int64_t ks_stride_elem,
+    int64_t kp_elem_bytes,
+    int64_t ks_elem_bytes,
+    int64_t vp_stride_elem = -1);
 
 void register_spec_gpu_ops(pybind11::module_& m);
 

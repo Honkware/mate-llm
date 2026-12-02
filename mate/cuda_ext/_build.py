@@ -280,6 +280,7 @@ _CORE_TRACKED_FILES: tuple[str, ...] = (
     "mate_gemv_v2.cuh",
     "mate_gemv_v3.cuh",
     "mate_gemv_v3.cu",
+    "mate_imma_m8.cuh",
     "mate_t2tc.cu",
     "mate_kv_v2.cuh",
     "mate_gdn.cuh",
@@ -655,9 +656,11 @@ def _try_load_prebuilt(build_dir: Path, fp: dict[str, str]) -> Any | None:
 
 def _configure_jit_env(cuda_flags: list[str]) -> bool:
     verbose = os.environ.get("MATE_CUDA_EXT_VERBOSE", "").strip() == "1"
-    if "MAX_JOBS" not in os.environ:
-        env_jobs = os.environ.get("MATE_CUDA_MAX_JOBS", "").strip()
-        os.environ["MAX_JOBS"] = env_jobs if env_jobs else str(_default_max_jobs())
+    env_jobs = os.environ.get("MATE_CUDA_MAX_JOBS", "").strip()
+    if env_jobs:
+        os.environ["MAX_JOBS"] = env_jobs
+    elif "MAX_JOBS" not in os.environ:
+        os.environ["MAX_JOBS"] = str(_default_max_jobs())
     arch_env = os.environ.get("TORCH_CUDA_ARCH_LIST", "").strip()
     if "-DMATE_ARCH_SM120A=1" in cuda_flags:
         if not arch_env or arch_env in ("12.0", "12.0+PTX"):

@@ -108,7 +108,9 @@ torch::Tensor mate_cuda_qk_norm_rope_r4_pack_ext(
     c10::optional<torch::Tensor> q_dh_signs_opt = c10::nullopt,
     c10::optional<torch::Tensor> k_dh_signs_opt = c10::nullopt,
     c10::optional<torch::Tensor> v_dh_signs_opt = c10::nullopt,
-    int64_t dh_subspace_dim = 0);
+    int64_t dh_subspace_dim = 0,
+    c10::optional<torch::Tensor> rope_pos_vec_opt = c10::nullopt,
+    int64_t q_head_stride = 0);
 
 torch::Tensor mate_cuda_qk_norm_rope_r4_pack_dh(
     torch::Tensor q_in,
@@ -133,7 +135,9 @@ torch::Tensor mate_cuda_qk_norm_rope_r4_pack_dh(
     c10::optional<torch::Tensor> q_dh_signs_opt = c10::nullopt,
     c10::optional<torch::Tensor> k_dh_signs_opt = c10::nullopt,
     c10::optional<torch::Tensor> v_dh_signs_opt = c10::nullopt,
-    int64_t dh_subspace_dim = 0);
+    int64_t dh_subspace_dim = 0,
+    c10::optional<torch::Tensor> rope_pos_vec_opt = c10::nullopt,
+    int64_t q_head_stride = 0);
 
 void mate_cuda_r4_pack_range_ext(
     torch::Tensor k_in,
@@ -255,7 +259,12 @@ torch::Tensor mate_cuda_r4kv_multiq_tree_verify(
     c10::optional<torch::Tensor> partial_m_opt = c10::nullopt,
     c10::optional<torch::Tensor> partial_l_opt = c10::nullopt,
     int64_t prefix_len_hint = -1,
-    int64_t max_splits = 32);
+    int64_t max_splits = 32,
+    c10::optional<torch::Tensor> o_signs_opt = c10::nullopt,
+    c10::optional<torch::Tensor> out_i8_opt = c10::nullopt,
+    c10::optional<torch::Tensor> out_sc_opt = c10::nullopt,
+    c10::optional<torch::Tensor> attn_gate_opt = c10::nullopt,
+    bool skip_o_fwht = false);
 
 torch::Tensor mate_cuda_r4kv_inkling_decode_attn(
     torch::Tensor q_in,

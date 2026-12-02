@@ -4908,38 +4908,15 @@ __device__ __forceinline__ void v3_b4_alu_batched_step(
     const int32_t* x_bias_ptr,
     int64_t x_bias_row_stride,
     int local_lane) {
-    uint32_t w0_lo, w0_hi, w1_lo, w1_hi;
+    uint32_t w0_lo, w0_hi, w1_lo, w1_hi, w2_lo, w2_hi, w3_lo, w3_hi;
     v3_b4_alu_decode8<L_DEPTH>(
         prev0, c0.x, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, w0_lo, w0_hi);
     v3_b4_alu_decode8<L_DEPTH>(
         c0.x, c0.y, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, w1_lo, w1_hi);
-
-    int32_t ia[M_BATCH];
-    int32_t x_sum[M_BATCH];
-    #pragma unroll
-    for (int r = 0; r < M_BATCH; ++r) {
-        const int rm = (r < m_rows) ? r : (m_rows - 1);
-        const uint4 xa = v3_ldg_act_u4(&xm_u4[static_cast<int64_t>(rm) * x_row_u4]);
-        if (x_bias_ptr == nullptr) {
-            int32_t xs_i = v3_dp4a_u8s8(0x01010101u, xa.x, 0);
-            xs_i = v3_dp4a_u8s8(0x01010101u, xa.y, xs_i);
-            xs_i = v3_dp4a_u8s8(0x01010101u, xa.z, xs_i);
-            xs_i = v3_dp4a_u8s8(0x01010101u, xa.w, xs_i);
-            x_sum[r] = xs_i;
-        } else {
-            x_sum[r] = 0;
-        }
-        int32_t acc_i = v3_dp4a_u8s8(w0_lo, xa.x, 0);
-        acc_i = v3_dp4a_u8s8(w0_hi, xa.y, acc_i);
-        acc_i = v3_dp4a_u8s8(w1_lo, xa.z, acc_i);
-        acc_i = v3_dp4a_u8s8(w1_hi, xa.w, acc_i);
-        ia[r] = acc_i;
-    }
-
     v3_b4_alu_decode8<L_DEPTH>(
-        c0.y, c0.z, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, w0_lo, w0_hi);
+        c0.y, c0.z, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, w2_lo, w2_hi);
     v3_b4_alu_decode8<L_DEPTH>(
-        c0.z, c0.w, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, w1_lo, w1_hi);
+        c0.z, c0.w, ih4_mult, b_off, shift_q6, shift_q7, depth_bits, w3_lo, w3_hi);
 
     const float ws = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + tile_id) * w_scale_mul;
     constexpr int BLOCKS64_PER_GROUP = SUBSPACE_DIM / 64;
@@ -4949,7 +4926,9 @@ __device__ __forceinline__ void v3_b4_alu_batched_step(
     #pragma unroll
     for (int r = 0; r < M_BATCH; ++r) {
         const int rm = (r < m_rows) ? r : (m_rows - 1);
-        const uint4 xb = v3_ldg_act_u4(&xm_u4[static_cast<int64_t>(rm) * x_row_u4 + 1]);
+        const int64_t r_off = static_cast<int64_t>(rm) * x_row_u4;
+        const uint4 xa = v3_ldg_act_u4(&xm_u4[r_off]);
+        const uint4 xb = v3_ldg_act_u4(&xm_u4[r_off + 1]);
         int32_t x_bias_r = 0;
         if (x_bias_ptr != nullptr) {
             if ((local_lane & 1) == 0) {
@@ -4958,16 +4937,24 @@ __device__ __forceinline__ void v3_b4_alu_batched_step(
                     + tile_id * BLOCKS64_PER_GROUP + blk_in_group);
             }
         } else {
-            int32_t xs_i = v3_dp4a_u8s8(0x01010101u, xb.x, x_sum[r]);
+            int32_t xs_i = v3_dp4a_u8s8(0x01010101u, xa.x, 0);
+            xs_i = v3_dp4a_u8s8(0x01010101u, xa.y, xs_i);
+            xs_i = v3_dp4a_u8s8(0x01010101u, xa.z, xs_i);
+            xs_i = v3_dp4a_u8s8(0x01010101u, xa.w, xs_i);
+            xs_i = v3_dp4a_u8s8(0x01010101u, xb.x, xs_i);
             xs_i = v3_dp4a_u8s8(0x01010101u, xb.y, xs_i);
             xs_i = v3_dp4a_u8s8(0x01010101u, xb.z, xs_i);
             xs_i = v3_dp4a_u8s8(0x01010101u, xb.w, xs_i);
             x_bias_r = -255 * xs_i;
         }
-        int32_t acc_i = v3_dp4a_u8s8(w0_lo, xb.x, ia[r]);
-        acc_i = v3_dp4a_u8s8(w0_hi, xb.y, acc_i);
-        acc_i = v3_dp4a_u8s8(w1_lo, xb.z, acc_i);
-        acc_i = v3_dp4a_u8s8(w1_hi, xb.w, acc_i);
+        int32_t acc_i = v3_dp4a_u8s8(w0_lo, xa.x, 0);
+        acc_i = v3_dp4a_u8s8(w0_hi, xa.y, acc_i);
+        acc_i = v3_dp4a_u8s8(w1_lo, xa.z, acc_i);
+        acc_i = v3_dp4a_u8s8(w1_hi, xa.w, acc_i);
+        acc_i = v3_dp4a_u8s8(w2_lo, xb.x, acc_i);
+        acc_i = v3_dp4a_u8s8(w2_hi, xb.y, acc_i);
+        acc_i = v3_dp4a_u8s8(w3_lo, xb.z, acc_i);
+        acc_i = v3_dp4a_u8s8(w3_hi, xb.w, acc_i);
         const float s_r = ws * v3_ldg_act_f32(xsc_ptr + static_cast<int64_t>(rm) * n_groups + tile_id);
         acc[r] = fmaf(static_cast<float>((acc_i << 1) + x_bias_r), s_r, acc[r]);
     }
@@ -4993,34 +4980,11 @@ __device__ __forceinline__ void v3_b3_alu_batched_step(
     const int32_t* x_bias_ptr,
     int64_t x_bias_row_stride,
     int local_lane) {
-    uint32_t w0_lo, w0_hi, w1_lo, w1_hi;
+    uint32_t w0_lo, w0_hi, w1_lo, w1_hi, w2_lo, w2_hi, w3_lo, w3_hi;
     v3_b3_alu_decode8_win(v3_funnelshift_r(p0, w0_0, 25u), ih4_mult, w0_lo, w0_hi);
     v3_b3_alu_decode8_win(v3_funnelshift_r(w0_0, w0_1, 17u), ih4_mult, w1_lo, w1_hi);
-
-    int32_t ia[M_BATCH];
-    int32_t x_sum[M_BATCH];
-    #pragma unroll
-    for (int r = 0; r < M_BATCH; ++r) {
-        const int rm = (r < m_rows) ? r : (m_rows - 1);
-        const uint4 xa = v3_ldg_act_u4(&xm_u4[static_cast<int64_t>(rm) * x_row_u4]);
-        if (x_bias_ptr == nullptr) {
-            int32_t xs_i = v3_dp4a_u8s8(0x01010101u, xa.x, 0);
-            xs_i = v3_dp4a_u8s8(0x01010101u, xa.y, xs_i);
-            xs_i = v3_dp4a_u8s8(0x01010101u, xa.z, xs_i);
-            xs_i = v3_dp4a_u8s8(0x01010101u, xa.w, xs_i);
-            x_sum[r] = xs_i;
-        } else {
-            x_sum[r] = 0;
-        }
-        int32_t acc_i = v3_dp4a_u8s8(w0_lo, xa.x, 0);
-        acc_i = v3_dp4a_u8s8(w0_hi, xa.y, acc_i);
-        acc_i = v3_dp4a_u8s8(w1_lo, xa.z, acc_i);
-        acc_i = v3_dp4a_u8s8(w1_hi, xa.w, acc_i);
-        ia[r] = acc_i;
-    }
-
-    v3_b3_alu_decode8_win(v3_funnelshift_r(w0_1, w0_2, 9u), ih4_mult, w0_lo, w0_hi);
-    v3_b3_alu_decode8_win(w0_2 >> 1, ih4_mult, w1_lo, w1_hi);
+    v3_b3_alu_decode8_win(v3_funnelshift_r(w0_1, w0_2, 9u), ih4_mult, w2_lo, w2_hi);
+    v3_b3_alu_decode8_win(w0_2 >> 1, ih4_mult, w3_lo, w3_hi);
 
     const float ws = v3_ldg_tile_scale<SCALES_FP16>(tile_scales, sc0 + tile_id) * w_scale_mul;
     constexpr int BLOCKS64_PER_GROUP = SUBSPACE_DIM / 64;
@@ -5030,7 +4994,9 @@ __device__ __forceinline__ void v3_b3_alu_batched_step(
     #pragma unroll
     for (int r = 0; r < M_BATCH; ++r) {
         const int rm = (r < m_rows) ? r : (m_rows - 1);
-        const uint4 xb = v3_ldg_act_u4(&xm_u4[static_cast<int64_t>(rm) * x_row_u4 + 1]);
+        const int64_t r_off = static_cast<int64_t>(rm) * x_row_u4;
+        const uint4 xa = v3_ldg_act_u4(&xm_u4[r_off]);
+        const uint4 xb = v3_ldg_act_u4(&xm_u4[r_off + 1]);
         int32_t x_bias_r = 0;
         if (x_bias_ptr != nullptr) {
             if ((local_lane & 1) == 0) {
@@ -5039,16 +5005,24 @@ __device__ __forceinline__ void v3_b3_alu_batched_step(
                     + tile_id * BLOCKS64_PER_GROUP + blk_in_group);
             }
         } else {
-            int32_t xs_i = v3_dp4a_u8s8(0x01010101u, xb.x, x_sum[r]);
+            int32_t xs_i = v3_dp4a_u8s8(0x01010101u, xa.x, 0);
+            xs_i = v3_dp4a_u8s8(0x01010101u, xa.y, xs_i);
+            xs_i = v3_dp4a_u8s8(0x01010101u, xa.z, xs_i);
+            xs_i = v3_dp4a_u8s8(0x01010101u, xa.w, xs_i);
+            xs_i = v3_dp4a_u8s8(0x01010101u, xb.x, xs_i);
             xs_i = v3_dp4a_u8s8(0x01010101u, xb.y, xs_i);
             xs_i = v3_dp4a_u8s8(0x01010101u, xb.z, xs_i);
             xs_i = v3_dp4a_u8s8(0x01010101u, xb.w, xs_i);
             x_bias_r = -255 * xs_i;
         }
-        int32_t acc_i = v3_dp4a_u8s8(w0_lo, xb.x, ia[r]);
-        acc_i = v3_dp4a_u8s8(w0_hi, xb.y, acc_i);
-        acc_i = v3_dp4a_u8s8(w1_lo, xb.z, acc_i);
-        acc_i = v3_dp4a_u8s8(w1_hi, xb.w, acc_i);
+        int32_t acc_i = v3_dp4a_u8s8(w0_lo, xa.x, 0);
+        acc_i = v3_dp4a_u8s8(w0_hi, xa.y, acc_i);
+        acc_i = v3_dp4a_u8s8(w1_lo, xa.z, acc_i);
+        acc_i = v3_dp4a_u8s8(w1_hi, xa.w, acc_i);
+        acc_i = v3_dp4a_u8s8(w2_lo, xb.x, acc_i);
+        acc_i = v3_dp4a_u8s8(w2_hi, xb.y, acc_i);
+        acc_i = v3_dp4a_u8s8(w3_lo, xb.z, acc_i);
+        acc_i = v3_dp4a_u8s8(w3_hi, xb.w, acc_i);
         const float s_r = ws * v3_ldg_act_f32(xsc_ptr + static_cast<int64_t>(rm) * n_groups + tile_id);
         acc[r] = fmaf(static_cast<float>((acc_i << 1) + x_bias_r), s_r, acc[r]);
     }
@@ -8954,8 +8928,14 @@ static void dispatch_trellis_gemv_v3_i8_batched(
             x_i8_u4, x_scales_gmem, packed_u4, tile_scales, lut_f32, res_ptr, y_out,
             m_rows, out_features, padded_in, bits, trellis_depth,
             res_dtype_code, out_dtype_code, stream, x_bias_gmem, svh, svh_dtype_code);
-    } else {
+    } else if (m_rows <= 8) {
         dispatch_trellis_gemv_v3_i8_batched_m<SUBSPACE_DIM, SCALES_FP16, 8>(
+            total_blocks, sm_count, use_pdl, ih4_mult,
+            x_i8_u4, x_scales_gmem, packed_u4, tile_scales, lut_f32, res_ptr, y_out,
+            m_rows, out_features, padded_in, bits, trellis_depth,
+            res_dtype_code, out_dtype_code, stream, x_bias_gmem, svh, svh_dtype_code);
+    } else {
+        dispatch_trellis_gemv_v3_i8_batched_m<SUBSPACE_DIM, SCALES_FP16, 16>(
             total_blocks, sm_count, use_pdl, ih4_mult,
             x_i8_u4, x_scales_gmem, packed_u4, tile_scales, lut_f32, res_ptr, y_out,
             m_rows, out_features, padded_in, bits, trellis_depth,
@@ -9081,9 +9061,9 @@ torch::Tensor mate_cuda_trellis_gemv_v3_i8_preq(
 
     if (m_rows > 1) {
         TORCH_CHECK(
-            m_rows <= 8 && ih4_valid &&
+            m_rows <= 16 && ih4_valid &&
             ((bits == 3 && trellis_depth == 10) || (bits == 4 && trellis_depth <= 10)),
-            "batched trellis_gemv_v3_i8_preq requires 2 <= M <= 8, IH4 poly-ALU, and "
+            "batched trellis_gemv_v3_i8_preq requires 2 <= M <= 16, IH4 poly-ALU, and "
             "(bits == 3 with L == 10) or (bits == 4 with L <= 10)");
         const uint4* packed_u4 =
             reinterpret_cast<const uint4*>(packed_c.data_ptr<uint8_t>());

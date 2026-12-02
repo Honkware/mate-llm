@@ -2,6 +2,44 @@
 // Compiled in parallel with mate_gemv_v3.cu via ninja to keep per-TU cicc compile time low.
 #define MATE_T2TC_ONLY 1
 #include "mate_gemv_v3.cuh"
+#include "mate_imma_m8.cuh"
+
+namespace mate_imma_m8 {
+
+void register_t2tc_ops(pybind11::module_& m) {
+    namespace py = pybind11;
+    m.def("mate_cuda_trellis_ih4_imma_m8", &mate_imma_m8::mate_cuda_trellis_ih4_imma_m8,
+          "Register-unpacked Poly-ALU Swap-AB IMMA.16832 GEMV/GEMM for M=1..8",
+          py::arg("x_rot_i8"),
+          py::arg("x_scales"),
+          py::arg("packed"),
+          py::arg("tile_scales"),
+          py::arg("lut_f32"),
+          py::arg("out_features"),
+          py::arg("padded_in"),
+          py::arg("bits"),
+          py::arg("trellis_depth"),
+          py::arg("a0"),
+          py::arg("a1"),
+          py::arg("subspace_dim"),
+          py::arg("residual") = py::none(),
+          py::arg("out_dtype_code") = 0,
+          py::arg("svh") = py::none());
+
+    m.def("mate_cuda_quantize_rotated_i8", &mate_imma_m8::mate_cuda_quantize_rotated_i8,
+          "Single-launch warp-reduced per-group symmetric INT8 activation quantizer",
+          py::arg("x_rot"),
+          py::arg("subspace_dim") = 128);
+
+    m.def("mate_cuda_signed_fwht_i8", &mate_imma_m8::mate_cuda_signed_fwht_i8,
+          "Single-launch fused zero-pad + signs_in + warp-butterfly FWHT + INT8 quantizer",
+          py::arg("x"),
+          py::arg("signs_in"),
+          py::arg("padded_in"),
+          py::arg("subspace_dim") = 128);
+}
+
+}  // namespace mate_imma_m8
 
 namespace mate_v3 {
 
@@ -47,6 +85,8 @@ void register_gemv_v3_ops(pybind11::module_& m) {
           py::arg("rng_seeds_i64"),
           py::arg("out_tokens_opt") = py::none(),
           py::arg("out_probs_opt") = py::none());
+
+    mate_imma_m8::register_t2tc_ops(m);
 }
 
 }  // namespace mate_v3

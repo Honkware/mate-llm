@@ -941,7 +941,10 @@ __global__ void qk_norm_rope_r4_pack_kernel(
     const int8_t* __restrict__ q_dh_signs,
     const int8_t* __restrict__ k_dh_signs,
     const int8_t* __restrict__ v_dh_signs,
-    int dh_subspace_dim) {
+    int dh_subspace_dim,
+    const void* __restrict__ rope_pos_ptr,
+    int rope_pos_is_i64,
+    int q_head_stride) {
     const int head_job = static_cast<int>(blockIdx.x);
     const int mt = static_cast<int>(blockIdx.y);
     const int b = static_cast<int>(blockIdx.z);
@@ -950,11 +953,20 @@ __global__ void qk_norm_rope_r4_pack_kernel(
     const int64_t start_pos = pos_is_i64
         ? reinterpret_cast<const int64_t*>(pos_ptr)[0]
         : static_cast<int64_t>(reinterpret_cast<const int32_t*>(pos_ptr)[0]);
-    const int64_t tok_pos = start_pos + mt;
-    if (tok_pos < 0 || max_seq_len <= 0) {
+    const int64_t cache_pos = start_pos + mt;
+    if (cache_pos < 0 || max_seq_len <= 0) {
         return;
     }
-    const int64_t slot_pos = (tok_pos < max_seq_len) ? tok_pos : (tok_pos % max_seq_len);
+    const int64_t slot_pos = (cache_pos < max_seq_len) ? cache_pos : (cache_pos % max_seq_len);
+    int64_t rope_pos = cache_pos;
+    if (rope_pos_ptr != nullptr) {
+        rope_pos = rope_pos_is_i64
+            ? reinterpret_cast<const int64_t*>(rope_pos_ptr)[mt]
+            : static_cast<int64_t>(reinterpret_cast<const int32_t*>(rope_pos_ptr)[mt]);
+        if (rope_pos < 0) {
+            rope_pos = 0;
+        }
+    }
 
     __shared__ float sh_vec[512];
 
@@ -962,18 +974,19 @@ __global__ void qk_norm_rope_r4_pack_kernel(
     const bool is_k = (!is_q) && (head_job < n_q_heads + n_kv_heads);
     const int h = is_q ? head_job : (is_k ? (head_job - n_q_heads) : (head_job - n_q_heads - n_kv_heads));
 
-    // Load [B, M, H, D]
+    // Load [B, M, H, D] with optional interleaved [q_head, gate_head] stride on Q
     const void* src_ptr = is_q ? q_in : (is_k ? k_in : v_in);
     const int src_dtype = is_q ? q_dtype : (is_k ? k_dtype : v_dtype);
     const int n_h = is_q ? n_q_heads : n_kv_heads;
+    const int src_stride = is_q ? q_head_stride : head_dim;
     const int64_t src_base =
-        ((static_cast<int64_t>(b) * m_tok + mt) * n_h + h) * head_dim;
+        ((static_cast<int64_t>(b) * m_tok + mt) * n_h + h) * src_stride;
     const void* nw_ptr = is_q ? q_norm_w : (is_k ? k_norm_w : nullptr);
     const int8_t* dh_signs = is_q ? q_dh_signs : (is_k ? k_dh_signs : v_dh_signs);
 
     // Register-resident vectorized fast path for head_dim == 128 (4 elems/lane, zero sh_vec round-trips).
     if (head_dim == 128 && padded_dim == 128 &&
-        (cos_cache == nullptr || rope_dim == 0 || rope_dim == 128 || rope_dim == 64)) {
+        (cos_cache == nullptr || rope_dim == 0 || rope_dim == 128 || rope_dim == 64 || rope_dim == 32)) {
         float v0, v1, v2, v3;
         r4_load4_typed(src_ptr, src_base + lane * 4, src_dtype, v0, v1, v2, v3);
 
@@ -1021,7 +1034,7 @@ __global__ void qk_norm_rope_r4_pack_kernel(
         }
 
         if ((is_q || is_k) && cos_cache != nullptr && rope_dim > 0) {
-            const int64_t cs_base = tok_pos * rope_dim;
+            const int64_t cs_base = rope_pos * rope_dim;
             if (rope_dim == 128) {
                 const float p0 = __shfl_xor_sync(0xFFFFFFFFu, v0, 16);
                 const float p1 = __shfl_xor_sync(0xFFFFFFFFu, v1, 16);
@@ -1035,7 +1048,7 @@ __global__ void qk_norm_rope_r4_pack_kernel(
                 v1 = fmaf(v1, c1, sign * p1 * s1);
                 v2 = fmaf(v2, c2, sign * p2 * s2);
                 v3 = fmaf(v3, c3, sign * p3 * s3);
-            } else {
+            } else if (rope_dim == 64) {
                 // rope_dim == 64: lanes 0..7 pair with lanes 8..15; lanes 16..31 pass through.
                 const float p0 = __shfl_xor_sync(0xFFFFFFFFu, v0, 8);
                 const float p1 = __shfl_xor_sync(0xFFFFFFFFu, v1, 8);
@@ -1046,6 +1059,22 @@ __global__ void qk_norm_rope_r4_pack_kernel(
                     r4_load4_typed(cos_cache, cs_base + lane * 4, cos_dtype, c0, c1, c2, c3);
                     r4_load4_typed(sin_cache, cs_base + lane * 4, cos_dtype, s0, s1, s2, s3);
                     const float sign = (lane < 8) ? -1.0f : 1.0f;
+                    v0 = fmaf(v0, c0, sign * p0 * s0);
+                    v1 = fmaf(v1, c1, sign * p1 * s1);
+                    v2 = fmaf(v2, c2, sign * p2 * s2);
+                    v3 = fmaf(v3, c3, sign * p3 * s3);
+                }
+            } else {
+                // rope_dim == 32: lanes 0..3 pair with lanes 4..7; lanes 8..31 pass through.
+                const float p0 = __shfl_xor_sync(0xFFFFFFFFu, v0, 4);
+                const float p1 = __shfl_xor_sync(0xFFFFFFFFu, v1, 4);
+                const float p2 = __shfl_xor_sync(0xFFFFFFFFu, v2, 4);
+                const float p3 = __shfl_xor_sync(0xFFFFFFFFu, v3, 4);
+                if (lane < 8) {
+                    float c0, c1, c2, c3, s0, s1, s2, s3;
+                    r4_load4_typed(cos_cache, cs_base + lane * 4, cos_dtype, c0, c1, c2, c3);
+                    r4_load4_typed(sin_cache, cs_base + lane * 4, cos_dtype, s0, s1, s2, s3);
+                    const float sign = (lane < 4) ? -1.0f : 1.0f;
                     v0 = fmaf(v0, c0, sign * p0 * s0);
                     v1 = fmaf(v1, c1, sign * p1 * s1);
                     v2 = fmaf(v2, c2, sign * p2 * s2);
@@ -1128,7 +1157,7 @@ __global__ void qk_norm_rope_r4_pack_kernel(
 
     // Register-resident vectorized fast path for head_dim == 256 (8 elems/lane, zero sh_vec round-trips).
     if (head_dim == 256 && padded_dim == 256 &&
-        (cos_cache == nullptr || rope_dim == 0 || rope_dim == 256 || rope_dim == 128)) {
+        (cos_cache == nullptr || rope_dim == 0 || rope_dim == 256 || rope_dim == 128 || rope_dim == 64)) {
         float v0, v1, v2, v3, v4, v5, v6, v7;
         r4_load8_typed(src_ptr, src_base + lane * 8, src_dtype, v0, v1, v2, v3, v4, v5, v6, v7);
 
@@ -1190,7 +1219,7 @@ __global__ void qk_norm_rope_r4_pack_kernel(
         }
 
         if ((is_q || is_k) && cos_cache != nullptr && rope_dim > 0) {
-            const int64_t cs_base = tok_pos * rope_dim;
+            const int64_t cs_base = rope_pos * rope_dim;
             if (rope_dim == 256) {
                 const float p0 = __shfl_xor_sync(0xFFFFFFFFu, v0, 16);
                 const float p1 = __shfl_xor_sync(0xFFFFFFFFu, v1, 16);
@@ -1213,7 +1242,7 @@ __global__ void qk_norm_rope_r4_pack_kernel(
                 v5 = fmaf(v5, c5, sign * p5 * s5);
                 v6 = fmaf(v6, c6, sign * p6 * s6);
                 v7 = fmaf(v7, c7, sign * p7 * s7);
-            } else {
+            } else if (rope_dim == 128) {
                 // rope_dim == 128: lanes 0..7 pair with lanes 8..15; lanes 16..31 pass through.
                 const float p0 = __shfl_xor_sync(0xFFFFFFFFu, v0, 8);
                 const float p1 = __shfl_xor_sync(0xFFFFFFFFu, v1, 8);
@@ -1229,6 +1258,31 @@ __global__ void qk_norm_rope_r4_pack_kernel(
                     r4_load8_typed(cos_cache, cs_base + lane * 8, cos_dtype, c0, c1, c2, c3, c4, c5, c6, c7);
                     r4_load8_typed(sin_cache, cs_base + lane * 8, cos_dtype, s0, s1, s2, s3, s4, s5, s6, s7);
                     const float sign = (lane < 8) ? -1.0f : 1.0f;
+                    v0 = fmaf(v0, c0, sign * p0 * s0);
+                    v1 = fmaf(v1, c1, sign * p1 * s1);
+                    v2 = fmaf(v2, c2, sign * p2 * s2);
+                    v3 = fmaf(v3, c3, sign * p3 * s3);
+                    v4 = fmaf(v4, c4, sign * p4 * s4);
+                    v5 = fmaf(v5, c5, sign * p5 * s5);
+                    v6 = fmaf(v6, c6, sign * p6 * s6);
+                    v7 = fmaf(v7, c7, sign * p7 * s7);
+                }
+            } else {
+                // rope_dim == 64: lanes 0..3 pair with lanes 4..7; lanes 8..31 pass through.
+                const float p0 = __shfl_xor_sync(0xFFFFFFFFu, v0, 4);
+                const float p1 = __shfl_xor_sync(0xFFFFFFFFu, v1, 4);
+                const float p2 = __shfl_xor_sync(0xFFFFFFFFu, v2, 4);
+                const float p3 = __shfl_xor_sync(0xFFFFFFFFu, v3, 4);
+                const float p4 = __shfl_xor_sync(0xFFFFFFFFu, v4, 4);
+                const float p5 = __shfl_xor_sync(0xFFFFFFFFu, v5, 4);
+                const float p6 = __shfl_xor_sync(0xFFFFFFFFu, v6, 4);
+                const float p7 = __shfl_xor_sync(0xFFFFFFFFu, v7, 4);
+                if (lane < 8) {
+                    float c0, c1, c2, c3, c4, c5, c6, c7;
+                    float s0, s1, s2, s3, s4, s5, s6, s7;
+                    r4_load8_typed(cos_cache, cs_base + lane * 8, cos_dtype, c0, c1, c2, c3, c4, c5, c6, c7);
+                    r4_load8_typed(sin_cache, cs_base + lane * 8, cos_dtype, s0, s1, s2, s3, s4, s5, s6, s7);
+                    const float sign = (lane < 4) ? -1.0f : 1.0f;
                     v0 = fmaf(v0, c0, sign * p0 * s0);
                     v1 = fmaf(v1, c1, sign * p1 * s1);
                     v2 = fmaf(v2, c2, sign * p2 * s2);
@@ -1313,7 +1367,7 @@ __global__ void qk_norm_rope_r4_pack_kernel(
                 const uint32_t c1 = (x1 < -1.0f) ? 0u : ((x1 < 0.0f) ? 1u : ((x1 < 1.0f) ? 2u : 3u));
                 const uint32_t c2 = (x2 < -1.0f) ? 0u : ((x2 < 0.0f) ? 1u : ((x2 < 1.0f) ? 2u : 3u));
                 const uint32_t c3 = (x3 < -1.0f) ? 0u : ((x3 < 0.0f) ? 1u : ((x3 < 1.0f) ? 2u : 3u));
-                const uint32_t c4 = (x4 < -1.0f) ? 0u : ((x4 < 0.0f) ? 1u : ((x4 < 1.0f) ? 2u : 3u));
+                const uint32_t c4 = (x4 < -1.0f) ? 0u : ((x4 < 1.0f) ? ((x4 < 0.0f) ? 1u : 2u) : 3u);
                 const uint32_t c5 = (x5 < -1.0f) ? 0u : ((x5 < 0.0f) ? 1u : ((x5 < 1.0f) ? 2u : 3u));
                 const uint32_t c6 = (x6 < -1.0f) ? 0u : ((x6 < 0.0f) ? 1u : ((x6 < 1.0f) ? 2u : 3u));
                 const uint32_t c7 = (x7 < -1.0f) ? 0u : ((x7 < 0.0f) ? 1u : ((x7 < 1.0f) ? 2u : 3u));
@@ -1391,7 +1445,7 @@ __global__ void qk_norm_rope_r4_pack_kernel(
     // Optional full or partial RoPE on Q and K (skipped when cos_cache is null/empty)
     if ((is_q || is_k) && cos_cache != nullptr && rope_dim > 0) {
         const int half = rope_dim >> 1;
-        const int64_t cs_base = tok_pos * rope_dim;
+        const int64_t cs_base = rope_pos * rope_dim;
         for (int d = lane; d < half; d += 32) {
             const float x0 = sh_vec[d];
             const float x1 = sh_vec[d + half];
@@ -2360,7 +2414,9 @@ __device__ __forceinline__ void r4_cta_merge_head(
     int64_t gate_b_stride,
     int64_t gate_h_stride,
     int o_sub64,
-    int skip_o_fwht) {
+    int skip_o_fwht,
+    int64_t out_slot_override = -1,
+    int64_t gate_extra_off = 0) {
     const int dim = (FIXED_DIM > 0) ? FIXED_DIM : dim_arg;
     const float* m_ptr = partial_m + q_slot * split_stride;
     const float* l_ptr = partial_l + q_slot * split_stride;
@@ -2473,16 +2529,18 @@ __device__ __forceinline__ void r4_cta_merge_head(
     __syncthreads();
 
     const int sc_per_head = (o_sub64 != 0) ? (dim >> 6) : ((dim >= 128) ? (dim >> 7) : 1);
+    const int64_t eff_out_slot = (out_slot_override >= 0) ? out_slot_override : q_slot;
     const int64_t gate_head_elem_off =
         static_cast<int64_t>(b) * gate_b_stride +
-        static_cast<int64_t>(qh) * gate_h_stride;
+        static_cast<int64_t>(qh) * gate_h_stride +
+        gate_extra_off;
     r4_warp_fwht_finish(
         sh_out, dim, tid,
         (o_signs != nullptr) ? (o_signs + static_cast<int64_t>(qh) * dim) : nullptr,
         attn_gate, gate_head_elem_off, gate_dtype,
-        (out_final != nullptr) ? (out_final + q_slot * dim) : nullptr,
-        (out_i8 != nullptr) ? (out_i8 + q_slot * dim) : nullptr,
-        (out_sc != nullptr) ? (out_sc + q_slot * sc_per_head) : nullptr,
+        (out_final != nullptr) ? (out_final + eff_out_slot * dim) : nullptr,
+        (out_i8 != nullptr) ? (out_i8 + eff_out_slot * dim) : nullptr,
+        (out_sc != nullptr) ? (out_sc + eff_out_slot * sc_per_head) : nullptr,
         o_sub64, skip_o_fwht);
     __syncthreads();
 }
@@ -3826,7 +3884,9 @@ r4kv_merge_fwht_kernel(
     int dim,
     int o_sub64,
     int skip_o_fwht,
-    int partial_is_fp16) {
+    int partial_is_fp16,
+    int m_tok = 1,
+    int64_t gate_m_stride = 0) {
     int eff_splits = num_splits;
     if (seq_len_ptr != nullptr && max_seq_len > 0) {
         const int64_t raw_seq = seq_is_i64
@@ -3849,12 +3909,15 @@ r4kv_merge_fwht_kernel(
         }
     }
 
-    const int qh = static_cast<int>(blockIdx.x);
+    const int hm = static_cast<int>(blockIdx.x);
+    const int qh = (m_tok > 1) ? (hm / m_tok) : hm;
+    const int p_idx = (m_tok > 1) ? (hm - qh * m_tok) : 0;
     const int b = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
-    const int64_t q_slot = static_cast<int64_t>(b) * n_q_heads + qh;
+    const int64_t q_slot = static_cast<int64_t>(b) * (n_q_heads * m_tok) + hm;
+    const int64_t bshd_slot = (static_cast<int64_t>(b) * m_tok + p_idx) * n_q_heads + qh;
 
     __shared__ float sh_w[R4_MERGE_MAX_SPLITS];              // 2 KB
     __shared__ __align__(16) float sh_out[512];              // 2 KB
@@ -3983,16 +4046,18 @@ r4kv_merge_fwht_kernel(
     __syncthreads();
 
     const int sc_per_head = (o_sub64 != 0) ? (dim >> 6) : ((dim >= 128) ? (dim >> 7) : 1);
+    const int64_t out_slot = (out_i8 != nullptr || o_signs != nullptr || skip_o_fwht != 0) ? bshd_slot : q_slot;
     const int64_t gate_head_elem_off =
         static_cast<int64_t>(b) * gate_b_stride +
-        static_cast<int64_t>(qh) * gate_h_stride;
+        static_cast<int64_t>(qh) * gate_h_stride +
+        static_cast<int64_t>(p_idx) * gate_m_stride;
     r4_warp_fwht_finish(
         sh_out, dim, tid,
         (o_signs != nullptr) ? (o_signs + static_cast<int64_t>(qh) * dim) : nullptr,
         attn_gate, gate_head_elem_off, gate_dtype,
-        (out_final != nullptr) ? (out_final + q_slot * dim) : nullptr,
-        (out_i8 != nullptr) ? (out_i8 + q_slot * dim) : nullptr,
-        (out_sc != nullptr) ? (out_sc + q_slot * sc_per_head) : nullptr,
+        (out_final != nullptr) ? (out_final + out_slot * dim) : nullptr,
+        (out_i8 != nullptr) ? (out_i8 + bshd_slot * dim) : nullptr,
+        (out_sc != nullptr) ? (out_sc + bshd_slot * sc_per_head) : nullptr,
         o_sub64, skip_o_fwht);
     __syncthreads();
     r4_trigger_pdl();
@@ -5420,6 +5485,16 @@ r4kv_multiq_tree_verify_kernel(
     float* __restrict__ partial_m,
     float* __restrict__ partial_l,
     float* __restrict__ out_final,
+    const int8_t* __restrict__ o_signs,
+    int8_t* __restrict__ out_i8,
+    float* __restrict__ out_sc,
+    const void* __restrict__ attn_gate,
+    int gate_dtype,
+    int64_t gate_b_stride,
+    int64_t gate_h_stride,
+    int64_t gate_m_stride,
+    int o_sub64,
+    int skip_o_fwht,
     int n_q_heads,
     int n_kv_heads,
     int gqa_ratio,
@@ -5984,12 +6059,22 @@ r4kv_multiq_tree_verify_kernel(
                     }
                     reinterpret_cast<float4*>(sh_out)[d4] = make_float4(o0, o1, o2, o3);
                 }
+                const int sc_per_head = (o_sub64 != 0) ? (dim >> 6) : ((dim >= 128) ? (dim >> 7) : 1);
+                const int64_t bshd_slot = (static_cast<int64_t>(b) * m_tok + p) * n_q_heads + qh;
+                const int64_t out_slot =
+                    (out_i8 != nullptr || o_signs != nullptr || skip_o_fwht != 0) ? bshd_slot : q_slot;
+                const int64_t gate_off = static_cast<int64_t>(b) * gate_b_stride +
+                                         static_cast<int64_t>(qh) * gate_h_stride +
+                                         static_cast<int64_t>(p) * gate_m_stride;
                 __syncthreads();
                 r4_warp_fwht_finish(
                     sh_out, dim, tid,
-                    nullptr, nullptr, 0, 0,
-                    out_final + q_slot * dim,
-                    nullptr, nullptr, 0, 0);
+                    (o_signs != nullptr) ? (o_signs + static_cast<int64_t>(qh) * dim) : nullptr,
+                    attn_gate, gate_off, gate_dtype,
+                    (out_final != nullptr) ? (out_final + out_slot * dim) : nullptr,
+                    (out_i8 != nullptr) ? (out_i8 + bshd_slot * dim) : nullptr,
+                    (out_sc != nullptr) ? (out_sc + bshd_slot * sc_per_head) : nullptr,
+                    o_sub64, skip_o_fwht);
                 if (p + 1 < m_tok) __syncthreads();
                 continue;
             }
@@ -6000,11 +6085,24 @@ r4kv_multiq_tree_verify_kernel(
             if (p + 1 < m_tok) __syncthreads();
         }
     } else {
+        const int sc_per_head = (o_sub64 != 0) ? (dim >> 6) : ((dim >= 128) ? (dim >> 7) : 1);
         for (int p = 0; p < m_tok; ++p) {
             const int64_t q_slot = (static_cast<int64_t>(b) * n_q_heads + qh) * m_tok + p;
             if (num_splits == 1) {
-                float* dst = out_final + q_slot * dim;
-                for (int d = tid; d < dim; d += R4_ATTN_THREADS) dst[d] = 0.0f;
+                const int64_t bshd_slot = (static_cast<int64_t>(b) * m_tok + p) * n_q_heads + qh;
+                const int64_t out_slot =
+                    (out_i8 != nullptr || o_signs != nullptr || skip_o_fwht != 0) ? bshd_slot : q_slot;
+                if (out_i8 != nullptr) {
+                    int8_t* dst_i8 = out_i8 + bshd_slot * dim;
+                    for (int d = tid; d < dim; d += R4_ATTN_THREADS) dst_i8[d] = 0;
+                    if (out_sc != nullptr && tid < sc_per_head) {
+                        out_sc[bshd_slot * sc_per_head + tid] = 1.0f;
+                    }
+                }
+                if (out_final != nullptr) {
+                    float* dst = out_final + out_slot * dim;
+                    for (int d = tid; d < dim; d += R4_ATTN_THREADS) dst[d] = 0.0f;
+                }
                 continue;
             }
             const int64_t slot = q_slot * num_splits + split_id;
@@ -6041,12 +6139,16 @@ r4kv_multiq_tree_verify_kernel(
 
     for (int p = 0; p < m_tok; ++p) {
         const int64_t q_slot = (static_cast<int64_t>(b) * n_q_heads + qh) * m_tok + p;
+        const int64_t bshd_slot = (static_cast<int64_t>(b) * m_tok + p) * n_q_heads + qh;
+        const int64_t out_slot =
+            (out_i8 != nullptr || o_signs != nullptr || skip_o_fwht != 0) ? bshd_slot : q_slot;
         r4_cta_merge_head<0>(
             partial_out, partial_m, partial_l, partial_is_fp16,
             sh_w, sh_out,
             b, qh, q_slot, num_splits, num_splits, dim, tid, R4_ATTN_THREADS,
-            out_final, nullptr, nullptr, nullptr,
-            nullptr, 0, 0, 0, 0, 0);
+            out_final, o_signs, out_i8, out_sc,
+            attn_gate, gate_dtype, gate_b_stride, gate_h_stride, o_sub64, skip_o_fwht,
+            out_slot, static_cast<int64_t>(p) * gate_m_stride);
     }
     __syncthreads();
     r4_trigger_pdl();
@@ -6070,6 +6172,16 @@ r4kv_multiq16_tree_verify_kernel(
     float* __restrict__ partial_m,
     float* __restrict__ partial_l,
     float* __restrict__ out_final,
+    const int8_t* __restrict__ o_signs,
+    int8_t* __restrict__ out_i8,
+    float* __restrict__ out_sc,
+    const void* __restrict__ attn_gate,
+    int gate_dtype,
+    int64_t gate_b_stride,
+    int64_t gate_h_stride,
+    int64_t gate_m_stride,
+    int o_sub64,
+    int skip_o_fwht,
     int n_q_heads,
     int n_kv_heads,
     int gqa_ratio,
@@ -6603,12 +6715,22 @@ r4kv_multiq16_tree_verify_kernel(
                     }
                     reinterpret_cast<float4*>(sh_out)[d4] = make_float4(o0, o1, o2, o3);
                 }
+                const int sc_per_head = (o_sub64 != 0) ? (dim >> 6) : ((dim >= 128) ? (dim >> 7) : 1);
+                const int64_t bshd_slot = (static_cast<int64_t>(b) * m_tok + p) * n_q_heads + qh;
+                const int64_t out_slot =
+                    (out_i8 != nullptr || o_signs != nullptr || skip_o_fwht != 0) ? bshd_slot : q_slot;
+                const int64_t gate_off = static_cast<int64_t>(b) * gate_b_stride +
+                                         static_cast<int64_t>(qh) * gate_h_stride +
+                                         static_cast<int64_t>(p) * gate_m_stride;
                 __syncthreads();
                 r4_warp_fwht_finish(
                     sh_out, dim, tid,
-                    nullptr, nullptr, 0, 0,
-                    out_final + q_slot * dim,
-                    nullptr, nullptr, 0, 0);
+                    (o_signs != nullptr) ? (o_signs + static_cast<int64_t>(qh) * dim) : nullptr,
+                    attn_gate, gate_off, gate_dtype,
+                    (out_final != nullptr) ? (out_final + out_slot * dim) : nullptr,
+                    (out_i8 != nullptr) ? (out_i8 + bshd_slot * dim) : nullptr,
+                    (out_sc != nullptr) ? (out_sc + bshd_slot * sc_per_head) : nullptr,
+                    o_sub64, skip_o_fwht);
                 if (p + 1 < m_tok) __syncthreads();
                 continue;
             }
@@ -6619,11 +6741,24 @@ r4kv_multiq16_tree_verify_kernel(
             if (p + 1 < m_tok) __syncthreads();
         }
     } else {
+        const int sc_per_head = (o_sub64 != 0) ? (dim >> 6) : ((dim >= 128) ? (dim >> 7) : 1);
         for (int p = 0; p < m_tok; ++p) {
             const int64_t q_slot = (static_cast<int64_t>(b) * n_q_heads + qh) * m_tok + p;
             if (num_splits == 1) {
-                float* dst = out_final + q_slot * dim;
-                for (int d = tid; d < dim; d += R4_ATTN_THREADS) dst[d] = 0.0f;
+                const int64_t bshd_slot = (static_cast<int64_t>(b) * m_tok + p) * n_q_heads + qh;
+                const int64_t out_slot =
+                    (out_i8 != nullptr || o_signs != nullptr || skip_o_fwht != 0) ? bshd_slot : q_slot;
+                if (out_i8 != nullptr) {
+                    int8_t* dst_i8 = out_i8 + bshd_slot * dim;
+                    for (int d = tid; d < dim; d += R4_ATTN_THREADS) dst_i8[d] = 0;
+                    if (out_sc != nullptr && tid < sc_per_head) {
+                        out_sc[bshd_slot * sc_per_head + tid] = 1.0f;
+                    }
+                }
+                if (out_final != nullptr) {
+                    float* dst = out_final + out_slot * dim;
+                    for (int d = tid; d < dim; d += R4_ATTN_THREADS) dst[d] = 0.0f;
+                }
                 continue;
             }
             const int64_t slot = q_slot * num_splits + split_id;
@@ -6660,12 +6795,16 @@ r4kv_multiq16_tree_verify_kernel(
 
     for (int p = 0; p < m_tok; ++p) {
         const int64_t q_slot = (static_cast<int64_t>(b) * n_q_heads + qh) * m_tok + p;
+        const int64_t bshd_slot = (static_cast<int64_t>(b) * m_tok + p) * n_q_heads + qh;
+        const int64_t out_slot =
+            (out_i8 != nullptr || o_signs != nullptr || skip_o_fwht != 0) ? bshd_slot : q_slot;
         r4_cta_merge_head<0>(
             partial_out, partial_m, partial_l, partial_is_fp16,
             sh_w, sh_out,
             b, qh, q_slot, num_splits, num_splits, dim, tid, R4_ATTN_THREADS,
-            out_final, nullptr, nullptr, nullptr,
-            nullptr, 0, 0, 0, 0, 0);
+            out_final, o_signs, out_i8, out_sc,
+            attn_gate, gate_dtype, gate_b_stride, gate_h_stride, o_sub64, skip_o_fwht,
+            out_slot, static_cast<int64_t>(p) * gate_m_stride);
     }
     __syncthreads();
     r4_trigger_pdl();
@@ -8394,7 +8533,9 @@ torch::Tensor mate_cuda_qk_norm_rope_r4_pack_ext(
     c10::optional<torch::Tensor> q_dh_signs_opt,
     c10::optional<torch::Tensor> k_dh_signs_opt,
     c10::optional<torch::Tensor> v_dh_signs_opt,
-    int64_t dh_subspace_dim) {
+    int64_t dh_subspace_dim,
+    c10::optional<torch::Tensor> rope_pos_vec_opt,
+    int64_t q_head_stride) {
     TORCH_CHECK(q_in.is_cuda() && k_in.is_cuda() && v_in.is_cuda(), "inputs must be CUDA");
     TORCH_CHECK(k_bits == 4 || k_bits == 2, "k_bits must be 4 or 2");
     TORCH_CHECK(v_bits == 4 || v_bits == 2, "v_bits must be 4 or 2");
@@ -8402,8 +8543,15 @@ torch::Tensor mate_cuda_qk_norm_rope_r4_pack_ext(
     const int64_t b_sz = q_in.size(0);
     const int64_t m_tok = q_in.size(1);
     const int64_t n_q_heads = q_in.size(2);
-    const int64_t head_dim = q_in.size(3);
     const int64_t n_kv_heads = k_in.size(2);
+    const int64_t head_dim = (q_head_stride > 0) ? k_in.size(3) : q_in.size(3);
+    TORCH_CHECK(k_in.size(3) == head_dim && v_in.size(3) == head_dim, "k_in/v_in head_dim mismatch");
+    if (q_head_stride > 0) {
+        TORCH_CHECK(q_head_stride >= head_dim, "q_head_stride must be >= head_dim");
+        TORCH_CHECK(
+            q_in.size(3) == head_dim || q_in.size(3) == q_head_stride,
+            "q_in.size(3) must match head_dim or q_head_stride");
+    }
     const int64_t max_seq_len = k_packed.size(2);
     const int64_t k_bpt = k_packed.size(3);
     const int64_t v_bpt = v_packed.size(3);
@@ -8411,7 +8559,22 @@ torch::Tensor mate_cuda_qk_norm_rope_r4_pack_ext(
     const int64_t padded_dim = n_groups * 32;
 
     c10::cuda::CUDAGuard device_guard(q_in.device());
-    auto q_c = q_in.contiguous();
+    int64_t eff_q_head_stride = (q_head_stride > 0) ? q_head_stride : head_dim;
+    torch::Tensor q_c;
+    if (q_in.stride(3) == 1 &&
+        q_in.stride(2) >= head_dim &&
+        (q_head_stride <= 0 || q_in.stride(2) == q_head_stride) &&
+        (m_tok <= 1 || q_in.stride(1) == n_q_heads * q_in.stride(2)) &&
+        (b_sz <= 1 || q_in.stride(0) == m_tok * n_q_heads * q_in.stride(2))) {
+        q_c = q_in;
+        eff_q_head_stride = q_in.stride(2);
+    } else if (q_head_stride > 0 && q_in.size(3) == q_head_stride) {
+        q_c = q_in.contiguous();
+        eff_q_head_stride = q_head_stride;
+    } else {
+        q_c = q_in.contiguous();
+        eff_q_head_stride = head_dim;
+    }
     auto k_c = k_in.contiguous();
     auto v_c = v_in.contiguous();
     auto cos_c = cos_cache.contiguous();
@@ -8420,11 +8583,13 @@ torch::Tensor mate_cuda_qk_norm_rope_r4_pack_ext(
 
     auto q_out = torch::empty({b_sz, n_q_heads, m_tok, padded_dim}, q_c.options().dtype(torch::kFloat32));
 
-    torch::Tensor qnw_c, knw_c, bk_c;
+    torch::Tensor qnw_c, knw_c, bk_c, rpos_c;
     torch::Tensor q_dh_c, k_dh_c, v_dh_c;
     const void* qnw_ptr = nullptr;
     const void* knw_ptr = nullptr;
     const float* bk_ptr = nullptr;
+    const void* rpos_ptr = nullptr;
+    int rpos_is_i64 = 0;
     const int8_t* q_dh_ptr = nullptr;
     const int8_t* k_dh_ptr = nullptr;
     const int8_t* v_dh_ptr = nullptr;
@@ -8444,6 +8609,16 @@ torch::Tensor mate_cuda_qk_norm_rope_r4_pack_ext(
         TORCH_CHECK(bk_c.is_cuda(), "carrier_bk must be CUDA");
         TORCH_CHECK(bk_c.numel() >= n_kv_heads * head_dim, "carrier_bk shape mismatch");
         bk_ptr = bk_c.data_ptr<float>();
+    }
+    if (rope_pos_vec_opt.has_value() && rope_pos_vec_opt.value().defined() && rope_pos_vec_opt.value().numel() > 0) {
+        rpos_c = rope_pos_vec_opt.value().contiguous();
+        TORCH_CHECK(rpos_c.is_cuda(), "rope_pos_vec must be CUDA");
+        TORCH_CHECK(rpos_c.numel() >= m_tok, "rope_pos_vec must have >= M elements");
+        TORCH_CHECK(
+            rpos_c.scalar_type() == torch::kInt64 || rpos_c.scalar_type() == torch::kInt32,
+            "rope_pos_vec must be int32 or int64");
+        rpos_ptr = rpos_c.data_ptr();
+        rpos_is_i64 = (rpos_c.scalar_type() == torch::kInt64) ? 1 : 0;
     }
     if (q_dh_signs_opt.has_value() && q_dh_signs_opt.value().defined() && q_dh_signs_opt.value().numel() > 0) {
         q_dh_c = q_dh_signs_opt.value().to(torch::kInt8).contiguous();
@@ -8505,7 +8680,9 @@ torch::Tensor mate_cuda_qk_norm_rope_r4_pack_ext(
         rotate_q ? 1 : 0,
         static_cast<float>(v_norm_eps),
         q_dh_ptr, k_dh_ptr, v_dh_ptr,
-        static_cast<int>(dh_subspace_dim));
+        static_cast<int>(dh_subspace_dim),
+        rpos_ptr, rpos_is_i64,
+        static_cast<int>(eff_q_head_stride));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return q_out;
 }
@@ -8533,12 +8710,15 @@ torch::Tensor mate_cuda_qk_norm_rope_r4_pack_dh(
     c10::optional<torch::Tensor> q_dh_signs_opt,
     c10::optional<torch::Tensor> k_dh_signs_opt,
     c10::optional<torch::Tensor> v_dh_signs_opt,
-    int64_t dh_subspace_dim) {
+    int64_t dh_subspace_dim,
+    c10::optional<torch::Tensor> rope_pos_vec_opt,
+    int64_t q_head_stride) {
     return mate_cuda_qk_norm_rope_r4_pack_ext(
         q_in, k_in, v_in, q_norm_w, k_norm_w, cos_cache, sin_cache, pos_t,
         k_packed, k_scales, v_packed, v_scales, k_bits, v_bits,
         norm_eps, weight_offset, rotate_q, v_norm_eps, carrier_bk_opt,
-        q_dh_signs_opt, k_dh_signs_opt, v_dh_signs_opt, dh_subspace_dim);
+        q_dh_signs_opt, k_dh_signs_opt, v_dh_signs_opt, dh_subspace_dim,
+        rope_pos_vec_opt, q_head_stride);
 }
 
 torch::Tensor mate_cuda_qk_norm_rope_r4_pack(
@@ -8564,7 +8744,7 @@ torch::Tensor mate_cuda_qk_norm_rope_r4_pack(
         q_in, k_in, v_in, q_norm_w, k_norm_w, cos_cache, sin_cache, pos_t,
         k_packed, k_scales, v_packed, v_scales, k_bits, v_bits,
         norm_eps, weight_offset, rotate_q, v_norm_eps, c10::nullopt,
-        c10::nullopt, c10::nullopt, c10::nullopt, 0);
+        c10::nullopt, c10::nullopt, c10::nullopt, 0, c10::nullopt, 0);
 }
 
 void mate_cuda_r4_pack_range_ext(
@@ -10120,6 +10300,16 @@ static void dispatch_r4_multiq_mtile(
     float* pm_ptr,
     float* pl_ptr,
     float* out_ptr,
+    const int8_t* o_signs_ptr,
+    int8_t* out_i8_ptr,
+    float* out_sc_ptr,
+    const void* gate_ptr,
+    int gate_dtype,
+    int64_t gate_b_stride,
+    int64_t gate_h_stride,
+    int64_t gate_m_stride,
+    int o_sub64,
+    int skip_o_fwht,
     int n_q_heads,
     int n_kv_heads,
     int gqa_ratio,
@@ -10145,6 +10335,8 @@ static void dispatch_r4_multiq_mtile(
         r4kv_multiq_tree_verify_kernel<K_BITS, V_BITS, 2, IS_PAGED><<<grid, R4_ATTN_THREADS, 0, stream>>>(
             q_ptr, kp_ptr, ks_ptr, vp_ptr, vs_ptr, pref_ptr, mask_ptr, kt_ptr, vt_ptr, bt_ptr,
             partial_out_ptr, pm_ptr, pl_ptr, out_ptr,
+            o_signs_ptr, out_i8_ptr, out_sc_ptr,
+            gate_ptr, gate_dtype, gate_b_stride, gate_h_stride, gate_m_stride, o_sub64, skip_o_fwht,
             n_q_heads, n_kv_heads, gqa_ratio, m_tok, max_seq_len, max_blocks, page_size, num_blocks,
             dim, head_dim, k_bpt, v_bpt, n_groups, pref_is_i64, pref_per_batch, mask_per_batch,
             tree_kv_dtype, num_splits, q_is_rotated, scale_log2, partial_is_fp16, single_launch_merge);
@@ -10152,6 +10344,8 @@ static void dispatch_r4_multiq_mtile(
         r4kv_multiq_tree_verify_kernel<K_BITS, V_BITS, 4, IS_PAGED><<<grid, R4_ATTN_THREADS, 0, stream>>>(
             q_ptr, kp_ptr, ks_ptr, vp_ptr, vs_ptr, pref_ptr, mask_ptr, kt_ptr, vt_ptr, bt_ptr,
             partial_out_ptr, pm_ptr, pl_ptr, out_ptr,
+            o_signs_ptr, out_i8_ptr, out_sc_ptr,
+            gate_ptr, gate_dtype, gate_b_stride, gate_h_stride, gate_m_stride, o_sub64, skip_o_fwht,
             n_q_heads, n_kv_heads, gqa_ratio, m_tok, max_seq_len, max_blocks, page_size, num_blocks,
             dim, head_dim, k_bpt, v_bpt, n_groups, pref_is_i64, pref_per_batch, mask_per_batch,
             tree_kv_dtype, num_splits, q_is_rotated, scale_log2, partial_is_fp16, single_launch_merge);
@@ -10159,6 +10353,8 @@ static void dispatch_r4_multiq_mtile(
         r4kv_multiq_tree_verify_kernel<K_BITS, V_BITS, 8, IS_PAGED><<<grid, R4_ATTN_THREADS, 0, stream>>>(
             q_ptr, kp_ptr, ks_ptr, vp_ptr, vs_ptr, pref_ptr, mask_ptr, kt_ptr, vt_ptr, bt_ptr,
             partial_out_ptr, pm_ptr, pl_ptr, out_ptr,
+            o_signs_ptr, out_i8_ptr, out_sc_ptr,
+            gate_ptr, gate_dtype, gate_b_stride, gate_h_stride, gate_m_stride, o_sub64, skip_o_fwht,
             n_q_heads, n_kv_heads, gqa_ratio, m_tok, max_seq_len, max_blocks, page_size, num_blocks,
             dim, head_dim, k_bpt, v_bpt, n_groups, pref_is_i64, pref_per_batch, mask_per_batch,
             tree_kv_dtype, num_splits, q_is_rotated, scale_log2, partial_is_fp16, single_launch_merge);
@@ -10166,6 +10362,8 @@ static void dispatch_r4_multiq_mtile(
         r4kv_multiq16_tree_verify_kernel<K_BITS, V_BITS, IS_PAGED><<<grid, R4_ATTN_THREADS, 0, stream>>>(
             q_ptr, kp_ptr, ks_ptr, vp_ptr, vs_ptr, pref_ptr, mask_ptr, kt_ptr, vt_ptr, bt_ptr,
             partial_out_ptr, pm_ptr, pl_ptr, out_ptr,
+            o_signs_ptr, out_i8_ptr, out_sc_ptr,
+            gate_ptr, gate_dtype, gate_b_stride, gate_h_stride, gate_m_stride, o_sub64, skip_o_fwht,
             n_q_heads, n_kv_heads, gqa_ratio, m_tok, max_seq_len, max_blocks, page_size, num_blocks,
             dim, head_dim, k_bpt, v_bpt, n_groups, pref_is_i64, pref_per_batch, mask_per_batch,
             tree_kv_dtype, num_splits, q_is_rotated, scale_log2, partial_is_fp16, single_launch_merge);
@@ -10193,6 +10391,16 @@ static void dispatch_r4_multiq_layout(
     float* pm_ptr,
     float* pl_ptr,
     float* out_ptr,
+    const int8_t* o_signs_ptr,
+    int8_t* out_i8_ptr,
+    float* out_sc_ptr,
+    const void* gate_ptr,
+    int gate_dtype,
+    int64_t gate_b_stride,
+    int64_t gate_h_stride,
+    int64_t gate_m_stride,
+    int o_sub64,
+    int skip_o_fwht,
     int n_q_heads,
     int n_kv_heads,
     int gqa_ratio,
@@ -10218,6 +10426,8 @@ static void dispatch_r4_multiq_layout(
         dispatch_r4_multiq_mtile<K_BITS, V_BITS, true>(
             m_tok, grid, stream, q_ptr, kp_ptr, ks_ptr, vp_ptr, vs_ptr, pref_ptr, mask_ptr,
             kt_ptr, vt_ptr, bt_ptr, partial_out_ptr, pm_ptr, pl_ptr, out_ptr,
+            o_signs_ptr, out_i8_ptr, out_sc_ptr,
+            gate_ptr, gate_dtype, gate_b_stride, gate_h_stride, gate_m_stride, o_sub64, skip_o_fwht,
             n_q_heads, n_kv_heads, gqa_ratio, max_seq_len, max_blocks, page_size, num_blocks,
             dim, head_dim, k_bpt, v_bpt, n_groups, pref_is_i64, pref_per_batch, mask_per_batch,
             tree_kv_dtype, num_splits, q_is_rotated, scale_log2, partial_is_fp16, single_launch_merge);
@@ -10225,6 +10435,8 @@ static void dispatch_r4_multiq_layout(
         dispatch_r4_multiq_mtile<K_BITS, V_BITS, false>(
             m_tok, grid, stream, q_ptr, kp_ptr, ks_ptr, vp_ptr, vs_ptr, pref_ptr, mask_ptr,
             kt_ptr, vt_ptr, bt_ptr, partial_out_ptr, pm_ptr, pl_ptr, out_ptr,
+            o_signs_ptr, out_i8_ptr, out_sc_ptr,
+            gate_ptr, gate_dtype, gate_b_stride, gate_h_stride, gate_m_stride, o_sub64, skip_o_fwht,
             n_q_heads, n_kv_heads, gqa_ratio, max_seq_len, max_blocks, page_size, num_blocks,
             dim, head_dim, k_bpt, v_bpt, n_groups, pref_is_i64, pref_per_batch, mask_per_batch,
             tree_kv_dtype, num_splits, q_is_rotated, scale_log2, partial_is_fp16, single_launch_merge);
@@ -10251,7 +10463,12 @@ torch::Tensor mate_cuda_r4kv_multiq_tree_verify(
     c10::optional<torch::Tensor> partial_m_opt,
     c10::optional<torch::Tensor> partial_l_opt,
     int64_t prefix_len_hint,
-    int64_t max_splits) {
+    int64_t max_splits,
+    c10::optional<torch::Tensor> o_signs_opt,
+    c10::optional<torch::Tensor> out_i8_opt,
+    c10::optional<torch::Tensor> out_sc_opt,
+    c10::optional<torch::Tensor> attn_gate_opt,
+    bool skip_o_fwht) {
     TORCH_CHECK(q_in.is_cuda() && k_packed.is_cuda() && v_packed.is_cuda(), "inputs must be CUDA");
     TORCH_CHECK(q_in.dim() == 4, "q_in must have shape [B, H_q, M_q, D]");
     TORCH_CHECK(k_bits == 4 || k_bits == 2, "k_bits must be 4 or 2");
@@ -10276,7 +10493,84 @@ torch::Tensor mate_cuda_r4kv_multiq_tree_verify(
     auto vp_c = v_packed.contiguous();
     auto vs_c = v_scales.contiguous();
     auto pref_c = prefix_len_tensor.contiguous();
-    auto out = torch::empty_like(q_c);
+
+    torch::Tensor gate_4d;
+    const void* gate_ptr = nullptr;
+    int gate_dtype = 0;
+    int64_t gate_b_stride = 0;
+    int64_t gate_h_stride = 0;
+    int64_t gate_m_stride = 0;
+    if (attn_gate_opt.has_value() && attn_gate_opt.value().defined() && attn_gate_opt.value().numel() > 0) {
+        const torch::Tensor& g_in = attn_gate_opt.value();
+        TORCH_CHECK(g_in.is_cuda(), "attn_gate must be CUDA");
+        TORCH_CHECK(g_in.device() == q_in.device(), "attn_gate must be on the same device as q_in");
+        gate_dtype = r4_dtype_to_code(g_in.scalar_type());
+        if (g_in.dim() == 4) {
+            if (g_in.size(0) == b_sz && g_in.size(1) == m_tok && g_in.size(2) == n_q_heads && g_in.size(3) == 2 * dim) {
+                gate_4d = g_in.narrow(3, dim, dim).transpose(1, 2);
+            } else if (g_in.size(0) == b_sz && g_in.size(1) == n_q_heads && g_in.size(2) == m_tok && g_in.size(3) == dim) {
+                gate_4d = g_in;
+            } else if (g_in.size(0) == b_sz && g_in.size(1) == m_tok && g_in.size(2) == n_q_heads && g_in.size(3) == dim) {
+                gate_4d = g_in.transpose(1, 2);
+            } else {
+                TORCH_CHECK(false, "attn_gate 4D shape must be [B, H_q, M, D], [B, M, H_q, D], or [B, M, H_q, 2*D]");
+            }
+        } else if (g_in.dim() == 3 && m_tok == 1 && g_in.size(0) == b_sz && g_in.size(1) == n_q_heads && g_in.size(2) == dim) {
+            gate_4d = g_in.unsqueeze(2);
+        } else {
+            TORCH_CHECK(false, "attn_gate must be 4D [B, H_q, M, D] / [B, M, H_q, 2*D] or 3D (when M==1)");
+        }
+        if (gate_4d.stride(3) != 1) {
+            gate_4d = gate_4d.contiguous();
+        }
+        gate_ptr = gate_4d.data_ptr();
+        gate_b_stride = gate_4d.stride(0);
+        gate_h_stride = gate_4d.stride(1);
+        gate_m_stride = gate_4d.stride(2);
+    }
+
+    const int skip_o_fwht_flag = (skip_o_fwht && gate_ptr == nullptr) ? 1 : 0;
+
+    torch::Tensor o_signs_c;
+    const int8_t* o_signs_ptr = nullptr;
+    int8_t* out_i8_ptr = nullptr;
+    float* out_sc_ptr = nullptr;
+    int o_sub64 = 0;
+    if (o_signs_opt.has_value() && o_signs_opt.value().defined() && o_signs_opt.value().numel() > 0) {
+        o_signs_c = o_signs_opt.value().contiguous();
+        TORCH_CHECK(o_signs_c.is_cuda(), "o_signs must be CUDA");
+        TORCH_CHECK(o_signs_c.scalar_type() == torch::kInt8, "o_signs must be int8");
+        TORCH_CHECK(o_signs_c.numel() >= n_q_heads * dim, "o_signs too small");
+        o_signs_ptr = o_signs_c.data_ptr<int8_t>();
+    }
+    if ((o_signs_ptr != nullptr || skip_o_fwht_flag != 0) &&
+        out_i8_opt.has_value() && out_i8_opt.value().defined() && out_i8_opt.value().numel() > 0) {
+        TORCH_CHECK(out_sc_opt.has_value() && out_sc_opt.value().defined(),
+                    "out_sc must be provided with out_i8");
+        TORCH_CHECK(out_i8_opt.value().is_cuda() && out_sc_opt.value().is_cuda(),
+                    "out_i8 and out_sc must be CUDA");
+        TORCH_CHECK(out_i8_opt.value().is_contiguous() && out_sc_opt.value().is_contiguous(),
+                    "out_i8 and out_sc must be contiguous");
+        TORCH_CHECK(out_i8_opt.value().numel() >= b_sz * m_tok * n_q_heads * dim,
+                    "out_i8 too small");
+        out_i8_ptr = out_i8_opt.value().data_ptr<int8_t>();
+        out_sc_ptr = out_sc_opt.value().data_ptr<float>();
+        if (dim >= 128 && out_sc_opt.value().numel() == b_sz * m_tok * n_q_heads * (dim / 64)) {
+            o_sub64 = 1;
+        }
+    }
+
+    torch::Tensor out;
+    float* out_f32_ptr = nullptr;
+    if (out_i8_ptr != nullptr) {
+        out = out_i8_opt.value();
+    } else if (o_signs_ptr != nullptr || skip_o_fwht_flag != 0) {
+        out = torch::empty({b_sz, m_tok, n_q_heads, dim}, q_c.options().dtype(torch::kFloat32));
+        out_f32_ptr = out.data_ptr<float>();
+    } else {
+        out = torch::empty_like(q_c);
+        out_f32_ptr = out.data_ptr<float>();
+    }
 
     bool is_paged = false;
     int64_t max_seq_len = k_packed.size(2);
@@ -10393,7 +10687,9 @@ torch::Tensor mate_cuda_r4kv_multiq_tree_verify(
             reinterpret_cast<const __half*>(ks_c.data_ptr<at::Half>()),
             vp_c.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(vs_c.data_ptr<at::Half>()),
             pref_c.data_ptr(), mask_ptr, kt_ptr, vt_ptr, bt_ptr,
-            partial_out_ptr, pm_ptr, pl_ptr, out.data_ptr<float>(),
+            partial_out_ptr, pm_ptr, pl_ptr, out_f32_ptr,
+            o_signs_ptr, out_i8_ptr, out_sc_ptr,
+            gate_ptr, gate_dtype, gate_b_stride, gate_h_stride, gate_m_stride, o_sub64, skip_o_fwht_flag,
             static_cast<int>(n_q_heads), static_cast<int>(n_kv_heads), gqa_ratio,
             static_cast<int>(max_seq_len), static_cast<int>(max_blocks),
             static_cast<int>(page_size), static_cast<int>(num_blocks),
@@ -10408,7 +10704,9 @@ torch::Tensor mate_cuda_r4kv_multiq_tree_verify(
             reinterpret_cast<const __half*>(ks_c.data_ptr<at::Half>()),
             vp_c.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(vs_c.data_ptr<at::Half>()),
             pref_c.data_ptr(), mask_ptr, kt_ptr, vt_ptr, bt_ptr,
-            partial_out_ptr, pm_ptr, pl_ptr, out.data_ptr<float>(),
+            partial_out_ptr, pm_ptr, pl_ptr, out_f32_ptr,
+            o_signs_ptr, out_i8_ptr, out_sc_ptr,
+            gate_ptr, gate_dtype, gate_b_stride, gate_h_stride, gate_m_stride, o_sub64, skip_o_fwht_flag,
             static_cast<int>(n_q_heads), static_cast<int>(n_kv_heads), gqa_ratio,
             static_cast<int>(max_seq_len), static_cast<int>(max_blocks),
             static_cast<int>(page_size), static_cast<int>(num_blocks),
@@ -10423,7 +10721,9 @@ torch::Tensor mate_cuda_r4kv_multiq_tree_verify(
             reinterpret_cast<const __half*>(ks_c.data_ptr<at::Half>()),
             vp_c.data_ptr<uint8_t>(), reinterpret_cast<const __half*>(vs_c.data_ptr<at::Half>()),
             pref_c.data_ptr(), mask_ptr, kt_ptr, vt_ptr, bt_ptr,
-            partial_out_ptr, pm_ptr, pl_ptr, out.data_ptr<float>(),
+            partial_out_ptr, pm_ptr, pl_ptr, out_f32_ptr,
+            o_signs_ptr, out_i8_ptr, out_sc_ptr,
+            gate_ptr, gate_dtype, gate_b_stride, gate_h_stride, gate_m_stride, o_sub64, skip_o_fwht_flag,
             static_cast<int>(n_q_heads), static_cast<int>(n_kv_heads), gqa_ratio,
             static_cast<int>(max_seq_len), static_cast<int>(max_blocks),
             static_cast<int>(page_size), static_cast<int>(num_blocks),
@@ -10436,11 +10736,12 @@ torch::Tensor mate_cuda_r4kv_multiq_tree_verify(
     if (num_splits > 1 && !single_launch_merge) {
         const dim3 grid2(static_cast<unsigned int>(n_q_heads * m_tok), static_cast<unsigned int>(b_sz));
         r4kv_merge_fwht_kernel<<<grid2, R4_ATTN_THREADS, 0, stream>>>(
-            partial_out_ptr, pm_ptr, pl_ptr, nullptr, out.data_ptr<float>(),
-            nullptr, nullptr, nullptr,
-            nullptr, 0, 0, 0,
-            static_cast<int>(n_q_heads * m_tok), num_splits, 0, 0, 0,
-            static_cast<int>(dim), 0, 0, partial_is_fp16);
+            partial_out_ptr, pm_ptr, pl_ptr, nullptr, out_f32_ptr,
+            o_signs_ptr, out_i8_ptr, out_sc_ptr,
+            gate_ptr, gate_dtype, gate_b_stride, gate_h_stride,
+            static_cast<int>(n_q_heads), num_splits, 0, 0, 0,
+            static_cast<int>(dim), o_sub64, skip_o_fwht_flag, partial_is_fp16,
+            static_cast<int>(m_tok), gate_m_stride);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
 
@@ -11090,7 +11391,9 @@ void register_r4kv_ops(pybind11::module_& m) {
           py::arg("q_dh_signs") = py::none(),
           py::arg("k_dh_signs") = py::none(),
           py::arg("v_dh_signs") = py::none(),
-          py::arg("dh_subspace_dim") = 0);
+          py::arg("dh_subspace_dim") = 0,
+          py::arg("rope_pos_vec") = py::none(),
+          py::arg("q_head_stride") = 0);
 
     m.def("mate_cuda_qk_norm_rope_r4_pack_ext", &mate_cuda_qk_norm_rope_r4_pack_ext,
           "Fused QK-RMSNorm + Carrier-R4KV pre-RoPE b_K strip + RoPE + FWHT + R4KV pack",
@@ -11105,7 +11408,9 @@ void register_r4kv_ops(pybind11::module_& m) {
           py::arg("q_dh_signs") = py::none(),
           py::arg("k_dh_signs") = py::none(),
           py::arg("v_dh_signs") = py::none(),
-          py::arg("dh_subspace_dim") = 0);
+          py::arg("dh_subspace_dim") = 0,
+          py::arg("rope_pos_vec") = py::none(),
+          py::arg("q_head_stride") = 0);
 
     m.def("mate_cuda_qk_norm_rope_r4_pack_dh", &mate_cuda_qk_norm_rope_r4_pack_dh,
           "Fused DoubleHadamard inverse-FWHT + QK-RMSNorm + RoPE + FWHT + R4KV pack",
@@ -11120,7 +11425,9 @@ void register_r4kv_ops(pybind11::module_& m) {
           py::arg("q_dh_signs") = py::none(),
           py::arg("k_dh_signs") = py::none(),
           py::arg("v_dh_signs") = py::none(),
-          py::arg("dh_subspace_dim") = 0);
+          py::arg("dh_subspace_dim") = 0,
+          py::arg("rope_pos_vec") = py::none(),
+          py::arg("q_head_stride") = 0);
 
     m.def("mate_cuda_r4_pack_range", &mate_cuda_r4_pack_range_ext,
           "Batch prefill FWHT + Carrier-R4KV K/V range packer",
@@ -11219,7 +11526,9 @@ void register_r4kv_ops(pybind11::module_& m) {
           py::arg("block_table") = py::none(),
           py::arg("page_size") = 16,
           py::arg("partial_out") = py::none(), py::arg("partial_m") = py::none(), py::arg("partial_l") = py::none(),
-          py::arg("prefix_len_hint") = -1, py::arg("max_splits") = 32);
+          py::arg("prefix_len_hint") = -1, py::arg("max_splits") = 32,
+          py::arg("o_signs") = py::none(), py::arg("out_i8") = py::none(), py::arg("out_sc") = py::none(),
+          py::arg("attn_gate") = py::none(), py::arg("skip_o_fwht") = false);
 
     m.def("mate_cuda_r4kv_tensorspec_verify", &mate_cuda_r4kv_tensorspec_verify,
           "R4-TensorSpec fused GQA x SpecTree m16n8k16 MMA verify with warp-uniform Block-BLASST",

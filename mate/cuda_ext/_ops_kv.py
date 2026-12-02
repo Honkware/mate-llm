@@ -1273,14 +1273,30 @@ def qk_norm_rope_r4_pack(
     rotate_q: bool = True,
     v_norm_eps: float = 0.0,
     carrier_bk: torch.Tensor | None = None,
+    q_dh_signs: torch.Tensor | None = None,
+    k_dh_signs: torch.Tensor | None = None,
+    v_dh_signs: torch.Tensor | None = None,
+    dh_subspace_dim: int = 0,
+    rope_pos_vec: torch.Tensor | None = None,
+    q_head_stride: int = 0,
 ) -> torch.Tensor:
     """Single-launch fused QK-RMSNorm + optional Carrier-R4KV b_K strip + RoPE + FWHT + R4KV pack."""
-    if carrier_bk is not None:
+    if (
+        carrier_bk is not None
+        or q_dh_signs is not None
+        or k_dh_signs is not None
+        or v_dh_signs is not None
+        or dh_subspace_dim > 0
+        or rope_pos_vec is not None
+        or q_head_stride > 0
+    ):
         return get_cuda_ext().mate_cuda_qk_norm_rope_r4_pack_ext(
             q_in, k_in, v_in, q_norm_w, k_norm_w, cos_cache, sin_cache, pos_t,
             k_packed, k_scales, v_packed, v_scales,
             int(k_bits), int(v_bits), float(norm_eps), float(weight_offset), bool(rotate_q),
             float(v_norm_eps), carrier_bk,
+            q_dh_signs, k_dh_signs, v_dh_signs, int(dh_subspace_dim),
+            rope_pos_vec, int(q_head_stride),
         )
     if _use_direct_ext():
         return get_cuda_ext().mate_cuda_qk_norm_rope_r4_pack(
@@ -2285,6 +2301,11 @@ def r4kv_multiq_tree_verify(
     partial_l: torch.Tensor | None = None,
     prefix_len_hint: int = -1,
     max_splits: int = 32,
+    o_signs: torch.Tensor | None = None,
+    out_i8: torch.Tensor | None = None,
+    out_sc: torch.Tensor | None = None,
+    attn_gate: torch.Tensor | None = None,
+    skip_o_fwht: bool = False,
 ) -> torch.Tensor:
     """Multi-query (M_q in {2,4,8,16}) tree-mask contiguous/paged R4KV verify attention."""
     if isinstance(prefix_len, torch.Tensor):
@@ -2292,19 +2313,57 @@ def r4kv_multiq_tree_verify(
     else:
         pref_t = torch.tensor([int(prefix_len)], dtype=torch.int64, device=q_in.device)
     if not (q_in.is_cuda and _cuda_ext_available()):
-        return _r4kv_multiq_tree_verify_ref(
+        out_ref = _r4kv_multiq_tree_verify_ref(
             q_in, k_packed, k_scales, v_packed, v_scales, pref_t,
             int(k_bits), int(v_bits), float(attn_scale), bool(q_is_rotated),
             tree_mask=tree_mask, k_tree=k_tree, v_tree=v_tree,
             block_table=block_table, page_size=int(page_size),
         )
-    if _use_direct_ext():
+        eff_skip = bool(skip_o_fwht) and (attn_gate is None)
+        if attn_gate is not None:
+            g = attn_gate
+            if g.dim() == 4 and g.size(3) == 2 * int(q_in.shape[3]):
+                g = g.narrow(3, int(q_in.shape[3]), int(q_in.shape[3])).transpose(1, 2)
+            elif g.dim() == 4 and g.size(1) == int(q_in.shape[2]) and g.size(2) == int(q_in.shape[1]) and int(q_in.shape[1]) != int(q_in.shape[2]):
+                g = g.transpose(1, 2)
+            elif g.dim() == 3:
+                g = g.unsqueeze(2)
+            out_ref = out_ref * torch.sigmoid(g.to(torch.float32))
+        if eff_skip or o_signs is not None:
+            b_sz, n_q_heads, m_tok, dim = out_ref.shape
+            bshd = out_ref.transpose(1, 2).contiguous()
+            if not eff_skip and o_signs is not None:
+                sub_d = 64 if (out_sc is not None and out_sc.numel() == b_sz * m_tok * n_q_heads * (dim // 64)) else min(dim, 128)
+                sg = o_signs.to(torch.float32).view(1, 1, n_q_heads, dim)
+                bshd = _r4_fwht_ref(bshd * sg, sub_d)
+            flat = bshd.view(b_sz, m_tok, n_q_heads * dim)
+            if out_i8 is not None and out_sc is not None:
+                n_grp = int(out_sc.shape[-1])
+                grp_d = (n_q_heads * dim) // n_grp
+                xg = flat.view(b_sz, m_tok, n_grp, grp_d)
+                amax = xg.abs().amax(dim=-1)
+                sc = torch.where(amax > 1e-8, amax / 127.0, torch.ones_like(amax))
+                inv = torch.where(amax > 1e-8, 127.0 / amax, torch.zeros_like(amax))
+                qi8 = torch.round(xg * inv.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8)
+                out_i8.copy_(qi8.view_as(out_i8))
+                out_sc.copy_(sc.view_as(out_sc))
+                return out_i8
+            return bshd
+        return out_ref
+    if (
+        _use_direct_ext()
+        or o_signs is not None
+        or out_i8 is not None
+        or attn_gate is not None
+        or skip_o_fwht
+    ):
         ext = get_cuda_ext()
         return ext.mate_cuda_r4kv_multiq_tree_verify(
             q_in, k_packed, k_scales, v_packed, v_scales, pref_t,
             int(k_bits), int(v_bits), float(attn_scale), bool(q_is_rotated),
             tree_mask, k_tree, v_tree, block_table, int(page_size),
             partial_out, partial_m, partial_l, int(prefix_len_hint), int(max_splits),
+            o_signs, out_i8, out_sc, attn_gate, bool(skip_o_fwht),
         )
     return torch.ops.mate.r4kv_multiq_tree_verify(
         q_in, k_packed, k_scales, v_packed, v_scales, pref_t,

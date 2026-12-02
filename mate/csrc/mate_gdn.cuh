@@ -145,7 +145,8 @@ std::vector<torch::Tensor> mate_cuda_gdn_tree_verify_fwht_i8(
     int64_t num_k_heads,
     int64_t num_v_heads,
     int64_t subspace_dim,
-    double norm_eps);
+    double norm_eps,
+    bool append_tape_ab = false);
 
 void mate_cuda_spec_verify_and_advance(
     torch::Tensor draft_tokens,
@@ -217,6 +218,34 @@ void mate_cuda_gdn_treewy_commit(
     int64_t state_mode = -1,
     double pace_clip_alpha = 0.0);
 
+void mate_cuda_gdn_treewy_commit_batched(
+    torch::Tensor qkv_ptrs,
+    torch::Tensor a_ptrs,
+    torch::Tensor b_ptrs,
+    torch::Tensor alog_ptrs,
+    torch::Tensor dt_ptrs,
+    torch::Tensor state_ptrs,
+    c10::optional<torch::Tensor> scale_ptrs_opt,
+    torch::Tensor accept_path_t,
+    c10::optional<torch::Tensor> conv_ckpt_ptrs_opt,
+    c10::optional<torch::Tensor> tape_raw_ptrs_opt,
+    c10::optional<torch::Tensor> conv_idx_opt,
+    int64_t m_tok,
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t qkv_dim,
+    int64_t conv_kernel_size,
+    int64_t state_mode,
+    int64_t qkv_dtype,
+    int64_t a_dtype,
+    int64_t b_dtype,
+    int64_t alog_dtype,
+    int64_t dt_dtype,
+    int64_t scale_dtype = 0,
+    int64_t conv_dtype = 2,
+    double pace_clip_alpha = 0.0,
+    int64_t pos_base = 0);
+
 torch::Tensor mate_cuda_conv1d_ring_verify_rollback(
     torch::Tensor x_spec,
     torch::Tensor ring_state,
@@ -229,7 +258,9 @@ torch::Tensor mate_cuda_conv1d_ring_verify_rollback(
     int64_t dilation = 1,
     bool apply_silu = true,
     c10::optional<torch::Tensor> tape_raw_opt = c10::nullopt,
-    c10::optional<torch::Tensor> tape_len_opt = c10::nullopt);
+    c10::optional<torch::Tensor> tape_len_opt = c10::nullopt,
+    c10::optional<torch::Tensor> write_tape_qkv_opt = c10::nullopt,
+    bool append_tape_raw = false);
 
 void mate_cuda_conv1d_ring_commit(
     torch::Tensor x_spec,

@@ -1,14 +1,19 @@
 """GEMV, norm, activation, trellis, NF12, FWHT, and CPTC tile ops for mate.cuda_ext."""
 from __future__ import annotations
 
-from typing import Optional
 import math
+import os
 import struct
+from typing import Optional
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
+from .._hadamard import _fwht_torch_subspace
 from ._build import _use_direct_ext, code_to_dtype, dtype_to_code, get_cuda_ext
+
+_IH4_DP4A_MULT = 0x165667B1
 
 
 # Functional torch.library.custom_op registrations (CUDAGraph + torch.compile)
@@ -1177,12 +1182,306 @@ def trellis_gemv_v3_i8_preq(
     return y_2d.reshape(*orig_shape[:-1], out_features)
 
 
-def has_trellis_gemv_v3_i8_batched_preq() -> bool:
-    """Return True if the compiled CUDA extension exports batched M=2..8 DP4A INT8 GEMV."""
+_DEV_SM80_CACHE: dict[int, bool] = {}
+
+
+def _device_is_sm80_plus(device: torch.device) -> bool:
+    idx = 0 if device.index is None else int(device.index)
+    cached = _DEV_SM80_CACHE.get(idx)
+    if cached is None:
+        cached = int(torch.cuda.get_device_capability(device)[0]) >= 8
+        _DEV_SM80_CACHE[idx] = cached
+    return cached
+
+
+@torch.library.custom_op("mate::quantize_rotated_i8", mutates_args=())
+def _op_quantize_rotated_i8(
+    x_rot: torch.Tensor,
+    subspace_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    ext = get_cuda_ext()
+    res = ext.mate_cuda_quantize_rotated_i8(x_rot, int(subspace_dim))
+    return res[0], res[1]
+
+
+@_op_quantize_rotated_i8.register_fake
+def _fake_quantize_rotated_i8(
+    x_rot: torch.Tensor,
+    subspace_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    n_groups = int(x_rot.shape[-1]) // int(subspace_dim)
+    return (
+        torch.empty(x_rot.shape, dtype=torch.int8, device=x_rot.device),
+        torch.empty((*x_rot.shape[:-1], n_groups), dtype=torch.float32, device=x_rot.device),
+    )
+
+
+@torch.library.custom_op("mate::signed_fwht_i8", mutates_args=())
+def _op_signed_fwht_i8(
+    x: torch.Tensor,
+    signs_in: torch.Tensor,
+    padded_in: int,
+    subspace_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    ext = get_cuda_ext()
+    res = ext.mate_cuda_signed_fwht_i8(x, signs_in, int(padded_in), int(subspace_dim))
+    return res[0], res[1]
+
+
+@_op_signed_fwht_i8.register_fake
+def _fake_signed_fwht_i8(
+    x: torch.Tensor,
+    signs_in: torch.Tensor,
+    padded_in: int,
+    subspace_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del signs_in
+    n_groups = int(padded_in) // int(subspace_dim)
+    return (
+        torch.empty((*x.shape[:-1], int(padded_in)), dtype=torch.int8, device=x.device),
+        torch.empty((*x.shape[:-1], n_groups), dtype=torch.float32, device=x.device),
+    )
+
+
+@torch.library.custom_op("mate::trellis_ih4_imma_m8", mutates_args=())
+def _op_trellis_ih4_imma_m8(
+    x_rot_i8: torch.Tensor,
+    x_scales: torch.Tensor,
+    packed: torch.Tensor,
+    tile_scales: torch.Tensor,
+    lut_f32: torch.Tensor,
+    out_features: int,
+    padded_in: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    subspace_dim: int,
+    residual: torch.Tensor | None,
+    out_dtype_code: int,
+    svh: torch.Tensor | None,
+) -> torch.Tensor:
+    ext = get_cuda_ext()
+    return ext.mate_cuda_trellis_ih4_imma_m8(
+        x_rot_i8,
+        x_scales,
+        packed,
+        tile_scales,
+        lut_f32,
+        int(out_features),
+        int(padded_in),
+        int(bits),
+        int(trellis_depth),
+        int(a0),
+        int(a1),
+        int(subspace_dim),
+        residual,
+        int(out_dtype_code),
+        svh,
+    )
+
+
+@_op_trellis_ih4_imma_m8.register_fake
+def _fake_trellis_ih4_imma_m8(
+    x_rot_i8: torch.Tensor,
+    x_scales: torch.Tensor,
+    packed: torch.Tensor,
+    tile_scales: torch.Tensor,
+    lut_f32: torch.Tensor,
+    out_features: int,
+    padded_in: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    subspace_dim: int,
+    residual: torch.Tensor | None,
+    out_dtype_code: int,
+    svh: torch.Tensor | None,
+) -> torch.Tensor:
+    del x_scales, packed, tile_scales, lut_f32, padded_in, bits, trellis_depth, a0, a1, subspace_dim, residual, svh
+    return torch.empty(
+        (*x_rot_i8.shape[:-1], int(out_features)),
+        dtype=code_to_dtype(int(out_dtype_code)),
+        device=x_rot_i8.device,
+    )
+
+
+def has_quantize_rotated_i8() -> bool:
+    """Return True if the compiled CUDA extension exports mate_cuda_quantize_rotated_i8."""
     try:
         ext = get_cuda_ext()
-        return hasattr(ext, "mate_cuda_trellis_gemv_v3_i8_batched_preq") or hasattr(
-            ext, "mate_cuda_trellis_gemv_v3_i8_preq"
+        return hasattr(ext, "mate_cuda_quantize_rotated_i8")
+    except (OSError, RuntimeError, ImportError, AttributeError):
+        return False
+
+
+def quantize_rotated_i8(
+    x_rot: torch.Tensor,
+    subspace_dim: int = 128,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-group symmetric INT8 quantization of [..., padded_in] rotated activations."""
+    sub_dim = int(subspace_dim)
+    if (
+        type(x_rot) is torch.Tensor
+        and x_rot.is_cuda
+        and sub_dim in (64, 128)
+        and x_rot.dtype in (torch.float32, torch.float16, torch.bfloat16)
+        and has_quantize_rotated_i8()
+    ):
+        x_in = x_rot if x_rot.ndim >= 2 else x_rot.unsqueeze(0)
+        if _use_direct_ext():
+            q_out, sc_out = get_cuda_ext().mate_cuda_quantize_rotated_i8(x_in, sub_dim)
+        else:
+            q_out, sc_out = torch.ops.mate.quantize_rotated_i8(x_in, sub_dim)
+        if x_rot.ndim == 1:
+            return q_out.squeeze(0), sc_out.squeeze(0)
+        return q_out, sc_out
+
+    orig_shape = x_rot.shape
+    padded_in = int(orig_shape[-1])
+    n_groups = padded_in // sub_dim
+    xg = x_rot.to(torch.float32).reshape(-1, n_groups, sub_dim)
+    amax = xg.abs().amax(dim=-1, keepdim=True)
+    scales = torch.where(amax > 1e-8, amax * (1.0 / 127.0), torch.ones_like(amax))
+    inv_scales = torch.where(amax > 1e-8, 127.0 / amax.clamp(min=1e-8), torch.zeros_like(amax))
+    xq = torch.round(xg * inv_scales).clamp(-127.0, 127.0).to(torch.int8)
+    return (
+        xq.reshape(*orig_shape[:-1], padded_in).contiguous(),
+        scales.squeeze(-1).reshape(*orig_shape[:-1], n_groups).contiguous(),
+    )
+
+
+def has_signed_fwht_i8() -> bool:
+    """Return True if the compiled CUDA extension exports mate_cuda_signed_fwht_i8."""
+    try:
+        ext = get_cuda_ext()
+        return hasattr(ext, "mate_cuda_signed_fwht_i8")
+    except (OSError, RuntimeError, ImportError, AttributeError):
+        return False
+
+
+def signed_fwht_i8(
+    x: torch.Tensor,
+    signs_in: torch.Tensor,
+    padded_in: int | None = None,
+    subspace_dim: int = 128,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-launch zero-pad + signs_in + warp-butterfly FWHT + symmetric INT8 quantizer."""
+    sub_dim = int(subspace_dim)
+    pad_in = int(signs_in.shape[-1]) if padded_in is None else int(padded_in)
+    if (
+        type(x) is torch.Tensor
+        and x.is_cuda
+        and sub_dim in (64, 128)
+        and x.dtype in (torch.float32, torch.float16, torch.bfloat16)
+        and has_signed_fwht_i8()
+    ):
+        x_in = x if x.ndim >= 2 else x.unsqueeze(0)
+        if _use_direct_ext():
+            q_out, sc_out = get_cuda_ext().mate_cuda_signed_fwht_i8(
+                x_in, signs_in, pad_in, sub_dim
+            )
+        else:
+            q_out, sc_out = torch.ops.mate.signed_fwht_i8(x_in, signs_in, pad_in, sub_dim)
+        if x.ndim == 1:
+            return q_out.squeeze(0), sc_out.squeeze(0)
+        return q_out, sc_out
+
+    orig_shape = x.shape
+    in_features = int(orig_shape[-1])
+    x_2d = x.reshape(-1, in_features).to(torch.float32)
+    if pad_in > in_features:
+        x_2d = F.pad(x_2d, (0, pad_in - in_features))
+    s_pad = signs_in[:pad_in] if signs_in.numel() > pad_in else signs_in
+    x_rot = _fwht_torch_subspace(x_2d.contiguous(), s_pad, sub_dim, inverse=False)
+    return quantize_rotated_i8(x_rot.reshape(*orig_shape[:-1], pad_in), subspace_dim=sub_dim)
+
+
+def has_trellis_ih4_imma_m8() -> bool:
+    """Return True if the compiled CUDA extension exports mate_cuda_trellis_ih4_imma_m8."""
+    try:
+        ext = get_cuda_ext()
+        return hasattr(ext, "mate_cuda_trellis_ih4_imma_m8")
+    except (OSError, RuntimeError, ImportError, AttributeError):
+        return False
+
+
+def trellis_ih4_imma_m8(
+    x_rot_i8: torch.Tensor,
+    x_scales: torch.Tensor,
+    packed: torch.Tensor,
+    tile_scales: torch.Tensor,
+    lut_f32: torch.Tensor,
+    out_features: int,
+    padded_in: int,
+    bits: int,
+    trellis_depth: int,
+    a0: int,
+    a1: int,
+    subspace_dim: int = 128,
+    out_dtype: torch.dtype | None = None,
+    residual: torch.Tensor | None = None,
+    svh: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Register-unpacked Poly-ALU Swap-AB IMMA.16832 GEMV/GEMM for M=1..16."""
+    orig_shape = x_rot_i8.shape
+    x_2d = x_rot_i8 if x_rot_i8.ndim == 2 else x_rot_i8.reshape(-1, int(padded_in))
+    m_rows = int(x_2d.shape[0])
+    sc_2d = x_scales.reshape(m_rows, -1)
+    res_2d = None
+    if residual is not None:
+        res_2d = residual if residual.ndim == 2 else residual.reshape(m_rows, int(out_features))
+    code = dtype_to_code(torch.float32 if out_dtype is None else out_dtype)
+    if _use_direct_ext():
+        y_2d = get_cuda_ext().mate_cuda_trellis_ih4_imma_m8(
+            x_2d,
+            sc_2d,
+            packed,
+            tile_scales,
+            lut_f32,
+            int(out_features),
+            int(padded_in),
+            int(bits),
+            int(trellis_depth),
+            int(a0),
+            int(a1),
+            int(subspace_dim),
+            res_2d,
+            int(code),
+            svh,
+        )
+    else:
+        y_2d = torch.ops.mate.trellis_ih4_imma_m8(
+            x_2d,
+            sc_2d,
+            packed,
+            tile_scales,
+            lut_f32,
+            int(out_features),
+            int(padded_in),
+            int(bits),
+            int(trellis_depth),
+            int(a0),
+            int(a1),
+            int(subspace_dim),
+            res_2d,
+            int(code),
+            svh,
+        )
+    if len(orig_shape) <= 2:
+        return y_2d
+    return y_2d.reshape(*orig_shape[:-1], int(out_features))
+
+
+def has_trellis_gemv_v3_i8_batched_preq() -> bool:
+    """Return True if the compiled CUDA extension exports batched M=2..16 INT8 GEMV/IMMA."""
+    try:
+        ext = get_cuda_ext()
+        return (
+            hasattr(ext, "mate_cuda_trellis_ih4_imma_m8")
+            or hasattr(ext, "mate_cuda_trellis_gemv_v3_i8_batched_preq")
+            or hasattr(ext, "mate_cuda_trellis_gemv_v3_i8_preq")
         )
     except Exception:
         return False
@@ -1206,7 +1505,7 @@ def trellis_gemv_v3_i8_batched_preq(
     x_bias: torch.Tensor | None = None,
     svh: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Batched M=2..8 DP4A INT8 ALU trellis GEMV from pre-quantized (x_i8, x_scales)."""
+    """Batched M=2..16 Poly-ALU IMMA.16832 / DP4A INT8 trellis GEMV from pre-quantized (x_i8, x_scales)."""
     ext = get_cuda_ext()
     orig_shape = x_i8.shape
     x_2d = x_i8.reshape(-1, int(padded_in))
@@ -1215,10 +1514,75 @@ def trellis_gemv_v3_i8_batched_preq(
     res_2d = None
     if residual is not None:
         res_2d = residual if residual.ndim == 2 else residual.reshape(m_rows, int(out_features))
+    code = dtype_to_code(torch.float32 if out_dtype is None else out_dtype)
+
+    ih4_mult = ((int(a1) & 0xFFFF) << 16) | (int(a0) & 0xFFFF)
+    has_dp4a_batched = hasattr(ext, "mate_cuda_trellis_gemv_v3_i8_batched_preq") or hasattr(
+        ext, "mate_cuda_trellis_gemv_v3_i8_preq"
+    )
+    imma_env = os.environ.get("MATE_USE_IMMA_M8", "").strip()
+    if imma_env == "1":
+        prefer_imma = True
+    elif imma_env == "0" and has_dp4a_batched:
+        prefer_imma = False
+    else:
+        prefer_imma = (m_rows >= 5) or (not has_dp4a_batched)
+    if (
+        prefer_imma
+        and type(x_2d) is torch.Tensor
+        and x_2d.is_cuda
+        and 2 <= m_rows <= 16
+        and lut_f32.numel() > 0
+        and ih4_mult == _IH4_DP4A_MULT
+        and bits in (3, 4)
+        and (trellis_depth == 10 if bits == 3 else 6 <= trellis_depth <= 10)
+        and subspace_dim in (64, 128)
+        and hasattr(ext, "mate_cuda_trellis_ih4_imma_m8")
+        and _device_is_sm80_plus(x_2d.device)
+    ):
+        if _use_direct_ext():
+            y_2d = ext.mate_cuda_trellis_ih4_imma_m8(
+                x_2d,
+                sc_2d,
+                packed,
+                tile_scales,
+                lut_f32,
+                int(out_features),
+                int(padded_in),
+                int(bits),
+                int(trellis_depth),
+                int(a0),
+                int(a1),
+                int(subspace_dim),
+                res_2d,
+                int(code),
+                svh,
+            )
+        else:
+            y_2d = torch.ops.mate.trellis_ih4_imma_m8(
+                x_2d,
+                sc_2d,
+                packed,
+                tile_scales,
+                lut_f32,
+                int(out_features),
+                int(padded_in),
+                int(bits),
+                int(trellis_depth),
+                int(a0),
+                int(a1),
+                int(subspace_dim),
+                res_2d,
+                int(code),
+                svh,
+            )
+        if len(orig_shape) <= 2:
+            return y_2d
+        return y_2d.reshape(*orig_shape[:-1], int(out_features))
+
     xb_2d = None
     if x_bias is not None:
         xb_2d = x_bias.reshape(m_rows, -1)
-    code = dtype_to_code(torch.float32 if out_dtype is None else out_dtype)
     fn = getattr(
         ext, "mate_cuda_trellis_gemv_v3_i8_batched_preq", ext.mate_cuda_trellis_gemv_v3_i8_preq
     )
@@ -1462,6 +1826,7 @@ def trellis_gemm_t2tc(
     """Direct-to-register Trellis-to-TensorCore GEMM (IMMA.16832 / sm_120a NVFP4) for M >= 1."""
     orig_shape = x_rot_i8.shape
     x_2d = x_rot_i8 if x_rot_i8.ndim == 2 else x_rot_i8.reshape(-1, int(padded_in))
+    m_rows = int(x_2d.shape[0])
     n_groups = int(padded_in) // int(subspace_dim)
     xs_2d = x_scales if x_scales.ndim == 2 else x_scales.reshape(-1, n_groups)
     res_2d = None
@@ -1470,6 +1835,65 @@ def trellis_gemm_t2tc(
     code = dtype_to_code(torch.float32 if out_dtype is None else out_dtype)
     eff_use_nvfp4 = bool(use_nvfp4_sm120a or split_e2m1)
     eff_fp4_act_mode = 3 if (split_e2m1 and int(fp4_act_mode) == 0) else int(fp4_act_mode)
+
+    ih4_mult = ((int(a1) & 0xFFFF) << 16) | (int(a0) & 0xFFFF)
+    if (
+        type(x_rot_i8) is torch.Tensor
+        and x_rot_i8.is_cuda
+        and 2 <= m_rows <= 16
+        and not deterministic
+        and not eff_use_nvfp4
+        and eff_fp4_act_mode == 0
+        and os.environ.get("MATE_FORCE_T2TC", "0") != "1"
+        and bits in (3, 4)
+        and (trellis_depth == 10 if bits == 3 else 6 <= trellis_depth <= 10)
+        and subspace_dim in (64, 128)
+        and lut_f32.numel() > 0
+        and ih4_mult == _IH4_DP4A_MULT
+        and _device_is_sm80_plus(x_2d.device)
+    ):
+        ext = get_cuda_ext()
+        if hasattr(ext, "mate_cuda_trellis_ih4_imma_m8"):
+            if _use_direct_ext():
+                y_2d = ext.mate_cuda_trellis_ih4_imma_m8(
+                    x_2d,
+                    xs_2d,
+                    packed_u32,
+                    tile_scales,
+                    lut_f32,
+                    int(out_features),
+                    int(padded_in),
+                    int(bits),
+                    int(trellis_depth),
+                    int(a0),
+                    int(a1),
+                    int(subspace_dim),
+                    res_2d,
+                    int(code),
+                    None,
+                )
+            else:
+                y_2d = torch.ops.mate.trellis_ih4_imma_m8(
+                    x_2d,
+                    xs_2d,
+                    packed_u32,
+                    tile_scales,
+                    lut_f32,
+                    int(out_features),
+                    int(padded_in),
+                    int(bits),
+                    int(trellis_depth),
+                    int(a0),
+                    int(a1),
+                    int(subspace_dim),
+                    res_2d,
+                    int(code),
+                    None,
+                )
+            if len(orig_shape) == 2:
+                return y_2d
+            return y_2d.reshape(*orig_shape[:-1], int(out_features))
+
     if _use_direct_ext():
         y_2d = get_cuda_ext().mate_cuda_trellis_gemm_t2tc(
             x_2d,
@@ -2274,9 +2698,7 @@ def screened_head_argmax_i8(
     return out_tok
 
 
-# ---------------------------------------------------------------------------
-# Sprint 5 S5-M3: SplitE2M1-T2TC, CurveTQ tile_meta, XOR-Trellis 2b & U16 Refs
-# ---------------------------------------------------------------------------
+# SplitE2M1-T2TC, CurveTQ tile_meta, XOR-Trellis 2b, and U16 reference helpers.
 
 TILE_FLAG_CURVETQ_START = 0x1
 TILE_FLAG_XOR_TRELLIS_2B = 0x2
@@ -2782,4 +3204,6 @@ mate_cuda_screened_head_argmax_i8 = screened_head_argmax_i8
 mate_cuda_screened_head_topk_i8 = screened_head_topk_i8
 mate_cuda_screened_bf16_lm_head_argmax = screened_bf16_lm_head_argmax
 mate_cuda_screened_bf16_lm_head_topk = screened_bf16_lm_head_topk
-
+mate_cuda_trellis_ih4_imma_m8 = trellis_ih4_imma_m8
+mate_cuda_quantize_rotated_i8 = quantize_rotated_i8
+mate_cuda_signed_fwht_i8 = signed_fwht_i8
