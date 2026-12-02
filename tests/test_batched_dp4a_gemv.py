@@ -72,10 +72,14 @@ def test_cuda_source_syntax_and_batched_symbols():
     imma_text = (csrc_dir / "mate_imma_m8.cuh").read_text(encoding="ascii")
     assert "imma_prefer_l1_carveout_once" in imma_text
     assert "imma_pairlut_prefer_smem_once" in imma_text
+    assert "imma_coal_prefer_smem_once" in imma_text
     assert "trellis_ih4_imma_b3_s64_pairlut_kernel" in imma_text
+    assert "trellis_ih4_imma_b3_s64_coal_kernel" in imma_text
+    assert "imma_xsum_from_xbias" in imma_text
     assert "sh_pair_lut[8192]" in imma_text
     assert "cudaFuncAttributePreferredSharedMemoryCarveout" in imma_text
     assert "MATE_IMMA_PAIRLUT" in imma_text
+    assert "MATE_IMMA_COAL" in imma_text
     assert "int N_TILES = 1" in imma_text
     assert "1 <= M <= 16" in imma_text
     assert "sh_x_u4" not in imma_text
@@ -89,6 +93,14 @@ def test_cuda_source_syntax_and_batched_symbols():
     assert "__syncthreads" not in m8_body
     assert "__syncwarp" not in m8_body
     assert "sh_w[" not in m8_body
+
+    # The Round-8 coalesced kernel must have zero Pair-LUT and zero __syncthreads.
+    coal_start = imma_text.index("trellis_ih4_imma_b3_s64_coal_kernel(")
+    coal_end = imma_text.index("imma_prefer_l1_carveout_once(")
+    coal_body = imma_text[coal_start:coal_end]
+    assert "sh_pair_lut" not in coal_body
+    assert "__syncthreads" not in coal_body
+    assert "sh_w[IMMA_M8_WARPS_PER_BLOCK][4][100]" in coal_body
 
 
 @pytest.mark.parametrize("bits", [3, 4])
@@ -282,8 +294,9 @@ def test_ops_gemv_imma_m16_routing(
     def fake_imma(
         x_2d, sc_2d, packed, tile_scales, lut_f32,
         out_features, padded_in, b, l_depth, a0, a1, sub_dim,
-        res_2d, code, svh,
+        res_2d, code, svh, x_bias=None,
     ):
+        del x_bias
         calls.append(f"imma:{x_2d.shape[0]}:{b}:{sub_dim}")
         return torch.zeros((x_2d.shape[0], out_features), dtype=torch.bfloat16)
 
@@ -686,3 +699,112 @@ def test_imma_b3_pairlut_bit_exact_equivalence():
         assert decoded_elems[elem] == expected
 
 
+def test_imma_xsum_from_xbias_bit_exact():
+    """Verify imma_xsum_from_xbias recovers exact sum for all s in [-16384, +16384]."""
+
+    def to_i32(x: int) -> int:
+        x &= 0xFFFFFFFF
+        return x - 0x100000000 if x >= 0x80000000 else x
+
+    def imma_xsum_from_xbias(xb: int) -> int:
+        v = to_i32(-xb)
+        hi = to_i32((v * -2139062143) >> 32)
+        return to_i32((to_i32(hi + v) >> 7) - (v >> 31))
+
+    for s in range(-16384, 16385):
+        xb = -255 * s
+        assert imma_xsum_from_xbias(xb) == s
+
+    # Verify two 64-element blocks recover the exact 128-element group sum.
+    rng = torch.Generator().manual_seed(2027)
+    x_i8 = torch.randint(-127, 128, (8, 256), generator=rng, dtype=torch.int8)
+    s64 = x_i8.to(torch.int32).reshape(8, 4, 64).sum(dim=-1)
+    xb64 = -255 * s64
+    s128_expected = x_i8.to(torch.int32).reshape(8, 2, 128).sum(dim=-1)
+    for m in range(8):
+        for g in range(2):
+            got = imma_xsum_from_xbias(int(xb64[m, 2 * g].item())) + imma_xsum_from_xbias(
+                int(xb64[m, 2 * g + 1].item())
+            )
+            assert got == int(s128_expected[m, g].item())
+
+
+@pytest.mark.parametrize("subspace_dim", [64, 128])
+@pytest.mark.parametrize("use_direct", [True, False])
+def test_batched_preq_forwards_x_bias_to_imma(
+    monkeypatch, subspace_dim: int, use_direct: bool
+):
+    """trellis_gemv_v3_i8_batched_preq forwards int32 x_bias to mate_cuda_trellis_ih4_imma_m8."""
+    seen: list[tuple[int, torch.Tensor | None]] = []
+
+    def fake_imma(*args):
+        xb = args[15] if len(args) > 15 else None
+        seen.append((len(args), xb))
+        return torch.zeros((args[0].shape[0], args[5]), dtype=torch.bfloat16)
+
+    fake_ext = SimpleNamespace(mate_cuda_trellis_ih4_imma_m8=fake_imma)
+    monkeypatch.setenv("MATE_USE_IMMA_M8", "1")
+    monkeypatch.setattr(_ops_gemv, "get_cuda_ext", lambda: fake_ext)
+    monkeypatch.setattr(_ops_gemv, "_use_direct_ext", lambda: use_direct)
+    monkeypatch.setattr(_ops_gemv, "_device_is_sm80_plus", lambda _dev: True)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _self: True))
+
+    padded_in = 256
+    out_features = 128
+    m_rows = 8
+    n_groups = padded_in // subspace_dim
+    n_blocks_64 = padded_in // 64
+    a0 = IH4_DP4A_MULT & 0xFFFF
+    a1 = (IH4_DP4A_MULT >> 16) & 0xFFFF
+
+    x_i8 = torch.zeros((1, m_rows, padded_in), dtype=torch.int8)
+    x_sc = torch.ones((1, m_rows, n_groups), dtype=torch.float32)
+    x_bias = torch.full((1, m_rows, n_blocks_64), -255, dtype=torch.int32)
+    packed = torch.zeros((64,), dtype=torch.uint8)
+    tile_sc = torch.ones((64,), dtype=torch.float16)
+    lut = torch.ones((1,), dtype=torch.float32)
+
+    y = _ops_gemv.trellis_gemv_v3_i8_batched_preq(
+        x_i8,
+        x_sc,
+        packed,
+        tile_sc,
+        lut,
+        out_features=out_features,
+        padded_in=padded_in,
+        bits=3,
+        trellis_depth=10,
+        a0=a0,
+        a1=a1,
+        subspace_dim=subspace_dim,
+        out_dtype=torch.bfloat16,
+        x_bias=x_bias,
+    )
+    assert y.shape == (1, m_rows, out_features)
+    assert len(seen) == 1
+    assert seen[0][0] == 16
+    assert seen[0][1] is not None
+    assert tuple(seen[0][1].shape) == (m_rows, n_blocks_64)
+    assert seen[0][1].dtype == torch.int32
+
+    seen.clear()
+    y_no_xb = _ops_gemv.trellis_gemv_v3_i8_batched_preq(
+        x_i8,
+        x_sc,
+        packed,
+        tile_sc,
+        lut,
+        out_features=out_features,
+        padded_in=padded_in,
+        bits=3,
+        trellis_depth=10,
+        a0=a0,
+        a1=a1,
+        subspace_dim=subspace_dim,
+        out_dtype=torch.bfloat16,
+        x_bias=None,
+    )
+    assert y_no_xb.shape == (1, m_rows, out_features)
+    assert len(seen) == 1
+    assert seen[0][0] == 15
+    assert seen[0][1] is None

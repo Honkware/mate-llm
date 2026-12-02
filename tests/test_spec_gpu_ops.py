@@ -1122,12 +1122,11 @@ def test_round7_fused_gdn_tape_append_and_4tok_step4_symbols() -> None:
             "append_tape_raw",
             "write_tape_qkv_opt",
             "append_tape_ab",
-            "sh_B + (16 + rg * 4) * 128",
-            "sh_A + (16 + rg * 4) * 128",
+            "sh_buf + (rg * 4) * 128",
         ),
     )
-    assert "if (m_tok <= 16)" in stripped_gdn
-    assert "if (!IS_H2_FP8 && m_tok <= 16)" in stripped_gdn
+    assert "if constexpr (MAX_M <= 16)" in stripped_gdn
+    assert "if constexpr (!IS_H2_FP8 && MAX_M <= 16)" in stripped_gdn
     assert "for (int i0 = 0; i0 < m_tok; i0 += 4)" in stripped_gdn
 
     from mate.hybrid_decode import HybridFastDecodeRunner
@@ -1148,5 +1147,251 @@ def test_round7_fused_gdn_tape_append_and_4tok_step4_symbols() -> None:
     assert HybridFastDecodeRunner._cuda_fn_supports_arg(_py_fn, "append_tape_ab") is True
     assert HybridFastDecodeRunner._cuda_fn_supports_arg(_py_fn, "append_tape_raw") is False
     assert HybridFastDecodeRunner._cuda_fn_supports_arg(None, "append_tape_ab") is False
+
+
+def test_round8_dflash2_cuda_symbols_and_splitk8() -> None:
+    _assert_cuda_file_clean(
+        _SPEC_CUH,
+        (
+            "mate_cuda_gather_layer_taps",
+        ),
+    )
+    stripped_spec = _assert_cuda_file_clean(
+        _SPEC_CU,
+        (
+            "mate_cuda_gather_layer_taps",
+            "gather_layer_taps_kernel",
+            "int4_imma_prefer_l1_carveout_once",
+            "cudaFuncAttributePreferredSharedMemoryCarveout",
+        ),
+    )
+    assert "__launch_bounds__(kInt4Threads, (EPI_MODE == 0) ? 4 : 2)" in stripped_spec
+    assert "split_k = 8;" in stripped_spec
+    assert "if (split_k == 8)" in stripped_spec
+
+
+def test_round8_gather_layer_taps_fallback_and_drafter_direct_observe() -> None:
+    from mate.chat_drafters import DFlashHFConfig, HFDFlashDrafter
+    from mate.cuda_ext._ops_spec import gather_layer_taps
+
+    torch.manual_seed(42)
+    n_taps = 5
+    seq_len = 16
+    hidden_dim = 32
+    path_list = [0, 3, 7, 11]
+    path_i32 = torch.tensor(path_list, dtype=torch.int32)
+    path_i64 = torch.tensor(path_list, dtype=torch.long)
+
+    for dt in (torch.float32, torch.bfloat16, torch.float16):
+        taps = tuple(torch.randn((1, seq_len, hidden_dim), dtype=dt) for _ in range(n_taps))
+        out_3d = torch.zeros((1, 8, n_taps * hidden_dim), dtype=dt)
+        gather_layer_taps(taps, path_i32, len(path_list), out_3d)
+        expected = torch.cat([t.index_select(1, path_i64) for t in taps], dim=-1)
+        assert torch.equal(out_3d[:, : len(path_list), :], expected)
+        assert torch.all(out_3d[:, len(path_list) :, :] == 0)
+
+        out_2d = torch.zeros((8, n_taps * hidden_dim), dtype=dt)
+        gather_layer_taps(taps, path_i32, len(path_list), out_2d)
+        assert torch.equal(out_2d[: len(path_list), :], expected[0])
+
+    # Zero n_keep must be a no-op.
+    noop_buf = torch.full((1, 4, n_taps * hidden_dim), 7.0, dtype=torch.float32)
+    taps_f32 = tuple(torch.randn((1, seq_len, hidden_dim), dtype=torch.float32) for _ in range(n_taps))
+    gather_layer_taps(taps_f32, path_i32, 0, noop_buf)
+    assert torch.all(noop_buf == 7.0)
+
+    # Full HFDFlashDrafter parity between observe_direct_from_taps and observe_target_features.
+    cfg = DFlashHFConfig(
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        vocab_size=64,
+        block_size=8,
+        mask_token_id=0,
+        target_layer_ids=(1, 3, 5),
+        target_hidden_size=32,
+        qk_norm=True,
+        selector_rank=16,
+        selector_top_k=8,
+    )
+    embed = torch.nn.Embedding(64, 64)
+    lm_head = torch.nn.Linear(64, 64, bias=False)
+    drafter_ref = HFDFlashDrafter(cfg, embed_tokens=embed, lm_head=lm_head, max_seq_len=64, dtype=torch.float32)
+    drafter_dir = HFDFlashDrafter(cfg, embed_tokens=embed, lm_head=lm_head, max_seq_len=64, dtype=torch.float32)
+    drafter_dir.load_state_dict(drafter_ref.state_dict())
+
+    raw_taps = tuple(torch.randn((1, 12, 32), dtype=torch.float32) for _ in range(3))
+    idx_list = [0, 2, 5, 9]
+    idx_i64 = torch.tensor(idx_list, dtype=torch.long)
+    idx_i32 = torch.tensor(idx_list, dtype=torch.int32)
+
+    drafter_ref.observe_target_features(tuple(t.index_select(1, idx_i64) for t in raw_taps))
+    assert drafter_dir.observe_direct_from_taps(raw_taps, idx_i32, len(idx_list)) is True
+    assert drafter_dir.pending_len == len(idx_list)
+    assert drafter_dir.seq_len == drafter_ref.seq_len
+
+    tree_ref = drafter_ref.propose_tree_gpu(5, max_nodes=8, tree_temperature=1.25)
+    tree_dir = drafter_dir.propose_tree_gpu(5, max_nodes=8, tree_temperature=1.25)
+    assert tree_ref is not None and tree_dir is not None
+    for tr, td in zip(tree_ref, tree_dir):
+        assert torch.equal(tr, td)
+    assert drafter_dir.pending_len == 0
+    assert drafter_dir.cache_len == len(idx_list)
+
+    # Next round: verify propose() path with direct buffer and crop/reset lifecycle.
+    idx2 = [1, 4]
+    drafter_ref.observe_target_features(tuple(t.index_select(1, torch.tensor(idx2)) for t in raw_taps))
+    assert drafter_dir.observe_direct_from_taps(raw_taps, torch.tensor(idx2, dtype=torch.int32), 2) is True
+    toks_ref, _, _ = drafter_ref.propose(7, max_k=4, temperature=0.0)
+    toks_dir, _, _ = drafter_dir.propose(7, max_k=4, temperature=0.0)
+    assert toks_dir == toks_ref
+    assert drafter_dir.pending_len == 0
+
+    # Verify crop trims direct pending buffer and reset clears it.
+    assert drafter_dir.observe_direct_from_taps(raw_taps, idx_i32, 4) is True
+    assert drafter_dir.pending_len == 4
+    drafter_dir.crop(drafter_dir.cache_len + 2)
+    assert drafter_dir.pending_len == 2
+    # Overflowing block_size returns False cleanly without corrupting state.
+    assert drafter_dir.observe_direct_from_taps(raw_taps, torch.arange(7, dtype=torch.int32), 7) is False
+    assert drafter_dir.pending_len == 2
+    # Mixing observe_target_features flushes direct buffer in order.
+    drafter_dir.observe_target_features(tuple(t[:, :1, :] for t in raw_taps))
+    assert drafter_dir.pending_len == 3
+    assert drafter_dir._direct_ctx_len == 0
+    drafter_dir.reset()
+    assert drafter_dir.cache_len == 0 and drafter_dir.pending_len == 0 and drafter_dir._direct_ctx_len == 0
+
+
+def test_round8_dflash_fused_kv_proj_q4_parity() -> None:
+    from mate.chat_drafters import DFlashHFConfig, HFDFlashDrafter
+    from mate.speculative import Int4MtpLinear
+
+    torch.manual_seed(123)
+    for use_bias in (False, True):
+        cfg = DFlashHFConfig(
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=32,
+            vocab_size=128,
+            block_size=8,
+            mask_token_id=0,
+            target_layer_ids=(0, 2),
+            target_hidden_size=64,
+            attention_bias=use_bias,
+            qk_norm=True,
+        )
+        embed = torch.nn.Embedding(128, 128)
+        lm_head = torch.nn.Linear(128, 128, bias=False)
+        bf16_drafter = HFDFlashDrafter(
+            cfg, embed_tokens=embed, lm_head=lm_head, max_seq_len=64, dtype=torch.bfloat16
+        )
+        # Before quantize_int4_, state_dict must not include kv_proj_q4 keys.
+        sd = bf16_drafter.state_dict()
+        assert not any("kv_proj_q4" in k for k in sd)
+
+        q4_drafter = HFDFlashDrafter(
+            cfg, embed_tokens=embed, lm_head=lm_head, max_seq_len=64, dtype=torch.bfloat16
+        )
+        q4_drafter.load_state_dict(sd)
+        q4_drafter.quantize_int4_(group_size=32, quantize_lm_head=False)
+
+        for layer in q4_drafter.layers:
+            attn = layer.self_attn
+            assert isinstance(attn.kv_proj_q4, Int4MtpLinear)
+            assert attn.kv_proj_q4.out_features == 2 * attn._kv_out_dim
+            assert isinstance(attn.k_proj, torch.nn.Identity)
+            assert isinstance(attn.v_proj, torch.nn.Identity)
+
+        # Direct attention forward + forward_static parity against BF16 reference.
+        attn_ref = bf16_drafter.layers[0].self_attn
+        attn_q4 = q4_drafter.layers[0].self_attn
+        h_norm = torch.randn((1, 8, 128), dtype=torch.bfloat16)
+        ctx = torch.randn((1, 4, 128), dtype=torch.bfloat16)
+        cos_k = bf16_drafter._cos_cache[:12].view(1, 1, 12, 32)
+        sin_k = bf16_drafter._sin_cache[:12].view(1, 1, 12, 32)
+        cos_q = cos_k[:, :, 4:, :]
+        sin_q = sin_k[:, :, 4:, :]
+        kc_ref = torch.zeros((1, 2, 32, 32), dtype=torch.bfloat16)
+        vc_ref = torch.zeros((1, 2, 32, 32), dtype=torch.bfloat16)
+        kc_q4 = torch.zeros((1, 2, 32, 32), dtype=torch.bfloat16)
+        vc_q4 = torch.zeros((1, 2, 32, 32), dtype=torch.bfloat16)
+
+        with torch.no_grad():
+            y_ref = attn_ref(
+                h_norm,
+                ctx,
+                cos_q=cos_q,
+                sin_q=sin_q,
+                cos_k=cos_k,
+                sin_k=sin_k,
+                k_cache=kc_ref,
+                v_cache=vc_ref,
+                cache_len=0,
+            )
+            y_q4 = attn_q4(
+                h_norm,
+                ctx,
+                cos_q=cos_q,
+                sin_q=sin_q,
+                cos_k=cos_k,
+                sin_k=sin_k,
+                k_cache=kc_q4,
+                v_cache=vc_q4,
+                cache_len=0,
+            )
+        cos_sim = torch.nn.functional.cosine_similarity(
+            y_ref.float().reshape(-1), y_q4.float().reshape(-1), dim=0
+        ).item()
+        assert cos_sim > 0.96, f"fused kv_proj_q4 attention cosine similarity too low: {cos_sim}"
+
+        # Verify forward_static matches forward with fused kv_proj_q4.
+        ctx_pad = torch.zeros((1, 8, 128), dtype=torch.bfloat16)
+        ctx_pad[:, :4, :].copy_(ctx)
+        state_i32 = torch.tensor([0, 4], dtype=torch.int32)
+        kc_st = torch.zeros((1, 2, 32, 32), dtype=torch.bfloat16)
+        vc_st = torch.zeros((1, 2, 32, 32), dtype=torch.bfloat16)
+        with torch.no_grad():
+            y_st = attn_q4.forward_static(
+                h_norm,
+                ctx_pad,
+                cos_cache=q4_drafter._cos_cache,
+                sin_cache=q4_drafter._sin_cache,
+                k_cache=kc_st,
+                v_cache=vc_st,
+                state_i32=state_i32,
+                max_ctx=8,
+            )
+        assert torch.allclose(y_st.float(), y_q4.float(), atol=2e-2, rtol=2e-2)
+
+
+def test_round8_int4_scratch_workspace_splitk8_sizing() -> None:
+    from mate.cuda_ext._ops_spec import INT4_EPI_LINEAR
+    from mate.speculative import Int4ScratchWorkspace
+
+    ws_default = Int4ScratchWorkspace(torch.device("cpu"))
+    assert ws_default.cta_vals.numel() >= 8 * 16 * 5120
+    assert ws_default.cta_vals.numel() >= 8 * 16 * 8192
+
+    ws_small = Int4ScratchWorkspace(torch.device("cpu"), init_m=4, init_k_pad=512, init_vocab=256)
+    init_elems = ws_small.cta_vals.numel()
+    assert init_elems < 8 * 16 * 5120
+    ws_small.ensure(16, 5120, 128, 5120, INT4_EPI_LINEAR)
+    assert ws_small.cta_vals.numel() >= 8 * 16 * 5120
+    assert len(ws_small._retired) >= 1
+
+    # Verify get_buffers returns sufficiently sized cta_vals for DFlash2 small-N shapes.
+    for m_val, n_val in ((16, 5120), (16, 4096), (32, 2048)):
+        _, _, _, c_vals, c_idx = ws_default.get_buffers(m_val, 5120, 128, n_val, INT4_EPI_LINEAR)
+        assert c_vals is not None
+        assert c_idx is None
+        assert c_vals.numel() >= 8 * m_val * n_val
+
 
 

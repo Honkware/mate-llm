@@ -1260,8 +1260,28 @@ def _op_trellis_ih4_imma_m8(
     residual: torch.Tensor | None,
     out_dtype_code: int,
     svh: torch.Tensor | None,
+    x_bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     ext = get_cuda_ext()
+    if x_bias is not None:
+        return ext.mate_cuda_trellis_ih4_imma_m8(
+            x_rot_i8,
+            x_scales,
+            packed,
+            tile_scales,
+            lut_f32,
+            int(out_features),
+            int(padded_in),
+            int(bits),
+            int(trellis_depth),
+            int(a0),
+            int(a1),
+            int(subspace_dim),
+            residual,
+            int(out_dtype_code),
+            svh,
+            x_bias,
+        )
     return ext.mate_cuda_trellis_ih4_imma_m8(
         x_rot_i8,
         x_scales,
@@ -1298,8 +1318,23 @@ def _fake_trellis_ih4_imma_m8(
     residual: torch.Tensor | None,
     out_dtype_code: int,
     svh: torch.Tensor | None,
+    x_bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    del x_scales, packed, tile_scales, lut_f32, padded_in, bits, trellis_depth, a0, a1, subspace_dim, residual, svh
+    del (
+        x_scales,
+        packed,
+        tile_scales,
+        lut_f32,
+        padded_in,
+        bits,
+        trellis_depth,
+        a0,
+        a1,
+        subspace_dim,
+        residual,
+        svh,
+        x_bias,
+    )
     return torch.empty(
         (*x_rot_i8.shape[:-1], int(out_features)),
         dtype=code_to_dtype(int(out_dtype_code)),
@@ -1423,6 +1458,7 @@ def trellis_ih4_imma_m8(
     out_dtype: torch.dtype | None = None,
     residual: torch.Tensor | None = None,
     svh: torch.Tensor | None = None,
+    x_bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Register-unpacked Poly-ALU Swap-AB IMMA.16832 GEMV/GEMM for M=1..16."""
     orig_shape = x_rot_i8.shape
@@ -1432,43 +1468,87 @@ def trellis_ih4_imma_m8(
     res_2d = None
     if residual is not None:
         res_2d = residual if residual.ndim == 2 else residual.reshape(m_rows, int(out_features))
+    xb_2d = None
+    if x_bias is not None and x_bias.numel() > 0:
+        xb_2d = x_bias.reshape(m_rows, -1)
     code = dtype_to_code(torch.float32 if out_dtype is None else out_dtype)
     if _use_direct_ext():
-        y_2d = get_cuda_ext().mate_cuda_trellis_ih4_imma_m8(
-            x_2d,
-            sc_2d,
-            packed,
-            tile_scales,
-            lut_f32,
-            int(out_features),
-            int(padded_in),
-            int(bits),
-            int(trellis_depth),
-            int(a0),
-            int(a1),
-            int(subspace_dim),
-            res_2d,
-            int(code),
-            svh,
-        )
+        ext_fn = get_cuda_ext().mate_cuda_trellis_ih4_imma_m8
+        if xb_2d is not None:
+            y_2d = ext_fn(
+                x_2d,
+                sc_2d,
+                packed,
+                tile_scales,
+                lut_f32,
+                int(out_features),
+                int(padded_in),
+                int(bits),
+                int(trellis_depth),
+                int(a0),
+                int(a1),
+                int(subspace_dim),
+                res_2d,
+                int(code),
+                svh,
+                xb_2d,
+            )
+        else:
+            y_2d = ext_fn(
+                x_2d,
+                sc_2d,
+                packed,
+                tile_scales,
+                lut_f32,
+                int(out_features),
+                int(padded_in),
+                int(bits),
+                int(trellis_depth),
+                int(a0),
+                int(a1),
+                int(subspace_dim),
+                res_2d,
+                int(code),
+                svh,
+            )
     else:
-        y_2d = torch.ops.mate.trellis_ih4_imma_m8(
-            x_2d,
-            sc_2d,
-            packed,
-            tile_scales,
-            lut_f32,
-            int(out_features),
-            int(padded_in),
-            int(bits),
-            int(trellis_depth),
-            int(a0),
-            int(a1),
-            int(subspace_dim),
-            res_2d,
-            int(code),
-            svh,
-        )
+        if xb_2d is not None:
+            y_2d = torch.ops.mate.trellis_ih4_imma_m8(
+                x_2d,
+                sc_2d,
+                packed,
+                tile_scales,
+                lut_f32,
+                int(out_features),
+                int(padded_in),
+                int(bits),
+                int(trellis_depth),
+                int(a0),
+                int(a1),
+                int(subspace_dim),
+                res_2d,
+                int(code),
+                svh,
+                xb_2d,
+            )
+        else:
+            y_2d = torch.ops.mate.trellis_ih4_imma_m8(
+                x_2d,
+                sc_2d,
+                packed,
+                tile_scales,
+                lut_f32,
+                int(out_features),
+                int(padded_in),
+                int(bits),
+                int(trellis_depth),
+                int(a0),
+                int(a1),
+                int(subspace_dim),
+                res_2d,
+                int(code),
+                svh,
+            )
     if len(orig_shape) <= 2:
         return y_2d
     return y_2d.reshape(*orig_shape[:-1], int(out_features))
@@ -1514,6 +1594,9 @@ def trellis_gemv_v3_i8_batched_preq(
     res_2d = None
     if residual is not None:
         res_2d = residual if residual.ndim == 2 else residual.reshape(m_rows, int(out_features))
+    xb_2d = None
+    if x_bias is not None and x_bias.numel() > 0:
+        xb_2d = x_bias.reshape(m_rows, -1)
     code = dtype_to_code(torch.float32 if out_dtype is None else out_dtype)
 
     ih4_mult = ((int(a1) & 0xFFFF) << 16) | (int(a0) & 0xFFFF)
@@ -1540,49 +1623,96 @@ def trellis_gemv_v3_i8_batched_preq(
         and hasattr(ext, "mate_cuda_trellis_ih4_imma_m8")
         and _device_is_sm80_plus(x_2d.device)
     ):
+        n_blocks_64 = int(padded_in) // 64
+        imma_xb = (
+            xb_2d
+            if (
+                xb_2d is not None
+                and xb_2d.dtype == torch.int32
+                and xb_2d.numel() >= m_rows * n_blocks_64
+            )
+            else None
+        )
         if _use_direct_ext():
-            y_2d = ext.mate_cuda_trellis_ih4_imma_m8(
-                x_2d,
-                sc_2d,
-                packed,
-                tile_scales,
-                lut_f32,
-                int(out_features),
-                int(padded_in),
-                int(bits),
-                int(trellis_depth),
-                int(a0),
-                int(a1),
-                int(subspace_dim),
-                res_2d,
-                int(code),
-                svh,
-            )
+            if imma_xb is not None:
+                y_2d = ext.mate_cuda_trellis_ih4_imma_m8(
+                    x_2d,
+                    sc_2d,
+                    packed,
+                    tile_scales,
+                    lut_f32,
+                    int(out_features),
+                    int(padded_in),
+                    int(bits),
+                    int(trellis_depth),
+                    int(a0),
+                    int(a1),
+                    int(subspace_dim),
+                    res_2d,
+                    int(code),
+                    svh,
+                    imma_xb,
+                )
+            else:
+                y_2d = ext.mate_cuda_trellis_ih4_imma_m8(
+                    x_2d,
+                    sc_2d,
+                    packed,
+                    tile_scales,
+                    lut_f32,
+                    int(out_features),
+                    int(padded_in),
+                    int(bits),
+                    int(trellis_depth),
+                    int(a0),
+                    int(a1),
+                    int(subspace_dim),
+                    res_2d,
+                    int(code),
+                    svh,
+                )
         else:
-            y_2d = torch.ops.mate.trellis_ih4_imma_m8(
-                x_2d,
-                sc_2d,
-                packed,
-                tile_scales,
-                lut_f32,
-                int(out_features),
-                int(padded_in),
-                int(bits),
-                int(trellis_depth),
-                int(a0),
-                int(a1),
-                int(subspace_dim),
-                res_2d,
-                int(code),
-                svh,
-            )
+            if imma_xb is not None:
+                y_2d = torch.ops.mate.trellis_ih4_imma_m8(
+                    x_2d,
+                    sc_2d,
+                    packed,
+                    tile_scales,
+                    lut_f32,
+                    int(out_features),
+                    int(padded_in),
+                    int(bits),
+                    int(trellis_depth),
+                    int(a0),
+                    int(a1),
+                    int(subspace_dim),
+                    res_2d,
+                    int(code),
+                    svh,
+                    imma_xb,
+                )
+            else:
+                y_2d = torch.ops.mate.trellis_ih4_imma_m8(
+                    x_2d,
+                    sc_2d,
+                    packed,
+                    tile_scales,
+                    lut_f32,
+                    int(out_features),
+                    int(padded_in),
+                    int(bits),
+                    int(trellis_depth),
+                    int(a0),
+                    int(a1),
+                    int(subspace_dim),
+                    res_2d,
+                    int(code),
+                    svh,
+                )
         if len(orig_shape) <= 2:
             return y_2d
         return y_2d.reshape(*orig_shape[:-1], int(out_features))
 
-    xb_2d = None
-    if x_bias is not None:
-        xb_2d = x_bias.reshape(m_rows, -1)
     fn = getattr(
         ext, "mate_cuda_trellis_gemv_v3_i8_batched_preq", ext.mate_cuda_trellis_gemv_v3_i8_preq
     )

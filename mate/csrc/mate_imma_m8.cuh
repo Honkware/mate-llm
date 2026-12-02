@@ -65,6 +65,13 @@ __device__ __forceinline__ int32_t imma_dp4a_u8s8(
 #endif
 }
 
+// Exact 1-op recovery of s = sum_64(x_i8) from xb = -255 * s for all |s| <= 16384.
+__device__ __forceinline__ int32_t imma_xsum_from_xbias(int32_t xb) {
+    const int32_t v = -xb;
+    const int32_t hi = __mulhi(v, -2139062143);
+    return ((hi + v) >> 7) - (v >> 31);
+}
+
 template <int POS, int L_DEPTH>
 __device__ __forceinline__ uint32_t imma_bfe_state(
     uint32_t val, uint32_t depth_bits) {
@@ -271,13 +278,20 @@ __device__ __forceinline__ void imma_unpack_decode_row_b4(
     a_k16 = imma_decode4_b4_s8<L_DEPTH>(win16, ih4_mult, depth_bits);
 }
 
-template <int SUBSPACE_DIM, int BITS, bool W_SCALES_FP16, int L_DEPTH, int N_TILES>
+template <
+    int SUBSPACE_DIM,
+    int BITS,
+    bool W_SCALES_FP16,
+    int L_DEPTH,
+    int N_TILES,
+    bool HAS_X_BIAS = false>
 __device__ __forceinline__ void imma_compute_group_step(
     int g,
     uint4 c_lo,
     uint4 c_hi,
     const uint32_t* x_u32,
     const void* x_scales,
+    const int32_t* x_bias_ptr,
     const void* tile_scales,
     int batch_m,
     int out_features,
@@ -319,8 +333,10 @@ __device__ __forceinline__ void imma_compute_group_step(
         tmp[nt][1] = 0;
         tmp[nt][2] = 0;
         tmp[nt][3] = 0;
-        xsum_acc[nt] = 0;
-        xsum_acc1[nt] = 0;
+        if constexpr (!HAS_X_BIAS) {
+            xsum_acc[nt] = 0;
+            xsum_acc1[nt] = 0;
+        }
     }
 
     const int g_u32_off = g * (SUBSPACE_DIM >> 2);
@@ -358,8 +374,10 @@ __device__ __forceinline__ void imma_compute_group_step(
                     x_u32 + static_cast<int64_t>(m_b) * padded_in_u32;
                 b0_r = imma_ldg_act_u32(x_row + k0_u32);
                 b1_r = imma_ldg_act_u32(x_row + k16_u32);
-                xsum_acc[nt] = imma_dp4a_u8s8(0x01010101u, b0_r, xsum_acc[nt]);
-                xsum_acc[nt] = imma_dp4a_u8s8(0x01010101u, b1_r, xsum_acc[nt]);
+                if constexpr (!HAS_X_BIAS) {
+                    xsum_acc[nt] = imma_dp4a_u8s8(0x01010101u, b0_r, xsum_acc[nt]);
+                    xsum_acc[nt] = imma_dp4a_u8s8(0x01010101u, b1_r, xsum_acc[nt]);
+                }
             }
             mate_v3::v3_mma_m16n8k32_s8(
                 tmp[nt][0], tmp[nt][1], tmp[nt][2], tmp[nt][3],
@@ -388,8 +406,10 @@ __device__ __forceinline__ void imma_compute_group_step(
                         x_u32 + static_cast<int64_t>(m0) * padded_in_u32;
                     x0_0 = imma_ldg_act_u32(x_row0 + w_col0);
                     x0_16 = imma_ldg_act_u32(x_row0 + w_col16);
-                    xsum_acc[nt] = imma_dp4a_u8s8(0x01010101u, x0_0, xsum_acc[nt]);
-                    xsum_acc[nt] = imma_dp4a_u8s8(0x01010101u, x0_16, xsum_acc[nt]);
+                    if constexpr (!HAS_X_BIAS) {
+                        xsum_acc[nt] = imma_dp4a_u8s8(0x01010101u, x0_0, xsum_acc[nt]);
+                        xsum_acc[nt] = imma_dp4a_u8s8(0x01010101u, x0_16, xsum_acc[nt]);
+                    }
                 }
                 uint32_t x1_0 = 0u;
                 uint32_t x1_16 = 0u;
@@ -398,8 +418,10 @@ __device__ __forceinline__ void imma_compute_group_step(
                         x_u32 + static_cast<int64_t>(m1) * padded_in_u32;
                     x1_0 = imma_ldg_act_u32(x_row1 + w_col0);
                     x1_16 = imma_ldg_act_u32(x_row1 + w_col16);
-                    xsum_acc1[nt] = imma_dp4a_u8s8(0x01010101u, x1_0, xsum_acc1[nt]);
-                    xsum_acc1[nt] = imma_dp4a_u8s8(0x01010101u, x1_16, xsum_acc1[nt]);
+                    if constexpr (!HAS_X_BIAS) {
+                        xsum_acc1[nt] = imma_dp4a_u8s8(0x01010101u, x1_0, xsum_acc1[nt]);
+                        xsum_acc1[nt] = imma_dp4a_u8s8(0x01010101u, x1_16, xsum_acc1[nt]);
+                    }
                 }
                 tmp[nt][0] = mate_v3::v3_dp4a_s8(w_lo_0, x0_0, tmp[nt][0]);
                 tmp[nt][0] = mate_v3::v3_dp4a_s8(w_lo_16, x0_16, tmp[nt][0]);
@@ -423,17 +445,44 @@ __device__ __forceinline__ void imma_compute_group_step(
         const int m1 = m0 + 1;
         const int64_t mg0 = static_cast<int64_t>(m0) * n_groups + g;
         const int64_t mg1 = static_cast<int64_t>(m1) * n_groups + g;
+        int32_t xsum0 = 0;
+        int32_t xsum1 = 0;
+        if constexpr (HAS_X_BIAS) {
+            if constexpr (SUBSPACE_DIM == 128) {
+                if (m0 < batch_m) {
+                    const int64_t b0 = mg0 * 2;
+                    xsum0 = imma_xsum_from_xbias(mate_v3::v3_ldg_act_i32(x_bias_ptr + b0)) +
+                            imma_xsum_from_xbias(mate_v3::v3_ldg_act_i32(x_bias_ptr + b0 + 1));
+                }
+                if (m1 < batch_m) {
+                    const int64_t b1 = mg1 * 2;
+                    xsum1 = imma_xsum_from_xbias(mate_v3::v3_ldg_act_i32(x_bias_ptr + b1)) +
+                            imma_xsum_from_xbias(mate_v3::v3_ldg_act_i32(x_bias_ptr + b1 + 1));
+                }
+            } else {
+                if (m0 < batch_m) {
+                    xsum0 = imma_xsum_from_xbias(mate_v3::v3_ldg_act_i32(x_bias_ptr + mg0));
+                }
+                if (m1 < batch_m) {
+                    xsum1 = imma_xsum_from_xbias(mate_v3::v3_ldg_act_i32(x_bias_ptr + mg1));
+                }
+            }
+            (void)xsum_acc;
+            (void)xsum_acc1;
+        } else {
+            (void)x_bias_ptr;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-        int32_t xs_lane = xsum_acc[nt];
-        xs_lane += __shfl_xor_sync(0xFFFFFFFFu, xs_lane, 1);
-        xs_lane += __shfl_xor_sync(0xFFFFFFFFu, xs_lane, 2);
-        const int32_t xsum0 = __shfl_sync(0xFFFFFFFFu, xs_lane, (2 * tid_in_grp) * 4);
-        const int32_t xsum1 = __shfl_sync(0xFFFFFFFFu, xs_lane, (2 * tid_in_grp + 1) * 4);
-        (void)xsum_acc1;
+            int32_t xs_lane = xsum_acc[nt];
+            xs_lane += __shfl_xor_sync(0xFFFFFFFFu, xs_lane, 1);
+            xs_lane += __shfl_xor_sync(0xFFFFFFFFu, xs_lane, 2);
+            xsum0 = __shfl_sync(0xFFFFFFFFu, xs_lane, (2 * tid_in_grp) * 4);
+            xsum1 = __shfl_sync(0xFFFFFFFFu, xs_lane, (2 * tid_in_grp + 1) * 4);
+            (void)xsum_acc1;
 #else
-        const int32_t xsum0 = xsum_acc[nt];
-        const int32_t xsum1 = xsum_acc1[nt];
+            xsum0 = xsum_acc[nt];
+            xsum1 = xsum_acc1[nt];
 #endif
+        }
         const float xs0 = (m0 < batch_m)
             ? ((x_scales_f32 != nullptr)
                    ? mate_v3::v3_ldg_act_f32(x_scales_f32 + mg0)
@@ -472,11 +521,13 @@ template <
     bool W_SCALES_FP16,
     int L_DEPTH,
     int N_TILES = 1,
+    bool HAS_X_BIAS = false,
     int MIN_BLOCKS = 4>
 __global__ void __launch_bounds__(IMMA_M8_BLOCK_THREADS, MIN_BLOCKS)
 trellis_ih4_imma_m8_kernel(
     const int8_t* __restrict__ x_rot_i8,
     const void* __restrict__ x_scales,
+    const int32_t* __restrict__ x_bias_ptr,
     const uint32_t* __restrict__ packed_u32,
     const void* __restrict__ tile_scales,
     const float* __restrict__ lut_f32,
@@ -606,12 +657,13 @@ trellis_ih4_imma_m8_kernel(
                 }
             }
             imma_compute_group_step<
-                SUBSPACE_DIM, BITS, W_SCALES_FP16, L_DEPTH, N_TILES>(
+                SUBSPACE_DIM, BITS, W_SCALES_FP16, L_DEPTH, N_TILES, HAS_X_BIAS>(
                 g,
                 c_lo,
                 c_hi,
                 x_u32,
                 x_scales,
+                x_bias_ptr,
                 tile_scales,
                 batch_m,
                 out_features,
@@ -1230,7 +1282,563 @@ trellis_ih4_imma_b3_s64_pairlut_kernel(
     mate_v3::v3_pdl_trigger_launch_completion();
 }
 
-template <int SUBSPACE_DIM, int BITS, bool W_SCALES_FP16, int L_DEPTH, int N_TILES>
+__device__ __forceinline__ void imma_smem_decode_row_b3_alu(
+    const uint32_t* sh_tile,
+    int g_u32_base,
+    int s,
+    int tid_in_grp,
+    uint32_t ih4_mult,
+    uint32_t& a_k0,
+    uint32_t& a_k16) {
+    const int w0_off = g_u32_base + s * 3;
+    const int prev_off = g_u32_base + ((s == 0) ? 23 : (s * 3 - 1));
+    const uint32_t w0 = sh_tile[w0_off];
+    const uint32_t w1 = sh_tile[w0_off + 1];
+    const uint32_t prev_or_w2 =
+        sh_tile[(tid_in_grp == 0) ? prev_off : (w0_off + 2)];
+
+    uint32_t win0;
+    uint32_t win16;
+    if (tid_in_grp == 0) {
+        win0 = mate_v3::v3_funnelshift_r(prev_or_w2, w0, 25u);
+        win16 = w1 >> 9u;
+    } else if (tid_in_grp == 1) {
+        win0 = w0 >> 5u;
+        win16 = mate_v3::v3_funnelshift_r(w1, prev_or_w2, 21u);
+    } else if (tid_in_grp == 2) {
+        win0 = mate_v3::v3_funnelshift_r(w0, w1, 17u);
+        win16 = prev_or_w2 >> 1u;
+    } else {
+        win0 = mate_v3::v3_funnelshift_r(w0, w1, 29u);
+        win16 = prev_or_w2 >> 13u;
+    }
+    a_k0 = imma_decode4_b3_s8(win0, ih4_mult);
+    a_k16 = imma_decode4_b3_s8(win16, ih4_mult);
+}
+
+template <bool W_SCALES_FP16, int N_TILES, bool HAS_X_BIAS>
+__device__ __forceinline__ void imma_compute_group_step_b3_s64_coal(
+    int g_cur,
+    int g_u32_base,
+    const uint32_t* sh_tile_lo,
+    const uint32_t* sh_tile_hi,
+    const uint32_t* x_u32,
+    const void* x_scales,
+    const int32_t* x_bias_ptr,
+    const void* tile_scales,
+    int batch_m,
+    int out_features,
+    int padded_in_u32,
+    int n_groups,
+    int group_id,
+    int tid_in_grp,
+    int r_lo,
+    int r_hi,
+    int p_lo,
+    int p_hi,
+    int rr,
+    uint32_t ih4_mult,
+    float w_scale_mul,
+    int x_scales_dtype_code,
+    float (&acc)[N_TILES][4]) {
+    const int64_t tile_idx_lo = static_cast<int64_t>(p_lo) * n_groups + g_cur;
+    const int64_t tile_idx_hi = static_cast<int64_t>(p_hi) * n_groups + g_cur;
+    const float ws_lo = (r_lo < out_features)
+        ? (mate_v3::v3_ldg_tile_scale<W_SCALES_FP16>(tile_scales, tile_idx_lo) *
+           w_scale_mul)
+        : 0.0f;
+    const float ws_hi = (r_hi < out_features)
+        ? (mate_v3::v3_ldg_tile_scale<W_SCALES_FP16>(tile_scales, tile_idx_hi) *
+           w_scale_mul)
+        : 0.0f;
+
+    int32_t tmp[N_TILES][4];
+    int32_t xsum_acc[N_TILES];
+    int32_t xsum_acc1[N_TILES];
+    #pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) {
+        tmp[nt][0] = 0;
+        tmp[nt][1] = 0;
+        tmp[nt][2] = 0;
+        tmp[nt][3] = 0;
+        if constexpr (!HAS_X_BIAS) {
+            xsum_acc[nt] = 0;
+            xsum_acc1[nt] = 0;
+        }
+    }
+
+    const int g_u32_off = g_cur * 16;
+
+    #pragma unroll
+    for (int k_step = 0; k_step < 64; k_step += 32) {
+        const int s = (rr * 64 + k_step) >> 5;
+
+        uint32_t a0_r, a1_r, a2_r, a3_r;
+        imma_smem_decode_row_b3_alu(
+            sh_tile_lo, g_u32_base, s, tid_in_grp, ih4_mult, a0_r, a2_r);
+        imma_smem_decode_row_b3_alu(
+            sh_tile_hi, g_u32_base, s, tid_in_grp, ih4_mult, a1_r, a3_r);
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        const int k0_u32 = g_u32_off + (k_step >> 2) + tid_in_grp;
+        const int k16_u32 = k0_u32 + 4;
+        #pragma unroll
+        for (int nt = 0; nt < N_TILES; ++nt) {
+            const int m_b = nt * IMMA_M8_TILE + group_id;
+            uint32_t b0_r = 0u;
+            uint32_t b1_r = 0u;
+            if (m_b < batch_m) {
+                const uint32_t* x_row =
+                    x_u32 + static_cast<int64_t>(m_b) * padded_in_u32;
+                b0_r = imma_ldg_act_u32(x_row + k0_u32);
+                b1_r = imma_ldg_act_u32(x_row + k16_u32);
+                if constexpr (!HAS_X_BIAS) {
+                    xsum_acc[nt] = imma_dp4a_u8s8(0x01010101u, b0_r, xsum_acc[nt]);
+                    xsum_acc[nt] = imma_dp4a_u8s8(0x01010101u, b1_r, xsum_acc[nt]);
+                }
+            }
+            mate_v3::v3_mma_m16n8k32_s8(
+                tmp[nt][0], tmp[nt][1], tmp[nt][2], tmp[nt][3],
+                a0_r, a1_r, a2_r, a3_r,
+                b0_r, b1_r,
+                tmp[nt][0], tmp[nt][1], tmp[nt][2], tmp[nt][3]);
+        }
+#else
+        #pragma unroll
+        for (int src_t = 0; src_t < 4; ++src_t) {
+            const int src_lane = group_id * 4 + src_t;
+            const uint32_t w_lo_0 = __shfl_sync(0xFFFFFFFFu, a0_r, src_lane);
+            const uint32_t w_hi_0 = __shfl_sync(0xFFFFFFFFu, a1_r, src_lane);
+            const uint32_t w_lo_16 = __shfl_sync(0xFFFFFFFFu, a2_r, src_lane);
+            const uint32_t w_hi_16 = __shfl_sync(0xFFFFFFFFu, a3_r, src_lane);
+            const int w_col0 = g_u32_off + (k_step >> 2) + src_t;
+            const int w_col16 = w_col0 + 4;
+            #pragma unroll
+            for (int nt = 0; nt < N_TILES; ++nt) {
+                const int m0 = nt * IMMA_M8_TILE + 2 * tid_in_grp;
+                const int m1 = m0 + 1;
+                uint32_t x0_0 = 0u;
+                uint32_t x0_16 = 0u;
+                if (m0 < batch_m) {
+                    const uint32_t* x_row0 =
+                        x_u32 + static_cast<int64_t>(m0) * padded_in_u32;
+                    x0_0 = imma_ldg_act_u32(x_row0 + w_col0);
+                    x0_16 = imma_ldg_act_u32(x_row0 + w_col16);
+                    if constexpr (!HAS_X_BIAS) {
+                        xsum_acc[nt] = imma_dp4a_u8s8(0x01010101u, x0_0, xsum_acc[nt]);
+                        xsum_acc[nt] = imma_dp4a_u8s8(0x01010101u, x0_16, xsum_acc[nt]);
+                    }
+                }
+                uint32_t x1_0 = 0u;
+                uint32_t x1_16 = 0u;
+                if (m1 < batch_m) {
+                    const uint32_t* x_row1 =
+                        x_u32 + static_cast<int64_t>(m1) * padded_in_u32;
+                    x1_0 = imma_ldg_act_u32(x_row1 + w_col0);
+                    x1_16 = imma_ldg_act_u32(x_row1 + w_col16);
+                    if constexpr (!HAS_X_BIAS) {
+                        xsum_acc1[nt] = imma_dp4a_u8s8(0x01010101u, x1_0, xsum_acc1[nt]);
+                        xsum_acc1[nt] = imma_dp4a_u8s8(0x01010101u, x1_16, xsum_acc1[nt]);
+                    }
+                }
+                tmp[nt][0] = mate_v3::v3_dp4a_s8(w_lo_0, x0_0, tmp[nt][0]);
+                tmp[nt][0] = mate_v3::v3_dp4a_s8(w_lo_16, x0_16, tmp[nt][0]);
+                tmp[nt][1] = mate_v3::v3_dp4a_s8(w_lo_0, x1_0, tmp[nt][1]);
+                tmp[nt][1] = mate_v3::v3_dp4a_s8(w_lo_16, x1_16, tmp[nt][1]);
+                tmp[nt][2] = mate_v3::v3_dp4a_s8(w_hi_0, x0_0, tmp[nt][2]);
+                tmp[nt][2] = mate_v3::v3_dp4a_s8(w_hi_16, x0_16, tmp[nt][2]);
+                tmp[nt][3] = mate_v3::v3_dp4a_s8(w_hi_0, x1_0, tmp[nt][3]);
+                tmp[nt][3] = mate_v3::v3_dp4a_s8(w_hi_16, x1_16, tmp[nt][3]);
+            }
+        }
+#endif
+    }
+
+    const float* x_scales_f32 =
+        (x_scales_dtype_code == 0) ? reinterpret_cast<const float*>(x_scales) : nullptr;
+
+    #pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) {
+        const int m0 = nt * IMMA_M8_TILE + 2 * tid_in_grp;
+        const int m1 = m0 + 1;
+        const int64_t mg0 = static_cast<int64_t>(m0) * n_groups + g_cur;
+        const int64_t mg1 = static_cast<int64_t>(m1) * n_groups + g_cur;
+        int32_t xsum0 = 0;
+        int32_t xsum1 = 0;
+        if constexpr (HAS_X_BIAS) {
+            if (m0 < batch_m) {
+                xsum0 = imma_xsum_from_xbias(mate_v3::v3_ldg_act_i32(x_bias_ptr + mg0));
+            }
+            if (m1 < batch_m) {
+                xsum1 = imma_xsum_from_xbias(mate_v3::v3_ldg_act_i32(x_bias_ptr + mg1));
+            }
+            (void)xsum_acc;
+            (void)xsum_acc1;
+        } else {
+            (void)x_bias_ptr;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+            int32_t xs_lane = xsum_acc[nt];
+            xs_lane += __shfl_xor_sync(0xFFFFFFFFu, xs_lane, 1);
+            xs_lane += __shfl_xor_sync(0xFFFFFFFFu, xs_lane, 2);
+            xsum0 = __shfl_sync(0xFFFFFFFFu, xs_lane, (2 * tid_in_grp) * 4);
+            xsum1 = __shfl_sync(0xFFFFFFFFu, xs_lane, (2 * tid_in_grp + 1) * 4);
+            (void)xsum_acc1;
+#else
+            xsum0 = xsum_acc[nt];
+            xsum1 = xsum_acc1[nt];
+#endif
+        }
+        const float xs0 = (m0 < batch_m)
+            ? ((x_scales_f32 != nullptr)
+                   ? mate_v3::v3_ldg_act_f32(x_scales_f32 + mg0)
+                   : mate_v3::v3_load_typed(x_scales, mg0, x_scales_dtype_code))
+            : 0.0f;
+        const float xs1 = (m1 < batch_m)
+            ? ((x_scales_f32 != nullptr)
+                   ? mate_v3::v3_ldg_act_f32(x_scales_f32 + mg1)
+                   : mate_v3::v3_load_typed(x_scales, mg1, x_scales_dtype_code))
+            : 0.0f;
+
+        const int32_t dot0 =
+            static_cast<int32_t>(static_cast<uint32_t>(tmp[nt][0]) << 1) + xsum0;
+        const int32_t dot1 =
+            static_cast<int32_t>(static_cast<uint32_t>(tmp[nt][1]) << 1) + xsum1;
+        const int32_t dot2 =
+            static_cast<int32_t>(static_cast<uint32_t>(tmp[nt][2]) << 1) + xsum0;
+        const int32_t dot3 =
+            static_cast<int32_t>(static_cast<uint32_t>(tmp[nt][3]) << 1) + xsum1;
+
+        acc[nt][0] = fmaf(static_cast<float>(dot0), ws_lo * xs0, acc[nt][0]);
+        acc[nt][1] = fmaf(static_cast<float>(dot1), ws_lo * xs1, acc[nt][1]);
+        acc[nt][2] = fmaf(static_cast<float>(dot2), ws_hi * xs0, acc[nt][2]);
+        acc[nt][3] = fmaf(static_cast<float>(dot3), ws_hi * xs1, acc[nt][3]);
+    }
+}
+
+// Kernel 1c: trellis_ih4_imma_b3_s64_coal_kernel
+//   - Specialized BITS==3, SUBSPACE_DIM==64, L_DEPTH==10 Swap-AB IMMA.16832.
+//   - Only 6.4 KB warp-private sh_w[4][4][100] (no Pair-LUT, no __syncthreads):
+//     100% coalesced 384-byte LDG.128 across 4 groups with zero weight shuffles,
+//     paired with pure Poly-ALU imma_decode4_b3_s8 and optional free x_bias.
+
+template <
+    bool W_SCALES_FP16,
+    int N_TILES,
+    bool HAS_X_BIAS,
+    int MIN_BLOCKS = (N_TILES == 1 ? 6 : 4)>
+__global__ void __launch_bounds__(IMMA_M8_BLOCK_THREADS, MIN_BLOCKS)
+trellis_ih4_imma_b3_s64_coal_kernel(
+    const int8_t* __restrict__ x_rot_i8,
+    const void* __restrict__ x_scales,
+    const int32_t* __restrict__ x_bias_ptr,
+    const uint32_t* __restrict__ packed_u32,
+    const void* __restrict__ tile_scales,
+    const float* __restrict__ lut_f32,
+    const void* __restrict__ residual_ptr,
+    const void* __restrict__ svh_ptr,
+    void* __restrict__ y_out,
+    float* __restrict__ partials,
+    int batch_m,
+    int out_features,
+    int padded_in,
+    uint32_t ih4_mult,
+    int x_scales_dtype_code,
+    int res_dtype_code,
+    int svh_dtype_code,
+    int out_dtype_code,
+    int split_k) {
+    static_assert(N_TILES == 1 || N_TILES == 2, "N_TILES must be 1 or 2");
+
+    __shared__ alignas(16) uint32_t sh_w[IMMA_M8_WARPS_PER_BLOCK][4][100];
+
+    constexpr int SUBSPACE_DIM = 64;
+    constexpr int TILE_ROWS = 4;
+    constexpr int U4_PER_TILE = 6;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+    const int group_id = lane >> 2;
+    const int tid_in_grp = lane & 3;
+
+    const int n_groups = padded_in / SUBSPACE_DIM;
+    const int padded_in_u32 = padded_in >> 2;
+    const int total_blocks = (out_features + TILE_ROWS - 1) / TILE_ROWS;
+    const int warp_global =
+        static_cast<int>(blockIdx.x) * IMMA_M8_WARPS_PER_BLOCK + w;
+    const int row_base = warp_global * 16;
+    const int p_base = row_base / TILE_ROWS;
+    const bool warp_active = (row_base < out_features);
+
+    const float w_scale_mul = 2.0f * mate_v3::v3_ldg_nc_f32(lut_f32);
+
+    int g_start = 0;
+    int g_end = n_groups;
+    int sk = 0;
+    if (split_k > 1) {
+        sk = static_cast<int>(blockIdx.z);
+        const int g_per = (n_groups + split_k - 1) / split_k;
+        g_start = sk * g_per;
+        g_end = g_start + g_per;
+        if (g_end > n_groups) {
+            g_end = n_groups;
+        }
+    }
+
+    const int r_lo = row_base + group_id;
+    const int r_hi = row_base + group_id + 8;
+    const int t_lo = group_id >> 2;
+    const int t_hi = t_lo + 2;
+    const int rr = group_id & 3;
+    const int p0 = (p_base + 0 < total_blocks) ? (p_base + 0) : (total_blocks - 1);
+    const int p1 = (p_base + 1 < total_blocks) ? (p_base + 1) : (total_blocks - 1);
+    const int p2 = (p_base + 2 < total_blocks) ? (p_base + 2) : (total_blocks - 1);
+    const int p3 = (p_base + 3 < total_blocks) ? (p_base + 3) : (total_blocks - 1);
+    const int p_lo = (t_lo == 0) ? p0 : p1;
+    const int p_hi = (t_lo == 0) ? p2 : p3;
+
+    const uint4* packed_u4 = reinterpret_cast<const uint4*>(packed_u32);
+    const uint4* ptr0 =
+        packed_u4 + (static_cast<int64_t>(p0) * n_groups + g_start) * U4_PER_TILE;
+    const uint4* ptr1 =
+        packed_u4 + (static_cast<int64_t>(p1) * n_groups + g_start) * U4_PER_TILE;
+    const uint4* ptr2 =
+        packed_u4 + (static_cast<int64_t>(p2) * n_groups + g_start) * U4_PER_TILE;
+    const uint4* ptr3 =
+        packed_u4 + (static_cast<int64_t>(p3) * n_groups + g_start) * U4_PER_TILE;
+
+    float acc[N_TILES][4];
+    #pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) {
+        acc[nt][0] = 0.0f;
+        acc[nt][1] = 0.0f;
+        acc[nt][2] = 0.0f;
+        acc[nt][3] = 0.0f;
+    }
+
+    int g = g_start;
+    if (warp_active && g + 3 < g_end) {
+        if (lane < 24) {
+            reinterpret_cast<uint4*>(sh_w[w][0])[lane] =
+                mate_v3::v3_ldg_weight_na_u4(ptr0 + lane);
+            reinterpret_cast<uint4*>(sh_w[w][1])[lane] =
+                mate_v3::v3_ldg_weight_na_u4(ptr1 + lane);
+            reinterpret_cast<uint4*>(sh_w[w][2])[lane] =
+                mate_v3::v3_ldg_weight_na_u4(ptr2 + lane);
+            reinterpret_cast<uint4*>(sh_w[w][3])[lane] =
+                mate_v3::v3_ldg_weight_na_u4(ptr3 + lane);
+        }
+    }
+
+    mate_v3::v3_pdl_wait_dependents();
+    __syncwarp();
+
+    if (warp_active && g_start < g_end) {
+        const uint32_t* x_u32 = reinterpret_cast<const uint32_t*>(x_rot_i8);
+        const uint32_t* sh_tile_lo = sh_w[w][t_lo];
+        const uint32_t* sh_tile_hi = sh_w[w][t_hi];
+
+        #pragma unroll 1
+        for (; g + 3 < g_end; g += 4) {
+            const bool has_next4 = (g + 7 < g_end);
+            uint4 n0 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 n1 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 n2 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 n3 = make_uint4(0u, 0u, 0u, 0u);
+            if (has_next4 && lane < 24) {
+                n0 = mate_v3::v3_ldg_weight_na_u4(ptr0 + 24 + lane);
+                n1 = mate_v3::v3_ldg_weight_na_u4(ptr1 + 24 + lane);
+                n2 = mate_v3::v3_ldg_weight_na_u4(ptr2 + 24 + lane);
+                n3 = mate_v3::v3_ldg_weight_na_u4(ptr3 + 24 + lane);
+            }
+
+            #pragma unroll 1
+            for (int g_loc = 0; g_loc < 4; ++g_loc) {
+                imma_compute_group_step_b3_s64_coal<
+                    W_SCALES_FP16, N_TILES, HAS_X_BIAS>(
+                    g + g_loc,
+                    g_loc * 24,
+                    sh_tile_lo,
+                    sh_tile_hi,
+                    x_u32,
+                    x_scales,
+                    x_bias_ptr,
+                    tile_scales,
+                    batch_m,
+                    out_features,
+                    padded_in_u32,
+                    n_groups,
+                    group_id,
+                    tid_in_grp,
+                    r_lo,
+                    r_hi,
+                    p_lo,
+                    p_hi,
+                    rr,
+                    ih4_mult,
+                    w_scale_mul,
+                    x_scales_dtype_code,
+                    acc);
+            }
+
+            __syncwarp();
+            if (has_next4) {
+                if (lane < 24) {
+                    reinterpret_cast<uint4*>(sh_w[w][0])[lane] = n0;
+                    reinterpret_cast<uint4*>(sh_w[w][1])[lane] = n1;
+                    reinterpret_cast<uint4*>(sh_w[w][2])[lane] = n2;
+                    reinterpret_cast<uint4*>(sh_w[w][3])[lane] = n3;
+                }
+                __syncwarp();
+            }
+            ptr0 += 24;
+            ptr1 += 24;
+            ptr2 += 24;
+            ptr3 += 24;
+        }
+
+        #pragma unroll 1
+        for (; g < g_end; ++g) {
+            if (lane < U4_PER_TILE) {
+                reinterpret_cast<uint4*>(sh_w[w][0])[lane] =
+                    mate_v3::v3_ldg_weight_na_u4(ptr0 + lane);
+                reinterpret_cast<uint4*>(sh_w[w][1])[lane] =
+                    mate_v3::v3_ldg_weight_na_u4(ptr1 + lane);
+                reinterpret_cast<uint4*>(sh_w[w][2])[lane] =
+                    mate_v3::v3_ldg_weight_na_u4(ptr2 + lane);
+                reinterpret_cast<uint4*>(sh_w[w][3])[lane] =
+                    mate_v3::v3_ldg_weight_na_u4(ptr3 + lane);
+            }
+            __syncwarp();
+
+            imma_compute_group_step_b3_s64_coal<
+                W_SCALES_FP16, N_TILES, HAS_X_BIAS>(
+                g,
+                0,
+                sh_tile_lo,
+                sh_tile_hi,
+                x_u32,
+                x_scales,
+                x_bias_ptr,
+                tile_scales,
+                batch_m,
+                out_features,
+                padded_in_u32,
+                n_groups,
+                group_id,
+                tid_in_grp,
+                r_lo,
+                r_hi,
+                p_lo,
+                p_hi,
+                rr,
+                ih4_mult,
+                w_scale_mul,
+                x_scales_dtype_code,
+                acc);
+
+            __syncwarp();
+            ptr0 += U4_PER_TILE;
+            ptr1 += U4_PER_TILE;
+            ptr2 += U4_PER_TILE;
+            ptr3 += U4_PER_TILE;
+        }
+    }
+
+    if (warp_active) {
+        const int64_t out_stride_m = static_cast<int64_t>(out_features);
+        const int64_t part_sk_off =
+            (split_k > 1) ? (static_cast<int64_t>(sk) * batch_m * out_stride_m) : 0;
+
+        if (r_lo < out_features) {
+            const float svh_lo = (split_k == 1 && svh_ptr != nullptr)
+                ? mate_v3::v3_to_f32_svh(svh_ptr, r_lo, svh_dtype_code)
+                : 1.0f;
+            #pragma unroll
+            for (int nt = 0; nt < N_TILES; ++nt) {
+                const int m0 = nt * IMMA_M8_TILE + 2 * tid_in_grp;
+                const int m1 = m0 + 1;
+                if (m0 < batch_m) {
+                    const int64_t idx =
+                        static_cast<int64_t>(m0) * out_stride_m + r_lo;
+                    if (split_k > 1) {
+                        partials[part_sk_off + idx] = acc[nt][0];
+                    } else {
+                        float v = acc[nt][0] * svh_lo;
+                        if (residual_ptr != nullptr) {
+                            v += mate_v3::v3_load_typed(
+                                residual_ptr, idx, res_dtype_code);
+                        }
+                        mate_v3::v3_store_typed(y_out, idx, v, out_dtype_code);
+                    }
+                }
+                if (m1 < batch_m) {
+                    const int64_t idx =
+                        static_cast<int64_t>(m1) * out_stride_m + r_lo;
+                    if (split_k > 1) {
+                        partials[part_sk_off + idx] = acc[nt][1];
+                    } else {
+                        float v = acc[nt][1] * svh_lo;
+                        if (residual_ptr != nullptr) {
+                            v += mate_v3::v3_load_typed(
+                                residual_ptr, idx, res_dtype_code);
+                        }
+                        mate_v3::v3_store_typed(y_out, idx, v, out_dtype_code);
+                    }
+                }
+            }
+        }
+
+        if (r_hi < out_features) {
+            const float svh_hi = (split_k == 1 && svh_ptr != nullptr)
+                ? mate_v3::v3_to_f32_svh(svh_ptr, r_hi, svh_dtype_code)
+                : 1.0f;
+            #pragma unroll
+            for (int nt = 0; nt < N_TILES; ++nt) {
+                const int m0 = nt * IMMA_M8_TILE + 2 * tid_in_grp;
+                const int m1 = m0 + 1;
+                if (m0 < batch_m) {
+                    const int64_t idx =
+                        static_cast<int64_t>(m0) * out_stride_m + r_hi;
+                    if (split_k > 1) {
+                        partials[part_sk_off + idx] = acc[nt][2];
+                    } else {
+                        float v = acc[nt][2] * svh_hi;
+                        if (residual_ptr != nullptr) {
+                            v += mate_v3::v3_load_typed(
+                                residual_ptr, idx, res_dtype_code);
+                        }
+                        mate_v3::v3_store_typed(y_out, idx, v, out_dtype_code);
+                    }
+                }
+                if (m1 < batch_m) {
+                    const int64_t idx =
+                        static_cast<int64_t>(m1) * out_stride_m + r_hi;
+                    if (split_k > 1) {
+                        partials[part_sk_off + idx] = acc[nt][3];
+                    } else {
+                        float v = acc[nt][3] * svh_hi;
+                        if (residual_ptr != nullptr) {
+                            v += mate_v3::v3_load_typed(
+                                residual_ptr, idx, res_dtype_code);
+                        }
+                        mate_v3::v3_store_typed(y_out, idx, v, out_dtype_code);
+                    }
+                }
+            }
+        }
+    }
+
+    mate_v3::v3_pdl_trigger_launch_completion();
+}
+
+template <
+    int SUBSPACE_DIM,
+    int BITS,
+    bool W_SCALES_FP16,
+    int L_DEPTH,
+    int N_TILES,
+    bool HAS_X_BIAS>
 static inline void imma_prefer_l1_carveout_once(cudaStream_t stream) {
     static bool configured = false;
     if (!configured) {
@@ -1238,7 +1846,8 @@ static inline void imma_prefer_l1_carveout_once(cudaStream_t stream) {
         if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
             cap == cudaStreamCaptureStatusNone) {
             cudaFuncSetAttribute(
-                trellis_ih4_imma_m8_kernel<SUBSPACE_DIM, BITS, W_SCALES_FP16, L_DEPTH, N_TILES>,
+                trellis_ih4_imma_m8_kernel<
+                    SUBSPACE_DIM, BITS, W_SCALES_FP16, L_DEPTH, N_TILES, HAS_X_BIAS>,
                 cudaFuncAttributePreferredSharedMemoryCarveout,
                 0);
             cudaGetLastError();
@@ -1264,12 +1873,83 @@ static inline void imma_pairlut_prefer_smem_once(cudaStream_t stream) {
     }
 }
 
+template <bool W_SCALES_FP16, int N_TILES, bool HAS_X_BIAS, int MIN_BLOCKS>
+static inline void imma_coal_prefer_smem_once(cudaStream_t stream) {
+    static bool configured = false;
+    if (!configured) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
+            cap == cudaStreamCaptureStatusNone) {
+            cudaFuncSetAttribute(
+                trellis_ih4_imma_b3_s64_coal_kernel<
+                    W_SCALES_FP16, N_TILES, HAS_X_BIAS, MIN_BLOCKS>,
+                cudaFuncAttributePreferredSharedMemoryCarveout,
+                50);
+            cudaGetLastError();
+            configured = true;
+        }
+    }
+}
+
 static inline bool imma_pairlut_enabled() {
-    static const bool enabled = []() {
-        const char* env = std::getenv("MATE_IMMA_PAIRLUT");
-        return env != nullptr && env[0] == '1' && env[1] == '\0';
-    }();
-    return enabled;
+    const char* env = std::getenv("MATE_IMMA_PAIRLUT");
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+}
+
+static inline bool imma_coal_enabled() {
+    const char* env = std::getenv("MATE_IMMA_COAL");
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+}
+
+template <int SUBSPACE_DIM, int BITS, bool W_SCALES_FP16, int L_DEPTH, int N_TILES>
+static inline void launch_imma_m8_kernel_xbias(
+    dim3 grid,
+    dim3 block,
+    bool use_pdl,
+    cudaStream_t stream,
+    const int8_t* x_rot_i8,
+    const void* x_scales,
+    const int32_t* x_bias_ptr,
+    const uint32_t* packed_u32,
+    const void* tile_scales,
+    const float* lut_f32,
+    const void* res_ptr,
+    const void* svh_ptr,
+    void* y_out,
+    float* partials,
+    int batch_m,
+    int out_features,
+    int padded_in,
+    int trellis_depth,
+    uint32_t ih4_mult,
+    int x_scales_dtype_code,
+    int res_dtype_code,
+    int svh_dtype_code,
+    int out_dtype_code,
+    int split_k) {
+    if (x_bias_ptr != nullptr) {
+        imma_prefer_l1_carveout_once<
+            SUBSPACE_DIM, BITS, W_SCALES_FP16, L_DEPTH, N_TILES, true>(stream);
+        mate_v3::v3_launch_pdl(
+            trellis_ih4_imma_m8_kernel<
+                SUBSPACE_DIM, BITS, W_SCALES_FP16, L_DEPTH, N_TILES, true>,
+            grid, block, 0, stream, use_pdl,
+            x_rot_i8, x_scales, x_bias_ptr, packed_u32, tile_scales, lut_f32,
+            res_ptr, svh_ptr, y_out, partials,
+            batch_m, out_features, padded_in, trellis_depth, ih4_mult,
+            x_scales_dtype_code, res_dtype_code, svh_dtype_code, out_dtype_code, split_k);
+    } else {
+        imma_prefer_l1_carveout_once<
+            SUBSPACE_DIM, BITS, W_SCALES_FP16, L_DEPTH, N_TILES, false>(stream);
+        mate_v3::v3_launch_pdl(
+            trellis_ih4_imma_m8_kernel<
+                SUBSPACE_DIM, BITS, W_SCALES_FP16, L_DEPTH, N_TILES, false>,
+            grid, block, 0, stream, use_pdl,
+            x_rot_i8, x_scales, x_bias_ptr, packed_u32, tile_scales, lut_f32,
+            res_ptr, svh_ptr, y_out, partials,
+            batch_m, out_features, padded_in, trellis_depth, ih4_mult,
+            x_scales_dtype_code, res_dtype_code, svh_dtype_code, out_dtype_code, split_k);
+    }
 }
 
 template <int SUBSPACE_DIM, bool W_SCALES_FP16, int N_TILES>
@@ -1279,6 +1959,7 @@ static inline void dispatch_imma_m8_bits_depth(
     cudaStream_t stream,
     const int8_t* x_rot_i8,
     const void* x_scales,
+    const int32_t* x_bias_ptr,
     const uint32_t* packed_u32,
     const void* tile_scales,
     const float* lut_f32,
@@ -1312,49 +1993,68 @@ static inline void dispatch_imma_m8_bits_depth(
                     out_dtype_code, split_k);
                 return;
             }
+            if (imma_coal_enabled()) {
+                constexpr int COAL_MIN_BLOCKS = (N_TILES == 1) ? 6 : 4;
+                if (x_bias_ptr != nullptr) {
+                    imma_coal_prefer_smem_once<
+                        W_SCALES_FP16, N_TILES, true, COAL_MIN_BLOCKS>(stream);
+                    mate_v3::v3_launch_pdl(
+                        trellis_ih4_imma_b3_s64_coal_kernel<
+                            W_SCALES_FP16, N_TILES, true, COAL_MIN_BLOCKS>,
+                        grid, block, 0, stream, use_pdl,
+                        x_rot_i8, x_scales, x_bias_ptr, packed_u32, tile_scales, lut_f32,
+                        res_ptr, svh_ptr, y_out, partials,
+                        batch_m, out_features, padded_in, ih4_mult,
+                        x_scales_dtype_code, res_dtype_code, svh_dtype_code,
+                        out_dtype_code, split_k);
+                } else {
+                    imma_coal_prefer_smem_once<
+                        W_SCALES_FP16, N_TILES, false, COAL_MIN_BLOCKS>(stream);
+                    mate_v3::v3_launch_pdl(
+                        trellis_ih4_imma_b3_s64_coal_kernel<
+                            W_SCALES_FP16, N_TILES, false, COAL_MIN_BLOCKS>,
+                        grid, block, 0, stream, use_pdl,
+                        x_rot_i8, x_scales, x_bias_ptr, packed_u32, tile_scales, lut_f32,
+                        res_ptr, svh_ptr, y_out, partials,
+                        batch_m, out_features, padded_in, ih4_mult,
+                        x_scales_dtype_code, res_dtype_code, svh_dtype_code,
+                        out_dtype_code, split_k);
+                }
+                return;
+            }
         }
-        imma_prefer_l1_carveout_once<SUBSPACE_DIM, 3, W_SCALES_FP16, 10, N_TILES>(stream);
-        mate_v3::v3_launch_pdl(
-            trellis_ih4_imma_m8_kernel<SUBSPACE_DIM, 3, W_SCALES_FP16, 10, N_TILES>,
-            grid, block, 0, stream, use_pdl,
-            x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+        launch_imma_m8_kernel_xbias<SUBSPACE_DIM, 3, W_SCALES_FP16, 10, N_TILES>(
+            grid, block, use_pdl, stream,
+            x_rot_i8, x_scales, x_bias_ptr, packed_u32, tile_scales, lut_f32,
             res_ptr, svh_ptr, y_out, partials,
             batch_m, out_features, padded_in, trellis_depth, ih4_mult,
             x_scales_dtype_code, res_dtype_code, svh_dtype_code, out_dtype_code, split_k);
     } else {
         if (trellis_depth == 10) {
-            imma_prefer_l1_carveout_once<SUBSPACE_DIM, 4, W_SCALES_FP16, 10, N_TILES>(stream);
-            mate_v3::v3_launch_pdl(
-                trellis_ih4_imma_m8_kernel<SUBSPACE_DIM, 4, W_SCALES_FP16, 10, N_TILES>,
-                grid, block, 0, stream, use_pdl,
-                x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+            launch_imma_m8_kernel_xbias<SUBSPACE_DIM, 4, W_SCALES_FP16, 10, N_TILES>(
+                grid, block, use_pdl, stream,
+                x_rot_i8, x_scales, x_bias_ptr, packed_u32, tile_scales, lut_f32,
                 res_ptr, svh_ptr, y_out, partials,
                 batch_m, out_features, padded_in, trellis_depth, ih4_mult,
                 x_scales_dtype_code, res_dtype_code, svh_dtype_code, out_dtype_code, split_k);
         } else if (trellis_depth == 9) {
-            imma_prefer_l1_carveout_once<SUBSPACE_DIM, 4, W_SCALES_FP16, 9, N_TILES>(stream);
-            mate_v3::v3_launch_pdl(
-                trellis_ih4_imma_m8_kernel<SUBSPACE_DIM, 4, W_SCALES_FP16, 9, N_TILES>,
-                grid, block, 0, stream, use_pdl,
-                x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+            launch_imma_m8_kernel_xbias<SUBSPACE_DIM, 4, W_SCALES_FP16, 9, N_TILES>(
+                grid, block, use_pdl, stream,
+                x_rot_i8, x_scales, x_bias_ptr, packed_u32, tile_scales, lut_f32,
                 res_ptr, svh_ptr, y_out, partials,
                 batch_m, out_features, padded_in, trellis_depth, ih4_mult,
                 x_scales_dtype_code, res_dtype_code, svh_dtype_code, out_dtype_code, split_k);
         } else if (trellis_depth == 8) {
-            imma_prefer_l1_carveout_once<SUBSPACE_DIM, 4, W_SCALES_FP16, 8, N_TILES>(stream);
-            mate_v3::v3_launch_pdl(
-                trellis_ih4_imma_m8_kernel<SUBSPACE_DIM, 4, W_SCALES_FP16, 8, N_TILES>,
-                grid, block, 0, stream, use_pdl,
-                x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+            launch_imma_m8_kernel_xbias<SUBSPACE_DIM, 4, W_SCALES_FP16, 8, N_TILES>(
+                grid, block, use_pdl, stream,
+                x_rot_i8, x_scales, x_bias_ptr, packed_u32, tile_scales, lut_f32,
                 res_ptr, svh_ptr, y_out, partials,
                 batch_m, out_features, padded_in, trellis_depth, ih4_mult,
                 x_scales_dtype_code, res_dtype_code, svh_dtype_code, out_dtype_code, split_k);
         } else {
-            imma_prefer_l1_carveout_once<SUBSPACE_DIM, 4, W_SCALES_FP16, 0, N_TILES>(stream);
-            mate_v3::v3_launch_pdl(
-                trellis_ih4_imma_m8_kernel<SUBSPACE_DIM, 4, W_SCALES_FP16, 0, N_TILES>,
-                grid, block, 0, stream, use_pdl,
-                x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+            launch_imma_m8_kernel_xbias<SUBSPACE_DIM, 4, W_SCALES_FP16, 0, N_TILES>(
+                grid, block, use_pdl, stream,
+                x_rot_i8, x_scales, x_bias_ptr, packed_u32, tile_scales, lut_f32,
                 res_ptr, svh_ptr, y_out, partials,
                 batch_m, out_features, padded_in, trellis_depth, ih4_mult,
                 x_scales_dtype_code, res_dtype_code, svh_dtype_code, out_dtype_code, split_k);
@@ -1369,6 +2069,7 @@ static inline void dispatch_imma_m8_ntiles(
     cudaStream_t stream,
     const int8_t* x_rot_i8,
     const void* x_scales,
+    const int32_t* x_bias_ptr,
     const uint32_t* packed_u32,
     const void* tile_scales,
     const float* lut_f32,
@@ -1390,14 +2091,14 @@ static inline void dispatch_imma_m8_ntiles(
     if (batch_m <= 8) {
         dispatch_imma_m8_bits_depth<SUBSPACE_DIM, W_SCALES_FP16, 1>(
             grid, use_pdl, stream,
-            x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+            x_rot_i8, x_scales, x_bias_ptr, packed_u32, tile_scales, lut_f32,
             res_ptr, svh_ptr, y_out, partials,
             batch_m, out_features, padded_in, bits, trellis_depth, ih4_mult,
             x_scales_dtype_code, res_dtype_code, svh_dtype_code, out_dtype_code, split_k);
     } else {
         dispatch_imma_m8_bits_depth<SUBSPACE_DIM, W_SCALES_FP16, 2>(
             grid, use_pdl, stream,
-            x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+            x_rot_i8, x_scales, x_bias_ptr, packed_u32, tile_scales, lut_f32,
             res_ptr, svh_ptr, y_out, partials,
             batch_m, out_features, padded_in, bits, trellis_depth, ih4_mult,
             x_scales_dtype_code, res_dtype_code, svh_dtype_code, out_dtype_code, split_k);
@@ -1419,7 +2120,8 @@ inline torch::Tensor mate_cuda_trellis_ih4_imma_m8(
     int64_t subspace_dim,
     c10::optional<torch::Tensor> residual = c10::nullopt,
     int64_t out_dtype_code = 0,
-    c10::optional<torch::Tensor> svh = c10::nullopt) {
+    c10::optional<torch::Tensor> svh = c10::nullopt,
+    c10::optional<torch::Tensor> x_bias = c10::nullopt) {
     TORCH_CHECK(x_rot_i8.is_cuda(), "x_rot_i8 must be a CUDA tensor");
     TORCH_CHECK(x_scales.is_cuda(), "x_scales must be a CUDA tensor");
     TORCH_CHECK(packed.is_cuda(), "packed must be a CUDA tensor");
@@ -1513,6 +2215,21 @@ inline torch::Tensor mate_cuda_trellis_ih4_imma_m8(
         svh_dtype_code = mate_v3::v3_scalar_type_to_code(svh_c.scalar_type());
     }
 
+    torch::Tensor xb_c;
+    const int32_t* x_bias_ptr = nullptr;
+    if (x_bias.has_value() && x_bias.value().defined() &&
+        x_bias.value().numel() > 0) {
+        const auto& xb_in = x_bias.value();
+        const int64_t n_blocks_64 = padded_in / 64;
+        TORCH_CHECK(xb_in.is_cuda(), "x_bias must be a CUDA tensor");
+        TORCH_CHECK(xb_in.scalar_type() == torch::kInt32,
+                    "x_bias must have int32 dtype");
+        TORCH_CHECK(xb_in.numel() >= batch_m * n_blocks_64,
+                    "x_bias buffer too small");
+        xb_c = xb_in.contiguous();
+        x_bias_ptr = xb_c.data_ptr<int32_t>();
+    }
+
     const cudaDeviceProp* dev_prop = at::cuda::getCurrentDeviceProperties();
     const int sm_count =
         (dev_prop->multiProcessorCount > 0) ? dev_prop->multiProcessorCount : 58;
@@ -1556,7 +2273,7 @@ inline torch::Tensor mate_cuda_trellis_ih4_imma_m8(
         if (w_scales_fp16) {
             dispatch_imma_m8_ntiles<128, true>(
                 grid, use_pdl, stream,
-                xi_c.data_ptr<int8_t>(), xs_c.data_ptr(),
+                xi_c.data_ptr<int8_t>(), xs_c.data_ptr(), x_bias_ptr,
                 pk_ptr, ts_c.data_ptr(),
                 lut_c.data_ptr<float>(), res_ptr, svh_ptr,
                 y_out.data_ptr(), partials_ptr,
@@ -1568,7 +2285,7 @@ inline torch::Tensor mate_cuda_trellis_ih4_imma_m8(
         } else {
             dispatch_imma_m8_ntiles<128, false>(
                 grid, use_pdl, stream,
-                xi_c.data_ptr<int8_t>(), xs_c.data_ptr(),
+                xi_c.data_ptr<int8_t>(), xs_c.data_ptr(), x_bias_ptr,
                 pk_ptr, ts_c.data_ptr(),
                 lut_c.data_ptr<float>(), res_ptr, svh_ptr,
                 y_out.data_ptr(), partials_ptr,
@@ -1582,7 +2299,7 @@ inline torch::Tensor mate_cuda_trellis_ih4_imma_m8(
         if (w_scales_fp16) {
             dispatch_imma_m8_ntiles<64, true>(
                 grid, use_pdl, stream,
-                xi_c.data_ptr<int8_t>(), xs_c.data_ptr(),
+                xi_c.data_ptr<int8_t>(), xs_c.data_ptr(), x_bias_ptr,
                 pk_ptr, ts_c.data_ptr(),
                 lut_c.data_ptr<float>(), res_ptr, svh_ptr,
                 y_out.data_ptr(), partials_ptr,
@@ -1594,7 +2311,7 @@ inline torch::Tensor mate_cuda_trellis_ih4_imma_m8(
         } else {
             dispatch_imma_m8_ntiles<64, false>(
                 grid, use_pdl, stream,
-                xi_c.data_ptr<int8_t>(), xs_c.data_ptr(),
+                xi_c.data_ptr<int8_t>(), xs_c.data_ptr(), x_bias_ptr,
                 pk_ptr, ts_c.data_ptr(),
                 lut_c.data_ptr<float>(), res_ptr, svh_ptr,
                 y_out.data_ptr(), partials_ptr,

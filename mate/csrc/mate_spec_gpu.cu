@@ -2515,7 +2515,7 @@ __device__ __forceinline__ void transpose_4x4_u32_quad(
 // Sub-kernel A3: M >= 2 Swap-AB mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 + dp4a fallback.
 // Reads x_q8_u32, x_scale, and x_sum8 directly via L1/L2 __ldg with zero inner barriers.
 template <int G, int N_TILES, int EPI_MODE>
-__global__ void __launch_bounds__(kInt4Threads) int4_gemm_imma_kernel(
+__global__ void __launch_bounds__(kInt4Threads, (EPI_MODE == 0) ? 4 : 2) int4_gemm_imma_kernel(
     const uint32_t* __restrict__ x_q8_u32,
     const float* __restrict__ x_scale,
     const int32_t* __restrict__ x_sum8,
@@ -2878,7 +2878,12 @@ __global__ void __launch_bounds__(256) int4_linear_splitk_reduce_kernel(
     if (idx >= total) return;
 
     float sum = 0.0f;
-    if (split_k == 4) {
+    if (split_k == 8) {
+        sum = (__ldg(partial_vals + idx) + __ldg(partial_vals + idx + total))
+            + (__ldg(partial_vals + idx + 2 * total) + __ldg(partial_vals + idx + 3 * total))
+            + (__ldg(partial_vals + idx + 4 * total) + __ldg(partial_vals + idx + 5 * total))
+            + (__ldg(partial_vals + idx + 6 * total) + __ldg(partial_vals + idx + 7 * total));
+    } else if (split_k == 4) {
         sum = __ldg(partial_vals + idx)
             + __ldg(partial_vals + idx + total)
             + __ldg(partial_vals + idx + 2 * total)
@@ -3067,6 +3072,21 @@ __global__ void __launch_bounds__(256) int4_topk16_stage2_kernel(
     }
 }
 
+template <int G, int N_TILES>
+static inline void int4_imma_prefer_l1_carveout_once(cudaStream_t stream) {
+    static bool configured = false;
+    if (!configured) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
+            cap == cudaStreamCaptureStatusNone) {
+            cudaFuncSetAttribute(
+                int4_gemm_imma_kernel<G, N_TILES, 0>,
+                cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+            configured = true;
+        }
+    }
+}
+
 template <int G>
 void launch_int4_gemm_for_group(
     const torch::Tensor& x,
@@ -3147,6 +3167,7 @@ void launch_int4_gemm_for_group(
         if (epilogue_mode == kInt4EpiLinear) {
             num_ctas = (N + 63) / 64;
             dim3 grid(static_cast<unsigned int>(num_ctas), 1u, static_cast<unsigned int>(split_k));
+            int4_imma_prefer_l1_carveout_once<G, 1>(stream);
             int4_gemm_imma_kernel<G, 1, 0><<<grid, kInt4Threads, 0, stream>>>(
                 x_q8_ptr, x_sc_ptr, x_sum8_ptr, qweight.data_ptr<uint8_t>(),
                 qscale.data_ptr(), qscale_code, bias_ptr, bias_code,
@@ -3174,6 +3195,7 @@ void launch_int4_gemm_for_group(
         if (epilogue_mode == kInt4EpiLinear) {
             num_ctas = (N + 63) / 64;
             dim3 grid(static_cast<unsigned int>(num_ctas), m_blocks, static_cast<unsigned int>(split_k));
+            int4_imma_prefer_l1_carveout_once<G, 2>(stream);
             int4_gemm_imma_kernel<G, 2, 0><<<grid, kInt4Threads, 0, stream>>>(
                 x_q8_ptr, x_sc_ptr, x_sum8_ptr, qweight.data_ptr<uint8_t>(),
                 qscale.data_ptr(), qscale_code, bias_ptr, bias_code,
@@ -4302,8 +4324,24 @@ void mate_cuda_int4_gemm(
     int64_t split_k = 1;
     if (epilogue_mode == kInt4EpiLinear) {
         const int64_t linear_ctas = (N + 63) / 64;
+        const int64_t m_blocks = (M + 15) / 16;
+        const int64_t total_ctas = linear_ctas * m_blocks;
         if (M >= 2 && M <= 16 && linear_ctas < 256 && num_groups >= 16) {
-            split_k = ((linear_ctas * 2) >= 256) ? 2 : 4;
+            if (linear_ctas < 128 && num_groups >= 32) {
+                split_k = 8;
+            } else if (linear_ctas < 128) {
+                split_k = 4;
+            } else {
+                split_k = 2;
+            }
+        } else if (M > 16 && M <= 32 && total_ctas < 256 && num_groups >= 16) {
+            if (total_ctas < 128 && num_groups >= 32) {
+                split_k = 8;
+            } else if (total_ctas < 128) {
+                split_k = 4;
+            } else {
+                split_k = 2;
+            }
         }
     }
 
@@ -5259,6 +5297,123 @@ void mate_cuda_r4kv_compact_batched(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+namespace {
+
+__global__ void __launch_bounds__(256, 4) gather_layer_taps_kernel(
+    const int64_t* __restrict__ tap_ptrs_i64,
+    const int32_t* __restrict__ path_idx_i32,
+    int32_t n_keep,
+    int32_t n_taps,
+    int64_t row_bytes,
+    int64_t out_row_bytes,
+    uint8_t* __restrict__ out_bytes) {
+    const int32_t k = static_cast<int32_t>(blockIdx.x);
+    const int32_t t = static_cast<int32_t>(blockIdx.y);
+    if (k >= n_keep || t >= n_taps) return;
+
+    const int32_t src_idx = __ldg(path_idx_i32 + k);
+    if (src_idx < 0) return;
+
+    const uint8_t* __restrict__ src_base =
+        reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(__ldg(tap_ptrs_i64 + t)));
+    const uint8_t* __restrict__ src_row = src_base + static_cast<int64_t>(src_idx) * row_bytes;
+    uint8_t* __restrict__ dst_row =
+        out_bytes + static_cast<int64_t>(k) * out_row_bytes + static_cast<int64_t>(t) * row_bytes;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const uintptr_t src_addr = reinterpret_cast<uintptr_t>(src_row);
+    const uintptr_t dst_addr = reinterpret_cast<uintptr_t>(dst_row);
+
+    if (((src_addr | dst_addr) & 15u) == 0u) {
+        const int64_t n_vec = row_bytes >> 4;
+        const uint4* __restrict__ s4 = reinterpret_cast<const uint4*>(src_row);
+        uint4* __restrict__ d4 = reinterpret_cast<uint4*>(dst_row);
+        for (int64_t i = tid; i < n_vec; i += 256) {
+            d4[i] = __ldg(s4 + i);
+        }
+        const int64_t tail_off = n_vec << 4;
+        for (int64_t b = tail_off + tid; b < row_bytes; b += 256) {
+            dst_row[b] = src_row[b];
+        }
+    } else if (((src_addr | dst_addr) & 3u) == 0u) {
+        const int64_t n_u32 = row_bytes >> 2;
+        const uint32_t* __restrict__ s1 = reinterpret_cast<const uint32_t*>(src_row);
+        uint32_t* __restrict__ d1 = reinterpret_cast<uint32_t*>(dst_row);
+        for (int64_t i = tid; i < n_u32; i += 256) {
+            d1[i] = __ldg(s1 + i);
+        }
+        const int64_t tail_off = n_u32 << 2;
+        for (int64_t b = tail_off + tid; b < row_bytes; b += 256) {
+            dst_row[b] = src_row[b];
+        }
+    } else {
+        for (int64_t b = tid; b < row_bytes; b += 256) {
+            dst_row[b] = src_row[b];
+        }
+    }
+}
+
+}  // namespace
+
+void mate_cuda_gather_layer_taps(
+    torch::Tensor tap_ptrs_i64,
+    torch::Tensor path_idx_i32,
+    int64_t n_keep,
+    int64_t n_taps,
+    int64_t hidden_dim,
+    torch::Tensor out_ctx_buf) {
+    TORCH_CHECK(tap_ptrs_i64.is_cuda() && path_idx_i32.is_cuda() && out_ctx_buf.is_cuda(),
+                "mate_cuda_gather_layer_taps inputs must be CUDA tensors");
+    TORCH_CHECK(tap_ptrs_i64.is_contiguous() && path_idx_i32.is_contiguous() &&
+                    out_ctx_buf.is_contiguous(),
+                "mate_cuda_gather_layer_taps inputs must be contiguous");
+    TORCH_CHECK(tap_ptrs_i64.scalar_type() == torch::kInt64,
+                "mate_cuda_gather_layer_taps tap_ptrs_i64 must be int64");
+    TORCH_CHECK(path_idx_i32.scalar_type() == torch::kInt32,
+                "mate_cuda_gather_layer_taps path_idx_i32 must be int32");
+    TORCH_CHECK(out_ctx_buf.scalar_type() == torch::kBFloat16 ||
+                    out_ctx_buf.scalar_type() == torch::kFloat16 ||
+                    out_ctx_buf.scalar_type() == torch::kFloat32,
+                "mate_cuda_gather_layer_taps out_ctx_buf must be bfloat16, float16, or float32");
+    TORCH_CHECK(n_keep >= 0 && n_taps >= 0 && hidden_dim >= 0,
+                "mate_cuda_gather_layer_taps requires non-negative sizes");
+    if (n_keep == 0 || n_taps == 0 || hidden_dim == 0) {
+        return;
+    }
+
+    TORCH_CHECK(tap_ptrs_i64.numel() >= n_taps,
+                "mate_cuda_gather_layer_taps tap_ptrs_i64 too small");
+    TORCH_CHECK(path_idx_i32.numel() >= n_keep,
+                "mate_cuda_gather_layer_taps path_idx_i32 too small");
+    TORCH_CHECK(out_ctx_buf.dim() == 2 || (out_ctx_buf.dim() == 3 && out_ctx_buf.size(0) == 1),
+                "mate_cuda_gather_layer_taps out_ctx_buf must be [cap, D] or [1, cap, D]");
+
+    const int64_t cap_k = (out_ctx_buf.dim() == 3) ? out_ctx_buf.size(1) : out_ctx_buf.size(0);
+    const int64_t out_dim = (out_ctx_buf.dim() == 3) ? out_ctx_buf.size(2) : out_ctx_buf.size(1);
+    const int64_t out_k_stride =
+        (out_ctx_buf.dim() == 3) ? out_ctx_buf.stride(1) : out_ctx_buf.stride(0);
+    TORCH_CHECK(cap_k >= n_keep && out_dim >= n_taps * hidden_dim,
+                "mate_cuda_gather_layer_taps out_ctx_buf too small for n_keep x (n_taps * hidden_dim)");
+
+    const int64_t elem_bytes = (out_ctx_buf.scalar_type() == torch::kFloat32) ? 4 : 2;
+    const int64_t row_bytes = hidden_dim * elem_bytes;
+    const int64_t out_row_bytes = out_k_stride * elem_bytes;
+
+    c10::cuda::CUDAGuard device_guard(out_ctx_buf.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    dim3 grid(static_cast<unsigned int>(n_keep), static_cast<unsigned int>(n_taps));
+    gather_layer_taps_kernel<<<grid, 256, 0, stream>>>(
+        tap_ptrs_i64.data_ptr<int64_t>(),
+        path_idx_i32.data_ptr<int32_t>(),
+        static_cast<int32_t>(n_keep),
+        static_cast<int32_t>(n_taps),
+        row_bytes,
+        out_row_bytes,
+        reinterpret_cast<uint8_t*>(out_ctx_buf.data_ptr()));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 void register_spec_gpu_ops(pybind11::module_& m) {
     m.def(
         "mate_cuda_spec_verify_greedy",
@@ -5469,6 +5624,16 @@ void register_spec_gpu_ops(pybind11::module_& m) {
         pybind11::arg("kp_elem_bytes"),
         pybind11::arg("ks_elem_bytes"),
         pybind11::arg("vp_stride_elem") = -1);
+    m.def(
+        "mate_cuda_gather_layer_taps",
+        &mate_cuda_gather_layer_taps,
+        "Single-launch zero-allocation gather and concat of target layer taps into out_ctx_buf",
+        pybind11::arg("tap_ptrs_i64"),
+        pybind11::arg("path_idx_i32"),
+        pybind11::arg("n_keep"),
+        pybind11::arg("n_taps"),
+        pybind11::arg("hidden_dim"),
+        pybind11::arg("out_ctx_buf"));
     pybind11::class_<MateCppSuffixTrie>(m, "MateCppSuffixTrie")
         .def(pybind11::init<>())
         .def("reset", &MateCppSuffixTrie::reset)

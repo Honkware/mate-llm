@@ -637,3 +637,80 @@ def test_mate_gdn_cuda_source_invariants() -> None:
     ):
         assert sym in cuh_src, f"{sym} missing from mate_gdn.cuh"
         assert f'"{sym}"' in cu_src, f"{sym} not registered in mate_gdn::register_gdn_ops"
+    assert "roundf(" not in cu_src, "mate_gdn.cu must not use roundf("
+    assert "roundf(" not in cuh_src, "mate_gdn.cuh must not use roundf("
+
+
+def test_round8_gdn_verify_and_commit_occupancy_invariants() -> None:
+    """Verify MAX_M=8/16/32 templated TreeWY verify SMEM sizing and batched commit 2-CTA occupancy."""
+    cu_path = Path(__file__).resolve().parent.parent / "mate" / "csrc" / "mate_gdn.cu"
+    cu_src = cu_path.read_text(encoding="utf-8")
+
+    # 1. Verify templated MAX_M=8/16/32 verify kernel signature, SMEM sizing, and strides.
+    verify_start = cu_src.index("gdn_treewy_verify_128_kernel(")
+    verify_end = cu_src.index("gdn_treewy_verify_general_kernel(")
+    verify_header = cu_src[verify_start - 220 : verify_start + 64]
+    verify_block = cu_src[verify_start - 220 : verify_end]
+
+    assert "int MAX_M = 32" in verify_header
+    assert "int MIN_BLOCKS = 1" in verify_header
+    assert "__launch_bounds__(512, MIN_BLOCKS)" in verify_header
+
+    for snippet in (
+        "float sh_A[MAX_M * 128]",
+        "float sh_B[MAX_M * 128]",
+        "BUF_ROWS = (MAX_M <= 16) ? 16 : 4",
+        "float sh_buf[BUF_ROWS * 128]",
+        "float sh_M[MAX_M * MAX_M]",
+        "float sh_QK[MAX_M * MAX_M]",
+        "sh_M[i * MAX_M + j]",
+        "sh_QK[i * MAX_M + j]",
+        "if constexpr (MAX_M <= 16)",
+        "if constexpr (!IS_H2_FP8 && MAX_M <= 16)",
+        "cudaFuncAttributePreferredSharedMemoryCarveout",
+        "gdn_launch_treewy_verify_128_impl<STATE_MODE, EMIT_FWHT_I8, 8>",
+        "gdn_launch_treewy_verify_128_impl<STATE_MODE, EMIT_FWHT_I8, 16>",
+        "gdn_launch_treewy_verify_128_impl<STATE_MODE, EMIT_FWHT_I8, 32>",
+    ):
+        assert snippet in verify_block, f"missing expected MAX_M verify snippet: {snippet}"
+
+    assert "sh_M[i * 32 + j]" not in verify_block, "stale 32-stride sh_M indexing in verify kernel"
+    assert "sh_QK[i * 32 + j]" not in verify_block, "stale 32-stride sh_QK indexing in verify kernel"
+    assert "sh_B + (16 + rg * 4) * 128" not in verify_block, "stale sh_B scratch offset in Step 4a"
+    assert "sh_A + (16 + rg * 4) * 128" not in verify_block, "stale sh_A scratch offset in Step 4b"
+
+    # Both host launchers must dispatch through gdn_launch_treewy_verify_128.
+    fwht_fn_start = cu_src.index("std::vector<torch::Tensor> mate_cuda_gdn_tree_verify_fwht_i8(")
+    fwht_fn_end = cu_src.index("torch::Tensor mate_cuda_gdn_decode_step_h2fp8(")
+    fwht_fn_body = cu_src[fwht_fn_start:fwht_fn_end]
+    assert "gdn_launch_treewy_verify_128<GDN_STATE_H2_FP8, true>" in fwht_fn_body
+    assert "gdn_launch_treewy_verify_128<GDN_STATE_BF16_SR, true>" in fwht_fn_body
+    assert "gdn_launch_treewy_verify_128<GDN_STATE_FP32, true>" in fwht_fn_body
+
+    treewy_fn_start = cu_src.index("torch::Tensor mate_cuda_gdn_treewy_verify(")
+    treewy_fn_end = cu_src.index("static void mate_cuda_gdn_treewy_commit_impl(")
+    treewy_fn_body = cu_src[treewy_fn_start:treewy_fn_end]
+    assert "gdn_launch_treewy_verify_128<GDN_STATE_H2_FP8, false>" in treewy_fn_body
+    assert "gdn_launch_treewy_verify_128<GDN_STATE_BF16_SR, false>" in treewy_fn_body
+    assert "gdn_launch_treewy_verify_128<GDN_STATE_FP32, false>" in treewy_fn_body
+
+    # 2. Verify batched commit kernel spill-free launch bounds and parallel warp pre-norm for alen <= 16.
+    commit_start = cu_src.index("gdn_treewy_commit_batched_128_kernel(")
+    commit_end = cu_src.index("gdn_conv_commit_batched_kernel(")
+    commit_header = cu_src[commit_start - 140 : commit_start + 64]
+    commit_block = cu_src[commit_start - 140 : commit_end]
+
+    assert "__launch_bounds__(512, 1)" in commit_header
+    for snippet in (
+        "float sh_k_all[16 * 128]",
+        "float sh_v_all[16 * 128]",
+        "float sh_decay_arr[16]",
+        "float sh_beta_arr[16]",
+        "if (alen <= 16)",
+        "if (warp_id < alen)",
+        "sh_decay_arr[warp_id]",
+        "sh_beta_arr[warp_id]",
+        "gdn_commit_batched_128_configure_carveout_once",
+    ):
+        assert snippet in commit_block, f"missing expected batched commit snippet: {snippet}"
+

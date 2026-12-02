@@ -1937,6 +1937,123 @@ def two_level_bf16_rescore(
     return out_argmax
 
 
+def has_gather_layer_taps_op() -> bool:
+    """Return True if the compiled CUDA extension exports mate_cuda_gather_layer_taps."""
+    if not is_available():
+        return False
+    try:
+        ext = get_cuda_ext()
+    except (RuntimeError, OSError, ImportError, AttributeError, ValueError):
+        return False
+    return hasattr(ext, "mate_cuda_gather_layer_taps")
+
+
+def gather_layer_taps(
+    layer_taps: Sequence[torch.Tensor],
+    path_idx: torch.Tensor,
+    n_keep: int,
+    out_ctx_buf: torch.Tensor,
+    *,
+    tap_ptrs_i64: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Single-launch gather + concat of target layer taps into out_ctx_buf[0, :n_keep, :].
+
+    Reads ``layer_taps[t][0, path_idx[k], :]`` and writes directly into
+    ``out_ctx_buf[0, k, t * H : (t + 1) * H]`` (or 2D ``out_ctx_buf[k, ...]``).
+    Dispatches to ``mate_cuda_gather_layer_taps`` on CUDA when inputs are uniform
+    contiguous bfloat16/float16/float32 tensors; otherwise runs an exact PyTorch fallback.
+    """
+    k_cnt = int(n_keep)
+    n_taps = len(layer_taps)
+    if k_cnt < 0:
+        raise ValueError(f"n_keep must be >= 0, got {k_cnt}")
+    if k_cnt == 0 or n_taps == 0:
+        return out_ctx_buf
+    if path_idx.numel() < k_cnt:
+        raise ValueError(f"path_idx has {path_idx.numel()} elements, need >= {k_cnt}")
+    if out_ctx_buf.ndim not in (2, 3) or (out_ctx_buf.ndim == 3 and int(out_ctx_buf.shape[0]) != 1):
+        raise ValueError(
+            f"out_ctx_buf must be [cap, D] or [1, cap, D], got shape {tuple(out_ctx_buf.shape)}"
+        )
+
+    t0 = layer_taps[0]
+    if t0.ndim not in (2, 3):
+        raise ValueError(f"layer_taps[0] must be 2D or 3D, got shape {tuple(t0.shape)}")
+    hidden_dim = int(t0.shape[-1])
+    cap_k = int(out_ctx_buf.shape[1]) if out_ctx_buf.ndim == 3 else int(out_ctx_buf.shape[0])
+    out_dim = int(out_ctx_buf.shape[-1])
+    if cap_k < k_cnt or out_dim < n_taps * hidden_dim:
+        raise ValueError(
+            f"out_ctx_buf shape {tuple(out_ctx_buf.shape)} too small for "
+            f"n_keep={k_cnt}, n_taps={n_taps}, hidden_dim={hidden_dim}"
+        )
+
+    if (
+        out_ctx_buf.is_cuda
+        and out_ctx_buf.is_contiguous()
+        and out_ctx_buf.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and path_idx.is_cuda
+        and path_idx.is_contiguous()
+        and path_idx.dtype == torch.int32
+        and _use_direct_ext()
+        and has_gather_layer_taps_op()
+    ):
+        dev = out_ctx_buf.device
+        dtype = out_ctx_buf.dtype
+        uniform = True
+        for tap in layer_taps:
+            if (
+                not tap.is_cuda
+                or tap.device != dev
+                or tap.dtype != dtype
+                or not tap.is_contiguous()
+                or tap.ndim != 3
+                or int(tap.shape[0]) != 1
+                or int(tap.shape[2]) != hidden_dim
+            ):
+                uniform = False
+                break
+        if uniform:
+            if (
+                tap_ptrs_i64 is None
+                or not tap_ptrs_i64.is_cuda
+                or tap_ptrs_i64.device != dev
+                or tap_ptrs_i64.dtype != torch.int64
+                or not tap_ptrs_i64.is_contiguous()
+                or tap_ptrs_i64.numel() < n_taps
+            ):
+                tap_ptrs_i64 = torch.tensor(
+                    [int(t.data_ptr()) for t in layer_taps],
+                    dtype=torch.int64,
+                    device=dev,
+                )
+            ext = get_cuda_ext()
+            ext.mate_cuda_gather_layer_taps(
+                tap_ptrs_i64,
+                path_idx,
+                k_cnt,
+                n_taps,
+                hidden_dim,
+                out_ctx_buf,
+            )
+            return out_ctx_buf
+
+    idx_l = path_idx.reshape(-1)[:k_cnt].to(dtype=torch.long)
+    out_view = out_ctx_buf[0] if out_ctx_buf.ndim == 3 else out_ctx_buf
+    for t_i, tap in enumerate(layer_taps):
+        t3 = tap.unsqueeze(0) if tap.ndim == 2 else tap
+        if t3.ndim != 3 or int(t3.shape[0]) != 1 or int(t3.shape[2]) != hidden_dim:
+            raise ValueError(
+                f"layer_taps[{t_i}] shape {tuple(tap.shape)} incompatible with hidden_dim={hidden_dim}"
+            )
+        idx_dev = idx_l if idx_l.device == t3.device else idx_l.to(device=t3.device)
+        sel = t3[0].index_select(0, idx_dev)
+        if sel.device != out_ctx_buf.device or sel.dtype != out_ctx_buf.dtype:
+            sel = sel.to(device=out_ctx_buf.device, dtype=out_ctx_buf.dtype)
+        out_view[:k_cnt, t_i * hidden_dim : (t_i + 1) * hidden_dim].copy_(sel)
+    return out_ctx_buf
+
+
 __all__ = [
     "DFLASH_ATTN_SPLITS",
     "INT4_EPI_ARGMAX",
@@ -1964,10 +2081,12 @@ __all__ = [
     "dflash2_selector_tree",
     "dflash_gqa_attn",
     "dflash_rope_kv_append",
+    "gather_layer_taps",
     "gpu_sample_top_p_min_p",
     "has_cpp_suffix_trie",
     "has_dflash2_tree_ops",
     "has_dflash_int4_ops",
+    "has_gather_layer_taps_op",
     "has_ostinato_spec_ops",
     "has_polygraph_ops",
     "has_spec_gpu_ops",

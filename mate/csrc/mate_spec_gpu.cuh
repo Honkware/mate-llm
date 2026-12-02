@@ -247,6 +247,18 @@ void mate_cuda_r4kv_compact_batched(
     int64_t ks_elem_bytes,
     int64_t vp_stride_elem = -1);
 
+// Single-launch zero-allocation gather + concat of target layer taps into out_ctx_buf.
+// Reads src = tap_ptrs_i64[t][0, path_idx_i32[k], :] and writes
+// out_ctx_buf[0, k, t * hidden_dim : (t + 1) * hidden_dim].
+// Supports bfloat16, float16, and float32.
+void mate_cuda_gather_layer_taps(
+    torch::Tensor tap_ptrs_i64,
+    torch::Tensor path_idx_i32,
+    int64_t n_keep,
+    int64_t n_taps,
+    int64_t hidden_dim,
+    torch::Tensor out_ctx_buf);
+
 void register_spec_gpu_ops(pybind11::module_& m);
 
 }  // namespace mate_spec_gpu
