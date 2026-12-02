@@ -12224,6 +12224,33 @@ class HybridFastDecodeRunner:
             if is_cuda_dev and (gen_path_dev is None or gen_path_dev.device != self.device):
                 gen_path_dev = torch.empty((16,), dtype=torch.long, device=self.device)
                 self._gen_path_dev_ids = gen_path_dev
+            gen_path_i32_host = getattr(self, "_gen_path_i32_host_ids", None)
+            if gen_path_i32_host is None:
+                gen_path_i32_host = torch.empty((16,), dtype=torch.int32, pin_memory=is_cuda_dev)
+                self._gen_path_i32_host_ids = gen_path_i32_host
+            gen_path_i32_dev = getattr(self, "_gen_path_i32_dev_ids", None)
+            if is_cuda_dev and (gen_path_i32_dev is None or gen_path_i32_dev.device != self.device):
+                gen_path_i32_dev = torch.empty((16,), dtype=torch.int32, device=self.device)
+                self._gen_path_i32_dev_ids = gen_path_i32_dev
+            gen_path_i32_arange = getattr(self, "_gen_path_i32_arange", None)
+            if is_cuda_dev and (gen_path_i32_arange is None or gen_path_i32_arange.device != self.device):
+                gen_path_i32_arange = torch.arange(16, dtype=torch.int32, device=self.device)
+                self._gen_path_i32_arange = gen_path_i32_arange
+
+            direct_dflash_drafter: Any = None
+            if (
+                is_routed_spec
+                and is_cuda_dev
+                and getattr(active_spec, "ar_drafter", None) is None
+            ):
+                _blk_cand = getattr(active_spec, "block_drafter", None)
+                if _blk_cand is not None and callable(
+                    getattr(_blk_cand, "observe_direct_from_taps", None)
+                ):
+                    from .cuda_ext._ops_spec import has_gather_layer_taps_op
+
+                    if has_gather_layer_taps_op():
+                        direct_dflash_drafter = _blk_cand
 
             def _stage_verify_ids_2d(seq_ids: Sequence[int]) -> torch.Tensor:
                 n_ids = len(seq_ids)
@@ -12249,6 +12276,22 @@ class HybridFastDecodeRunner:
                 if is_cuda_dev:
                     assert gen_path_dev is not None
                     d_slice = gen_path_dev[:n_ids]
+                    d_slice.copy_(h_slice, non_blocking=True)
+                    return d_slice
+                return h_slice
+
+            def _stage_path_idx_i32_1d(seq_ids: Sequence[int], is_contig: bool) -> torch.Tensor:
+                n_ids = len(seq_ids)
+                if is_contig and n_ids <= 16 and gen_path_i32_arange is not None:
+                    return gen_path_i32_arange[:n_ids]
+                if n_ids > 16:
+                    return torch.tensor(list(seq_ids), dtype=torch.int32, device=self.device)
+                for idx_j, val_j in enumerate(seq_ids):
+                    gen_path_i32_host[idx_j] = int(val_j)
+                h_slice = gen_path_i32_host[:n_ids]
+                if is_cuda_dev:
+                    assert gen_path_i32_dev is not None
+                    d_slice = gen_path_i32_dev[:n_ids]
                     d_slice.copy_(h_slice, non_blocking=True)
                     return d_slice
                 return h_slice
@@ -12448,7 +12491,9 @@ class HybridFastDecodeRunner:
                             n_keep = len(acc_idx)
                             last_h = _select_hidden_tap()
                             layer_taps = getattr(self, "_last_layer_taps", None)
-                            is_contig_prefix = acc_idx == list(range(n_keep))
+                            is_contig_prefix = (
+                                n_keep > 0 and all(acc_idx[i] == i for i in range(n_keep))
+                            )
                             if n_keep > 0:
                                 last_idx = acc_idx[-1]
                                 if last_h is not None:
@@ -12459,7 +12504,21 @@ class HybridFastDecodeRunner:
                                     )
                                 else:
                                     kept_h = None
-                                if layer_taps is not None:
+                                used_direct_taps = False
+                                if (
+                                    direct_dflash_drafter is not None
+                                    and layer_taps is not None
+                                    and n_keep <= int(getattr(direct_dflash_drafter, "block_size", 0))
+                                ):
+                                    path_i32 = _stage_path_idx_i32_1d(acc_idx, is_contig_prefix)
+                                    used_direct_taps = bool(
+                                        direct_dflash_drafter.observe_direct_from_taps(
+                                            layer_taps, path_i32, n_keep
+                                        )
+                                    )
+                                if used_direct_taps:
+                                    kept_taps = None
+                                elif layer_taps is not None:
                                     if is_contig_prefix:
                                         kept_taps = tuple(t[:, :n_keep, :] for t in layer_taps)
                                     else:
@@ -12541,18 +12600,35 @@ class HybridFastDecodeRunner:
                         n_keep = len(acc_idx)
                         last_h = _select_hidden_tap()
                         layer_taps = getattr(self, "_last_layer_taps", None)
+                        is_contig_prefix = (
+                            n_keep > 0 and all(acc_idx[i] == i for i in range(n_keep))
+                        )
                         if n_keep > 0:
                             last_idx = acc_idx[-1]
                             if last_h is not None:
                                 kept_h = (
                                     last_h[:, :n_keep, :]
-                                    if acc_idx == list(range(n_keep))
+                                    if is_contig_prefix
                                     else last_h[:, last_idx : last_idx + 1, :]
                                 )
                             else:
                                 kept_h = None
-                            if layer_taps is not None:
-                                if acc_idx == list(range(n_keep)):
+                            used_direct_taps = False
+                            if (
+                                direct_dflash_drafter is not None
+                                and layer_taps is not None
+                                and n_keep <= int(getattr(direct_dflash_drafter, "block_size", 0))
+                            ):
+                                path_i32 = _stage_path_idx_i32_1d(acc_idx, is_contig_prefix)
+                                used_direct_taps = bool(
+                                    direct_dflash_drafter.observe_direct_from_taps(
+                                        layer_taps, path_i32, n_keep
+                                    )
+                                )
+                            if used_direct_taps:
+                                kept_taps = None
+                            elif layer_taps is not None:
+                                if is_contig_prefix:
                                     kept_taps = tuple(t[:, :n_keep, :] for t in layer_taps)
                                 else:
                                     path_t = _stage_path_idx_1d(acc_idx)

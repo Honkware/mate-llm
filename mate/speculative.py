@@ -944,10 +944,11 @@ class Int4ScratchWorkspace:
         max_groups = max(1, init_k_pad // 32)
         max_ctas = max(1, (init_vocab + 63) // 64)
         max_topk_elems = max(init_m * max_ctas, init_m * ((init_vocab + 255) // 256) * 16)
+        max_splitk_elems = 8 * min(max(1, init_m), 16) * min(max(1, init_vocab), 8192)
         self.x_q8_u32 = torch.empty((init_m * (init_k_pad // 4),), dtype=torch.int32, device=device)
         self.x_scale = torch.empty((init_m * max_groups,), dtype=torch.float32, device=device)
         self.x_sum8 = torch.empty((init_m * max_groups,), dtype=torch.int32, device=device)
-        self.cta_vals = torch.empty((max_topk_elems,), dtype=torch.float32, device=device)
+        self.cta_vals = torch.empty((max(max_topk_elems, max_splitk_elems),), dtype=torch.float32, device=device)
         self.cta_idx = torch.empty((max_topk_elems,), dtype=torch.int32, device=device)
         self.argmax_out = torch.empty((32,), dtype=torch.int64, device=device)
         self.topk_vals_out = torch.empty((32, 16), dtype=torch.float32, device=device)
@@ -981,15 +982,19 @@ class Int4ScratchWorkspace:
             else torch.empty((req_grp,), dtype=torch.int32, device=self.device)
         )
         if epilogue_mode == 0:
-            if 2 <= m <= 16 and out_features < 16384:
-                split_k = 2 if out_features > 8192 else 4
-                req_lin = max(1, split_k * m * out_features)
-                c_vals_lin = (
-                    self.cta_vals
-                    if (capturing or self.cta_vals.numel() >= req_lin)
-                    else torch.empty((req_lin,), dtype=torch.float32, device=self.device)
-                )
-                return x_q8, x_sc, x_s8, c_vals_lin, None
+            if 2 <= m <= 32 and out_features < 16384:
+                linear_ctas = (out_features + 63) // 64
+                m_blocks = (m + 15) // 16
+                total_ctas = linear_ctas * m_blocks
+                if total_ctas < 256:
+                    split_k = 8 if total_ctas < 128 else 2
+                    req_lin = max(1, split_k * m * out_features)
+                    c_vals_lin = (
+                        self.cta_vals
+                        if (capturing or self.cta_vals.numel() >= req_lin)
+                        else torch.empty((req_lin,), dtype=torch.float32, device=self.device)
+                    )
+                    return x_q8, x_sc, x_s8, c_vals_lin, None
             return x_q8, x_sc, x_s8, None, None
         req_ctas = ((out_features + 63) // 64) if epilogue_mode == 1 else ((out_features + 255) // 256)
         req_cta_elems = max(1, m * req_ctas * (16 if epilogue_mode == 2 else 1))
@@ -1019,7 +1024,13 @@ class Int4ScratchWorkspace:
         if self.x_sum8.numel() < req_grp:
             self._retired.append(self.x_sum8)
             self.x_sum8 = torch.empty((req_grp,), dtype=torch.int32, device=self.device)
-        if epilogue_mode != 0:
+        if epilogue_mode == 0:
+            if m >= 2:
+                req_lin_elems = max(1, 8 * m * out_features)
+                if self.cta_vals.numel() < req_lin_elems:
+                    self._retired.append(self.cta_vals)
+                    self.cta_vals = torch.empty((req_lin_elems,), dtype=torch.float32, device=self.device)
+        else:
             req_ctas = ((out_features + 63) // 64) if epilogue_mode == 1 else ((out_features + 255) // 256)
             req_cta_elems = max(1, m * req_ctas * (16 if epilogue_mode == 2 else 1))
             if self.cta_vals.numel() < req_cta_elems:

@@ -393,22 +393,28 @@ class FusedTrellisProjection(nn.Module):
         x_i8: torch.Tensor,
         x_scales: torch.Tensor,
         out_dtype: torch.dtype,
+        x_bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Run fused M=1 DP4A INT8 projection on pre-quantized rotated activations."""
+        """Run fused INT8 projection on pre-quantized rotated activations."""
         if not self.has_contiguous_packed:
             raise RuntimeError("forward_packed_from_rotated_i8 requires shared_signs and contiguous_splits")
         assert self.fused_linear is not None
-        return self.fused_linear.forward_from_rotated_i8(x_i8, x_scales, out_dtype=out_dtype)
+        return self.fused_linear.forward_from_rotated_i8(
+            x_i8, x_scales, out_dtype=out_dtype, x_bias=x_bias
+        )
 
     def forward_from_rotated_i8(
         self,
         x_i8: torch.Tensor,
         x_scales: torch.Tensor,
         out_dtype: torch.dtype,
+        x_bias: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, ...]:
-        """Run fused M=1 DP4A INT8 projection and split outputs."""
+        """Run fused INT8 projection and split outputs."""
         assert self.shared_signs and self.fused_linear is not None
-        y = self.fused_linear.forward_from_rotated_i8(x_i8, x_scales, out_dtype=out_dtype)
+        y = self.fused_linear.forward_from_rotated_i8(
+            x_i8, x_scales, out_dtype=out_dtype, x_bias=x_bias
+        )
         return self._split_output(y)
 
     def forward_from_rotated(

@@ -26,6 +26,7 @@ from .cuda_ext._ops_spec import (
     dflash2_grouped_dynamic_conv,
     dflash_gqa_attn,
     dflash_rope_kv_append,
+    gather_layer_taps,
 )
 from .fast_decode import FastDecodeRunner
 from .hf import quantize_model
@@ -800,17 +801,19 @@ class Qwen3DFlashAttention(nn.Module):
         self.num_heads = int(config.num_attention_heads)
         self.num_kv_heads = int(config.num_key_value_heads)
         self.head_dim = int(config.head_dim)
+        self._kv_out_dim = self.num_kv_heads * self.head_dim
         self.scaling = 1.0 / math.sqrt(float(self.head_dim))
-        self.q_proj = nn.Linear(
+        self.q_proj: nn.Module = nn.Linear(
             config.hidden_size, self.num_heads * self.head_dim, bias=config.attention_bias
         )
-        self.k_proj = nn.Linear(
-            config.hidden_size, self.num_kv_heads * self.head_dim, bias=config.attention_bias
+        self.k_proj: nn.Module = nn.Linear(
+            config.hidden_size, self._kv_out_dim, bias=config.attention_bias
         )
-        self.v_proj = nn.Linear(
-            config.hidden_size, self.num_kv_heads * self.head_dim, bias=config.attention_bias
+        self.v_proj: nn.Module = nn.Linear(
+            config.hidden_size, self._kv_out_dim, bias=config.attention_bias
         )
-        self.o_proj = nn.Linear(
+        self.kv_proj_q4: Int4MtpLinear | None = None
+        self.o_proj: nn.Module = nn.Linear(
             self.num_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
         )
         self.sliding_window: int | None = (
@@ -846,7 +849,14 @@ class Qwen3DFlashAttention(nn.Module):
             q = self.q_norm(q)
         q = q.transpose(1, 2)
 
-        if target_ctx is not None and ctx_len > 0:
+        if self.kv_proj_q4 is not None:
+            kv_in = (
+                torch.cat((target_ctx, h_norm), dim=1)
+                if (target_ctx is not None and ctx_len > 0)
+                else h_norm
+            )
+            k_cat, v_cat = self.kv_proj_q4(kv_in).split(self._kv_out_dim, dim=-1)
+        elif target_ctx is not None and ctx_len > 0:
             # Keep quantized TrellisLinear batches <= 16 so they stay on the fused GEMV/GEMM kernel.
             fuse_kv_in = (
                 (
@@ -928,17 +938,21 @@ class Qwen3DFlashAttention(nn.Module):
             q = self.q_norm(q)
         q = q.transpose(1, 2)
 
-        fuse_kv_in = (
-            isinstance(self.k_proj, (nn.Linear, Int4MtpLinear))
-            and isinstance(self.v_proj, (nn.Linear, Int4MtpLinear))
-        ) or (total_kv <= 16)
-        if fuse_kv_in:
+        if self.kv_proj_q4 is not None:
             kv_in = torch.cat((target_ctx_pad, h_norm), dim=1)
-            k_cat = self.k_proj(kv_in)
-            v_cat = self.v_proj(kv_in)
+            k_cat, v_cat = self.kv_proj_q4(kv_in).split(self._kv_out_dim, dim=-1)
         else:
-            k_cat = torch.cat((self.k_proj(target_ctx_pad), self.k_proj(h_norm)), dim=1)
-            v_cat = torch.cat((self.v_proj(target_ctx_pad), self.v_proj(h_norm)), dim=1)
+            fuse_kv_in = (
+                isinstance(self.k_proj, (nn.Linear, Int4MtpLinear))
+                and isinstance(self.v_proj, (nn.Linear, Int4MtpLinear))
+            ) or (total_kv <= 16)
+            if fuse_kv_in:
+                kv_in = torch.cat((target_ctx_pad, h_norm), dim=1)
+                k_cat = self.k_proj(kv_in)
+                v_cat = self.v_proj(kv_in)
+            else:
+                k_cat = torch.cat((self.k_proj(target_ctx_pad), self.k_proj(h_norm)), dim=1)
+                v_cat = torch.cat((self.v_proj(target_ctx_pad), self.v_proj(h_norm)), dim=1)
 
         k_cat = k_cat.view(1, total_kv, self.num_kv_heads, self.head_dim)
         if self.k_norm is not None:
@@ -1126,7 +1140,7 @@ class _DFlash2CandidateSelector(nn.Module):
         candidates: torch.Tensor,
         anchor_id_buf: torch.Tensor,
         *,
-        tree_temperature: float = 1.25,
+        tree_temperature: float = 1.0,
         max_nodes: int = 16,
         out_tokens: torch.Tensor,
         out_parent_idx: torch.Tensor,
@@ -1469,6 +1483,9 @@ class HFDFlashDrafter(nn.Module):
 
         self._cache_len: int = 0
         self._pending_target_hidden: list[torch.Tensor] = []
+        self._direct_ctx_len: int = 0
+        self._direct_tap_ptrs_key: tuple[int, ...] | None = None
+        self._direct_tap_ptrs_buf: torch.Tensor | None = None
         self._last_proposed_k: int = 0
         self.total_proposed: int = 0
         self.total_accepted: int = 0
@@ -1482,6 +1499,9 @@ class HFDFlashDrafter(nn.Module):
         self._cg_state_i32 = None
         self._cg_anchor_buf = None
         self._cg_raw_ctx_buf = None
+        self._direct_ctx_len = 0
+        self._direct_tap_ptrs_key = None
+        self._direct_tap_ptrs_buf = None
         self._cg_attn_partial_out = None
         self._cg_attn_partial_m = None
         self._cg_attn_partial_l = None
@@ -1564,7 +1584,7 @@ class HFDFlashDrafter(nn.Module):
         group_size: int = 128,
         quantize_lm_head: bool = True,
     ) -> HFDFlashDrafter:
-        """Quantize DFlash backbone (with fused gate_up_q4) and attach _draft_int4_lm_head."""
+        """Quantize DFlash backbone (with fused kv_proj_q4 and gate_up_q4) and attach _draft_int4_lm_head."""
         self._ensure_kv_device_dtype()
         self._invalidate_propose_graph()
         if isinstance(self.fc, nn.Linear):
@@ -1572,14 +1592,44 @@ class HFDFlashDrafter(nn.Module):
         for layer in self.layers:
             assert isinstance(layer, Qwen3DFlashDecoderLayer)
             attn = layer.self_attn
-            for pname in ("q_proj", "k_proj", "v_proj", "o_proj"):
-                sub = getattr(attn, pname)
-                if isinstance(sub, nn.Linear):
-                    setattr(
-                        attn,
-                        pname,
-                        Int4MtpLinear.from_weight(sub.weight, sub.bias, group_size=group_size),
-                    )
+            if isinstance(attn.q_proj, nn.Linear):
+                attn.q_proj = Int4MtpLinear.from_weight(
+                    attn.q_proj.weight, attn.q_proj.bias, group_size=group_size
+                )
+            if (
+                isinstance(attn.k_proj, nn.Linear)
+                and isinstance(attn.v_proj, nn.Linear)
+                and attn.k_proj.in_features == attn.v_proj.in_features
+                and attn.k_proj.out_features == attn._kv_out_dim
+                and attn.v_proj.out_features == attn._kv_out_dim
+                and attn.k_proj.weight.dtype == attn.v_proj.weight.dtype
+                and attn.k_proj.weight.device == attn.v_proj.weight.device
+                and (attn.k_proj.bias is None) == (attn.v_proj.bias is None)
+            ):
+                fused_w = torch.cat((attn.k_proj.weight, attn.v_proj.weight), dim=0)
+                fused_b = (
+                    torch.cat((attn.k_proj.bias, attn.v_proj.bias), dim=0)
+                    if attn.k_proj.bias is not None and attn.v_proj.bias is not None
+                    else None
+                )
+                attn.kv_proj_q4 = Int4MtpLinear.from_weight(
+                    fused_w, fused_b, group_size=group_size
+                )
+                attn.k_proj = nn.Identity()
+                attn.v_proj = nn.Identity()
+            else:
+                for pname in ("k_proj", "v_proj"):
+                    sub = getattr(attn, pname)
+                    if isinstance(sub, nn.Linear):
+                        setattr(
+                            attn,
+                            pname,
+                            Int4MtpLinear.from_weight(sub.weight, sub.bias, group_size=group_size),
+                        )
+            if isinstance(attn.o_proj, nn.Linear):
+                attn.o_proj = Int4MtpLinear.from_weight(
+                    attn.o_proj.weight, attn.o_proj.bias, group_size=group_size
+                )
             layer.mlp.quantize_int4_(group_size=group_size)
         if quantize_lm_head:
             self._build_draft_int4_lm_head(group_size=group_size)
@@ -1927,7 +1977,7 @@ class HFDFlashDrafter(nn.Module):
 
     @property
     def pending_len(self) -> int:
-        return sum(int(t.shape[1]) for t in self._pending_target_hidden)
+        return self._direct_ctx_len + sum(int(t.shape[1]) for t in self._pending_target_hidden)
 
     @property
     def seq_len(self) -> int:
@@ -1936,6 +1986,7 @@ class HFDFlashDrafter(nn.Module):
     def reset(self) -> None:
         self._cache_len = 0
         self._pending_target_hidden.clear()
+        self._direct_ctx_len = 0
         self._last_proposed_k = 0
 
     def crop(self, new_len: int) -> None:
@@ -1943,10 +1994,17 @@ class HFDFlashDrafter(nn.Module):
         if target <= self._cache_len:
             self._cache_len = target
             self._pending_target_hidden.clear()
+            self._direct_ctx_len = 0
             return
         keep_pending = target - self._cache_len
         if keep_pending >= self.pending_len:
             return
+        if self._direct_ctx_len > 0:
+            if keep_pending <= self._direct_ctx_len:
+                self._direct_ctx_len = keep_pending
+                self._pending_target_hidden.clear()
+                return
+            keep_pending -= self._direct_ctx_len
         trimmed: list[torch.Tensor] = []
         rem = keep_pending
         for ch in self._pending_target_hidden:
@@ -1961,6 +2019,14 @@ class HFDFlashDrafter(nn.Module):
                 rem = 0
         self._pending_target_hidden = trimmed
 
+    def _flush_direct_ctx_to_pending(self) -> None:
+        if self._direct_ctx_len > 0:
+            assert self._cg_raw_ctx_buf is not None
+            self._pending_target_hidden.insert(
+                0, self._cg_raw_ctx_buf[:, : self._direct_ctx_len, :].clone()
+            )
+            self._direct_ctx_len = 0
+
     def observe_target_features(self, layer_taps: Any) -> None:
         self._ensure_kv_device_dtype()
         cat = _concat_target_features(
@@ -1971,7 +2037,79 @@ class HFDFlashDrafter(nn.Module):
             dtype=self._dtype,
         )
         if cat is not None and int(cat.shape[1]) > 0:
+            self._flush_direct_ctx_to_pending()
             self._pending_target_hidden.append(cat)
+
+    @torch.no_grad()
+    def observe_direct_from_taps(
+        self,
+        layer_taps: Sequence[torch.Tensor],
+        path_idx_dev: torch.Tensor,
+        n_keep: int,
+    ) -> bool:
+        """Gather target layer taps directly into _cg_raw_ctx_buf in a single launch."""
+        k = int(n_keep)
+        if k <= 0:
+            return True
+        if self._pending_target_hidden:
+            return False
+        if self._direct_ctx_len + k > self.block_size:
+            return False
+        self._ensure_kv_device_dtype()
+        n_taps = len(layer_taps)
+        if n_taps <= 0 or n_taps != len(self.config.target_layer_ids):
+            return False
+        dev = self._device
+        dtype = self._dtype
+        if dtype not in (torch.bfloat16, torch.float16, torch.float32):
+            return False
+        t0 = layer_taps[0]
+        if t0.ndim != 3 or int(t0.shape[0]) != 1:
+            return False
+        h_dim = int(t0.shape[2])
+        if n_taps * h_dim != self._fc_in_dim:
+            return False
+        for tap in layer_taps:
+            if (
+                tap.device != dev
+                or tap.dtype != dtype
+                or not tap.is_contiguous()
+                or tap.ndim != 3
+                or int(tap.shape[0]) != 1
+                or int(tap.shape[2]) != h_dim
+            ):
+                return False
+
+        self._ensure_graph_buffers()
+        assert self._cg_raw_ctx_buf is not None
+        if self._direct_ctx_len == 0:
+            dst_buf = self._cg_raw_ctx_buf
+        else:
+            dst_buf = self._cg_raw_ctx_buf[:, self._direct_ctx_len : self._direct_ctx_len + k, :]
+
+        tap_ptrs_i64: torch.Tensor | None = None
+        if dev.type == "cuda":
+            ptr_key = tuple(int(t.data_ptr()) for t in layer_taps)
+            if (
+                self._direct_tap_ptrs_buf is not None
+                and self._direct_tap_ptrs_key == ptr_key
+                and self._direct_tap_ptrs_buf.device == dev
+            ):
+                tap_ptrs_i64 = self._direct_tap_ptrs_buf
+            else:
+                tap_ptrs_i64 = torch.tensor(ptr_key, dtype=torch.int64, device=dev)
+                self._direct_tap_ptrs_key = ptr_key
+                self._direct_tap_ptrs_buf = tap_ptrs_i64
+
+        gather_layer_taps(
+            layer_taps,
+            path_idx_dev,
+            k,
+            dst_buf,
+            tap_ptrs_i64=tap_ptrs_i64,
+        )
+        self._direct_ctx_len += k
+        return True
 
     def ingest_target_features(self, target_features: Any) -> None:
         self.observe_target_features(target_features)
@@ -2008,7 +2146,14 @@ class HFDFlashDrafter(nn.Module):
             self._last_proposed_k = 0
             return [], [], []
 
-        if self._pending_target_hidden:
+        direct_in_buf = False
+        if self._direct_ctx_len > 0 and not self._pending_target_hidden:
+            raw_ctx: torch.Tensor | None = None
+            ctx_len = self._direct_ctx_len
+            direct_in_buf = True
+        elif self._pending_target_hidden:
+            if self._direct_ctx_len > 0:
+                self._flush_direct_ctx_to_pending()
             raw_ctx = (
                 self._pending_target_hidden[0]
                 if len(self._pending_target_hidden) == 1
@@ -2023,14 +2168,20 @@ class HFDFlashDrafter(nn.Module):
         start = cache_len + ctx_len
         if start > self.max_seq_len:
             overflow = start - self.max_seq_len
-            if raw_ctx is not None and ctx_len > overflow:
+            if direct_in_buf and ctx_len > overflow:
+                ctx_len -= overflow
+                start = cache_len + ctx_len
+            elif raw_ctx is not None and ctx_len > overflow:
                 raw_ctx = raw_ctx[:, : ctx_len - overflow, :]
                 ctx_len = int(raw_ctx.shape[1])
                 start = cache_len + ctx_len
             else:
                 self._pending_target_hidden.clear()
+                self._direct_ctx_len = 0
                 self._last_proposed_k = 0
                 return [], [], []
+
+        saved_direct_buf = self._cg_raw_ctx_buf if direct_in_buf else None
 
         if self._can_use_propose_graph(ctx_len, cache_len, temperature, rng):
             self._ensure_graph_buffers()
@@ -2043,7 +2194,7 @@ class HFDFlashDrafter(nn.Module):
             self._cg_state_i32.copy_(self._cg_state_cpu, non_blocking=nb_copy)
             self._cg_anchor_cpu[0] = int(last_token)
             self._cg_anchor_buf.copy_(self._cg_anchor_cpu, non_blocking=nb_copy)
-            if raw_ctx is not None and ctx_len > 0:
+            if not direct_in_buf and raw_ctx is not None and ctx_len > 0:
                 self._cg_raw_ctx_buf[:, :ctx_len, :].copy_(raw_ctx)
 
             key = (int(k_eff), 0.0 if temperature <= 0.0 else float(temperature))
@@ -2060,6 +2211,7 @@ class HFDFlashDrafter(nn.Module):
                 assert self._cg_packed_out is not None
                 graph.replay()
                 self._pending_target_hidden.clear()
+                self._direct_ctx_len = 0
                 self._cache_len = start
 
                 if self.candidate_selector is None or temperature <= 0.0:
@@ -2087,6 +2239,10 @@ class HFDFlashDrafter(nn.Module):
                     ]
                 self._last_proposed_k = len(draft_tokens)
                 return draft_tokens, draft_dists, confidences
+
+        if direct_in_buf and ctx_len > 0:
+            assert saved_direct_buf is not None
+            raw_ctx = saved_direct_buf[:, :ctx_len, :]
 
         target_ctx: torch.Tensor | None = None
         if raw_ctx is not None and ctx_len > 0:
@@ -2123,6 +2279,7 @@ class HFDFlashDrafter(nn.Module):
             )
 
         self._pending_target_hidden.clear()
+        self._direct_ctx_len = 0
         self._cache_len = start
 
         h_out = self.norm(h[:, 1 : 1 + k_eff, :])
@@ -2202,10 +2359,17 @@ class HFDFlashDrafter(nn.Module):
         eff_temp = (
             float(tree_temperature)
             if tree_temperature is not None
-            else float(os.environ.get("MATE_DFLASH2_TREE_TEMP", "1.25"))
+            else float(os.environ.get("MATE_DFLASH2_TREE_TEMP", "1.0"))
         )
 
-        if self._pending_target_hidden:
+        direct_in_buf = False
+        if self._direct_ctx_len > 0 and not self._pending_target_hidden:
+            raw_ctx: torch.Tensor | None = None
+            ctx_len = self._direct_ctx_len
+            direct_in_buf = True
+        elif self._pending_target_hidden:
+            if self._direct_ctx_len > 0:
+                self._flush_direct_ctx_to_pending()
             raw_ctx = (
                 self._pending_target_hidden[0]
                 if len(self._pending_target_hidden) == 1
@@ -2220,12 +2384,16 @@ class HFDFlashDrafter(nn.Module):
         start = cache_len + ctx_len
         if start > self.max_seq_len:
             overflow = start - self.max_seq_len
-            if raw_ctx is not None and ctx_len > overflow:
+            if direct_in_buf and ctx_len > overflow:
+                ctx_len -= overflow
+                start = cache_len + ctx_len
+            elif raw_ctx is not None and ctx_len > overflow:
                 raw_ctx = raw_ctx[:, : ctx_len - overflow, :]
                 ctx_len = int(raw_ctx.shape[1])
                 start = cache_len + ctx_len
             else:
                 self._pending_target_hidden.clear()
+                self._direct_ctx_len = 0
                 self._last_proposed_k = 0
                 return None
 
@@ -2236,6 +2404,7 @@ class HFDFlashDrafter(nn.Module):
         assert self._cg_tree_mask_bits is not None
         assert self._cg_tree_parent is not None
         nb_copy = self._device.type == "cuda"
+        saved_direct_buf = self._cg_raw_ctx_buf if direct_in_buf else None
 
         if self._can_use_propose_graph(ctx_len, cache_len, 0.0, None):
             assert self._cg_state_i32 is not None
@@ -2245,7 +2414,7 @@ class HFDFlashDrafter(nn.Module):
             self._cg_state_i32.copy_(self._cg_state_cpu, non_blocking=nb_copy)
             self._cg_anchor_cpu[0] = int(last_token)
             self._cg_anchor_buf.copy_(self._cg_anchor_cpu, non_blocking=nb_copy)
-            if raw_ctx is not None and ctx_len > 0:
+            if not direct_in_buf and raw_ctx is not None and ctx_len > 0:
                 self._cg_raw_ctx_buf[:, :ctx_len, :].copy_(raw_ctx)
 
             key = (int(k_eff), int(n_nodes), round(eff_temp, 4))
@@ -2255,6 +2424,7 @@ class HFDFlashDrafter(nn.Module):
             if graph is not None:
                 graph.replay()
                 self._pending_target_hidden.clear()
+                self._direct_ctx_len = 0
                 self._cache_len = start
                 self._last_proposed_k = k_eff
                 return (
@@ -2263,6 +2433,16 @@ class HFDFlashDrafter(nn.Module):
                     self._cg_tree_mask_bits[:n_nodes],
                     self._cg_tree_parent[:n_nodes],
                 )
+            self._ensure_graph_buffers()
+            assert self._cg_anchor_buf is not None
+            assert self._cg_tree_tokens is not None
+            assert self._cg_tree_pos_off is not None
+            assert self._cg_tree_mask_bits is not None
+            assert self._cg_tree_parent is not None
+
+        if direct_in_buf and ctx_len > 0:
+            assert saved_direct_buf is not None
+            raw_ctx = saved_direct_buf[:, :ctx_len, :]
 
         target_ctx: torch.Tensor | None = None
         if raw_ctx is not None and ctx_len > 0:
@@ -2301,6 +2481,7 @@ class HFDFlashDrafter(nn.Module):
             )
 
         self._pending_target_hidden.clear()
+        self._direct_ctx_len = 0
         self._cache_len = start
 
         h_out = self.norm(h[:, 1 : 1 + k_eff, :])
