@@ -560,13 +560,22 @@ def residual_rmsnorm_fwht_i8(
     normed_out: torch.Tensor | None = None,
     dh_out_signs: torch.Tensor | None = None,
     dh_subspace_dim: int = 0,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Fused residual add + RMSNorm + signed FWHT + INT8 quant (+ optional DH inverse FWHT)."""
+    return_x_bias: bool = False,
+) -> (
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+):
+    """Fused residual add + RMSNorm + signed FWHT + INT8 quant (+ optional DH inverse FWHT & x_bias)."""
     ext = get_cuda_ext()
     pad_in = int(signs_in.shape[-1]) if padded_in is None else int(padded_in)
     res_t = residual if residual is not None else torch.empty(0, dtype=x.dtype, device=x.device)
+    fn = (
+        ext.mate_cuda_residual_rmsnorm_fwht_i8_xbias
+        if (return_x_bias and hasattr(ext, "mate_cuda_residual_rmsnorm_fwht_i8_xbias"))
+        else ext.mate_cuda_residual_rmsnorm_fwht_i8
+    )
     if dh_out_signs is not None and int(dh_subspace_dim) > 0:
-        return ext.mate_cuda_residual_rmsnorm_fwht_i8(
+        return fn(
             x,
             res_t,
             norm_weight,
@@ -579,7 +588,7 @@ def residual_rmsnorm_fwht_i8(
             dh_out_signs,
             int(dh_subspace_dim),
         )
-    return ext.mate_cuda_residual_rmsnorm_fwht_i8(
+    return fn(
         x,
         res_t,
         norm_weight,
@@ -603,12 +612,21 @@ def swiglu_packed_fwht_i8(
     subspace_dim: int = 128,
     dh_out_signs: torch.Tensor | None = None,
     dh_subspace_dim: int = 0,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused packed gate_up SwiGLU + signed FWHT + INT8 quant (+ optional DH inverse FWHT)."""
+    return_x_bias: bool = False,
+) -> (
+    tuple[torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+):
+    """Fused packed gate_up SwiGLU + signed FWHT + INT8 quant (+ optional DH inverse FWHT & x_bias)."""
     ext = get_cuda_ext()
     pad_in = int(signs_in.shape[-1]) if padded_in is None else int(padded_in)
+    fn = (
+        ext.mate_cuda_swiglu_packed_fwht_i8_xbias
+        if (return_x_bias and hasattr(ext, "mate_cuda_swiglu_packed_fwht_i8_xbias"))
+        else ext.mate_cuda_swiglu_packed_fwht_i8
+    )
     if dh_out_signs is not None and int(dh_subspace_dim) > 0:
-        return ext.mate_cuda_swiglu_packed_fwht_i8(
+        return fn(
             gate_up,
             signs_in,
             pad_in,
@@ -616,7 +634,7 @@ def swiglu_packed_fwht_i8(
             dh_out_signs,
             int(dh_subspace_dim),
         )
-    return ext.mate_cuda_swiglu_packed_fwht_i8(
+    return fn(
         gate_up,
         signs_in,
         pad_in,

@@ -614,6 +614,7 @@ TOWER_SKIP_NAMES: tuple[str, ...] = (
 
 _QKV_SIBLINGS: frozenset[str] = frozenset(("q_proj", "k_proj", "v_proj"))
 _GATE_UP_SIBLINGS: frozenset[str] = frozenset(("gate_proj", "up_proj"))
+_GDN_QKVZ_SIBLINGS: frozenset[str] = frozenset(("in_proj_qkv", "in_proj_z"))
 
 
 def _sibling_seed_key(name: str) -> tuple[str, str] | None:
@@ -626,6 +627,8 @@ def _sibling_seed_key(name: str) -> tuple[str, str] | None:
         return (parent, "qkv")
     if leaf in _GATE_UP_SIBLINGS:
         return (parent, "gate_up")
+    if leaf in _GDN_QKVZ_SIBLINGS:
+        return (parent, "gdn_qkvz")
     return None
 
 

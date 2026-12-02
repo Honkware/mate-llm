@@ -252,3 +252,58 @@ def test_attach_native_mtp_drafter_passes_screened_head_and_chain_config(
     assert cfg.max_verify_len == 5
     assert cfg.use_tree_verify is False
     assert cfg.use_token_recycling is False
+
+
+def test_sibling_seed_key_groups_gdn_qkvz_per_layer() -> None:
+    from mate.hf import _sibling_seed_key
+
+    k_qkv_0 = _sibling_seed_key("model.layers.0.linear_attn.in_proj_qkv")
+    k_z_0 = _sibling_seed_key("model.layers.0.linear_attn.in_proj_z")
+    k_qkv_1 = _sibling_seed_key("model.layers.1.linear_attn.in_proj_qkv")
+    k_z_1 = _sibling_seed_key("model.layers.1.linear_attn.in_proj_z")
+
+    assert k_qkv_0 is not None
+    assert k_qkv_0 == k_z_0
+    assert k_qkv_1 == k_z_1
+    assert k_qkv_0 != k_qkv_1
+
+    assert _sibling_seed_key("in_proj_qkv") == _sibling_seed_key("in_proj_z")
+    assert _sibling_seed_key("model.layers.0.linear_attn.in_proj_a") is None
+    assert _sibling_seed_key("model.layers.0.linear_attn.in_proj_b") is None
+    assert _sibling_seed_key("model.layers.0.linear_attn.out_proj") is None
+    assert _sibling_seed_key("model.layers.0.self_attn.q_proj") != k_qkv_0
+
+
+def test_cuda_xbias_entry_points_and_dh_smem_syntax() -> None:
+    from mate.cuda_ext._build import verify_cuda_source_syntax
+
+    report = verify_cuda_source_syntax()
+    assert report is not None
+
+    csrc_dir = Path(__file__).resolve().parents[1] / "mate" / "csrc"
+    kernels_src = (csrc_dir / "mate_cuda_kernels.cu").read_text(encoding="utf-8")
+    v2_src = (csrc_dir / "mate_gemv_v2.cuh").read_text(encoding="utf-8")
+
+    for name, src in (("mate_cuda_kernels.cu", kernels_src), ("mate_gemv_v2.cuh", v2_src)):
+        assert src.isascii(), f"{name} must be plain ASCII"
+        assert "roundf(" not in src, f"{name} must use rintf(, not roundf("
+
+    for sym in (
+        'm.def("mate_cuda_residual_rmsnorm_fwht_i8",',
+        'm.def("mate_cuda_residual_rmsnorm_fwht_i8_xbias",',
+        'm.def("mate_cuda_swiglu_packed_fwht_i8",',
+        'm.def("mate_cuda_swiglu_packed_fwht_i8_xbias",',
+        "extern __shared__ uint4 dh_res_smem_u4[];",
+        "kDhResNormSmemMaxIn",
+    ):
+        assert sym in kernels_src, f"missing {sym} in mate_cuda_kernels.cu"
+
+    for sym in (
+        "v2_warp_store_i8_64(",
+        "v2_warp_store_i8_128(",
+        "x_bias_out[lane >> 4] = -255 * s;",
+        "mate_cuda_residual_rmsnorm_fwht_i8_xbias(",
+        "mate_cuda_swiglu_packed_fwht_i8_xbias(",
+    ):
+        assert sym in v2_src, f"missing {sym} in mate_gemv_v2.cuh"
+
