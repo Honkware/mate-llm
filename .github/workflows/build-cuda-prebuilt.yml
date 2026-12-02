@@ -140,7 +140,16 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
 
-      - name: Install CUDA Toolkit ${{ matrix.cuda_version }}
+      - name: Install Linux CUDA Toolkit ${{ matrix.cuda_version }}
+        if: runner.os != 'Windows'
+        uses: Jimver/cuda-toolkit@v0.2.35
+        with:
+          cuda: ${{ matrix.cuda_version }}
+          method: network
+          linux-local-args: '["--toolkit"]'
+
+      - name: Install Windows CUDA Toolkit ${{ matrix.cuda_version }}
+        if: runner.os == 'Windows'
         uses: Jimver/cuda-toolkit@v0.2.35
         with:
           cuda: ${{ matrix.cuda_version }}
