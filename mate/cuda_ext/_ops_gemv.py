@@ -1104,11 +1104,27 @@ def residual_rmsnorm_fwht_i8(
     subspace_dim: int = 128,
     weight_offset: float = 0.0,
     normed_out: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Fused residual add + RMSNorm + signed FWHT + INT8 quant -> (x_i8, x_sc, updated_res)."""
+    return_x_bias: bool = False,
+) -> (
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+):
+    """Fused residual add + RMSNorm + signed FWHT + INT8 quant (+ optional x_bias)."""
     ext = get_cuda_ext()
     pad_in = int(signs_in.shape[-1]) if padded_in is None else int(padded_in)
     res_t = residual if residual is not None else torch.empty(0, dtype=x.dtype, device=x.device)
+    if return_x_bias and hasattr(ext, "mate_cuda_residual_rmsnorm_fwht_i8_xbias"):
+        return ext.mate_cuda_residual_rmsnorm_fwht_i8_xbias(
+            x,
+            res_t,
+            norm_weight,
+            signs_in,
+            float(eps),
+            pad_in,
+            int(subspace_dim),
+            float(weight_offset),
+            normed_out,
+        )
     return ext.mate_cuda_residual_rmsnorm_fwht_i8(
         x, res_t, norm_weight, signs_in, float(eps), pad_in, int(subspace_dim), float(weight_offset),
         normed_out,
@@ -1121,10 +1137,18 @@ def swiglu_packed_fwht_i8(
     *,
     padded_in: int | None = None,
     subspace_dim: int = 128,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused packed gate_up SwiGLU + signed FWHT + INT8 quant -> (x_i8, x_sc)."""
+    return_x_bias: bool = False,
+) -> (
+    tuple[torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+):
+    """Fused packed gate_up SwiGLU + signed FWHT + INT8 quant (+ optional x_bias)."""
     ext = get_cuda_ext()
     pad_in = int(signs_in.shape[-1]) if padded_in is None else int(padded_in)
+    if return_x_bias and hasattr(ext, "mate_cuda_swiglu_packed_fwht_i8_xbias"):
+        return ext.mate_cuda_swiglu_packed_fwht_i8_xbias(
+            gate_up, signs_in, pad_in, int(subspace_dim),
+        )
     return ext.mate_cuda_swiglu_packed_fwht_i8(
         gate_up, signs_in, pad_in, int(subspace_dim),
     )
@@ -1605,21 +1629,24 @@ def trellis_gemv_v3_i8_batched_preq(
     )
     batched_kernel_env = os.environ.get("MATE_BATCHED_KERNEL", "").strip().lower()
     imma_env = os.environ.get("MATE_USE_IMMA_M8", "").strip()
-    is_b3_s128_streamk_default = (
-        bits == 3
+    imma_streamk_active = os.environ.get("MATE_IMMA_STREAMK", "").strip() != "0"
+    is_b3_s128_legacy_dp4a = (
+        not imma_streamk_active
+        and bits == 3
         and trellis_depth == 10
         and subspace_dim == 128
         and 2 <= m_rows <= 8
         and ih4_mult == _IH4_DP4A_MULT
     )
+    dp4a_supported = has_dp4a_batched and trellis_depth <= 10
     if imma_env == "1" or batched_kernel_env == "imma":
         prefer_imma = True
-    elif (imma_env == "0" or batched_kernel_env in ("streamk", "batched")) and has_dp4a_batched:
+    elif (imma_env == "0" or batched_kernel_env in ("streamk", "batched")) and dp4a_supported:
         prefer_imma = False
-    elif is_b3_s128_streamk_default and has_dp4a_batched:
+    elif is_b3_s128_legacy_dp4a and dp4a_supported:
         prefer_imma = False
     else:
-        prefer_imma = (m_rows >= 5) or (not has_dp4a_batched)
+        prefer_imma = (m_rows >= 5) or (not dp4a_supported)
     if (
         prefer_imma
         and type(x_2d) is torch.Tensor
@@ -1628,7 +1655,7 @@ def trellis_gemv_v3_i8_batched_preq(
         and lut_f32.numel() > 0
         and ih4_mult == _IH4_DP4A_MULT
         and bits in (3, 4)
-        and (trellis_depth == 10 if bits == 3 else 6 <= trellis_depth <= 10)
+        and (trellis_depth == 10 if bits == 3 else 6 <= trellis_depth <= 12)
         and subspace_dim in (64, 128)
         and hasattr(ext, "mate_cuda_trellis_ih4_imma_m8")
         and _device_is_sm80_plus(x_2d.device)
@@ -1986,7 +2013,7 @@ def trellis_gemm_t2tc(
         and eff_fp4_act_mode == 0
         and os.environ.get("MATE_FORCE_T2TC", "0") != "1"
         and bits in (3, 4)
-        and (trellis_depth == 10 if bits == 3 else 6 <= trellis_depth <= 10)
+        and (trellis_depth == 10 if bits == 3 else 6 <= trellis_depth <= 12)
         and subspace_dim in (64, 128)
         and lut_f32.numel() > 0
         and ih4_mult == _IH4_DP4A_MULT
@@ -1998,20 +2025,26 @@ def trellis_gemm_t2tc(
         )
         batched_kernel_env = os.environ.get("MATE_BATCHED_KERNEL", "").strip().lower()
         imma_env = os.environ.get("MATE_USE_IMMA_M8", "").strip()
+        imma_streamk_active = os.environ.get("MATE_IMMA_STREAMK", "").strip() != "0"
+        dp4a_supported = has_dp4a_batched and trellis_depth <= 10
         if imma_env == "1" or batched_kernel_env == "imma":
             prefer_imma = True
-        elif (imma_env == "0" or batched_kernel_env in ("streamk", "batched")) and has_dp4a_batched:
+        elif (imma_env == "0" or batched_kernel_env in ("streamk", "batched")) and dp4a_supported:
             prefer_imma = False
-        elif (
-            bits == 3
-            and trellis_depth == 10
-            and ((subspace_dim == 64 and m_rows <= 4) or (subspace_dim == 128 and m_rows <= 8))
-            and has_dp4a_batched
+        elif dp4a_supported and (
+            m_rows <= 4
+            or (
+                not imma_streamk_active
+                and bits == 3
+                and trellis_depth == 10
+                and subspace_dim == 128
+                and m_rows <= 8
+            )
         ):
             prefer_imma = False
         else:
             prefer_imma = True
-        if not prefer_imma and has_dp4a_batched:
+        if not prefer_imma and dp4a_supported:
             fn = getattr(
                 ext,
                 "mate_cuda_trellis_gemv_v3_i8_batched_preq",

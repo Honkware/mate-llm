@@ -125,25 +125,53 @@ def test_cuda_source_syntax_and_batched_symbols():
     assert "__syncthreads" not in coal_body
     assert "sh_w[IMMA_M8_WARPS_PER_BLOCK][4][100]" in coal_body
 
-    # Round-10 Stream-K 384B coalesced IMMA kernel and persistent workspace checks.
+    # Round-10/11 Stream-K coalesced IMMA kernels (b3_s64, b4_s64, s128) and persistent workspace.
     assert "trellis_ih4_imma_streamk_b3_s64_kernel" in imma_text
+    assert "trellis_ih4_imma_streamk_b4_s64_kernel" in imma_text
+    assert "trellis_ih4_imma_streamk_s128_kernel" in imma_text
     assert "ImmaStreamKWorkspace" in imma_text
     assert "imma_get_streamk_workspace" in imma_text
     assert "imma_streamk_prefer_l1_carveout_once" in imma_text
+    assert "imma_streamk_b4_s64_prefer_l1_carveout_once" in imma_text
+    assert "imma_streamk_s128_prefer_smem_once" in imma_text
     assert "imma_streamk_enabled" in imma_text
     assert "dispatch_imma_streamk_b3_s64" in imma_text
+    assert "dispatch_imma_streamk_b4_s64" in imma_text
+    assert "dispatch_imma_streamk_s128" in imma_text
     assert "MATE_IMMA_STREAMK" in imma_text
 
     sk_imma_start = imma_text.index("trellis_ih4_imma_streamk_b3_s64_kernel(")
     sk_imma_end = imma_text.index("imma_streamk_prefer_l1_carveout_once(")
     sk_imma_body = imma_text[sk_imma_start:sk_imma_end]
     assert "uint4 w[2][4][30];" in sk_imma_body
-    assert "float red[4][16][M_CAP];" in sk_imma_body
+    assert "float red[4][M_CAP][17];" in sk_imma_body
+    assert "const int r_loc = e & 15;" in sk_imma_body
+    assert "const int m_loc = e >> 4;" in sk_imma_body
+    assert "e >> M_SHIFT" not in sk_imma_body
     assert "v3_ldg_weight_na_u4(ptr_w + lane)" in sk_imma_body
     assert "v3_ldg_weight_na_u4(ptr_w + 24 + lane)" in sk_imma_body
     assert "imma_compute_group_step<" in sk_imma_body
     assert "atomicExch(&streamk_count[q_idx], 0)" in sk_imma_body
     assert "atomicExch(quad_slot + e, 0.0f)" in sk_imma_body
+
+    sk_b4_start = imma_text.index("trellis_ih4_imma_streamk_b4_s64_kernel(")
+    sk_b4_end = imma_text.index("imma_streamk_b4_s64_prefer_l1_carveout_once(")
+    sk_b4_body = imma_text[sk_b4_start:sk_b4_end]
+    assert "uint4 w[2][4][34];" in sk_b4_body
+    assert "float red[4][M_CAP][17];" in sk_b4_body
+    assert "const int r_loc = e & 15;" in sk_b4_body
+    assert "const int m_loc = e >> 4;" in sk_b4_body
+    assert "v3_ldg_weight_na_u4(ptr_w + 32 + lane)" in sk_b4_body
+    assert "imma_compute_group_step<" in sk_b4_body
+
+    sk_s128_start = imma_text.index("trellis_ih4_imma_streamk_s128_kernel(")
+    sk_s128_end = imma_text.index("imma_streamk_s128_prefer_smem_once(")
+    sk_s128_body = imma_text[sk_s128_start:sk_s128_end]
+    assert "uint4 w[2][8][SMEM_STRIDE];" in sk_s128_body
+    assert "float red[4][M_CAP][17];" in sk_s128_body
+    assert "const int r_loc = e & 15;" in sk_s128_body
+    assert "const int m_loc = e >> 4;" in sk_s128_body
+    assert "imma_compute_group_step<" in sk_s128_body
 
 
 @pytest.mark.parametrize("bits", [3, 4])
@@ -385,6 +413,7 @@ def test_ops_gemv_imma_m16_routing(
 
     monkeypatch.delenv("MATE_USE_IMMA_M8", raising=False)
     monkeypatch.delenv("MATE_BATCHED_KERNEL", raising=False)
+    monkeypatch.delenv("MATE_IMMA_STREAMK", raising=False)
     y_batched_default = _ops_gemv.trellis_gemv_v3_i8_batched_preq(
         x_i8, x_sc, packed, tile_sc, lut,
         out_features=out_features, padded_in=padded_in,
@@ -392,14 +421,29 @@ def test_ops_gemv_imma_m16_routing(
         subspace_dim=subspace_dim, out_dtype=torch.bfloat16,
     )
     assert y_batched_default.shape == (1, m_rows, out_features)
-    if bits == 3 and subspace_dim == 128 and m_rows <= 8:
-        expected_default = f"dp4a:{m_rows}"
-    else:
-        expected_default = (
-            f"imma:{m_rows}:{bits}:{subspace_dim}" if 5 <= m_rows <= 16 else f"dp4a:{m_rows}"
-        )
+    expected_default = (
+        f"imma:{m_rows}:{bits}:{subspace_dim}" if 5 <= m_rows <= 16 else f"dp4a:{m_rows}"
+    )
     assert calls == [expected_default]
     calls.clear()
+
+    monkeypatch.setenv("MATE_IMMA_STREAMK", "0")
+    y_batched_no_sk = _ops_gemv.trellis_gemv_v3_i8_batched_preq(
+        x_i8, x_sc, packed, tile_sc, lut,
+        out_features=out_features, padded_in=padded_in,
+        bits=bits, trellis_depth=10, a0=a0, a1=a1,
+        subspace_dim=subspace_dim, out_dtype=torch.bfloat16,
+    )
+    assert y_batched_no_sk.shape == (1, m_rows, out_features)
+    if bits == 3 and subspace_dim == 128 and m_rows <= 8:
+        expected_no_sk = f"dp4a:{m_rows}"
+    else:
+        expected_no_sk = (
+            f"imma:{m_rows}:{bits}:{subspace_dim}" if 5 <= m_rows <= 16 else f"dp4a:{m_rows}"
+        )
+    assert calls == [expected_no_sk]
+    calls.clear()
+    monkeypatch.delenv("MATE_IMMA_STREAMK", raising=False)
 
     monkeypatch.setenv("MATE_USE_IMMA_M8", "0")
     y_batched_dp4a = _ops_gemv.trellis_gemv_v3_i8_batched_preq(
@@ -941,20 +985,21 @@ def test_batched_kernel_env_dispatch(monkeypatch, bits: int, m_rows: int):
     assert calls == [f"streamk_or_batched:{m_rows}:{bits}"]
     calls.clear()
 
-    # 6. Default trellis_gemm_t2tc routes 3-bit s=64 M=2..4 to batched Stream-K,
-    #    3-bit s=64 M=5..16 to Stream-K IMMA, and 3-bit s=128 M=2..8 to batched Stream-K.
+    # 6. Default trellis_gemm_t2tc routes M=2..4 to batched Stream-K DP4A and M=5..16
+    #    to Stream-K IMMA for both s=64 and s=128 (3-bit and 4-bit) when Stream-K IMMA is active.
     monkeypatch.delenv("MATE_USE_IMMA_M8", raising=False)
     monkeypatch.delenv("MATE_BATCHED_KERNEL", raising=False)
+    monkeypatch.delenv("MATE_IMMA_STREAMK", raising=False)
     _ops_gemv.trellis_gemm_t2tc(
         x_i8, x_sc, packed, tile_sc, lut,
         out_features=out_features, padded_in=padded_in,
         bits=bits, trellis_depth=10, a0=a0, a1=a1,
         subspace_dim=64, out_dtype=torch.bfloat16,
     )
-    expected_t2tc_s64 = (
-        f"streamk_or_batched:{m_rows}:3" if (bits == 3 and m_rows <= 4) else f"imma:{m_rows}:{bits}"
+    expected_t2tc = (
+        f"streamk_or_batched:{m_rows}:{bits}" if m_rows <= 4 else f"imma:{m_rows}:{bits}"
     )
-    assert calls == [expected_t2tc_s64]
+    assert calls == [expected_t2tc]
     calls.clear()
 
     x_sc_128 = torch.ones((m_rows, padded_in // 128), dtype=torch.float32)
@@ -964,10 +1009,19 @@ def test_batched_kernel_env_dispatch(monkeypatch, bits: int, m_rows: int):
         bits=bits, trellis_depth=10, a0=a0, a1=a1,
         subspace_dim=128, out_dtype=torch.bfloat16,
     )
-    expected_t2tc_s128 = (
-        f"streamk_or_batched:{m_rows}:3" if (bits == 3 and m_rows <= 8) else f"imma:{m_rows}:{bits}"
-    )
-    assert calls == [expected_t2tc_s128]
+    assert calls == [expected_t2tc]
+    calls.clear()
+
+    # 7. 4-bit L=12 bypasses DP4A (which only supports L<=10) and routes M=2..16 to IMMA.
+    if bits == 4:
+        _ops_gemv.trellis_gemm_t2tc(
+            x_i8, x_sc_128, packed, tile_sc, lut,
+            out_features=out_features, padded_in=padded_in,
+            bits=4, trellis_depth=12, a0=a0, a1=a1,
+            subspace_dim=128, out_dtype=torch.bfloat16,
+        )
+        assert calls == [f"imma:{m_rows}:4"]
+        calls.clear()
 
 
 @pytest.mark.parametrize(
@@ -1287,3 +1341,174 @@ def test_imma_streamk_b3_s64_partition_and_counter_equivalence(
         assert torch.allclose(y_out, ref_out, atol=1e-4, rtol=1e-4)
 
 
+@pytest.mark.parametrize(
+    ("bits", "subspace_dim", "smem_stride"),
+    [
+        (4, 64, 34),
+        (3, 128, 30),
+        (4, 128, 32),
+    ],
+)
+def test_imma_streamk_b4_s64_and_s128_smem_transpose_and_zero_bank_conflicts(
+    bits: int, subspace_dim: int, smem_stride: int
+):
+    """Verify zero SMEM bank conflicts and bit-exact transpose for b4_s64 and s128 Stream-K IMMA."""
+    u4_per_tile = 2 * bits
+    active_lanes = 4 * u4_per_tile
+    n_tile_slots = 8 if subspace_dim == 128 else 4
+
+    # 1. Zero bank conflicts across all active 8-lane quarter-warps for STS.128 and LDS.128.
+    quarter_starts = tuple(range(0, active_lanes, 8))
+    for w in range(4):
+        for q_start in quarter_starts:
+            write_banks = [(w * smem_stride + lane) % 8 for lane in range(q_start, q_start + 8)]
+            assert len(set(write_banks)) == 8
+            read_banks_lo = [
+                ((lane // u4_per_tile) * smem_stride + w * u4_per_tile + (lane % u4_per_tile)) % 8
+                for lane in range(q_start, q_start + 8)
+            ]
+            assert len(set(read_banks_lo)) == 8
+            if subspace_dim == 128:
+                read_banks_hi = [
+                    (
+                        (lane // u4_per_tile + 4) * smem_stride
+                        + w * u4_per_tile
+                        + (lane % u4_per_tile)
+                    )
+                    % 8
+                    for lane in range(q_start, q_start + 8)
+                ]
+                assert len(set(read_banks_hi)) == 8
+
+    # 2. Bit-exact transpose equivalence across full 4-group units and partial K-group tails.
+    for n_groups in (1, 2, 3, 4, 7, 10):
+        total_blocks = 9 if subspace_dim == 128 else 5
+        packed_u4 = [
+            [[(blk * 1000 + g * 10 + u) for u in range(u4_per_tile)] for g in range(n_groups)]
+            for blk in range(total_blocks)
+        ]
+        for q_idx in range(2):
+            p_base = q_idx * n_tile_slots
+            sh_w = [[[0] * smem_stride for _ in range(n_tile_slots)] for _ in range(2)]
+            buf_idx = 0
+            for g in range(0, n_groups, 4):
+                rem = min(4, n_groups - g)
+                lim = active_lanes if rem >= 4 else rem * u4_per_tile
+                for w in range(4):
+                    p_w_lo = min(p_base + w, total_blocks - 1)
+                    p_w_hi = min(p_base + 4 + w, total_blocks - 1) if subspace_dim == 128 else 0
+                    for lane in range(active_lanes):
+                        if lane < lim:
+                            grp_off = lane // u4_per_tile
+                            u4_off = lane % u4_per_tile
+                            sh_w[buf_idx][w][lane] = packed_u4[p_w_lo][g + grp_off][u4_off]
+                            if subspace_dim == 128:
+                                sh_w[buf_idx][w + 4][lane] = packed_u4[p_w_hi][g + grp_off][u4_off]
+                        else:
+                            sh_w[buf_idx][w][lane] = 0
+                            if subspace_dim == 128:
+                                sh_w[buf_idx][w + 4][lane] = 0
+                for w in range(4):
+                    g_w = g + w
+                    if g_w < n_groups:
+                        for lane in range(active_lanes):
+                            ld_t = lane // u4_per_tile
+                            ld_u4 = lane % u4_per_tile
+                            got_lo = sh_w[buf_idx][ld_t][w * u4_per_tile + ld_u4]
+                            exp_lo = packed_u4[min(p_base + ld_t, total_blocks - 1)][g_w][ld_u4]
+                            assert got_lo == exp_lo
+                            if subspace_dim == 128:
+                                got_hi = sh_w[buf_idx][ld_t + 4][w * u4_per_tile + ld_u4]
+                                exp_hi = packed_u4[min(p_base + 4 + ld_t, total_blocks - 1)][g_w][
+                                    ld_u4
+                                ]
+                                assert got_hi == exp_hi
+                buf_idx ^= 1
+
+    # 3. Verify coalesced epilogue index mapping e -> (m_loc = e >> 4, r_loc = e & 15) is a bijection
+    #    and keeps 16 consecutive threads on 16 contiguous rows for a single m_loc.
+    for m_cap in (8, 16):
+        pairs = [(e >> 4, e & 15) for e in range(16 * m_cap)]
+        assert len(set(pairs)) == 16 * m_cap
+        for m_loc in range(m_cap):
+            slice_16 = pairs[m_loc * 16 : (m_loc + 1) * 16]
+            assert slice_16 == [(m_loc, r) for r in range(16)]
+
+
+def test_return_x_bias_dispatch_and_fallback(monkeypatch):
+    """Verify return_x_bias dispatches to *_xbias when available and falls back cleanly otherwise."""
+    calls: list[str] = []
+
+    def fake_rmsnorm(x, res, nw, signs, eps, pad_in, sub_dim, w_off, normed_out):
+        del res, nw, signs, eps, pad_in, sub_dim, w_off, normed_out
+        calls.append("rmsnorm_3")
+        return (
+            torch.zeros((2, 128), dtype=torch.int8),
+            torch.ones((2, 1), dtype=torch.float32),
+            x,
+        )
+
+    def fake_rmsnorm_xbias(x, res, nw, signs, eps, pad_in, sub_dim, w_off, normed_out):
+        del res, nw, signs, eps, pad_in, sub_dim, w_off, normed_out
+        calls.append("rmsnorm_4")
+        return (
+            torch.zeros((2, 128), dtype=torch.int8),
+            torch.ones((2, 1), dtype=torch.float32),
+            torch.zeros((2, 2), dtype=torch.int32),
+            x,
+        )
+
+    def fake_swiglu(gate_up, signs, pad_in, sub_dim):
+        del gate_up, signs, pad_in, sub_dim
+        calls.append("swiglu_2")
+        return (
+            torch.zeros((2, 128), dtype=torch.int8),
+            torch.ones((2, 1), dtype=torch.float32),
+        )
+
+    def fake_swiglu_xbias(gate_up, signs, pad_in, sub_dim):
+        del gate_up, signs, pad_in, sub_dim
+        calls.append("swiglu_3")
+        return (
+            torch.zeros((2, 128), dtype=torch.int8),
+            torch.ones((2, 1), dtype=torch.float32),
+            torch.zeros((2, 2), dtype=torch.int32),
+        )
+
+    x = torch.zeros((2, 128), dtype=torch.bfloat16)
+    nw = torch.ones((128,), dtype=torch.bfloat16)
+    signs = torch.ones((128,), dtype=torch.int8)
+    gate_up = torch.zeros((2, 256), dtype=torch.bfloat16)
+
+    # 1. Compiled extension with *_xbias symbols: return_x_bias=True calls 4-tuple/3-tuple ops.
+    ext_with_xbias = SimpleNamespace(
+        mate_cuda_residual_rmsnorm_fwht_i8=fake_rmsnorm,
+        mate_cuda_residual_rmsnorm_fwht_i8_xbias=fake_rmsnorm_xbias,
+        mate_cuda_swiglu_packed_fwht_i8=fake_swiglu,
+        mate_cuda_swiglu_packed_fwht_i8_xbias=fake_swiglu_xbias,
+    )
+    monkeypatch.setattr(_ops_gemv, "get_cuda_ext", lambda: ext_with_xbias)
+
+    out_rms_default = _ops_gemv.residual_rmsnorm_fwht_i8(x, None, nw, signs)
+    assert len(out_rms_default) == 3
+    out_rms_xb = _ops_gemv.residual_rmsnorm_fwht_i8(x, None, nw, signs, return_x_bias=True)
+    assert len(out_rms_xb) == 4
+    out_sw_default = _ops_gemv.swiglu_packed_fwht_i8(gate_up, signs)
+    assert len(out_sw_default) == 2
+    out_sw_xb = _ops_gemv.swiglu_packed_fwht_i8(gate_up, signs, return_x_bias=True)
+    assert len(out_sw_xb) == 3
+    assert calls == ["rmsnorm_3", "rmsnorm_4", "swiglu_2", "swiglu_3"]
+    calls.clear()
+
+    # 2. Legacy compiled extension without *_xbias symbols: return_x_bias=True falls back cleanly.
+    ext_legacy = SimpleNamespace(
+        mate_cuda_residual_rmsnorm_fwht_i8=fake_rmsnorm,
+        mate_cuda_swiglu_packed_fwht_i8=fake_swiglu,
+    )
+    monkeypatch.setattr(_ops_gemv, "get_cuda_ext", lambda: ext_legacy)
+
+    out_rms_fb = _ops_gemv.residual_rmsnorm_fwht_i8(x, None, nw, signs, return_x_bias=True)
+    assert len(out_rms_fb) == 3
+    out_sw_fb = _ops_gemv.swiglu_packed_fwht_i8(gate_up, signs, return_x_bias=True)
+    assert len(out_sw_fb) == 2
+    assert calls == ["rmsnorm_3", "swiglu_2"]
