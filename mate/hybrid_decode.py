@@ -3247,6 +3247,14 @@ class HybridFastDecodeRunner:
             )
         elif hasattr(self._draft_router, "ar_drafter") and self._draft_router.ar_drafter is None:
             self._draft_router.ar_drafter = drafter
+        import sys as _sys
+
+        q_label = "Int4" if quantize_4bit else "BF16"
+        print(
+            f"[mate] Attached NativeMTPDrafter ({q_label}) from {mtp_path.name}.",
+            file=_sys.stderr,
+            flush=True,
+        )
         return True
 
     def _maybe_auto_attach_native_mtp(self) -> bool:

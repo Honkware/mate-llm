@@ -5872,6 +5872,15 @@ class MateEngine:
         ):
             router = getattr(self, "_step_spec_router", None)
             if router is None:
+                if (
+                    self.speculative in ("auto", "router", "native_mtp", "mtp")
+                    and self.draft_model is None
+                    and hasattr(self.step_backend, "_maybe_auto_attach_native_mtp")
+                ):
+                    try:
+                        self.step_backend._maybe_auto_attach_native_mtp()
+                    except Exception:
+                        pass
                 backend_router = (
                     getattr(self.step_backend, "_draft_router", None)
                     or getattr(self.step_backend, "_default_draft_router", None)
@@ -5915,12 +5924,17 @@ class MateEngine:
                         )
                     )
                 else:
-                    from .speculative import _make_default_auto_router
+                    # No neural drafter found: use lightweight suffix-only matching so
+                    # greedy decode stays on the fast M=1 CUDA Graph instead of running
+                    # expensive M=4/M=8 tree-verify with empty token-recycling drafts.
+                    from .speculative import UnifiedSpeculatorRouter, UnifiedSpeculatorRouterConfig
 
-                    router = _make_default_auto_router(
-                        max_verify_len=8,
-                        model=self.model,
-                        device=getattr(self.step_backend, "device", None),
+                    router = UnifiedSpeculatorRouter(
+                        config=UnifiedSpeculatorRouterConfig(
+                            use_token_recycling=False,
+                            use_tree_verify=False,
+                            max_verify_len=8,
+                        )
                     )
                 self._step_spec_router = router
 
@@ -6023,6 +6037,7 @@ class MateEngine:
                                             getattr(item, "tok_per_sec", 0.0)
                                             or ((emitted_tokens / elapsed) if emitted_tokens else 0.0)
                                         ),
+                                        predicted_ms=elapsed * 1000.0,
                                         kv_compression_ratio=kv_ratio,
                                         stop_sequence=getattr(item, "stop_sequence", None),
                                     )
