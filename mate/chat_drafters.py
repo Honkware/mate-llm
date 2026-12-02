@@ -22,11 +22,20 @@ from ._policy import RoleQuantPolicy
 from ._sampling import _logits_to_probs, _sample_from_probs
 from .cuda_ext._ops_spec import (
     DFLASH_ATTN_SPLITS,
+    INT4_EPI_TOPK16,
+    choose_int4_group_size,
     dflash2_candidate_selector,
     dflash2_grouped_dynamic_conv,
     dflash_gqa_attn,
     dflash_rope_kv_append,
     gather_layer_taps,
+    has_dflash_int4_ops,
+    has_rmsnorm_op,
+    int4_gemm,
+    int4_rescore_topk,
+    pack_int4_half_split,
+    rmsnorm,
+    unpack_int4_half_split,
 )
 from .fast_decode import FastDecodeRunner
 from .hf import quantize_model
@@ -38,6 +47,7 @@ from .speculative import (
     UnifiedSpeculatorRouterConfig,
     _DraftDistribution,
     _build_tree_ancestor_masks,
+    get_int4_scratch_workspace,
 )
 
 
@@ -73,21 +83,525 @@ def default_eagle3_target_layer_ids(num_target_layers: int) -> tuple[int, int, i
 
 
 class _RMSNorm(nn.Module):
-    def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
+    def __init__(self, hidden_size: int, eps: float = 1e-6, weight_offset: float = 0.0) -> None:
         super().__init__()
         self.hidden_size = int(hidden_size)
         self.weight = nn.Parameter(torch.ones(self.hidden_size))
         self.eps = float(eps)
+        self.weight_offset = float(weight_offset)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         w = self.weight
-        if w.device != x.device or w.dtype != x.dtype:
-            w = w.to(device=x.device, dtype=x.dtype)
+        if w.device != x.device:
+            w = w.to(device=x.device)
+        if (x.is_cuda and has_rmsnorm_op()) or self.weight_offset != 0.0:
+            return rmsnorm(x, w, self.eps, weight_offset=self.weight_offset)
+        if w.dtype != x.dtype:
+            w = w.to(dtype=x.dtype)
         if hasattr(F, "rms_norm"):
             return F.rms_norm(x, (self.hidden_size,), w, self.eps)
         xf = x.to(torch.float32)
         inv_rms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         return (xf * inv_rms).to(dtype=x.dtype) * w
+
+
+def _resolve_draft_head_svd_rank(vocab_size: int, hidden_size: int) -> int:
+    """Resolve SVD screening rank from MATE_DRAFT_HEAD_SVD_RANK (opt-in; default 0 for lossless full-K INT4)."""
+    raw = os.environ.get("MATE_DRAFT_HEAD_SVD_RANK", "0").strip()
+    if raw in ("", "0", "false", "False", "off", "OFF", "none", "None"):
+        return 0
+    try:
+        req = int(raw)
+    except ValueError:
+        req = 0
+    if req <= 0:
+        return 0
+    v = int(vocab_size)
+    k = int(hidden_size)
+    if v < 65536 or k < 2048:
+        return 0
+    max_rank = max(32, min(1024, (k // 2 // 32) * 32))
+    aligned = ((req + 31) // 32) * 32
+    return max(32, min(aligned, max_rank))
+
+
+def _resolve_draft_head_screen_k(vocab_size: int) -> int:
+    """Resolve stage-1 screening candidate count C_screen from MATE_DRAFT_HEAD_SCREEN_K (default 128)."""
+    raw = os.environ.get("MATE_DRAFT_HEAD_SCREEN_K", "128").strip()
+    try:
+        req = int(raw)
+    except ValueError:
+        req = 128
+    return max(16, min(256, req, int(vocab_size)))
+
+
+@torch.no_grad()
+def _compute_chunked_svd_basis(
+    *,
+    vocab_size: int,
+    in_features: int,
+    rank: int,
+    device: torch.device,
+    compute_dtype: torch.dtype,
+    row_chunk_fn: Any,
+    chunk_rows: int = 8192,
+    power_iters: int = 2,
+    oversample: int = 32,
+) -> torch.Tensor:
+    """Compute top-R right singular basis V_basis [K, R] via low-VRAM chunked subspace iteration.
+
+    Peak scratch memory stays under ~100 MB even for V=248K, K=5120 because only
+    [chunk_rows, R_over] and [K, R_over] tensors are ever materialized.
+    """
+    k = int(in_features)
+    v = int(vocab_size)
+    r = max(1, min(int(rank), k, v))
+    r_over = min(k, v, r + max(0, int(oversample)))
+    step = max(1, int(chunk_rows))
+    mm_dtype = compute_dtype if (device.type == "cuda" and compute_dtype in (torch.bfloat16, torch.float16, torch.float32)) else torch.float32
+
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(0x4D415445)
+    q = torch.randn((k, r_over), generator=gen, dtype=torch.float32).to(device=device)
+    q, _ = torch.linalg.qr(q, mode="reduced")
+
+    for _ in range(max(1, int(power_iters))):
+        z = torch.zeros((k, r_over), dtype=torch.float32, device=device)
+        q_mm = q.to(dtype=mm_dtype)
+        for r0 in range(0, v, step):
+            r1 = min(r0 + step, v)
+            w_c = row_chunk_fn(r0, r1, mm_dtype)
+            y_c = torch.mm(w_c, q_mm)
+            z.add_(torch.mm(w_c.t(), y_c).to(dtype=torch.float32))
+            del w_c, y_c
+        del q_mm
+        q, _ = torch.linalg.qr(z, mode="reduced")
+        del z
+
+    gram = torch.zeros((r_over, r_over), dtype=torch.float32, device=device)
+    q_mm = q.to(dtype=mm_dtype)
+    for r0 in range(0, v, step):
+        r1 = min(r0 + step, v)
+        w_c = row_chunk_fn(r0, r1, mm_dtype)
+        y_c = torch.mm(w_c, q_mm).to(dtype=torch.float32)
+        gram.add_(torch.mm(y_c.t(), y_c))
+        del w_c, y_c
+    del q_mm
+
+    _, eigvecs = torch.linalg.eigh(gram)
+    top_vecs = eigvecs[:, -r:].flip(-1).contiguous()
+    v_basis = torch.mm(q, top_vecs).contiguous()
+    del q, gram, eigvecs, top_vecs
+    return v_basis
+
+
+@torch.no_grad()
+def _pack_projected_screen_q4(
+    *,
+    vocab_size: int,
+    rank: int,
+    v_basis: torch.Tensor,
+    bias: torch.Tensor | None,
+    device: torch.device,
+    out_dtype: torch.dtype,
+    row_chunk_fn: Any,
+    screen_group_size: int = 64,
+    chunk_rows: int = 8192,
+) -> Int4MtpLinear:
+    """Project W @ V_basis in row chunks and pack directly into a compact Int4MtpLinear."""
+    v = int(vocab_size)
+    r = int(rank)
+    eff_g = choose_int4_group_size(r, screen_group_size)
+    r_pad = max(32, ((r + 31) // 32) * 32)
+    scale_dtype = torch.float16 if out_dtype == torch.float16 else torch.bfloat16
+    mm_dtype = out_dtype if (device.type == "cuda" and out_dtype in (torch.bfloat16, torch.float16, torch.float32)) else torch.float32
+    vb_mm = v_basis.to(device=device, dtype=mm_dtype).contiguous()
+
+    qw = torch.empty((v, r_pad // 2), dtype=torch.uint8, device=device)
+    qs = torch.empty((v, r_pad // eff_g), dtype=scale_dtype, device=device)
+    step = max(1, int(chunk_rows))
+    for r0 in range(0, v, step):
+        r1 = min(r0 + step, v)
+        w_c = row_chunk_fn(r0, r1, mm_dtype)
+        w_low_c = torch.mm(w_c, vb_mm).to(dtype=out_dtype)
+        qw_c, qs_c, _ = pack_int4_half_split(w_low_c, group_size=eff_g, chunk_rows=r1 - r0)
+        qw[r0:r1].copy_(qw_c)
+        qs[r0:r1].copy_(qs_c)
+        del w_c, w_low_c, qw_c, qs_c
+    del vb_mm
+
+    b_dev = None if bias is None else (bias if bias.device == device else bias.to(device=device))
+    return Int4MtpLinear(
+        qweight=qw,
+        qscale=qs,
+        in_features=r,
+        out_features=v,
+        bias=b_dev,
+        group_size=eff_g,
+        out_dtype=out_dtype,
+    )
+
+
+class ScreenedInt4DraftHead(nn.Module):
+    """Model-agnostic two-stage SVD low-rank screened INT4 draft head (CUDA-Graph safe).
+
+    Stage 1 projects hidden states into the top-R right singular subspace of the lm_head
+    and screens the full vocabulary in compact INT4 (e.g. 13x-20x smaller bandwidth) to
+    produce C_screen candidates per token position.
+    Stage 2 rescores those C_screen candidates with the exact full-K INT4 weights via
+    ``mate_cuda_int4_rescore_topk`` and emits the exact sorted Top-K.
+    """
+
+    def __init__(
+        self,
+        full_q4: Int4MtpLinear,
+        screen_q4: Int4MtpLinear,
+        v_basis: torch.Tensor,
+        *,
+        screen_k: int = 128,
+    ) -> None:
+        super().__init__()
+        self.full_q4 = full_q4
+        self.screen_q4 = screen_q4
+        self.in_features = int(full_q4.in_features)
+        self.out_features = int(full_q4.out_features)
+        self.svd_rank = int(v_basis.shape[1])
+        self.screen_k = max(16, min(256, int(screen_k), self.out_features))
+        self.register_buffer("v_basis", v_basis.detach().to(dtype=full_q4.dtype).contiguous())
+        self._scratch_dev: torch.device | None = None
+        self._scratch_dtype: torch.dtype | None = None
+        self._h_low_buf: torch.Tensor | None = None
+        self._screen_vals_buf: torch.Tensor | None = None
+        self._screen_idx_buf: torch.Tensor | None = None
+        self._rescore_scores_buf: torch.Tensor | None = None
+        self._rescore_ids_buf: torch.Tensor | None = None
+        self._argmax_val_buf: torch.Tensor | None = None
+        self._argmax_idx_buf: torch.Tensor | None = None
+        self._ensure_scratch(full_q4.qweight.device, full_q4.dtype)
+
+    @property
+    def qweight(self) -> torch.Tensor:
+        return self.full_q4.qweight
+
+    @property
+    def qscales(self) -> torch.Tensor:
+        return self.full_q4.qscales
+
+    @property
+    def bias(self) -> torch.Tensor | None:
+        return self.full_q4.bias
+
+    @property
+    def k_pad(self) -> int:
+        return int(self.full_q4.k_pad)
+
+    @property
+    def group_size(self) -> int:
+        return int(self.full_q4.group_size)
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return self.full_q4.dtype
+
+    def ensure_workspace(self, m_rows: int) -> None:
+        from .cuda_ext._ops_spec import INT4_EPI_TOPK16
+        from .speculative import get_int4_scratch_workspace
+
+        dev = self.full_q4.qweight.device
+        self._ensure_scratch(dev, self.full_q4.dtype)
+        ws = get_int4_scratch_workspace(dev)
+        ws.ensure(
+            m_rows,
+            self.screen_q4.k_pad,
+            self.screen_q4.group_size,
+            self.screen_q4.out_features,
+            INT4_EPI_TOPK16,
+        )
+        ws.ensure(
+            m_rows,
+            self.full_q4.k_pad,
+            self.full_q4.group_size,
+            self.full_q4.out_features,
+            INT4_EPI_TOPK16,
+        )
+
+    def _ensure_scratch(self, device: torch.device, dtype: torch.dtype) -> None:
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return
+        if (
+            self._scratch_dev == device
+            and self._scratch_dtype == dtype
+            and self._h_low_buf is not None
+            and self._screen_idx_buf is not None
+        ):
+            return
+        c_cap = self.screen_k
+        self._scratch_dev = device
+        self._scratch_dtype = dtype
+        self._h_low_buf = torch.empty((16, self.svd_rank), dtype=dtype, device=device)
+        self._screen_vals_buf = torch.empty((16, c_cap), dtype=torch.float32, device=device)
+        self._screen_idx_buf = torch.empty((16, c_cap), dtype=torch.int64, device=device)
+        self._rescore_scores_buf = torch.empty((16, c_cap), dtype=torch.float32, device=device)
+        self._rescore_ids_buf = torch.empty((16, c_cap), dtype=torch.int64, device=device)
+        self._argmax_val_buf = torch.empty((16, 1), dtype=torch.float32, device=device)
+        self._argmax_idx_buf = torch.empty((16, 1), dtype=torch.int64, device=device)
+
+    @classmethod
+    @torch.no_grad()
+    def from_weight(
+        cls,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        *,
+        group_size: int = 128,
+        svd_rank: int = 384,
+        screen_k: int = 128,
+        screen_group_size: int = 64,
+        chunk_rows: int = 8192,
+        power_iters: int = 2,
+    ) -> ScreenedInt4DraftHead:
+        if weight.ndim != 2:
+            raise ValueError(f"weight must be 2D [V, K], got shape {tuple(weight.shape)}")
+        v, k = int(weight.shape[0]), int(weight.shape[1])
+        dev = weight.device
+        out_dtype = weight.dtype if weight.dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
+        r = max(32, min(((int(svd_rank) + 31) // 32) * 32, k))
+
+        def _dense_chunk(r0: int, r1: int, mm_dtype: torch.dtype) -> torch.Tensor:
+            w_slice = weight[r0:r1]
+            if w_slice.device != dev or w_slice.dtype != mm_dtype:
+                return w_slice.to(device=dev, dtype=mm_dtype)
+            return w_slice
+
+        v_basis = _compute_chunked_svd_basis(
+            vocab_size=v,
+            in_features=k,
+            rank=r,
+            device=dev,
+            compute_dtype=out_dtype,
+            row_chunk_fn=_dense_chunk,
+            chunk_rows=chunk_rows,
+            power_iters=power_iters,
+        )
+        screen_q4 = _pack_projected_screen_q4(
+            vocab_size=v,
+            rank=int(v_basis.shape[1]),
+            v_basis=v_basis,
+            bias=bias,
+            device=dev,
+            out_dtype=out_dtype,
+            row_chunk_fn=_dense_chunk,
+            screen_group_size=screen_group_size,
+            chunk_rows=chunk_rows,
+        )
+        full_q4 = Int4MtpLinear.from_weight(weight, bias, group_size=group_size)
+        return cls(full_q4, screen_q4, v_basis, screen_k=screen_k)
+
+    @classmethod
+    @torch.no_grad()
+    def from_int4_linear(
+        cls,
+        full_q4: Int4MtpLinear,
+        *,
+        svd_rank: int = 384,
+        screen_k: int = 128,
+        screen_group_size: int = 64,
+        chunk_rows: int = 8192,
+        power_iters: int = 2,
+    ) -> ScreenedInt4DraftHead:
+        v = int(full_q4.out_features)
+        k = int(full_q4.in_features)
+        dev = full_q4.qweight.device
+        out_dtype = full_q4.dtype if full_q4.dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
+        r = max(32, min(((int(svd_rank) + 31) // 32) * 32, k))
+
+        def _q4_chunk(r0: int, r1: int, mm_dtype: torch.dtype) -> torch.Tensor:
+            return unpack_int4_half_split(
+                full_q4.qweight[r0:r1],
+                full_q4.qscale[r0:r1],
+                k,
+                full_q4.group_size,
+                dtype=mm_dtype,
+            )
+
+        v_basis = _compute_chunked_svd_basis(
+            vocab_size=v,
+            in_features=k,
+            rank=r,
+            device=dev,
+            compute_dtype=out_dtype,
+            row_chunk_fn=_q4_chunk,
+            chunk_rows=chunk_rows,
+            power_iters=power_iters,
+        )
+        screen_q4 = _pack_projected_screen_q4(
+            vocab_size=v,
+            rank=int(v_basis.shape[1]),
+            v_basis=v_basis,
+            bias=full_q4.bias,
+            device=dev,
+            out_dtype=out_dtype,
+            row_chunk_fn=_q4_chunk,
+            screen_group_size=screen_group_size,
+            chunk_rows=chunk_rows,
+        )
+        return cls(full_q4, screen_q4, v_basis, screen_k=screen_k)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
+        softcap: float | None = None,
+    ) -> torch.Tensor:
+        return self.full_q4.forward(x, out=out, softcap=softcap)
+
+    def forward_topk(
+        self,
+        x: torch.Tensor,
+        k: int = 16,
+        *,
+        valid_vocab_size: int | None = None,
+        softcap: float | None = None,
+        out_vals: torch.Tensor | None = None,
+        out_idx: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        x_2d = x.reshape(-1, self.in_features)
+        m = int(x_2d.shape[0])
+        tk = int(k)
+        if m == 0 or m > 16 or not (1 <= tk <= 16):
+            return self.full_q4.forward_topk(
+                x,
+                k=tk,
+                valid_vocab_size=valid_vocab_size,
+                softcap=softcap,
+                out_vals=out_vals,
+                out_idx=out_idx,
+            )
+
+        dev = x_2d.device
+        self._ensure_scratch(dev, x_2d.dtype)
+        assert self._h_low_buf is not None
+        assert self._screen_vals_buf is not None
+        assert self._screen_idx_buf is not None
+        assert self._rescore_scores_buf is not None
+        assert self._rescore_ids_buf is not None
+
+        cap = float(softcap) if (softcap is not None and softcap > 0.0) else 0.0
+        eff_v = int(valid_vocab_size) if (valid_vocab_size is not None and valid_vocab_size > 0) else 0
+        eff_vocab_cap = eff_v if (0 < eff_v < self.out_features) else self.out_features
+        eff_c = max(tk, min(self.screen_k, eff_vocab_cap))
+
+        vb = self.v_basis
+        if vb.device != dev or vb.dtype != x_2d.dtype:
+            vb = vb.to(device=dev, dtype=x_2d.dtype)
+        h_low = self._h_low_buf[:m]
+        torch.mm(x_2d, vb, out=h_low)
+
+        s_vals = self._screen_vals_buf[:m, :eff_c].contiguous() if eff_c != self.screen_k else self._screen_vals_buf[:m]
+        s_idx = self._screen_idx_buf[:m, :eff_c].contiguous() if eff_c != self.screen_k else self._screen_idx_buf[:m]
+
+        if h_low.is_cuda and self.screen_q4.qweight.is_cuda and has_dflash_int4_ops():
+            ws = get_int4_scratch_workspace(dev)
+            x_q8, x_sc, x_s8, c_vals, c_idx = ws.get_buffers(
+                m,
+                self.screen_q4.k_pad,
+                self.screen_q4.group_size,
+                self.screen_q4.out_features,
+                INT4_EPI_TOPK16,
+            )
+            int4_gemm(
+                h_low,
+                self.screen_q4.qweight,
+                self.screen_q4.qscale,
+                self.screen_q4.group_size,
+                bias=self.screen_q4.bias,
+                softcap=0.0,
+                epilogue_mode=INT4_EPI_TOPK16,
+                valid_vocab_size=eff_v,
+                top_k=eff_c,
+                x_q8_u32=x_q8,
+                x_scale=x_sc,
+                x_sum8=x_s8,
+                cta_vals=c_vals,
+                cta_idx=c_idx,
+                out_vals=s_vals,
+                out_idx=s_idx,
+            )
+        else:
+            int4_gemm(
+                h_low,
+                self.screen_q4.qweight,
+                self.screen_q4.qscale,
+                self.screen_q4.group_size,
+                bias=self.screen_q4.bias,
+                softcap=0.0,
+                epilogue_mode=INT4_EPI_TOPK16,
+                valid_vocab_size=eff_v,
+                top_k=eff_c,
+                out_vals=s_vals,
+                out_idx=s_idx,
+            )
+
+        tv = out_vals if out_vals is not None else torch.empty((m, tk), dtype=torch.float32, device=dev)
+        ti = out_idx if out_idx is not None else torch.empty((m, tk), dtype=torch.int64, device=dev)
+        int4_rescore_topk(
+            x_2d,
+            self.full_q4.qweight,
+            self.full_q4.qscale,
+            self.full_q4.group_size,
+            s_idx,
+            bias=self.full_q4.bias,
+            valid_vocab_size=eff_v,
+            softcap=cap,
+            top_k=tk,
+            scratch_scores=self._rescore_scores_buf[:m],
+            scratch_ids=self._rescore_ids_buf[:m],
+            out_vals=tv,
+            out_idx=ti,
+        )
+        return tv, ti
+
+    def forward_argmax(
+        self,
+        x: torch.Tensor,
+        *,
+        valid_vocab_size: int | None = None,
+        softcap: float | None = None,
+        d2t: torch.Tensor | None = None,
+        out_tok: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        x_2d = x.reshape(-1, self.in_features)
+        m = int(x_2d.shape[0])
+        if m == 0 or m > 16:
+            return self.full_q4.forward_argmax(
+                x,
+                valid_vocab_size=valid_vocab_size,
+                softcap=softcap,
+                d2t=d2t,
+                out_tok=out_tok,
+            )
+
+        dev = x_2d.device
+        self._ensure_scratch(dev, x_2d.dtype)
+        assert self._argmax_val_buf is not None
+        assert self._argmax_idx_buf is not None
+
+        _, top1_idx = self.forward_topk(
+            x_2d,
+            k=1,
+            valid_vocab_size=valid_vocab_size,
+            softcap=softcap,
+            out_vals=self._argmax_val_buf[:m],
+            out_idx=self._argmax_idx_buf[:m],
+        )
+        toks = top1_idx.view(m)
+        if d2t is not None and d2t.numel() >= self.out_features:
+            toks = toks + d2t.to(device=dev, dtype=torch.int64)[toks]
+        if out_tok is not None:
+            out_tok.view(-1)[:m].copy_(toks.to(dtype=out_tok.dtype))
+            return out_tok
+        return toks.clone()
 
 
 class _SwiGLUMLP(nn.Module):
@@ -1014,7 +1528,9 @@ class _GroupedDynamicCausalConv(nn.Module):
         self.group_size = int(group_size)
         groups = hidden_size // self.group_size
         self.base_kernel = nn.Parameter(torch.empty(2, self.kernel_size, hidden_size))
-        self.kernel_projection = nn.Linear(hidden_size, 2 * self.kernel_size * groups, bias=False)
+        self.kernel_projection: nn.Module = nn.Linear(
+            hidden_size, 2 * self.kernel_size * groups, bias=False
+        )
 
     def prepare(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         groups = hidden.shape[-1] // self.group_size
@@ -1057,7 +1573,7 @@ class _DFlash2CandidateSelector(nn.Module):
         self.top_k = int(top_k)
         self.predecessor_codebook = nn.Embedding(int(vocab_size), int(rank))
         self.successor_codebook = nn.Embedding(int(vocab_size), int(rank))
-        self.hidden_projection = nn.Linear(int(hidden_size), int(rank), bias=False)
+        self.hidden_projection: nn.Module = nn.Linear(int(hidden_size), int(rank), bias=False)
         self._rng_seed: int = 0x517CC1B727220A95
         self._scratch_dev: torch.device | None = None
         self._anchor_buf: torch.Tensor | None = None
@@ -1557,26 +2073,56 @@ class HFDFlashDrafter(nn.Module):
             self._dtype = w.dtype
             self._init_static_buffers(w.device, w.dtype)
             q4_head = object.__getattribute__(self, "_draft_int4_lm_head")
-            if isinstance(q4_head, Int4MtpLinear) and q4_head.qweight.device != w.device:
-                object.__setattr__(self, "_draft_int4_lm_head", q4_head.to(device=w.device))
+            if isinstance(q4_head, (Int4MtpLinear, ScreenedInt4DraftHead)) and q4_head.qweight.device != w.device:
+                moved = q4_head.to(device=w.device)
+                if isinstance(moved, ScreenedInt4DraftHead):
+                    moved._ensure_scratch(w.device, w.dtype)
+                object.__setattr__(self, "_draft_int4_lm_head", moved)
 
     @torch.no_grad()
-    def _build_draft_int4_lm_head(self, group_size: int = 128) -> Int4MtpLinear | None:
+    def _build_draft_int4_lm_head(
+        self, group_size: int = 128
+    ) -> Int4MtpLinear | ScreenedInt4DraftHead | None:
         lm_head = self.lm_head_module
+        if isinstance(lm_head, ScreenedInt4DraftHead):
+            head = lm_head if lm_head.qweight.device == self._device else lm_head.to(device=self._device)
+            object.__setattr__(self, "_draft_int4_lm_head", head)
+            self._invalidate_propose_graph()
+            return head
         if isinstance(lm_head, Int4MtpLinear):
             q4 = lm_head if lm_head.qweight.device == self._device else lm_head.to(device=self._device)
-            object.__setattr__(self, "_draft_int4_lm_head", q4)
+            svd_rank = _resolve_draft_head_svd_rank(q4.out_features, q4.in_features)
+            head: Int4MtpLinear | ScreenedInt4DraftHead = (
+                ScreenedInt4DraftHead.from_int4_linear(
+                    q4,
+                    svd_rank=svd_rank,
+                    screen_k=_resolve_draft_head_screen_k(q4.out_features),
+                )
+                if svd_rank > 0
+                else q4
+            )
+            object.__setattr__(self, "_draft_int4_lm_head", head)
             self._invalidate_propose_graph()
-            return q4
+            return head
         w, b = _dense_lm_head_weight_bias_from(lm_head)
         if w is None:
             return None
         w_dev = w if w.device == self._device else w.to(device=self._device)
         b_dev = None if b is None else (b if b.device == self._device else b.to(device=self._device))
-        q4 = Int4MtpLinear.from_weight(w_dev, b_dev, group_size=group_size)
-        object.__setattr__(self, "_draft_int4_lm_head", q4)
+        svd_rank = _resolve_draft_head_svd_rank(int(w_dev.shape[0]), int(w_dev.shape[1]))
+        if svd_rank > 0:
+            head = ScreenedInt4DraftHead.from_weight(
+                w_dev,
+                b_dev,
+                group_size=group_size,
+                svd_rank=svd_rank,
+                screen_k=_resolve_draft_head_screen_k(int(w_dev.shape[0])),
+            )
+        else:
+            head = Int4MtpLinear.from_weight(w_dev, b_dev, group_size=group_size)
+        object.__setattr__(self, "_draft_int4_lm_head", head)
         self._invalidate_propose_graph()
-        return q4
+        return head
 
     @torch.no_grad()
     def quantize_int4_(
@@ -1587,6 +2133,7 @@ class HFDFlashDrafter(nn.Module):
         """Quantize DFlash backbone (with fused kv_proj_q4 and gate_up_q4) and attach _draft_int4_lm_head."""
         self._ensure_kv_device_dtype()
         self._invalidate_propose_graph()
+        quantize_aux = os.environ.get("MATE_DFLASH_INT4_AUX", "0").strip() == "1"
         if isinstance(self.fc, nn.Linear):
             self.fc = Int4MtpLinear.from_weight(self.fc.weight, self.fc.bias, group_size=group_size)
         for layer in self.layers:
@@ -1631,6 +2178,32 @@ class HFDFlashDrafter(nn.Module):
                     attn.o_proj.weight, attn.o_proj.bias, group_size=group_size
                 )
             layer.mlp.quantize_int4_(group_size=group_size)
+            if quantize_aux:
+                if (
+                    layer.attention_conv is not None
+                    and isinstance(layer.attention_conv.kernel_projection, nn.Linear)
+                ):
+                    kp = layer.attention_conv.kernel_projection
+                    layer.attention_conv.kernel_projection = Int4MtpLinear.from_weight(
+                        kp.weight, kp.bias, group_size=group_size
+                    )
+                if (
+                    layer.mlp_conv is not None
+                    and isinstance(layer.mlp_conv.kernel_projection, nn.Linear)
+                ):
+                    kp = layer.mlp_conv.kernel_projection
+                    layer.mlp_conv.kernel_projection = Int4MtpLinear.from_weight(
+                        kp.weight, kp.bias, group_size=group_size
+                    )
+        if (
+            quantize_aux
+            and self.candidate_selector is not None
+            and isinstance(self.candidate_selector.hidden_projection, nn.Linear)
+        ):
+            hp = self.candidate_selector.hidden_projection
+            self.candidate_selector.hidden_projection = Int4MtpLinear.from_weight(
+                hp.weight, hp.bias, group_size=group_size
+            )
         if quantize_lm_head:
             self._build_draft_int4_lm_head(group_size=group_size)
         self.quantized_int4 = True
@@ -3036,19 +3609,35 @@ class HFEagle3Drafter(nn.Module):
             self._dtype = w.dtype
             self._init_static_buffers(w.device, w.dtype)
             q4_head = object.__getattribute__(self, "_draft_int4_lm_head")
-            if isinstance(q4_head, Int4MtpLinear) and q4_head.qweight.device != w.device:
-                object.__setattr__(self, "_draft_int4_lm_head", q4_head.to(device=w.device))
+            if isinstance(q4_head, (Int4MtpLinear, ScreenedInt4DraftHead)) and q4_head.qweight.device != w.device:
+                moved = q4_head.to(device=w.device)
+                if isinstance(moved, ScreenedInt4DraftHead):
+                    moved._ensure_scratch(w.device, w.dtype)
+                object.__setattr__(self, "_draft_int4_lm_head", moved)
 
     @torch.no_grad()
-    def _build_draft_int4_lm_head(self, group_size: int = 128) -> Int4MtpLinear | None:
+    def _build_draft_int4_lm_head(
+        self, group_size: int = 128
+    ) -> Int4MtpLinear | ScreenedInt4DraftHead | None:
         w, b = _dense_lm_head_weight_bias_from(self.lm_head)
         if w is None:
             return None
         w_dev = w if w.device == self._device else w.to(device=self._device)
         b_dev = None if b is None else (b if b.device == self._device else b.to(device=self._device))
-        q4 = Int4MtpLinear.from_weight(w_dev, b_dev, group_size=group_size)
-        object.__setattr__(self, "_draft_int4_lm_head", q4)
-        return q4
+        svd_rank = _resolve_draft_head_svd_rank(int(w_dev.shape[0]), int(w_dev.shape[1]))
+        head: Int4MtpLinear | ScreenedInt4DraftHead = (
+            ScreenedInt4DraftHead.from_weight(
+                w_dev,
+                b_dev,
+                group_size=group_size,
+                svd_rank=svd_rank,
+                screen_k=_resolve_draft_head_screen_k(int(w_dev.shape[0])),
+            )
+            if svd_rank > 0
+            else Int4MtpLinear.from_weight(w_dev, b_dev, group_size=group_size)
+        )
+        object.__setattr__(self, "_draft_int4_lm_head", head)
+        return head
 
     @torch.no_grad()
     def quantize_int4_(
@@ -4051,6 +4640,7 @@ __all__ = [
     "HFEagle3Drafter",
     "Qwen3DFlashAttention",
     "Qwen3DFlashDecoderLayer",
+    "ScreenedInt4DraftHead",
     "SmallModelDrafter",
     "build_target_layer_ids",
     "default_eagle3_target_layer_ids",

@@ -3072,6 +3072,167 @@ __global__ void __launch_bounds__(256) int4_topk16_stage2_kernel(
     }
 }
 
+__device__ __forceinline__ uint32_t float_to_ordered_u32(float v) {
+    const uint32_t u = __float_as_uint(v);
+    return (u & 0x80000000U) ? (~u) : (u ^ 0x80000000U);
+}
+
+// Stage-2 exact top-k (16 < top_k <= 256) radix-select reducer across CTAs (CUDA-Graph safe).
+// Outputs the exact top_k highest-scoring (val, idx) candidates (unordered) for stage-2 rescoring.
+__global__ void __launch_bounds__(256) int4_topk_radix_stage2_kernel(
+    const float* __restrict__ cta_top_vals,
+    const int32_t* __restrict__ cta_top_idx,
+    int32_t M,
+    int32_t total_cands,
+    int32_t top_k,
+    float* __restrict__ out_vals,
+    void* __restrict__ out_idx,
+    bool out_is_i32) {
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M) return;
+
+    const float* v_row = cta_top_vals + static_cast<int64_t>(m) * total_cands;
+    const int32_t* i_row = cta_top_idx + static_cast<int64_t>(m) * total_cands;
+
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_warp_sum[8];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_rem;
+    __shared__ int32_t s_all_valid;
+    __shared__ uint32_t s_gt_cnt;
+    __shared__ uint32_t s_eq_cnt;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+
+    if (tid == 0) {
+        s_prefix = 0U;
+        s_rem = static_cast<uint32_t>(top_k);
+        s_all_valid = 0;
+        s_gt_cnt = 0U;
+        s_eq_cnt = 0U;
+    }
+    __syncthreads();
+
+    uint32_t mask = 0U;
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - pass * 8;
+        const uint32_t cur_prefix = s_prefix;
+        const uint32_t cur_rem = s_rem;
+
+        s_hist[tid] = 0U;
+        __syncthreads();
+
+        for (int c = tid; c < total_cands; c += 256) {
+            const int32_t idx = i_row[c];
+            if (idx < 0) continue;
+            const uint32_t key = float_to_ordered_u32(v_row[c]);
+            if ((key & mask) == cur_prefix) {
+                const uint32_t bucket = (key >> shift) & 0xFFU;
+                atomicAdd(&s_hist[bucket], 1U);
+            }
+        }
+        __syncthreads();
+
+        // Descending inclusive scan: tid=0 corresponds to bin 255 (largest values).
+        const uint32_t cnt = s_hist[255 - tid];
+        uint32_t scan = cnt;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint32_t up = __shfl_up_sync(0xFFFFFFFFu, scan, off);
+            if (lane >= off) {
+                scan += up;
+            }
+        }
+        if (lane == 31) {
+            s_warp_sum[wid] = scan;
+        }
+        __syncthreads();
+
+        if (wid == 0) {
+            uint32_t ws = (lane < 8) ? s_warp_sum[lane] : 0U;
+            #pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                const uint32_t up = __shfl_up_sync(0xFFFFFFFFu, ws, off);
+                if (lane >= off) {
+                    ws += up;
+                }
+            }
+            if (lane < 8) {
+                s_warp_sum[lane] = ws;
+            }
+        }
+        __syncthreads();
+
+        const uint32_t warp_off = (wid > 0) ? s_warp_sum[wid - 1] : 0U;
+        const uint32_t incl = scan + warp_off;
+        const uint32_t excl = incl - cnt;
+
+        if (tid == 255 && incl < cur_rem) {
+            s_all_valid = 1;
+        }
+        if (excl < cur_rem && incl >= cur_rem) {
+            const uint32_t bin = static_cast<uint32_t>(255 - tid);
+            s_prefix = cur_prefix | (bin << shift);
+            s_rem = cur_rem - excl;
+        }
+        __syncthreads();
+
+        if (s_all_valid != 0) {
+            break;
+        }
+        mask |= (0xFFU << shift);
+    }
+
+    const bool all_valid = (s_all_valid != 0);
+    const uint32_t thresh_key = s_prefix;
+
+    for (int c = tid; c < total_cands; c += 256) {
+        const int32_t idx = i_row[c];
+        if (idx < 0) continue;
+        const float val = v_row[c];
+        if (all_valid || float_to_ordered_u32(val) > thresh_key) {
+            const uint32_t pos = atomicAdd(&s_gt_cnt, 1U);
+            if (static_cast<int32_t>(pos) < top_k) {
+                const int64_t out_pos = static_cast<int64_t>(m) * top_k + static_cast<int32_t>(pos);
+                out_vals[out_pos] = val;
+                store_id_out(out_idx, out_pos, static_cast<int64_t>(idx), out_is_i32);
+            }
+        }
+    }
+    __syncthreads();
+
+    const uint32_t base_eq = s_gt_cnt;
+    if (!all_valid && static_cast<int32_t>(base_eq) < top_k) {
+        const uint32_t need_eq = static_cast<uint32_t>(top_k) - base_eq;
+        for (int c = tid; c < total_cands; c += 256) {
+            const int32_t idx = i_row[c];
+            if (idx < 0) continue;
+            const float val = v_row[c];
+            if (float_to_ordered_u32(val) == thresh_key) {
+                const uint32_t slot = atomicAdd(&s_eq_cnt, 1U);
+                if (slot < need_eq) {
+                    const int64_t out_pos =
+                        static_cast<int64_t>(m) * top_k + static_cast<int32_t>(base_eq + slot);
+                    out_vals[out_pos] = val;
+                    store_id_out(out_idx, out_pos, static_cast<int64_t>(idx), out_is_i32);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (all_valid) {
+        const int32_t filled = static_cast<int32_t>(base_eq);
+        for (int32_t k_it = filled + tid; k_it < top_k; k_it += 256) {
+            const int64_t out_pos = static_cast<int64_t>(m) * top_k + k_it;
+            out_vals[out_pos] = -FLT_MAX;
+            store_id_out(out_idx, out_pos, -1, out_is_i32);
+        }
+    }
+}
+
 template <int G, int N_TILES>
 static inline void int4_imma_prefer_l1_carveout_once(cudaStream_t stream) {
     static bool configured = false;
@@ -3234,9 +3395,15 @@ void launch_int4_gemm_for_group(
             out_vals_ptr, out_idx_ptr, out_idx_is_i32);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     } else if (epilogue_mode == kInt4EpiTopK16) {
-        int4_topk16_stage2_kernel<<<static_cast<unsigned int>(M), 256, 0, stream>>>(
-            cta_vals_ptr, cta_idx_ptr, M, num_ctas * 16, top_k,
-            out_vals_ptr, out_idx_ptr, out_idx_is_i32);
+        if (top_k <= 16) {
+            int4_topk16_stage2_kernel<<<static_cast<unsigned int>(M), 256, 0, stream>>>(
+                cta_vals_ptr, cta_idx_ptr, M, num_ctas * 16, top_k,
+                out_vals_ptr, out_idx_ptr, out_idx_is_i32);
+        } else {
+            int4_topk_radix_stage2_kernel<<<static_cast<unsigned int>(M), 256, 0, stream>>>(
+                cta_vals_ptr, cta_idx_ptr, M, num_ctas * 16, top_k,
+                out_vals_ptr, out_idx_ptr, out_idx_is_i32);
+        }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
 }
@@ -4242,7 +4409,7 @@ void mate_cuda_int4_gemm(
         TORCH_CHECK(M <= 16, "fused argmax/topk16 epilogue requires M <= 16");
     }
     if (epilogue_mode == kInt4EpiTopK16) {
-        TORCH_CHECK(top_k >= 1 && top_k <= 16, "top_k must be in [1, 16] for EPI_TOPK16");
+        TORCH_CHECK(top_k >= 1 && top_k <= 256, "top_k must be in [1, 256] for EPI_TOPK16");
     }
 
     TORCH_CHECK(x_q8_u32.is_cuda() && x_q8_u32.is_contiguous() &&
@@ -5414,6 +5581,825 @@ void mate_cuda_gather_layer_taps(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+namespace {
+
+__device__ __forceinline__ float dot_u32_nibbles_f32(
+    uint32_t w,
+    float xl0,
+    float xl1,
+    float xl2,
+    float xl3,
+    float xh0,
+    float xh1,
+    float xh2,
+    float xh3) {
+    float s = 0.0f;
+    s = fmaf(static_cast<float>(static_cast<int32_t>(w & 0xFU) - 8), xl0, s);
+    s = fmaf(static_cast<float>(static_cast<int32_t>((w >> 8) & 0xFU) - 8), xl1, s);
+    s = fmaf(static_cast<float>(static_cast<int32_t>((w >> 16) & 0xFU) - 8), xl2, s);
+    s = fmaf(static_cast<float>(static_cast<int32_t>((w >> 24) & 0xFU) - 8), xl3, s);
+    s = fmaf(static_cast<float>(static_cast<int32_t>((w >> 4) & 0xFU) - 8), xh0, s);
+    s = fmaf(static_cast<float>(static_cast<int32_t>((w >> 12) & 0xFU) - 8), xh1, s);
+    s = fmaf(static_cast<float>(static_cast<int32_t>((w >> 20) & 0xFU) - 8), xh2, s);
+    s = fmaf(static_cast<float>(static_cast<int32_t>((w >> 28) & 0xFU) - 8), xh3, s);
+    return s;
+}
+
+__device__ __forceinline__ uint4 load_qweight_blk32(const uint8_t* row_bytes, int32_t blk, bool aligned16) {
+    if (aligned16) {
+        return __ldg(reinterpret_cast<const uint4*>(row_bytes) + blk);
+    }
+    const uint8_t* p = row_bytes + (static_cast<int64_t>(blk) << 4);
+    uint4 out;
+    out.x = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+            (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+    out.y = static_cast<uint32_t>(p[4]) | (static_cast<uint32_t>(p[5]) << 8) |
+            (static_cast<uint32_t>(p[6]) << 16) | (static_cast<uint32_t>(p[7]) << 24);
+    out.z = static_cast<uint32_t>(p[8]) | (static_cast<uint32_t>(p[9]) << 8) |
+            (static_cast<uint32_t>(p[10]) << 16) | (static_cast<uint32_t>(p[11]) << 24);
+    out.w = static_cast<uint32_t>(p[12]) | (static_cast<uint32_t>(p[13]) << 8) |
+            (static_cast<uint32_t>(p[14]) << 16) | (static_cast<uint32_t>(p[15]) << 24);
+    return out;
+}
+
+// Stage 1: Exact full-K W4A16 half-split INT4 dot product per candidate (m, s).
+template <typename XType>
+__global__ void __launch_bounds__(128) int4_rescore_stage1_kernel(
+    const XType* __restrict__ x,
+    int64_t x_row_stride,
+    const uint8_t* __restrict__ qweight,
+    const void* __restrict__ qscale,
+    int qscale_dtype_code,
+    const void* __restrict__ bias,
+    int bias_dtype_code,
+    const void* __restrict__ cand_ids,
+    bool cand_is_i32,
+    int32_t M,
+    int32_t K,
+    int32_t K_pad,
+    int32_t group_shift,
+    int32_t num_groups,
+    int32_t C,
+    int64_t eff_valid_vocab,
+    float softcap,
+    float inv_softcap,
+    float* __restrict__ scratch_scores,
+    int64_t scratch_s_stride,
+    int64_t* __restrict__ scratch_ids,
+    int64_t scratch_i_stride) {
+    const int32_t m = static_cast<int32_t>(blockIdx.x);
+    const int32_t s = static_cast<int32_t>(blockIdx.y);
+    if (m >= M || s >= C) return;
+
+    const int64_t id = load_id_i64(cand_ids, static_cast<int64_t>(m) * C + s, cand_is_i32);
+    if (id < 0 || id >= eff_valid_vocab) {
+        if (threadIdx.x == 0) {
+            scratch_scores[static_cast<int64_t>(m) * scratch_s_stride + s] = -FLT_MAX;
+            scratch_ids[static_cast<int64_t>(m) * scratch_i_stride + s] = INT64_MAX;
+        }
+        return;
+    }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const XType* x_row = x + static_cast<int64_t>(m) * x_row_stride;
+    const uint8_t* w_row_bytes = qweight + id * static_cast<int64_t>(K_pad >> 1);
+    const bool w_aligned16 = (reinterpret_cast<uintptr_t>(w_row_bytes) & 15U) == 0U;
+    const bool x_vec4_ok = is_vec4_aligned<XType>(x_row);
+    const int32_t num_blk32 = K_pad >> 5;
+    const int64_t sc_row_base = id * static_cast<int64_t>(num_groups);
+
+    float acc = 0.0f;
+    for (int32_t blk = tid; blk < num_blk32; blk += 128) {
+        const uint4 w4 = load_qweight_blk32(w_row_bytes, blk, w_aligned16);
+        const int32_t k_base = blk << 5;
+        const int32_t grp = k_base >> group_shift;
+        const float sc = load_typed_f32(qscale, sc_row_base + grp, qscale_dtype_code);
+
+        float blk_dot = 0.0f;
+        if (x_vec4_ok && (k_base + 31 < K)) {
+            float lo0[4], lo1[4], lo2[4], lo3[4];
+            float hi0[4], hi1[4], hi2[4], hi3[4];
+            load_vec4_f32<XType>(x_row, k_base + 0, lo0);
+            load_vec4_f32<XType>(x_row, k_base + 4, lo1);
+            load_vec4_f32<XType>(x_row, k_base + 8, lo2);
+            load_vec4_f32<XType>(x_row, k_base + 12, lo3);
+            load_vec4_f32<XType>(x_row, k_base + 16, hi0);
+            load_vec4_f32<XType>(x_row, k_base + 20, hi1);
+            load_vec4_f32<XType>(x_row, k_base + 24, hi2);
+            load_vec4_f32<XType>(x_row, k_base + 28, hi3);
+            blk_dot += dot_u32_nibbles_f32(
+                w4.x, lo0[0], lo0[1], lo0[2], lo0[3], hi0[0], hi0[1], hi0[2], hi0[3]);
+            blk_dot += dot_u32_nibbles_f32(
+                w4.y, lo1[0], lo1[1], lo1[2], lo1[3], hi1[0], hi1[1], hi1[2], hi1[3]);
+            blk_dot += dot_u32_nibbles_f32(
+                w4.z, lo2[0], lo2[1], lo2[2], lo2[3], hi2[0], hi2[1], hi2[2], hi2[3]);
+            blk_dot += dot_u32_nibbles_f32(
+                w4.w, lo3[0], lo3[1], lo3[2], lo3[3], hi3[0], hi3[1], hi3[2], hi3[3]);
+        } else {
+            const uint32_t words[4] = {w4.x, w4.y, w4.z, w4.w};
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const int32_t base_lo = k_base + (p << 2);
+                const int32_t base_hi = k_base + 16 + (p << 2);
+                const float xl0 = (base_lo + 0 < K) ? load_as_f32<XType>(x_row, base_lo + 0) : 0.0f;
+                const float xl1 = (base_lo + 1 < K) ? load_as_f32<XType>(x_row, base_lo + 1) : 0.0f;
+                const float xl2 = (base_lo + 2 < K) ? load_as_f32<XType>(x_row, base_lo + 2) : 0.0f;
+                const float xl3 = (base_lo + 3 < K) ? load_as_f32<XType>(x_row, base_lo + 3) : 0.0f;
+                const float xh0 = (base_hi + 0 < K) ? load_as_f32<XType>(x_row, base_hi + 0) : 0.0f;
+                const float xh1 = (base_hi + 1 < K) ? load_as_f32<XType>(x_row, base_hi + 1) : 0.0f;
+                const float xh2 = (base_hi + 2 < K) ? load_as_f32<XType>(x_row, base_hi + 2) : 0.0f;
+                const float xh3 = (base_hi + 3 < K) ? load_as_f32<XType>(x_row, base_hi + 3) : 0.0f;
+                blk_dot += dot_u32_nibbles_f32(words[p], xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3);
+            }
+        }
+        acc = fmaf(blk_dot, sc, acc);
+    }
+
+    acc = warp_sum(acc);
+
+    __shared__ float s_warp[4];
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    if (lane == 0) {
+        s_warp[wid] = acc;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        float sum = (lane < 4) ? s_warp[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 2; off > 0; off >>= 1) {
+            sum += __shfl_down_sync(0xFFFFFFFFu, sum, off);
+        }
+        if (lane == 0) {
+            if (bias != nullptr) {
+                sum += load_typed_f32(bias, id, bias_dtype_code);
+            }
+            sum = apply_optional_softcap(sum, softcap, inv_softcap);
+            scratch_scores[static_cast<int64_t>(m) * scratch_s_stride + s] = sanitize_f32(sum);
+            scratch_ids[static_cast<int64_t>(m) * scratch_i_stride + s] = id;
+        }
+    }
+}
+
+// Stage 2: Exact sorted deduplicated Top-K (k <= 16) over C <= 256 rescored candidates.
+__global__ void __launch_bounds__(256) int4_rescore_topk_stage2_kernel(
+    const float* __restrict__ scratch_scores,
+    int64_t scratch_s_stride,
+    const int64_t* __restrict__ scratch_ids,
+    int64_t scratch_i_stride,
+    int32_t M,
+    int32_t C,
+    int32_t top_k,
+    float* __restrict__ out_vals,
+    void* __restrict__ out_idx,
+    bool out_is_i32) {
+    const int32_t m = static_cast<int32_t>(blockIdx.x);
+    if (m >= M) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+
+    float my_v = -FLT_MAX;
+    int64_t my_id = INT64_MAX;
+    if (tid < C) {
+        my_v = scratch_scores[static_cast<int64_t>(m) * scratch_s_stride + tid];
+        my_id = scratch_ids[static_cast<int64_t>(m) * scratch_i_stride + tid];
+    }
+
+    __shared__ float s_v[8];
+    __shared__ int64_t s_id[8];
+    __shared__ int s_tid[8];
+    __shared__ int64_t s_win_id;
+    __shared__ int s_win_tid;
+
+    for (int32_t k_it = 0; k_it < top_k; ++k_it) {
+        float cv = my_v;
+        int64_t ci = my_id;
+        int ctid = tid;
+
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xFFFFFFFFu, cv, off);
+            const int64_t oi = __shfl_down_sync(0xFFFFFFFFu, ci, off);
+            const int ot = __shfl_down_sync(0xFFFFFFFFu, ctid, off);
+            if (ov > cv || (ov == cv && oi < ci)) {
+                cv = ov;
+                ci = oi;
+                ctid = ot;
+            }
+        }
+        if (lane == 0) {
+            s_v[wid] = cv;
+            s_id[wid] = ci;
+            s_tid[wid] = ctid;
+        }
+        __syncthreads();
+
+        if (wid == 0) {
+            float wv = (lane < 8) ? s_v[lane] : -FLT_MAX;
+            int64_t wi = (lane < 8) ? s_id[lane] : INT64_MAX;
+            int wtid = (lane < 8) ? s_tid[lane] : 256;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                const float ov = __shfl_down_sync(0xFFFFFFFFu, wv, off);
+                const int64_t oi = __shfl_down_sync(0xFFFFFFFFu, wi, off);
+                const int ot = __shfl_down_sync(0xFFFFFFFFu, wtid, off);
+                if (ov > wv || (ov == wv && oi < wi)) {
+                    wv = ov;
+                    wi = oi;
+                    wtid = ot;
+                }
+            }
+            if (lane == 0) {
+                const int64_t out_pos = static_cast<int64_t>(m) * top_k + k_it;
+                out_vals[out_pos] = wv;
+                store_id_out(out_idx, out_pos, (wi < INT64_MAX && wi >= 0) ? wi : 0, out_is_i32);
+                s_win_id = wi;
+                s_win_tid = wtid;
+            }
+        }
+        __syncthreads();
+
+        if (tid == s_win_tid || (s_win_id < INT64_MAX && my_id == s_win_id)) {
+            my_v = -FLT_MAX;
+            my_id = INT64_MAX;
+        }
+    }
+}
+
+template <typename XType>
+void launch_int4_rescore_stage1(
+    const XType* x_ptr,
+    int64_t x_row_stride,
+    const uint8_t* qweight_ptr,
+    const void* qscale_ptr,
+    int qscale_code,
+    const void* bias_ptr,
+    int bias_code,
+    const void* cand_ptr,
+    bool cand_is_i32,
+    int32_t M,
+    int32_t K,
+    int32_t K_pad,
+    int32_t group_shift,
+    int32_t num_groups,
+    int32_t C,
+    int64_t eff_valid_vocab,
+    float softcap_f,
+    float inv_softcap_f,
+    float* scratch_scores_ptr,
+    int64_t scratch_s_stride,
+    int64_t* scratch_ids_ptr,
+    int64_t scratch_i_stride,
+    cudaStream_t stream) {
+    dim3 grid(static_cast<unsigned int>(M), static_cast<unsigned int>(C));
+    int4_rescore_stage1_kernel<XType><<<grid, 128, 0, stream>>>(
+        x_ptr, x_row_stride, qweight_ptr, qscale_ptr, qscale_code,
+        bias_ptr, bias_code, cand_ptr, cand_is_i32,
+        M, K, K_pad, group_shift, num_groups, C, eff_valid_vocab,
+        softcap_f, inv_softcap_f,
+        scratch_scores_ptr, scratch_s_stride, scratch_ids_ptr, scratch_i_stride);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+__device__ __forceinline__ uint32_t f2_to_fp16x2_u32(float lo, float hi) {
+    const __half2 v = __floats2half2_rn(lo, hi);
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+template <typename T>
+__device__ __forceinline__ void store_vec4_f32(T* ptr, int64_t base_idx, const float vals[4]);
+
+template <>
+__device__ __forceinline__ void store_vec4_f32<float>(
+    float* ptr, int64_t base_idx, const float vals[4]) {
+    *reinterpret_cast<float4*>(ptr + base_idx) =
+        make_float4(vals[0], vals[1], vals[2], vals[3]);
+}
+
+template <>
+__device__ __forceinline__ void store_vec4_f32<at::BFloat16>(
+    at::BFloat16* ptr, int64_t base_idx, const float vals[4]) {
+    uint2 u;
+    u.x = f2_to_bf16x2_u32(vals[0], vals[1]);
+    u.y = f2_to_bf16x2_u32(vals[2], vals[3]);
+    *reinterpret_cast<uint2*>(ptr + base_idx) = u;
+}
+
+template <>
+__device__ __forceinline__ void store_vec4_f32<at::Half>(
+    at::Half* ptr, int64_t base_idx, const float vals[4]) {
+    uint2 u;
+    u.x = f2_to_fp16x2_u32(vals[0], vals[1]);
+    u.y = f2_to_fp16x2_u32(vals[2], vals[3]);
+    *reinterpret_cast<uint2*>(ptr + base_idx) = u;
+}
+
+template <typename T>
+__device__ __forceinline__ void store_vec8_f32(T* ptr, int64_t base_idx, const float vals[8]);
+
+template <>
+__device__ __forceinline__ void store_vec8_f32<float>(
+    float* ptr, int64_t base_idx, const float vals[8]) {
+    *reinterpret_cast<float4*>(ptr + base_idx) =
+        make_float4(vals[0], vals[1], vals[2], vals[3]);
+    *reinterpret_cast<float4*>(ptr + base_idx + 4) =
+        make_float4(vals[4], vals[5], vals[6], vals[7]);
+}
+
+template <>
+__device__ __forceinline__ void store_vec8_f32<at::BFloat16>(
+    at::BFloat16* ptr, int64_t base_idx, const float vals[8]) {
+    uint4 u;
+    u.x = f2_to_bf16x2_u32(vals[0], vals[1]);
+    u.y = f2_to_bf16x2_u32(vals[2], vals[3]);
+    u.z = f2_to_bf16x2_u32(vals[4], vals[5]);
+    u.w = f2_to_bf16x2_u32(vals[6], vals[7]);
+    *reinterpret_cast<uint4*>(ptr + base_idx) = u;
+}
+
+template <>
+__device__ __forceinline__ void store_vec8_f32<at::Half>(
+    at::Half* ptr, int64_t base_idx, const float vals[8]) {
+    uint4 u;
+    u.x = f2_to_fp16x2_u32(vals[0], vals[1]);
+    u.y = f2_to_fp16x2_u32(vals[2], vals[3]);
+    u.z = f2_to_fp16x2_u32(vals[4], vals[5]);
+    u.w = f2_to_fp16x2_u32(vals[6], vals[7]);
+    *reinterpret_cast<uint4*>(ptr + base_idx) = u;
+}
+
+// Single-pass warp-per-row RMSNorm for D <= 256 (head_dim=64/128/256, QK-norm, etc.).
+template <typename XType>
+__global__ void __launch_bounds__(128) rmsnorm_warp_kernel(
+    const XType* __restrict__ x,
+    const void* __restrict__ weight,
+    int w_dtype_code,
+    int64_t rows,
+    int32_t D,
+    float inv_D,
+    float eps,
+    float weight_offset,
+    XType* __restrict__ out) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int64_t row = static_cast<int64_t>(blockIdx.x) * 4 + wid;
+    if (row >= rows) return;
+
+    const XType* x_row = x + row * static_cast<int64_t>(D);
+    XType* out_row = out + row * static_cast<int64_t>(D);
+
+    if (D == 128 && is_vec4_aligned<XType>(x_row) && is_vec4_aligned<XType>(out_row)) {
+        const int64_t base = static_cast<int64_t>(lane) << 2;
+        float xv[4];
+        load_vec4_f32<XType>(x_row, base, xv);
+        float sq = fmaf(xv[0], xv[0], fmaf(xv[1], xv[1], fmaf(xv[2], xv[2], xv[3] * xv[3])));
+        sq = warp_sum(sq);
+        const float inv_rms = __shfl_sync(0xFFFFFFFFu, rsqrtf(sq * inv_D + eps), 0);
+        float yv[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float w = load_typed_f32(weight, base + j, w_dtype_code) + weight_offset;
+            yv[j] = xv[j] * inv_rms * w;
+        }
+        store_vec4_f32<XType>(out_row, base, yv);
+        return;
+    }
+
+    float reg[8];
+    int n_reg = 0;
+    float sq = 0.0f;
+    for (int32_t k = lane; k < D; k += 32) {
+        const float v = load_as_f32<XType>(x_row, k);
+        reg[n_reg++] = v;
+        sq = fmaf(v, v, sq);
+    }
+    sq = warp_sum(sq);
+    const float inv_rms = __shfl_sync(0xFFFFFFFFu, rsqrtf(sq * inv_D + eps), 0);
+
+    int idx_r = 0;
+    for (int32_t k = lane; k < D; k += 32) {
+        const float w = load_typed_f32(weight, k, w_dtype_code) + weight_offset;
+        store_and_round_f32<XType>(out_row, k, reg[idx_r++] * inv_rms * w);
+    }
+}
+
+// Vectorized block-per-row RMSNorm for D > 256 (hidden_size=2048/4096/5120/7168/8192, etc.).
+template <typename XType>
+__global__ void __launch_bounds__(256) rmsnorm_block_kernel(
+    const XType* __restrict__ x,
+    const void* __restrict__ weight,
+    int w_dtype_code,
+    int64_t rows,
+    int32_t D,
+    float inv_D,
+    float eps,
+    float weight_offset,
+    XType* __restrict__ out) {
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= rows) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const XType* x_row = x + row * static_cast<int64_t>(D);
+    XType* out_row = out + row * static_cast<int64_t>(D);
+
+    const bool vec8_ok = ((D & 7) == 0) && is_vec8_aligned<XType>(x_row) &&
+                         is_vec8_aligned<XType>(out_row);
+
+    float sq = 0.0f;
+    if (vec8_ok) {
+        const int32_t d_vec = D >> 3;
+        for (int32_t kv = tid; kv < d_vec; kv += 256) {
+            float xv[8];
+            load_vec8_f32<XType>(x_row, static_cast<int64_t>(kv) << 3, xv);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                sq = fmaf(xv[j], xv[j], sq);
+            }
+        }
+    } else {
+        for (int32_t k = tid; k < D; k += 256) {
+            const float v = load_as_f32<XType>(x_row, k);
+            sq = fmaf(v, v, sq);
+        }
+    }
+
+    sq = warp_sum(sq);
+    __shared__ float s_warp[8];
+    __shared__ float s_inv_rms;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    if (lane == 0) {
+        s_warp[wid] = sq;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        float tot = (lane < 8) ? s_warp[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            tot += __shfl_down_sync(0xFFFFFFFFu, tot, off);
+        }
+        if (lane == 0) {
+            s_inv_rms = rsqrtf(tot * inv_D + eps);
+        }
+    }
+    __syncthreads();
+
+    const float inv_rms = s_inv_rms;
+    if (vec8_ok) {
+        const int32_t d_vec = D >> 3;
+        for (int32_t kv = tid; kv < d_vec; kv += 256) {
+            const int64_t base = static_cast<int64_t>(kv) << 3;
+            float xv[8];
+            float yv[8];
+            load_vec8_f32<XType>(x_row, base, xv);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float w = load_typed_f32(weight, base + j, w_dtype_code) + weight_offset;
+                yv[j] = xv[j] * inv_rms * w;
+            }
+            store_vec8_f32<XType>(out_row, base, yv);
+        }
+    } else {
+        for (int32_t k = tid; k < D; k += 256) {
+            const float v = load_as_f32<XType>(x_row, k);
+            const float w = load_typed_f32(weight, k, w_dtype_code) + weight_offset;
+            store_and_round_f32<XType>(out_row, k, v * inv_rms * w);
+        }
+    }
+}
+
+template <typename XType>
+void launch_rmsnorm_typed(
+    const XType* x_ptr,
+    const void* w_ptr,
+    int w_code,
+    int64_t rows,
+    int32_t D,
+    float inv_D,
+    float eps_f,
+    float w_offset_f,
+    XType* out_ptr,
+    cudaStream_t stream) {
+    if (D <= 256) {
+        const unsigned int blocks = static_cast<unsigned int>((rows + 3) / 4);
+        rmsnorm_warp_kernel<XType><<<blocks, 128, 0, stream>>>(
+            x_ptr, w_ptr, w_code, rows, D, inv_D, eps_f, w_offset_f, out_ptr);
+    } else {
+        rmsnorm_block_kernel<XType><<<static_cast<unsigned int>(rows), 256, 0, stream>>>(
+            x_ptr, w_ptr, w_code, rows, D, inv_D, eps_f, w_offset_f, out_ptr);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// Single-warp (<<<1, 32>>>) exact speculative tree acceptance walk (m_tok <= 32).
+__global__ void __launch_bounds__(32) tree_accept_kernel(
+    const void* __restrict__ tree_tokens,
+    bool tok_is_i32,
+    const void* __restrict__ tree_parent,
+    bool par_is_i32,
+    const void* __restrict__ verify_argmax,
+    bool argm_is_i32,
+    int32_t m_tok,
+    int32_t* __restrict__ out_acc_path_i32,
+    int64_t* __restrict__ out_emitted_i64,
+    int64_t* __restrict__ out_meta_i64) {
+    const int lane = static_cast<int>(threadIdx.x);
+    const bool in_range = (lane < m_tok);
+
+    const int64_t my_tok = in_range ? load_id_i64(tree_tokens, lane, tok_is_i32) : 0;
+    const int32_t my_par = in_range ? static_cast<int32_t>(load_id_i64(tree_parent, lane, par_is_i32)) : -1;
+    const int64_t my_argm = in_range ? load_id_i64(verify_argmax, lane, argm_is_i32) : 0;
+    const bool valid_child = (lane >= 1) && in_range && (my_par >= 0) && (my_par < lane);
+
+    if (lane == 0) {
+        out_acc_path_i32[0] = 0;
+    }
+
+    int cur_node = 0;
+    int step = 0;
+    int64_t last_emitted = 0;
+
+    for (int iter = 0; iter < m_tok; ++iter) {
+        const int64_t pred_tok = __shfl_sync(0xFFFFFFFFu, my_argm, cur_node);
+        const bool is_match = valid_child && (my_par == cur_node) && (my_tok == pred_tok);
+        const uint32_t mask = __ballot_sync(0xFFFFFFFFu, is_match);
+        const int matched_child = (mask != 0U) ? (__ffs(static_cast<int>(mask)) - 1) : -1;
+
+        if (lane == 0) {
+            out_emitted_i64[step] = pred_tok;
+        }
+        last_emitted = pred_tok;
+        step += 1;
+
+        if (matched_child >= 0) {
+            if (lane == 0) {
+                out_acc_path_i32[step] = matched_child;
+            }
+            cur_node = matched_child;
+        } else {
+            break;
+        }
+    }
+
+    const int n_keep = step;
+    if (in_range && lane >= n_keep) {
+        out_acc_path_i32[lane] = -1;
+        out_emitted_i64[lane] = -1;
+    }
+    if (lane == 0) {
+        out_meta_i64[0] = static_cast<int64_t>(n_keep);
+        out_meta_i64[1] = static_cast<int64_t>(n_keep - 1);
+        out_meta_i64[2] = last_emitted;
+    }
+}
+
+}  // namespace
+
+void mate_cuda_int4_rescore_topk(
+    torch::Tensor x,
+    torch::Tensor qweight,
+    torch::Tensor qscale,
+    int64_t group_size,
+    c10::optional<torch::Tensor> bias_opt,
+    torch::Tensor cand_ids,
+    int64_t valid_vocab_size,
+    double softcap,
+    int64_t top_k,
+    torch::Tensor scratch_scores,
+    torch::Tensor scratch_ids,
+    torch::Tensor out_vals,
+    torch::Tensor out_idx) {
+    TORCH_CHECK(x.is_cuda() && qweight.is_cuda() && qscale.is_cuda() && cand_ids.is_cuda() &&
+                    scratch_scores.is_cuda() && scratch_ids.is_cuda() &&
+                    out_vals.is_cuda() && out_idx.is_cuda(),
+                "all tensors in mate_cuda_int4_rescore_topk must be CUDA tensors");
+    TORCH_CHECK(x.dim() == 2 && x.stride(1) == 1,
+                "x must be 2D [M, K] with contiguous inner dim");
+    TORCH_CHECK(qweight.dim() == 2 && qweight.scalar_type() == torch::kUInt8 && qweight.is_contiguous(),
+                "qweight must be contiguous uint8 [N, K_pad / 2]");
+    TORCH_CHECK(qscale.dim() == 2 && qscale.is_contiguous(),
+                "qscale must be contiguous 2D [N, K_pad / group_size]");
+    TORCH_CHECK(group_size == 32 || group_size == 64 || group_size == 128,
+                "group_size must be 32, 64, or 128");
+    TORCH_CHECK(cand_ids.dim() == 2 && cand_ids.is_contiguous() &&
+                    (cand_ids.scalar_type() == torch::kInt64 || cand_ids.scalar_type() == torch::kInt32),
+                "cand_ids must be contiguous 2D [M, C] int64 or int32");
+    TORCH_CHECK(scratch_scores.is_contiguous() && scratch_scores.scalar_type() == torch::kFloat32,
+                "scratch_scores must be contiguous float32");
+    TORCH_CHECK(scratch_ids.is_contiguous() && scratch_ids.scalar_type() == torch::kInt64,
+                "scratch_ids must be contiguous int64");
+    TORCH_CHECK(out_vals.is_contiguous() && out_vals.scalar_type() == torch::kFloat32,
+                "out_vals must be contiguous float32");
+    TORCH_CHECK(out_idx.is_contiguous() &&
+                    (out_idx.scalar_type() == torch::kInt64 || out_idx.scalar_type() == torch::kInt32),
+                "out_idx must be contiguous int64 or int32");
+
+    const int64_t M = x.size(0);
+    const int64_t K = x.size(1);
+    const int64_t N = qweight.size(0);
+    const int64_t K_pad = qweight.size(1) * 2;
+    const int64_t num_groups = K_pad / group_size;
+    const int64_t C = cand_ids.size(1);
+
+    TORCH_CHECK(M >= 0 && M <= 16 && N > 0 && K > 0 && K_pad >= K,
+                "invalid dimensions for mate_cuda_int4_rescore_topk (require M <= 16)");
+    TORCH_CHECK((K_pad % 32) == 0 && (K_pad % group_size) == 0,
+                "K_pad must be divisible by 32 and group_size");
+    TORCH_CHECK(qscale.size(0) == N && qscale.size(1) == num_groups,
+                "qscale shape mismatch against [N, K_pad / group_size]");
+    TORCH_CHECK(cand_ids.size(0) == M && C >= 1 && C <= 256,
+                "cand_ids must have shape [M, C] with 1 <= C <= 256");
+    TORCH_CHECK(top_k >= 1 && top_k <= 16,
+                "top_k must be in [1, 16] for mate_cuda_int4_rescore_topk");
+
+    if (M == 0) return;
+
+    const int64_t scratch_s_stride = (scratch_scores.dim() == 2) ? scratch_scores.size(1) : C;
+    const int64_t scratch_i_stride = (scratch_ids.dim() == 2) ? scratch_ids.size(1) : C;
+    TORCH_CHECK(scratch_s_stride >= C && scratch_scores.numel() >= M * scratch_s_stride,
+                "scratch_scores buffer too small");
+    TORCH_CHECK(scratch_i_stride >= C && scratch_ids.numel() >= M * scratch_i_stride,
+                "scratch_ids buffer too small");
+    TORCH_CHECK(out_vals.numel() >= M * top_k && out_idx.numel() >= M * top_k,
+                "out_vals / out_idx buffers too small");
+
+    const int qscale_code = tensor_dtype_code(qscale, "qscale");
+    const void* bias_ptr = nullptr;
+    int bias_code = 0;
+    if (bias_opt.has_value() && bias_opt->defined() && bias_opt->numel() > 0) {
+        const auto& b = *bias_opt;
+        TORCH_CHECK(b.is_cuda() && b.is_contiguous() && b.numel() >= N,
+                    "bias must be contiguous CUDA tensor of size >= N");
+        bias_code = tensor_dtype_code(b, "bias");
+        bias_ptr = b.data_ptr();
+    }
+
+    const int64_t eff_valid =
+        (valid_vocab_size > 0 && valid_vocab_size < N) ? valid_vocab_size : N;
+    const float softcap_f = (softcap > 0.0) ? static_cast<float>(softcap) : 0.0f;
+    const float inv_softcap_f = (softcap > 0.0) ? static_cast<float>(1.0 / softcap) : 0.0f;
+    const int32_t group_shift = (group_size == 32) ? 5 : ((group_size == 64) ? 6 : 7);
+    const bool cand_is_i32 = (cand_ids.scalar_type() == torch::kInt32);
+    const bool out_is_i32 = (out_idx.scalar_type() == torch::kInt32);
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    if (x.scalar_type() == torch::kBFloat16) {
+        launch_int4_rescore_stage1<at::BFloat16>(
+            x.data_ptr<at::BFloat16>(), x.stride(0),
+            qweight.data_ptr<uint8_t>(), qscale.data_ptr(), qscale_code,
+            bias_ptr, bias_code, cand_ids.data_ptr(), cand_is_i32,
+            static_cast<int32_t>(M), static_cast<int32_t>(K), static_cast<int32_t>(K_pad),
+            group_shift, static_cast<int32_t>(num_groups), static_cast<int32_t>(C),
+            eff_valid, softcap_f, inv_softcap_f,
+            scratch_scores.data_ptr<float>(), scratch_s_stride,
+            scratch_ids.data_ptr<int64_t>(), scratch_i_stride, stream);
+    } else if (x.scalar_type() == torch::kFloat16) {
+        launch_int4_rescore_stage1<at::Half>(
+            x.data_ptr<at::Half>(), x.stride(0),
+            qweight.data_ptr<uint8_t>(), qscale.data_ptr(), qscale_code,
+            bias_ptr, bias_code, cand_ids.data_ptr(), cand_is_i32,
+            static_cast<int32_t>(M), static_cast<int32_t>(K), static_cast<int32_t>(K_pad),
+            group_shift, static_cast<int32_t>(num_groups), static_cast<int32_t>(C),
+            eff_valid, softcap_f, inv_softcap_f,
+            scratch_scores.data_ptr<float>(), scratch_s_stride,
+            scratch_ids.data_ptr<int64_t>(), scratch_i_stride, stream);
+    } else if (x.scalar_type() == torch::kFloat32) {
+        launch_int4_rescore_stage1<float>(
+            x.data_ptr<float>(), x.stride(0),
+            qweight.data_ptr<uint8_t>(), qscale.data_ptr(), qscale_code,
+            bias_ptr, bias_code, cand_ids.data_ptr(), cand_is_i32,
+            static_cast<int32_t>(M), static_cast<int32_t>(K), static_cast<int32_t>(K_pad),
+            group_shift, static_cast<int32_t>(num_groups), static_cast<int32_t>(C),
+            eff_valid, softcap_f, inv_softcap_f,
+            scratch_scores.data_ptr<float>(), scratch_s_stride,
+            scratch_ids.data_ptr<int64_t>(), scratch_i_stride, stream);
+    } else {
+        TORCH_CHECK(false, "unsupported x dtype for mate_cuda_int4_rescore_topk");
+    }
+
+    int4_rescore_topk_stage2_kernel<<<static_cast<unsigned int>(M), 256, 0, stream>>>(
+        scratch_scores.data_ptr<float>(),
+        scratch_s_stride,
+        scratch_ids.data_ptr<int64_t>(),
+        scratch_i_stride,
+        static_cast<int32_t>(M),
+        static_cast<int32_t>(C),
+        static_cast<int32_t>(top_k),
+        out_vals.data_ptr<float>(),
+        out_idx.data_ptr(),
+        out_is_i32);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void mate_cuda_rmsnorm(
+    torch::Tensor x,
+    torch::Tensor weight,
+    double eps,
+    double weight_offset,
+    torch::Tensor out) {
+    TORCH_CHECK(x.is_cuda() && weight.is_cuda() && out.is_cuda(),
+                "mate_cuda_rmsnorm inputs must be CUDA tensors");
+    TORCH_CHECK(x.is_contiguous() && weight.is_contiguous() && out.is_contiguous(),
+                "mate_cuda_rmsnorm inputs must be contiguous");
+    TORCH_CHECK(x.dim() >= 1, "x must have at least 1 dimension");
+    TORCH_CHECK(out.sizes() == x.sizes() && out.scalar_type() == x.scalar_type(),
+                "out must match x shape and dtype");
+
+    const int64_t D = x.size(x.dim() - 1);
+    TORCH_CHECK(D > 0 && weight.numel() == D,
+                "weight numel must equal x.size(-1)");
+    const int64_t rows = x.numel() / D;
+    if (rows == 0) return;
+
+    const int w_code = tensor_dtype_code(weight, "weight");
+    const float inv_D = 1.0f / static_cast<float>(D);
+    const float eps_f = static_cast<float>(eps);
+    const float w_offset_f = static_cast<float>(weight_offset);
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    if (x.scalar_type() == torch::kBFloat16) {
+        launch_rmsnorm_typed<at::BFloat16>(
+            x.data_ptr<at::BFloat16>(), weight.data_ptr(), w_code,
+            rows, static_cast<int32_t>(D), inv_D, eps_f, w_offset_f,
+            out.data_ptr<at::BFloat16>(), stream);
+    } else if (x.scalar_type() == torch::kFloat16) {
+        launch_rmsnorm_typed<at::Half>(
+            x.data_ptr<at::Half>(), weight.data_ptr(), w_code,
+            rows, static_cast<int32_t>(D), inv_D, eps_f, w_offset_f,
+            out.data_ptr<at::Half>(), stream);
+    } else if (x.scalar_type() == torch::kFloat32) {
+        launch_rmsnorm_typed<float>(
+            x.data_ptr<float>(), weight.data_ptr(), w_code,
+            rows, static_cast<int32_t>(D), inv_D, eps_f, w_offset_f,
+            out.data_ptr<float>(), stream);
+    } else {
+        TORCH_CHECK(false, "unsupported x dtype for mate_cuda_rmsnorm");
+    }
+}
+
+void mate_cuda_tree_accept(
+    torch::Tensor tree_tokens,
+    torch::Tensor tree_parent,
+    torch::Tensor verify_argmax,
+    int64_t m_tok,
+    torch::Tensor out_acc_path_i32,
+    torch::Tensor out_emitted_i64,
+    torch::Tensor out_meta_i64) {
+    TORCH_CHECK(tree_tokens.is_cuda() && tree_parent.is_cuda() && verify_argmax.is_cuda() &&
+                    out_acc_path_i32.is_cuda() && out_emitted_i64.is_cuda() && out_meta_i64.is_cuda(),
+                "mate_cuda_tree_accept tensors must be CUDA tensors");
+    TORCH_CHECK(tree_tokens.is_contiguous() && tree_parent.is_contiguous() &&
+                    verify_argmax.is_contiguous() && out_acc_path_i32.is_contiguous() &&
+                    out_emitted_i64.is_contiguous() && out_meta_i64.is_contiguous(),
+                "mate_cuda_tree_accept tensors must be contiguous");
+    TORCH_CHECK(m_tok >= 1 && m_tok <= 32,
+                "mate_cuda_tree_accept requires 1 <= m_tok <= 32");
+    TORCH_CHECK(tree_tokens.scalar_type() == torch::kInt64 || tree_tokens.scalar_type() == torch::kInt32,
+                "tree_tokens must be int64 or int32");
+    TORCH_CHECK(tree_parent.scalar_type() == torch::kInt32 || tree_parent.scalar_type() == torch::kInt64,
+                "tree_parent must be int32 or int64");
+    TORCH_CHECK(verify_argmax.scalar_type() == torch::kInt64 || verify_argmax.scalar_type() == torch::kInt32,
+                "verify_argmax must be int64 or int32");
+    TORCH_CHECK(out_acc_path_i32.scalar_type() == torch::kInt32 && out_acc_path_i32.numel() >= m_tok,
+                "out_acc_path_i32 must be int32 with >= m_tok elements");
+    TORCH_CHECK(out_emitted_i64.scalar_type() == torch::kInt64 && out_emitted_i64.numel() >= m_tok,
+                "out_emitted_i64 must be int64 with >= m_tok elements");
+    TORCH_CHECK(out_meta_i64.scalar_type() == torch::kInt64 && out_meta_i64.numel() >= 3,
+                "out_meta_i64 must be int64 with >= 3 elements");
+    TORCH_CHECK(tree_tokens.numel() >= m_tok && tree_parent.numel() >= m_tok &&
+                    verify_argmax.numel() >= m_tok,
+                "input tensors must have >= m_tok elements");
+
+    const bool tok_is_i32 = (tree_tokens.scalar_type() == torch::kInt32);
+    const bool par_is_i32 = (tree_parent.scalar_type() == torch::kInt32);
+    const bool argm_is_i32 = (verify_argmax.scalar_type() == torch::kInt32);
+
+    c10::cuda::CUDAGuard device_guard(tree_tokens.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    tree_accept_kernel<<<1, 32, 0, stream>>>(
+        tree_tokens.data_ptr(),
+        tok_is_i32,
+        tree_parent.data_ptr(),
+        par_is_i32,
+        verify_argmax.data_ptr(),
+        argm_is_i32,
+        static_cast<int32_t>(m_tok),
+        out_acc_path_i32.data_ptr<int32_t>(),
+        out_emitted_i64.data_ptr<int64_t>(),
+        out_meta_i64.data_ptr<int64_t>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 void register_spec_gpu_ops(pybind11::module_& m) {
     m.def(
         "mate_cuda_spec_verify_greedy",
@@ -5503,7 +6489,7 @@ void register_spec_gpu_ops(pybind11::module_& m) {
     m.def(
         "mate_cuda_int4_gemm",
         &mate_cuda_int4_gemm,
-        "Group-32/64/128 half-split INT4 linear + fused Argmax / Top-16 epilogue",
+        "Group-32/64/128 half-split INT4 linear + fused Argmax / Top-K epilogue",
         pybind11::arg("x"),
         pybind11::arg("qweight"),
         pybind11::arg("qscale"),
@@ -5634,6 +6620,43 @@ void register_spec_gpu_ops(pybind11::module_& m) {
         pybind11::arg("n_taps"),
         pybind11::arg("hidden_dim"),
         pybind11::arg("out_ctx_buf"));
+    m.def(
+        "mate_cuda_int4_rescore_topk",
+        &mate_cuda_int4_rescore_topk,
+        "Exact full-K INT4 candidate rescore + sorted Top-K (k <= 16) over C <= 256 candidates",
+        pybind11::arg("x"),
+        pybind11::arg("qweight"),
+        pybind11::arg("qscale"),
+        pybind11::arg("group_size"),
+        pybind11::arg("bias") = c10::nullopt,
+        pybind11::arg("cand_ids"),
+        pybind11::arg("valid_vocab_size") = 0,
+        pybind11::arg("softcap") = 0.0,
+        pybind11::arg("top_k") = 16,
+        pybind11::arg("scratch_scores"),
+        pybind11::arg("scratch_ids"),
+        pybind11::arg("out_vals"),
+        pybind11::arg("out_idx"));
+    m.def(
+        "mate_cuda_rmsnorm",
+        &mate_cuda_rmsnorm,
+        "Single-kernel CUDA-Graph-safe RMSNorm with optional weight_offset",
+        pybind11::arg("x"),
+        pybind11::arg("weight"),
+        pybind11::arg("eps") = 1e-6,
+        pybind11::arg("weight_offset") = 0.0,
+        pybind11::arg("out"));
+    m.def(
+        "mate_cuda_tree_accept",
+        &mate_cuda_tree_accept,
+        "Single-warp zero-host-sync GPU speculative verify tree acceptance walk",
+        pybind11::arg("tree_tokens"),
+        pybind11::arg("tree_parent"),
+        pybind11::arg("verify_argmax"),
+        pybind11::arg("m_tok"),
+        pybind11::arg("out_acc_path_i32"),
+        pybind11::arg("out_emitted_i64"),
+        pybind11::arg("out_meta_i64"));
     pybind11::class_<MateCppSuffixTrie>(m, "MateCppSuffixTrie")
         .def(pybind11::init<>())
         .def("reset", &MateCppSuffixTrie::reset)

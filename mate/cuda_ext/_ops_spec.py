@@ -1126,8 +1126,8 @@ def int4_gemm(
         raise ValueError(f"invalid epilogue_mode={epilogue_mode}")
     if epi != INT4_EPI_LINEAR and m > 16:
         raise ValueError(f"fused argmax/topk16 epilogue requires M <= 16, got M={m}")
-    if epi == INT4_EPI_TOPK16 and not (1 <= int(top_k) <= 16):
-        raise ValueError(f"top_k must be in [1, 16], got {top_k}")
+    if epi == INT4_EPI_TOPK16 and not (1 <= int(top_k) <= 256):
+        raise ValueError(f"top_k must be in [1, 256], got {top_k}")
 
     dev = x.device
     if epi == INT4_EPI_LINEAR:
@@ -1231,7 +1231,8 @@ def int4_gemm(
     vals, idx = torch.topk(z[:, :eff_valid], k_avail, dim=-1, largest=True, sorted=True)
     if k_avail < tk:
         pad_v = torch.full((m, tk - k_avail), float("-inf"), dtype=torch.float32, device=dev)
-        pad_i = torch.zeros((m, tk - k_avail), dtype=torch.int64, device=dev)
+        pad_fill = -1 if tk > 16 else 0
+        pad_i = torch.full((m, tk - k_avail), pad_fill, dtype=torch.int64, device=dev)
         vals = torch.cat((vals, pad_v), dim=-1)
         idx = torch.cat((idx, pad_i), dim=-1)
     out_vals.view(-1)[: m * tk].view(m, tk).copy_(vals)
@@ -2054,6 +2055,375 @@ def gather_layer_taps(
     return out_ctx_buf
 
 
+def has_int4_rescore_topk_op() -> bool:
+    """Return True if the compiled CUDA extension exports mate_cuda_int4_rescore_topk."""
+    if not is_available():
+        return False
+    try:
+        ext = get_cuda_ext()
+    except (RuntimeError, OSError, ImportError, AttributeError, ValueError):
+        return False
+    return hasattr(ext, "mate_cuda_int4_rescore_topk")
+
+
+def int4_rescore_topk(
+    x: torch.Tensor,
+    qweight: torch.Tensor,
+    qscale: torch.Tensor,
+    group_size: int,
+    cand_ids: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    valid_vocab_size: int = 0,
+    softcap: float = 0.0,
+    top_k: int = 16,
+    scratch_scores: torch.Tensor | None = None,
+    scratch_ids: torch.Tensor | None = None,
+    out_vals: torch.Tensor | None = None,
+    out_idx: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact full-K W4A16 INT4 candidate rescore + sorted deduplicated Top-K (k <= 16)."""
+    if x.ndim != 2:
+        raise ValueError(f"x must be 2D [M, K], got shape {tuple(x.shape)}")
+    if qweight.ndim != 2 or qweight.dtype != torch.uint8:
+        raise ValueError(f"qweight must be 2D uint8 [N, K_pad/2], got {tuple(qweight.shape)} {qweight.dtype}")
+    if qscale.ndim != 2:
+        raise ValueError(f"qscale must be 2D [N, K_pad/G], got shape {tuple(qscale.shape)}")
+    m, k = int(x.shape[0]), int(x.shape[1])
+    n = int(qweight.shape[0])
+    k_pad = int(qweight.shape[1]) * 2
+    g = int(group_size)
+    if g not in (32, 64, 128):
+        raise ValueError(f"group_size must be 32, 64, or 128, got {group_size}")
+    if m > 16:
+        raise ValueError(f"int4_rescore_topk requires M <= 16, got M={m}")
+    if n <= 0 or k <= 0 or k_pad < k or (k_pad % 32) != 0 or (k_pad % g) != 0:
+        raise ValueError(f"invalid dimensions N={n}, K={k}, K_pad={k_pad}, group_size={g}")
+    if cand_ids.ndim != 2 or int(cand_ids.shape[0]) != m:
+        raise ValueError(f"cand_ids must be 2D [M, C] with M={m}, got {tuple(cand_ids.shape)}")
+    c_cnt = int(cand_ids.shape[1])
+    if not (1 <= c_cnt <= 256):
+        raise ValueError(f"cand_ids width C must be in [1, 256], got C={c_cnt}")
+    if cand_ids.dtype not in (torch.int64, torch.int32):
+        raise ValueError(f"cand_ids must be int64 or int32, got {cand_ids.dtype}")
+    tk = int(top_k)
+    if not (1 <= tk <= 16):
+        raise ValueError(f"top_k must be in [1, 16], got {top_k}")
+
+    dev = x.device
+    if out_vals is None:
+        out_vals = torch.empty((m, tk), dtype=torch.float32, device=dev)
+    elif out_vals.dtype != torch.float32 or out_vals.numel() < m * tk:
+        raise ValueError(f"out_vals must be float32 with >= {m * tk} elements")
+    if out_idx is None:
+        out_idx = torch.empty((m, tk), dtype=torch.int64, device=dev)
+    elif out_idx.dtype not in (torch.int64, torch.int32) or out_idx.numel() < m * tk:
+        raise ValueError(f"out_idx must be int64/int32 with >= {m * tk} elements")
+
+    if m == 0:
+        return out_vals, out_idx
+
+    if (
+        x.is_cuda
+        and qweight.is_cuda
+        and qscale.is_cuda
+        and cand_ids.is_cuda
+        and (bias is None or bias.is_cuda)
+        and out_vals.is_cuda
+        and out_idx.is_cuda
+        and qweight.is_contiguous()
+        and qscale.is_contiguous()
+        and cand_ids.is_contiguous()
+        and (bias is None or bias.is_contiguous())
+        and out_vals.is_contiguous()
+        and out_idx.is_contiguous()
+        and _use_direct_ext()
+        and has_int4_rescore_topk_op()
+    ):
+        if scratch_scores is None:
+            scratch_scores = torch.empty((m, c_cnt), dtype=torch.float32, device=dev)
+        if scratch_ids is None:
+            scratch_ids = torch.empty((m, c_cnt), dtype=torch.int64, device=dev)
+        x_in = x if x.stride(1) == 1 else x.contiguous()
+        ext = get_cuda_ext()
+        ext.mate_cuda_int4_rescore_topk(
+            x_in,
+            qweight,
+            qscale,
+            g,
+            bias,
+            cand_ids,
+            int(valid_vocab_size),
+            float(softcap),
+            tk,
+            scratch_scores,
+            scratch_ids,
+            out_vals,
+            out_idx,
+        )
+        return out_vals, out_idx
+
+    eff_valid = int(valid_vocab_size) if (0 < int(valid_vocab_size) < n) else n
+    c_i64 = cand_ids.to(device=dev, dtype=torch.int64)
+    valid = (c_i64 >= 0) & (c_i64 < eff_valid)
+    safe_ids = torch.where(valid, c_i64, torch.zeros_like(c_i64))
+    flat_ids = safe_ids.reshape(-1).to(device=qweight.device)
+
+    qw_sel = qweight.index_select(0, flat_ids)
+    qs_sel = qscale.index_select(0, flat_ids)
+    w_sel = unpack_int4_half_split(qw_sel, qs_sel, k, g, dtype=torch.float32).to(device=dev)
+    w_sel = w_sel.view(m, c_cnt, k)
+    scores = (x.to(dtype=torch.float32).unsqueeze(1) * w_sel).sum(dim=-1)
+    if bias is not None and bias.numel() > 0:
+        b_sel = (
+            bias.index_select(0, safe_ids.reshape(-1).to(device=bias.device))
+            .view(m, c_cnt)
+            .to(device=dev, dtype=torch.float32)
+        )
+        scores = scores + b_sel
+    if float(softcap) > 0.0:
+        cap = float(softcap)
+        scores = torch.tanh(scores / cap) * cap
+    scores = _sanitize_logits_f32(scores)
+
+    flt_min_neg = -3.4028234663852886e38
+    i64_max = (1 << 63) - 1
+    masked_scores = torch.where(valid, scores, torch.full_like(scores, flt_min_neg))
+    masked_ids = torch.where(valid, c_i64, torch.full_like(c_i64, i64_max))
+
+    if scratch_scores is not None and scratch_scores.numel() >= m * c_cnt:
+        if scratch_scores.ndim == 2 and int(scratch_scores.shape[1]) >= c_cnt:
+            scratch_scores[:m, :c_cnt].copy_(masked_scores)
+        else:
+            scratch_scores.view(-1)[: m * c_cnt].view(m, c_cnt).copy_(masked_scores)
+    if scratch_ids is not None and scratch_ids.numel() >= m * c_cnt:
+        if scratch_ids.ndim == 2 and int(scratch_ids.shape[1]) >= c_cnt:
+            scratch_ids[:m, :c_cnt].copy_(masked_ids)
+        else:
+            scratch_ids.view(-1)[: m * c_cnt].view(m, c_cnt).copy_(masked_ids)
+
+    sc_cpu = masked_scores.detach().cpu().tolist()
+    id_cpu = masked_ids.detach().cpu().tolist()
+    res_vals: list[list[float]] = []
+    res_ids: list[list[int]] = []
+    for row_i in range(m):
+        best_by_id: dict[int, float] = {}
+        for slot in range(c_cnt):
+            tok_id = int(id_cpu[row_i][slot])
+            if tok_id >= i64_max or tok_id < 0:
+                continue
+            val = float(sc_cpu[row_i][slot])
+            prev = best_by_id.get(tok_id)
+            if prev is None or val > prev:
+                best_by_id[tok_id] = val
+        ordered = sorted(best_by_id.items(), key=lambda kv: (-kv[1], kv[0]))
+        rv: list[float] = []
+        ri: list[int] = []
+        for k_it in range(tk):
+            if k_it < len(ordered):
+                ri.append(ordered[k_it][0])
+                rv.append(ordered[k_it][1])
+            else:
+                ri.append(0)
+                rv.append(flt_min_neg)
+        res_vals.append(rv)
+        res_ids.append(ri)
+
+    out_vals.view(-1)[: m * tk].view(m, tk).copy_(
+        torch.tensor(res_vals, dtype=torch.float32, device=dev)
+    )
+    out_idx.view(-1)[: m * tk].view(m, tk).copy_(
+        torch.tensor(res_ids, dtype=out_idx.dtype, device=dev)
+    )
+    return out_vals, out_idx
+
+
+def has_rmsnorm_op() -> bool:
+    """Return True if the compiled CUDA extension exports mate_cuda_rmsnorm."""
+    if not is_available():
+        return False
+    try:
+        ext = get_cuda_ext()
+    except (RuntimeError, OSError, ImportError, AttributeError, ValueError):
+        return False
+    return hasattr(ext, "mate_cuda_rmsnorm")
+
+
+def rmsnorm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+    *,
+    weight_offset: float = 0.0,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Single-kernel CUDA-Graph-safe RMSNorm with optional weight_offset and exact CPU fallback."""
+    if x.ndim < 1:
+        raise ValueError(f"x must have at least 1 dimension, got shape {tuple(x.shape)}")
+    dim = int(x.shape[-1])
+    if dim <= 0 or weight.numel() != dim:
+        raise ValueError(f"weight numel {weight.numel()} must equal x.shape[-1]={dim}")
+
+    if out is None:
+        out_t = torch.empty_like(x)
+    else:
+        if out.shape != x.shape or out.dtype != x.dtype:
+            raise ValueError(
+                f"out shape/dtype {tuple(out.shape)}/{out.dtype} must match x {tuple(x.shape)}/{x.dtype}"
+            )
+        out_t = out
+
+    if (
+        x.is_cuda
+        and weight.is_cuda
+        and out_t.is_cuda
+        and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and weight.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and out_t.is_contiguous()
+        and _use_direct_ext()
+        and has_rmsnorm_op()
+    ):
+        x_in = x if x.is_contiguous() else x.contiguous()
+        w_in = weight if weight.is_contiguous() else weight.contiguous()
+        ext = get_cuda_ext()
+        ext.mate_cuda_rmsnorm(x_in, w_in, float(eps), float(weight_offset), out_t)
+        return out_t
+
+    xf = x.to(dtype=torch.float32)
+    inv_rms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+    wf = weight.to(device=x.device, dtype=torch.float32).view(*([1] * (x.ndim - 1)), dim)
+    if float(weight_offset) != 0.0:
+        wf = wf + float(weight_offset)
+    y = (xf * inv_rms * wf).to(dtype=x.dtype)
+    if out is not None:
+        out_t.copy_(y)
+        return out_t
+    return y
+
+
+def has_tree_accept_op() -> bool:
+    """Return True if the compiled CUDA extension exports mate_cuda_tree_accept."""
+    if not is_available():
+        return False
+    try:
+        ext = get_cuda_ext()
+    except (RuntimeError, OSError, ImportError, AttributeError, ValueError):
+        return False
+    return hasattr(ext, "mate_cuda_tree_accept")
+
+
+def tree_accept(
+    tree_tokens: torch.Tensor,
+    tree_parent: torch.Tensor,
+    verify_argmax: torch.Tensor,
+    m_tok: int | None = None,
+    *,
+    out_acc_path_i32: torch.Tensor | None = None,
+    out_emitted_i64: torch.Tensor | None = None,
+    out_meta_i64: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-warp zero-host-sync GPU speculative tree acceptance walk with exact CPU fallback.
+
+    Returns ``(out_acc_path_i32, out_emitted_i64, out_meta_i64)`` where
+    ``out_meta_i64 = [n_keep, n_acc (n_keep - 1), next_root_tok]``.
+    """
+    m = int(tree_tokens.numel()) if m_tok is None else int(m_tok)
+    if not (1 <= m <= 32):
+        raise ValueError(f"m_tok must be in [1, 32], got {m}")
+    if tree_tokens.numel() < m or tree_parent.numel() < m or verify_argmax.numel() < m:
+        raise ValueError(
+            f"inputs too small for m_tok={m}: "
+            f"tokens={tree_tokens.numel()}, parent={tree_parent.numel()}, argmax={verify_argmax.numel()}"
+        )
+    if tree_tokens.dtype not in (torch.int64, torch.int32):
+        raise ValueError(f"tree_tokens must be int64 or int32, got {tree_tokens.dtype}")
+    if tree_parent.dtype not in (torch.int32, torch.int64):
+        raise ValueError(f"tree_parent must be int32 or int64, got {tree_parent.dtype}")
+    if verify_argmax.dtype not in (torch.int64, torch.int32):
+        raise ValueError(f"verify_argmax must be int64 or int32, got {verify_argmax.dtype}")
+
+    dev = tree_tokens.device
+    if out_acc_path_i32 is None:
+        out_acc_path_i32 = torch.empty((m,), dtype=torch.int32, device=dev)
+    elif out_acc_path_i32.dtype != torch.int32 or out_acc_path_i32.numel() < m:
+        raise ValueError(f"out_acc_path_i32 must be int32 with >= {m} elements")
+
+    if out_emitted_i64 is None:
+        out_emitted_i64 = torch.empty((m,), dtype=torch.int64, device=dev)
+    elif out_emitted_i64.dtype != torch.int64 or out_emitted_i64.numel() < m:
+        raise ValueError(f"out_emitted_i64 must be int64 with >= {m} elements")
+
+    if out_meta_i64 is None:
+        out_meta_i64 = torch.empty((3,), dtype=torch.int64, device=dev)
+    elif out_meta_i64.dtype != torch.int64 or out_meta_i64.numel() < 3:
+        raise ValueError("out_meta_i64 must be int64 with >= 3 elements")
+
+    if (
+        tree_tokens.is_cuda
+        and tree_parent.is_cuda
+        and verify_argmax.is_cuda
+        and out_acc_path_i32.is_cuda
+        and out_emitted_i64.is_cuda
+        and out_meta_i64.is_cuda
+        and out_acc_path_i32.is_contiguous()
+        and out_emitted_i64.is_contiguous()
+        and out_meta_i64.is_contiguous()
+        and _use_direct_ext()
+        and has_tree_accept_op()
+    ):
+        ext = get_cuda_ext()
+        ext.mate_cuda_tree_accept(
+            tree_tokens.contiguous(),
+            tree_parent.contiguous(),
+            verify_argmax.contiguous(),
+            m,
+            out_acc_path_i32,
+            out_emitted_i64,
+            out_meta_i64,
+        )
+        return out_acc_path_i32, out_emitted_i64, out_meta_i64
+
+    tok_list = [int(v) for v in tree_tokens.detach().reshape(-1)[:m].cpu().tolist()]
+    par_list = [int(v) for v in tree_parent.detach().reshape(-1)[:m].cpu().tolist()]
+    argm_list = [int(v) for v in verify_argmax.detach().reshape(-1)[:m].cpu().tolist()]
+
+    children_of: list[list[int]] = [[] for _ in range(m)]
+    for c_idx in range(1, m):
+        p_idx = par_list[c_idx]
+        if 0 <= p_idx < c_idx:
+            children_of[p_idx].append(c_idx)
+
+    acc_idx: list[int] = [0]
+    emitted: list[int] = []
+    cur_node = 0
+    while True:
+        pred_tok = argm_list[cur_node]
+        matched_child = -1
+        for c_idx in children_of[cur_node]:
+            if tok_list[c_idx] == pred_tok:
+                matched_child = c_idx
+                break
+        emitted.append(pred_tok)
+        if matched_child >= 0:
+            acc_idx.append(matched_child)
+            cur_node = matched_child
+        else:
+            break
+
+    n_keep = len(acc_idx)
+    n_acc = n_keep - 1
+    next_root_tok = emitted[-1]
+    acc_padded = acc_idx + [-1] * (m - n_keep)
+    emit_padded = emitted + [-1] * (m - n_keep)
+
+    out_acc_path_i32.view(-1)[:m].copy_(torch.tensor(acc_padded, dtype=torch.int32, device=dev))
+    out_emitted_i64.view(-1)[:m].copy_(torch.tensor(emit_padded, dtype=torch.int64, device=dev))
+    out_meta_i64.view(-1)[:3].copy_(
+        torch.tensor([n_keep, n_acc, next_root_tok], dtype=torch.int64, device=dev)
+    )
+    return out_acc_path_i32, out_emitted_i64, out_meta_i64
+
+
 __all__ = [
     "DFLASH_ATTN_SPLITS",
     "INT4_EPI_ARGMAX",
@@ -2087,16 +2457,22 @@ __all__ = [
     "has_dflash2_tree_ops",
     "has_dflash_int4_ops",
     "has_gather_layer_taps_op",
+    "has_int4_rescore_topk_op",
     "has_ostinato_spec_ops",
     "has_polygraph_ops",
+    "has_rmsnorm_op",
     "has_spec_gpu_ops",
+    "has_tree_accept_op",
     "int4_gemm",
+    "int4_rescore_topk",
     "ostinato_budget_horizon",
     "pack_int4_half_split",
     "polygraph_tile_guard_copy",
     "polygraph_update_plan",
+    "rmsnorm",
     "spec_verify_greedy",
     "spec_verify_stochastic",
+    "tree_accept",
     "two_level_bf16_rescore",
     "unpack_int4_half_split",
 ]

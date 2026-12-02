@@ -1394,4 +1394,422 @@ def test_round8_int4_scratch_workspace_splitk8_sizing() -> None:
         assert c_vals.numel() >= 8 * m_val * n_val
 
 
+def test_round9_cuda_syntax_and_symbols() -> None:
+    _assert_cuda_file_clean(
+        _SPEC_CUH,
+        (
+            "mate_cuda_int4_rescore_topk",
+            "mate_cuda_rmsnorm",
+            "mate_cuda_tree_accept",
+        ),
+    )
+    stripped_cu = _assert_cuda_file_clean(
+        _SPEC_CU,
+        (
+            "int4_topk_radix_stage2_kernel",
+            "int4_rescore_stage1_kernel",
+            "int4_rescore_topk_stage2_kernel",
+            "mate_cuda_int4_rescore_topk",
+            "rmsnorm_warp_kernel",
+            "rmsnorm_block_kernel",
+            "mate_cuda_rmsnorm",
+            "tree_accept_kernel",
+            "mate_cuda_tree_accept",
+        ),
+    )
+    assert "sh_x[" not in stripped_cu
+
+
+@pytest.mark.parametrize("x_dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("dim", [73, 128, 517, 5120])
+@pytest.mark.parametrize("weight_offset", [0.0, 1.0])
+def test_rmsnorm_dtypes_dims_weight_offset_and_module(
+    x_dtype: torch.dtype, dim: int, weight_offset: float
+) -> None:
+    from mate.chat_drafters import _RMSNorm
+    from mate.cuda_ext._ops_spec import has_rmsnorm_op, rmsnorm
+
+    assert isinstance(has_rmsnorm_op(), bool)
+    gen = torch.Generator()
+    gen.manual_seed(20261202 + dim)
+    shape = (1, 4, 2, dim) if dim <= 128 else (1, 5, dim)
+    x = torch.randn(shape, generator=gen, dtype=torch.float32).to(dtype=x_dtype)
+    # Deliberately mix float32 weight with bf16/fp16 activations.
+    w = torch.randn((dim,), generator=gen, dtype=torch.float32)
+    eps = 1e-6
+
+    xf = x.to(torch.float32)
+    ref = (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps) * (w + weight_offset)).to(
+        dtype=x_dtype
+    )
+
+    out = rmsnorm(x, w, eps=eps, weight_offset=weight_offset)
+    assert out.shape == x.shape and out.dtype == x_dtype
+    tol = 2e-2 if x_dtype == torch.bfloat16 else (5e-3 if x_dtype == torch.float16 else 1e-5)
+    assert torch.allclose(out.float(), ref.float(), atol=tol, rtol=tol)
+
+    # In-place aliasing out=x must match identically.
+    x_inplace = x.clone()
+    ret_in = rmsnorm(x_inplace, w, eps=eps, weight_offset=weight_offset, out=x_inplace)
+    assert ret_in is x_inplace
+    assert torch.equal(x_inplace, out)
+
+    # _RMSNorm module integration.
+    mod = _RMSNorm(dim, eps=eps, weight_offset=weight_offset)
+    with torch.no_grad():
+        mod.weight.copy_(w)
+    y_mod = mod(x)
+    assert y_mod.shape == x.shape and y_mod.dtype == x_dtype
+    assert torch.allclose(y_mod.float(), ref.float(), atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize("x_dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("group_size", [32, 64, 128])
+@pytest.mark.parametrize("k_dim", [128, 100])
+def test_int4_gemm_topk_screen_and_rescore_topk_exact(
+    x_dtype: torch.dtype, group_size: int, k_dim: int
+) -> None:
+    from mate.cuda_ext._ops_spec import (
+        INT4_EPI_TOPK16,
+        has_int4_rescore_topk_op,
+        int4_gemm,
+        int4_rescore_topk,
+        pack_int4_half_split,
+        unpack_int4_half_split,
+    )
+
+    assert isinstance(has_int4_rescore_topk_op(), bool)
+    gen = torch.Generator()
+    gen.manual_seed(31415 + group_size + k_dim)
+    m, vocab, valid_vocab = 5, 320, 290
+    softcap = 20.0
+
+    w_raw = torch.randn((vocab, k_dim), generator=gen, dtype=torch.float32).to(torch.bfloat16)
+    bias = (torch.randn((vocab,), generator=gen, dtype=torch.float32) * 0.25).to(torch.bfloat16)
+    qw, qs, eff_g = pack_int4_half_split(w_raw, group_size=group_size)
+    x = torch.randn((m, k_dim), generator=gen, dtype=torch.float32).to(dtype=x_dtype)
+
+    # Exercise wide top_k=64 screening through int4_gemm.
+    s_vals, s_idx = int4_gemm(
+        x,
+        qw,
+        qs,
+        eff_g,
+        bias=bias,
+        softcap=0.0,
+        epilogue_mode=INT4_EPI_TOPK16,
+        valid_vocab_size=valid_vocab,
+        top_k=64,
+    )
+    assert s_vals.shape == (m, 64) and s_idx.shape == (m, 64)
+    assert int(s_idx.min().item()) >= 0 and int(s_idx.max().item()) < valid_vocab
+
+    # Full dequantized reference over selected candidates.
+    w_deq = unpack_int4_half_split(qw, qs, k_dim, eff_g, dtype=torch.float32)
+    full_logits = x.to(torch.float32) @ w_deq.t() + bias.to(torch.float32)
+    full_logits = torch.tanh(full_logits / softcap) * softcap
+    full_logits[:, valid_vocab:] = float("-inf")
+
+    # Inject duplicate, negative, and out-of-valid-vocab IDs into cand_ids to verify dedup & masking.
+    cand = s_idx.clone()
+    cand[:, 1] = cand[:, 0]
+    cand[:, 2] = -1
+    cand[:, 3] = valid_vocab + 5
+
+    scratch_s = torch.empty((m, 64), dtype=torch.float32)
+    scratch_i = torch.empty((m, 64), dtype=torch.int64)
+    out_v = torch.empty((m, 8), dtype=torch.float32)
+    out_i = torch.empty((m, 8), dtype=torch.int64)
+    ret_v, ret_i = int4_rescore_topk(
+        x,
+        qw,
+        qs,
+        eff_g,
+        cand,
+        bias=bias,
+        valid_vocab_size=valid_vocab,
+        softcap=softcap,
+        top_k=8,
+        scratch_scores=scratch_s,
+        scratch_ids=scratch_i,
+        out_vals=out_v,
+        out_idx=out_i,
+    )
+    assert ret_v is out_v and ret_i is out_i
+
+    for row in range(m):
+        uniq_valid = sorted({int(t) for t in cand[row].tolist() if 0 <= int(t) < valid_vocab})
+        expected = sorted(
+            ((float(full_logits[row, tid].item()), tid) for tid in uniq_valid),
+            key=lambda p: (-p[0], p[1]),
+        )[:8]
+        exp_ids = [p[1] for p in expected]
+        exp_vals = [p[0] for p in expected]
+        assert out_i[row].tolist() == exp_ids
+        assert torch.allclose(
+            out_v[row], torch.tensor(exp_vals, dtype=torch.float32), atol=1e-4, rtol=1e-4
+        )
+        # Ensure deduplication: no duplicate IDs in top-8.
+        assert len(set(out_i[row].tolist())) == 8
+
+
+def test_screened_int4_draft_head_chunked_svd_recall_and_env_toggle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mate.chat_drafters import (
+        DFlashHFConfig,
+        HFDFlashDrafter,
+        ScreenedInt4DraftHead,
+        _resolve_draft_head_svd_rank,
+    )
+    from mate.speculative import Int4MtpLinear
+
+    # Env resolution checks (opt-in default 0; explicit rank enables when V>=65536, K>=2048).
+    monkeypatch.delenv("MATE_DRAFT_HEAD_SVD_RANK", raising=False)
+    assert _resolve_draft_head_svd_rank(248320, 5120) == 0
+    monkeypatch.setenv("MATE_DRAFT_HEAD_SVD_RANK", "384")
+    assert _resolve_draft_head_svd_rank(248320, 5120) == 384
+    assert _resolve_draft_head_svd_rank(32000, 5120) == 0
+    assert _resolve_draft_head_svd_rank(248320, 1024) == 0
+    monkeypatch.setenv("MATE_DRAFT_HEAD_SVD_RANK", "256")
+    assert _resolve_draft_head_svd_rank(248320, 5120) == 256
+    monkeypatch.setenv("MATE_DRAFT_HEAD_SVD_RANK", "0")
+    assert _resolve_draft_head_svd_rank(248320, 5120) == 0
+    monkeypatch.delenv("MATE_DRAFT_HEAD_SVD_RANK", raising=False)
+
+    # Realistic power-law lm_head spectrum (V=4096, K=512 -> fast on CPU, multi-chunk SVD).
+    gen = torch.Generator()
+    gen.manual_seed(20261209)
+    vocab, k_dim, svd_rank, screen_k = 4096, 512, 96, 64
+    q_r, _ = torch.linalg.qr(torch.randn((k_dim, k_dim), generator=gen, dtype=torch.float32))
+    sigma = torch.arange(1, k_dim + 1, dtype=torch.float32).pow(-0.50)
+    w_f32 = (torch.randn((vocab, k_dim), generator=gen, dtype=torch.float32) / math.sqrt(vocab))
+    w_f32 = (w_f32 * sigma.unsqueeze(0)) @ q_r.t()
+    w_f32 = w_f32 / w_f32.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+    w_bf16 = w_f32.to(torch.bfloat16)
+    bias = (torch.randn((vocab,), generator=gen, dtype=torch.float32) * 0.1).to(torch.bfloat16)
+
+    head = ScreenedInt4DraftHead.from_weight(
+        w_bf16,
+        bias,
+        group_size=128,
+        svd_rank=svd_rank,
+        screen_k=screen_k,
+        screen_group_size=32,
+        chunk_rows=512,
+        power_iters=2,
+    )
+    assert head.svd_rank == svd_rank
+    assert head.screen_q4.in_features == svd_rank
+    assert head.screen_q4.out_features == vocab
+    assert head.qweight is head.full_q4.qweight
+
+    # Construct 32 realistic LLM hidden states (tested in two M=16 batches).
+    w_full_deq = head.full_q4.dequantize(dtype=torch.float32)
+    top1_hits = 0
+    top16_hits = 0
+    total_rows = 32
+    target_ids = torch.randint(0, vocab, (total_rows,), generator=gen)
+    h_rows = []
+    for i in range(total_rows):
+        r0 = int(target_ids[i].item())
+        r1 = (r0 + 11) % vocab
+        r2 = (r0 + 23) % vocab
+        bg = (torch.randn((k_dim,), generator=gen) * sigma) @ q_r.t()
+        bg = bg / bg.norm().clamp_min(1e-6)
+        h_rows.append(3.5 * w_f32[r0] + 2.5 * w_f32[r1] + 2.0 * w_f32[r2] + 2.5 * bg)
+    h_all = torch.stack(h_rows, dim=0).to(torch.bfloat16)
+
+    for b0 in range(0, total_rows, 16):
+        h_batch = h_all[b0 : b0 + 16]
+        vals_s, idx_s = head.forward_topk(h_batch, k=16, softcap=30.0)
+        argm_s = head.forward_argmax(h_batch, softcap=30.0)
+        assert torch.equal(argm_s, idx_s[:, 0])
+        assert vals_s.shape == (16, 16) and idx_s.shape == (16, 16)
+
+        exact_lg = h_batch.to(torch.float32) @ w_full_deq.t() + bias.to(torch.float32)
+        exact_lg = torch.tanh(exact_lg / 30.0) * 30.0
+        exact_top1 = exact_lg.argmax(dim=-1)
+        exact_top16 = exact_lg.topk(16, dim=-1).indices
+
+        top1_hits += int((idx_s[:, 0] == exact_top1).sum().item())
+        for j in range(16):
+            top16_hits += len(set(idx_s[j].tolist()) & set(exact_top16[j].tolist()))
+
+    top1_recall = top1_hits / float(total_rows)
+    top16_recall = top16_hits / float(total_rows * 16)
+    assert top1_recall >= 0.99, f"ScreenedInt4DraftHead top-1 recall too low: {top1_recall:.3f}"
+    assert top16_recall >= 0.95, f"ScreenedInt4DraftHead top-16 recall too low: {top16_recall:.3f}"
+
+    # Verify from_int4_linear shares full_q4 without duplicating full weights.
+    head_from_q4 = ScreenedInt4DraftHead.from_int4_linear(
+        head.full_q4,
+        svd_rank=svd_rank,
+        screen_k=screen_k,
+        screen_group_size=32,
+        chunk_rows=512,
+    )
+    assert head_from_q4.full_q4 is head.full_q4
+    v_q4, i_q4 = head_from_q4.forward_topk(h_all[:4], k=8)
+    assert v_q4.shape == (4, 8) and i_q4.shape == (4, 8)
+
+    # Verify HFDFlashDrafter.quantize_int4_ quantizes DFlash2 aux conv & selector projections.
+    cfg = DFlashHFConfig(
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        vocab_size=256,
+        block_size=8,
+        mask_token_id=0,
+        target_layer_ids=(0, 1),
+        conv_kernel_size=3,
+        conv_group_size=32,
+        selector_rank=32,
+        selector_top_k=8,
+    )
+    embed = torch.nn.Embedding(256, 128)
+    lm_head = torch.nn.Linear(128, 256, bias=False)
+    monkeypatch.delenv("MATE_DFLASH_INT4_AUX", raising=False)
+    drafter_def = HFDFlashDrafter(cfg, embed_tokens=embed, lm_head=lm_head, max_seq_len=64, dtype=torch.bfloat16)
+    drafter_def.quantize_int4_(group_size=32, quantize_lm_head=False)
+    assert drafter_def.layers[0].attention_conv is not None
+    assert isinstance(drafter_def.layers[0].attention_conv.kernel_projection, torch.nn.Linear)
+
+    monkeypatch.setenv("MATE_DFLASH_INT4_AUX", "1")
+    drafter = HFDFlashDrafter(cfg, embed_tokens=embed, lm_head=lm_head, max_seq_len=64, dtype=torch.bfloat16)
+    drafter.quantize_int4_(group_size=32, quantize_lm_head=False)
+    for layer in drafter.layers:
+        assert layer.attention_conv is not None and layer.mlp_conv is not None
+        assert isinstance(layer.attention_conv.kernel_projection, Int4MtpLinear)
+        assert isinstance(layer.mlp_conv.kernel_projection, Int4MtpLinear)
+    assert drafter.candidate_selector is not None
+    assert isinstance(drafter.candidate_selector.hidden_projection, Int4MtpLinear)
+    monkeypatch.delenv("MATE_DFLASH_INT4_AUX", raising=False)
+
+
+def _ref_hybrid_decode_tree_walk(
+    tok_list: list[int], par_list: list[int], argm_list: list[int]
+) -> tuple[list[int], list[int], list[int]]:
+    """Exact copy of hybrid_decode.py lines 12425-12447 for bit-exact parity testing."""
+    m_t = len(tok_list)
+    children_of: list[list[int]] = [[] for _ in range(m_t)]
+    for c_idx in range(1, m_t):
+        p_idx = int(par_list[c_idx])
+        if 0 <= p_idx < c_idx:
+            children_of[p_idx].append(c_idx)
+    acc_idx: list[int] = [0]
+    emitted: list[int] = []
+    cur_node = 0
+    while True:
+        pred_tok = int(argm_list[cur_node])
+        matched_child = -1
+        for c_idx in children_of[cur_node]:
+            if int(tok_list[c_idx]) == pred_tok:
+                matched_child = c_idx
+                break
+        emitted.append(pred_tok)
+        if matched_child >= 0:
+            acc_idx.append(matched_child)
+            cur_node = matched_child
+        else:
+            break
+    n_keep = len(acc_idx)
+    n_acc = n_keep - 1
+    next_tok = emitted[-1]
+    return acc_idx, emitted, [n_keep, n_acc, next_tok]
+
+
+@pytest.mark.parametrize("tok_dtype", [torch.int64, torch.int32])
+@pytest.mark.parametrize("par_dtype", [torch.int32, torch.int64])
+def test_tree_accept_exact_parity_with_hybrid_decode_walk(
+    tok_dtype: torch.dtype, par_dtype: torch.dtype
+) -> None:
+    from mate.cuda_ext._ops_spec import has_tree_accept_op, tree_accept
+
+    assert isinstance(has_tree_accept_op(), bool)
+
+    # 1. Single-node tree (m_tok = 1).
+    acc1, emit1, meta1 = tree_accept(
+        torch.tensor([42], dtype=tok_dtype),
+        torch.tensor([-1], dtype=par_dtype),
+        torch.tensor([99], dtype=tok_dtype),
+        m_tok=1,
+    )
+    assert acc1.tolist() == [0]
+    assert emit1.tolist() == [99]
+    assert meta1.tolist() == [1, 0, 99]
+
+    # 2. Branching tree with duplicate sibling token (lowest c_idx must win) + invalid parent guard.
+    # Tree: 0 -> {1 (tok 10), 2 (tok 10), 3 (tok 20)}; 1 -> {4 (tok 30)}; 2 -> {5 (tok 40)}; 6 has bad parent 9.
+    toks = [5, 10, 10, 20, 30, 40, 10]
+    pars = [-1, 0, 0, 0, 1, 2, 9]
+    argm = [10, 30, 40, 77, 88, 99, 11]
+    exp_acc, exp_emit, exp_meta = _ref_hybrid_decode_tree_walk(toks, pars, argm)
+    assert exp_acc == [0, 1, 4]
+    assert exp_emit == [10, 30, 88]
+    assert exp_meta == [3, 2, 88]
+
+    buf_acc = torch.empty((len(toks),), dtype=torch.int32)
+    buf_emit = torch.empty((len(toks),), dtype=torch.int64)
+    buf_meta = torch.empty((3,), dtype=torch.int64)
+    r_acc, r_emit, r_meta = tree_accept(
+        torch.tensor(toks, dtype=tok_dtype),
+        torch.tensor(pars, dtype=par_dtype),
+        torch.tensor(argm, dtype=tok_dtype),
+        m_tok=len(toks),
+        out_acc_path_i32=buf_acc,
+        out_emitted_i64=buf_emit,
+        out_meta_i64=buf_meta,
+    )
+    assert r_acc is buf_acc and r_emit is buf_emit and r_meta is buf_meta
+    assert buf_meta.tolist() == exp_meta
+    n_keep = exp_meta[0]
+    assert buf_acc[:n_keep].tolist() == exp_acc
+    assert buf_acc[n_keep:].tolist() == [-1] * (len(toks) - n_keep)
+    assert buf_emit[:n_keep].tolist() == exp_emit
+    assert buf_emit[n_keep:].tolist() == [-1] * (len(toks) - n_keep)
+
+    # 3. Full-depth 16-node chain acceptance (m_tok = 16, n_keep = 16, n_acc = 15).
+    chain_toks = list(range(100, 116))
+    chain_pars = [-1] + list(range(0, 15))
+    chain_argm = list(range(101, 116)) + [999]
+    exp_acc_c, exp_emit_c, exp_meta_c = _ref_hybrid_decode_tree_walk(
+        chain_toks, chain_pars, chain_argm
+    )
+    a_c, e_c, m_c = tree_accept(
+        torch.tensor(chain_toks, dtype=tok_dtype),
+        torch.tensor(chain_pars, dtype=par_dtype),
+        torch.tensor(chain_argm, dtype=tok_dtype),
+        m_tok=16,
+    )
+    assert m_c.tolist() == exp_meta_c == [16, 15, 999]
+    assert a_c.tolist() == exp_acc_c == list(range(16))
+    assert e_c.tolist() == exp_emit_c == chain_argm
+
+    # 4. 100 randomized trees parity check.
+    rng = random.Random(20261202)
+    for _ in range(100):
+        m_t = rng.randint(1, 16)
+        r_toks = [rng.randint(0, 6) for _ in range(m_t)]
+        r_pars = [-1] + [rng.randint(-1, c) for c in range(1, m_t)]
+        r_argm = [rng.randint(0, 6) for _ in range(m_t)]
+        ea, ee, em = _ref_hybrid_decode_tree_walk(r_toks, r_pars, r_argm)
+        ga, ge, gm = tree_accept(
+            torch.tensor(r_toks, dtype=tok_dtype),
+            torch.tensor(r_pars, dtype=par_dtype),
+            torch.tensor(r_argm, dtype=tok_dtype),
+            m_tok=m_t,
+        )
+        assert gm.tolist() == em
+        nk = em[0]
+        assert ga[:nk].tolist() == ea
+        assert ge[:nk].tolist() == ee
+        assert ga[nk:].tolist() == [-1] * (m_t - nk)
+        assert ge[nk:].tolist() == [-1] * (m_t - nk)
+
+
+
 

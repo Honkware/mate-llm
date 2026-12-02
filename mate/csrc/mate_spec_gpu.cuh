@@ -259,6 +259,45 @@ void mate_cuda_gather_layer_taps(
     int64_t hidden_dim,
     torch::Tensor out_ctx_buf);
 
+// Exact full-K INT4 candidate rescore + sorted Top-K (top_k <= 16) over C <= 256 candidates.
+// CUDA-Graph safe with pre-allocated scratch_scores [M, >= C] and scratch_ids [M, >= C].
+void mate_cuda_int4_rescore_topk(
+    torch::Tensor x,
+    torch::Tensor qweight,
+    torch::Tensor qscale,
+    int64_t group_size,
+    c10::optional<torch::Tensor> bias_opt,
+    torch::Tensor cand_ids,
+    int64_t valid_vocab_size,
+    double softcap,
+    int64_t top_k,
+    torch::Tensor scratch_scores,
+    torch::Tensor scratch_ids,
+    torch::Tensor out_vals,
+    torch::Tensor out_idx);
+
+// Single-kernel CUDA-Graph-safe RMSNorm for BF16/FP16/FP32 with optional weight_offset.
+void mate_cuda_rmsnorm(
+    torch::Tensor x,
+    torch::Tensor weight,
+    double eps,
+    double weight_offset,
+    torch::Tensor out);
+
+// Single-warp (<<<1, 32>>>) zero-host-sync GPU speculative verify tree acceptance walk.
+// Outputs:
+//   out_acc_path_i32 [>= m_tok]: accepted node indices [0, c1, c2, ...], -1 padded.
+//   out_emitted_i64  [>= m_tok]: emitted tokens including bonus/correction token, -1 padded.
+//   out_meta_i64     [>= 3]:     [n_keep, n_acc (n_keep - 1), next_root_tok].
+void mate_cuda_tree_accept(
+    torch::Tensor tree_tokens,
+    torch::Tensor tree_parent,
+    torch::Tensor verify_argmax,
+    int64_t m_tok,
+    torch::Tensor out_acc_path_i32,
+    torch::Tensor out_emitted_i64,
+    torch::Tensor out_meta_i64);
+
 void register_spec_gpu_ops(pybind11::module_& m);
 
 }  // namespace mate_spec_gpu
