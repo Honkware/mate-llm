@@ -714,3 +714,122 @@ def test_round8_gdn_verify_and_commit_occupancy_invariants() -> None:
     ):
         assert snippet in commit_block, f"missing expected batched commit snippet: {snippet}"
 
+
+def test_round9_corrx0_default_and_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify gdn_corrx0_enabled defaults to True and honors MATE_GDN_CORRX0=0 and explicit args."""
+    from mate.hybrid_decode import HybridFastDecodeRunner
+
+    assert HybridFastDecodeRunner.gdn_corrx0_enabled is True
+
+    class _DummyBackbone(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed_tokens = torch.nn.Embedding(32, 64)
+            self.layers = torch.nn.ModuleList()
+            self.norm = torch.nn.RMSNorm(64)
+
+    class _DummyModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = type(
+                "Cfg",
+                (),
+                {
+                    "hidden_size": 64,
+                    "num_hidden_layers": 0,
+                    "vocab_size": 32,
+                    "rms_norm_eps": 1e-6,
+                },
+            )()
+            self.model = _DummyBackbone()
+            self.lm_head = torch.nn.Linear(64, 32, bias=False)
+
+    model = _DummyModel()
+    monkeypatch.delenv("MATE_GDN_CORRX0", raising=False)
+    r_def = HybridFastDecodeRunner(model, max_seq_len=32, kv_mode="fp16", use_cuda_graph=False)
+    assert r_def.gdn_corrx0_enabled is True
+
+    monkeypatch.setenv("MATE_GDN_CORRX0", "0")
+    r_env_off = HybridFastDecodeRunner(model, max_seq_len=32, kv_mode="fp16", use_cuda_graph=False)
+    assert r_env_off.gdn_corrx0_enabled is False
+
+    r_exp_on = HybridFastDecodeRunner(
+        model, max_seq_len=32, kv_mode="fp16", use_cuda_graph=False, gdn_corrx0_enabled=True
+    )
+    assert r_exp_on.gdn_corrx0_enabled is True
+
+    monkeypatch.setenv("MATE_GDN_CORRX0", "1")
+    r_exp_off = HybridFastDecodeRunner(
+        model, max_seq_len=32, kv_mode="fp16", use_cuda_graph=False, gdn_corrx0_enabled=False
+    )
+    assert r_exp_off.gdn_corrx0_enabled is False
+
+
+def test_round9_input_already_rotated_sibling_fusion_parity() -> None:
+    """Verify FusedTrellisProjection fuses input_already_rotated siblings even with distinct signs_in."""
+    from mate.double_hadamard import DoubleHadamardTrellisLinear
+    from mate.fast_decode import _FusedDoubleHadamardProjection, _try_fuse_siblings
+    from mate.fused_proj import FusedTrellisProjection
+
+    torch.manual_seed(909)
+    lin_a = torch.nn.Linear(64, 128, bias=False)
+    lin_b = torch.nn.Linear(64, 64, bias=False)
+    lin_a.input_already_rotated = True
+    lin_b.input_already_rotated = True
+
+    dh_a = DoubleHadamardTrellisLinear.from_linear(
+        lin_a, bits=3, trellis_depth=10, seed=11, subspace_dim_in=64, subspace_dim_out=64
+    )
+    dh_b = DoubleHadamardTrellisLinear.from_linear(
+        lin_b, bits=3, trellis_depth=10, seed=29, subspace_dim_in=64, subspace_dim_out=64
+    )
+    assert not torch.equal(dh_a.signs_in, dh_b.signs_in)
+    assert FusedTrellisProjection.can_fuse((dh_a.inner, dh_b.inner), require_shared_signs=True)
+
+    fused = _try_fuse_siblings((dh_a, dh_b))
+    assert isinstance(fused, _FusedDoubleHadamardProjection)
+    assert fused.shared_signs is True
+
+    x = torch.randn(1, 4, 64)
+    y_a_f, y_b_f = fused(x)
+    y_a_r = dh_a(x)
+    y_b_r = dh_b(x)
+    assert torch.max(torch.abs(y_a_f - y_a_r)).item() < 1e-4
+    assert torch.max(torch.abs(y_b_f - y_b_r)).item() < 1e-4
+
+
+def test_round9_cuda_strided_ab_proj_and_residual_rmsnorm_invariants() -> None:
+    """Verify Round-9 CUDA kernels, zero-copy strided verify paths, and hybrid_decode wiring."""
+    root = Path(__file__).resolve().parent.parent / "mate"
+    cu_src = (root / "csrc" / "mate_gdn.cu").read_text(encoding="utf-8")
+    hd_src = (root / "hybrid_decode.py").read_text(encoding="utf-8")
+
+    for sym in ("mate_cuda_gdn_ab_proj", "mate_cuda_residual_rmsnorm"):
+        assert f'"{sym}"' in cu_src, f"{sym} missing from register_gdn_ops"
+        assert sym in hd_src, f"{sym} not wired into hybrid_decode.py"
+
+    for snippet in (
+        "gdn_ab_proj_bf16_kernel(",
+        "gdn_ab_proj_generic_kernel(",
+        "gdn_residual_rmsnorm_kernel(",
+        "int64_t x_stride_b,",
+        "int64_t x_stride_m)",
+        "int64_t z_stride_b,",
+        "int64_t z_stride_m,",
+        "int64_t a_stride_b,",
+        "int64_t a_stride_m,",
+        "int64_t b_stride_b,",
+        "int64_t b_stride_m)",
+    ):
+        assert snippet in cu_src, f"missing expected Round-9 CUDA snippet: {snippet}"
+
+    for snippet in (
+        "gdn_corrx0_enabled: bool = True",
+        'os.environ.get("MATE_GDN_CORRX0", "1")',
+        "spec.in_proj_qkv.signs_in",
+        "ab_proj_fn(h_norm, spec.ab_weight, int(spec.num_v_heads))",
+        "def _apply_final_norm(",
+    ):
+        assert snippet in hd_src, f"missing expected Round-9 hybrid_decode snippet: {snippet}"
+
+

@@ -769,3 +769,154 @@ def test_gpu_inkling_attn_and_dyn_conv4_parity() -> None:
     assert float((y_gpu - y_ref).abs().max().item()) < 5e-5
     assert torch.allclose(ring_gpu, ring_ref, atol=1e-6)
     assert torch.equal(pos_gpu, pos_ref)
+
+
+def test_multiq_parallel_epilogue_and_mtile_source_invariants() -> None:
+    root = Path(__file__).resolve().parents[1]
+    cu_text = (root / "mate/csrc/mate_r4kv.cu").read_text(encoding="ascii")
+    for sym in (
+        "r4_warp_fwht_finish_4",
+        "r4_warp_fwht_finish_8",
+        "r4_warp_reduce_and_finish_query",
+        "r4_warp_merge_splits_le32_and_finish",
+        "r4_dump_acc_to_smem_idx",
+        "r4_ldcg_u4",
+        "q_packed_sb",
+        "n_m_tiles",
+        "m_tile_size",
+        "tile_tree_mask",
+    ):
+        assert sym in cu_text, f"Missing multiq optimization symbol {sym}"
+    assert "roundf(" not in cu_text
+
+
+@pytest.mark.parametrize("m_q", [1, 4, 8, 16])
+@pytest.mark.parametrize("dim", [64, 128])
+def test_multiq_fused_o_i8_gate_cpu_ref(m_q: int, dim: int) -> None:
+    torch.manual_seed(1200 + m_q * 31 + dim)
+    b_sz, h_q, h_kv, prefix_len = 1, 4, 2, 24
+    scale = 1.0 / math.sqrt(dim)
+
+    q = torch.randn((b_sz, h_q, m_q, dim), dtype=torch.float32) * 0.25
+    k_full = torch.randn((b_sz, h_kv, prefix_len + m_q, dim), dtype=torch.float32) * 0.25
+    v_full = torch.randn((b_sz, h_kv, prefix_len + m_q, dim), dtype=torch.float32) * 0.25
+    tree_mask_t, _ = _make_tree_mask(m_q)
+    q_rot = _r4_fwht_padded(q, dim)
+    kp, ks = _r4_quantize_pack_torch(k_full, bits=4, padded_dim=dim)
+    vp, vs = _r4_quantize_pack_torch(v_full, bits=4, padded_dim=dim)
+
+    o_signs = torch.where(
+        torch.randint(0, 2, (h_q * dim,), dtype=torch.int8) == 0,
+        torch.tensor(-1, dtype=torch.int8),
+        torch.tensor(1, dtype=torch.int8),
+    )
+    sc_per_head = (dim // 128) if dim >= 128 else 1
+    out_i8 = torch.empty((b_sz, m_q, h_q * dim), dtype=torch.int8)
+    out_sc = torch.empty((b_sz, m_q, h_q * sc_per_head), dtype=torch.float32)
+    gate = torch.randn((b_sz, m_q, h_q, dim), dtype=torch.bfloat16)
+
+    ret = _ops_kv.r4kv_multiq_tree_verify(
+        q_rot, kp, ks, vp, vs,
+        prefix_len=torch.tensor([prefix_len], dtype=torch.int64),
+        k_bits=4, v_bits=4, attn_scale=scale, q_is_rotated=True,
+        tree_mask=tree_mask_t, prefix_len_hint=511, max_splits=16,
+        o_signs=o_signs, out_i8=out_i8, out_sc=out_sc, attn_gate=gate,
+    )
+    assert ret.data_ptr() == out_i8.data_ptr()
+    assert torch.isfinite(out_sc).all()
+    assert (out_sc > 0).all()
+
+
+@_SKIP_NO_CUDA
+@pytest.mark.parametrize("m_q", [1, 4, 8, 16])
+@pytest.mark.parametrize("dim", [64, 128, 256, 512])
+def test_gpu_multiq_mtiled_and_fused_o_i8_parity(m_q: int, dim: int) -> None:
+    torch.manual_seed(1400 + m_q * 17 + dim)
+    device = torch.device("cuda")
+    b_sz, h_q, h_kv, prefix_len = 1, 24, 4, 40
+    scale = 1.0 / math.sqrt(dim)
+
+    q = torch.randn((b_sz, h_q, m_q, dim), device=device, dtype=torch.float32) * 0.25
+    k_full = torch.randn((b_sz, h_kv, prefix_len + m_q, dim), device=device, dtype=torch.float32) * 0.25
+    v_full = torch.randn((b_sz, h_kv, prefix_len + m_q, dim), device=device, dtype=torch.float32) * 0.25
+    tree_mask_t, _ = _make_tree_mask(m_q)
+    tree_mask_t = tree_mask_t.to(device)
+
+    q_rot = _r4_fwht_padded(q, dim)
+    kp, ks = _r4_quantize_pack_torch(k_full, bits=4, padded_dim=dim)
+    vp, vs = _r4_quantize_pack_torch(v_full, bits=4, padded_dim=dim)
+    pref_t = torch.tensor([prefix_len], device=device, dtype=torch.int64)
+
+    out_gpu = _ops_kv.r4kv_multiq_tree_verify(
+        q_rot, kp, ks, vp, vs, prefix_len=pref_t,
+        k_bits=4, v_bits=4, attn_scale=scale, q_is_rotated=True,
+        tree_mask=tree_mask_t, prefix_len_hint=511, max_splits=16,
+    )
+    out_ref = _ops_kv._r4kv_multiq_tree_verify_ref(
+        q_rot.cpu(), kp.cpu(), ks.cpu(), vp.cpu(), vs.cpu(), pref_t.cpu(),
+        4, 4, scale, True, tree_mask=tree_mask_t.cpu(),
+    ).to(device)
+    assert float((out_gpu - out_ref).abs().max().item()) <= 3e-3
+
+    # Fused o_signs + attn_gate (bf16) + int8 output parity.
+    o_signs = torch.where(
+        torch.randint(0, 2, (h_q * dim,), device=device, dtype=torch.int8) == 0,
+        torch.tensor(-1, device=device, dtype=torch.int8),
+        torch.tensor(1, device=device, dtype=torch.int8),
+    )
+    sc_per_head = (dim // 128) if dim >= 128 else 1
+    out_i8 = torch.empty((b_sz, m_q, h_q * dim), device=device, dtype=torch.int8)
+    out_sc = torch.empty((b_sz, m_q, h_q * sc_per_head), device=device, dtype=torch.float32)
+    gate = torch.randn((b_sz, m_q, h_q, dim), device=device, dtype=torch.bfloat16)
+
+    _ops_kv.r4kv_multiq_tree_verify(
+        q_rot, kp, ks, vp, vs, prefix_len=pref_t,
+        k_bits=4, v_bits=4, attn_scale=scale, q_is_rotated=True,
+        tree_mask=tree_mask_t, prefix_len_hint=511, max_splits=16,
+        o_signs=o_signs, out_i8=out_i8, out_sc=out_sc, attn_gate=gate,
+    )
+    # Dequantize fused int8 output and compare against reference.
+    sub_d = min(dim, 128)
+    deq_gpu = (
+        out_i8.to(torch.float32).view(b_sz, m_q, h_q * sc_per_head, sub_d)
+        * out_sc.unsqueeze(-1)
+    ).view(b_sz, m_q, h_q, dim)
+    ref_gated = (out_ref * torch.sigmoid(gate.transpose(1, 2).to(torch.float32))).transpose(1, 2).contiguous()
+    ref_signed = (ref_gated * o_signs.to(torch.float32).view(1, 1, h_q, dim)).reshape(
+        b_sz, m_q, h_q * sc_per_head, sub_d
+    )
+    ref_rot = _ops_kv._r4_fwht_ref(ref_signed, sub_d).view(b_sz, m_q, h_q, dim)
+    assert float((deq_gpu - ref_rot).abs().max().item()) <= 2e-2
+
+
+@_SKIP_NO_CUDA
+@pytest.mark.parametrize("dim", [128, 256, 512])
+def test_gpu_multiq16_splitk_single_launch_merge_parity(dim: int) -> None:
+    torch.manual_seed(1700 + dim)
+    device = torch.device("cuda")
+    b_sz, h_q, h_kv, m_q, prefix_len = 1, 24, 4, 16, 540
+    scale = 1.0 / math.sqrt(dim)
+
+    q = torch.randn((b_sz, h_q, m_q, dim), device=device, dtype=torch.float32) * 0.2
+    k_full = torch.randn((b_sz, h_kv, prefix_len + m_q, dim), device=device, dtype=torch.float32) * 0.2
+    v_full = torch.randn((b_sz, h_kv, prefix_len + m_q, dim), device=device, dtype=torch.float32) * 0.2
+    tree_mask_t, _ = _make_tree_mask(m_q)
+    tree_mask_t = tree_mask_t.to(device)
+
+    q_rot = _r4_fwht_padded(q, dim)
+    kp, ks = _r4_quantize_pack_torch(k_full, bits=4, padded_dim=dim)
+    vp, vs = _r4_quantize_pack_torch(v_full, bits=4, padded_dim=dim)
+    pref_t = torch.tensor([prefix_len], device=device, dtype=torch.int64)
+
+    # prefix_len_hint >= 512 triggers num_splits > 1 and exercises multiq16 + parallel split-K merge.
+    out_gpu = _ops_kv.r4kv_multiq_tree_verify(
+        q_rot, kp, ks, vp, vs, prefix_len=pref_t,
+        k_bits=4, v_bits=4, attn_scale=scale, q_is_rotated=True,
+        tree_mask=tree_mask_t, prefix_len_hint=1024, max_splits=16,
+    )
+    out_ref = _ops_kv._r4kv_multiq_tree_verify_ref(
+        q_rot.cpu(), kp.cpu(), ks.cpu(), vp.cpu(), vs.cpu(), pref_t.cpu(),
+        4, 4, scale, True, tree_mask=tree_mask_t.cpu(),
+    ).to(device)
+    assert float((out_gpu - out_ref).abs().max().item()) <= 3e-3
+

@@ -229,6 +229,7 @@ class FusedTrellisProjection(nn.Module):
             return False
         ref = linears[0]
         assert isinstance(ref, TrellisLinear)
+        all_input_rotated = all(bool(getattr(m, "input_already_rotated", False)) for m in linears)
         for m in linears[1:]:
             assert isinstance(m, TrellisLinear)
             if (
@@ -244,7 +245,11 @@ class FusedTrellisProjection(nn.Module):
                 or not bool(torch.equal(m.lut_f32, ref.lut_f32))
             ):
                 return False
-            if require_shared_signs and not bool(torch.equal(m.signs_in, ref.signs_in)):
+            if (
+                require_shared_signs
+                and not all_input_rotated
+                and not bool(torch.equal(m.signs_in, ref.signs_in))
+            ):
                 return False
         return True
 
@@ -262,7 +267,10 @@ class FusedTrellisProjection(nn.Module):
             )
 
         ref = linears[0]
-        shared_signs = all(bool(torch.equal(m.signs_in, ref.signs_in)) for m in linears[1:])
+        all_input_rotated = all(bool(getattr(m, "input_already_rotated", False)) for m in linears)
+        shared_signs = all_input_rotated or all(
+            bool(torch.equal(m.signs_in, ref.signs_in)) for m in linears[1:]
+        )
         out_sizes = tuple(int(m.out_features) for m in linears)
 
         if not shared_signs:
