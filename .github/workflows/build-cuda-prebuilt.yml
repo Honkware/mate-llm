@@ -271,11 +271,14 @@ jobs:
         shell: bash
         run: |
           python -m pip install --force-reinstall --no-deps dist/wheels/*.whl
-          python - <<'PY'
-          import os, sys, tempfile
+          (
+            cd "${RUNNER_TEMP:-/tmp}"
+            python -P - <<'PY'
+          import os
           os.environ["MATE_CUDA_NO_PREBUILT"] = "1"
-          os.chdir(tempfile.gettempdir())
           import torch
+          import mate
+          print("Imported mate from:", mate.__file__)
           import mate.cuda_ext._build as _build
           import mate.cuda_ext.mate_cuda_ext_core as core_ext
           import mate.cuda_ext.mate_cuda_ext_frontier as frontier_ext
@@ -286,6 +289,7 @@ jobs:
           assert hasattr(frontier_ext, "mate_cuda_moe_route_topk")
           print("Wheel smoke-test PASSED:", core_ext.__file__, frontier_ext.__file__)
           PY
+          )
 
       - name: Upload job artifacts
         uses: actions/upload-artifact@v4
