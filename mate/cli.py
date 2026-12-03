@@ -15,19 +15,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from .exl3_import import convert_exl3_to_mate
-from .gguf_import import quantize_gguf_to_mate
-from .hf import export_quantized_model, quantize_model
-from .mlx_import import (
-    convert_awq_gptq_to_mate,
-    convert_bnb_nf4_to_mate,
-    convert_fp4_to_mate,
-    convert_fp8_to_mate,
-    convert_mlx_to_mate,
-    detect_checkpoint_format,
-)
-from .moe import RoleQuantPolicy
+from ._version import __version__
 from .model_resolver import (
+    ModelResolutionError,
     OfflineCacheMissError,
     SHORT_ALIASES,
     inspect_checkpoint_summary,
@@ -173,8 +163,11 @@ def _call_serve_model(serve_model_fn: Any, **kwargs: Any) -> Any:
     for k, v in kwargs.items():
         if k in params:
             call_kwargs[k] = v
-        elif k == "idle_unload" and "keep_alive" in params and "keep_alive" not in kwargs:
-            call_kwargs["keep_alive"] = v
+        elif k == "idle_unload":
+            if "idle_unload_seconds" in params and "idle_unload_seconds" not in kwargs:
+                call_kwargs["idle_unload_seconds"] = v
+            elif "keep_alive" in params and "keep_alive" not in kwargs:
+                call_kwargs["keep_alive"] = v
     return serve_model_fn(**call_kwargs)
 
 
@@ -183,9 +176,19 @@ def _cmd_bench(_args: argparse.Namespace) -> None:
     bench_bin = repo / "mojo" / "mate_bench"
     bench_src = repo / "mojo" / "bench.mojo"
     if not bench_bin.is_file():
-        mojo_bin = Path(sys.executable).parent / "mojo"
+        if not bench_src.is_file():
+            print(
+                "mate bench requires a source checkout with mojo/bench.mojo (not bundled in prebuilt wheels).",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        cand_mojo = Path(sys.executable).parent / "mojo"
+        mojo_bin = str(cand_mojo) if cand_mojo.is_file() and os.access(cand_mojo, os.X_OK) else shutil.which("mojo")
+        if not mojo_bin:
+            print("mate bench requires the Mojo CLI on PATH.", file=sys.stderr)
+            sys.exit(1)
         subprocess.run(
-            [str(mojo_bin), "build", "-O3", "-I", str(repo / "mojo"), str(bench_src), "-o", str(bench_bin)],
+            [mojo_bin, "build", "-O3", "-I", str(repo / "mojo"), str(bench_src), "-o", str(bench_bin)],
             check=True,
         )
     subprocess.run([str(bench_bin)], check=True)
@@ -290,6 +293,19 @@ def _cmd_ls(args: argparse.Namespace) -> None:
 
 
 def _cmd_quantize(args: argparse.Namespace) -> None:
+    from .exl3_import import convert_exl3_to_mate
+    from .gguf_import import quantize_gguf_to_mate
+    from .hf import export_quantized_model, quantize_model
+    from .mlx_import import (
+        convert_awq_gptq_to_mate,
+        convert_bnb_nf4_to_mate,
+        convert_fp4_to_mate,
+        convert_fp8_to_mate,
+        convert_mlx_to_mate,
+        detect_checkpoint_format,
+    )
+    from .moe import RoleQuantPolicy
+
     policy = RoleQuantPolicy(
         dense_bits=args.bits,
         routed_expert_bits=args.routed_bits,
@@ -517,18 +533,15 @@ def _cmd_serve(args: argparse.Namespace) -> None:
 def _cmd_chat(args: argparse.Namespace) -> None:
     from .server import MateEngine, _load_model_and_tokenizer, run_interactive_chat
 
-    local_candidate = Path(args.model).expanduser()
-    target = str(local_candidate) if local_candidate.exists() else normalize_model_spec(args.model)
-    if "/" not in target and not local_candidate.exists():
-        mapped = SHORT_ALIASES.get(target.lower().replace("_", "-")) or SHORT_ALIASES.get(target.lower())
-        if mapped:
-            target = mapped
+    target, flags, plan = _resolve_launch_target_and_flags(args, default_ctx=4096)
+    if plan is not None:
+        print(plan.format_table(), flush=True)
     default_enable_thinking, default_reasoning_effort = _resolve_thinking_defaults(args)
     model, tokenizer = _load_model_and_tokenizer(
         target,
-        quantize_bits=args.bits,
+        quantize_bits=flags["quantize_bits"],
         checkpoint=str(args.checkpoint) if args.checkpoint else None,
-        device=args.device,
+        device=flags["device"],
         dtype=args.dtype,
         offline=bool(args.offline),
     )
@@ -536,13 +549,13 @@ def _cmd_chat(args: argparse.Namespace) -> None:
         model=model,
         tokenizer=tokenizer,
         model_name=target,
-        use_isoquant_kv=not args.no_isoquant_kv,
-        max_seq_len=args.max_seq_len,
-        kv_backend=args.kv_backend,
+        use_isoquant_kv=bool(flags["use_isoquant_kv"]),
+        max_seq_len=int(flags["max_seq_len"]),
+        kv_backend=str(flags["kv_backend"]),
         e8_rate=args.e8_rate,
-        speculative=_normalize_speculative_arg(args.speculative),
-        backend=args.backend,
-        draft_model=args.draft_model,
+        speculative=flags["speculative"],
+        backend=str(flags["backend"]),
+        draft_model=flags["draft_model"],
         draft_bits=args.draft_bits,
         batch_spec_threshold=args.batch_spec_threshold,
         batch_spec_min=args.batch_spec_min,
@@ -736,11 +749,38 @@ def _build_launch_env(
     }
 
 
+def _build_launch_spawn_cmd(args: argparse.Namespace) -> list[str]:
+    cmd = [
+        sys.executable,
+        "-m",
+        "mate",
+        "run",
+        str(args.model),
+        "--ctx",
+        str(int(args.ctx)),
+        "--serve",
+        "--port",
+        str(int(args.port)),
+        "--host",
+        str(args.host),
+    ]
+    api_key = str(getattr(args, "api_key", "") or "")
+    if api_key:
+        cmd.extend(["--api-key", api_key])
+    if getattr(args, "offline", False):
+        cmd.append("--offline")
+    if getattr(args, "no_thinking", False):
+        cmd.append("--no-thinking")
+    effort = getattr(args, "reasoning_effort", None)
+    if effort:
+        cmd.extend(["--reasoning-effort", str(effort)])
+    return cmd
+
+
 def _cmd_launch(args: argparse.Namespace) -> None:
     tool = args.tool
     host = args.host
     port = int(args.port)
-    ctx = int(args.ctx)
     api_key = str(args.api_key)
     base_url = f"http://{host}:{port}"
     health_url = f"{base_url}/health"
@@ -769,20 +809,7 @@ def _cmd_launch(args: argparse.Namespace) -> None:
         for k, v in tool_env.items():
             print(f"{k}={v}")
         if not server_running and args.model:
-            spawn_cmd = [
-                sys.executable,
-                "-m",
-                "mate",
-                "run",
-                args.model,
-                "--ctx",
-                str(ctx),
-                "--serve",
-                "--port",
-                str(port),
-                "--host",
-                host,
-            ]
+            spawn_cmd = _build_launch_spawn_cmd(args)
             print(f"# background server: {' '.join(spawn_cmd)}")
         print(f"command: {' '.join(cmd)}")
         return
@@ -799,20 +826,7 @@ def _cmd_launch(args: argparse.Namespace) -> None:
                 )
                 sys.exit(1)
 
-            spawn_cmd = [
-                sys.executable,
-                "-m",
-                "mate",
-                "run",
-                args.model,
-                "--ctx",
-                str(ctx),
-                "--serve",
-                "--port",
-                str(port),
-                "--host",
-                host,
-            ]
+            spawn_cmd = _build_launch_spawn_cmd(args)
             server_proc = subprocess.Popen(spawn_cmd)
             deadline = time.monotonic() + float(getattr(args, "startup_timeout", 120.0))
             served_model = args.model
@@ -1049,8 +1063,9 @@ def _cmd_rm(args: argparse.Namespace) -> None:
         if resolved_root not in resolved_target.parents:
             print(f"Refusing to remove path outside cache root: {repo_dir}", file=sys.stderr)
             sys.exit(1)
+        entry_size = _format_bytes(_dir_size_bytes(repo_dir))
         shutil.rmtree(repo_dir)
-        print(f"Removed {repo_id} ({size_str} reclaimed)")
+        print(f"Removed {repo_id} ({entry_size} reclaimed)")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1058,6 +1073,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="mate",
         description="MATE (Memory-Aligned Trellis Engine): CPTC-TQIR trellis quantization, serving, and Trellis-QLoRA CLI.",
     )
+    p.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     p.add_argument("--config", type=Path, default=None, help="Path to a mate.toml configuration file")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -1101,6 +1117,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_launch.add_argument("--port", type=int, default=8000, help="MATE server port (default: 8000)")
     p_launch.add_argument("--ctx", "--max-seq-len", dest="ctx", type=int, default=32768, help="Context length when auto-starting server (default: 32768)")
     p_launch.add_argument("--api-key", default="mate-local", help="API key exported to the launched tool (default: mate-local)")
+    p_launch.add_argument("--offline", action="store_true", help="Forward --offline when auto-starting a local server")
+    p_launch.add_argument("--no-thinking", action="store_true", help="Forward --no-thinking when auto-starting a local server")
+    p_launch.add_argument(
+        "--reasoning-effort",
+        choices=("none", "low", "medium", "high", "xhigh"),
+        default=None,
+        help="Forward --reasoning-effort when auto-starting a local server",
+    )
     p_launch.add_argument("--startup-timeout", type=float, default=120.0, help="Seconds to wait for auto-started server /health (default: 120)")
     p_launch.add_argument("--config", type=Path, default=argparse.SUPPRESS, help="Path to a mate.toml configuration file")
     p_launch.add_argument("--dry-run", action="store_true", help="Print env vars and command without executing")
@@ -1298,6 +1322,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable thinking/reasoning mode in the chat template",
     )
+    p_chat.add_argument("--vram-gb", type=float, default=None, help="Override detected GPU VRAM in GB (0 for CPU-only)")
+    p_chat.add_argument("--ram-gb", type=float, default=None, help="Override detected host RAM in GB")
+    p_chat.add_argument("--compute-cap", default=None, help="Override GPU compute capability (e.g. sm_89, sm_120a)")
+    p_chat.add_argument("--prefer-quality", action="store_true", help="Prefer higher KV/weight precision over margin")
+    p_chat.add_argument("--no-auto-fit", action="store_true", help="Skip auto-fit planning and use explicit flags/defaults")
     p_chat.add_argument("--offline", action="store_true", help="Use only local paths and local HF cache (zero network)")
     p_chat.add_argument(
         "--backend",
@@ -1345,7 +1374,17 @@ def main(argv: list[str] | None = None) -> None:
     config = _load_mate_config(config_path)
     _apply_config_to_parser(p, config)
     args = p.parse_args(argv)
-    args.func(args)
+    if argv is not None:
+        args.func(args)
+        return
+    try:
+        args.func(args)
+    except KeyboardInterrupt:
+        print(file=sys.stderr)
+        sys.exit(130)
+    except (ModelResolutionError, FileNotFoundError, ValueError, RuntimeError) as exc:
+        print(f"mate: error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

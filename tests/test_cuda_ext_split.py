@@ -311,3 +311,66 @@ def test_multiarch_gencodes_and_bundled_wheel_support(tmp_path, monkeypatch) -> 
     )
     assert (out_dir / frontier_asset).read_bytes() == frontier_bytes
     assert types.SimpleNamespace(ok=True).ok is True
+
+
+def test_prebuilt_downloader_404_notice_and_chunked_progress(
+    tmp_path,
+    monkeypatch,
+    capsys,
+) -> None:
+    import hashlib
+    import io
+    import types
+    import urllib.error
+    import urllib.request
+    from mate.cuda_ext import _build
+
+    monkeypatch.setattr(_build.torch.version, "cuda", "12.8")
+    monkeypatch.setattr(_build.torch, "__version__", "2.8.0+cu128")
+    monkeypatch.delenv("MATE_CUDA_NO_PREBUILT", raising=False)
+    monkeypatch.delenv("MATE_CUDA_FORCE_REBUILD", raising=False)
+
+    def _raise_404(req, timeout=120):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        raise urllib.error.HTTPError(url, 404, "Not Found", hdrs=None, fp=None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", _raise_404)
+    assert _build._try_download_prebuilt_core(tmp_path / "miss", {"src_hash": "x"}) is None
+    err = capsys.readouterr().err
+    assert "No prebuilt CUDA binary published" in err
+    assert "falling back to local JIT compile" in err
+
+    payload = b"C" * (2 * 1024 * 1024 + 123)
+    good_sha = hashlib.sha256(payload).hexdigest()
+    asset = _build._prebuilt_core_asset_name()
+
+    class _ChunkedResp:
+        def __init__(self, body: bytes) -> None:
+            self.status = 200
+            self.headers = {"Content-Length": str(len(body))}
+            self._buf = io.BytesIO(body)
+
+        def read(self, n: int = -1) -> bytes:
+            return self._buf.read(n)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _fake_urlopen_chunked(req, timeout=120):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if url.endswith(".sha256"):
+            return _ChunkedResp(f"{good_sha}  {asset}\n".encode())
+        return _ChunkedResp(payload)
+
+    sentinel = types.SimpleNamespace(ok=True)
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen_chunked)
+    monkeypatch.setattr(_build, "_load_so_module", lambda path, module_name: sentinel)
+    out_dir = tmp_path / "chunked"
+    mod = _build._try_download_prebuilt_core(out_dir, {"src_hash": "abc"})
+    assert mod is sentinel
+    err2 = capsys.readouterr().err
+    assert "25%" in err2
+    assert "75%" in err2

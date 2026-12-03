@@ -16,11 +16,19 @@
 
 ### Install
 
-Requires Python 3.11+ and PyTorch 2.6+. On NVIDIA GPUs with `nvcc` and `ninja`, `mate` JIT-compiles its CUDA extension (`mate/csrc/`) natively with no Mojo dependency. Mojo 1.2+ is optional on CUDA machines and is only needed for CPU SIMD (`mate/libmate.so`).
+Requires Python 3.11+ and PyTorch 2.6+.
 
 ```bash
 pip install "mate-llm[hf]"
 ```
+
+On first CUDA use, `mate` automatically downloads matching SHA-256-verified prebuilt CUDA kernels from [GitHub Releases](https://github.com/Honkware/mate-llm/releases) (`cu126` for PyTorch 2.6-2.7 and `cu128` for PyTorch 2.7-2.9 across Python 3.11-3.13 on Linux and Windows, with no `nvcc` or `ninja` required). For offline or air-gapped zero-JIT installs, download the matching precompiled `.whl` directly from the Releases page:
+
+```bash
+pip install "mate_llm-0.2.1+cu128.torch2.8-cp312-cp312-linux_x86_64.whl[hf]"
+```
+
+For non-matrix PyTorch/CUDA toolchains (or when `MATE_CUDA_NO_PREBUILT=1` or `MATE_CUDA_FORCE_REBUILD=1` is set), `mate` falls back to local JIT compilation of `mate/csrc/` when `nvcc` and `ninja` are available. Mojo 1.2+ is optional on CUDA machines and is only needed for CPU SIMD (`mate/libmate.so`).
 
 For local development from source:
 

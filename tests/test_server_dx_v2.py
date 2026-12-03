@@ -755,3 +755,52 @@ def test_think_loop_escape_injects_close_tag_and_continues(
         assert res["finish_reason"] == "repetition"
     finally:
         engine.close()
+
+
+def test_run_interactive_chat_interrupt_resets_ansi_and_max_tokens_updates(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seen_calls: list[dict[str, Any]] = []
+
+    class _InterruptThenReplyEngine(_StubEngine):
+        def __init__(self) -> None:
+            super().__init__(reply_text="clean reply", cached_tokens=7)
+            self.turn = 0
+
+        def stream_chat(
+            self,
+            messages: list[dict[str, Any]],
+            *,
+            max_tokens: int = 256,
+            temperature: float = 0.7,
+            top_p: float = 0.95,
+            **kwargs: Any,
+        ):
+            self.turn += 1
+            seen_calls.append({"messages": [dict(m) for m in messages], "max_tokens": max_tokens})
+            if self.turn == 1:
+                yield SimpleNamespace(text="<think>halfway", tok_per_sec=0.0, cached_tokens=0, completion_tokens=0)
+                raise KeyboardInterrupt()
+            yield SimpleNamespace(text=self.reply_text, tok_per_sec=55.0, cached_tokens=7, completion_tokens=2)
+
+    engine = _InterruptThenReplyEngine()
+    scripted = iter(
+        [
+            "/max-tokens 64",
+            "first prompt interrupted",
+            "/stats",
+            "second prompt succeeds",
+            "/exit",
+        ]
+    )
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(scripted))
+    run_interactive_chat(engine, max_tokens=256, temperature=0.7)
+    out = capsys.readouterr().out
+    assert "max_tokens=64" in out
+    assert "\x1b[2m[thinking]\nhalfway\x1b[0m\n[interrupted]" in out
+    assert "max_tokens=64" in out
+    assert "turns=0" in out
+    assert "clean reply" in out
+    assert len(seen_calls) == 2
+    assert seen_calls[1]["max_tokens"] == 64
+    assert seen_calls[1]["messages"] == [{"role": "user", "content": "second prompt succeeds"}]

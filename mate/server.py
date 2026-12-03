@@ -10116,8 +10116,14 @@ def run_interactive_chat(
     top_p: float = 0.95,
 ) -> None:
     """Run an interactive terminal chat session against a MateEngine."""
+    try:
+        import readline  # noqa: F401
+    except Exception:
+        pass
+
     cur_system: str | None = system_prompt
     cur_temp: float = float(temperature)
+    cur_max_tokens: int = max(1, int(max_tokens))
     enable_thinking: bool | None = getattr(engine, "default_enable_thinking", None)
     reasoning_effort: str | None = getattr(engine, "default_reasoning_effort", None)
     messages: list[dict[str, str]] = []
@@ -10138,6 +10144,7 @@ def run_interactive_chat(
         "  /nothink                Disable thinking mode\n"
         "  /effort <level>         Set reasoning effort (none|low|medium|high|xhigh)\n"
         "  /temp <float>           Set sampling temperature\n"
+        "  /max-tokens <int>       Set max completion tokens per turn\n"
         "  /system <text>          Update system prompt\n"
         "  /stats                  Show session and engine stats\n"
         "  /clear                  Reset conversation history\n"
@@ -10228,6 +10235,19 @@ def run_interactive_chat(
             except ValueError:
                 print("usage: /temp <non-negative float>", flush=True)
             continue
+        if user_text.startswith("/max-tokens"):
+            parts = user_text.split(None, 1)
+            try:
+                if len(parts) < 2:
+                    raise ValueError("missing value")
+                new_mt = int(parts[1].strip())
+                if new_mt <= 0:
+                    raise ValueError("non-positive")
+                cur_max_tokens = new_mt
+                print(f"max_tokens={cur_max_tokens}", flush=True)
+            except ValueError:
+                print("usage: /max-tokens <positive int>", flush=True)
+            continue
         if user_text.startswith("/system"):
             parts = user_text.split(None, 1)
             new_sys = parts[1].strip() if len(parts) > 1 else ""
@@ -10245,7 +10265,7 @@ def run_interactive_chat(
             print(
                 f"turns={total_turns} completion_tokens={total_completion_tokens} "
                 f"last={last_tok_per_sec:.1f} tok/s cached={last_cached_tokens} "
-                f"temp={cur_temp} think={enable_thinking} effort={reasoning_effort}",
+                f"temp={cur_temp} max_tokens={cur_max_tokens} think={enable_thinking} effort={reasoning_effort}",
                 flush=True,
             )
             continue
@@ -10280,17 +10300,30 @@ def run_interactive_chat(
         if reasoning_effort is not None and (sc_var_kw or "reasoning_effort" in sc_params):
             sc_kw["reasoning_effort"] = reasoning_effort
 
-        for chunk in engine.stream_chat(
-            messages,
-            max_tokens=max_tokens,
-            temperature=cur_temp,
-            top_p=top_p,
-            **sc_kw,
-        ):
-            if chunk.text:
-                _render_events(parser.feed(chunk.text))
-            last_chunk = chunk
-        _render_events(parser.flush())
+        try:
+            for chunk in engine.stream_chat(
+                messages,
+                max_tokens=cur_max_tokens,
+                temperature=cur_temp,
+                top_p=top_p,
+                **sc_kw,
+            ):
+                if chunk.text:
+                    _render_events(parser.feed(chunk.text))
+                last_chunk = chunk
+            _render_events(parser.flush())
+        except KeyboardInterrupt:
+            if in_thinking:
+                sys.stdout.write(ansi_reset)
+                in_thinking = False
+            sys.stdout.write("\n[interrupted]\n")
+            sys.stdout.flush()
+            if reply_parts:
+                messages.append({"role": "assistant", "content": "".join(reply_parts)})
+            else:
+                messages.pop()
+            continue
+
         if in_thinking:
             sys.stdout.write(ansi_reset)
         sys.stdout.write("\n")

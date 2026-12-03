@@ -331,6 +331,111 @@ def test_server_flags_and_signature_safe_forwarding(
     )
     assert received_new == {"model": "demo", "api_key": "secret", "idle_unload": 60}
 
+    # Live serve_model uses idle_unload_seconds; _call_serve_model must translate idle_unload.
+    received_seconds: dict[str, Any] = {}
+
+    def live_style_serve(
+        model_id_or_path: str,
+        api_key: str | None = None,
+        idle_unload_seconds: float = 0.0,
+    ) -> None:
+        received_seconds.update(
+            model=model_id_or_path,
+            api_key=api_key,
+            idle_unload_seconds=idle_unload_seconds,
+        )
+
+    _call_serve_model(
+        live_style_serve,
+        model_id_or_path="demo",
+        api_key="secret",
+        idle_unload=90,
+    )
+    assert received_seconds == {
+        "model": "demo",
+        "api_key": "secret",
+        "idle_unload_seconds": 90,
+    }
+
+
+def test_cli_version_entrypoint_and_lazy_torch_import(capsys: pytest.CaptureFixture[str]) -> None:
+    import os
+    import sys
+    from mate._version import __version__
+
+    p = build_parser()
+    with pytest.raises(SystemExit) as excinfo:
+        p.parse_args(["--version"])
+    assert excinfo.value.code == 0
+    assert __version__ in capsys.readouterr().out
+
+    # Importing mate.cli must stay lightweight (no eager torch import).
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    env = {**os.environ, "PYTHONPATH": repo_root}
+    res = subprocess.run(
+        [sys.executable, "-c", "import sys, mate.cli; assert 'torch' not in sys.modules"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+
+    # `python -m mate --version` must execute cleanly via mate/__main__.py.
+    ver_res = subprocess.run(
+        [sys.executable, "-m", "mate", "--version"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert ver_res.returncode == 0, ver_res.stderr
+    assert __version__ in ver_res.stdout
+
+
+def test_launch_dry_run_forwards_server_auth_and_thinking_flags(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(cli, "_http_get_json", lambda url, timeout=2.0: (None, None))
+    main(
+        [
+            "launch",
+            "claude",
+            "-m",
+            "demo",
+            "--api-key",
+            "tok-1",
+            "--offline",
+            "--no-thinking",
+            "--reasoning-effort",
+            "low",
+            "--dry-run",
+        ]
+    )
+    out = capsys.readouterr().out
+    bg_line = next(line for line in out.splitlines() if line.startswith("# background server:"))
+    assert "--api-key tok-1" in bg_line
+    assert "--offline" in bg_line
+    assert "--no-thinking" in bg_line
+    assert "--reasoning-effort low" in bg_line
+
+
+def test_bench_exits_cleanly_when_source_benchmark_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_pkg_file = tmp_path / "site-packages" / "mate" / "cli.py"
+    fake_pkg_file.parent.mkdir(parents=True)
+    fake_pkg_file.write_text("", encoding="utf-8")
+    monkeypatch.setattr(cli, "__file__", str(fake_pkg_file))
+
+    with pytest.raises(SystemExit) as excinfo:
+        main(["bench"])
+    assert excinfo.value.code == 1
+    assert "mojo/bench.mojo" in capsys.readouterr().err
+
 
 @pytest.mark.parametrize(
     "argv",

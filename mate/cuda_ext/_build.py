@@ -925,22 +925,62 @@ def _try_download_prebuilt_module(
         return None
     sha_url = f"{bin_url}.sha256"
 
+    import urllib.error
     import urllib.request
 
-    timeout = float(os.environ.get("MATE_PREBUILT_TIMEOUT", "20"))
+    timeout = float(os.environ.get("MATE_PREBUILT_TIMEOUT", "120"))
     try:
         req = urllib.request.Request(bin_url, headers={"User-Agent": "mate-llm-prebuilt"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if getattr(resp, "status", 200) != 200:
                 return None
+            headers = getattr(resp, "headers", None)
+            raw_len = headers.get("Content-Length") if headers is not None else None
+            total_bytes = int(raw_len) if raw_len and raw_len.isdigit() else 0
+            size_hint = f", {total_bytes / (1024 * 1024):.1f} MiB" if total_bytes > 0 else ""
             print(
-                f"[mate] Downloading prebuilt CUDA kernels ({asset})...",
+                f"[mate] Downloading prebuilt CUDA kernels ({asset}{size_hint})...",
                 file=sys.stderr,
                 flush=True,
             )
-            data = resp.read()
+            chunk_size = 1 << 20
+            try:
+                first_chunk = resp.read(chunk_size)
+            except TypeError:
+                data = resp.read()
+            else:
+                chunks = [first_chunk] if first_chunk else []
+                downloaded_bytes = len(first_chunk) if first_chunk else 0
+                next_pct = 25
+                while first_chunk:
+                    chunk = resp.read(chunk_size)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    downloaded_bytes += len(chunk)
+                    if total_bytes > chunk_size:
+                        pct = int((downloaded_bytes * 100) / total_bytes)
+                        while next_pct < 100 and pct >= next_pct:
+                            print(
+                                f"[mate] Downloading {asset}: {next_pct}% "
+                                f"({downloaded_bytes / (1024 * 1024):.1f}/"
+                                f"{total_bytes / (1024 * 1024):.1f} MiB)",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            next_pct += 25
+                data = b"".join(chunks)
         if not data or len(data) < 4096:
             return None
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            print(
+                f"[mate] No prebuilt CUDA binary published for {asset}; "
+                "falling back to local JIT compile.",
+                file=sys.stderr,
+                flush=True,
+            )
+        return None
     except Exception:
         return None
 

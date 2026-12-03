@@ -101,3 +101,48 @@ By default, vision/audio towers and pretrained MTP/drafter tensors stay in BF16/
 - `none`: plain autoregressive decode.
 
 All speculative modes preserve exact greedy (`T=0.0`) and exact target-distribution (`T>0.0` rejection / Joint Block Verification) semantics.
+
+## CLI Reference
+
+| Command | Purpose |
+|---|---|
+| `mate run <model>` | Auto-fit to hardware and launch interactive chat, `-p/--prompt` one-shot, or `--serve` HTTP server |
+| `mate chat <model>` | Interactive terminal chat session (also uses auto-fit unless `--no-auto-fit` is set) |
+| `mate serve <model>` | Start headless OpenAI/Anthropic HTTP server (`--api-key`, `--idle-unload` / `--keep-alive`) |
+| `mate launch <tool>` | Launch `claude`, `opencode`, or `codex` wired to a local server (auto-starts if `-m` is passed) |
+| `mate fit <model>` | Print offline memory budget and launch plan without downloading weights |
+| `mate pull <model>` | Download a Hugging Face or MATE repository into the local HF cache |
+| `mate ls` / `mate rm <model>` | List or remove cached models from the local HF cache |
+| `mate ps` | Inspect a running MATE HTTP server (`--host`, `--port`, `--json`) |
+| `mate inspect <ckpt>` | Inspect `.mate.safetensors` header metadata without loading tensors |
+| `mate quantize <src> -o <out>` | Quantize HF, GGUF, EXL3, MLX, FP8, NVFP4, MXFP4, AWQ, GPTQ, or bnb-NF4 to CPTC-TQIR |
+| `mate --version` | Print installed `mate` version |
+
+### Configuration (`mate.toml`)
+
+CLI defaults can be declared in TOML and are merged in increasing precedence:
+1. `~/.config/mate/config.toml` (`%APPDATA%\mate\config.toml` on Windows)
+2. `./mate.toml` in the working directory
+3. `--config <path>` (overridden by explicit CLI flags)
+
+Subcommands read top-level scalars and `[<subcommand>]` tables (for example `[serve]` with `port`, `ctx`, `api_key`, `idle_unload`).
+
+### Server Auth, Idle Unload, and Thinking Controls
+
+- `--api-key <token>` (or `MATE_API_KEY` env var): require `Authorization: Bearer <token>` on `/v1/*` HTTP endpoints.
+- `--idle-unload <sec>` / `--keep-alive <sec>`: unload weights after `<sec>` idle seconds (`0` disables).
+- `--reasoning-effort {none,low,medium,high,xhigh}` and `--no-thinking`: set default thinking behavior on `run`, `serve`, `chat`, and `launch`.
+
+### Interactive Chat Commands (`mate run` / `mate chat`)
+
+| Input | Effect |
+|---|---|
+| `/think`, `/nothink` | Toggle thinking mode for subsequent turns |
+| `/effort <level>` | Set reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`) |
+| `/temp <float>` | Update sampling temperature |
+| `/max-tokens <int>` | Update maximum completion tokens per turn |
+| `/system <text>` | Update or clear the system prompt |
+| `/stats` | Print turn count, tokens, last tok/s, cached tokens, and active sampling settings |
+| `/clear`, `/help`, `/exit` | Reset history, print commands, or exit |
+| `""" ... """` | Enter multi-line prompt text |
+| `Ctrl+C` (during generation) | Cancel the current generation cleanly and return to the `>` prompt |
