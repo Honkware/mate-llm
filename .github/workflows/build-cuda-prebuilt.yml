@@ -119,7 +119,7 @@ jobs:
     name: ${{ matrix.os }} / py${{ matrix.python }} / torch${{ matrix.torch_mm }} / cu${{ matrix.cuda_tag }}
     needs: define-matrix
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.define-matrix.outputs.matrix) }}
@@ -146,7 +146,8 @@ jobs:
         with:
           cuda: ${{ matrix.cuda_version }}
           method: network
-          linux-local-args: '["--toolkit"]'
+          sub-packages: '["compiler", "cudart-dev", "nvrtc-dev", "nvtx", "profiler-api"]'
+          non-cuda-sub-packages: '["libcublas-dev", "libcusparse-dev", "libcusolver-dev", "libcurand-dev"]'
 
       - name: Install Windows CUDA Toolkit ${{ matrix.cuda_version }}
         if: runner.os == 'Windows'
@@ -165,9 +166,9 @@ jobs:
       - name: Install pinned PyTorch & build toolchain
         shell: bash
         run: |
-          python -m pip install --upgrade pip ninja setuptools wheel packaging
+          python -m pip install --upgrade pip ninja setuptools wheel packaging numpy
           python -m pip install --index-url ${{ matrix.torch_index }} "torch==${{ matrix.torch_mm }}.*"
-          python -c "import torch; print('Installed torch:', torch.__version__, 'CUDA:', torch.version.cuda)"
+          python -c "import numpy, torch; print('Installed torch:', torch.__version__, 'CUDA:', torch.version.cuda, 'numpy:', numpy.__version__)"
 
       - name: Patch PyTorch Windows compiled_autograd.h for nvcc C2872
         if: runner.os == 'Windows'
@@ -188,10 +189,19 @@ jobs:
           )
           if hdr.is_file():
               src = hdr.read_text(encoding="utf-8")
-              patched = re.sub(r"(?<!:)\bstd::", "::std::", src)
+              patched = src
+              # PyTorch 2.9 narrowed `#ifdef _WIN32` in IValuePacker::packed_type() to
+              # `#if defined(_WIN32) && (defined(USE_CUDA) || defined(USE_ROCM))`, which
+              # is false for third-party nvcc builds (they define __CUDACC__, not USE_CUDA)
+              # and re-exposes MSVC+nvcc C2872 'std': ambiguous symbol on line 1134.
+              old_guard = "#if defined(_WIN32) && (defined(USE_CUDA) || defined(USE_ROCM))"
+              new_guard = "#if defined(_WIN32) && (defined(USE_CUDA) || defined(USE_ROCM) || defined(__CUDACC__))"
+              if old_guard in patched:
+                  patched = patched.replace(old_guard, new_guard)
+              patched = re.sub(r"(?<!:)\bstd::", "::std::", patched)
               if patched != src:
                   hdr.write_text(patched, encoding="utf-8")
-                  print(f"Patched {hdr} for Windows nvcc C2872 std ambiguity")
+                  print(f"Patched {hdr} for Windows nvcc C2872 std ambiguity (guard_patched={new_guard in patched})")
           PY
 
       - name: Pin wheel torch ABI metadata
@@ -219,8 +229,23 @@ jobs:
           print(f"Pinned pyproject.toml torch dependency to torch=={torch_mm}.*")
           PY
 
-      - name: Build ExLlama-style precompiled wheel (core + frontier)
+      - name: Build ExLlama-style precompiled wheel (Linux, core + frontier)
+        if: runner.os != 'Windows'
         shell: bash
+        env:
+          MATE_BUILD_CUDA_EXT: "1"
+          MATE_WHEEL_LOCAL_VERSION: "+cu${{ matrix.cuda_tag }}.torch${{ matrix.torch_mm }}"
+          TORCH_CUDA_ARCH_LIST: "${{ matrix.arch_list }}"
+          MAX_JOBS: "2"
+          MATE_NVCC_THREADS: "2"
+        run: |
+          mkdir -p dist/wheels dist/prebuilt
+          python -m pip wheel --no-build-isolation --no-deps --verbose . -w dist/wheels
+          ls -lh dist/wheels
+
+      - name: Build ExLlama-style precompiled wheel (Windows, core + frontier)
+        if: runner.os == 'Windows'
+        shell: pwsh
         env:
           MATE_BUILD_CUDA_EXT: "1"
           MATE_WHEEL_LOCAL_VERSION: "+cu${{ matrix.cuda_tag }}.torch${{ matrix.torch_mm }}"
@@ -229,9 +254,12 @@ jobs:
           MATE_NVCC_THREADS: "2"
           DISTUTILS_USE_SDK: "1"
         run: |
-          mkdir -p dist/wheels dist/prebuilt
+          python -c "import shutil; cl = shutil.which('cl'); link = shutil.which('link'); nvcc = shutil.which('nvcc'); print('cl:', cl); print('link:', link); print('nvcc:', nvcc); assert cl and link and nvcc and 'msvc' in link.lower(), f'Expected MSVC link.exe on PATH, got {link!r}'"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path dist/wheels, dist/prebuilt | Out-Null
           python -m pip wheel --no-build-isolation --no-deps --verbose . -w dist/wheels
-          ls -lh dist/wheels
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist/wheels
 
       - name: Extract standalone prebuilt binaries + SHA-256
         shell: bash
@@ -296,7 +324,7 @@ jobs:
           echo "Uploading ${#FILES[@]} files to release ${RELEASE_TAG}:"
           ls -lh "${FILES[@]}"
           for attempt in 1 2 3; do
-            if gh release upload "$RELEASE_TAG" "${FILES[@]}" --clobber; then
+            if gh release upload "$RELEASE_TAG" "${FILES[@]}" --repo "$GITHUB_REPOSITORY" --clobber; then
               exit 0
             fi
             echo "Upload attempt $attempt failed; retrying in 10s..."
