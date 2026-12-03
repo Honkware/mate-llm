@@ -265,21 +265,26 @@ def test_nvme_raw_pread_prefetch_ram_eviction_and_telemetry(tmp_path: Path):
         assert st["ram_evictions"] == 1
         assert st["vram_evictions"] == 2
 
-        # Expert 1 is still in RAM (ram_slots=3 holds {1, 2, 3}), whereas expert 0 is back on NVMe.
-        assert mgr.tier_of(0, 1) == OFFLOAD_TIER_RAM
-        assert mgr.tier_of(0, 0) == OFFLOAD_TIER_NVME
+        # Exactly one of {0, 1} remains in RAM (ram_slots=3 holds {survivor, 2, 3}),
+        # while the other was evicted back to NVMe (completion order across io_threads=2
+        # determines which of the two parallel prefetches entered RAM LRU first).
+        tiers_01 = {eid: mgr.tier_of(0, eid) for eid in (0, 1)}
+        assert set(tiers_01.values()) == {OFFLOAD_TIER_RAM, OFFLOAD_TIER_NVME}
+        ram_eid = next(eid for eid, tier in tiers_01.items() if tier == OFFLOAD_TIER_RAM)
+        nvme_eid = next(eid for eid, tier in tiers_01.items() if tier == OFFLOAD_TIER_NVME)
 
-        # Fetching expert 1 hits RAM (zero NVMe bytes added); fetching expert 0 hits NVMe.
-        s1 = mgr.wait_and_get_slots(0, [1])[0]
-        assert torch.equal(mgr.get_vram_slot_tensor(s1), expected[1])
+        # Fetching the RAM-resident expert hits RAM (zero NVMe bytes added);
+        # fetching the evicted expert hits NVMe.
+        s_ram = mgr.wait_and_get_slots(0, [ram_eid])[0]
+        assert torch.equal(mgr.get_vram_slot_tensor(s_ram), expected[ram_eid])
         st = mgr.stats()
         assert st["ram_hits"] == 1
         assert st["nvme_hits"] == 4
         assert st["bytes_nvme"] == 4 * expert_bytes
         assert st["bytes_h2d"] == 5 * expert_bytes
 
-        s0 = mgr.wait_and_get_slots(0, [0])[0]
-        assert torch.equal(mgr.get_vram_slot_tensor(s0), expected[0])
+        s_nvme = mgr.wait_and_get_slots(0, [nvme_eid])[0]
+        assert torch.equal(mgr.get_vram_slot_tensor(s_nvme), expected[nvme_eid])
         st = mgr.stats()
         assert st["nvme_hits"] == 5
         assert st["bytes_nvme"] == 5 * expert_bytes
