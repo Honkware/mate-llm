@@ -1241,6 +1241,10 @@ class FastDecodeRunner:
                 )
                 self._default_draft_router = None
 
+        from ._autotune import autotune_trellis_linears
+
+        autotune_trellis_linears(self, out_dtype=self.dtype)
+
     def _is_screened_head_eligible(self) -> bool:
         if not isinstance(self._lm_head, TrellisLinear):
             return False

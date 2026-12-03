@@ -296,6 +296,7 @@ class TrellisLinear(nn.Module):
         self.subspace_dim = qm.subspace_dim
         self.compute_mode = compute_mode
         self.input_already_rotated = bool(input_already_rotated)
+        self._batched_mode_by_bucket: dict[int, str] | None = None
 
         self.register_buffer("packed", qm.packed.contiguous())
         self.register_buffer("tile_scales", qm.tile_scales.contiguous())
@@ -506,6 +507,41 @@ class TrellisLinear(nn.Module):
                 x_bias=x_bias, svh=self.svh,
             )
             svh_fused = self.svh is not None
+        elif (
+            2 <= m_rows <= 16
+            and self._batched_mode_by_bucket
+            and self._is_poly_alu
+            and self.subspace_dim in (64, 128)
+            and os.environ.get("MATE_FORCE_T2TC", "0") != "1"
+        ):
+            from ._autotune import bucket_for_m, dispatch_batched_mode
+
+            mode = self._batched_mode_by_bucket.get(bucket_for_m(m_rows))
+            if mode is not None:
+                xb2d = (
+                    x_bias.reshape(m_rows, -1)
+                    if (x_bias is not None and x_bias.numel() > 0)
+                    else None
+                )
+                y, svh_fused = dispatch_batched_mode(
+                    self, x2d, x_scales.reshape(m_rows, -1), xb2d, out_dtype, mode
+                )
+            else:
+                from ._trellis_dispatch import _DETERMINISTIC_GEMM, _USE_NVFP4_SM120A
+
+                sc2d = x_scales.reshape(m_rows, -1)
+                t2tc_fn = getattr(
+                    cuda_ext, "trellis_gemm_t2tc", cuda_ext._ops_gemv.trellis_gemm_t2tc
+                )
+                y = t2tc_fn(
+                    x2d, sc2d, self.packed, self.tile_scales, self.lut_f32,
+                    self.out_features, self.padded_in, self.bits, self.trellis_depth,
+                    self.a0, self.a1,
+                    subspace_dim=self.subspace_dim,
+                    out_dtype=out_dtype,
+                    use_nvfp4_sm120a=_USE_NVFP4_SM120A,
+                    deterministic=_DETERMINISTIC_GEMM,
+                )
         elif (
             2 <= m_rows <= 16
             and self.bits in (3, 4)

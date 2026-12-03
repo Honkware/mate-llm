@@ -525,7 +525,7 @@ template <
     int L_DEPTH,
     int N_TILES = 1,
     bool HAS_X_BIAS = false,
-    int MIN_BLOCKS = 4>
+    int MIN_BLOCKS = (N_TILES == 1) ? 6 : 4>
 __global__ void __launch_bounds__(IMMA_M8_BLOCK_THREADS, MIN_BLOCKS)
 trellis_ih4_imma_m8_kernel(
     const int8_t* __restrict__ x_rot_i8,
@@ -2896,7 +2896,7 @@ template <
     int L_DEPTH,
     int N_TILES = 1,
     bool HAS_X_BIAS = false,
-    int MIN_BLOCKS = 4>
+    int MIN_BLOCKS = (N_TILES == 1) ? 6 : 4>
 __global__ void __launch_bounds__(IMMA_M8_BLOCK_THREADS, MIN_BLOCKS)
 trellis_ih4_imma_streamk_s128_kernel(
     const int8_t* __restrict__ x_rot_i8,
@@ -3473,11 +3473,13 @@ static inline void dispatch_imma_m8_bits_depth(
     int res_dtype_code,
     int svh_dtype_code,
     int out_dtype_code,
-    int split_k) {
+    int split_k,
+    bool use_pairlut,
+    bool use_coal) {
     const dim3 block(IMMA_M8_BLOCK_THREADS);
     if (bits == 3) {
         if constexpr (SUBSPACE_DIM == 64) {
-            if (imma_pairlut_enabled()) {
+            if (use_pairlut) {
                 imma_pairlut_prefer_smem_once<W_SCALES_FP16, N_TILES>(stream);
                 mate_v3::v3_launch_pdl(
                     trellis_ih4_imma_b3_s64_pairlut_kernel<W_SCALES_FP16, N_TILES>,
@@ -3489,7 +3491,7 @@ static inline void dispatch_imma_m8_bits_depth(
                     out_dtype_code, split_k);
                 return;
             }
-            if (imma_coal_enabled()) {
+            if (use_coal) {
                 constexpr int COAL_MIN_BLOCKS = (N_TILES == 1) ? 6 : 4;
                 if (x_bias_ptr != nullptr) {
                     imma_coal_prefer_smem_once<
@@ -3583,21 +3585,25 @@ static inline void dispatch_imma_m8_ntiles(
     int res_dtype_code,
     int svh_dtype_code,
     int out_dtype_code,
-    int split_k) {
+    int split_k,
+    bool use_pairlut,
+    bool use_coal) {
     if (batch_m <= 8) {
         dispatch_imma_m8_bits_depth<SUBSPACE_DIM, W_SCALES_FP16, 1>(
             grid, use_pdl, stream,
             x_rot_i8, x_scales, x_bias_ptr, packed_u32, tile_scales, lut_f32,
             res_ptr, svh_ptr, y_out, partials,
             batch_m, out_features, padded_in, bits, trellis_depth, ih4_mult,
-            x_scales_dtype_code, res_dtype_code, svh_dtype_code, out_dtype_code, split_k);
+            x_scales_dtype_code, res_dtype_code, svh_dtype_code, out_dtype_code, split_k,
+            use_pairlut, use_coal);
     } else {
         dispatch_imma_m8_bits_depth<SUBSPACE_DIM, W_SCALES_FP16, 2>(
             grid, use_pdl, stream,
             x_rot_i8, x_scales, x_bias_ptr, packed_u32, tile_scales, lut_f32,
             res_ptr, svh_ptr, y_out, partials,
             batch_m, out_features, padded_in, bits, trellis_depth, ih4_mult,
-            x_scales_dtype_code, res_dtype_code, svh_dtype_code, out_dtype_code, split_k);
+            x_scales_dtype_code, res_dtype_code, svh_dtype_code, out_dtype_code, split_k,
+            use_pairlut, use_coal);
     }
 }
 
@@ -3617,7 +3623,8 @@ inline torch::Tensor mate_cuda_trellis_ih4_imma_m8(
     c10::optional<torch::Tensor> residual = c10::nullopt,
     int64_t out_dtype_code = 0,
     c10::optional<torch::Tensor> svh = c10::nullopt,
-    c10::optional<torch::Tensor> x_bias = c10::nullopt) {
+    c10::optional<torch::Tensor> x_bias = c10::nullopt,
+    int64_t kernel_mode = 0) {
     TORCH_CHECK(x_rot_i8.is_cuda(), "x_rot_i8 must be a CUDA tensor");
     TORCH_CHECK(x_scales.is_cuda(), "x_scales must be a CUDA tensor");
     TORCH_CHECK(packed.is_cuda(), "packed must be a CUDA tensor");
@@ -3737,9 +3744,16 @@ inline torch::Tensor mate_cuda_trellis_ih4_imma_m8(
         static_cast<uint32_t>(a0 & 0xFFFF);
     const uint32_t* pk_ptr = reinterpret_cast<const uint32_t*>(pk_c.data_ptr());
 
+    const bool mode_streamk =
+        (kernel_mode == 1) || (kernel_mode == 0 && imma_streamk_enabled());
+    const bool mode_coal =
+        (kernel_mode == 3) || (kernel_mode == 0 && imma_coal_enabled());
+    const bool mode_pairlut =
+        (kernel_mode == 0 && imma_pairlut_enabled());
+
     const bool allow_streamk_b3_s64 =
         (bits == 3 && subspace_dim == 64 && trellis_depth == 10 &&
-         !imma_pairlut_enabled() && !imma_coal_enabled());
+         !mode_pairlut && !mode_coal);
     const bool allow_streamk_b4_s64 =
         (bits == 4 && subspace_dim == 64 &&
          trellis_depth >= 6 && trellis_depth <= 12);
@@ -3750,7 +3764,7 @@ inline torch::Tensor mate_cuda_trellis_ih4_imma_m8(
 
     if ((allow_streamk_b3_s64 || allow_streamk_b4_s64 || allow_streamk_s128) &&
         batch_m >= 2 && batch_m <= 16 &&
-        imma_streamk_enabled()) {
+        mode_streamk) {
         const int64_t total_quads = (out_features + 15) / 16;
         const int64_t units_per_quad = (n_groups + 3) >> 2;
         const int64_t total_units = total_quads * units_per_quad;
@@ -3951,7 +3965,8 @@ inline torch::Tensor mate_cuda_trellis_ih4_imma_m8(
                 static_cast<int>(padded_in), static_cast<int>(bits),
                 static_cast<int>(trellis_depth), ih4_mult,
                 x_scales_dtype_code, res_dtype_code, svh_dtype_code,
-                static_cast<int>(out_dtype_code), split_k);
+                static_cast<int>(out_dtype_code), split_k,
+                mode_pairlut, mode_coal);
         } else {
             dispatch_imma_m8_ntiles<128, false>(
                 grid, use_pdl, stream,
@@ -3963,7 +3978,8 @@ inline torch::Tensor mate_cuda_trellis_ih4_imma_m8(
                 static_cast<int>(padded_in), static_cast<int>(bits),
                 static_cast<int>(trellis_depth), ih4_mult,
                 x_scales_dtype_code, res_dtype_code, svh_dtype_code,
-                static_cast<int>(out_dtype_code), split_k);
+                static_cast<int>(out_dtype_code), split_k,
+                mode_pairlut, mode_coal);
         }
     } else {
         if (w_scales_fp16) {
@@ -3977,7 +3993,8 @@ inline torch::Tensor mate_cuda_trellis_ih4_imma_m8(
                 static_cast<int>(padded_in), static_cast<int>(bits),
                 static_cast<int>(trellis_depth), ih4_mult,
                 x_scales_dtype_code, res_dtype_code, svh_dtype_code,
-                static_cast<int>(out_dtype_code), split_k);
+                static_cast<int>(out_dtype_code), split_k,
+                mode_pairlut, mode_coal);
         } else {
             dispatch_imma_m8_ntiles<64, false>(
                 grid, use_pdl, stream,
@@ -3989,7 +4006,8 @@ inline torch::Tensor mate_cuda_trellis_ih4_imma_m8(
                 static_cast<int>(padded_in), static_cast<int>(bits),
                 static_cast<int>(trellis_depth), ih4_mult,
                 x_scales_dtype_code, res_dtype_code, svh_dtype_code,
-                static_cast<int>(out_dtype_code), split_k);
+                static_cast<int>(out_dtype_code), split_k,
+                mode_pairlut, mode_coal);
         }
     }
 

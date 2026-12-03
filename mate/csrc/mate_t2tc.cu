@@ -25,7 +25,8 @@ void register_t2tc_ops(pybind11::module_& m) {
           py::arg("residual") = py::none(),
           py::arg("out_dtype_code") = 0,
           py::arg("svh") = py::none(),
-          py::arg("x_bias") = py::none());
+          py::arg("x_bias") = py::none(),
+          py::arg("kernel_mode") = 0);
 
     m.def("mate_cuda_quantize_rotated_i8", &mate_imma_m8::mate_cuda_quantize_rotated_i8,
           "Single-launch warp-reduced per-group symmetric INT8 activation quantizer",

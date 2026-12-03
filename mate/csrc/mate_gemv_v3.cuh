@@ -202,7 +202,7 @@ __device__ __forceinline__ uint4 v3_ldg_weight_na_u4(const uint4* __restrict__ p
     return out;
 #elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint4 out;
-    asm("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+    asm("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];\n"
         : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
         : "l"(ptr));
     return out;
@@ -13648,7 +13648,7 @@ __device__ __forceinline__ void v3_mma_m16n8k32_s8(
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1,
     int32_t c0, int32_t c1, int32_t c2, int32_t c3) {
-    asm volatile(
+    asm(
         "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
         "{%0, %1, %2, %3}, "
         "{%4, %5, %6, %7}, "
@@ -14051,7 +14051,7 @@ __device__ __forceinline__ void v3_t2tc_stage_x_i8(
 }
 
 template <int SUBSPACE_DIM, int BITS, int LUT_MODE, int M_TILE>
-__global__ void __launch_bounds__(T2TC_BLOCK_THREADS, 4)
+__global__ void __launch_bounds__(T2TC_BLOCK_THREADS, (M_TILE <= 8) ? 6 : 4)
 trellis_gemm_t2tc_imma_kernel(
     const int8_t* __restrict__ x_rot_i8,
     const void* __restrict__ x_scales,
@@ -14080,12 +14080,12 @@ trellis_gemm_t2tc_imma_kernel(
     constexpr int SH_X_STRIDE_U32 = SH_X_STRIDE_U4 * 4;
     constexpr int N_TILES = M_TILE / 8;
 
-    __shared__ uint4 sh_x_u4[M_TILE * SH_X_STRIDE_U4];
-    __shared__ uint4 sh_w[T2TC_WARPS_PER_BLOCK][TILES_PER_WARP * SH_W_TILE_U4];
-    __shared__ float sh_xsc[M_TILE];
+    constexpr int N_STAGES = (M_TILE <= 16) ? 2 : 1;
+    __shared__ uint4 sh_x_u4[N_STAGES][M_TILE * SH_X_STRIDE_U4];
+    __shared__ uint4 sh_w[N_STAGES][T2TC_WARPS_PER_BLOCK][TILES_PER_WARP * SH_W_TILE_U4];
+    __shared__ float sh_xsc[N_STAGES][M_TILE];
     __shared__ V3T2tcLutStorage<LUT_MODE> lut_smem;
     extern __shared__ uint8_t t2tc_dyn_lut_u8[];
-    uint32_t* const sh_x = reinterpret_cast<uint32_t*>(sh_x_u4);
 
     const int tid = static_cast<int>(threadIdx.x);
     const uint32_t ih4_mult = (a1 << 16) | a0;
@@ -14167,10 +14167,8 @@ trellis_gemm_t2tc_imma_kernel(
     const int rr_hi = (group_id + 8) - t_hi * TILE_ROWS;
     const int p_lo = (p_base + t_lo < total_blocks) ? (p_base + t_lo) : (total_blocks - 1);
     const int p_hi = (p_base + t_hi < total_blocks) ? (p_base + t_hi) : (total_blocks - 1);
-    const uint32_t* sh_tile_lo =
-        reinterpret_cast<const uint32_t*>(sh_w[w] + t_lo * SH_W_TILE_U4);
-    const uint32_t* sh_tile_hi =
-        reinterpret_cast<const uint32_t*>(sh_w[w] + t_hi * SH_W_TILE_U4);
+    const int sh_w_lo_off = t_lo * SH_W_TILE_U4;
+    const int sh_w_hi_off = t_hi * SH_W_TILE_U4;
 
     float acc[N_TILES][4];
     #pragma unroll
@@ -14183,15 +14181,49 @@ trellis_gemm_t2tc_imma_kernel(
 
     v3_pdl_wait_dependents();
 
-    for (int g = g_start; g < g_end; ++g) {
-        v3_t2tc_stage_x_i8<SUBSPACE_DIM, M_TILE>(
-            x_rot_i8, x_scales, x_scales_fp16, sh_x_u4, sh_xsc,
-            m_base, m_cnt, g, n_groups, padded_in, tid);
-        if (warp_active) {
-            v3_t2tc_stage_w_u4<SUBSPACE_DIM, BITS>(
-                packed_u32, sh_w[w], p_base, total_blocks, g, n_groups, lane);
+    if constexpr (N_STAGES == 2) {
+        if (g_start < g_end) {
+            v3_t2tc_stage_x_i8<SUBSPACE_DIM, M_TILE>(
+                x_rot_i8, x_scales, x_scales_fp16, sh_x_u4[0], sh_xsc[0],
+                m_base, m_cnt, g_start, n_groups, padded_in, tid);
+            if (warp_active) {
+                v3_t2tc_stage_w_u4<SUBSPACE_DIM, BITS>(
+                    packed_u32, sh_w[0][w], p_base, total_blocks, g_start, n_groups, lane);
+            }
+            __syncthreads();
         }
-        __syncthreads();
+    }
+
+    int stage = 0;
+    for (int g = g_start; g < g_end; ++g) {
+        if constexpr (N_STAGES == 1) {
+            v3_t2tc_stage_x_i8<SUBSPACE_DIM, M_TILE>(
+                x_rot_i8, x_scales, x_scales_fp16, sh_x_u4[0], sh_xsc[0],
+                m_base, m_cnt, g, n_groups, padded_in, tid);
+            if (warp_active) {
+                v3_t2tc_stage_w_u4<SUBSPACE_DIM, BITS>(
+                    packed_u32, sh_w[0][w], p_base, total_blocks, g, n_groups, lane);
+            }
+            __syncthreads();
+        } else {
+            const int next_stage = stage ^ 1;
+            if (g + 1 < g_end) {
+                v3_t2tc_stage_x_i8<SUBSPACE_DIM, M_TILE>(
+                    x_rot_i8, x_scales, x_scales_fp16, sh_x_u4[next_stage], sh_xsc[next_stage],
+                    m_base, m_cnt, g + 1, n_groups, padded_in, tid);
+                if (warp_active) {
+                    v3_t2tc_stage_w_u4<SUBSPACE_DIM, BITS>(
+                        packed_u32, sh_w[next_stage][w], p_base, total_blocks, g + 1, n_groups, lane);
+                }
+            }
+        }
+        const int cur = (N_STAGES == 2) ? stage : 0;
+        const uint32_t* const sh_x = reinterpret_cast<const uint32_t*>(sh_x_u4[cur]);
+        const float* const sh_xsc_cur = sh_xsc[cur];
+        const uint32_t* const sh_tile_lo =
+            reinterpret_cast<const uint32_t*>(sh_w[cur][w] + sh_w_lo_off);
+        const uint32_t* const sh_tile_hi =
+            reinterpret_cast<const uint32_t*>(sh_w[cur][w] + sh_w_hi_off);
 
         if (warp_active) {
             const int64_t tile_idx_lo = static_cast<int64_t>(p_lo) * n_groups + g;
@@ -14270,15 +14302,22 @@ trellis_gemm_t2tc_imma_kernel(
             #pragma unroll
             for (int nt = 0; nt < N_TILES; ++nt) {
                 const int n0 = nt * 8 + 2 * tid_in_grp;
-                const float xs0 = sh_xsc[n0];
-                const float xs1 = sh_xsc[n0 + 1];
+                const float xs0 = sh_xsc_cur[n0];
+                const float xs1 = sh_xsc_cur[n0 + 1];
                 acc[nt][0] = fmaf(static_cast<float>(tmp[nt][0]), s_lo * xs0, acc[nt][0]);
                 acc[nt][1] = fmaf(static_cast<float>(tmp[nt][1]), s_lo * xs1, acc[nt][1]);
                 acc[nt][2] = fmaf(static_cast<float>(tmp[nt][2]), s_hi * xs0, acc[nt][2]);
                 acc[nt][3] = fmaf(static_cast<float>(tmp[nt][3]), s_hi * xs1, acc[nt][3]);
             }
         }
-        __syncthreads();
+        if constexpr (N_STAGES == 2) {
+            if (g + 1 < g_end) {
+                __syncthreads();
+            }
+            stage ^= 1;
+        } else {
+            __syncthreads();
+        }
     }
 
     const int64_t out_stride_m = static_cast<int64_t>(out_features);
@@ -15006,6 +15045,16 @@ static void dispatch_t2tc_mtile(
     (void)use_split_e2m1;
 #endif
     if constexpr (LUT_MODE == 0 && (BITS == 2 || BITS == 3 || BITS == 4)) {
+        if (m_tile == 8) {
+            v3_launch_pdl(
+                trellis_gemm_t2tc_imma_kernel<SUBSPACE_DIM, BITS, LUT_MODE, 8>,
+                grid, dim3(T2TC_BLOCK_THREADS), smem_bytes, stream, use_pdl,
+                x_rot_i8, x_scales, packed_u32, tile_scales, lut_f32,
+                residual_ptr, y_out, partials, batch_m, out_features, padded_in,
+                trellis_depth, a0, a1, x_scales_fp16, w_scales_fp16,
+                res_dtype_code, out_dtype_code, split_k);
+            return;
+        }
         if (m_tile == 32) {
             v3_launch_pdl(
                 trellis_gemm_t2tc_imma_kernel<SUBSPACE_DIM, BITS, LUT_MODE, 32>,
@@ -15246,9 +15295,9 @@ torch::Tensor mate_cuda_trellis_gemm_t2tc(
 
     // Deterministic mode pins M_TILE=16 and split_k=1 independent of M so row m
     // produces bit-identical output across M=1, 2, 8, 64, 512.
-    const bool allow_m32 = (!deterministic && trellis_depth <= 10 &&
-                            (bits == 2 || bits == 3 || bits == 4));
-    const int m_tile = (allow_m32 && batch_m > 16) ? 32 : 16;
+    const bool allow_m_opt = (!deterministic && trellis_depth <= 10 &&
+                              (bits == 2 || bits == 3 || bits == 4));
+    const int m_tile = (allow_m_opt && batch_m > 16) ? 32 : ((allow_m_opt && batch_m <= 8) ? 8 : 16);
 
     const int64_t grid_n = (out_features + 63) / 64;
     const int64_t grid_m = (batch_m + m_tile - 1) / m_tile;

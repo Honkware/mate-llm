@@ -3136,6 +3136,10 @@ class HybridFastDecodeRunner:
                 )
                 self._draft_router = None
 
+        from ._autotune import autotune_trellis_linears
+
+        autotune_trellis_linears(self, out_dtype=self.dtype)
+
     @property
     def cuda_graph_active(self) -> bool:
         return bool(
