@@ -36,6 +36,7 @@ MODELS = (
     "Qwen3.8-27B",
     "Hy4-Flash",
     "DeepSeek-V4.1-Flash",
+    "Qwen4-35B-A3B",
 )
 
 HW_TIERS = (
@@ -43,6 +44,7 @@ HW_TIERS = (
     "colab_g4_pro6000",
     "runpod_5090",
     "cpu_ddr5",
+    "local_4090",
 )
 
 SINGLE_STREAM_DEPTHS: dict[str, tuple[int, ...]] = {
@@ -50,6 +52,7 @@ SINGLE_STREAM_DEPTHS: dict[str, tuple[int, ...]] = {
     "Qwen3.8-Flash-Next": (128, 4096, 32768, 131072),
     "Qwen3.8-27B": (128, 4096, 32768, 131072),
     "Hy4-Flash": (128, 4096, 32768, 131072),
+    "Qwen4-35B-A3B": (128, 4096, 32768, 65536, 131072),
 }
 
 BATCHED_GRID: dict[str, dict[str, tuple[int, ...]]] = {
@@ -77,6 +80,7 @@ MODEL_CACHE_FOOTPRINT_GB: dict[str, float] = {
     "Qwen3.8-Flash-Next": 135.0,
     "Hy4-Flash": 162.0,
     "DeepSeek-V4.1-Flash": 0.5,  # synthetic primitive tensors only on Colab
+    "Qwen4-35B-A3B": 36.1,  # ggml-org Q4_K_M GGUF incl. 20B n-gram table
 }
 
 COLAB_DISK_LIMIT_GB = 235.0
@@ -1985,6 +1989,36 @@ def build_default_lane_manifests(output_dir: str | Path) -> list[LaneManifest]:
     return [l4_a, l4_b, l4_c, l4_d, g4_a, g4_b, g4_c, g4_d, runpod_5090]
 
 
+def build_local_4090_lane(output_dir: str | Path) -> LaneManifest:
+    """Single RTX 4090 on the dev box: reproduce posted Qwen4 numbers before claiming wins.
+
+    Not part of the Colab swarm. Runs sequentially under benchmarks/gpu_lock.py so
+    concurrent jobs on the same card cannot skew timings.
+    """
+    depths = SINGLE_STREAM_DEPTHS["Qwen4-35B-A3B"]
+    return LaneManifest(
+        lane_id="mate_lane_local_4090",
+        hw_tier="local_4090",
+        gpu_name="NVIDIA GeForce RTX 4090 (sm_89)",
+        vram_gb=24.0,
+        host_ram_gb=64.0,
+        disk_gb=0.0,
+        models_in_order=["Qwen4-35B-A3B"],
+        evict_cache_between_models=False,
+        measured_trials=5,
+        cooldown_s=10,
+        checkpoint_path=str(Path(output_dir) / "lane_mate_lane_local_4090_results.json"),
+        notes="Local 4090 lane: Qwen4-35B-A3B Sec 1A, llama.cpp GGUF baseline vs MATE",
+        cells=_make_1a_cells(
+            "l4090",
+            "Qwen4-35B-A3B",
+            "local_4090",
+            [("llama.cpp", "gguf"), ("MATE", "cptc-4b")],
+            depths,
+        ),
+    )
+
+
 def write_lane_checkpoint_atomic(path: str | Path, payload: dict[str, Any]) -> None:
     """Write lane checkpoint atomically (temp file + fsync + os.replace)."""
     target = Path(path)
@@ -2766,6 +2800,12 @@ def main(argv: list[str] | None = None) -> int:
 
     p_plan = sub.add_parser("plan-lanes", help="Generate all Colab L4/G4 and RunPod 5090 lane manifests")
     p_plan.add_argument("--out-dir", required=True, help="Directory for lane JSON manifests")
+    p_plan.add_argument(
+        "--tier",
+        choices=("swarm", "local_4090"),
+        default="swarm",
+        help="swarm = 9 Colab/RunPod lanes, local_4090 = the single dev-box lane",
+    )
 
     p_merge = sub.add_parser("merge", help="Merge lane result JSON files and render scoreboards")
     p_merge.add_argument("--inputs", nargs="+", required=True, help="Input lane checkpoint JSON files")
@@ -2780,7 +2820,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.cmd == "plan-lanes":
         out_dir = Path(args.out_dir)
-        manifests = build_default_lane_manifests(out_dir)
+        if args.tier == "local_4090":
+            manifests = [build_local_4090_lane(out_dir)]
+        else:
+            manifests = build_default_lane_manifests(out_dir)
         dispatcher = ColabSwarmDispatcher(out_dir)
         paths = dispatcher.emit_manifests(manifests)
         summary = [
